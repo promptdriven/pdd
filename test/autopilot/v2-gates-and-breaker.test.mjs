@@ -934,7 +934,8 @@ test('M4: executeMergeGate fetches live PR first, skips mutations on holds, avoi
   });
   assert.equal(redactedErr.action, 'blocked');
   assert.equal(redactedErr.reason.includes(FAKE_GH_TOKEN), false);
-  assert.equal(redactedErr.reason.includes(FAKE_DISCORD_URL), false);
+  assert.equal(redactedErr.reason.includes('abcdefghijklmnopqrstuvwxyz123456'), false);
+  assert.equal(redactedErr.reason.includes('123456789012345678'), false);
 });
 
 // ============================================================================

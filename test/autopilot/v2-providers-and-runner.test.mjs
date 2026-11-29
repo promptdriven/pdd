@@ -861,12 +861,12 @@ test('S7: runStageInWorktree kills real child + grandchild process group on time
 
   // 1. Wall-clock timeout kills child + grandchild process group
   const pidFile1 = join(dir, 'gc1.pid');
-  const spawnGrandchildScript = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pidFile1)},String(gc.pid));setInterval(()=>console.log('tick'),40);`;
+  const spawnGrandchildScript = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.argv[1],String(gc.pid));setInterval(()=>console.log('tick'),40);";
   const timeoutRes = await runStageInWorktree({
     stage: 'SOLVE',
     worktreePath: dir,
     providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', spawnGrandchildScript], read_only_cmd: [process.execPath, '-e', spawnGrandchildScript], prompt_via: 'stdin', account_pool: 'none' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', spawnGrandchildScript, pidFile1], read_only_cmd: [process.execPath, '-e', spawnGrandchildScript, pidFile1], prompt_via: 'stdin', account_pool: 'none' },
     prompt: 'run work',
     limits: { timeoutMs: 300, stallTimeoutMs: 300, graceMs: 100 },
   });
@@ -881,12 +881,12 @@ test('S7: runStageInWorktree kills real child + grandchild process group on time
 
   // 2. Activity/stall watchdog kills silent child + grandchild before total timeout
   const pidFile2 = join(dir, 'gc2.pid');
-  const stallScript = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pidFile2)},String(gc.pid));console.log('started');setInterval(()=>{},5000);`;
+  const stallScript = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.argv[1],String(gc.pid));console.log('started');setInterval(()=>{},5000);";
   const stallRes = await runStageInWorktree({
     stage: 'SOLVE',
     worktreePath: dir,
     providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', stallScript], read_only_cmd: [process.execPath, '-e', stallScript], prompt_via: 'stdin', account_pool: 'none' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', stallScript, pidFile2], read_only_cmd: [process.execPath, '-e', stallScript, pidFile2], prompt_via: 'stdin', account_pool: 'none' },
     prompt: 'run silent',
     limits: { timeoutMs: 5000, stallTimeoutMs: 250, graceMs: 100 },
   });
@@ -1121,11 +1121,11 @@ test('S8: process-group supervision kills stubborn SIGTERM-ignoring grandchildre
 
   // 1. runStageInWorktree wall-clock timeout: direct child exits on SIGTERM, stubborn grandchild inherits stdio
   const pid1 = join(dir, 's1.pid');
-  const script1 = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',${JSON.stringify(gcCode)}],{stdio:'inherit'});fs.writeFileSync(${JSON.stringify(pid1)},String(gc.pid));setInterval(()=>console.log('tick'),30);`;
+  const script1 = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',process.argv[2]],{stdio:'inherit'});fs.writeFileSync(process.argv[1],String(gc.pid));setInterval(()=>console.log('tick'),30);";
   const t1 = Date.now();
   const r1 = await runStageInWorktree({
     stage: 'SOLVE', worktreePath: dir, providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script1], read_only_cmd: [process.execPath, '-e', script1], prompt_via: 'stdin', account_pool: 'none' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script1, pid1, gcCode], read_only_cmd: [process.execPath, '-e', script1, pid1, gcCode], prompt_via: 'stdin', account_pool: 'none' },
     prompt: 'x', limits: { timeoutMs: 220, stallTimeoutMs: 220, graceMs: 80 },
   });
   assert.equal(r1.ok, false);
@@ -1137,10 +1137,10 @@ test('S8: process-group supervision kills stubborn SIGTERM-ignoring grandchildre
 
   // 2. runStageInWorktree stall watchdog: stubborn grandchild with stdio: 'ignore' must be dead before resolve
   const pid2 = join(dir, 's2.pid');
-  const script2 = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',${JSON.stringify(gcCode)}],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pid2)},String(gc.pid));console.log('hi');setInterval(()=>{},5000);`;
+  const script2 = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',process.argv[2]],{stdio:'ignore'});fs.writeFileSync(process.argv[1],String(gc.pid));console.log('hi');setInterval(()=>{},5000);";
   const r2 = await runStageInWorktree({
     stage: 'SOLVE', worktreePath: dir, providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script2], read_only_cmd: [process.execPath, '-e', script2], prompt_via: 'stdin', account_pool: 'none' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script2, pid2, gcCode], read_only_cmd: [process.execPath, '-e', script2, pid2, gcCode], prompt_via: 'stdin', account_pool: 'none' },
     prompt: 'x', limits: { timeoutMs: 5000, stallTimeoutMs: 200, graceMs: 80 },
   });
   assert.equal(r2.ok, false);
@@ -1151,11 +1151,11 @@ test('S8: process-group supervision kills stubborn SIGTERM-ignoring grandchildre
 
   // 3. runProvider timeout: stubborn grandchild holding stdio settles cleanly and dies
   const pid3 = join(dir, 's3.pid');
-  const script3 = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',${JSON.stringify(gcCode)}],{stdio:'inherit'});fs.writeFileSync(${JSON.stringify(pid3)},String(gc.pid));setInterval(()=>console.log('x'),30);`;
+  const script3 = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e',process.argv[2]],{stdio:'inherit'});fs.writeFileSync(process.argv[1],String(gc.pid));setInterval(()=>console.log('x'),30);";
   const t3 = Date.now();
   const r3 = await runProvider({
     providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script3], read_only_cmd: [process.execPath, '-e', script3], prompt_via: 'stdin' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script3, pid3, gcCode], read_only_cmd: [process.execPath, '-e', script3, pid3, gcCode], prompt_via: 'stdin' },
     prompt: 'x', cwd: dir, timeoutMs: 220, graceMs: 80,
   });
   assert.equal(r3.ok, false);
@@ -1167,11 +1167,11 @@ test('S8: process-group supervision kills stubborn SIGTERM-ignoring grandchildre
 
   // 4. Child exits 0 immediately while grandchild holds inherited stdout open -> bounded by stall/timeout, never hangs
   const pid4 = join(dir, 's4.pid');
-  const script4 = `const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(${JSON.stringify(pid4)},String(gc.pid));process.exit(0);`;
+  const script4 = "const {spawn}=require('child_process');const fs=require('fs');const gc=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[1],String(gc.pid));process.exit(0);";
   const t4 = Date.now();
   const r4 = await runStageInWorktree({
     stage: 'SOLVE', worktreePath: dir, providerName: 'custom',
-    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script4], read_only_cmd: [process.execPath, '-e', script4], prompt_via: 'stdin', account_pool: 'none' },
+    providerConfig: { family: 'custom', cmd: [process.execPath, '-e', script4, pid4], read_only_cmd: [process.execPath, '-e', script4, pid4], prompt_via: 'stdin', account_pool: 'none' },
     prompt: 'x', limits: { timeoutMs: 220, stallTimeoutMs: 220, graceMs: 60 },
   });
   assert.equal(r4.ok, false);

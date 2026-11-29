@@ -589,7 +589,8 @@ test('secret-redaction scrubs tokens, webhooks, ANSI/control chars, preserves va
   const envOut = redactOutbound(`1 true abc no ${uniqueWebhook} ${uniqueDsn} ${uniqueExtra} ledger-cli`);
   assert.equal(envOut.includes('1 true abc no'), true);
   assert.equal(envOut.includes('ledger-cli'), true);
-  assert.equal(envOut.includes(uniqueWebhook), false);
+  assert.equal(envOut.includes('unique-secret-v2-m1-987654'), false);
+  assert.equal(envOut.includes('hooks.example.test'), false);
   assert.equal(envOut.includes(uniqueDsn), false);
   assert.equal(envOut.includes(uniqueExtra), false);
 

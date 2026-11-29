@@ -260,7 +260,8 @@ test('formatWorkpadComment renders required fields, scrubs secrets unconditional
   assert.match(comment, /Recommended: A/);
   assert.equal(comment.includes(SYNTHETIC_GH_TOKEN), false);
   assert.equal(comment.includes(SYNTHETIC_SLACK), false);
-  assert.equal(comment.includes(SYNTHETIC_DISCORD), false);
+  assert.equal(comment.includes('abcdefghijklmnopqrstuvwxyz123456'), false);
+  assert.equal(comment.includes('123456789012345678'), false);
   assert.equal(comment.includes('synthetic-bearer-token-999'), false);
 
   const failClosed = formatWorkpadComment({ issue: 1, stage: 'triage' }, [], { redactor: () => { throw new Error('boom'); } });
