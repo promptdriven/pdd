@@ -1203,21 +1203,22 @@ test('E63 (#3227 fix 1, real saved checks) failed checks in a no-verdict answer 
   await w.tick({ runtimeEvidence: undefined, env });
   assert.match(w.job(17, 'repair')?.input ?? '', /The latest saved pdd test check of user_stories\/place-order\.md at head [0-9a-f]{7} has 1 failed check \(steps: sam-orders-espressos-and-a-muffin\)/);
   assert.deepEqual(w.github.merges, []);
-  // 2. Case 6: the base passed in another folder of this machine; the PR writes a whole number above 2^53 as plain digits.
+  // 2. Case 6: the base passed in another folder of this machine; the PR writes a whole number above 2^4096-1 (runtime-client 1.2.2 4096-bit BigInt preflight).
   w = await coreWorld(t, { settings: { runs: 1 } });
   seed(w, harbor());
   const other = join(w.dir, 'base-clone'); w.git(w.dir, 'clone', '-q', w.remote, other);
   await pddTest(t, w, other, ['place-order']);
   w.issue(17); await w.tick();
   cwd = w.job(17, 'build').cwd;
+  const over4096Bit = (2n ** 4096n).toString();
   // The expected total, not an input (the prompt's input schema allows 1 to 20 items, and pdd refuses that locally).
-  writeIn(cwd, 'tests/place-order.json', JSON.stringify(place, null, 2).replace('"value": 900', '"value": 4250129834582680692326400') + '\n');
+  writeIn(cwd, 'tests/place-order.json', JSON.stringify(place, null, 2).replace('"value": 900', `"value": ${over4096Bit}`) + '\n');
   w.git(cwd, 'add', '.'); w.git(cwd, 'commit', '-qm', 'big quantity');
   env = await pddTest(t, w, cwd, ['place-order'], { state: 'refused', checks: [], refusals: [{ code: 'scenario-integer-out-of-range', reason: 'A whole number is outside the integer range.' }], exit: 4 });
   w.build(17, { body, write: false, add: false });
   await w.tick({ runtimeEvidence: undefined, env });
   const input = w.job(17, 'repair')?.input ?? '';
-  assert.match(input, /was refused before execution \(scenario-integer-out-of-range\)\. pdd printed the fix: Warning: tests\/place-order\.json scenario-integer-out-of-range: steps\[0\]\.checks\[0\]\.value is 4250129834582680692326400, .*write its exact Number spelling 4\.2501298345826807e\+24/, input);
+  assert.match(input, new RegExp(`was refused before execution \\(scenario-integer-out-of-range\\)\\. pdd printed the fix: Warning: tests/place-order\\.json scenario-integer-out-of-range: steps\\[0\\]\\.checks\\[0\\]\\.value is ${over4096Bit.slice(0, 60)}`), input);
   assert.match(input, /Runtime coverage went down: user_stories\/place-order\.md had a passing pdd test check at the merge base [0-9a-f]{7}, but at head [0-9a-f]{7} it has a check that was refused before execution \(scenario-integer-out-of-range\)/, input);
   assert.deepEqual(w.github.merges, []);
 });
