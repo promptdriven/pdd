@@ -259,13 +259,13 @@ const LINT_FORBIDDEN_TEST_FLAGS = [
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--affected', '--journeys', '--lf', '--cache-clear', '--fresh', '--read', '--retry', '--retry-unresolved',
   '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look',
-  '--target', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
+  '--target', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
   '--lint', '--codex', '--local', '--remote', '--target',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
   '--screen', '--drawing', '--look', '--emit-v1', '--write', '--bind-criteria',
-  '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request',
+  '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request', '--blind-build', '--builds', '--agent', '--resume',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
   '--product', '--parts', '--journey', '--stop', '--save-last', '--no-wait', '--agent',
@@ -1129,6 +1129,10 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         line(stderr, `Use pdd ${NAMES.lint} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].`);
         return 2;
       }
+      if (plan.local === 'runtime-check' && !plan.options['--blind-build'] && (plan.options['--builds'] !== undefined || plan.options['--agent'] !== undefined || plan.options['--resume'] !== undefined)) {
+        line(stderr, `Use pdd ${NAMES.test} --blind-build with --builds, --agent or --resume.`);
+        return 2;
+      }
       if (plan.local === 'runtime-check' && plan.options['--reconcile'] !== undefined) {
         if (plan.operands.length > 0 || Object.keys(plan.options).some(key => !['--reconcile', '--json'].includes(key))) {
           line(stderr, `Use pdd ${NAMES.test} --reconcile REQUEST_ID|BATCH [--json] without other options or Stories.`);
@@ -1189,6 +1193,12 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         }
       }
       try {
+        if (plan.local === 'runtime-check' && plan.options['--blind-build']) {
+          if (Object.keys(plan.options).some(key => !['--blind-build', '--builds', '--agent', '--timeout', '--resume', '--json', '--target'].includes(key)) || (plan.options['--target'] !== undefined && plan.options['--target'] !== 'code')) { line(stderr, 'pdd test --blind-build accepts only --builds, --agent, --timeout, --resume, --json, --target code and Story selections.'); return 2; }
+          if (plan.options['--resume'] !== undefined && (plan.operands.length || plan.options['--builds'] !== undefined || plan.options['--agent'] !== undefined)) { line(stderr, 'pdd test --blind-build --resume ID takes no Stories, --builds or --agent.'); return 2; }
+          const { runBlindBuild } = await import('./autopilot/blind-build.mjs');
+          return await runBlindBuild({ root: cwd, words: [...plan.operands], builds: Number(plan.options['--builds'] ?? 1), agent: plan.options['--agent'] ?? null, timeout: Number(plan.options['--timeout'] ?? 30), resume: plan.options['--resume'] ?? null, json: !!plan.options['--json'] }, { stdout, stderr, env });
+        }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'code') {
           if (Object.keys(plan.options).some(key => !['--target', '--json'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json and Story selections.'); return 2; }
           const { runCompiledTest } = await import('./compiled-test.mjs');
