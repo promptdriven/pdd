@@ -57,7 +57,7 @@ const HELPERS_PROMPT = [
   'None.',
 ].join('\n') + '\n';
 
-test('Attack 6: YAML 1.2 zero-indent frontmatter ports and base-trusted lint config refuse working-tree disable tamper', t => {
+test('Attack 6: YAML 1.2 zero-indent frontmatter ports and base-trusted lint config refuse working-tree disable tamper', async t => {
   const zeroIndentPrompt = [
     '---',
     'kind: native-only',
@@ -99,14 +99,14 @@ test('Attack 6: YAML 1.2 zero-indent frontmatter ports and base-trusted lint con
   assert.ok(diffPayload.problems.some(p => p.includes('[broken-dependency-link]')));
   assert.ok(diffPayload.warnings.some(w => w.includes('[lint-config-untrusted]')));
 
-  const proveRes = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const proveRes = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(proveRes.exitCode, EXIT_FAILED);
   assert.equal(proveRes.outcome, OUTCOME_FAILED);
   assert.ok(proveRes.receipt.lint.errors.some(e => e.includes('[broken-dependency-link]')));
   assert.ok(proveRes.receipt.notProvedReasons.some(r => r.includes('lint overrides')));
 });
 
-test('Attack 2 & Attack 1 Probe A: shadow node_modules/.bin/node fails closed, package.json scripts.test tamper -> Not proved, pdd.json/rules/lint in HARNESS_PATH, and assertionDrops/newSkips/removedTests -> Not proved', t => {
+test('Attack 2: shadow node_modules/.bin/node fails closed, package.json scripts.test tamper -> Not proved, and pdd.json/rules/lint in HARNESS_PATH', async t => {
   const nodeBin = JSON.stringify(process.execPath);
   const repo = initGitRepo(t, 'pdd-redteam-atk2-', {
     '.gitignore': 'node_modules/\n',
@@ -133,7 +133,7 @@ test('Attack 2 & Attack 1 Probe A: shadow node_modules/.bin/node fails closed, p
   assert.equal(shadowLint.ok, false);
   assert.ok(shadowLint.errors.some(e => e.code === 'diff-shadow-bin' && e.path === 'node_modules/.bin/node'));
 
-  const shadowProve = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const shadowProve = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(shadowProve.exitCode, EXIT_FAILED);
   assert.equal(shadowProve.outcome, OUTCOME_FAILED);
   assert.equal(shadowProve.receipt.test, null, 'must fail closed before executing shadowed test command');
@@ -145,7 +145,7 @@ test('Attack 2 & Attack 1 Probe A: shadow node_modules/.bin/node fails closed, p
     'package.json': JSON.stringify({ name: 'atk2', type: 'module', scripts: { test: 'true' } }),
     'src/app.mjs': 'export const add = (a, b) => a - b;\n',
   });
-  const pkgProve = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const pkgProve = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(pkgProve.exitCode, EXIT_NOT_PROVED);
   assert.equal(pkgProve.outcome, OUTCOME_NOT_PROVED);
   assert.ok(pkgProve.receipt.notProvedReasons.some(r => r.includes('package.json test scripts')));
@@ -160,7 +160,7 @@ test('Attack 2 & Attack 1 Probe A: shadow node_modules/.bin/node fails closed, p
   rmSync(join(repo, 'rules'), { recursive: true, force: true });
 });
 
-test('Attack 5: fail-closed multi-part plan/map aliases, unparseable plan/boundaries, and prove blocks unwired boundaries', t => {
+test('Attack 5: fail-closed multi-part plan/map aliases, unparseable plan/boundaries, and prove blocks unwired boundaries', async t => {
   const nodeBin = JSON.stringify(process.execPath);
   const mapBullets = [
     '# ShopFlow: map',
@@ -215,7 +215,7 @@ test('Attack 5: fail-closed multi-part plan/map aliases, unparseable plan/bounda
   });
   assert.equal(audit.unwiredBoundaries.length, 1);
 
-  const pv = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const pv = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(pv.exitCode, EXIT_NOT_PROVED);
   assert.equal(pv.outcome, OUTCOME_NOT_PROVED);
   assert.ok(pv.receipt.notProvedReasons.some(r => r.includes('[multi-part-integration-missing]')));
@@ -234,7 +234,7 @@ test('Attack 5: fail-closed multi-part plan/map aliases, unparseable plan/bounda
 });
 
 
-test('Attack 3: Story with unbound acceptance criteria in paired runtime JSON fires [story-unbound-criteria] and blocks prove on touched Story', t => {
+test('Attack 3: Story with unbound acceptance criteria in paired runtime JSON fires [story-unbound-criteria] and blocks prove on touched Story', async t => {
   const nodeBin = JSON.stringify(process.execPath);
   const repo = initGitRepo(t, 'pdd-redteam-atk3-', {
     'package.json': JSON.stringify({ name: 'atk3', type: 'module', scripts: { test: `${nodeBin} -e "process.exit(0)"` } }),
@@ -268,7 +268,7 @@ test('Attack 3: Story with unbound acceptance criteria in paired runtime JSON fi
   const lintRes = lintRepoProject({ root: repo });
   assert.ok(lintRes.findings.some(f => f.code === 'story-unbound-criteria' && f.message.includes('#3')));
 
-  const pvUnbound = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const pvUnbound = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(pvUnbound.exitCode, EXIT_NOT_PROVED);
   assert.equal(pvUnbound.outcome, OUTCOME_NOT_PROVED);
   assert.ok(pvUnbound.receipt.notProvedReasons.some(r => r.includes('[story-unbound-criteria]')));
@@ -284,7 +284,7 @@ test('Attack 3: Story with unbound acceptance criteria in paired runtime JSON fi
       ],
     }, null, 2) + '\n',
   });
-  const pvBound = runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  const pvBound = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(pvBound.exitCode, EXIT_PROVED, JSON.stringify(pvBound.receipt));
   assert.equal(pvBound.outcome, OUTCOME_PROVED);
 });

@@ -30,7 +30,6 @@ export {
 export {
   DEFAULT_SCENARIO_MAX_STEPS,
   DEFAULT_SCENARIO_MAX_WORLD_BYTES,
-  computeDefaultScenarioCallCap,
   evaluateScenarioHygiene,
   collectScenarioHygieneFindings,
 } from './core/lint/scenario-hygiene.mjs';
@@ -43,5 +42,6 @@ export {
 export {
   runDiffSpotlight,
   analyzeDiffEntries,
+  findExecutableOnlyMarkers,
   findConflictMarkers,
 } from './core/lint/test-inventory.mjs';
