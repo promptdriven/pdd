@@ -116,6 +116,10 @@ test('manifest, all 18 frozen fixtures, and all 9 bundled playbooks satisfy sche
       assert.doesNotMatch(pb.content, /Inspect repository files ONLY using `read_file`/, `${name} must support read-only shell runtimes like codex`);
       assert.match(pb.content, /read-only shell/i, `${name} must document provider-agnostic read-only shell fallback`);
     }
+    if (name === 'SOLVE.md') {
+      assert.match(pb.content, /entire PR branch relative to `origin\/<base_branch>`/i, 'SOLVE.md must instruct repair rounds to summarize the entire PR branch');
+      assert.match(pb.content, /deferred to CI/i, 'SOLVE.md must instruct describing skipped repo-wide suites as deferred to CI');
+    }
   }
 
   for (const [id, fx] of FIXTURES) {
