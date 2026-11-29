@@ -26,13 +26,14 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
    - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, and prompt authoring.
    - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`) and scenario JSON (`tests/*.json`).
    - [`skills/pdd/references/ports-and-cli.md`](../skills/pdd/references/ports-and-cli.md): ports, interfaces, CLI programs, HTTP routes, and persistence.
-   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings, app maps, and Prompt Interpreter verification.
+   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens, realistic `.ui.svg` mockups, app maps, and Prompt Interpreter previews.
+   - [`skills/pdd/references/design-craft.md`](../skills/pdd/references/design-craft.md): visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps and shared contracts.
    - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, `pdd prove`, and independent review.
    - [`skills/pdd/references/formal.md`](../skills/pdd/references/formal.md): code-bound formal verification and mutation control (loaded only for invariant-heavy work).
 3. **Author prompt space first (`feature` and prompt-level `bug`):**
    - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), skip prompt edits and proceed straight to Red→Green TDD.
-   - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive user loop (ask before creating more than 3 Stories). Expected values come from the person and Stories, never from reading code output.
+   - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive standalone user loop, sizing Story count to genuinely independent user loops. Expected values come from the person and Stories, never from reading code output.
    - For `small-change` (non-product files only with zero owned/product code touched), skip prompts and Stories.
 4. **Lint, test, and run:**
    - Run offline `pdd lint` (0 AI, 0 network) to catch structural, SVG, scenario, and diff problems immediately.

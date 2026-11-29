@@ -168,7 +168,8 @@ PDD exposes one skill: [`pdd`](../skills/pdd/SKILL.md), with co-located referenc
 | [`references/stories.md`](../skills/pdd/references/stories.md) | How to write Stories (`user_stories/*.md`) and scenario test files (`tests/*.json`) |
 | [`references/product.md`](../skills/pdd/references/product.md) | How to plan multi-part products with shared contracts |
 | [`references/ports-and-cli.md`](../skills/pdd/references/ports-and-cli.md) | Ports, interfaces, CLI programs, HTTP routes, and persistence |
-| [`references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md) | Screens, HTML rendering, app maps, and interactive Prompt Interpreter runs |
+| [`references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md) | Screens, HTML rendering, realistic `.ui.svg` mockups, app maps, and Prompt Interpreter previews |
+| [`references/design-craft.md`](../skills/pdd/references/design-craft.md) | Visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states |
 | [`references/verification.md`](../skills/pdd/references/verification.md) | Real-path verification, `pdd.json` `verify.paths` Feature Map, `pdd prove`, and Deliberate-Break Probe |
 | [`references/formal.md`](../skills/pdd/references/formal.md) | Code-bound formal verification (3-tier stack, Z3 isolation, mutation control; loaded only for invariant-heavy work) |
 
