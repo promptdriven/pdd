@@ -66,7 +66,7 @@ Record `checklist_reasons` mapping each selected checklist to the triggering rul
 
 ## Dependencies
 
-- [Repo hygiene and extensible project lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `extractDeclaredPorts`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`, `resolveDefaultBaseRef`.
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`, `resolveDefaultBaseRef`.
 - [Story quality lint](story-lint.prompt.md): `isLintableStoryPath`.
 - [Agent adapters](agent-adapters.prompt.md): `runStepAgentProcess`.
 - [Secret redaction](secret-redaction.prompt.md): `knownSecretValues`, `redactSecrets`.

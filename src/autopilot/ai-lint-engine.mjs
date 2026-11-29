@@ -34,7 +34,7 @@ import {
   isNativeOnlyPrompt,
   scanMarkdownLinesAndFences,
 } from '../core/lint/prompt-metadata.mjs';
-import { compileGlobMatcher } from '../core/lint/regex-safety.mjs';
+import { compileGlobMatcher } from '../shared/glob-match.mjs';
 import { runStepAgentProcess } from './step-runner.mjs';
 
 export const AI_LINT_MODES = Object.freeze(['adaptive', 'single', 'single-verify']);
