@@ -30,7 +30,7 @@
       "title": "CSV export breaks on quotes",
       "body": "Invoices with quotes in the memo break Excel. Fix please.",
       "author": "maya-maint",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": []
   },

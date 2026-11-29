@@ -13,7 +13,7 @@ import {
   executeSuite,
   formatSignalDiagnostic,
   groupAlive,
-} from './autopilot/suite-executor.mjs';
+} from './shared/suite-executor.mjs';
 import { RECORDER_ENTRY_PATH } from './test-suite-recorder.mjs';
 export { collectSignalDiagnostics, executeSuite };
 
@@ -298,7 +298,7 @@ export function suiteStatusWords(suite) {
     : 'full test suite finished';
 }
 export async function runTestSuite({ cwd, command, timeout = 30, env = process.env }, ports = {}) {
-  // A timeout of 0 is no time limit: the caller watches the run (the Autopilot core does).
+  // A timeout of 0 is no time limit: the caller watches the run itself.
   if (typeof command !== 'string' || !command.trim() || !Number.isInteger(timeout) || timeout < 0 || timeout > 120)
     return { exitCode: 2, message: 'Supply a suite command and a timeout of 1 to 120 minutes, or 0 for no time limit.' };
   rememberSecrets(...knownSecretValues(env));

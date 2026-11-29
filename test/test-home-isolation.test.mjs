@@ -180,7 +180,7 @@ test('home cleanup also runs after a failed native test', t => {
 // Exercise the same native fixture entrypoints on the old checkout for the
 // control. Expected caller bytes come from the isolation contract, not pdd output.
 for (const [file, pattern] of [
-  ['metrics-command.test.mjs', '^CLI'],
+  ['cli.test.mjs', '^ALPHA1'],
   ['skills.test.mjs', '^SKILLS1'],
   ['core/prove.test.mjs', 'detectVerifyCommand'],
 ]) test(`focused ${file} leaves caller state and config unchanged`, t => {
@@ -237,9 +237,8 @@ for (const caught of [false, true]) test(`OS account-home lookup is blocked even
     import ${JSON.stringify(bootstrap)};
     import { userInfo } from 'node:os';
     import { writeFileSync } from 'node:fs';
-    import { alertStatusLine } from ${JSON.stringify(pathToFileURL(join(root, 'src/autopilot-alerts.mjs')).href)};
     writeFileSync(${JSON.stringify(record)}, process.env.HOME);
-    ${caught ? "alertStatusLine({ repo: 'example/fixture', env: {} });" : 'userInfo();'}
+    ${caught ? 'try { userInfo(); } catch {}' : 'userInfo();'}
   `;
   const result = child(['--input-type=module', '-e', script], f.env);
   assert.equal(result.status, 1);

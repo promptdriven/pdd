@@ -32,7 +32,7 @@
         "title": "Define base currency parser schema for ISO-4217 codes",
         "body": "Update prompts/currency.prompt.md and src/currency.mjs to validate 3-letter ISO-4217 codes and expose currency metadata.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -40,7 +40,7 @@
         "title": "Add EUR and GBP formatting using currency metadata",
         "body": "Build on the ISO-4217 schema from #10 to format EUR and GBP totals in src/currency.mjs.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": [10]
       },
       {
@@ -48,7 +48,7 @@
         "title": "Export multi-currency CSV totals using EUR/GBP formatter",
         "body": "Update src/export-csv.mjs to emit formatted EUR/GBP currency columns produced by #11.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -56,7 +56,7 @@
         "title": "Fix typo in README.md usage example",
         "body": "Fix 'ldeger' typo in README.md.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       }
     ]

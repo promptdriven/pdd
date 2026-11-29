@@ -34,7 +34,7 @@
         "title": "Fix ISO timezone offset parsing in src/dates.mjs",
         "body": "parseIsoDate rejects explicit +00:00 offsets.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -42,7 +42,7 @@
         "title": "Add --quiet option description to src/cli-help.mjs",
         "body": "Include --quiet flag in renderHelp() output.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -50,7 +50,7 @@
         "title": "Escape pipe characters in src/format-md.mjs cells",
         "body": "Escape '|' as '\\|' in formatCell().",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       }
     ]

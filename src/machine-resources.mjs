@@ -34,7 +34,7 @@ export async function readMachineResources({ cwd } = {}, ports = {}) {
     const row = await (ports.statfs ?? statfsSync)(cwd);
     return { available: Number(row.bavail) * Number(row.bsize), total: Number(row.blocks) * Number(row.bsize) };
   }));
-  // The machine guard's facts (#3231): the macOS memory pressure level and the cgroup v2 limits.
+  // Pressure and cgroup v2 limits (#3231).
   const none = { cpus: null, memoryMax: null, memoryFree: null };
   const guard = ports.includeGuard ? {
     level: (ports.platform ?? process.platform) === 'darwin' ? await observe(() => macPressure(ports)) : null,
@@ -45,28 +45,6 @@ export async function readMachineResources({ cwd } = {}, ports = {}) {
     ...(guard ? { cgroup: guard.cgroup } : {}) };
 }
 const run = (ports, name, file, args) => String((ports[name] ?? (() => spawnSync(file, args, { encoding: 'utf8', timeout: 2000 }).stdout))() ?? '');
-// The CPU and memory that all Autopilot jobs on this machine use now (#3231, every repository): each job wrapper
-// (agent-job.mjs --wrapper) and its process tree, from one process table read. rss in bytes, cores = %CPU / 100.
-export function readAutopilotUse(ports = {}) {
-  const env = { ...(ports.env ?? process.env), LC_ALL: 'C', LANG: 'C', LC_NUMERIC: 'C' };
-  const table = (ports.spawnSync ?? spawnSync)('ps', ['-A', '-ww', '-o', 'pid=,ppid=,rss=,pcpu=,command='], { encoding: 'utf8', timeout: 5000, env });
-  if (table.status !== 0) return null;
-  const output = String(table.stdout ?? '');
-  const rows = output.split('\n').map(line => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.*)$/.exec(line)).filter(Boolean)
-    .map(([, pid, ppid, rss, cpu, command]) => ({ pid: Number(pid), ppid: Number(ppid), rss: Number(rss) * 1024, cpu: Number(cpu) / 100, command }));
-  if (!rows.length) return null;
-  const children = new Map();
-  for (const row of rows) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row]);
-  const wrappers = rows.filter(row => /agent-job\.mjs\s+--wrapper\s/.test(row.command)), seen = new Set();
-  let rss = 0, cores = 0;
-  for (const queue = [...wrappers]; queue.length && seen.size < 20000;) {
-    const row = queue.shift();
-    if (seen.has(row.pid)) continue;
-    seen.add(row.pid); rss += row.rss; cores += row.cpu;
-    queue.push(...(children.get(row.pid) ?? []));
-  }
-  return { processes: seen.size, wrappers: wrappers.length, rss, cores: Math.round(cores * 100) / 100 };
-}
 function macPressure(ports) {
   const text = (ports.sysctl ? String(ports.sysctl('kern.memorystatus_vm_pressure_level') ?? '') : run(ports, 'sysctl', 'sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'])).trim();
   return /^\d+$/.test(text) ? Number(text) : null;
@@ -82,8 +60,7 @@ async function cgroupLimits(read) {
     const dir = join('/sys/fs/cgroup', ...parts.slice(0, depth)), text = async name => { try { return String(await read(join(dir, name))).trim(); } catch { return null; } };
     const [quota, period] = (await text('cpu.max') ?? 'max').split(/\s+/);
     if (quota !== 'max' && Number(quota) > 0 && Number(period) > 0) cpus = Math.min(cpus ?? Infinity, Number(quota) / Number(period));
-    const ownTimer = depth === parts.length && /^pdd-autopilot-.+\.service$/.test(parts.at(-1) ?? '');
-    const limits = [await text('memory.max'), ...(ownTimer ? [] : [await text('memory.high')])].filter(v => v && v !== 'max').map(Number).filter(v => Number.isFinite(v) && v >= 0);
+    const limits = [await text('memory.max'), await text('memory.high')].filter(v => v && v !== 'max').map(Number).filter(v => Number.isFinite(v) && v >= 0);
     const used = Number(await text('memory.current'));
     if (limits.length) memoryMax = Math.min(memoryMax ?? Infinity, ...limits);
     if (limits.length && Number.isFinite(used)) memoryFree = Math.min(memoryFree ?? Infinity, Math.max(0, Math.min(...limits) - used));

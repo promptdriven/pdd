@@ -31,7 +31,7 @@
         "title": "Fix rounding overflow in reconcileEntries()",
         "body": "Small bug fix (~12 LOC) in src/ledger.mjs: reconcileEntries() loses precision on fractional cents above 1e12.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -39,7 +39,7 @@
         "title": "Add multi-currency split-ledger posting and audit log",
         "body": "Major feature (~180 LOC): add 4 functions in src/ledger.mjs, a user Story, FX conversion splits, and structured audit trail output.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       }
     ]

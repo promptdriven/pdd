@@ -9,8 +9,6 @@ import { isTestOwnedPath } from '../src/file-owner.mjs';
 import { analyzeChangedMap } from '../src/core/changed-map.mjs';
 import { isProductionSurfaceFile, matchVerifyPaths, parseVerifyConfig } from '../src/core/verify-paths.mjs';
 import { runProve } from '../src/core/prove.mjs';
-import { NON_PRODUCTION_DIR_RE, classifyProductionPathSurfaces } from '../src/autopilot/validator/surfaces.mjs';
-import { lintChangedTestPrivateImports } from '../src/autopilot/validator/test-probes.mjs';
 import {
   COLOCATED_TEST_PATH_RE,
   TEST_FILE_PATH_RE,
@@ -32,11 +30,7 @@ test('#3631 all 6 reopen rows: tests_py/, trusted-base pytest testpaths, narrow 
   // Row 3: prove COLOCATED_TEST_PATH_RE includes tests_py/.
   assert.equal(COLOCATED_TEST_PATH_RE.test('tests_py/pdd_harness.py'), true);
 
-  // Row 4: validator surfaces NON_PRODUCTION_DIR_RE includes tests_py/.
-  assert.equal(NON_PRODUCTION_DIR_RE.test('tests_py/pdd_harness.py'), true);
-  assert.deepEqual(classifyProductionPathSurfaces('tests_py/pdd_harness.py'), []);
-
-  // Row 5: test-probes BACKSIDE_TEST_FILE_RE (TEST_FILE_PATH_RE) includes tests_py/.
+  // Row 5: TEST_FILE_PATH_RE includes tests_py/.
   assert.equal(TEST_FILE_PATH_RE.test('tests_py/pdd_harness.py'), true);
   assert.equal(TEST_FILE_PATH_RE.test('tests_py/test_wave1.py'), true);
 
@@ -114,16 +108,6 @@ test('#3631 all 6 reopen rows: tests_py/, trusted-base pytest testpaths, narrow 
   assert.deepEqual(readPytestTestpaths(repo), ['tests_py', 'py_suite', 'custom_a', 'custom_b']);
   assert.deepEqual(readPytestTestpaths(repo, { gitRef: baseSha }), ['tests_py', 'py_suite', 'custom_a', 'custom_b']);
 
-  // Row 6 live check on files:
-  const okFindings = lintChangedTestPrivateImports({
-    root: repo,
-    files: ['tests_py/test_ok.py', 'tests_py/common.py', 'tests_py/pdd_harness.py'],
-    changedFiles: ['tests_py/test_ok.py'],
-  }).findings;
-  assert.deepEqual(okFindings, [], 'tests_py helper & sibling imports must emit 0 [test-private-import] warnings');
-  const badFindings = lintChangedTestPrivateImports({ root: repo, files: ['tests_py/test_bad.py'], changedFiles: ['tests_py/test_bad.py'] }).findings;
-  assert.equal(badFindings.length, 3, 'all 3 production private imports (incl. helpers/auth_harness) must stay flagged');
-
   // Edit tests_py/pdd_harness.py, custom py_suite/helper.py, and dev-only [tool.ruff] section of pyproject.toml:
   writeFileSync(join(repo, 'tests_py/pdd_harness.py'), 'def _helper():\n    return 2\n');
   writeFileSync(join(repo, 'py_suite/helper.py'), 'X = 2\n');
@@ -142,18 +126,6 @@ test('#3631 all 6 reopen rows: tests_py/, trusted-base pytest testpaths, narrow 
   writeFileSync(join(repo, 'pyproject.toml'), basePyproject.replace('["tests_py"]', '["tests_py", "equity_ledger"]'));
   const mBypass = matchVerifyPaths(cfg, ['equity_ledger/trust/service.py', 'pyproject.toml'], { root: repo, baseSha });
   assert.deepEqual(mBypass.changedSurfaces, ['equity_ledger/trust/service.py', 'pyproject.toml'], 'untrusted working-tree testpaths MUST NOT hide production files');
-
-  // BREAK-IT F2: split base/head config in lintChangedTestPrivateImports MUST read testpaths from trusted config dir, NOT untrusted head root!
-  const trustedBaseDir = mkdtempSync(join(tmpdir(), 'pdd-3631-base-'));
-  t.after(() => rmSync(trustedBaseDir, { recursive: true, force: true }));
-  writeFileSync(join(trustedBaseDir, 'pyproject.toml'), basePyproject);
-  const splitFindings = lintChangedTestPrivateImports({
-    root: repo,
-    files: ['tests_py/test_bad.py'],
-    changedFiles: ['tests_py/test_bad.py'],
-    config: trustedBaseDir,
-  }).findings;
-  assert.equal(splitFindings.length, 3, 'untrusted head pyproject.toml testpaths MUST NOT silence [test-private-import] when trusted config root is provided');
 
   // BREAK-IT F3: untrusted [tool.pytest.ini_options] addopts edit MUST be blocked by runProve even when verify.test invokes pytest!
   writeFileSync(join(repo, 'pyproject.toml'), `${basePyproject.replace('["tests_py"]', '["tests_py", "py_suite"]')}addopts = ["-k", "test_smoke"]\n`);

@@ -8,13 +8,8 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const EXCLUDED_TEST_FILES = Object.freeze([]);
 
 // Timing-sensitive / signal-driven tests isolated into the sequential (`--test-concurrency=1`)
-// CI step (Area 4 audit: #3473 SIGTERM queue wait, late detached helper /tmp worktree,
-// STOPS-0129 hung-command watch, producer-default-reader-product; screen-door-readiness is
-// already sequential via BROWSER_TEST_RE, and CHAT2755 was removed in PR #3674).
+// CI step (screen-door-readiness is already sequential via BROWSER_TEST_RE).
 export const SERIAL_TEST_FILES = Object.freeze([
-  'test/agent-job.test.mjs',
-  'test/autopilot-gates-sigterm-repo-skip.test.mjs',
-  'test/autopilot-portability-wakeup-stamps.test.mjs',
   'test/product-saved-checks.test.mjs',
 ]);
 

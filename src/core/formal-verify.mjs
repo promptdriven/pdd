@@ -1031,8 +1031,7 @@ export function verifyFormalMutationControl(
 }
 
 /**
- * Shared Layer-1 code-bound formal verification orchestrator consumed by BOTH `pdd prove`
- * and Autopilot `collectLiveEvidenceContract`.
+ * Shared Layer-1 code-bound formal verification orchestrator consumed by `pdd prove`.
  */
 export function runFormalVerification(
   {

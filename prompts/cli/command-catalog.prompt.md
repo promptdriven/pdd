@@ -55,26 +55,25 @@ Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.m
 
 ## Autopilot routes
 
-Catalog `autopilot.doctor`, `autopilot.start` (with `--runs`, `--checks`, hidden `--engine` accepting `core|full|vnext`, `--label`, `--issues`, `--issue`, `--mode`, `--report`, `--decisions`, `--intake`, `--share`, `--agent`, hidden `--pool`, `--auto-update`, hidden `--once`, hidden `--provider`, hidden `--json`), `autopilot.suite` (`--command`, `--timeout` `0..120`), `autopilot.status` (`--all`, `--json`, hidden `--engine`), `autopilot.logs` (`issue`, `--issue`, `--follow`, `-f`, `--lines` `1..5000`, `--json`), `autopilot.stop` (hidden `--engine`, hidden `--json`), `autopilot.observe`, `autopilot.auto`, `autopilot.off`, `autopilot.trust`, `autopilot.untrust`, `autopilot.add`, `autopilot.release`, `autopilot.intake`, `autopilot.graph`, `autopilot.report`, `autopilot.regressions`, `autopilot.investigate` (including hidden `--engine`), `autopilot.alerts`, `autopilot.alert`, `autopilot.check-base`, `autopilot.tick` (`--issue`, `--provider`, `--mode`, `--dry-run`, `--json`), `autopilot.cluster` (`--apply`, `--provider`, `--limit` `1..200`, `--json`), and `autopilot.eject` (operand `playbook`, `--force`, `--json`). [Autopilot launcher](autopilot-launcher.prompt.md), [Autopilot alerts](autopilot-alerts.prompt.md), and [Autopilot v2 CLI and ledger](../autopilot-v2/cli-and-ledger.prompt.md) own execution.
+Catalog exactly 7 Autopilot routes, all executed by [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md):
 
-## Regression scan
+- `autopilot.start` (`autopilot start`, local `autopilot-start`): options `--mode` (`observe|auto`), `--provider` (text), `--once` (flag), `--json` (flag). Form: `pdd autopilot start [--mode observe|auto] [--provider NAME] [--once] [--json]`.
+- `autopilot.stop` (`autopilot stop`, local `autopilot-stop`): options `--clear-breaker` (flag), `--json` (flag). Form: `pdd autopilot stop [--clear-breaker] [--json]`.
+- `autopilot.status` (`autopilot status`, local `autopilot-status`): option `--json` (flag). Form: `pdd autopilot status [--json]`.
+- `autopilot.tick` (`autopilot tick`, local `autopilot-tick`): options `--issue` (text), `--mode` (`observe|auto`), `--provider` (text), `--dry-run` (flag), `--json` (flag). Form: `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--dry-run] [--json]`.
+- `autopilot.cluster` (`autopilot cluster`, local `autopilot-cluster`): options `--apply` (flag), `--provider` (text), `--limit` (`integer` `1..200`), `--json` (flag). Form: `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]`.
+- `autopilot.investigate` (`autopilot investigate`, local `autopilot-investigate`): options `--provider` (text), `--json` (flag). Form: `pdd autopilot investigate [--provider NAME] [--json]`.
+- `autopilot.eject` (`autopilot eject`, local `autopilot-eject`): operand `playbook` (text), options `--force` (flag), `--json` (flag). Form: `pdd autopilot eject PLAYBOOK [--force] [--json]`.
 
-Register `autopilot.regressions`, prefix `autopilot regressions`, local `autopilot-regressions`, no operands, Boolean `--json` and text `--file`. Form: `pdd autopilot regressions [--json] [--file PATH]`. Description: Read core merge history and GitHub regression evidence; optionally save a local report, without GitHub writes or reverts.
+## Shell, help, and version routes
 
-## Daily investigation
-
-Register `autopilot.investigate`, prefix `autopilot investigate`, local `autopilot-investigate`, no operands, text `--date`, Boolean `--json`, Boolean `--write-issues`, and integer `--max-issues` (`1..20`). Form: `pdd autopilot investigate [--date YYYY-MM-DD] [--json] [--write-issues] [--max-issues N]`. Description: Run the deterministic 4-bucket Autopilot incident investigator against local history, post-merge regressions, flakes, and report drafts (read-only by default; pass --write-issues to auto-file deduplicated strong-evidence GitHub issues up to --max-issues N).
-
-## Metrics, shell, help, and version routes
-
-- `metrics`, `metrics.stages`, `metrics.skills`, `metrics.full`, `metrics.on`, `metrics.off`
 - `completion` (`completion bash|zsh`)
 - `help` (`pdd`, `pdd --help`, `pdd -h`, `pdd help`, `pdd help prompting`, topic `prompting`)
 - `version` (`--version`, quiet `-V`) and `version.detailed` (`-VV`)
 
 ## Help text
 
-Export the frozen `PUBLIC_HELP_TEXT` object with `heading`, `usageLine`, `quickStartLines`, `groups`, `focusedHelpLines`, `closingLines`, `learnLines`, and `promptingLines`. Keep every rendered non-installation-path line of root help and `promptingLines` within 80 columns (`Skill:` and `Prompting guide:` print full local package paths). `usageLine` shows both direct execution (`pdd <PROMPT.md|STORY|.> [args...]`) and subcommands (`pdd <command> [options]`). Quick start highlights the 4-step workflow (`pdd setup`, `pdd init`, `/pdd`, `pdd prove`), and `Core PDD workflow` leads with `pdd <PROMPT.md|STORY|.>` on the Prompt Interpreter. Groups have zero duplicate entries across groups and zero user-facing `sim`/`simulate`/`Simulator` wording. Groups order human-first: `Core PDD workflow`, `Product & graph (pdd product --help)`, `Autopilot (pdd autopilot --help)`, `Cloud accounts (pdd accounts --help)`, and `Metrics, shell & help`.
+Export the frozen `PUBLIC_HELP_TEXT` object with `heading`, `usageLine`, `quickStartLines`, `groups`, `focusedHelpLines`, `closingLines`, `learnLines`, and `promptingLines`. Keep every rendered non-installation-path line of root help and `promptingLines` within 80 columns (`Skill:` and `Prompting guide:` print full local package paths). `usageLine` shows both direct execution (`pdd <PROMPT.md|STORY|.> [args...]`) and subcommands (`pdd <command> [options]`). Quick start highlights the 4-step workflow (`pdd setup`, `pdd init`, `/pdd`, `pdd prove`), and `Core PDD workflow` leads with `pdd <PROMPT.md|STORY|.>` on the Prompt Interpreter. Groups have zero duplicate entries across groups and zero user-facing `sim`/`simulate`/`Simulator` wording. Groups order human-first: `Core PDD workflow`, `Product & graph (pdd product --help)`, `Autopilot (pdd autopilot --help)`, `Cloud accounts (pdd accounts --help)`, and `Shell & help`.
 
 ## Learn PDD
 

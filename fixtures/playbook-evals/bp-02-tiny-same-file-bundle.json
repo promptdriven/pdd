@@ -32,7 +32,7 @@
         "title": "Fix zero-amount guard in formatMoney()",
         "body": "formatMoney(0) returns '' because of `if (!cents)` in src/money.mjs. Return '$0.00' for zero cents and update prompts/money.prompt.md.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -40,7 +40,7 @@
         "title": "Normalize -0 cents to $0.00 in formatMoney()",
         "body": "Tiny follow-up to #20 in the same formatMoney() function in src/money.mjs: ensure -0 formats as '$0.00' without a leading minus sign.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -48,7 +48,7 @@
         "title": "Clarify export command flag in docs/faq.md",
         "body": "Document --output flag in docs/faq.md.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       }
     ]

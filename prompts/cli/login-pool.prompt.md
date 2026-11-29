@@ -4,7 +4,7 @@ Own `src/login-pool.mjs` and its modular helpers under `src/accounts/`
 (`toml-codec.mjs`, `cloud-error.mjs`, `cloud-client.mjs`, `cloud-state.mjs`,
 `codex-mirror.mjs`, `codex-config.mjs`, `codex-home.mjs`, `claude-config.mjs`,
 `claude-args.mjs`, `step-overlay.mjs`, `cloud-leases.mjs`, `pool-env.mjs`,
-`runtime-session.mjs`). Export the Cloud Accounts client, isolated `0700`
+`local-pool.mjs`, `runtime-session.mjs`). Export the Cloud Accounts client, isolated `0700`
 local Codex home and `0600` lease materializers, disposable `0700` Codex step
 overlay, Stick-Until-100% and burst-`429` / `reauth_required` classifiers, and
 internal multi-harness fallback helpers:

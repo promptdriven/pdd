@@ -11,8 +11,6 @@ import {runTestSuite,readSuiteProgress,executeSuite} from '../src/test-suite-que
 import {checkMachine,withCheckLifetime} from './helpers/check-machine.mjs';
 import {calculateCheckCapacity} from '../src/test-suite-queue.mjs';
 import {checkRuntimeHealth} from '../src/runtime-seam.mjs';
-import {runAutopilotDoctor} from '../src/autopilot-doctor.mjs';
-import {doctorFixture} from './helpers/doctor-fixture.mjs';
 import {redactSecrets} from '../src/secret-redaction.mjs';
 import {loadAgentDefinitions} from '../src/agent-config.mjs';
 import {redactingLines,MAX_EVIDENCE_LINE_BYTES,MAX_VALIDATION_LOG_BYTES,MAX_VALIDATION_RECEIPT_BYTES} from '../src/validation-evidence.mjs';
@@ -500,15 +498,11 @@ test(`012 fix-ups: ${scheme} and known values reach ${channel} storage and forwa
   for(const [index,name] of ['CUSTOM_TOKEN','SERVICE_SECRET','APP_PASSWORD','SERVICE_KEY','GH_TOKEN'].entries())f.env[name]=values[index];
   // Credentials learned through real PDD read boundaries are transferred to
   // the recorder in memory, even when they have no recognizable token prefix.
-  const ghCredential='opaque-gh-read-value',agentCredential='opaque-agent-read-value';
+  const ghCredential='opaque-gh-read-value';
   const health=await checkRuntimeHealth({env:{PDD_RUNTIME_URL:'https://runtime.example.test'}},
     {gh:()=>({status:0,stdout:ghCredential}),fetch:async()=>new Response('{}',{status:200})});
   assert.equal(health.state,'healthy');
-  const doctor=doctorFixture({kind:'gemini'}),unusedCredential='opaque-unused-profile-value';
-  doctor.ports.agentDefinitions=()=>[{id:'unused',kind:'claude',command:'missing-agent',env:{UNSELECTED_API_KEY:unusedCredential}},{id:'gemini',kind:'gemini',command:'gemini',env:{}}];
-  doctor.paths.set(join(doctor.input.env.HOME,'.gemini','oauth_creds.json'),JSON.stringify({refresh_token:agentCredential}));
-  assert.equal((await runAutopilotDoctor(doctor.input,doctor.ports)).exitCode,0);
-  values.push(ghCredential,agentCredential,unusedCredential);
+  values.push(ghCredential);
   const credential=scheme==='Basic'?'c3ludGhldGljOnJldmlldzAxMg==':'synthetic-review012-bearer-credential';
   const safe='safe-recovery\n';
   const data=values.map(value=>value+'\n').join('')+scheme+'\n'+credential+'\n'+safe+

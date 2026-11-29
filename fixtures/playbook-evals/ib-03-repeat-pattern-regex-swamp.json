@@ -43,7 +43,7 @@
       "title": "503 Service Unavailable is misclassified as code failure",
       "body": "When the upstream returns HTTP 503 Service Unavailable, classifyTransportError returns 'code' and burns retry rounds.",
       "author": "maya-maint",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": [],
     "open_issues_summary": [

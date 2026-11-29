@@ -31,7 +31,7 @@
         "title": "parseAmount('$1,200.50') returns NaN on thousands comma",
         "body": "In src/currency.mjs, parseAmount strips '$' but leaves ',' causing Number('1,200.50') to return NaN.",
         "author": "maya-maint",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -39,7 +39,7 @@
         "title": "Commas in amounts fail with NaN during import",
         "body": "Importing '$1,200.50' fails with NaN because commas are not stripped in parseAmount.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       },
       {
@@ -47,7 +47,7 @@
         "title": "Fix install snippet typo in README.md",
         "body": "Fix 'npm instal' typo in README.md.",
         "author": "devon-core",
-        "labels": ["pdd:autopilot-v2"],
+        "labels": ["pdd:autopilot"],
         "existing_blocked_by": []
       }
     ]

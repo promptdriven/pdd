@@ -682,7 +682,7 @@ test('SEAM3: detector catches static, dynamic, re-export, URL, escaped and child
   const cases = [
     ['src/pdd-cli.mjs', "import { runCheck } from './runtime/runtime-client.mjs';\n"],
     ['src/pdd-cli.mjs', "export * from './runtime/index.mjs';\n"],
-    ['src/autopilot-launcher.mjs', "const m = await import('./runtime/runtime-client.mjs');\n"],
+    ['src/autopilot/cli-and-ledger.mjs', "const m = await import('../runtime/runtime-client.mjs');\n"],
     ['src/workflow-replay.mjs', "const u = new URL('./runtime/runtime-preflight.mjs', import.meta.url);\n"],
     ['src/workflow-replay.mjs', "const script = `import {captureSource} from ${JSON.stringify(new URL('./runtime/runtime-preflight.mjs', import.meta.url).href)};`;\n"],
     ['src/pdd-cli.mjs', "execFileSync(process.execPath, ['--input-type=module', '-e', \"import {runCheck} from './runtime/runtime-client.mjs';\"], {cwd: new URL('.', import.meta.url)});\n"],
@@ -701,7 +701,7 @@ test('SEAM3: detector catches static, dynamic, re-export, URL, escaped and child
     ['src/pdd-cli.mjs', "execFileSync(process.execPath, ['--input-type=module', '-e', \"import(pathToFileURL(join(import.meta.dirname, 'runtime', 'runtime-client.mjs')).href);\"]);\n"],
     ['bin/pdd.mjs', "import '../src/runtime/index.mjs';\n"],
     ['bin/pdd.mjs', "import(pathToFileURL(join(import.meta.dirname, '..', 'src', 'runtime', 'index.mjs')).href);\n"],
-    ['scripts/autopilot-smoke.mjs', "const p = 'src/runtime/runtime-client.mjs';\n"],
+    ['scripts/list-tests.mjs', "const p = 'src/runtime/runtime-client.mjs';\n"],
     ['scripts/vm-suite.sh', "node src/runtime/runtime-client.mjs\n"],
     ['src/pdd-cli.mjs', "import { runCheck } from '@promptdriven/runtime-client';\n"],
     ['src/pdd-cli.mjs', "const m = await import('@promptdriven/runtime-client/runtime-client.mjs');\n"],
@@ -901,7 +901,7 @@ registerHooks({
         rel === 'src/runtime-exit.mjs' ||
         rel === 'src/prompt-tests-words.mjs'
       ) continue;
-      if (rel === 'src/runtime/agent-ask.mjs') rel = 'src/agent-adapters.mjs';
+      if (rel === 'src/runtime/agent-ask.mjs') rel = 'src/shared/agent-process.mjs';
       if (rel.startsWith('src/runtime/')) rel = `src/${rel.slice('src/runtime/'.length)}`;
       out.add(rel);
     }
@@ -932,17 +932,11 @@ registerHooks({
   // Every route local in PUBLIC_COMMAND_ROUTES must map to a probed switch arm.
   const coveredLocals = new Set([
     'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'project-files', 'file-owner', 'update-sync',
-    'runtime-check', 'runtime-try', 'contracts', 'contracts-sync', 'runtime-jobs', 'mcp', 'metrics',
+    'runtime-check', 'runtime-try', 'contracts', 'contracts-sync', 'runtime-jobs', 'mcp',
     'issue-dependency-graph',
     'product-status', 'product-next', 'product-start',
-    'workflow-list', 'workflow-status', 'workflow-run', 'workflow-done', 'workflow-publish', 'workflow-ask', 'workflow-request-uptake',
-    'workflow-approve', 'workflow-resend', 'workflow-card', 'workflow-changes', 'workflow-open', 'workflow-view',
-    'workflow-cost', 'workflow-prove', 'workflow-suite', 'workflow-evidence', 'workflow-evidence-associate',
-    'workflow-park', 'workflow-yield', 'workflow-cancel', 'workflow-tidy',
-    'autopilot-status', 'autopilot-logs', 'autopilot-doctor', 'autopilot-regressions', 'autopilot-investigate', 'autopilot-alerts', 'autopilot-alert',
-    'autopilot-start', 'autopilot-suite', 'autopilot-stop', 'autopilot-add', 'autopilot-release', 'autopilot-report',
-    'autopilot-intake', 'autopilot-check-base', 'autopilot-tick', 'autopilot-cluster', 'autopilot-eject',
-    'autopilot.off', 'autopilot.observe', 'autopilot.auto', 'autopilot-trust', 'autopilot-untrust', 'accounts', 'upgrade', 'doctor',
+    'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
+    'accounts', 'upgrade', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
     assert.ok(coveredLocals.has(route.local), `PUBLIC_COMMAND_ROUTES local ${route.local} (${route.id}) must be covered in SEAM5`);
@@ -971,49 +965,40 @@ registerHooks({
     ['cli:contracts-sync', [bin, 'contracts', 'sync'], repo],
     ['cli:jobs', [bin, 'jobs'], repo],
     ['cli:mcp', [bin, 'mcp'], repo],
-    ['cli:metrics', [bin, 'metrics', '--json'], repo],
     ['cli:graph', [bin, 'graph', '--issue', '1'], nonGit],
     ['cli:product-status', [bin, 'product', 'status'], repo],
     ['cli:product-next', [bin, 'product', 'next'], repo],
     ['cli:product-start', [bin, 'product', 'start', 'r1', '--no-run'], repo],
+    ['cli:autopilot-start', [bin, 'autopilot', 'start', '--mode', 'bad'], nonGit],
+    ['cli:autopilot-stop', [bin, 'autopilot', 'stop'], nonGit],
     ['cli:autopilot-status', [bin, 'autopilot', 'status'], nonGit],
-    ['cli:autopilot-logs', [bin, 'autopilot', 'logs'], nonGit],
-    ['cli:autopilot-doctor', [bin, 'autopilot', 'doctor'], repo],
-    ['cli:autopilot-regressions', [bin, 'autopilot', 'regressions'], nonGit],
     ['cli:autopilot-investigate', [bin, 'autopilot', 'investigate'], nonGit],
-    ['cli:autopilot-alerts', [bin, 'autopilot', 'alerts', 'clear'], nonGit],
-    ['cli:autopilot-off', [bin, 'autopilot', 'off'], nonGit],
     ['cli:autopilot-tick', [bin, 'autopilot', 'tick', '--mode', 'bad', '--json'], nonGit],
     ['cli:autopilot-cluster', [bin, 'autopilot', 'cluster', '--json'], nonGit],
     ['cli:autopilot-eject', [bin, 'autopilot', 'eject', 'UNKNOWN.md', '--json'], nonGit],
     ['child:try-doors-launcher', ['--input-type=commonjs', '-e', launcherScript, '--', pathToFileURL(join(root, 'src/try-doors.mjs')).href, join(scratch, 'missing.door.json')], nonGit],
-    ['child:scripts/autopilot-smoke.mjs', [join(root, 'scripts/autopilot-smoke.mjs')], nonGit],
-    ['tick:autopilot-launcher', [join(root, 'src/autopilot-launcher.mjs'), join(scratch, 'missing-state.json')], nonGit],
     ['lib:svg-layout.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/svg-layout.mjs')).href)})`], nonGit],
     ['lib:file-owner.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/file-owner.mjs')).href)})`], nonGit],
     ['lib:update-sync.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/update-sync.mjs')).href)})`], nonGit],
-    ['lib:agent-adapters.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/agent-adapters.mjs')).href)})`], nonGit],
+    ['lib:shared/agent-process.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/shared/agent-process.mjs')).href)})`], nonGit],
     ['lib:product.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/product.mjs')).href)})`], nonGit],
-    ['lib:autopilot-doctor.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/autopilot-doctor.mjs')).href)})`], nonGit],
   ];
 
   const ACYCLIC_ENTRIES = new Set([
     'cli:--help', 'cli:doctor', 'cli:owner', 'cli:update', 'cli:files', 'cli:vector-export',
     'lib:svg-layout.mjs',
-    'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:agent-adapters.mjs',
+    'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
   ]);
-  const ZERO_SRC_ENTRIES = new Set([
-    'child:scripts/autopilot-smoke.mjs',
-  ]);
+  const ZERO_SRC_ENTRIES = new Set();
   const LIGHT_ENTRIES = new Set([
     'cli:--help', 'cli:help-topic', 'cli:--version', 'cli:completion', 'cli:doctor',
     'cli:files', 'cli:owner', 'cli:update', 'cli:vector-export',
     'cli:jobs', 'cli:contracts', 'cli:contracts-sync', 'cli:direct-try', 'cli:mcp',
     'child:try-doors-launcher',
-    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:agent-adapters.mjs',
+    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
   ]);
   const HEAVY_ORCHESTRATORS = new Set([
-    'src/autopilot-core.mjs',
+    'src/autopilot/cli-and-ledger.mjs',
     'src/product.mjs',
   ]);
   for (let i = 0; i < probes.length; i += 8) {
@@ -2136,7 +2121,7 @@ test('SEAM13b (#3537): seam.runTry binds compatibility promptPath/askApproval st
   assert.match(overridePorts.stdout.text, /custom override declined prompts\/place_order\.prompt\.md/);
 });
 
-test('SEAM14 (Should-fix 1 & 5): single shared defaultLineReader in src/runtime and base load order for agent-adapters in Try', async t => {
+test('SEAM14 (Should-fix 1 & 5): single shared defaultLineReader in src/runtime and base load order for shared/agent-process in Try', async t => {
   const { spawnSync } = await import('node:child_process');
   const { pathToFileURL } = await import('node:url');
   const { Readable } = await import('node:stream');

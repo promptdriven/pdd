@@ -228,7 +228,7 @@ export async function productStart({ cwd, run, noRun = false, agent = 'codex', t
     const handoffLines = [
       warning,
       `Issue #${issue.number} ready for ${run}${meta ? ` (${meta})` : ''}.`,
-      `Next: open your coding agent and run /pdd for issue #${issue.number} (or queue it with pdd autopilot start --issue ${issue.number}).`,
+      `Next: open your coding agent and run /pdd for issue #${issue.number} (or queue it with pdd autopilot tick --issue ${issue.number}).`,
     ].filter(Boolean).join('\n');
     return { exitCode: 0, message: handoffLines, issue: issue.number, created, started: false, handoff: '/pdd' };
   } catch (error) {

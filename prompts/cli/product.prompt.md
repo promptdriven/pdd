@@ -49,7 +49,7 @@ Resolve repository identity from `git remote get-url origin` (via Layer-0 `src/s
 - After persisting the issue binding (or reopening a closed-unbuilt issue):
   - `--noRun` returns `{ exitCode: 0, issue, created, started: false }`.
   - If an explicit `startRun` callback was injected via `ports`, invoke it once with `{ name: 'feature', issue, agent, cwd, ... }`.
-  - Otherwise (default workflow-free mode), return `{ exitCode: 0, issue, created, started: false, handoff: '/pdd' }` with a concise message showing wave, base branch/SHA, and `/pdd` / `pdd autopilot start --issue N` next step.
+  - Otherwise (default workflow-free mode), return `{ exitCode: 0, issue, created, started: false, handoff: '/pdd' }` with a concise message showing wave, base branch/SHA, and `/pdd` / `pdd autopilot tick --issue N` next step.
 - `runProduct` prints waves (`Wave 1: ...`), ready runs, waiting needs, status tables, optional `Base: <branch> (<sha7>)`, local comparison base hints, and all warnings; `--json` emits structured JSON for `status`.
 
 ## Dependencies

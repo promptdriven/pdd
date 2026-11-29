@@ -12,9 +12,9 @@ import {
   topologicalWaves,
   validateDependencyChange,
   wouldCreateCycle,
-} from '../src/autopilot/graph/dag.mjs';
-import { readIssueGraph, refreshIssueGraph, runIssueGraph } from '../src/autopilot/graph/cli.mjs';
-import { renderIssueGraph } from '../src/autopilot/graph/view.mjs';
+} from '../src/core/graph/dag.mjs';
+import { readIssueGraph, refreshIssueGraph, runIssueGraph } from '../src/core/graph/cli.mjs';
+import { renderIssueGraph } from '../src/core/graph/view.mjs';
 import * as legacyGraphFacade from '../src/issue-dependency-graph.mjs';
 import * as legacyViewFacade from '../src/issue-dependency-graph-view.mjs';
 import * as legacyDagFacade from '../src/issue-dependencies.mjs';
@@ -43,8 +43,8 @@ function makeSnapshot(overrides = {}) {
   };
 }
 
-test('src/autopilot/graph modules contain zero legacy workflow imports and keep compat facades', () => {
-  for (const rel of ['../src/autopilot/graph/dag.mjs', '../src/autopilot/graph/cli.mjs', '../src/autopilot/graph/view.mjs']) {
+test('src/core/graph modules contain zero legacy workflow imports and keep compat facades', () => {
+  for (const rel of ['../src/core/graph/dag.mjs', '../src/core/graph/cli.mjs', '../src/core/graph/view.mjs']) {
     const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
     assert.doesNotMatch(src, /workflow-/, `${rel} must not import legacy workflow modules`);
   }

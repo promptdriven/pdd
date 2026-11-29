@@ -1,6 +1,6 @@
 # Blind build
 
-Own `src/autopilot/blind-build.mjs`. `pdd test --blind-build` asks whether a prompt alone is enough to build its module. Fresh agents get only the prompt and its declared dependencies, never the approved cases, the existing code or any chat. pdd then runs the Story cases on what they built, and with two builds it compares the builds on the same inputs. The result shows where the prompt allows more than one reading, so a person can decide and write it down.
+Own `src/core/blind-build.mjs`. `pdd test --blind-build` asks whether a prompt alone is enough to build its module. Fresh agents get only the prompt and its declared dependencies, never the approved cases, the existing code or any chat. pdd then runs the Story cases on what they built, and with two builds it compares the builds on the same inputs. The result shows where the prompt allows more than one reading, so a person can decide and write it down.
 
 ## Domain decisions
 
@@ -96,5 +96,5 @@ With one build: `Blind build: 12/12 cases · 1 build · 5 decisions`. With 2 bui
 
 - [Compiled Story checker](compiled-test.prompt.md): Story selection, CLI step rules, `implementationRoot` and the CLI input runner.
 - [Runtime seam](runtime-seam.prompt.md#public-contract): `captureSource` selects the prompt packet; `checkInput` admits inputs.
-- [Headless agent jobs](agent-job.prompt.md#public-contract): `agentCommand` and `jobEnvironment`.
+- [Own-agent adapters](agent-adapters.prompt.md): `agentCommand` and `jobEnvironment` (from `src/shared/agent-process.mjs`).
 - [Agent definitions](agent-config.prompt.md): `loadAgentDefinitions`.

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { proseSha256 } from '../src/runtime-seam.mjs';
-import { runBlindBuild, nativeRunAgent } from '../src/autopilot/blind-build.mjs';
+import { runBlindBuild, nativeRunAgent } from '../src/core/blind-build.mjs';
 
 const bin = join(process.cwd(), 'bin/pdd.mjs');
 const roots = [];
