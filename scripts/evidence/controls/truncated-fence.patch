@@ -1,0 +1,12 @@
+diff --git a/prompts/worker.prompt.md b/prompts/worker.prompt.md
+--- a/prompts/worker.prompt.md
++++ b/prompts/worker.prompt.md
+@@ -26,3 +26,8 @@ Thin native-only adapter implemented in `src/worker.mjs` that wires the vault an
+ ## Dependencies
+ 
+ - [Vault service](vault.prompt.md)
++
++## Sample payload
++
++```json
++{"key": "alpha", "value": "v1"}

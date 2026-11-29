@@ -1,0 +1,9 @@
+diff --git a/prompts/worker.prompt.md b/prompts/worker.prompt.md
+--- a/prompts/worker.prompt.md
++++ b/prompts/worker.prompt.md
+@@ -25,4 +25,4 @@ Thin native-only adapter implemented in `src/worker.mjs` that wires the vault an
+ 
+ ## Dependencies
+ 
+-- [Vault service](vault.prompt.md)
++- [Vault service](missing-vault.prompt.md)
