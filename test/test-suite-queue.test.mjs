@@ -149,10 +149,10 @@ test('native timeout stops a suite process group before its descendant can act',
   // shortens only the execution clock, so the real signal path runs in milliseconds.
   f.ports.execute = async (command, options) => executeSuite(command, {...options, timeoutMs:1000});
   const program = join(f.root,'slow-suite.cjs');
-  writeFileSync(program, `const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(started)},'started'); setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'escaped'),1500)`)}],{stdio:'ignore'}); setInterval(()=>{},1000);`);
+  writeFileSync(program, "const {spawn}=require('node:child_process'); spawn(process.execPath,['-e','const fs=require(\"node:fs\"); fs.writeFileSync(process.argv[1],\"started\"); setTimeout(()=>fs.writeFileSync(process.argv[2],\"escaped\"),1500)',process.argv[2],process.argv[3]],{stdio:'ignore'}); setInterval(()=>{},1000);");
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   const stdout = capture();
-  const result = await runTestSuite({cwd:f.root, env:f.env, command:`${quote(process.execPath)} ${quote(program)}`}, {...f.ports, say: text => stdout.write(`${text}\n`)});
+  const result = await runTestSuite({cwd:f.root, env:f.env, command:`${quote(process.execPath)} ${quote(program)} ${quote(started)} ${quote(marker)}`}, {...f.ports, say: text => stdout.write(`${text}\n`)});
   assert.equal(result.exitCode, 124); assert.match(result.message, /timeout/);
   assert.equal(existsSync(started), true, 'the descendant reached its action before timeout');
   await new Promise(done => setTimeout(done, 1600));

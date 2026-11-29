@@ -146,13 +146,17 @@ test('readonly-agent scrubs env (#6/#13), preserves raw parsed JSON before redac
   const started = join(scratch, 'started'), escaped = join(scratch, 'escaped'), hangScript = join(scratch, 'hang.cjs');
   writeFileSync(
     hangScript,
-    `const { spawn } = require('node:child_process');
-spawn(process.execPath, ['-e', ${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(started)}, '1'); setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(escaped)}, '1'), 1200);`)}], { stdio: 'ignore' });
-setInterval(() => {}, 1000);`,
+    "const { spawn } = require('node:child_process');\nspawn(process.execPath, ['-e', 'const fs = require(\"node:fs\"); fs.writeFileSync(process.env.TEST_STARTED, \"1\"); setTimeout(() => fs.writeFileSync(process.env.TEST_ESCAPED, \"1\"), 1200);'], { stdio: 'ignore' });\nsetInterval(() => {}, 1000);\n",
   );
   const fakeCli = join(scratch, 'fake-cli.sh');
-  writeFileSync(fakeCli, `#!/bin/sh\nexec "${process.execPath}" "${hangScript}"\n`, { mode: 0o755 });
-  const timedOut = await runReadonlyAgent({ provider: 'claude', command: fakeCli, cwd: scratch, env: { PATH: process.env.PATH, HOME: scratch }, timeoutMs: 350 });
+  writeFileSync(fakeCli, '#!/bin/sh\nexec "$TEST_NODE" "$TEST_HANG_SCRIPT"\n', { mode: 0o755 });
+  const timedOut = await runReadonlyAgent({
+    provider: 'claude',
+    command: fakeCli,
+    cwd: scratch,
+    env: { PATH: process.env.PATH, HOME: scratch, TEST_NODE: process.execPath, TEST_HANG_SCRIPT: hangScript, TEST_STARTED: started, TEST_ESCAPED: escaped },
+    timeoutMs: 350,
+  });
   assert.equal(timedOut.ok, false);
   assert.match(timedOut.error, /timeout/i);
   await new Promise(r => setTimeout(r, 1400));
