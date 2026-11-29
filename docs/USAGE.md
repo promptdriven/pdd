@@ -357,7 +357,7 @@ Use `--no-open` to get the link without opening a browser. Use `--no-wait` to re
 
 Configure repository-specific lint rules and real-path verification recipes in root `pdd.json`:
 
-- `"lint"`: tune built-in rules (`"off" | "warn" | "error"`), disable rules, or add `"custom_rules"` enforced by `pdd lint`.
+- `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), disable rules, set `"scenario"` size limits, or configure merge-base trusted `"commands"` enforced by `pdd lint`.
 - `"verify": { "paths": [...] }`: declare glob-matched real-path verification recipes (CLI, API, browser, or database) that `pdd status` reports and `pdd prove` runs from merge-base trusted configuration.
 
 See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).

@@ -289,12 +289,14 @@ test('--blind-build accepts --target code and rejects incompatible --target valu
   const okTarget = run(['--blind-build', '--target', 'code', '--agent', 'no-such-agent', 'shout']);
   assert.equal(okTarget.status, 2);
   assert.match(okTarget.stderr, /Unknown agent: no-such-agent/);
-  for (const target of ['both', 'interpreter']) {
-    const bad = run(['--blind-build', '--target', target, 'shout']);
-    assert.equal(bad.status, 2, target);
-    assert.equal(bad.stdout, '', target);
-    assert.doesNotMatch(bad.stderr, /Unknown agent|Check plan:/);
-  }
+  const bothTarget = run(['--blind-build', '--target', 'both', 'shout']);
+  assert.equal(bothTarget.status, 2);
+  assert.equal(bothTarget.stdout, '');
+  assert.match(bothTarget.stderr, /accepts only --builds.*--target code/);
+  const otherTarget = run(['--blind-build', '--target', 'interpreter', 'shout']);
+  assert.equal(otherTarget.status, 2);
+  assert.equal(otherTarget.stdout, '');
+  assert.doesNotMatch(otherTarget.stderr, /Unknown agent|Check plan:/);
   const lintMix = run(['--lint', '--blind-build']);
   assert.equal(lintMix.status, 2);
   assert.match(lintMix.stderr, /do(?:es)? not work together|mix of options/i);

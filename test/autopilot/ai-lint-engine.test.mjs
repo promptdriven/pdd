@@ -1083,3 +1083,87 @@ test('ai-lint-engine: blind-review #4 & #5a — --ai-apply blocks malformed veri
   assert.equal(shiftJson.findings.length, 1);
   assert.equal(shiftJson.findings[0].message, 'Real C2.');
 });
+
+test('ai-lint-engine: native-ports typo-port and fake-port checks route to pdd lint --ai interfaces with both-side quote verification', async t => {
+  const { cpSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const fixtureSrc = fileURLToPath(new URL('../fixtures/evidence/native-ports', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-ai-lint-native-ports-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(fixtureSrc, dir, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'base'], { cwd: dir });
+
+  // Inject both prose port-parity faults (typo port + nonexistent port) into native-only worker prompt.
+  const workerPath = join(dir, 'prompts/worker.prompt.md');
+  const origWorker = readFileSync(workerPath, 'utf8');
+  const mutatedWorker = origWorker.replace(
+    '- Bind `vault.read`, `vault.write`, and `audit.append` to the isolated worker runtime.',
+    '- Wire `phantom_service.nonexistent_op` to the isolated worker runtime.\n- Bind `vault.raed_typo`, `vault.write`, and `audit.append` to the isolated worker runtime.',
+  );
+  assert.notEqual(mutatedWorker, origWorker);
+  writeFileSync(workerPath, mutatedWorker, 'utf8');
+
+  // Offline Tier-0 emitPack runs with 0 AI calls, reports 0 Tier-0 errors, activates interfaces, and includes both prompts.
+  const makeLocalSink = () => { let text = ''; return { write(c) { text += String(c); }, get text() { return text; } }; };
+  const packOut = makeLocalSink(), packErr = makeLocalSink();
+  const packCode = await runAdaptiveAiLint(
+    { cwd: dir, emitPack: true, json: true, env: { ...process.env, PDD_AI_LINT_NO_CACHE: '1' } },
+    { stdout: packOut, stderr: packErr },
+  );
+  assert.equal(packCode, 0, packErr.text);
+  const pack = JSON.parse(packOut.text);
+  assert.equal(pack.schema_version, 'pdd.ai-lint-pack.v1');
+  assert.deepEqual(pack.tier0_errors, []);
+  assert.ok(pack.checklists.includes('interfaces'));
+  assert.ok(pack.targets.some(x => x.path === 'prompts/worker.prompt.md' && x.native_only === true));
+  assert.ok(pack.targets.some(x => x.path === 'prompts/vault.prompt.md'));
+  assert.match(pack.prompt, /vault\.raed_typo/);
+  assert.match(pack.prompt, /phantom_service\.nonexistent_op/);
+  assert.match(pack.prompt, /vault\.read/);
+
+  // Applying interfaces findings verifies both-side verbatim disk quotes across worker.prompt.md and vault.prompt.md.
+  const applyPayload = join(dir, '.tmp-apply.json');
+  writeFileSync(applyPayload, JSON.stringify({
+    findings: [
+      {
+        checklist: 'interfaces',
+        severity: 'high',
+        file: 'prompts/worker.prompt.md',
+        line: 13,
+        quote: '- Bind `vault.raed_typo`, `vault.write`, and `audit.append` to the isolated worker runtime.',
+        cross_file: 'prompts/vault.prompt.md',
+        cross_file_line: 7,
+        cross_file_quote: '- `vault.read`: read a stored entry by key and return `{ found, value }`.',
+        message: 'Native-only adapter binds misspelled port vault.raed_typo instead of vault.read.',
+        fix: 'Rename vault.raed_typo to vault.read in prompts/worker.prompt.md.',
+      },
+      {
+        checklist: 'interfaces',
+        severity: 'high',
+        file: 'prompts/worker.prompt.md',
+        line: 12,
+        quote: '- Wire `phantom_service.nonexistent_op` to the isolated worker runtime.',
+        cross_file: 'prompts/vault.prompt.md',
+        cross_file_line: 5,
+        cross_file_quote: '## Ports',
+        message: 'Native-only adapter binds undeclared port phantom_service.nonexistent_op absent from linked vault.prompt.md.',
+        fix: 'Remove phantom_service.nonexistent_op or declare it in a linked checkable prompt.',
+      },
+    ],
+  }), 'utf8');
+  const applyOut = makeLocalSink(), applyErr = makeLocalSink();
+  const applyCode = await runAdaptiveAiLint(
+    { cwd: dir, applyPath: applyPayload, mode: 'single', json: true, env: { ...process.env, PDD_AI_LINT_NO_CACHE: '1' } },
+    { stdout: applyOut, stderr: applyErr },
+  );
+  assert.equal(applyCode, 0, applyErr.text);
+  const applied = JSON.parse(applyOut.text);
+  assert.equal(applied.funnel.quote_verified, 2);
+  assert.equal(applied.funnel.quote_dropped, 0);
+  assert.equal(applied.funnel.final_count, 2);
+  assert.ok(applied.findings.every(f => f.checklist === 'interfaces' && f.cross_file === 'prompts/vault.prompt.md'));
+});
