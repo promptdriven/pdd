@@ -76,17 +76,17 @@ regexes.
   providers when `deps.runStage`/`deps.spawnFn` is injected, else probes regular executable files
   on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another family is installed
   and falls back to single-provider `observe` only when no other family is installed.
-  `openOrUpdatePr` builds mode-appropriate titles (`Fix`/`Feat`/`Docs`/`Chore #N: ...`) and
-  redacted PR bodies with diff stats (`+A/-D` across `F` file(s)), verification checks (disclosing
-  `--focused`), `BREAK-IT` matrix count, `REVIEW` verdict/family, choices, `Not proved:` items,
-  and `Closes #N` lines, and logs `mergeSha`. When `--issue` is omitted and no issue is eligible,
-  `tick` inspects open non-draft same-repo PRs targeting `cfg.base` without `pdd:working`
-  (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is absent, queries
-  GraphQL `reviewThreads(first: 100)` with `comments(first: 100)` (fail-closed on truncation) and
-  `check-runs`, strips untrusted comments across all surfaces (skipping handled/clean PRs), honors
-  `--dry-run`, claims remotely (releasing in `finally`) before running `LAND.md` once in an
-  isolated `origin/<headRef>` worktree, and updates workpad and ledger. `investigate` maps watched
-  merges via `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`.
+  `openOrUpdatePr` builds mode-appropriate titles (`Fix`/`Feat`/`Docs`/`Chore #N: ...`) and redacted
+  PR bodies (`+A/-D` across `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW`
+  verdict/family, choices, `Not proved:`, `Closes #N`) and logs `mergeSha`. When `--issue` is omitted
+  and no issue is eligible, `tick` inspects open non-draft same-repo PRs targeting `cfg.base` without
+  `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is absent,
+  queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation)
+  and `check-runs`, strips untrusted comments across all surfaces (skipping handled/clean PRs), honors
+  `--dry-run`, claims remotely (releasing in `finally`) before running `LAND.md` in an isolated
+  `origin/<headRef>` worktree, and updates workpad/ledger. `investigate` maps watched merges via
+  `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`. Stage failures
+  surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` keeps redacted `stderr`.
 
 | Subcommand / API | Safety / custody invariant | Primary outcome |
 |---|---|---|

@@ -506,7 +506,6 @@ test('pstack & genericness fixtures (ib-03, solve-01, rev-05, gen-01): Rule-of-T
   const dir = makeTempDir(t);
   const stateRoot = makeTempDir(t);
 
-  // 1. ib-03 + solve-01: Rule of Two & general structural fix replay with recent_commits and PR evidence
   const ib3 = FIXTURES.get('ib-03-repeat-pattern-regex-swamp');
   const solve1 = FIXTURES.get('solve-01-rule-of-two-general-fix');
   assert.match(ib3.expected.reference_output.spec_markdown, /Rule of Two/);
@@ -562,7 +561,6 @@ test('pstack & genericness fixtures (ib-03, solve-01, rev-05, gen-01): Rule-of-T
   assert.match(openedPr.body, /cross-family/);
   assert.match(openedPr.body, /Design choices:/);
 
-  // 2. rev-05: blind reviewer rejects local band-aid regex + excuse comment + single-example test with verbatim quotes and blocks merge gate
   const rev5 = FIXTURES.get('rev-05-reject-band-aid-and-excuse-comment');
   const rev5Ref = rev5.expected.reference_output;
   assert.equal(rev5Ref.verdict, 'FAIL');
@@ -586,7 +584,6 @@ test('pstack & genericness fixtures (ib-03, solve-01, rev-05, gen-01): Rule-of-T
   });
   assert.equal(rev5Gate.action, 'blocked');
 
-  // 3. gen-01: real non-PDD Python repository (zero prompts/, zero user_stories/, zero pdd.json) passes verify-gate cleanly
   const gen1 = FIXTURES.get('gen-01-non-pdd-python-repo');
   assert.equal(gen1.expected.reference_output.verdict, 'PASS');
   assert.deepEqual(gen1.expected.reference_output.must_fix, []);

@@ -2750,3 +2750,90 @@ test('Genericness & pstack upgrades (G2, G3, G6, G7): hashed claim hostname, cro
     assert.match(crossProbe.prCapture.body, /cross-family/);
   }
 });
+
+test('Stage validation diagnostics and command_failed stderr preservation stay concise and redacted', async t => {
+  const dir = makeTempDir(t, 'pdd-v2-diag-');
+  const stateRoot = makeTempDir(t, 'pdd-v2-diag-state-');
+
+  const runDryTriage = async (beefRes, clsOverride = null) => {
+    const gh = makeMockGh();
+    return runAutopilotV2Command({
+      subcommand: 'tick',
+      flags: { issue: '42', dryRun: true, json: true },
+      cwd: dir,
+      deps: {
+        stateRoot,
+        gitExec: makeGitExec(),
+        ghApi: gh.ghApi,
+        ghGraphql: gh.ghGraphql,
+        runStage: async ({ stage }) => {
+          if (stage === 'classify') {
+            return clsOverride ?? { ok: true, json: { class: 'needs-beef', mode: 'bug', summary: 'thin', touched_files: ['src/a.py'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+          }
+          return beefRes;
+        },
+      },
+    });
+  };
+
+  const beefTimeout = await runDryTriage({ ok: false, timedOut: true, exitCode: null, error: 'stage timed out after 1800000ms', json: null });
+  assert.equal(beefTimeout.exitCode, 1);
+  assert.match(beefTimeout.json.error, /Invalid ISSUE-BEEFER result \(timedOut; stage timed out after 1800000ms\)/);
+
+  const beefSchema = await runDryTriage({ ok: true, exitCode: 0, json: { outcome: 'maybe' } });
+  assert.equal(beefSchema.exitCode, 1);
+  assert.match(beefSchema.json.error, /Invalid ISSUE-BEEFER result \(invalid outcome=maybe\)/);
+
+  const clsParse = await runDryTriage(null, { ok: true, exitCode: 0, json: null });
+  assert.equal(clsParse.exitCode, 1);
+  assert.match(clsParse.json.error, /Invalid ISSUE-CLASSIFIER result \(missing\/non-object JSON\)/);
+
+  const clsExitStderr = await runDryTriage(null, { ok: false, exitCode: 2, stderr: `boom token=${SYNTHETIC_GH_TOKEN}`, json: null });
+  assert.equal(clsExitStderr.exitCode, 1);
+  assert.match(clsExitStderr.json.error, /Invalid ISSUE-CLASSIFIER result \(exit=2; stderr=boom token=/);
+  assert.equal(clsExitStderr.json.error.includes(SYNTHETIC_GH_TOKEN), false);
+
+  let solveRound1Prior = null;
+  const ghSolve = makeMockGh();
+  const solveFail = await runAutopilotV2Command({
+    subcommand: 'tick',
+    flags: { issue: '42', mode: 'observe', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      gitExec: makeGitExec(),
+      ghApi: ghSolve.ghApi,
+      ghGraphql: ghSolve.ghGraphql,
+      createWorktree: async () => ({ worktreePath: dir, branchName: 'pdd/v2/issue-42', baseSha: BASE_SHA }),
+      removeWorktree: async () => ({ removed: true }),
+      runStage: async ({ stage, payload }) => {
+        if (stage === 'classify') return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'ok', touched_files: ['src/a.py'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+        if (payload.repair_round === 0) return { ok: false, timedOut: true, exitCode: null, error: 'stage timed out after 60000ms', json: null };
+        solveRound1Prior = payload.prior_findings;
+        return { ok: true, json: { outcome: 'needs-person', question: { prompt: 'Stop?', options: ['A: Yes', 'B: No'], recommended: 'A' } } };
+      },
+    },
+  });
+  assert.equal(solveFail.exitCode, 0, solveFail.stderr);
+  assert.match(solveRound1Prior?.error ?? '', /solve_failed \(timedOut; stage timed out after 60000ms\)/);
+
+  const cmdFail = await runAutopilotV2Command({
+    subcommand: 'cluster',
+    flags: { json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      gitExec: makeGitExec(),
+      ghApi: async () => {
+        const err = new Error('gh api failed');
+        err.stderr = Buffer.from(`HTTP 502 Bad Gateway auth=${SYNTHETIC_GH_TOKEN}\n`);
+        throw err;
+      },
+    },
+  });
+  assert.equal(cmdFail.exitCode, 1);
+  assert.equal(cmdFail.json.error, 'command_failed');
+  assert.match(cmdFail.json.message, /gh api failed \(stderr: HTTP 502 Bad Gateway/);
+  assert.match(cmdFail.json.stderr, /HTTP 502 Bad Gateway/);
+  assert.equal(cmdFail.stderr.includes(SYNTHETIC_GH_TOKEN), false);
+});
