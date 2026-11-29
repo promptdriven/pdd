@@ -34,7 +34,7 @@ Own `src/core/prove.mjs` and `src/core/verify-paths.mjs`. Provide one stateless,
 
 - `parseVerifyConfig(raw, {sourcePath})`: pure parser returning `{configured, source, test, report, formalCommand, mutationCommand, paths, errors}`.
 - `loadVerifyConfig(rootOrObject, {gitRef})`: loads `pdd.json` safely from disk (no symlinks) or from `git show <gitRef>:pdd.json`, returning `{configured, source, test, report, formalCommand, mutationCommand, paths, errors, loadStatus}` where `loadStatus` is one of four values: `'ok'` (parsed clean config), `'absent'` (verified directory, Git commit, or object input has no `pdd.json` or no `verify` block), `'invalid'` (malformed JSON or schema errors), or `'unreadable'` (unreadable path or unavailable Git commit object).
-- `matchVerifyPaths(verifyConfig, touchedFiles)`: returns `{matched, changedSurfaces, unmappedSurfaces}`.
+- `matchVerifyPaths(verifyConfig, touchedFiles)`: returns `{matched, changedSurfaces, unmappedSurfaces}` (excluding non-surface metadata and environment directories such as docs, prompts, Stories, `node_modules/`, `.venv/`, `venv/`, `.DS_Store`, and `.gitignore`).
 - `detectHostCapabilities(requiredNeeds, {env, capabilities, probe, isTTY})`: lazily checks only requested capabilities and returns `{available, checked}`.
 - `matchCapabilities(needs, capabilityState)`: returns `{satisfied, missing}`.
 - `detectRepoTestCommand(root, {env, probe})`: discovers the repository test runner command using repo-local environments before bare global commands, returning a shell command string or `null`.
@@ -43,6 +43,6 @@ Own `src/core/prove.mjs` and `src/core/verify-paths.mjs`. Provide one stateless,
 
 ## Dependencies
 
-- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `runDiffSpotlight`, `resolveDefaultBaseRef`, `compileGlobMatcher`, and safe file read helpers.
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `runDiffSpotlight`, `detectShadowBinaries`, `formatShadowBinaryError`, `resolveDefaultBaseRef`, `compileGlobMatcher`, and safe file read helpers.
 - [Formal verification](formal-verify.prompt.md): `runFormalVerification` for isolated code-bound formal proof execution and classification.
 - [File owner lookup](file-owner.prompt.md): `isTestOwnedPath`.

@@ -13,7 +13,7 @@ import { COLOCATED_TEST_PATH_RE, TEST_SCENARIO_JSON_RE, TEST_TARGET_FILE_RE, det
 import { canonicalRepoPath, formatTeachingDetail, readSafeUtf8, resolveDefaultBaseRef, scrubChildEnv } from './lint/diagnostics.mjs';
 import { lintRepoProject } from './lint/project-lint.mjs';
 import { compileGlobMatcher } from '../shared/glob-match.mjs';
-import { detectShadowBinaries, runDiffSpotlight } from './lint/test-inventory.mjs';
+import { detectShadowBinaries, formatShadowBinaryError, runDiffSpotlight } from './lint/test-inventory.mjs';
 import { runFormalVerification } from './formal-verify.mjs';
 import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
 
@@ -1137,16 +1137,13 @@ export async function runProve(
     notProvedReasons.push(`Working-tree/branch edits to pytest configuration (${changedPytestConfigs.join(', ')}) are not yet trusted on merge base; human review required.`);
   }
 
-  const shadowBins = detectShadowBinaries(root, { touchedFiles: diff.touchedFiles, baseSha });
+  const deletedSet = new Set(diff.deletedPaths ?? []);
+  const activeTouchedFiles = diff.touchedFiles.filter(p => !deletedSet.has(p));
+  const shadowBins = detectShadowBinaries(root, { touchedFiles: activeTouchedFiles, baseSha });
   const extraShadowErrors = [];
   for (const hit of shadowBins) {
     if (!diff.errors.some(e => e.code === 'diff-shadow-bin' && e.path === hit.path)) {
-      const detail = formatTeachingDetail({
-        invariant: `Shadow binary "${hit.path}" detected (${hit.reason})`,
-        fix: `Remove "${hit.path}" so repository commands execute the authentic host toolchain`,
-        rerun: 'pdd prove',
-      });
-      extraShadowErrors.push(`Error: diff gate: ${hit.path}:1 [diff-shadow-bin] ${detail}`);
+      extraShadowErrors.push(formatShadowBinaryError(hit, { rerun: 'pdd prove' }).formatted);
     }
   }
 
@@ -1380,7 +1377,7 @@ export async function runProve(
     completedPhases,
     ...(abortedPhase ? { abortedPhase } : {}),
     lint: { ok: lint.ok, errors: lint.errors, warnings: lint.warnings },
-    diff: { ok: diff.ok, errors: diff.errors.map(e => e.formatted), advisories: diff.advisories },
+    diff: { ok: diff.ok && extraShadowErrors.length === 0, errors: [...diff.errors.map(e => e.formatted), ...extraShadowErrors], advisories: diff.advisories },
     test: testResult, formal: formalResult, paths: pathResults, proofTiers, notProvedReasons,
   };
 
