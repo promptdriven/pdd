@@ -388,7 +388,7 @@ export function extractRelativeMarkdownLinks(raw, promptPath) {
   const seen = new Set();
   const links = [];
   const baseDir = posix.dirname(promptPath);
-  const inlineRe = /!?\[[^\[\]\r\n]*\]\(\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
+  const inlineRe = /!?\[[^[\]\r\n]*\]\(\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
   const refUseRe = /!?\[([^[\]\r\n]*)\]\[([^[\]\r\n]*)\]/g;
 
   const pushTarget = (rawTarget, lineNo) => {
