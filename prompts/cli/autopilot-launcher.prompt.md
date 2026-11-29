@@ -10,16 +10,21 @@ merge, quota-reset or interactive route of its own. Preserve existing setup and 
 
 `runAutopilotLauncher` accepts command doctor, start, stop, status, add, release, report, intake or check-base, cwd, packageRoot,
 env, issues (argv operands), and optional runs, checks, engine, label, share, autoUpdate, mode, report, decisions, intake, agent,
-pool, all and json. Return
+pool, once, provider, all and json. Return
 `{exitCode, message}`; the CLI owns streams. Outside programs, timer installation, clock and state I/O are injectable
 ports; native defaults implement them on macOS and Linux. Tests may inject `checkCapacityPorts` for the shared queue.
 
 ## One engine
 
-Autopilot has one engine, the core. `--engine core` is accepted and changes nothing. `--engine full` returns exit
-code 2 with `The full Autopilot engine is removed; Autopilot runs only the core engine. Run pdd autopilot start without --engine.` Any other `--engine` value
-returns exit code 2 with `Leave out --engine: Autopilot runs only the core engine.` Both refusals come before any read
-or change. `autopilot.engine` in `pdd.json` changes nothing.
+Legacy Autopilot runs only the `core` engine by default, while Autopilot vNext runs side-by-side strictly on opt-in (`--engine vnext`, or case-insensitive `autopilot.engine: "vnext"` in `pdd.json` when `--engine` is omitted and `--all` is not set on `start`, `stop`, or `status`). Refusals happen before any read or change.
+
+| Engine selector | Scope | Outcome |
+|---|---|---|
+| `--engine core` or omitted (no `vnext` config) | All commands | Runs legacy `core` engine unchanged |
+| `--engine full` | All commands | Exit `2` with `The full Autopilot engine is removed; Autopilot runs only the core engine. Run pdd autopilot start without --engine.` |
+| `--engine vnext` or case-insensitive `pdd.json` `autopilot.engine: "vnext"` | `start`, `stop`, `status` (without `--all`) | Dynamically imports `src/autopilot/v2/cli-and-ledger.mjs`, verifies `shouldRouteToVnext`, runs `runAutopilotV2Command`, and returns `{ exitCode, message, engine: 'vnext' }` |
+| `--engine vnext` | Other launcher commands | Exit `2` with `Use --engine vnext with pdd autopilot start, stop, status, or investigate.` |
+| Any other `--engine` value | All commands | Exit `2` with `Leave out --engine: Autopilot runs only the core engine.` |
 
 ## Machine state and options
 
@@ -292,3 +297,4 @@ exit 1 with one line; a missing program says `install git and gh, and sign in to
   between-tick global `pdd` and skill updates.
 - [Autopilot regression detection](autopilot-regressions.prompt.md): required for `parseFlakeLedger`,
   `summarizeRecurringFlakes`, and `formatRecurringFlakesLine` in read-only status observability.
+- [Autopilot v2 CLI and ledger](../autopilot-v2/cli-and-ledger.prompt.md): optional side-by-side vNext engine delegation on opt-in `start`, `stop`, and `status`.

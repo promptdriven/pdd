@@ -15,7 +15,7 @@ const MAX_VERIFY_PATHS = 100;
 const PROOF_TIERS = new Set(['simulated', 'real-host', 'adversarial']);
 const PATH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const CAPABILITY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
+const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github\/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
 
 export const isProductionSurfaceFile = filePath =>
   canonicalRepoPath(filePath) && !isTestOwnedPath(filePath) && !NON_SURFACE_PATH_RE.test(filePath);

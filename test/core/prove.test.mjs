@@ -1009,6 +1009,163 @@ test('#3633 honest proof-tier labels: pdd prove surfaces simulated, real-host ru
   assert.match(failErr.text, /Proof tiers: simulated=Proved, real-host run=Not proved, adversarial run=Failed/);
 });
 
+test('CODEOWNERS non-surface exemption: excludes GitHub CODEOWNERS paths while keeping workflows, actions, and nested/suffix CODEOWNERS as production surfaces', async t => {
+  // 1. Unit checks for isProductionSurfaceFile
+  for (const nonSurface of ['CODEOWNERS', '.github/CODEOWNERS', 'docs/CODEOWNERS', 'codeowners', '.github/codeowners']) {
+    assert.equal(isProductionSurfaceFile(nonSurface), false, `expected non-surface: ${nonSurface}`);
+  }
+  for (const prodSurface of [
+    '.github/workflows/ci.yml',
+    '.github/actions/setup/action.yml',
+    '.github/workflows/CODEOWNERS',
+    'src/CODEOWNERS',
+    'sub/.github/CODEOWNERS',
+    'CODEOWNERS.bak',
+  ]) {
+    assert.equal(isProductionSurfaceFile(prodSurface), true, `expected production surface: ${prodSurface}`);
+  }
+
+  // matchVerifyPaths reports empty unmappedSurfaces for CODEOWNERS / .github/CODEOWNERS and flags .github/workflows/ci.yml
+  const cfg = parseVerifyConfig({ verify: { paths: [{ id: 'src', when: ['src/**'], run: 'node -e "process.exit(0)"' }] } });
+  assert.deepEqual(matchVerifyPaths(cfg, ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']), {
+    matched: [],
+    changedSurfaces: [],
+    unmappedSurfaces: [],
+  });
+  const wfMatch = matchVerifyPaths(cfg, ['.github/workflows/ci.yml']);
+  assert.deepEqual(wfMatch.changedSurfaces, ['.github/workflows/ci.yml']);
+  assert.deepEqual(wfMatch.unmappedSurfaces, ['.github/workflows/ci.yml']);
+
+  // 2. End-to-end zero-flag runProve on temp git repo with merge-base pdd.json mapping only src/**
+  const nodeBin = JSON.stringify(process.execPath);
+  const seedBase = prefix => {
+    const dir = initGitRepo(t, prefix);
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'codeowners-demo', type: 'module', scripts: { test: `${nodeBin} --test test/app.test.mjs` } }, null, 2) + '\n');
+    writeFileSync(
+      join(dir, 'pdd.json'),
+      JSON.stringify({
+        verify: {
+          test: `${nodeBin} --test test/app.test.mjs`,
+          paths: [{ id: 'app', when: ['src/**'], run: `${nodeBin} -e "process.exit(0)"` }],
+        },
+      }, null, 2) + '\n',
+    );
+    writeFileSync(join(dir, 'src', 'app.mjs'), 'export const answer = () => 42;\n');
+    writeFileSync(
+      join(dir, 'test', 'app.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { answer } from '../src/app.mjs';\ntest('answer', () => assert.equal(answer(), 42));\n",
+    );
+    commitAll(dir, 'base');
+    return dir;
+  };
+
+  // Branch modifying only .github/CODEOWNERS -> EXIT_PROVED (0)
+  const dotGhRepo = seedBase('pdd-prove-dotgh-codeowners-');
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/dotgh-codeowners'], { cwd: dotGhRepo });
+  mkdirSync(join(dotGhRepo, '.github'), { recursive: true });
+  writeFileSync(join(dotGhRepo, '.github', 'CODEOWNERS'), '* @maintainers\n');
+  commitAll(dotGhRepo, 'add .github/CODEOWNERS');
+  const dotGhRes = await runProve({ cwd: dotGhRepo, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(dotGhRes.exitCode, EXIT_PROVED, JSON.stringify(dotGhRes.receipt));
+  assert.equal(dotGhRes.outcome, OUTCOME_PROVED);
+  assert.deepEqual(dotGhRes.receipt.changedSurfaces, []);
+  assert.deepEqual(dotGhRes.receipt.notProvedReasons, []);
+
+  // Branch modifying only root CODEOWNERS -> EXIT_PROVED (0)
+  const rootRepo = seedBase('pdd-prove-root-codeowners-');
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/root-codeowners'], { cwd: rootRepo });
+  writeFileSync(join(rootRepo, 'CODEOWNERS'), '* @maintainers\n');
+  commitAll(rootRepo, 'add root CODEOWNERS');
+  const rootRes = await runProve({ cwd: rootRepo, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(rootRes.exitCode, EXIT_PROVED, JSON.stringify(rootRes.receipt));
+  assert.equal(rootRes.outcome, OUTCOME_PROVED);
+  assert.deepEqual(rootRes.receipt.changedSurfaces, []);
+  assert.deepEqual(rootRes.receipt.notProvedReasons, []);
+
+  // Negative control: branch modifying .github/workflows/ci.yml -> EXIT_NOT_PROVED (3)
+  const wfRepo = seedBase('pdd-prove-workflow-neg-');
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/workflow-edit'], { cwd: wfRepo });
+  mkdirSync(join(wfRepo, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(wfRepo, '.github', 'workflows', 'ci.yml'), 'name: CI\non: push\n');
+  commitAll(wfRepo, 'add workflow');
+  const wfRes = await runProve({ cwd: wfRepo, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(wfRes.exitCode, EXIT_NOT_PROVED, JSON.stringify(wfRes.receipt));
+  assert.equal(wfRes.outcome, OUTCOME_NOT_PROVED);
+  assert.deepEqual(wfRes.receipt.changedSurfaces, ['.github/workflows/ci.yml']);
+  assert.ok(wfRes.receipt.notProvedReasons.some(r => r.includes('.github/workflows/ci.yml')));
+});
+
+test('REG-002 regression: detectRepoTestCommand auto-detects Ruby (run-test.rb / Rakefile) and legacy Python unittest repos', async t => {
+  const { detectRepoTestCommand } = await import('../../src/core/prove.mjs');
+  const makeDir = name => {
+    const d = mkdtempSync(join(tmpdir(), `pdd-prove-reg002-${name}-`));
+    t.after(() => rmSync(d, { recursive: true, force: true }));
+    return d;
+  };
+
+  const rubyRun = makeDir('ruby-run');
+  writeFileSync(join(rubyRun, 'run-test.rb'), 'puts "ok"\n');
+  assert.equal(detectRepoTestCommand(rubyRun), 'ruby run-test.rb');
+
+  const rubyRake = makeDir('ruby-rake');
+  writeFileSync(join(rubyRake, 'Rakefile'), 'task :test\n');
+  mkdirSync(join(rubyRake, 'test'), { recursive: true });
+  assert.equal(detectRepoTestCommand(rubyRake), 'rake test');
+
+  const pyUnit = makeDir('py-unit');
+  writeFileSync(join(pyUnit, 'requirements.txt'), 'requests\n');
+  mkdirSync(join(pyUnit, 'tests'), { recursive: true });
+  assert.equal(detectRepoTestCommand(pyUnit), 'python3 -m unittest discover -s tests');
+
+  const pyUnitSrc = makeDir('py-unit-src');
+  writeFileSync(join(pyUnitSrc, 'setup.py'), 'from setuptools import setup\n');
+  mkdirSync(join(pyUnitSrc, 'src'), { recursive: true });
+  mkdirSync(join(pyUnitSrc, 'test'), { recursive: true });
+  assert.equal(detectRepoTestCommand(pyUnitSrc), 'PYTHONPATH=src python3 -m unittest discover -s test');
+
+  const empty = makeDir('empty');
+  assert.equal(detectRepoTestCommand(empty), null);
+});
+
+test('REG-004 regression: pdd prove --focused skips repo-wide verify.test only when verify.paths covers all changed surfaces (or docs-only), while running verify.test for unmapped surfaces', async t => {
+  const repo = initGitRepo(t, 'pdd-prove-reg004-');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(join(repo, 'other'), { recursive: true });
+  mkdirSync(join(repo, 'test'), { recursive: true });
+  const nodeBin = JSON.stringify(process.execPath);
+  const canary = join(repo, '.full-suite-ran');
+  writeFileSync(join(repo, 'pdd.json'), JSON.stringify({
+    verify: {
+      test: `${nodeBin} -e "require('node:fs').writeFileSync('.full-suite-ran', 'ran')"`,
+      paths: [{ id: 'src-only', when: ['src/**'], run: `${nodeBin} --test test/app.test.mjs` }],
+    },
+  }, null, 2) + '\n');
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const v = 1;\n');
+  writeFileSync(join(repo, 'other', 'unmapped.mjs'), 'export const u = 1;\n');
+  writeFileSync(join(repo, 'test', 'app.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; import { v } from '../src/app.mjs'; test('v', () => assert.ok(v > 0));\n");
+  commitAll(repo, 'base');
+
+  // 1. Mapped surface + --focused -> runs verify.paths recipe, skips repo-wide verify.test, Proved (0)
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/mapped'], { cwd: repo });
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const v = 2;\n');
+  commitAll(repo, 'update mapped src');
+  const focusedMapped = await runProve({ cwd: repo, base: 'main', focused: true, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(focusedMapped.exitCode, EXIT_PROVED, JSON.stringify(focusedMapped.receipt));
+  assert.equal(focusedMapped.receipt.test, null);
+  assert.equal(focusedMapped.receipt.paths.length, 1);
+  assert.equal(existsSync(canary), false, '--focused must skip repo-wide verify.test when verify.paths covers all changed surfaces');
+
+  // 2. Unmapped surface + --focused -> still runs verify.test AND returns Not proved (3)
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/unmapped', 'main'], { cwd: repo });
+  writeFileSync(join(repo, 'other', 'unmapped.mjs'), 'export const u = 2;\n');
+  commitAll(repo, 'update unmapped');
+  const focusedUnmapped = await runProve({ cwd: repo, base: 'main', focused: true, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(focusedUnmapped.exitCode, EXIT_NOT_PROVED, JSON.stringify(focusedUnmapped.receipt));
+  assert.ok(focusedUnmapped.receipt.test !== null);
+  assert.equal(existsSync(canary), true, '--focused must still run verify.test when an unmapped surface changes');
+});
 
 test('#3723 universal environment-aware runner discovery prefers repo-local environments and supports polyglot fallbacks', t => {
   const mkDir = prefix => {
