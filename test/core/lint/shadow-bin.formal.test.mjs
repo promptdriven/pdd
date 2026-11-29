@@ -7,6 +7,7 @@ import {
   formatShadowBinaryError,
   matchShadowBinPath,
 } from '../../../src/core/lint/test-inventory.mjs';
+import { isProductionSurfaceFile } from '../../../src/core/verify-paths.mjs';
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -21,7 +22,7 @@ function mulberry32(seed) {
 const CORE_BIN_SET = new Set(SHADOW_RUNTIME_BINS);
 
 test('formal grid: matchShadowBinPath and formatShadowBinaryError preserve exact prefix, zero cross-prefix mislabeling, and source-accurate remediation', () => {
-  const parents = ['', 'packages/api/', 'a/b/c/'];
+  const parents = ['', 'packages/api/', 'a/b/c/', 'my app/'];
   const dirs = [
     { seg: 'node_modules/.bin', ignoreDir: 'node_modules/', kind: 'node_modules' },
     { seg: '.venv/bin', ignoreDir: '.venv/', kind: 'venv' },
@@ -42,6 +43,7 @@ test('formal grid: matchShadowBinPath and formatShadowBinaryError preserve exact
         assert.equal(match.matchedDir, `${dir.seg}/`);
         assert.equal(match.ignoreDir, dir.ignoreDir);
         assert.equal(match.kind, dir.kind);
+        assert.equal(isProductionSurfaceFile(relPath), false, `environment binary must never be a production surface: ${relPath}`);
 
         for (const source of sources) {
           if (source === 'on-disk' && dir.kind !== 'node_modules') continue;
@@ -69,7 +71,8 @@ test('formal grid: matchShadowBinPath and formatShadowBinaryError preserve exact
               assert.ok(err.formatted.includes(`"${dir.ignoreDir}"`), `venv guidance must cite ${dir.ignoreDir}: ${err.formatted}`);
               assert.match(err.formatted, /\.gitignore/);
               if (source === 'tracked') {
-                assert.match(err.formatted, /git rm -r --cached/);
+                const expectedArg = /\s/.test(match.rootDir) ? `'${match.rootDir}'` : match.rootDir;
+                assert.ok(err.formatted.includes(`git rm -r --cached ${expectedArg}`), `expected quoted rm arg ${expectedArg}: ${err.formatted}`);
               }
             } else {
               const isCore = CORE_BIN_SET.has(match.binaryName);
@@ -82,6 +85,14 @@ test('formal grid: matchShadowBinPath and formatShadowBinaryError preserve exact
         }
       }
     }
+  }
+
+  // Non-environment lookalikes remain valid production surfaces.
+  for (const prod of ['my.venv/app.py', 'myvenv/app.py', 'src/venv_helper.py']) {
+    assert.equal(isProductionSurfaceFile(prod), true, `lookalike must remain production surface: ${prod}`);
+  }
+  for (const envPath of ['.venv/lib/site-packages/pkg.py', 'venv/lib/pkg.py', 'services/api/.venv/bin/pytest', '.gitignore', 'services/api/.gitignore']) {
+    assert.equal(isProductionSurfaceFile(envPath), false, `env/metadata path must not be production surface: ${envPath}`);
   }
 
   // Non-shadow lookalike paths MUST never match.

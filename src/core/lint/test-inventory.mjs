@@ -396,6 +396,7 @@ export function formatShadowBinaryError(hitOrPath, { source = null, rerun = 'pdd
   const prefix = match?.prefix ?? (typeof hitOrPath === 'object' && hitOrPath?.prefix ? hitOrPath.prefix : 'shadow binary path');
   const ignoreDir = match?.ignoreDir ?? '';
   const rootDir = match?.rootDir ?? ignoreDir;
+  const cachedRmArg = /[\s"'$`\\]/.test(rootDir) ? `'${rootDir.replace(/'/g, "'\\''")}'` : rootDir;
   const isVenv = match?.kind === 'venv';
   const isCoreRuntimeBin = match?.kind === 'node_modules' && SHADOW_RUNTIME_BIN_SET.has(match.binaryName);
 
@@ -408,7 +409,7 @@ export function formatShadowBinaryError(hitOrPath, { source = null, rerun = 'pdd
       fix = `Add "${ignoreDir}" to .gitignore for a local Python virtual environment, or remove "${relPath}" so host toolchain binaries are not shadowed`;
     } else if (resolvedSource === 'tracked') {
       invariant = `Git-tracked shadow binary "${relPath}" under ${prefix} (Python virtual environment) can intercept repository test commands`;
-      fix = `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${rootDir}\`) and add "${ignoreDir}" to .gitignore`;
+      fix = `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${cachedRmArg}\`) and add "${ignoreDir}" to .gitignore`;
     } else {
       invariant = `Shadow binary "${relPath}" under ${prefix} (Python virtual environment) can intercept repository test commands`;
       fix = `Add "${ignoreDir}" to .gitignore if this is an untracked local Python virtual environment, or remove "${relPath}" so host toolchain binaries are not shadowed`;
@@ -425,7 +426,7 @@ export function formatShadowBinaryError(hitOrPath, { source = null, rerun = 'pdd
     invariant = `Git-tracked shadow binary "${relPath}" under ${prefix} can intercept repository test commands`;
     fix = isCoreRuntimeBin || !ignoreDir
       ? `Remove "${relPath}" from git tracking and disk so repository commands execute the authentic host toolchain`
-      : `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${rootDir}\`) and add "${ignoreDir}" to .gitignore`;
+      : `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${cachedRmArg}\`) and add "${ignoreDir}" to .gitignore`;
   } else {
     invariant = `Shadow binary "${relPath}" under ${prefix} can intercept repository test commands`;
     fix = `Remove "${relPath}" so host toolchain binaries are not shadowed`;
