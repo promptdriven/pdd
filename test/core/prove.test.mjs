@@ -1,7 +1,7 @@
 import '../helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -1438,4 +1438,58 @@ test('#3724 zero-friction bug-contrast worktrees symlink unchanged local node_mo
   assert.equal(skipped.exitCode, EXIT_NOT_PROVED, JSON.stringify(skipped.receipt));
   assert.equal(skipped.receipt.reason, 'setup-error');
   assert.equal(skipped.receipt.linkedDependencyDirs, undefined, 'must skip dependency symlinking when package.json changed');
+});
+
+test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ prefix with .gitignore guidance and passes once gitignored', async t => {
+  const cliBin = join(process.cwd(), 'bin', 'pdd.mjs');
+  const repo = initGitRepo(t, 'pdd-prove-shadow-venv-3760-');
+  writeFileSync(join(repo, 'pyproject.toml'), '[project]\nname = "demo"\n');
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  writeFileSync(join(repo, 'tests', 'test_ok.py'), 'def test_ok():\n    assert 1 == 1\n');
+  commitAll(repo, 'base python repo');
+
+  // Create untracked .venv/bin/pytest WITHOUT adding .venv/ to .gitignore.
+  const ranMarker = join(repo, 'pytest-ran.txt');
+  mkdirSync(join(repo, '.venv', 'bin'), { recursive: true });
+  writeFileSync(
+    join(repo, '.venv', 'bin', 'pytest'),
+    `#!/bin/sh\necho RAN > ${JSON.stringify(ranMarker)}\necho "=== 1 passed in 0.01s ==="\nexit 0\n`,
+    { mode: 0o755 },
+  );
+
+  // 1. Real CLI subprocess (`pdd prove --json`) fails closed with accurate .venv/bin/ prefix and .gitignore guidance.
+  const cliFail = spawnSync(process.execPath, [cliBin, 'prove', '--json'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(cliFail.status, EXIT_FAILED, `expected exit 1, got ${cliFail.status}: stdout=${cliFail.stdout} stderr=${cliFail.stderr}`);
+  const failReceipt = JSON.parse(cliFail.stdout);
+  assert.equal(failReceipt.outcome, OUTCOME_FAILED);
+  assert.equal(failReceipt.test, null, 'must fail closed before executing repository tests');
+  assert.equal(existsSync(ranMarker), false, 'untracked non-ignored .venv/bin/pytest must not execute');
+  const shadowErr = failReceipt.diff.errors.find(e => e.includes('[diff-shadow-bin]') && e.includes('.venv/bin/pytest'));
+  assert.ok(shadowErr, `missing diff-shadow-bin error: ${JSON.stringify(failReceipt.diff.errors)}`);
+  assert.doesNotMatch(shadowErr, /node_modules\/\.bin/, `must never say node_modules/.bin/ for .venv/bin/pytest: ${shadowErr}`);
+  assert.match(shadowErr, /under \.venv\/bin\//);
+  assert.match(shadowErr, /Add "\.venv\/" to \.gitignore/i);
+
+  // 2. Adding .venv/ to .gitignore lets `pdd prove --json` auto-discover .venv/bin/pytest and exit 0 (Proved).
+  assert.equal(isProductionSurfaceFile('.gitignore'), false);
+  assert.equal(isProductionSurfaceFile('services/api/.gitignore'), false);
+  writeFileSync(join(repo, '.gitignore'), '.venv/\n');
+  const cliOk = spawnSync(process.execPath, [cliBin, 'prove', '--json'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(cliOk.status, EXIT_PROVED, `expected exit 0 after ignoring .venv/, got ${cliOk.status}: stdout=${cliOk.stdout} stderr=${cliOk.stderr}`);
+  const okReceipt = JSON.parse(cliOk.stdout);
+  assert.equal(okReceipt.outcome, OUTCOME_PROVED);
+  assert.equal(okReceipt.test.command, '.venv/bin/pytest');
+  assert.equal(existsSync(ranMarker), true, 'gitignored local .venv/bin/pytest should execute cleanly');
+
+  // 3. Untracked venv/bin/pytest (when only .venv/ is ignored) reports venv/bin/ and "venv/" .gitignore guidance.
+  mkdirSync(join(repo, 'venv', 'bin'), { recursive: true });
+  writeFileSync(join(repo, 'venv', 'bin', 'pytest'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const venvFail = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(venvFail.exitCode, EXIT_FAILED);
+  assert.equal(venvFail.receipt.test, null);
+  const plainVenvErr = venvFail.receipt.diff.errors.find(e => e.includes('[diff-shadow-bin]') && e.includes('venv/bin/pytest'));
+  assert.ok(plainVenvErr, JSON.stringify(venvFail.receipt.diff.errors));
+  assert.doesNotMatch(plainVenvErr, /node_modules\/\.bin/);
+  assert.match(plainVenvErr, /under venv\/bin\//);
+  assert.match(plainVenvErr, /Add "venv\/" to \.gitignore/i);
 });

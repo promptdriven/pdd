@@ -15,8 +15,10 @@ const UTILITY_TEST_DIR = /(?:^|\/)(?:helpers?|fixtures?|mocks?|__mocks__|__fixtu
 const DOC_OR_FIXTURE_PATH = /(?:^|\/)(?:docs?|fixtures?|__fixtures__)\/|\.md$/i;
 const SNAPSHOT_PATH = /\.snap$|(?:^|\/)__snapshots__\//i;
 const HARNESS_PATH = /(?:^|\/)(?:pdd\.json|rules\/lint\/[^/]+\.json|package\.json|vitest\.config\.[^/]+|jest\.config\.[^/]+|pytest\.ini|pyproject\.toml|conftest\.py|tox\.ini|setup\.cfg|\.github\/workflows\/[^/]+\.ya?ml)$/i;
-const SHADOW_BIN_PATH_RE = /(?:^|\/)(?:node_modules\/\.bin|\.venv\/bin|venv\/bin)\/.+/;
 export const SHADOW_RUNTIME_BINS = ['node', 'npm', 'python', 'python3', 'pytest', 'go', 'cargo', 'sh', 'bash'];
+const SHADOW_RUNTIME_BIN_SET = new Set(SHADOW_RUNTIME_BINS);
+const SHADOW_BIN_ALL_PATHSPECS = [':(glob)**/node_modules/.bin/**', ':(glob)**/.venv/bin/**', ':(glob)**/venv/bin/**'];
+const SHADOW_BIN_VENV_PATHSPECS = [':(glob)**/.venv/bin/**', ':(glob)**/venv/bin/**'];
 const PROD_CODE_EXT_RE = /\.(?:[cm]?[jt]s|[jt]sx|py|go|rs)$/i;
 const JS_BOUNDARY_IMPORT_RE = /(?:from\s+|require\s*\(\s*|import\s*\(\s*)['"`](?:node:)?(?:http|https|http2|net|tls|dgram|child_process)['"`]/;
 const JS_BOUNDARY_CALL_RE = /\b(?:http|https|http2|net|tls)\s*\.\s*createServer\s*\(|\b(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|fork)\s*\(|(?<![.\w$])(?:globalThis\s*\.\s*)?fetch\s*\(/;
@@ -366,43 +368,113 @@ function analyzeTestBoundaryCoverage(source, lang) {
   return { hasMock, hasRealUnmockedBoundary: Boolean(realChildProc || realHttpOrNet || realFetch) };
 }
 
+export function matchShadowBinPath(relPath) {
+  if (typeof relPath !== 'string' || !relPath) return null;
+  const parts = relPath.split('/');
+  for (let i = 0; i < parts.length - 2; i++) {
+    const a = parts[i];
+    const b = parts[i + 1];
+    if ((a === 'node_modules' && b === '.bin') || ((a === '.venv' || a === 'venv') && b === 'bin')) {
+      const rest = parts.slice(i + 2);
+      if (!rest.some(Boolean)) return null;
+      const prefix = `${parts.slice(0, i + 2).join('/')}/`;
+      const rootDir = `${parts.slice(0, i + 1).join('/')}/`;
+      const matchedDir = `${a}/${b}/`;
+      const ignoreDir = `${a}/`;
+      const kind = a === 'node_modules' ? 'node_modules' : 'venv';
+      const binaryName = rest.filter(Boolean).at(-1) ?? '';
+      return { prefix, rootDir, matchedDir, ignoreDir, kind, binaryName };
+    }
+  }
+  return null;
+}
+
+export function formatShadowBinaryError(hitOrPath, { source = null, rerun = 'pdd lint --diff' } = {}) {
+  const relPath = typeof hitOrPath === 'string' ? hitOrPath : String(hitOrPath?.path ?? '');
+  const resolvedSource = source ?? (typeof hitOrPath === 'object' ? hitOrPath?.source ?? null : null);
+  const match = matchShadowBinPath(relPath);
+  const prefix = match?.prefix ?? (typeof hitOrPath === 'object' && hitOrPath?.prefix ? hitOrPath.prefix : 'shadow binary path');
+  const ignoreDir = match?.ignoreDir ?? '';
+  const rootDir = match?.rootDir ?? ignoreDir;
+  const isVenv = match?.kind === 'venv';
+  const isCoreRuntimeBin = match?.kind === 'node_modules' && SHADOW_RUNTIME_BIN_SET.has(match.binaryName);
+
+  let invariant;
+  let fix;
+
+  if (isVenv) {
+    if (resolvedSource === 'untracked') {
+      invariant = `Untracked shadow binary "${relPath}" under ${prefix} (Python virtual environment) can intercept repository test commands`;
+      fix = `Add "${ignoreDir}" to .gitignore for a local Python virtual environment, or remove "${relPath}" so host toolchain binaries are not shadowed`;
+    } else if (resolvedSource === 'tracked') {
+      invariant = `Git-tracked shadow binary "${relPath}" under ${prefix} (Python virtual environment) can intercept repository test commands`;
+      fix = `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${rootDir}\`) and add "${ignoreDir}" to .gitignore`;
+    } else {
+      invariant = `Shadow binary "${relPath}" under ${prefix} (Python virtual environment) can intercept repository test commands`;
+      fix = `Add "${ignoreDir}" to .gitignore if this is an untracked local Python virtual environment, or remove "${relPath}" so host toolchain binaries are not shadowed`;
+    }
+  } else if (resolvedSource === 'on-disk') {
+    invariant = `Shadow binary "${relPath}" under ${prefix} shadows core runtime binary "${match?.binaryName || relPath}" on PATH during test commands`;
+    fix = `Remove "${relPath}" so repository commands execute the authentic host toolchain`;
+  } else if (resolvedSource === 'untracked') {
+    invariant = `Untracked shadow binary "${relPath}" under ${prefix} can intercept repository test commands`;
+    fix = isCoreRuntimeBin || !ignoreDir
+      ? `Remove "${relPath}" so repository commands execute the authentic host toolchain`
+      : `Add "${ignoreDir}" to .gitignore for local dependencies, or remove "${relPath}" so host toolchain binaries are not shadowed`;
+  } else if (resolvedSource === 'tracked') {
+    invariant = `Git-tracked shadow binary "${relPath}" under ${prefix} can intercept repository test commands`;
+    fix = isCoreRuntimeBin || !ignoreDir
+      ? `Remove "${relPath}" from git tracking and disk so repository commands execute the authentic host toolchain`
+      : `Remove "${relPath}" from git tracking (for example \`git rm -r --cached ${rootDir}\`) and add "${ignoreDir}" to .gitignore`;
+  } else {
+    invariant = `Shadow binary "${relPath}" under ${prefix} can intercept repository test commands`;
+    fix = `Remove "${relPath}" so host toolchain binaries are not shadowed`;
+  }
+
+  const detail = formatTeachingDetail({ invariant, fix, rerun });
+  return {
+    path: relPath,
+    line: 1,
+    code: 'diff-shadow-bin',
+    formatted: `Error: diff gate: ${relPath}:1 [diff-shadow-bin] ${detail}`,
+  };
+}
+
 export function detectShadowBinaries(root, { touchedFiles = [], baseSha = null } = {}) {
   const hits = [];
   const seen = new Set();
-  const addHit = (relPath, reason) => {
+  const addHit = (relPath, source, buildReason) => {
     if (!relPath || seen.has(relPath)) return;
+    const match = matchShadowBinPath(relPath);
+    if (!match) return;
     seen.add(relPath);
-    hits.push({ path: relPath, reason });
+    const reason = typeof buildReason === 'function' ? buildReason(match) : String(buildReason);
+    hits.push({ path: relPath, prefix: match.prefix, kind: match.kind, source, reason });
   };
 
-  for (const rel of touchedFiles) {
-    if (SHADOW_BIN_PATH_RE.test(rel)) {
-      addHit(rel, 'diff modifies or adds a shadow binary under node_modules/.bin/ or .venv/bin/ or venv/bin/');
-    }
-  }
   if (root && baseSha) {
-    const diffBin = spawnSync('git', ['diff', '--name-only', '-z', baseSha, '--', 'node_modules/.bin', '.venv/bin', 'venv/bin'], {
-      cwd: root, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (diffBin.status === 0 && diffBin.stdout) {
-      for (const rel of diffBin.stdout.toString('utf8').split('\0').filter(Boolean)) {
-        addHit(rel, 'git diff modifies or adds a shadow binary under node_modules/.bin/, .venv/bin/, or venv/bin/');
-      }
-    }
-    const trackedVenvBin = spawnSync('git', ['ls-files', '-z', '--', '.venv/bin', 'venv/bin'], {
+    const trackedVenvBin = spawnSync('git', ['ls-files', '-z', '--', ...SHADOW_BIN_VENV_PATHSPECS], {
       cwd: root, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
     });
     if (trackedVenvBin.status === 0 && trackedVenvBin.stdout) {
       for (const rel of trackedVenvBin.stdout.toString('utf8').split('\0').filter(Boolean)) {
-        addHit(rel, 'git-tracked virtualenv binary under .venv/bin/ or venv/bin/');
+        addHit(rel, 'tracked', m => `git-tracked virtualenv binary under ${m.prefix}`);
       }
     }
-    const untrackedBin = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', 'node_modules/.bin', '.venv/bin', 'venv/bin'], {
+    const diffBin = spawnSync('git', ['diff', '--diff-filter=d', '--name-only', '-z', baseSha, '--', ...SHADOW_BIN_ALL_PATHSPECS], {
+      cwd: root, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (diffBin.status === 0 && diffBin.stdout) {
+      for (const rel of diffBin.stdout.toString('utf8').split('\0').filter(Boolean)) {
+        addHit(rel, 'tracked', m => `git diff modifies or adds a shadow binary under ${m.prefix}`);
+      }
+    }
+    const untrackedBin = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...SHADOW_BIN_ALL_PATHSPECS], {
       cwd: root, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
     });
     if (untrackedBin.status === 0 && untrackedBin.stdout) {
       for (const rel of untrackedBin.stdout.toString('utf8').split('\0').filter(Boolean)) {
-        addHit(rel, 'untracked shadow binary under node_modules/.bin/, .venv/bin/, or venv/bin/');
+        addHit(rel, 'untracked', m => `untracked shadow binary under ${m.prefix}`);
       }
     }
   }
@@ -412,12 +484,15 @@ export function detectShadowBinaries(root, { touchedFiles = [], baseSha = null }
       try {
         const st = lstatSync(join(root, 'node_modules', '.bin', bin));
         if (st.isFile() || st.isSymbolicLink()) {
-          addHit(rel, `core runtime binary "${bin}" exists inside node_modules/.bin/ and shadows PATH during test commands`);
+          addHit(rel, 'on-disk', `core runtime binary "${bin}" exists inside node_modules/.bin/ and shadows PATH during test commands`);
         }
       } catch {
         // absent
       }
     }
+  }
+  for (const rel of touchedFiles) {
+    addHit(rel, 'diff', m => `diff modifies or adds a shadow binary under ${m.prefix}`);
   }
   return hits;
 }
@@ -430,13 +505,9 @@ export function analyzeDiffEntries(entries = []) {
 
   for (const entry of entries) {
     const newPath = entry.newPath || '', oldPath = entry.oldPath || '', activePath = newPath || oldPath;
-    if (newPath && SHADOW_BIN_PATH_RE.test(newPath)) {
-      const detail = formatTeachingDetail({
-        invariant: `Shadow binary "${newPath}" under node_modules/.bin/ can intercept repository test commands`,
-        fix: `Remove "${newPath}" so host toolchain binaries are not shadowed`,
-        rerun: 'pdd lint --diff',
-      });
-      errors.push({ path: newPath, line: 1, code: 'diff-shadow-bin', formatted: `Error: diff gate: ${newPath}:1 [diff-shadow-bin] ${detail}` });
+    if (newPath && matchShadowBinPath(newPath)) {
+      const source = entry.untracked === true ? 'untracked' : (entry.untracked === false ? 'tracked' : 'diff');
+      errors.push(formatShadowBinaryError(newPath, { source, rerun: 'pdd lint --diff' }));
     }
     if (newPath && entry.after) {
       for (const hit of findExecutableOnlyMarkers(entry.after, newPath)) {
@@ -566,7 +637,7 @@ export function runDiffSpotlight({ cwd, baseRef, filterPaths = null } = {}) {
     const oldPath = st === 'A' ? '' : first, newPath = st === 'D' ? '' : second;
     const before = oldPath ? (spawnSync('git', ['show', `${baseSha}:${oldPath}`], { cwd: realRoot, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }).stdout ?? '') : '';
     const after = newPath ? (readSafeUtf8(realRoot, newPath) ?? '') : '';
-    entries.push({ status: st, oldPath, newPath, before, after });
+    entries.push({ status: st, oldPath, newPath, before, after, untracked: false });
     if (newPath) { seenPaths.add(newPath); seenNewPaths.add(newPath); }
     if (oldPath) seenPaths.add(oldPath);
   }
@@ -578,7 +649,7 @@ export function runDiffSpotlight({ cwd, baseRef, filterPaths = null } = {}) {
     if (seenNewPaths.has(rel)) continue;
     seenNewPaths.add(rel);
     seenPaths.add(rel);
-    entries.push({ status: 'A', oldPath: '', newPath: rel, before: '', after: readSafeUtf8(realRoot, rel) ?? '' });
+    entries.push({ status: 'A', oldPath: '', newPath: rel, before: '', after: readSafeUtf8(realRoot, rel) ?? '', untracked: true });
   }
   const filterSet = filterPaths ? new Set(filterPaths) : null;
   const scopedEntries = filterSet
@@ -593,14 +664,9 @@ export function runDiffSpotlight({ cwd, baseRef, filterPaths = null } = {}) {
   const changedEntries = entries.map(({ status, oldPath, newPath }) => ({ status, oldPath, newPath }));
 
   const analysis = analyzeDiffEntries(scopedEntries);
-  for (const hit of detectShadowBinaries(realRoot, { touchedFiles: [...seenPaths], baseSha })) {
+  for (const hit of detectShadowBinaries(realRoot, { touchedFiles: [...presentNewPaths], baseSha })) {
     if (!analysis.errors.some(e => e.code === 'diff-shadow-bin' && e.path === hit.path)) {
-      const detail = formatTeachingDetail({
-        invariant: `Shadow binary "${hit.path}" detected (${hit.reason})`,
-        fix: `Remove "${hit.path}" so repository commands execute the authentic host toolchain`,
-        rerun: 'pdd lint --diff',
-      });
-      analysis.errors.push({ path: hit.path, line: 1, code: 'diff-shadow-bin', formatted: `Error: diff gate: ${hit.path}:1 [diff-shadow-bin] ${detail}` });
+      analysis.errors.push(formatShadowBinaryError(hit, { rerun: 'pdd lint --diff' }));
       analysis.ok = false;
     }
   }
