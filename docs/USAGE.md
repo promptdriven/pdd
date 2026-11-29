@@ -73,7 +73,7 @@ which -a pdd    # the first line must be in your global npm or Volta bin folder
 
 Important:
 
-- Always install and update `@promptdriven/pdd` (or `github:promptdriven/pdd` for a Git tag/branch).
+- Always install and update `@promptdriven/pdd` (or `github:promptdriven/pdd` for a Git tag/branch; npm 12+ requires `--allow-git=root` for Git specs).
 - Do not run `npm install -g pdd`. That installs a different, unrelated package from the npm registry.
 - Do not run `npm update -g`. npm thinks that the unrelated registry package is a newer version of PDD, and it would replace your pdd with it. You can see this with `npm outdated -g`.
 - If npm says `EEXIST` on `<prefix>/bin/pdd`, an unscoped `pdd` npm package still owns `bin/pdd` while PDD installs as `@promptdriven/pdd`. Remove the unscoped package first instead of passing `--force`: `npm uninstall -g pdd && npm install -g @promptdriven/pdd`.

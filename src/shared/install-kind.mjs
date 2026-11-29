@@ -236,24 +236,33 @@ export function resolveInstalledBinEntry(pkgRoot, fs = nativeFs) {
   return null;
 }
 
+// npm 12 defaults allow-git to "none"; root-only keeps transitive Git dependencies blocked.
+export function isGitInstallSpec(spec) {
+  if (typeof spec !== 'string') return false;
+  const s = spec.trim();
+  return /^(?:github:|gitlab:|bitbucket:|gist:|git\+|git:\/\/)/i.test(s) || /\.git(?:#.*)?$/i.test(s);
+}
+
 export function npmCommandForInstall(install, action, spec, env = process.env) {
+  const gitArgs = action === 'install' && isGitInstallSpec(spec) ? ['--allow-git=root'] : [];
   if (install?.kind === 'volta') {
     return {
       command: install.npmBin,
-      args: [action, '-g', '--ignore-scripts', '--no-audit', '--no-fund', spec],
+      args: [action, '-g', '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
       env: scrubVoltaEnv(env, install.voltaHome),
     };
   }
   return {
     command: 'npm',
-    args: [action, '-g', '--prefix', install.prefix, '--ignore-scripts', '--no-audit', '--no-fund', spec],
+    args: [action, '-g', '--prefix', install.prefix, '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
     env,
   };
 }
 
 export function formatNpmInstallCommand(install, spec) {
-  if (install?.kind === 'volta') return `npm install -g --ignore-scripts ${spec}`;
-  return `npm install -g --prefix ${quoteShellArg(install.prefix)} --ignore-scripts ${spec}`;
+  const flags = isGitInstallSpec(spec) ? '--ignore-scripts --allow-git=root' : '--ignore-scripts';
+  if (install?.kind === 'volta') return `npm install -g ${flags} ${spec}`;
+  return `npm install -g --prefix ${quoteShellArg(install.prefix)} ${flags} ${spec}`;
 }
 
 export function formatNpmUninstallCommand(install) {

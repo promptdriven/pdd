@@ -200,8 +200,8 @@ test('#2710/#3645 maybeAutoUpdateAutopilot fails closed on gh api errors, falls 
   });
   assert.deepEqual(preUpdated, { action: 'updated', fromVersion: '0.1.31', toVersion: '0.1.33' });
   assert.ok(releaseCmds.some(c => c[0] === 'gh' && c[2] === 'repos/promptdriven/pdd/releases?per_page=10'));
-  assert.ok(releaseCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && c.includes('@promptdriven/pdd@0.1.33')));
-  assert.ok(releaseCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && c.includes('github:promptdriven/pdd#alpha-v0.1.33')));
+  assert.ok(releaseCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && !c.includes('--allow-git=root') && c.includes('@promptdriven/pdd@0.1.33')));
+  assert.ok(releaseCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && c.includes('--allow-git=root') && c.includes('github:promptdriven/pdd#alpha-v0.1.33')));
 
   // 4. In main mode, installs pinned commit SHA (not mutable #main) with --ignore-scripts.
   now += 61 * 60 * 1000;
@@ -225,7 +225,7 @@ test('#2710/#3645 maybeAutoUpdateAutopilot fails closed on gh api errors, falls 
     },
   });
   assert.equal(mainUpdated.action, 'updated');
-  assert.ok(mainCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && c.includes(`github:promptdriven/pdd#${pinnedSha}`)));
+  assert.ok(mainCmds.some(c => c[0] === 'npm' && c.includes('--ignore-scripts') && c.includes('--allow-git=root') && c.includes(`github:promptdriven/pdd#${pinnedSha}`)));
   assert.ok(!mainCmds.some(c => c.includes('github:promptdriven/pdd#main')));
 });
 
@@ -384,7 +384,7 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     cwd: repoDir,
   }, { uid: process.getuid() });
   assert.equal(resMain.exitCode, 0, errMain.text);
-  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
+  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('--allow-git=root') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
   assert.ok(!spawned.some(cmd => cmd.includes('github:promptdriven/pdd#main')));
 });
 
@@ -620,5 +620,5 @@ test('#3474 hasLegacyUnscopedPdd guards and Autopilot self-update unscoped migra
   assert.ok(preservedAutoBackup, 'staged backup directory preserved in maybeAutoUpdateAutopilot when restore fails');
   assert.match(autoRbFail.error, /unscoped pdd was removed and rollback failed \(staged backup preserved at /);
   assert.ok(autoRbFail.error.includes(preservedAutoBackup), autoRbFail.error);
-  assert.ok(autoRbFail.error.includes(`npm install -g --prefix ${autoQuoted} --ignore-scripts github:promptdriven/pdd#alpha-v${targetVersion}`), autoRbFail.error);
+  assert.ok(autoRbFail.error.includes(`npm install -g --prefix ${autoQuoted} --ignore-scripts --allow-git=root github:promptdriven/pdd#alpha-v${targetVersion}`), autoRbFail.error);
 });

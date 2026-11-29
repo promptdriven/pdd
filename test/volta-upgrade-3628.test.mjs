@@ -1,13 +1,18 @@
 import './helpers/test-home.mjs';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   classifyInstallKind,
   detectGlobalInstallPrefix,
+  formatNpmInstallCommand,
   hasLegacyUnscopedPdd,
+  isGitInstallSpec,
+  npmCommandForInstall,
   resolveInstalledBinEntry,
   resolveVoltaNpmBin,
   scrubVoltaEnv,
@@ -349,7 +354,7 @@ test('#3628/#3645 maybeAutoUpdateAutopilot & runCliUpgrade upgrade Volta install
   );
   assert.equal(cliFail.exitCode, 1);
   assert.doesNotMatch(failErr, /--prefix/);
-  assert.match(failErr, /npm install -g --ignore-scripts github:promptdriven\/pdd#v0\.4\.0 && pdd setup/);
+  assert.match(failErr, /npm install -g --ignore-scripts --allow-git=root github:promptdriven\/pdd#v0\.4\.0 && pdd setup/);
 
   // Security & reliability guards:
   // 1. resolveInstalledBinEntry rejects `..` traversal, absolute paths, and escaping symlinks.
@@ -379,4 +384,46 @@ test('#3628/#3645 maybeAutoUpdateAutopilot & runCliUpgrade upgrade Volta install
   });
   assert.equal(sigRes.exitCode, 1);
   assert.match(sigErr, /killed by SIGKILL/);
+});
+
+test('#3734 Git install specs pass --allow-git=root (npm 12+ EALLOWGIT); registry specs and uninstall do not', () => {
+  for (const spec of ['github:promptdriven/pdd#v0.1.54', 'git+https://github.com/promptdriven/pdd.git', 'git://github.com/promptdriven/pdd.git', 'https://github.com/promptdriven/pdd.git#main']) {
+    assert.equal(isGitInstallSpec(spec), true, spec);
+  }
+  for (const spec of ['@promptdriven/pdd@0.1.54', 'pdd', '@promptdriven/pdd@latest', undefined]) {
+    assert.equal(isGitInstallSpec(spec), false, String(spec));
+  }
+  const volta = { kind: 'volta', npmBin: '/v/bin/npm', voltaHome: '/v', prefix: '/v' };
+  const classic = { kind: 'npm-global', prefix: '/opt/npm' };
+  const git = 'github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567';
+  assert.deepEqual(npmCommandForInstall(volta, 'install', git, {}).args,
+    ['install', '-g', '--ignore-scripts', '--allow-git=root', '--no-audit', '--no-fund', git]);
+  assert.deepEqual(npmCommandForInstall(classic, 'install', git, {}).args,
+    ['install', '-g', '--prefix', '/opt/npm', '--ignore-scripts', '--allow-git=root', '--no-audit', '--no-fund', git]);
+  for (const install of [volta, classic]) {
+    assert.ok(!npmCommandForInstall(install, 'install', '@promptdriven/pdd@0.1.54', {}).args.some(a => a.startsWith('--allow-git')));
+    assert.ok(!npmCommandForInstall(install, 'uninstall', 'pdd', {}).args.some(a => a.startsWith('--allow-git')));
+    assert.doesNotMatch(formatNpmInstallCommand(install, '@promptdriven/pdd@0.1.54'), /--allow-git/);
+  }
+  assert.equal(formatNpmInstallCommand(volta, git), `npm install -g --ignore-scripts --allow-git=root ${git}`);
+  assert.equal(formatNpmInstallCommand(classic, git), `npm install -g --prefix '/opt/npm' --ignore-scripts --allow-git=root ${git}`);
+});
+
+test('#3734 pdd-cli wrapper passes --allow-git=root only for its github: fallback specs', t => {
+  if (spawnSync('python3', ['--version']).status !== 0) return t.skip('python3 unavailable');
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-3734-py-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, 'npm.log');
+  const npmBin = join(dir, 'npm');
+  writeFileSync(npmBin, `#!/bin/sh\necho "$*" >> '${log}'\nexit 1\n`, { mode: 0o755 });
+  const code = 'import sys; from pathlib import Path; from pdd_cli.cli import _install_into_cache as f; '
+    + `f("0.1.54", Path(sys.argv[1]), {"PDD_NPM_BIN": ${JSON.stringify(npmBin)}, "PATH": ""})`;
+  const res = spawnSync('python3', ['-I', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('../python', import.meta.url)))}); ${code}`, join(dir, 'cache')], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const lines = readFileSync(log, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.doesNotMatch(lines[0], /--allow-git/);
+  assert.match(lines[0], /@promptdriven\/pdd@0\.1\.54$/);
+  assert.match(lines[1], /--allow-git=root github:promptdriven\/pdd#v0\.1\.54$/);
+  assert.match(lines[2], /--allow-git=root github:promptdriven\/pdd#alpha-v0\.1\.54$/);
 });

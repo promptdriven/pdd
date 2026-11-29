@@ -187,6 +187,8 @@ def _install_into_cache(
                 "--no-audit",
                 "--no-fund",
                 "--package-lock=false",
+                # npm 12+ refuses Git specs unless allowed; root-only keeps transitive Git deps blocked.
+                *(["--allow-git=root"] if spec.startswith("github:") else []),
                 spec,
             ],
             env=dict(env),

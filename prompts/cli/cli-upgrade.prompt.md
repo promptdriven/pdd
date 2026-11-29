@@ -16,6 +16,7 @@ Own `src/setup/cli-upgrade.mjs`. Export `detectGlobalInstallPrefix(packageRoot, 
 - **npm-first install with GitHub tag fallback:**
   - On the release channel (`main: false`), resolve the newest version via `pickLatestRelease` and install `@promptdriven/pdd@<version>` first. If npm registry install fails (and is not an `EEXIST` collision), fall back once to `github:promptdriven/pdd#<tag>`.
   - On `--main`, resolve the 40-hex commit SHA of `promptdriven/pdd` `main` and install `github:promptdriven/pdd#<sha>`.
+  - Build every npm install/uninstall invocation and printed retry command through `npmCommandForInstall`/`formatNpmInstallCommand`, which add `--allow-git=root` for Git specs (required by npm 12+).
 - **Clean `EEXIST` remediation (no legacy backup/rollback):**
   - When `npm install` fails with `EEXIST`, print a clear 4-part remediation naming the conflicting `bin/pdd` path, the `npm uninstall -g pdd` fix, and the retry command without running destructive backup/rollback logic.
 - **Two-step post-upgrade delegation, skill & MCP refresh, and honest reporting (`#3645`):**
