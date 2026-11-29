@@ -284,9 +284,19 @@ export async function runBlindBuild({root, words = [], builds = 1, agent = null,
   if (gitTop.status !== 0 || !gitTop.stdout?.trim()) { stderr.write('No Git project root is available.\n'); return 2; }
   const gitRoot = gitTop.stdout.trim();
   if (resume !== null) {
-    if (!/^[A-Za-z0-9._-]+$/.test(resume)) { stderr.write(`Unknown blind build run: ${resume}\n`); return 2; }
+    if (resume === '.' || resume === '..' || !/^[A-Za-z0-9._-]+$/.test(resume)) { stderr.write(`Unknown blind build run: ${resume}\n`); return 2; }
     const saved = readJsonFile(join(gitRoot, '.pdd', 'blind-build', resume, 'state.json'));
-    if (!object(saved.value)) { stderr.write(`Unknown blind build run: ${resume}\n`); return 2; }
+    if (saved.reason?.endsWith('is missing')) { stderr.write(`Unknown blind build run: ${resume}\n`); return 2; }
+    const validState = object(saved.value)
+      && Array.isArray(saved.value.words) && saved.value.words.every(word => typeof word === 'string')
+      && [1, 2].includes(saved.value.builds)
+      && (saved.value.agent === null || saved.value.agent === undefined || typeof saved.value.agent === 'string')
+      && typeof saved.value.base === 'string' && saved.value.base.length > 0
+      && object(saved.value.manifest) && Array.isArray(saved.value.manifest.files)
+      && saved.value.manifest.files.every(file => object(file) && typeof file.path === 'string' && typeof file.sha256 === 'string')
+      && Array.isArray(saved.value.agents) && saved.value.agents.length > 0
+      && saved.value.agents.every(item => object(item) && ['build', 'probe'].includes(item.role) && typeof item.name === 'string' && typeof item.folder === 'string');
+    if (!validState) { stderr.write(`Blind build ${resume}: saved run state is invalid; start a new run.\n`); return 2; }
     state = saved.value;
     words = state.words; builds = state.builds;
   }

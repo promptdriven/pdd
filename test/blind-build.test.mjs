@@ -245,3 +245,94 @@ test('the CLI routes --blind-build and refuses mixed options before any agent ru
   const two = run(['--blind-build', '--builds', '2', '--timeout', '5', '--agent', 'no-such-agent', 'shout']);
   assert.equal(two.status, 2); assert.doesNotMatch(two.stderr, /--builds must be/); assert.match(two.stderr, /Unknown agent: no-such-agent/);
 });
+test('--builds, --agent and --resume require --blind-build and exit 2 without touching the hosted runtime', () => {
+  const root = project();
+  const run = args => spawnSync(process.execPath, [bin, 'test', ...args], {cwd:root, encoding:'utf8', env:{...process.env, GH_TOKEN:'', GITHUB_TOKEN:'', PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
+  for (const args of [['--builds', '2', 'shout'], ['--agent', 'codex', 'shout'], ['--resume', 'abc'], ['--target', 'code', '--builds', '2']]) {
+    const result = run(args);
+    assert.equal(result.status, 2, `${args.join(' ')}: ${result.stdout}${result.stderr}`);
+    assert.equal(result.stdout, '', `${args.join(' ')} must not emit hosted check output`);
+    assert.match(result.stderr, /Use pdd test --blind-build with --builds, --agent or --resume/);
+    assert.doesNotMatch(result.stderr, /Check plan:/);
+  }
+});
+
+test('--resume rejects dot path segments and malformed state.json cleanly with exit 2', async () => {
+  const root = project(), agents = fakeAgents();
+  // Even if .pdd/state.json exists, --resume .. must never traverse out of .pdd/blind-build/.
+  mkdirSync(join(root, '.pdd'), {recursive:true});
+  writeFileSync(join(root, '.pdd/state.json'), JSON.stringify({rogue:true}));
+  for (const badId of ['.', '..']) {
+    const res = await blind(root, {resume:badId, words:[]}, {runAgent:agents.runAgent});
+    assert.equal(res.code, 2, badId);
+    assert.match(res.err, new RegExp(`Unknown blind build run: ${badId.replace(/\./g, '\\.')}`));
+  }
+  const cliDotDot = spawnSync(process.execPath, [bin, 'test', '--blind-build', '--resume', '..'], {cwd:root, encoding:'utf8', env:{...process.env, GH_TOKEN:'', GITHUB_TOKEN:'', PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
+  assert.equal(cliDotDot.status, 2, cliDotDot.stderr);
+  assert.match(cliDotDot.stderr, /Unknown blind build run: \.\./);
+  assert.doesNotMatch(cliDotDot.stderr, /internal error/);
+
+  // Malformed JSON and missing required fields in .pdd/blind-build/<id>/state.json exit 2 cleanly.
+  for (const [id, content] of [['badjson', '{not json'], ['incomplete', JSON.stringify({rogue:true})]]) {
+    mkdirSync(join(root, '.pdd/blind-build', id), {recursive:true});
+    writeFileSync(join(root, '.pdd/blind-build', id, 'state.json'), content);
+    const res = await blind(root, {resume:id, words:[]}, {runAgent:agents.runAgent});
+    assert.equal(res.code, 2, id);
+    assert.match(res.err, /saved run state is invalid/);
+  }
+  assert.equal(agents.calls.length, 0);
+});
+
+test('--blind-build accepts --target code and rejects incompatible --target values and mixes', () => {
+  const root = project();
+  const run = args => spawnSync(process.execPath, [bin, 'test', ...args], {cwd:root, encoding:'utf8', env:{...process.env, GH_TOKEN:'', GITHUB_TOKEN:'', PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
+  const okTarget = run(['--blind-build', '--target', 'code', '--agent', 'no-such-agent', 'shout']);
+  assert.equal(okTarget.status, 2);
+  assert.match(okTarget.stderr, /Unknown agent: no-such-agent/);
+  for (const target of ['both', 'interpreter']) {
+    const bad = run(['--blind-build', '--target', target, 'shout']);
+    assert.equal(bad.status, 2, target);
+    assert.equal(bad.stdout, '', target);
+    assert.doesNotMatch(bad.stderr, /Unknown agent|Check plan:/);
+  }
+  const lintMix = run(['--lint', '--blind-build']);
+  assert.equal(lintMix.status, 2);
+  assert.match(lintMix.stderr, /do(?:es)? not work together|mix of options/i);
+  const liveMix = run(['--live-local', '--command-manifest', 'manifest.json', '--blind-build']);
+  assert.equal(liveMix.status, 2);
+  assert.match(liveMix.stderr, /unavailable with --live-local/);
+});
+
+test('outcomeOf treats status "stuck" as unfinished with a resumable checkpoint, and exit 0 without files fails cases', async () => {
+  const root = project();
+  let stuck = true;
+  const agents = fakeAgents({outcome:(request, index) => {
+    if (index === 1 && stuck) {
+      writeFileSync(join(request.cwd, 'pdd-progress.json'), JSON.stringify({status:'stuck', done:['read prompt'], doing:'handle -0', stuck_on:'prompt is silent on -0'}));
+      writeFileSync(request.log, 'agent log line\n');
+      return {code:0, skipWork:true};
+    }
+    return {code:0};
+  }});
+  const first = await blind(root, {}, {runAgent:agents.runAgent, id:() => 'stuck-run'});
+  assert.equal(first.code, 1);
+  assert.equal(first.report.builds[0].finished, false);
+  assert.equal(first.report.builds[0].cases, null);
+  assert.equal(first.report.builds[0].checkpoint.reason, 'stuck');
+  assert.match(first.out, /build-1 not finished \(stuck\): doing handle -0; stuck on prompt is silent on -0/);
+  stuck = false;
+  const resumed = await blind(root, {resume:'stuck-run', words:[]}, {runAgent:agents.runAgent});
+  assert.equal(resumed.code, 0, resumed.out + resumed.err);
+  assert.equal(resumed.report.builds[0].finished, true);
+
+  // Exit 0 without status "stuck" and without writing the command file counts as finished and fails closed on cases.
+  const emptyAgents = fakeAgents({outcome:request => {
+    writeFileSync(join(request.cwd, 'pdd-progress.json'), JSON.stringify({status:'done', done:[], doing:null, stuck_on:null}));
+    return {code:0, skipWork:true};
+  }});
+  const empty = await blind(root, {}, {runAgent:emptyAgents.runAgent, id:() => 'empty-run'});
+  assert.equal(empty.code, 1);
+  assert.equal(empty.report.builds[0].finished, true);
+  assert.equal(empty.report.builds[0].checkpoint, null);
+  assert.equal(empty.report.builds[0].cases.passed, 0);
+});
