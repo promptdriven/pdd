@@ -317,6 +317,7 @@ jobs:
 
       - name: Install live from npm, run expect checks, and verify real upgrade
         env:
+          GH_TOKEN: ${{ github.token }}
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}
           DIST_TAG: ${{ needs.build.outputs.dist_tag }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}

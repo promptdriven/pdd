@@ -448,6 +448,18 @@ function fail(code, section, message, extra) {
   throw new CompileAbort(refusal(code, section, message, extra));
 }
 
+const STEP_RESULT_IN_CHECK = '"$step" resolves only in step "input"; a check cannot compare against an earlier step\'s result. Write the expected value literally.';
+function refuseStepResult(value, section, extra) {
+  const walk = item => {
+    if (Array.isArray(item)) { item.forEach(walk); return; }
+    if (!isPlainObject(item)) return;
+    if (Object.hasOwn(item, '$step_result')) fail('invalid-step-ref', section, STEP_RESULT_IN_CHECK, extra);
+    Object.values(item).forEach(walk);
+  };
+  walk(value);
+  return value;
+}
+
 function parseCriterionSpec(raw, storyItems, section, extra) {
   if (typeof raw === 'number') {
     if (!Number.isSafeInteger(raw) || raw < 1) {
@@ -1213,9 +1225,11 @@ export function compileScenario(doc, { path = 'tests/story.json', storyPath = nu
       }
       stepInputs.set(stepId, cloneExact(stepInput));
 
+      // A step result resolves only in step input (#3748); in a check it would stay a literal that never matches.
+      const checkValue = (val, subSec) => refuseStepResult(expandValue(val, subSec, [], stepAt), subSec, stepAt);
       const expandCheckItem = (item, criterionId, checkSection) => {
         if (Array.isArray(item)) {
-          return expandTupleChecks(item, criterionId, entryPath, checkSection, at, (val, subSec) => expandValue(val, subSec, [], stepAt));
+          return expandTupleChecks(item, criterionId, entryPath, checkSection, at, checkValue);
         }
         if (!isPlainObject(item)) {
           fail('invalid-check', checkSection, 'Each check must be an object or tuple array.', at);
@@ -1226,7 +1240,7 @@ export function compileScenario(doc, { path = 'tests/story.json', storyPath = nu
         }
         const normCid = resolveCriterionRef(rawCid, checkSection, at);
         const norm = Object.hasOwn(item, 'op') ? normalizeOp(item.op, checkSection, at) : { op: item.op };
-        const outCheck = { ...expandValue(item, checkSection, [], stepAt), criterion_id: normCid, op: norm.op };
+        const outCheck = { ...checkValue(item, checkSection), criterion_id: normCid, op: norm.op };
         if ((outCheck.op === 'at_least' || outCheck.op === 'at_most') && !Object.hasOwn(outCheck, 'measure')) {
           outCheck.measure = norm.measure ?? 'value';
         }
@@ -1254,7 +1268,7 @@ export function compileScenario(doc, { path = 'tests/story.json', storyPath = nu
               fail('invalid-check', checkSec, 'A tuple inside array "checks" must start with criterion ID: [criterion, target, ...].', at);
             }
             const critId = resolveCriterionRef(item[0], `${checkSec}[0]`, at);
-            compiledChecks.push(...expandTupleChecks(item.slice(1), critId, entryPath, checkSec, at, (val, subSec) => expandValue(val, subSec, [], stepAt)));
+            compiledChecks.push(...expandTupleChecks(item.slice(1), critId, entryPath, checkSec, at, checkValue));
           } else {
             compiledChecks.push(...expandCheckItem(item, undefined, checkSec));
           }

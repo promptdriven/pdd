@@ -183,7 +183,8 @@ for (const stop of authentic.stop_variants) for (const intent of ['check', 'abse
   f.fake = fake;
   const env = { ...process.env, HOME: f.home, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: fake.origin };
   const first = portsFor(env);
-  assert.equal(await runtime.runCheck({ words: f.selected, options: { '--json': true }, cwd: f.repo }, first.ports), 0, first.ports.stderr.text);
+  const legacyCap = intent === 'absent' ? { '--max-calls': 18 } : {};
+  assert.equal(await runtime.runCheck({ words: f.selected, options: { '--json': true, ...legacyCap }, cwd: f.repo }, first.ports), 0, first.ports.stderr.text);
   assert.equal(fake.posts.filter(row => row.command === 'check').length, 4);
   const earlier = readdirSync(join(f.state, 'batches'))[0];
   mode = stop.startsWith('lint hold') ? 'hold' : 'interrupt';
@@ -194,7 +195,7 @@ for (const stop of authentic.stop_variants) for (const intent of ['check', 'abse
     const output = later.ports.stderr;
     later.ports.stderr = { write(text) { output.write(text); if (text.includes('If pdd stops, read the results with:')) interrupt(); return true; } };
   }
-  await runtime.runCheck({ words: f.selected, options: { '--json': true, ...(mode === 'hold' ? { '--timeout': 1 } : {}) }, cwd: f.repo }, later.ports);
+  await runtime.runCheck({ words: f.selected, options: { '--json': true, ...legacyCap, ...(mode === 'hold' ? { '--timeout': 1 } : {}) }, cwd: f.repo }, later.ports);
   assert.equal(fake.posts.filter(row => row.command === 'check').length, 4, 'later batch never POSTed any Check');
   const latest = readdirSync(join(f.state, 'batches')).find(name => name !== earlier);
   assert.ok(latest); assert.ok(latest > earlier);
