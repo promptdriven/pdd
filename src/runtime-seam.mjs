@@ -2722,6 +2722,31 @@ function isPathInside(child, parent) {
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep) && rel !== '..');
 }
 
+// #3738: prompt clauses no step cited in a saved batch, or null (no clause table, or no citations).
+async function uncitedClausesForBatch(stateDir, batchId) {
+  if (!stateDir || typeof batchId !== 'string' || !BATCH_RE.test(batchId)) return null;
+  const folder = join(stateDir, 'batches', batchId);
+  const batchPath = join(folder, 'batch.json');
+  if (!isSafeRegularJsonFile(batchPath, 16 * 1024 * 1024)) return null;
+  try {
+    const batch = JSON.parse(initialReadFileSync(batchPath, 'utf8'));
+    const { uncitedClauses } = await import('./core/uncited-clauses.mjs');
+    return uncitedClauses(batch, id => {
+      if (!UUID_RE.test(id)) return null;
+      const answerPath = join(folder, `${id}.json`);
+      if (!isSafeRegularJsonFile(answerPath, 16 * 1024 * 1024)) return null;
+      try {
+        const answer = JSON.parse(initialReadFileSync(answerPath, 'utf8'));
+        return answer?.requestId === id ? answer : null;
+      } catch {
+        return null;
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
 function resolveRuntimeStateDir(env, root) {
   const dir = resolve(env?.PDD_STATE_DIR || join(env?.HOME || homedir(), '.pdd', 'runtime'));
   if (root && isPathInside(realishPath(dir), realishPath(root))) {
@@ -3673,10 +3698,12 @@ export async function runCheck(input = {}, ports = {}) {
     const eligibleTargetedSlices = computeEligibleTargetedSlices(cwd, words, rawOptions, forwardPorts, ergonomicsMod);
     const realStdout = forwardPorts.stdout ?? process.stdout;
     const realStderr = forwardPorts.stderr ?? process.stderr;
-    const capturedStdout = eligibleTargetedSlices.size > 0 ? captureStreamSink() : null;
+    const isJson = rawOptions['--json'] === true;
+    // #3738: JSON output is held so uncited prompt clauses can join it; text output streams as before.
+    const capturedStdout = eligibleTargetedSlices.size > 0 || isJson ? captureStreamSink() : null;
     let observedBatchId = null;
     const observedStderr =
-      eligibleTargetedSlices.size > 0
+      eligibleTargetedSlices.size > 0 || !isJson
         ? Object.assign(Object.create(realStderr), {
             ...(realStderr.isTTY !== undefined ? { isTTY: realStderr.isTTY } : {}),
             write(chunk, ...rest) {
@@ -3732,11 +3759,27 @@ export async function runCheck(input = {}, ports = {}) {
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
     const code = await runtimeRunCheck(effectiveInput, checkPorts);
-    if (!capturedStdout) return code;
-
-    const isJson = rawOptions['--json'] === true;
     const root = repoTopRoot(cwd);
     const state = root ? resolveRuntimeStateDir(env, root) : { dir: null, error: null };
+    const readBatch = rawOptions['--read'] !== undefined && BATCH_RE.test(String(words[0] ?? '')) ? String(words[0]) : null;
+    const details = rawOptions['--details'] === true;
+    const writeUncitedText = async batchId => {
+      const result = await uncitedClausesForBatch(state.dir, batchId);
+      if (!result) return;
+      const { uncitedClauseLines } = await import('./core/uncited-clauses.mjs');
+      for (const lineText of uncitedClauseLines(result, { details })) realStdout.write(`${lineText}\n`);
+    };
+    const withUncitedJson = async summaryObject => {
+      if (!isPlainObject(summaryObject) || !Array.isArray(summaryObject.rows) || typeof summaryObject.batch !== 'string') return summaryObject;
+      const result = await uncitedClausesForBatch(state.dir, summaryObject.batch);
+      if (!result) return summaryObject;
+      return { ...summaryObject, uncited_clauses: result.uncited, clause_citations: { total: result.total, cited: result.cited, not_counted: result.not_counted } };
+    };
+    if (!capturedStdout) {
+      await writeUncitedText(observedBatchId ?? readBatch);
+      return code;
+    }
+
     let summary = null;
     if (isJson && capturedStdout.text.trim()) {
       try {
@@ -3757,7 +3800,13 @@ export async function runCheck(input = {}, ports = {}) {
 
     const promotedRes = promoteTargetedSliceSummary(summary, eligibleTargetedSlices, checkPorts);
     if (promotedRes.promoted.length === 0) {
-      if (capturedStdout.text) realStdout.write(capturedStdout.text);
+      if (isJson && isPlainObject(summary)) {
+        const joined = await withUncitedJson(summary);
+        realStdout.write(joined === summary ? capturedStdout.text : `${JSON.stringify(joined)}\n`);
+      } else {
+        if (capturedStdout.text) realStdout.write(capturedStdout.text);
+        if (!isJson) await writeUncitedText(observedBatchId ?? readBatch);
+      }
       return code;
     }
 
@@ -3823,7 +3872,7 @@ export async function runCheck(input = {}, ports = {}) {
     }
 
     if (isJson) {
-      realStdout.write(`${JSON.stringify(promotedRes.summary)}\n`);
+      realStdout.write(`${JSON.stringify(await withUncitedJson(promotedRes.summary))}\n`);
     } else {
       const rendered = renderText(
         {
@@ -3845,6 +3894,7 @@ export async function runCheck(input = {}, ports = {}) {
           realStdout.write(`${lineText}\n`);
         }
       }
+      await writeUncitedText(batchForSave);
     }
     realStderr.write(
       `Note: targeted scenario${promotedRes.promoted.length === 1 ? '' : 's'} ${promotedRes.promoted.join(', ')} passed own checks (remaining Story criteria are covered by sibling scenarios; run the full Story for a complete Story pass).\n`,
