@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { jsonRow, proseSha256 } from '../src/runtime-seam.mjs';
+import { jsonRow, projectAnswer, proseSha256 } from '../src/runtime-seam.mjs';
 import { compareTargets, runTargetBoth } from '../src/core/target-both.mjs';
 
 const bin = join(process.cwd(), 'bin/pdd.mjs');
@@ -167,5 +167,57 @@ test('3296: the CLI accepts --target both and rejects options the comparison can
   assert.match(bad.stderr, /--target both accepts only --fresh, --max-calls, --timeout, --json/);
   const help = spawnSync(process.execPath, [bin, 'test', '--help'], { cwd: root, encoding: 'utf8', env });
   assert.match(help.stdout + help.stderr, /--target both \[STORY\.\.\.\]/);
+});
+
+test('3741: a failed interpreter check that omits actual renders as missing in text mode instead of crashing', async () => {
+  const view = projectAnswer({
+    command: 'check', state: 'failed', usage: { calls: 1 },
+    result: { checks: { passed: 3, total: 4 }, failed_checks: [{ criterion_id: 'AC2', step_id: 'digits', target: 'result', path: '/stdout', expected: 'A1\n', passed: false }] },
+  }, { origin: 'https://example.invalid', steps: [], criterionTexts: { AC1: 'Upper-cases a word.', AC2: 'Keeps digits.' }, test: 'tests/demo.json' });
+  const shaped = jsonRow({ story: 'demo', test: 'tests/demo.json', ...view });
+  assert.equal(shaped.failed_checks[0].actual, undefined);
+  const { code, out } = await both(project(), fakeInterpreter([shaped], 1), { json: false });
+  assert.equal(code, 1);
+  assert.match(out, /tests\/demo\.json · step digits · AC2 \/stdout: expected "A1\\n", interpreter missing, code as expected/);
+});
+
+test('3741: incomplete interpreter checks totals (aborted step or fallback 0/1) never fabricate agree', async () => {
+  const abortedView = projectAnswer({
+    command: 'check', state: 'failed', usage: { calls: 1 },
+    result: {
+      report: {
+        samples: [{
+          steps: [
+            { step_id: 'word', verdict: 'failed', checks: [
+              { criterion_id: 'AC1', target: 'result', path: '/stdout', expected: 'ABC\n', actual: 'abc\n', passed: false },
+              { criterion_id: 'AC1', target: 'result', path: '/exit_code', expected: 0, actual: 0, passed: true },
+            ] },
+            { step_id: 'digits', verdict: 'error', error: { code: 'runtime-error', message: 'aborted' }, checks: [] },
+          ],
+        }],
+      },
+    },
+  }, { origin: 'https://example.invalid', steps: [], criterionTexts: { AC1: 'Upper-cases a word.', AC2: 'Keeps digits.' }, test: 'tests/demo.json' });
+  const abortedRow = jsonRow({ story: 'demo', test: 'tests/demo.json', ...abortedView });
+  assert.deepEqual(abortedRow.checks, { passed: 1, total: 2 });
+  const aborted = await both(project(), fakeInterpreter([abortedRow], 1));
+  assert.equal(aborted.code, 1);
+  assert.deepEqual(aborted.report.summary, { compared: 1, agree: 0, disagree: 1, not_compared: 3 });
+
+  const fallbackView = projectAnswer({
+    command: 'check', state: 'failed', usage: { calls: 1 },
+    result: { failed_checks: [{ criterion_id: 'AC2', step_id: 'digits', target: 'result', path: '/stdout', expected: 'A1\n', actual: 'A\n', passed: false }] },
+  }, { origin: 'https://example.invalid', steps: [], criterionTexts: { AC1: 'Upper-cases a word.', AC2: 'Keeps digits.' }, test: 'tests/demo.json' });
+  const fallbackRow = jsonRow({ story: 'demo', test: 'tests/demo.json', ...fallbackView });
+  assert.deepEqual(fallbackRow.checks, { passed: 0, total: 1 });
+  const fallback = await both(project(), fakeInterpreter([fallbackRow], 1));
+  assert.equal(fallback.code, 1);
+  assert.deepEqual(fallback.report.summary, { compared: 1, agree: 0, disagree: 1, not_compared: 3 });
+});
+
+test('3741: empty interpreter rows array preserves non-0/1 exit code', async () => {
+  const { code, out } = await both(project(), fakeInterpreter([], 5), { json: false });
+  assert.equal(code, 5);
+  assert.match(out, /The interpreter run did not report results \(exit 5\); its messages are above\./);
 });
 

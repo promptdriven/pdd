@@ -32,9 +32,13 @@ function interpreterTests(report) {
     const reason = [row.why, row.reason, row.reason?.message, row.note?.message].find(text => typeof text === 'string' && text) ?? null;
     const listed = Array.isArray(row.failed_checks) ? row.failed_checks.length : 0;
     const named = [...failed.values()].reduce((sum, list) => sum + list.length, 0);
-    const counts = Number.isSafeInteger(row.checks?.passed) && Number.isSafeInteger(row.checks?.total) ? row.checks.total - row.checks.passed : null;
+    const checksGiven = row.checks !== undefined && row.checks !== null;
+    const validCounts = Number.isSafeInteger(row.checks?.passed) && Number.isSafeInteger(row.checks?.total)
+      && row.checks.passed >= 0 && row.checks.total >= row.checks.passed;
+    const checksPassed = validCounts ? row.checks.passed : null;
+    const countsMatch = !checksGiven || (validCounts && row.checks.total - row.checks.passed === named);
     tests.set(row.test, { state: typeof row.state === 'string' ? row.state : 'unknown', failed, reason, cached: row.cached === true,
-      complete: named > 0 && named === listed && (counts === null || counts === named), namesEvery: true });
+      checksPassed, complete: named > 0 && named === listed && countsMatch, namesEvery: true });
   }
   return tests;
 }
@@ -57,7 +61,8 @@ const groupOf = (code, interpreter) => {
   return 'agree';
 };
 
-// A failed row names every failure only when each failed check points at a check of a code step (or a step the code did not run).
+// A failed row names every failure only when each failed check points at a check of a code step (or a step the code did not run)
+// and any reported checks.{passed,total} covers every ran code check not named as failed.
 function markUnnamedFailures(tests, codeReport) {
   const codeSteps = new Map();
   for (const story of Array.isArray(codeReport?.stories) ? codeReport.stories : []) for (const step of Array.isArray(story.steps) ? story.steps : []) {
@@ -65,15 +70,23 @@ function markUnnamedFailures(tests, codeReport) {
     const keys = new Map();
     for (const check of Array.isArray(step.checks) ? step.checks : []) { const key = checkKey(step.step_id, { ...check, target: 'result' }); keys.set(key, (keys.get(key) ?? 0) + 1); }
     if (!codeSteps.has(step.scenario)) codeSteps.set(step.scenario, new Map());
-    codeSteps.get(step.scenario).set(step.step_id, { ran: step.status !== 'not run', keys });
+    codeSteps.get(step.scenario).set(step.step_id, { ran: step.status !== 'not run', keys, checkCount: Array.isArray(step.checks) ? step.checks.length : 0 });
   }
   for (const [scenario, test] of tests) {
     if (test.state !== 'failed') continue;
     const steps = codeSteps.get(scenario) ?? new Map();
-    test.namesEvery = test.complete && [...test.failed].every(([key, list]) => {
+    let failedOnRanSteps = 0;
+    const matched = [...test.failed].every(([key, list]) => {
       const step = steps.get(list[0].step_id);
-      return step && (!step.ran || (step.keys.get(key) ?? 0) >= list.length);
+      if (!step) return false;
+      if (!step.ran) return true;
+      if ((step.keys.get(key) ?? 0) < list.length) return false;
+      failedOnRanSteps += list.length;
+      return true;
     });
+    const ranChecks = [...steps.values()].reduce((sum, step) => sum + (step.ran ? step.checkCount : 0), 0);
+    const coversRan = test.checksPassed === null || test.checksPassed >= ranChecks - failedOnRanSteps;
+    test.namesEvery = test.complete && matched && coversRan;
   }
 }
 
@@ -119,7 +132,7 @@ export function compareTargets(codeReport, interpreterReport) {
   };
 }
 
-const show = value => { const text = stringifyScenarioJson(value); return text.length > 200 ? `${text.slice(0, 200)}…` : text; };
+const show = value => { const text = stringifyScenarioJson(value); return text === undefined ? 'missing' : text.length > 200 ? `${text.slice(0, 200)}…` : text; };
 
 function textReport(report) {
   const { summary } = report;
@@ -167,7 +180,7 @@ export async function runTargetBoth({ root, words = [], options = {}, json = fal
     stories: compared.stories,
   };
   stdout.write(json ? stringifyScenarioJson(report) + '\n' : textReport(report));
-  if (!rows && ![0, 1].includes(interpreterExit)) return interpreterExit;
+  if (!rows?.length && ![0, 1].includes(interpreterExit)) return interpreterExit;
   const passed = report.commit && compared.summary.disagree === 0 && compared.summary.not_compared === 0 && compared.summary.compared > 0
     && compared.stories.every(story => story.code_status === 'passed' && story.interpreter_status === 'passed');
   return passed ? 0 : 1;
