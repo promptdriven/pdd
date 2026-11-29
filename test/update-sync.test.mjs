@@ -962,3 +962,138 @@ test('prompt-changed respects multi-owner modules, untracked discovered files, s
   assert.equal(newExplicitJson.modules[0].status, 'reconciled');
   assert.deepEqual(newExplicitJson.reminders, []);
 });
+
+test('files scope matches working-tree scope on unborn staged/untracked combinations, 0-byte staged bindings, renames, and unrelated secret isolation', t => {
+  const unbornCases = [
+    { name: 'prompt-untracked-code-staged', stagePrompt: false, stageCode: 'add' },
+    { name: 'prompt-staged-code-untracked', stagePrompt: 'add', stageCode: false },
+    { name: 'both-staged', stagePrompt: 'add', stageCode: 'add' },
+    { name: 'prompt-intent-code-staged-modified', stagePrompt: 'intent', stageCode: 'am' },
+  ];
+
+  for (const tc of unbornCases) {
+    const unborn = makeRepo(t, {});
+    mkdirSync(join(unborn, 'prompts'), { recursive: true });
+    mkdirSync(join(unborn, 'src'), { recursive: true });
+    writeFileSync(join(unborn, 'prompts/calc.prompt.md'), '# Calc\n\nOwn `src/calc.mjs`.\n');
+    writeFileSync(join(unborn, 'src/calc.mjs'), '// Prompt: prompts/calc.prompt.md\n\nexport const add = (a, b) => a + b;\n');
+    if (tc.stagePrompt === 'add') git(unborn, ['add', 'prompts/calc.prompt.md']);
+    if (tc.stagePrompt === 'intent') git(unborn, ['add', '-N', 'prompts/calc.prompt.md']);
+    if (tc.stageCode === 'add' || tc.stageCode === 'am') git(unborn, ['add', 'src/calc.mjs']);
+    if (tc.stageCode === 'am') {
+      writeFileSync(join(unborn, 'src/calc.mjs'), '// Prompt: prompts/calc.prompt.md\n\nexport const add = (a, b) => Number(a) + Number(b);\n');
+    }
+
+    for (const args of [
+      ['update', '--json'],
+      ['update', 'prompts/calc.prompt.md', '--json'],
+      ['update', 'src/calc.mjs', '--json'],
+      ['update', 'prompts/calc.prompt.md', '--check', '--json'],
+      ['update', 'src/calc.mjs', '--check', '--json'],
+    ]) {
+      const res = cliSpawn(args, unborn);
+      assert.equal(res.code, 0, `${tc.name} (${args.join(' ')}): ${res.err || res.out}`);
+      const json = JSON.parse(res.out);
+      assert.equal(json.ok, true, tc.name);
+      assert.equal(json.modules.length, 1, tc.name);
+      assert.equal(json.modules[0].status, 'reconciled', `${tc.name} (${args.join(' ')})`);
+      assert.equal(json.modules[0].diff_stats.added, 3, `${tc.name} (${args.join(' ')})`);
+      assert.deepEqual(json.modules[0].changed_symbols, [{ kind: 'added', symbol: 'add' }], tc.name);
+      assert.equal(json.prompts[0].prompt_changed, true, `${tc.name} (${args.join(' ')})`);
+      assert.deepEqual(json.reminders, [], `${tc.name} (${args.join(' ')})`);
+    }
+  }
+
+  for (const mode of ['staged', 'intent', 'untracked']) {
+    const emptyRepo = makeRepo(t, {
+      'prompts/base.prompt.md': '# Base\n\nOwn `src/base.mjs`.\n',
+      'src/base.mjs': '// Prompt: prompts/base.prompt.md\n\nexport const b = 1;\n',
+    });
+    mkdirSync(join(emptyRepo, 'config'), { recursive: true });
+    writeFileSync(join(emptyRepo, 'config/empty.json'), '');
+    writeFileSync(
+      join(emptyRepo, 'pdd-bindings.json'),
+      `${JSON.stringify({
+        schema_version: 'pdd.bindings.v1',
+        modules: [{ module: 'config/empty.json', prompt: 'prompts/base.prompt.md' }],
+      }, null, 2)}\n`,
+    );
+    if (mode === 'staged') git(emptyRepo, ['add', 'config/empty.json', 'pdd-bindings.json']);
+    if (mode === 'intent') {
+      git(emptyRepo, ['add', '-N', 'config/empty.json']);
+      git(emptyRepo, ['add', 'pdd-bindings.json']);
+    }
+
+    for (const args of [
+      ['update', '--json'],
+      ['update', 'config/empty.json', '--json'],
+      ['update', 'prompts/base.prompt.md', '--json'],
+    ]) {
+      const res = cliSpawn(args, emptyRepo);
+      assert.equal(res.code, 0, `${mode} clean-prompt (${args.join(' ')}): ${res.err || res.out}`);
+      const json = JSON.parse(res.out);
+      const emptyMod = json.modules.find(m => m.path === 'config/empty.json');
+      assert.equal(emptyMod?.status, 'changed', `${mode} clean-prompt (${args.join(' ')})`);
+      assert.ok(json.reminders.some(r => r.path === 'config/empty.json' && r.status === 'changed'), `${mode} clean-prompt`);
+    }
+
+    writeFileSync(join(emptyRepo, 'prompts/base.prompt.md'), '# Base\n\nOwn `src/base.mjs` and `config/empty.json`.\n\nChanged.\n');
+    for (const args of [
+      ['update', '--json'],
+      ['update', 'prompts/base.prompt.md', '--json'],
+      ['update', 'config/empty.json', '--json'],
+    ]) {
+      const res = cliSpawn(args, emptyRepo);
+      assert.equal(res.code, 0, `${mode} edited-prompt (${args.join(' ')}): ${res.err || res.out}`);
+      const json = JSON.parse(res.out);
+      const emptyMod = json.modules.find(m => m.path === 'config/empty.json');
+      assert.equal(emptyMod?.status, 'reconciled', `${mode} edited-prompt (${args.join(' ')})`);
+      assert.equal(json.reminders.some(r => r.path === 'config/empty.json'), false, `${mode} edited-prompt`);
+      if (args[1] !== 'config/empty.json') {
+        const baseMod = json.modules.find(m => m.path === 'src/base.mjs');
+        assert.equal(baseMod?.status, 'prompt-changed', `${mode} edited-prompt (${args.join(' ')})`);
+      }
+    }
+  }
+
+  const renameRepo = makeRepo(t, {
+    'prompts/calc.prompt.md': '# Calc\n\nOwn `src/calc.mjs`.\n',
+    'src/calc.mjs': '// Prompt: prompts/calc.prompt.md\n\nexport const calc = x => x + 1;\n',
+  });
+  const cleanPromptQuery = cliSpawn(['update', 'prompts/calc.prompt.md', '--json'], renameRepo);
+  assert.equal(cleanPromptQuery.code, 0, cleanPromptQuery.err || cleanPromptQuery.out);
+  const cleanPromptJson = JSON.parse(cleanPromptQuery.out);
+  assert.equal(cleanPromptJson.modules[0].status, 'current');
+  assert.equal(cleanPromptJson.prompts[0].prompt_changed, false);
+  assert.deepEqual(cleanPromptJson.reminders, []);
+
+  git(renameRepo, ['mv', 'src/calc.mjs', 'src/calc2.mjs']);
+  for (const args of [
+    ['update', '--json'],
+    ['update', 'src/calc2.mjs', '--json'],
+    ['update', 'prompts/calc.prompt.md', '--json'],
+  ]) {
+    const res = cliSpawn(args, renameRepo);
+    assert.equal(res.code, 0, `rename-only (${args.join(' ')}): ${res.err || res.out}`);
+    const json = JSON.parse(res.out);
+    assert.equal(json.modules[0].status, 'changed', `rename-only (${args.join(' ')})`);
+    assert.equal(json.modules[0].renamed_from, 'src/calc.mjs', `rename-only (${args.join(' ')})`);
+    assert.deepEqual(json.modules[0].diff_stats, { added: 0, removed: 0 }, `rename-only (${args.join(' ')})`);
+  }
+
+  writeFileSync(join(renameRepo, 'prompts/calc.prompt.md'), '# Calc\n\nOwn `src/calc2.mjs`.\n');
+  writeFileSync(join(renameRepo, '.env'), 'SECRET_TOKEN=do-not-read\n');
+  for (const args of [
+    ['update', 'src/calc2.mjs', '--json'],
+    ['update', 'prompts/calc.prompt.md', '--json'],
+  ]) {
+    const res = cliSpawn(args, renameRepo);
+    assert.equal(res.code, 0, `rename+prompt with unrelated .env (${args.join(' ')}): ${res.err || res.out}`);
+    const json = JSON.parse(res.out);
+    assert.equal(json.modules[0].status, 'reconciled', `rename+prompt (${args.join(' ')})`);
+    assert.equal(json.modules[0].renamed_from, 'src/calc.mjs', `rename+prompt (${args.join(' ')})`);
+    assert.deepEqual(json.reminders, [], `rename+prompt (${args.join(' ')})`);
+  }
+  const workingWithSecret = cliSpawn(['update', '--json'], renameRepo);
+  assert.equal(workingWithSecret.code, 2);
+});

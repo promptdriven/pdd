@@ -138,7 +138,8 @@ function parsePorcelainZ(buffer) {
     const x = rec[0], y = rec[1], path = rec.slice(3);
     const renamedFrom = (x === 'R' || x === 'C' || y === 'R' || y === 'C') ? ((x === 'R' || y === 'R') ? (tokens[i++] ?? null) : (tokens[i++], null)) : null;
     const untracked = x === '?' && y === '?', deleted = !untracked && (x === 'D' || y === 'D') && x !== 'A' && y !== 'A';
-    entries.push({ path, status: untracked ? 'A' : deleted ? 'D' : renamedFrom ? 'R' : (x === 'A' || y === 'A') ? 'A' : 'M', renamedFrom, deleted, untracked });
+    const added = untracked || (!deleted && (x === 'A' || y === 'A' || x === 'C' || y === 'C'));
+    entries.push({ path, status: added ? 'A' : deleted ? 'D' : renamedFrom ? 'R' : 'M', renamedFrom, deleted, untracked });
   }
   return entries;
 }
@@ -150,7 +151,16 @@ function defaultGitRangeEntries(root, range) {
 
 function defaultGitWorkingEntries(root) {
   const byPath = new Map();
-  const add = e => { const p = byPath.get(e.path); byPath.set(e.path, p ? { ...p, renamedFrom: p.renamedFrom ?? e.renamedFrom, deleted: p.deleted && e.deleted, untracked: p.untracked || e.untracked } : e); };
+  const add = e => {
+    const p = byPath.get(e.path);
+    byPath.set(e.path, p ? {
+      ...p,
+      status: (p.deleted && !e.deleted) ? e.status : ((p.status === 'A' || e.status === 'A') ? 'A' : p.status),
+      renamedFrom: p.renamedFrom ?? e.renamedFrom,
+      deleted: p.deleted && e.deleted,
+      untracked: p.untracked || e.untracked,
+    } : e);
+  };
   if (hasGitHead(root)) { try { for (const e of parseNameStatusZ(gitExec(root, [...SAFE_GIT_DIFF_PREFIX, 'diff', '--name-status', '-z', '-M', '--no-ext-diff', 'HEAD', '--']))) add(e); } catch {} }
   try { for (const e of parsePorcelainZ(gitExec(root, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall']))) add(e); }
   catch (error) { throw new ChangedMapStop(2, `Git status failed: ${sanitizeOneLine(error.message)}.`); }
@@ -210,13 +220,6 @@ function defaultGitAllEntries(root, listFiles, ports = {}) {
     if (!isPddInternalPath(e.path)) byPath.set(e.path, { ...e, trackedOnly: false });
   }
   return [...byPath.values()].sort((a, b) => cmpPath(a.path, b.path));
-}
-
-function defaultGitUntrackedSet(root, paths) {
-  const set = new Set();
-  if (!paths.length) return set;
-  try { for (const e of parsePorcelainZ(gitExec(root, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall', '--', ...paths]))) if (e.untracked) set.add(e.path); } catch {}
-  return set;
 }
 
 function defaultGitUnifiedDiff(root, range, paths) {
@@ -373,6 +376,22 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
     const ignoreMatchers = loadIgnoreMatchers(readBytes);
 
     const codeBytesMap = new Map(), unownedMap = new Map(), touchedMap = new Map();
+    let filesWorkingByPath = null;
+    const filesEntryFor = (rel, { deleted = false } = {}) => {
+      if (deleted) return { path: rel, status: 'D', renamedFrom: null, deleted: true, untracked: false };
+      const work = filesWorkingByPath?.get(rel);
+      if (!work) return { path: rel, status: 'M', renamedFrom: null, deleted: false, untracked: false };
+      if (work.renamedFrom && (!canonicalPath(work.renamedFrom) || isBlockedSecretPath(work.renamedFrom))) {
+        throw new ChangedMapStop(2, `Invalid or secret renamed path: ${sanitizeOneLine(work.renamedFrom)}.`);
+      }
+      return {
+        path: rel,
+        status: work.deleted ? 'M' : work.status,
+        renamedFrom: work.renamedFrom ?? null,
+        deleted: false,
+        untracked: Boolean(work.untracked),
+      };
+    };
     if (scopeKind === 'files') {
       let realCwd;
       try { realCwd = ports.realCwd ? ports.realCwd(cwd) : realpathSync(cwd); } catch { realCwd = root; }
@@ -394,8 +413,9 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
         codeBytesMap.set(rel, read.bytes);
         resolved.push(rel);
       }
-      const untracked = ports.gitUntrackedSet ? ports.gitUntrackedSet(root, resolved) : defaultGitUntrackedSet(root, resolved);
-      for (const rel of resolved) touchedMap.set(rel, { path: rel, status: untracked.has(rel) ? 'A' : 'M', renamedFrom: null, deleted: false, untracked: untracked.has(rel) });
+      const workingEntries = ports.gitWorkingEntries ? ports.gitWorkingEntries(root) : defaultGitWorkingEntries(root);
+      filesWorkingByPath = new Map(workingEntries.map(e => [e.path, e]));
+      for (const rel of resolved) touchedMap.set(rel, filesEntryFor(rel));
     } else {
       let rawEntries;
       if (scopeKind === 'from') {
@@ -537,22 +557,18 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       for (const [p, text] of promptTextMap.entries()) for (const claimed of promptClaims(p, text)) if (canonicalPath(claimed) && !isBlockedSecretPath(claimed) && !claimed.endsWith('.prompt.md')) candidates.add(claimed);
       for (const p of safeVisible) if (canonicalPath(p) && !p.endsWith('.prompt.md') && !isPddInternalPath(p) && !isTestOwnedPath(p) && !NON_CANDIDATE_DIR.test(p) && !FIXTURE_EXAMPLE_DIR.test(p) && !DOT_SEGMENT.test(p) && !CONFIG_FILE.test(p) && !ROOT_META_FILE.test(p) && !CONTAINER_FILE.test(p) && !NON_CANDIDATE_EXT.test(p)) candidates.add(p);
       if (candidates.size) {
-        const discoveredPresent = [];
         for (const row of findOwners({ root, paths: [...candidates].sort(cmpPath) }, ownerPorts).files) {
           if (nonPromptMap.has(row.path) || !row.owners.some(o => touchedPromptTargets.has(o))) continue;
           const probe = probeBytes(row.path, BINARY_PROBE_BYTES);
           if (probe.status === 'symlink') throw new ChangedMapStop(2, `Symlinks are not allowed: ${row.path}.`);
           if (probe.status !== 'non-file') {
             const deleted = probe.status === 'missing';
-            nonPromptMap.set(row.path, { path: row.path, status: deleted ? 'D' : 'M', renamedFrom: null, deleted, untracked: false });
-            if (!deleted) discoveredPresent.push(row.path);
-          }
-        }
-        if (scopeKind === 'files' && discoveredPresent.length) {
-          const discoveredUntracked = ports.gitUntrackedSet ? ports.gitUntrackedSet(root, discoveredPresent) : defaultGitUntrackedSet(root, discoveredPresent);
-          for (const rel of discoveredUntracked) {
-            const existing = nonPromptMap.get(rel);
-            if (existing) nonPromptMap.set(rel, { ...existing, status: 'A', untracked: true });
+            nonPromptMap.set(
+              row.path,
+              scopeKind === 'files'
+                ? filesEntryFor(row.path, { deleted })
+                : { path: row.path, status: deleted ? 'D' : 'M', renamedFrom: null, deleted, untracked: false },
+            );
           }
         }
       }
@@ -604,13 +620,17 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       for (const e of touchedPrompts) if (!e.trackedOnly) changedPromptTargets.add(e.path);
       for (const e of touchedEntries) if (!e.trackedOnly && e.renamedFrom?.endsWith('.prompt.md')) changedPromptTargets.add(e.renamedFrom);
     } else if (scopeKind === 'files') {
-      const extraOnlyPrompts = extraPromptDiffPaths.filter(p => !touchedMap.has(p));
-      const untrackedExtraPrompts = extraOnlyPrompts.length
-        ? (ports.gitUntrackedSet ? ports.gitUntrackedSet(root, extraOnlyPrompts) : defaultGitUntrackedSet(root, extraOnlyPrompts))
-        : new Set();
       for (const promptPath of extraPromptDiffPaths) {
         const entry = touchedMap.get(promptPath);
-        if (entry?.untracked || entry?.status === 'A' || entry?.deleted || untrackedExtraPrompts.has(promptPath) || diffChunks.has(promptPath)) {
+        if (
+          filesWorkingByPath?.has(promptPath)
+          || entry?.untracked
+          || entry?.status === 'A'
+          || entry?.status === 'C'
+          || entry?.deleted
+          || Boolean(entry?.renamedFrom)
+          || diffChunks.has(promptPath)
+        ) {
           changedPromptTargets.add(promptPath);
         }
       }
@@ -623,10 +643,11 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       const promptText = promptTextMap.get(owner) ?? null;
       const prompt_sha256 = promptText !== null ? promptHeaderHash(promptText) : null;
       const chunk = diffChunks.get(entry.path);
-      const diff = chunk ? extractDiffSummary(chunk) : (!entry.deleted && (entry.untracked || entry.status === 'A') ? summarizeWholeFile(codeTextMap.get(entry.path) ?? '') : { added: 0, removed: 0, changed_symbols: [] });
+      const isAdded = !entry.deleted && (entry.untracked || entry.status === 'A' || entry.status === 'C');
+      const diff = chunk ? extractDiffSummary(chunk) : (isAdded ? summarizeWholeFile(codeTextMap.get(entry.path) ?? '') : { added: 0, removed: 0, changed_symbols: [] });
       const headerRow = !entry.deleted ? (headerEntries(codeTextMap.get(entry.path)).find(h => h.prompt === owner) ?? null) : null;
       const headerState = headerRow && promptText !== null ? headerHashState(headerRow.sha256, promptText).state : null;
-      const codeChanged = diff.added > 0 || diff.removed > 0 || Boolean(entry.renamedFrom) || (!entry.deleted && (entry.untracked || entry.status === 'A'));
+      const codeChanged = diff.added > 0 || diff.removed > 0 || Boolean(entry.renamedFrom) || isAdded;
       const promptChanged = changedPromptTargets.has(owner);
       const status = entry.deleted
         ? 'deleted'

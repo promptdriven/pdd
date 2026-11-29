@@ -46,14 +46,26 @@ function makeModuleContent(headerKind, bodyLine) {
   throw new Error(`Unknown headerKind: ${headerKind}`);
 }
 
-function buildPorts({ modules, promptChanged }) {
+function buildPorts({ modules, promptChanged, promptChangeKind = promptChanged ? 'modified' : 'none' }) {
   const fileMap = new Map([[PROMPT_PATH, Buffer.from(PROMPT_CUR, 'utf8')]]);
   const bindingModules = [];
   const workingEntries = [];
   const diffChunks = [];
 
-  if (promptChanged) {
+  if (promptChangeKind === 'modified') {
     workingEntries.push({ path: PROMPT_PATH, status: 'M', renamedFrom: null, deleted: false, untracked: false });
+    diffChunks.push([
+      `diff --git a/${PROMPT_PATH} b/${PROMPT_PATH}`,
+      `--- a/${PROMPT_PATH}`,
+      `+++ b/${PROMPT_PATH}`,
+      '@@ -1 +1 @@',
+      '-Old rule.',
+      '+Current rule.',
+    ].join('\n'));
+  } else if (promptChangeKind === 'staged-added') {
+    workingEntries.push({ path: PROMPT_PATH, status: 'A', renamedFrom: null, deleted: false, untracked: false });
+  } else if (promptChangeKind === 'untracked') {
+    workingEntries.push({ path: PROMPT_PATH, status: 'A', renamedFrom: null, deleted: false, untracked: true });
   }
 
   for (const mod of modules) {
@@ -62,7 +74,8 @@ function buildPorts({ modules, promptChanged }) {
     }
     const kind = mod.codeChangeKind ?? (mod.codeChanged ? 'diff' : 'none');
     if (!mod.deleted) {
-      fileMap.set(mod.path, Buffer.from(makeModuleContent(mod.headerKind, kind === 'none' ? 1 : 2), 'utf8'));
+      const content = kind === 'staged-empty' ? '' : makeModuleContent(mod.headerKind, kind === 'none' ? 1 : 2);
+      fileMap.set(mod.path, Buffer.from(content, 'utf8'));
     }
     if (mod.deleted) {
       workingEntries.push({ path: mod.path, status: 'D', renamedFrom: null, deleted: true, untracked: false });
@@ -78,6 +91,15 @@ function buildPorts({ modules, promptChanged }) {
       ].join('\n'));
     } else if (kind === 'renamed') {
       workingEntries.push({ path: mod.path, status: 'R', renamedFrom: `${mod.path}.old`, deleted: false, untracked: false });
+    } else if (kind === 'staged-added') {
+      workingEntries.push({ path: mod.path, status: 'A', renamedFrom: null, deleted: false, untracked: false });
+    } else if (kind === 'staged-empty') {
+      workingEntries.push({ path: mod.path, status: 'A', renamedFrom: null, deleted: false, untracked: false });
+      diffChunks.push([
+        `diff --git a/${mod.path} b/${mod.path}`,
+        'new file mode 100644',
+        'index 0000000..e69de29',
+      ].join('\n'));
     } else if (kind === 'untracked') {
       workingEntries.push({ path: mod.path, status: 'A', renamedFrom: null, deleted: false, untracked: true });
     }
@@ -107,6 +129,7 @@ function buildPorts({ modules, promptChanged }) {
 
   return {
     gitRoot: () => '/virtual-repo',
+    realCwd: () => '/virtual-repo',
     files: () => allFiles,
     readBytes,
     probeBytes,
@@ -244,4 +267,52 @@ test('formal grid: two-module prompt group aggregation precedence and non-maskin
 
   assert.equal(pairs, 24);
   t.diagnostic(`bounds: ${pairs} two-module prompt-group combinations verified`);
+});
+
+test('formal grid: files scope parity with working-tree and all scopes across staged, empty, renamed, and untracked transitions', t => {
+  const promptKinds = ['none', 'modified', 'staged-added', 'untracked'];
+  const codeKinds = ['none', 'diff', 'renamed', 'staged-added', 'staged-empty', 'untracked'];
+  let cells = 0;
+
+  for (const promptChangeKind of promptKinds) {
+    const promptChanged = promptChangeKind !== 'none';
+    for (const codeChangeKind of codeKinds) {
+      const codeChanged = codeChangeKind !== 'none';
+      const headerKind = codeChangeKind === 'staged-empty' ? 'binding' : 'hashless-prompt';
+      const modPath = headerKind === 'binding' ? 'config/c.json' : 'src/a.mjs';
+      const ports = buildPorts({
+        modules: [{ path: modPath, deleted: false, headerKind, codeChangeKind }],
+        promptChangeKind,
+      });
+
+      const expectedStatus = expectedModuleStatus({ deleted: false, headerKind, codeChanged, promptChanged });
+      const expectedMsg = expectedReminder(modPath, PROMPT_PATH, expectedStatus);
+      const scopes = [
+        { name: 'all', opts: { cwd: '/virtual-repo', all: true } },
+        { name: 'files:prompt', opts: { cwd: '/virtual-repo', files: [PROMPT_PATH] } },
+        { name: 'files:module', opts: { cwd: '/virtual-repo', files: [modPath] } },
+        ...(promptChanged || codeChanged ? [{ name: 'working-tree', opts: { cwd: '/virtual-repo' } }] : []),
+      ];
+
+      for (const scope of scopes) {
+        const upd = analyzeUpdate(scope.opts, ports);
+        assert.equal(upd.error, null, `${scope.name} (${promptChangeKind}/${codeChangeKind}): ${upd.error}`);
+        const mod = upd.report.modules.find(m => m.path === modPath);
+        assert.ok(mod, `${scope.name} missing ${modPath}`);
+        assert.equal(mod.status, expectedStatus, `${scope.name} (${promptChangeKind}/${codeChangeKind})`);
+        assert.equal(upd.report.prompts[0].prompt_changed, promptChanged, `${scope.name} (${promptChangeKind}/${codeChangeKind})`);
+        assert.equal(upd.report.reminders.length, expectedMsg ? 1 : 0, `${scope.name} (${promptChangeKind}/${codeChangeKind})`);
+        if (codeChangeKind === 'renamed') {
+          assert.equal(mod.renamed_from, `${modPath}.old`, `${scope.name} renamed_from`);
+        }
+        if (codeChangeKind === 'staged-added' || codeChangeKind === 'untracked') {
+          assert.equal(mod.diff_stats.added, 3, `${scope.name} whole-file added count`);
+        }
+      }
+      cells++;
+    }
+  }
+
+  assert.equal(cells, 24);
+  t.diagnostic(`bounds: ${cells} scope-parity cells verified across working-tree, all, files:prompt, and files:module`);
 });
