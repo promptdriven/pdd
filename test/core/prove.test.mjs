@@ -1457,7 +1457,7 @@ test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ pre
     { mode: 0o755 },
   );
 
-  // 1. Real CLI subprocess (`pdd prove --json`) fails closed with accurate .venv/bin/ prefix and .gitignore guidance.
+  // 1. Real CLI subprocess (`pdd prove --json` and human `pdd prove`) fails closed with accurate .venv/bin/ prefix and .gitignore guidance.
   const cliFail = spawnSync(process.execPath, [cliBin, 'prove', '--json'], { cwd: repo, encoding: 'utf8' });
   assert.equal(cliFail.status, EXIT_FAILED, `expected exit 1, got ${cliFail.status}: stdout=${cliFail.stdout} stderr=${cliFail.stderr}`);
   const failReceipt = JSON.parse(cliFail.stdout);
@@ -1470,7 +1470,14 @@ test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ pre
   assert.match(shadowErr, /under \.venv\/bin\//);
   assert.match(shadowErr, /Add "\.venv\/" to \.gitignore/i);
 
-  // 2. Adding .venv/ to .gitignore lets `pdd prove --json` auto-discover .venv/bin/pytest and exit 0 (Proved).
+  const cliTextFail = spawnSync(process.execPath, [cliBin, 'prove'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(cliTextFail.status, EXIT_FAILED);
+  assert.doesNotMatch(cliTextFail.stderr, /node_modules\/\.bin/);
+  assert.match(cliTextFail.stderr, /\[diff-shadow-bin\].*under \.venv\/bin\//);
+  assert.match(cliTextFail.stderr, /Add "\.venv\/" to \.gitignore/i);
+
+  // 2. Adding .venv/ to .gitignore lets `pdd prove --json` auto-discover .venv/bin/pytest and exit 0 (Proved),
+  //    even when a merge-base `pdd.json` defines `verify.paths` (`.gitignore` is non-surface metadata).
   assert.equal(isProductionSurfaceFile('.gitignore'), false);
   assert.equal(isProductionSurfaceFile('services/api/.gitignore'), false);
   writeFileSync(join(repo, '.gitignore'), '.venv/\n');
@@ -1480,6 +1487,24 @@ test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ pre
   assert.equal(okReceipt.outcome, OUTCOME_PROVED);
   assert.equal(okReceipt.test.command, '.venv/bin/pytest');
   assert.equal(existsSync(ranMarker), true, 'gitignored local .venv/bin/pytest should execute cleanly');
+
+  const mappedRepo = initGitRepo(t, 'pdd-prove-shadow-venv-mapped-3760-');
+  writeFileSync(join(mappedRepo, 'pyproject.toml'), '[project]\nname = "demo"\n');
+  writeFileSync(join(mappedRepo, 'pdd.json'), JSON.stringify({
+    verify: { paths: [{ id: 'app', when: ['app/**'], run: '.venv/bin/pytest' }] },
+  }) + '\n');
+  mkdirSync(join(mappedRepo, 'app'), { recursive: true });
+  writeFileSync(join(mappedRepo, 'app', 'mod.py'), 'VALUE = 1\n');
+  mkdirSync(join(mappedRepo, 'tests'), { recursive: true });
+  writeFileSync(join(mappedRepo, 'tests', 'test_ok.py'), 'def test_ok():\n    assert 1 == 1\n');
+  commitAll(mappedRepo, 'base mapped python repo');
+  mkdirSync(join(mappedRepo, '.venv', 'bin'), { recursive: true });
+  writeFileSync(join(mappedRepo, '.venv', 'bin', 'pytest'), '#!/bin/sh\necho "=== 1 passed in 0.01s ==="\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(mappedRepo, '.gitignore'), '.venv/\n');
+  const mappedOk = await runProve({ cwd: mappedRepo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(mappedOk.exitCode, EXIT_PROVED, JSON.stringify(mappedOk.receipt));
+  assert.deepEqual(mappedOk.receipt.changedSurfaces, []);
+  assert.deepEqual(mappedOk.receipt.notProvedReasons, []);
 
   // 3. Untracked venv/bin/pytest (when only .venv/ is ignored) reports venv/bin/ and "venv/" .gitignore guidance.
   mkdirSync(join(repo, 'venv', 'bin'), { recursive: true });

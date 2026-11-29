@@ -1377,7 +1377,7 @@ export async function runProve(
     completedPhases,
     ...(abortedPhase ? { abortedPhase } : {}),
     lint: { ok: lint.ok, errors: lint.errors, warnings: lint.warnings },
-    diff: { ok: diff.ok, errors: diff.errors.map(e => e.formatted), advisories: diff.advisories },
+    diff: { ok: diff.ok && extraShadowErrors.length === 0, errors: [...diff.errors.map(e => e.formatted), ...extraShadowErrors], advisories: diff.advisories },
     test: testResult, formal: formalResult, paths: pathResults, proofTiers, notProvedReasons,
   };
 

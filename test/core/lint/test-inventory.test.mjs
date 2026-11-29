@@ -337,6 +337,10 @@ test('#3760 diff-shadow-bin reports actual matched prefix (.venv/bin/, venv/bin/
   assert.match(nestedVenvErr.formatted, /under services\/api\/\.venv\/bin\//);
   assert.match(nestedVenvErr.formatted, /Fix:.*Add "\.venv\/" to \.gitignore/i);
 
+  // detectShadowBinaries discovers root & nested untracked shadow binaries even when touchedFiles is empty.
+  const directNestedHits = detectShadowBinaries(repo, { touchedFiles: [], baseSha: multiDiff.baseSha });
+  assert.ok(directNestedHits.some(h => h.path === 'services/api/.venv/bin/pytest' && h.prefix === 'services/api/.venv/bin/' && h.source === 'untracked'), JSON.stringify(directNestedHits));
+
   // Adding .venv/ and venv/ to .gitignore cleanly resolves untracked local venv errors.
   writeFileSync(join(repo, '.gitignore'), '.venv/\nvenv/\n');
   const ignoredDiff = runDiffSpotlight({ cwd: repo, baseRef: 'main' });
