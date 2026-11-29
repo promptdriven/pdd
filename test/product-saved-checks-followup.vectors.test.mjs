@@ -187,7 +187,8 @@ async function produced(t) {
     return { status: 200, json: server.check(id, 'passed', checks) };
   });
   const env = { HOME: f.home, PATH: process.env.PATH, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: fake.origin }, { ports } = portsFor(env, { now: Date.now, sleep: ms => new Promise(done => setTimeout(done, ms)) });
-  assert.equal(await runtime.runCheck({ words: selected, options: { '--json': true }, cwd: f.repo }, ports), 0, ports.stderr.text + ports.stdout.text);
+  // Pre-intent legacy batches always recorded an explicit max_calls ceiling (runtime-client#156/#162).
+  assert.equal(await runtime.runCheck({ words: selected, options: { '--json': true, '--max-calls': 18 }, cwd: f.repo }, ports), 0, ports.stderr.text + ports.stdout.text);
   const folder = join(f.state, 'batches', readdirSync(join(f.state, 'batches'))[0]);
   const batch = JSON.parse(readFileSync(join(folder, 'batch.json')));
   assert.equal(batch.intent, 'check'); assert.equal(batch.rows.length, selected.length);
