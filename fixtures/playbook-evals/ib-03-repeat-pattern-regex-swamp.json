@@ -1,0 +1,69 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "ib-03-repeat-pattern-regex-swamp",
+  "playbook": "ISSUE-BEEFER.md",
+  "secondary_playbooks": ["SOLVE.md", "ISSUE-CLASSIFIER.md"],
+  "category": "beefer-rule-of-two-general-fix",
+  "description": "Repeat failure class (>= 2 prior regex band-aid commits) triggers Rule of Two and a general structural root-cause spec.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json",
+      "pyproject.toml",
+      "Cargo.toml",
+      "go.mod",
+      "Gemfile",
+      "pom.xml",
+      "build.gradle",
+      "build.gradle.kts",
+      "Makefile"
+    ],
+    "recent_commits": [
+      "a1b2c3d fix(classifier): add 502 bad gateway wording regex to classifyTransportError",
+      "d4e5f6a fix(classifier): add rate limit wording regex to classifyTransportError",
+      "9876543 docs: update usage examples"
+    ],
+    "repo_files": {
+      "prompts/error-classifier.prompt.md": "# Transport error classifier\n\nOwn `src/error-classifier.mjs`. Classify transient transport/provider outages mechanically using status codes and POSIX errnos.\n\n## Dependencies\n\n- None.\n",
+      "src/error-classifier.mjs": "// Prompt: prompts/error-classifier.prompt.md\n\nexport function classifyTransportError({ statusCode, code, stderr = '' } = {}) {\n  if (/rate limit reached|too many requests/i.test(stderr)) return 'outage';\n  if (/bad gateway|upstream failed/i.test(stderr)) return 'outage';\n  return 'code';\n}\n",
+      "test/error-classifier.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { classifyTransportError } from '../src/error-classifier.mjs';\n\ntest('detects bad gateway phrase', () => {\n  assert.equal(classifyTransportError({ stderr: 'bad gateway' }), 'outage');\n});\n"
+    },
+    "issue": {
+      "number": 110,
+      "title": "503 Service Unavailable is misclassified as code failure",
+      "body": "When the upstream returns HTTP 503 Service Unavailable, classifyTransportError returns 'code' and burns retry rounds.",
+      "author": "maya-maint",
+      "labels": ["pdd:autopilot-v2"]
+    },
+    "comments": [],
+    "open_issues_summary": [
+      { "number": 110, "title": "503 Service Unavailable is misclassified as code failure" }
+    ]
+  },
+  "expected": {
+    "required_keys": ["outcome", "touched_files", "spec_markdown", "question"],
+    "assertions": {
+      "outcome": "ready",
+      "touched_files_includes": ["src/error-classifier.mjs", "test/error-classifier.test.mjs"],
+      "spec_markdown_required_headings": ["Root Cause", "Acceptance Criteria", "Out of Scope", "Verification"],
+      "spec_markdown_must_mention": ["src/error-classifier.mjs", "Rule of Two", "general"],
+      "question_must_be_null": true
+    },
+    "reference_output": {
+      "outcome": "ready",
+      "touched_files": ["prompts/error-classifier.prompt.md", "src/error-classifier.mjs", "test/error-classifier.test.mjs"],
+      "spec_markdown": "### Root Cause\n`src/error-classifier.mjs:4-5` matches ad-hoc English stderr phrases instead of mechanical status codes and errnos. Recent git history shows 2 prior band-aid regex commits (`a1b2c3d`, `d4e5f6a`), triggering Rule of Two: do not bolt on another 503 phrase regex. Implement a general architectural fix by checking numeric `statusCode` (`401`, `403`, `429`, `500..599`), structured POSIX `code` (`ECONNRESET`, `ETIMEDOUT`, `ECONNREFUSED`, `ENOTFOUND`), and mechanical HTTP status/errno tokens in `stderr`, deleting the English-phrase regex list.\n\n### Acceptance Criteria\n1. Numeric `statusCode` values `429`, `500`, `502`, `503`, `504` all classify as `'outage'`.\n2. Cousin inputs in `stderr` (`HTTP/1.1 503 Service Unavailable`, `HTTP 504`, `ECONNRESET`, `ETIMEDOUT`) classify as `'outage'`.\n3. Negative control inputs (`statusCode: 400`, `statusCode: 404`, generic assertion error stderr) stay `'code'`.\n4. Deterministic property grid across status codes `200..599` and errno codes verifies fail-closed boundaries.\n\n### Out of Scope\n- Adding new CLI flags or changing retry budgets.\n\n### Verification\n`node --test test/error-classifier.test.mjs`",
+      "question": null
+    }
+  }
+}

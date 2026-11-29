@@ -295,10 +295,17 @@ function isRuntimeScenarioJsonPath(rel) {
 const NATIVE_STORY_MARKER_RE = /^(?:##\s+Native\s+validation\b|kind:\s*native\b)/im;
 const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
-  'autopilot-alerts', 'autopilot-alert',
+  'autopilot-alerts', 'autopilot-alert', 'autopilot-tick', 'autopilot-cluster', 'autopilot-eject',
   'project-files', 'file-owner', 'status', 'init', 'lint', 'prove', 'update-sync', 'vector-export',
   'mcp', 'setup', 'doctor', 'upgrade', 'autopilot-logs',
 ]);
+
+function readPddJsonEngine(cwd) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(cwd, 'pdd.json'), 'utf8'));
+    return typeof parsed?.autopilot?.engine === 'string' ? parsed.autopilot.engine.trim().toLowerCase() : null;
+  } catch { return null; }
+}
 
 function resolveLintRoot(cwd) {
   try {
@@ -497,7 +504,7 @@ function resolveLocalDirectTarget(word, cwd) {
 export async function runPdd(argv, { stdout = process.stdout, stderr = process.stderr,
   cwd = process.cwd(), packageRoot = PACKAGE_ROOT, env = process.env, workflowRunner, workflowAreas,
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, contracts, product, productPorts, gitContext, workflowProve, provePorts,
-  autopilotRegressions, autopilotRegressionsPorts = {}, autopilotInvestigate, autopilotInvestigatePorts = {}, issueGraph, issueGraphPorts = {}, autopilotLauncher, autopilotLauncherPorts = {}, workflowAgents, workflowAgentPorts = {}, setupSkills,
+  autopilotRegressions, autopilotRegressionsPorts = {}, autopilotInvestigate, autopilotInvestigatePorts = {}, issueGraph, issueGraphPorts = {}, autopilotLauncher, autopilotLauncherPorts = {}, autopilotV2, autopilotV2Ports = {}, workflowAgents, workflowAgentPorts = {}, setupSkills,
   setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, autopilotLogs, autopilotLogsPorts = {}, autopilotAlerts, autopilotAlertsPorts = {}, autopilotGithub: autopilotGithubModule, autopilotGithubPorts = {}, pathDiagnostic,
   readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, codexLint, codexLintPorts = {}, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
@@ -512,6 +519,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       for (const message of diagFn({ packageRoot, cwd, env, mode: plan.local })) line(stderr, message);
     } catch { /* An optional PATH diagnostic never prevents the requested command. */ }
   }
+  let ranVnext = false;
   const code = await (async () => { switch (plan.local) {
     case 'issue-dependency-graph': {
       try { const module = issueGraph ?? await import('./issue-dependency-graph.mjs');
@@ -527,7 +535,32 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         line(result.exitCode === 0 ? stdout : stderr, result.message); return result.exitCode;
       } catch { line(stderr, 'Regression scan failed.'); return 1; }
     }
+    case 'autopilot-tick': case 'autopilot-cluster': case 'autopilot-eject': {
+      try {
+        const mod = autopilotV2 ?? await import('./autopilot/v2/cli-and-ledger.mjs');
+        const res = await mod.runAutopilotV2Command({ subcommand: plan.local.slice(10), args: [...plan.operands], flags: { ...plan.options }, cwd, env, deps: autopilotV2Ports });
+        if (!res || !Number.isInteger(res.exitCode) || res.exitCode < 0 || res.exitCode > 255) throw Error('Invalid Autopilot vNext reply');
+        if (typeof res.stdout === 'string' && res.stdout) line(stdout, res.stdout.replace(/\n$/, ''));
+        if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
+        return res.exitCode;
+      } catch (error) { line(stderr, `Autopilot vNext failed.${reason(error)}`); return 1; }
+    }
     case 'autopilot-investigate': {
+      if (plan.options['--engine'] === 'full') {
+        line(stderr, 'The full Autopilot engine is removed; Autopilot runs only the core engine. Run pdd autopilot start without --engine.');
+        return 2;
+      }
+      if (plan.options['--engine'] === 'vnext' || (!plan.options['--engine'] && readPddJsonEngine(cwd) === 'vnext')) {
+        ranVnext = true;
+        try {
+          const mod = autopilotV2 ?? await import('./autopilot/v2/cli-and-ledger.mjs');
+          const res = await mod.runAutopilotV2Command({ subcommand: 'investigate', args: [...plan.operands], flags: { ...plan.options }, cwd, env, deps: autopilotV2Ports });
+          if (!res || !Number.isInteger(res.exitCode) || res.exitCode < 0 || res.exitCode > 255) throw Error('Invalid Autopilot vNext reply');
+          if (typeof res.stdout === 'string' && res.stdout) line(stdout, res.stdout.replace(/\n$/, ''));
+          if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
+          return res.exitCode;
+        } catch (error) { line(stderr, `Autopilot investigation failed.${reason(error)}`); return 1; }
+      }
       try {
         const module = autopilotInvestigate ?? await import('./autopilot-core.mjs');
         const result = await module.runAutopilotInvestigate({
@@ -606,10 +639,14 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     case 'autopilot-doctor': case 'autopilot-check-base': case 'autopilot-start': case 'autopilot-stop': case 'autopilot-status': case 'autopilot-add': case 'autopilot-release': case 'autopilot-report': case 'autopilot-intake': {
       try {
         const module = autopilotLauncher ?? await import('./autopilot-launcher.mjs');
-        const result = await module.runAutopilotLauncher({ command: plan.local.slice(10), issues: [...plan.operands], ...(plan.options['--issues'] !== undefined ? { allowedIssues: plan.options['--issues'] } : {}), ...(plan.options['--issue'] !== undefined ? { issue: plan.options['--issue'] } : {}), runs: plan.options['--runs'], checks: plan.options['--checks'], ...(plan.options['--engine'] ? { engine: plan.options['--engine'] } : {}), ...(plan.options['--label'] ? { label: plan.options['--label'] } : {}), ...(plan.options['--mode'] ? { mode: plan.options['--mode'] } : {}), ...(plan.options['--report'] ? { report: plan.options['--report'] } : {}), ...(plan.options['--decisions'] ? { decisions: plan.options['--decisions'] } : {}), ...(plan.options['--intake'] ? { intake: plan.options['--intake'] } : {}), ...(plan.options['--share'] !== undefined ? { share: plan.options['--share'] } : {}), ...(plan.options['--agent'] !== undefined ? { agent: plan.options['--agent'] } : {}), ...(plan.options['--pool'] !== undefined ? { pool: plan.options['--pool'] } : {}), ...(plan.options['--auto-update'] ? { autoUpdate: plan.options['--auto-update'] } : {}), all: plan.options['--all'] === true, ...(plan.options['--json'] === true ? { json: true } : {}), cwd, packageRoot, env }, autopilotLauncherPorts);
+        const launcherPorts = autopilotV2 || Object.keys(autopilotV2Ports).length
+          ? { ...autopilotLauncherPorts, ...(autopilotV2 ? { autopilotV2 } : {}), ...(Object.keys(autopilotV2Ports).length ? { autopilotV2Ports } : {}) }
+          : autopilotLauncherPorts;
+        const result = await module.runAutopilotLauncher({ command: plan.local.slice(10), issues: [...plan.operands], ...(plan.options['--issues'] !== undefined ? { allowedIssues: plan.options['--issues'] } : {}), ...(plan.options['--issue'] !== undefined ? { issue: plan.options['--issue'] } : {}), runs: plan.options['--runs'], checks: plan.options['--checks'], ...(plan.options['--engine'] ? { engine: plan.options['--engine'] } : {}), ...(plan.options['--label'] ? { label: plan.options['--label'] } : {}), ...(plan.options['--mode'] ? { mode: plan.options['--mode'] } : {}), ...(plan.options['--report'] ? { report: plan.options['--report'] } : {}), ...(plan.options['--decisions'] ? { decisions: plan.options['--decisions'] } : {}), ...(plan.options['--intake'] ? { intake: plan.options['--intake'] } : {}), ...(plan.options['--share'] !== undefined ? { share: plan.options['--share'] } : {}), ...(plan.options['--agent'] !== undefined ? { agent: plan.options['--agent'] } : {}), ...(plan.options['--pool'] !== undefined ? { pool: plan.options['--pool'] } : {}), ...(plan.options['--auto-update'] ? { autoUpdate: plan.options['--auto-update'] } : {}), ...(plan.options['--once'] === true ? { once: true } : {}), ...(plan.options['--provider'] !== undefined ? { provider: plan.options['--provider'] } : {}), all: plan.options['--all'] === true, ...(plan.options['--json'] === true ? { json: true } : {}), cwd, packageRoot, env }, launcherPorts);
         if (!result || !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255 || typeof result.message !== 'string' || !result.message.trim()) throw Error('Invalid Autopilot reply');
+        if (result.engine === 'vnext') ranVnext = true;
         line(result.exitCode === 0 ? stdout : stderr, result.message);
-        if (result.exitCode === 0 && ['autopilot-start', 'autopilot-status'].includes(plan.local) && plan.options['--all'] !== true && plan.options['--json'] !== true) {
+        if (result.exitCode === 0 && ['autopilot-start', 'autopilot-status'].includes(plan.local) && plan.options['--all'] !== true && plan.options['--json'] !== true && result.engine !== 'vnext' && plan.options['--engine'] !== 'vnext') {
           const warning = await autopilotGithub(autopilotGithubModule, 'checkAutopilotSettings', { cwd }, autopilotGithubPorts);
           if (warning) line(stderr, warning);
         }
@@ -1077,6 +1114,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           ...(plan.options['--overlay'] !== undefined ? { overlay: plan.options['--overlay'] } : {}),
           ...(plan.options['--setup'] !== undefined ? { setup: plan.options['--setup'] } : {}),
           ...(plan.options['--timeout'] !== undefined ? { timeoutMinutes: Number(plan.options['--timeout']) } : {}),
+          focused: plan.options['--focused'] === true,
           json: plan.options['--json'] === true,
           env,
         }, { stdout, stderr, ...proveRunnerPorts });
@@ -1242,6 +1280,8 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   if (code === 0
     && hasSafeHome
     && !SKIP_SKILL_SYNC_ROUTES.has(plan.local)
+    && !ranVnext
+    && plan.options['--engine'] !== 'vnext'
     && !quietDirect
     && !(plan.local === 'runtime-check' && plan.options['--files'] === true)
     && !(plan.local === 'accounts' && plan.options['--quiet'] === true)
@@ -1265,7 +1305,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       }
     } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && !(plan.local === 'autopilot-logs' && (plan.options['--follow'] === true || plan.options['-f'] === true)) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'autopilot-tick', 'autopilot-cluster', 'autopilot-eject'].includes(plan.local) && !ranVnext && plan.options['--engine'] !== 'vnext' && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && !(plan.local === 'autopilot-logs' && (plan.options['--follow'] === true || plan.options['-f'] === true)) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {

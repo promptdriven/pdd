@@ -1,0 +1,120 @@
+# Autopilot v2 CLI, workpad, ledger, and routing
+
+Own `src/autopilot/v2/cli-and-ledger.mjs`. It provides side-by-side opt-in
+routing for PDD Autopilot vNext alongside legacy Autopilot, single persistent
+redacted GitHub workpad formatting, plain append-only redacted JSONL ledger
+storage with zero private database, and orchestration of all seven vNext
+subcommands (`eject`, `cluster`, `tick`, `status`, `start`, `stop`,
+`investigate`) with fail-closed safety enforcement and zero English-judgment
+regexes.
+
+## Domain decisions
+
+- **Side-by-side opt-in routing (`shouldRouteToVnext`).** Uses prototype-safe own-property checks
+  with deterministic precedence: explicit `cliEngine` (`vnext` -> vNext; `core` -> `cli-flag-core`;
+  other non-empty -> `cli-flag-other`), then `pddConfig.autopilot.engine` (`vnext` / `core`), then
+  `issueLabels` matching `vnextLabel` (default `pdd:autopilot-v2`, string or `{ name }`,
+  case-insensitive), otherwise `legacy-default` (`vnext: false`).
+- **Single persistent redacted workpad (`formatWorkpadComment`).** Always starts with
+  `## PDD Autopilot Workpad`, renders structured fields (Issue, Stage, Mode, Status, Bundle,
+  Blocked-By, Protected-Hold, PR — `prUrl`, then non-empty string `pr`, then `prNumber`, HEAD,
+  Checks, Next, Updated, optional Question with prompt/options/recommended, and optional
+  `### Refined Spec` from `specMarkdown`/`spec_markdown` redacted via `redactOutbound` before
+  capping at 12,000 chars), passes all text through `redactOutbound` (fail-closed preserves
+  header + `FAIL_CLOSED_REDACTED`), and demotes any subsequent (optionally indented)
+  `## PDD Autopilot Workpad` line to `### PDD Autopilot Workpad` so strictly one workpad heading
+  exists. Updates PATCH in place and record newly POSTed IDs locally so updates never duplicate.
+- **Plain append-only redacted JSONL ledger (`appendLedgerEntry`, `readLedger`).** Validates
+  non-empty control-free `repoKey` and optional `stateRoot`, hashes lowercased `repoKey` via
+  `shortHash` under `<stateRoot|autopilotStateRoot()>/v2-ledger/<hash>.jsonl`, enforces
+  `assertSafePrivateDir` (`0700`), `isPathAtOrInside`, symlink/non-regular refusal, and
+  `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (`0600`) writes strictly through `redactJsonLine`.
+  `readLedger` returns `[]` on `ENOENT`, refuses symlinks/non-files, skips blank or torn JSON
+  lines, and returns the last `limit` plain objects. Never uses SQLite or a private database.
+- **Unified GitHub and Git boundary.** Registers env secrets via `registerEnvSecrets(env)` before
+  work. Normalizes camelCase and kebab-case flags (`--dry-run`/`dryRun`, `--issue`, `--provider`/
+  `--agent`, `--mode`, `--apply`, `--limit`, `--force`, `--once`, `--json`). Uses `deps.ghApi` or
+  shared `createGhApi` (`timeout: 45_000`) / `unwrapEnvelope` from `claims-and-trust.mjs`,
+  bridging `ghGraphql` over `ghApi('POST', 'graphql', ...)` when `deps.ghGraphql` is omitted.
+- **Fail-closed subcommand safety and resource custody.** Never executes self-mutating commands
+  (`npm install -g`, `git pull --ff-only`). Loads `WORKFLOW.md` and playbooks strictly from
+  trusted `origin/<base>` with bundled fallback. Enforces mode precedence: non-dry-run
+  `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe
+  --dry-run` enforces `observe` without mutating disk; an active breaker forces `observe`;
+  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`,
+  `breaker`, `runner`, and `recentLedger`; `--mode auto` fails closed (exit `2`) when trusted
+  `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via `filterTrustedComments` before
+  prompt assembly on primary issues and bundled children. Default claim `machine` is
+  `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments;
+  `deps.machine` remains injectable). `cluster` skips comment fetches when own `comments === 0`,
+  passes `repo_files` (<=2,000), `repo_files_truncated`, `recent_commits` (<=30 redacted non-merge
+  subjects on `origin/<base>` else `HEAD`), and `protected_paths`, validates exact 5-bucket JSON
+  (positive `issue`, distinct `duplicate_of`, non-empty `children`, disjoint 6-slot placement),
+  runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
+  under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across
+  `[...acc, ...planned, ...bundleEdges]` before `linkBlockedBy`, and logs bundles. `tick` rejects
+  closed issues/PRs on `--issue N` with zero mutations/SOLVE calls, passes `open_issues_summary`
+  (<=50), `base_branch`, `repo_files` (<=2,000), `repo_files_truncated`, and `recent_commits` to
+  triage, and when `--issue` is omitted skips handled workpad statuses (`needs-person`, `duplicate`,
+  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`,
+  `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`,
+  `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on a newer trusted
+  non-claim/non-workpad comment. Validates `ISSUE-CLASSIFIER` (6 classes, 3 modes) and
+  `ISSUE-BEEFER` (`ready`/`needs-person`), posts `specMarkdown` to the single workpad and returns
+  `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, and worktree,
+  aborts (`claim-lost`) on failed heartbeat, skips bundled children and GraphQL-blocked issues,
+  filters hydrated `bundledChildren` (dropping closed/PR, `pdd:working`, externally blocked except
+  solely by parent, or untargeted handled children), normalizes `"#N"` in `SOLVE` `closed_issues`,
+  passes `base_branch`, `protected_paths`, and `recent_commits` to `SOLVE` and `BREAK-IT` (and
+  `recent_commits` to `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks Bucket-2
+  `outage` without burning `max_repair_rounds`, reads changed files via `-z` diff (with `\r?\n`
+  fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA changes
+  (holding on `reviewBeforeExecRequired`, feeding `BREAK-IT` diagnostics, passing 120 KB diff +
+  `base_branch` + `protected_paths` to `REVIEW`, enforcing `must_fix === []` and `<= 7` findings).
+  Reviewer selection never collapses `availableProviders` to `[builderName]` merely because
+  `--provider` chose the builder: uses explicit `deps.availableProviders`, else all configured
+  providers when `deps.runStage`/`deps.spawnFn` is injected, else probes regular executable files
+  on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another family is installed
+  and falls back to single-provider `observe` only when no other family is installed.
+  `openOrUpdatePr` builds mode-appropriate titles (`Fix`/`Feat`/`Docs`/`Chore #N: ...`) and
+  redacted PR bodies with diff stats (`+A/-D` across `F` file(s)), verification checks (disclosing
+  `--focused`), `BREAK-IT` matrix count, `REVIEW` verdict/family, choices, `Not proved:` items,
+  and `Closes #N` lines, and logs `mergeSha`. When `--issue` is omitted and no issue is eligible,
+  `tick` inspects open non-draft same-repo PRs targeting `cfg.base` without `pdd:working`
+  (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is absent, queries
+  GraphQL `reviewThreads(first: 100)` with `comments(first: 100)` (fail-closed on truncation) and
+  `check-runs`, strips untrusted comments across all surfaces (skipping handled/clean PRs), honors
+  `--dry-run`, claims remotely (releasing in `finally`) before running `LAND.md` once in an
+  isolated `origin/<headRef>` worktree, and updates workpad and ledger. `investigate` maps watched
+  merges via `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`.
+
+| Subcommand / API | Safety / custody invariant | Primary outcome |
+|---|---|---|
+| `shouldRouteToVnext` | CLI flag > `pdd.json` > label > legacy default | `{ vnext, reason }` without mutating legacy |
+| `formatWorkpadComment` | Header invariant + unconditional `redactOutbound` | Single persistent workpad body (PATCH in place) |
+| `appendLedgerEntry` / `readLedger` | `shortHash`, `0700`/`0600`, `O_NOFOLLOW`, `redactJsonLine` | Plain append-only JSONL; torn-line safe |
+| `eject` / `status` / `start` / `stop` | Trusted `WORKFLOW.md`, atomic runner JSON, zero self-update | Bounded local setup/control + ledger audit |
+| `cluster` | Read-only planner, cycle fail-closed, `--apply` gate | Validated 5-bucket plan + optional `addBlockedBy` |
+| `tick` | Nested lock/claim/worktree `finally`, `--dry-run` read-only | Full classify -> beef -> solve -> verify -> break -> review -> merge-gate |
+| `investigate` | Zero-LLM `checkPostMergeHealth` + read-only `INVESTIGATE.md` | Breaker trip on regression + redacted forensic brief |
+
+## Public contract
+
+- `shouldRouteToVnext({ pddConfig?, issueLabels?, cliEngine?, vnextLabel? } = {}) -> { vnext: boolean, reason: string }`
+- `formatWorkpadComment(state = {}, extraSecrets = [], options = {}) -> string`
+- `appendLedgerEntry({ stateRoot?, repoKey, entry, now = Date.now, fs?, env?, extraSecrets? } = {}) -> { ledgerPath: string, line: string, entry: object }`
+- `readLedger({ stateRoot?, repoKey, limit = 50, fs?, env? } = {}) -> Array<object>`
+- `runAutopilotV2Command({ subcommand, args = [], flags = {}, cwd = process.cwd(), env = process.env, deps = {} } = {}) -> Promise<{ exitCode: number, stdout: string, stderr: string, json: object|null }>`
+
+## Dependencies
+
+- Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`.
+- Layer-0 shared primitives: `src/shared/atomic-fs.mjs`, `src/shared/state-dir.mjs`.
+- [Autopilot v2 workflow loader](./workflow-loader.prompt.md)
+- [Autopilot v2 outbound secret redaction](./secret-redaction.prompt.md)
+- [Autopilot v2 claims, trust, and native backlog ordering](./claims-and-trust.prompt.md)
+- [Autopilot v2 pluggable providers](./providers.prompt.md)
+- [Autopilot v2 workspace runner](./workspace-runner.prompt.md)
+- [Autopilot v2 external verification gate](./verify-gate.prompt.md)
+- [Autopilot v2 merge and protected-path gate](./merge-and-protected-gate.prompt.md)
+- [Autopilot v2 post-merge circuit breaker](./post-merge-breaker.prompt.md)

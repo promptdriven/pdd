@@ -941,7 +941,7 @@ registerHooks({
     'workflow-park', 'workflow-yield', 'workflow-cancel', 'workflow-tidy',
     'autopilot-status', 'autopilot-logs', 'autopilot-doctor', 'autopilot-regressions', 'autopilot-investigate', 'autopilot-alerts', 'autopilot-alert',
     'autopilot-start', 'autopilot-suite', 'autopilot-stop', 'autopilot-add', 'autopilot-release', 'autopilot-report',
-    'autopilot-intake', 'autopilot-check-base',
+    'autopilot-intake', 'autopilot-check-base', 'autopilot-tick', 'autopilot-cluster', 'autopilot-eject',
     'autopilot.off', 'autopilot.observe', 'autopilot.auto', 'autopilot-trust', 'autopilot-untrust', 'accounts', 'upgrade', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
@@ -983,6 +983,9 @@ registerHooks({
     ['cli:autopilot-investigate', [bin, 'autopilot', 'investigate'], nonGit],
     ['cli:autopilot-alerts', [bin, 'autopilot', 'alerts', 'clear'], nonGit],
     ['cli:autopilot-off', [bin, 'autopilot', 'off'], nonGit],
+    ['cli:autopilot-tick', [bin, 'autopilot', 'tick', '--mode', 'bad', '--json'], nonGit],
+    ['cli:autopilot-cluster', [bin, 'autopilot', 'cluster', '--json'], nonGit],
+    ['cli:autopilot-eject', [bin, 'autopilot', 'eject', 'UNKNOWN.md', '--json'], nonGit],
     ['child:try-doors-launcher', ['--input-type=commonjs', '-e', launcherScript, '--', pathToFileURL(join(root, 'src/try-doors.mjs')).href, join(scratch, 'missing.door.json')], nonGit],
     ['child:scripts/autopilot-smoke.mjs', [join(root, 'scripts/autopilot-smoke.mjs')], nonGit],
     ['tick:autopilot-launcher', [join(root, 'src/autopilot-launcher.mjs'), join(scratch, 'missing-state.json')], nonGit],

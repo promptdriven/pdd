@@ -928,6 +928,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   'autopilot.observe', 'autopilot.auto', 'autopilot.off', 'autopilot.trust', 'autopilot.untrust',
   'autopilot.add', 'autopilot.release', 'autopilot.intake', 'autopilot.graph', 'autopilot.report', 'autopilot.regressions', 'autopilot.investigate',
   'autopilot.alerts', 'autopilot.alert', 'autopilot.check-base',
+  'autopilot.tick', 'autopilot.cluster', 'autopilot.eject',
   // Metrics
   'metrics', 'metrics.stages', 'metrics.skills', 'metrics.full', 'metrics.on', 'metrics.off',
 ]);
@@ -1788,6 +1789,27 @@ test('all 19 autopilot commands execute end-to-end safely in isolated temp HOME 
   assert.equal(checkBaseRes.code, 1);
   assert.doesNotMatch(checkBaseRes.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('autopilot.check-base');
+
+  // 18-20. autopilot eject / tick / cluster (Autopilot vNext side-by-side commands)
+  const ejectRes = await fx.cli(['autopilot', 'eject', 'WORKFLOW.md', '--json']);
+  assert.equal(ejectRes.code, 0, ejectRes.stderr);
+  assert.equal(JSON.parse(ejectRes.stdout).subcommand, 'eject');
+  assert.ok(existsSync(join(fx.repo, 'WORKFLOW.md')));
+  const ejectDup = await fx.cli(['autopilot', 'eject', 'WORKFLOW.md', '--json']);
+  assert.equal(ejectDup.code, 2);
+  markExecuted('autopilot.eject');
+
+  const tickBadMode = await fx.cli(['autopilot', 'tick', '--mode', 'invalid', '--json']);
+  assert.equal(tickBadMode.code, 2);
+  const tickDry = await fx.cli(['autopilot', 'tick', '--dry-run', '--json'], { extraEnv: ghEnv });
+  assert.doesNotMatch(tickDry.stderr, /ReferenceError|TypeError|SyntaxError/);
+  markExecuted('autopilot.tick');
+
+  const clusterBadLimit = await fx.cli(['autopilot', 'cluster', '--limit', '999']);
+  assert.equal(clusterBadLimit.code, 2);
+  const clusterDry = await fx.cli(['autopilot', 'cluster', '--limit', '5', '--json'], { extraEnv: ghEnv });
+  assert.doesNotMatch(clusterDry.stderr, /ReferenceError|TypeError|SyntaxError/);
+  markExecuted('autopilot.cluster');
 });
 
 test('all 6 metrics commands and major flags work end-to-end offline', async () => {

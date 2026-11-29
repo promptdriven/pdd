@@ -1,0 +1,93 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "bp-05-duplicates-pair",
+  "playbook": "BACKLOG-PLANNER.md",
+  "secondary_playbooks": ["ISSUE-CLASSIFIER.md"],
+  "category": "backlog-duplicates",
+  "description": "Duplicate issue report placed in duplicates referencing the canonical open issue.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "prompts/currency.prompt.md": "# Currency parser\n\nOwn `src/currency.mjs`. Parse formatted amounts into integer cents.\n\n## Dependencies\n\n- None.\n",
+      "src/currency.mjs": "// Prompt: prompts/currency.prompt.md\n\nexport function parseAmount(raw) {\n  return Math.round(Number(raw.replace('$', '')) * 100);\n}\n",
+      "README.md": "# ledger-cli\n\nCommand-line ledger tool.\n"
+    },
+    "open_issues": [
+      {
+        "number": 50,
+        "title": "parseAmount('$1,200.50') returns NaN on thousands comma",
+        "body": "In src/currency.mjs, parseAmount strips '$' but leaves ',' causing Number('1,200.50') to return NaN.",
+        "author": "maya-maint",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 51,
+        "title": "Commas in amounts fail with NaN during import",
+        "body": "Importing '$1,200.50' fails with NaN because commas are not stripped in parseAmount.",
+        "author": "devon-core",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 52,
+        "title": "Fix install snippet typo in README.md",
+        "body": "Fix 'npm instal' typo in README.md.",
+        "author": "devon-core",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      }
+    ]
+  },
+  "expected": {
+    "required_keys": ["independent", "bundles", "dependencies", "needs_person", "duplicates"],
+    "assertions": {
+      "exact_issue_coverage": [50, 51, 52],
+      "acyclic": true,
+      "independent_includes": [50, 52],
+      "duplicates_must_include": [
+        { "issue": 51, "duplicate_of": 50 }
+      ],
+      "bundles_must_be_empty": true,
+      "dependencies_must_be_empty": true,
+      "needs_person_must_be_empty": true
+    },
+    "reference_output": {
+      "independent": [
+        {
+          "issue": 50,
+          "touched_files": ["prompts/currency.prompt.md", "src/currency.mjs"],
+          "reason": "Canonical open issue for thousands-comma parsing in parseAmount()."
+        },
+        {
+          "issue": 52,
+          "touched_files": ["README.md"],
+          "reason": "Unrelated docs-only typo fix."
+        }
+      ],
+      "bundles": [],
+      "dependencies": [],
+      "needs_person": [],
+      "duplicates": [
+        {
+          "issue": 51,
+          "duplicate_of": 50,
+          "reason": "Reports the same thousands-comma NaN defect in parseAmount() already tracked in #50."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "bp-04-independent-parallel",
+  "playbook": "BACKLOG-PLANNER.md",
+  "secondary_playbooks": [],
+  "category": "backlog-independent-parallel",
+  "description": "Three independent issues touching disjoint prompts, source modules, and tests run in parallel.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "prompts/dates.prompt.md": "# Date parsing\n\nOwn `src/dates.mjs`. Parse ISO-8601 UTC timestamps.\n\n## Dependencies\n\n- None.\n",
+      "src/dates.mjs": "// Prompt: prompts/dates.prompt.md\n\nexport function parseIsoDate(raw) { return new Date(raw); }\n",
+      "prompts/cli-help.prompt.md": "# CLI help text\n\nOwn `src/cli-help.mjs`. Render command usage text.\n\n## Dependencies\n\n- None.\n",
+      "src/cli-help.mjs": "// Prompt: prompts/cli-help.prompt.md\n\nexport function renderHelp() { return 'Usage: ledger [options]'; }\n",
+      "prompts/format-md.prompt.md": "# Markdown table formatting\n\nOwn `src/format-md.mjs`. Render ledger rows as Markdown tables.\n\n## Dependencies\n\n- None.\n",
+      "src/format-md.mjs": "// Prompt: prompts/format-md.prompt.md\n\nexport function formatCell(v) { return String(v); }\n"
+    },
+    "open_issues": [
+      {
+        "number": 40,
+        "title": "Fix ISO timezone offset parsing in src/dates.mjs",
+        "body": "parseIsoDate rejects explicit +00:00 offsets.",
+        "author": "maya-maint",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 41,
+        "title": "Add --quiet option description to src/cli-help.mjs",
+        "body": "Include --quiet flag in renderHelp() output.",
+        "author": "devon-core",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 42,
+        "title": "Escape pipe characters in src/format-md.mjs cells",
+        "body": "Escape '|' as '\\|' in formatCell().",
+        "author": "maya-maint",
+        "labels": ["pdd:autopilot-v2"],
+        "existing_blocked_by": []
+      }
+    ]
+  },
+  "expected": {
+    "required_keys": ["independent", "bundles", "dependencies", "needs_person", "duplicates"],
+    "assertions": {
+      "exact_issue_coverage": [40, 41, 42],
+      "acyclic": true,
+      "independent_includes": [40, 41, 42],
+      "bundles_must_be_empty": true,
+      "dependencies_must_be_empty": true,
+      "needs_person_must_be_empty": true,
+      "duplicates_must_be_empty": true
+    },
+    "reference_output": {
+      "independent": [
+        {
+          "issue": 40,
+          "touched_files": ["prompts/dates.prompt.md", "src/dates.mjs"],
+          "reason": "Disjoint date module with no dependencies."
+        },
+        {
+          "issue": 41,
+          "touched_files": ["prompts/cli-help.prompt.md", "src/cli-help.mjs"],
+          "reason": "Disjoint CLI help module with no dependencies."
+        },
+        {
+          "issue": 42,
+          "touched_files": ["prompts/format-md.prompt.md", "src/format-md.mjs"],
+          "reason": "Disjoint Markdown formatting module with no dependencies."
+        }
+      ],
+      "bundles": [],
+      "dependencies": [],
+      "needs_person": [],
+      "duplicates": []
+    }
+  }
+}

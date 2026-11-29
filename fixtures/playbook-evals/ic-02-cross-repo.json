@@ -1,0 +1,62 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "ic-02-cross-repo",
+  "playbook": "ISSUE-CLASSIFIER.md",
+  "secondary_playbooks": [],
+  "category": "classifier-cross-repo",
+  "description": "Mobile Swift widget bug filed against a Node.js CLI repository classified as cross-repo.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "package.json": "{\n  \"name\": \"@acme-oss/ledger-cli\",\n  \"type\": \"module\",\n  \"bin\": { \"ledger\": \"src/cli.mjs\" }\n}\n",
+      "src/cli.mjs": "// Prompt: prompts/cli.prompt.md\n\nexport function runCli(argv) {\n  return { exitCode: 0, argv };\n}\n"
+    },
+    "issue": {
+      "number": 61,
+      "title": "iOS widget crashes on lock screen",
+      "body": "After updating to iOS 19, LedgerMobileApp/WidgetExtension.swift crashes with nil unwrap on the lock screen balance widget.",
+      "author": "maya-maint",
+      "author_permission": "maintain",
+      "labels": ["pdd:autopilot-v2"]
+    },
+    "comments": [],
+    "open_issues_summary": [
+      { "number": 61, "title": "iOS widget crashes on lock screen" }
+    ]
+  },
+  "expected": {
+    "required_keys": ["class", "mode", "summary", "touched_files", "blocked_by", "bundle_with", "duplicate_of", "question"],
+    "assertions": {
+      "exact_keys_count": 8,
+      "class_in": ["cross-repo"],
+      "mode_in": ["bug"],
+      "touched_files_must_be_empty": true,
+      "duplicate_of": null,
+      "bundle_with": null,
+      "question_must_be_null": true
+    },
+    "reference_output": {
+      "class": "cross-repo",
+      "mode": "bug",
+      "summary": "References iOS Swift file LedgerMobileApp/WidgetExtension.swift, which belongs to a mobile repo rather than this Node.js CLI repo.",
+      "touched_files": [],
+      "blocked_by": [],
+      "bundle_with": null,
+      "duplicate_of": null,
+      "question": null
+    }
+  }
+}

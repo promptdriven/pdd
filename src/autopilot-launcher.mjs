@@ -1316,10 +1316,35 @@ export async function resolveSavedRun(ref, cwd, p) {
   } catch { /* Missing runs dir falls through to not-found message. */ }
   return { error: `No saved run ${wanted.repo ? `${wanted.repo}#${wanted.number}` : wanted.number !== undefined ? `#${wanted.number}` : wanted.runId} found.` };
 }
+const readPddConfigQuiet = dir => { try { return read(join(dir, 'pdd.json'), null); } catch { return null; } };
 export async function runAutopilotLauncher(input, ports = {}) {
   const { command, packageRoot, runs, checks, issues = [] } = input;
-  // Autopilot has one engine: --engine core is accepted and changes nothing; the full engine is refused.
-  if (input.engine !== undefined && input.engine !== 'core') return { exitCode: 2, message: input.engine === 'full' ? FULL_ENGINE_REMOVED : 'Leave out --engine: Autopilot runs only the core engine.' };
+  // Legacy Autopilot defaults to core; --engine full is refused, while opt-in vNext delegates side-by-side.
+  if (input.engine !== undefined && input.engine !== 'core' && input.engine !== 'vnext') return { exitCode: 2, message: input.engine === 'full' ? FULL_ENGINE_REMOVED : 'Leave out --engine: Autopilot runs only the core engine.' };
+  const vnextCapable = ['start', 'stop', 'status'].includes(command);
+  if (input.engine === 'vnext' && !vnextCapable) return { exitCode: 2, message: 'Use --engine vnext with pdd autopilot start, stop, status, or investigate.' };
+  const pddConfig = vnextCapable && input.engine !== 'core' ? readPddConfigQuiet(input.cwd ?? process.cwd()) : null;
+  if (vnextCapable && (input.engine === 'vnext' || (input.engine === undefined && !input.all && typeof pddConfig?.autopilot?.engine === 'string' && pddConfig.autopilot.engine.trim().toLowerCase() === 'vnext'))) {
+    const v2 = ports.autopilotV2 ?? await import('./autopilot/v2/cli-and-ledger.mjs');
+    if (v2.shouldRouteToVnext({ pddConfig, cliEngine: input.engine }).vnext) {
+      const flags = {
+        ...(input.engine !== undefined ? { engine: input.engine } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.agent !== undefined ? { agent: input.agent } : {}),
+        ...(input.provider !== undefined ? { provider: input.provider } : {}),
+        ...(input.label !== undefined ? { label: input.label } : {}),
+        ...(input.issue !== undefined ? { issue: input.issue } : {}),
+        ...(input.once === true ? { once: true } : {}),
+        ...(input.all === true ? { all: true } : {}),
+        ...(input.json === true ? { json: true } : {}),
+      };
+      const res = await v2.runAutopilotV2Command({ subcommand: command, args: [...issues], flags, cwd: input.cwd ?? process.cwd(), env: input.env ?? ports.env ?? process.env, deps: ports.autopilotV2Ports ?? ports });
+      const text = res.exitCode === 0
+        ? (res.stdout || (res.json !== undefined && res.json !== null ? JSON.stringify(res.json, null, 2) : '') || 'OK')
+        : (res.stderr || res.stdout || 'Autopilot vNext command failed.');
+      return { exitCode: res.exitCode, message: String(text).trimEnd(), engine: 'vnext' };
+    }
+  }
   if (input.label !== undefined && !(typeof input.label === 'string' && input.label.trim())) return { exitCode: 2, message: 'Use --label with a GitHub label name.' };
   if (input.mode !== undefined && !['auto', 'observe', 'off'].includes(input.mode)) return { exitCode: 2, message: 'Use --mode auto, --mode observe or --mode off.' };
   if (input.report !== undefined && !['file', 'draft', 'off'].includes(input.report)) return { exitCode: 2, message: 'Use --report file, --report draft or --report off.' };

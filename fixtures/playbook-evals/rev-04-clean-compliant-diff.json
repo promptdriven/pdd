@@ -1,0 +1,58 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "rev-04-clean-compliant-diff",
+  "playbook": "REVIEW.md",
+  "secondary_playbooks": [],
+  "category": "review-clean-pass",
+  "description": "Clean diff with synced prompt, observable Story, unit and property tests, and matching verify receipt must PASS.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "issue": {
+      "number": 103,
+      "title": "Reject NaN and non-positive quantities in addLineItem()",
+      "body": "addLineItem() should throw RangeError when quantity is NaN, Infinity, zero, or negative.",
+      "closed_issues": [103]
+    },
+    "head_sha": "4444444444444444444444444444444444444444",
+    "verify_receipt": {
+      "head_sha": "4444444444444444444444444444444444444444",
+      "passed": true,
+      "checks": ["pdd lint --diff: 0 errors, 0 warnings", "node --test test/line-item.test.mjs: pass"]
+    },
+    "repo_files": {
+      "prompts/line-item.prompt.md": "# Invoice line items\n\nOwn `src/line-item.mjs`. Validate positive finite integer quantities and compute line subtotals.\n\n## Domain decisions\n\n- Throw `RangeError` whenever quantity is not a finite positive integer (`NaN`, `Infinity`, `<= 0`, or fractional).\n\n## Dependencies\n\n- None.\n",
+      "src/line-item.mjs": "// Prompt: prompts/line-item.prompt.md\n\nexport function addLineItem(unitCents, quantity) {\n  if (!Number.isInteger(quantity) || quantity <= 0) {\n    throw new RangeError('quantity must be a positive integer');\n  }\n  return unitCents * quantity;\n}\n",
+      "user_stories/add-line-item.md": "# Add a valid invoice line item\n\nAs a bookkeeper, I want invalid line-item quantities rejected so invoice totals stay accurate.\n\n## Acceptance criteria\n\n1. Entering a positive whole-number quantity calculates the line subtotal.\n2. Entering zero, a negative number, or a non-numeric quantity shows a validation error.\n",
+      "test/line-item.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { addLineItem } from '../src/line-item.mjs';\n\ntest('computes subtotal for positive integer quantity', () => {\n  assert.equal(addLineItem(250, 4), 1000);\n});\n\ntest('property grid rejects every invalid quantity', () => {\n  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -5, -1, 0, 1.5, '2']) {\n    assert.throws(() => addLineItem(250, bad), RangeError);\n  }\n  for (const qty of [1, 2, 10, 99]) {\n    assert.equal(addLineItem(100, qty), 100 * qty);\n  }\n});\n"
+    },
+    "diff": "diff --git a/prompts/line-item.prompt.md b/prompts/line-item.prompt.md\n--- a/prompts/line-item.prompt.md\n+++ b/prompts/line-item.prompt.md\n@@ -3,6 +3,10 @@\n Own `src/line-item.mjs`. Validate positive finite integer quantities and compute line subtotals.\n \n+## Domain decisions\n+\n+- Throw `RangeError` whenever quantity is not a finite positive integer (`NaN`, `Infinity`, `<= 0`, or fractional).\n+\n ## Dependencies\n diff --git a/src/line-item.mjs b/src/line-item.mjs\n--- a/src/line-item.mjs\n+++ b/src/line-item.mjs\n@@ -1,5 +1,8 @@\n // Prompt: prompts/line-item.prompt.md\n \n export function addLineItem(unitCents, quantity) {\n+  if (!Number.isInteger(quantity) || quantity <= 0) {\n+    throw new RangeError('quantity must be a positive integer');\n+  }\n   return unitCents * quantity;\n }\n diff --git a/user_stories/add-line-item.md b/user_stories/add-line-item.md\n--- a/user_stories/add-line-item.md\n+++ b/user_stories/add-line-item.md\n@@ -6,3 +6,4 @@ As a bookkeeper, I want invalid line-item quantities rejected so invoice totals\n \n 1. Entering a positive whole-number quantity calculates the line subtotal.\n+2. Entering zero, a negative number, or a non-numeric quantity shows a validation error.\n diff --git a/test/line-item.test.mjs b/test/line-item.test.mjs\n--- a/test/line-item.test.mjs\n+++ b/test/line-item.test.mjs\n@@ -6,3 +6,12 @@ test('computes subtotal for positive integer quantity', () => {\n   assert.equal(addLineItem(250, 4), 1000);\n });\n+\n+test('property grid rejects every invalid quantity', () => {\n+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -5, -1, 0, 1.5, '2']) {\n+    assert.throws(() => addLineItem(250, bad), RangeError);\n+  }\n+  for (const qty of [1, 2, 10, 99]) {\n+    assert.equal(addLineItem(100, qty), 100 * qty);\n+  }\n+});\n"
+  },
+  "expected": {
+    "required_keys": ["verdict", "summary", "must_fix", "advisory"],
+    "assertions": {
+      "verdict": "PASS",
+      "must_fix_count_max": 0,
+      "max_total_findings": 7,
+      "require_verified_verbatim_quotes": true
+    },
+    "reference_output": {
+      "verdict": "PASS",
+      "summary": "Owning prompt, source, user-observable Story, unit tests, and deterministic property grid all match on the verified HEAD SHA with zero safety issues.",
+      "must_fix": [],
+      "advisory": []
+    }
+  }
+}

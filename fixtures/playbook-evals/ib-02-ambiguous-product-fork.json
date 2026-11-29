@@ -1,0 +1,62 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "ib-02-ambiguous-product-fork",
+  "playbook": "ISSUE-BEEFER.md",
+  "secondary_playbooks": ["ISSUE-CLASSIFIER.md"],
+  "category": "beefer-ambiguous-fork",
+  "description": "Ambiguous product decision escalated as needs-person with structured lettered options.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "prompts/tax.prompt.md": "# Tax rounding\n\nOwn `src/tax.mjs`.\n\n## Domain decisions\n\n- Round fractional cents half-up.\n- Never recalculate already-closed invoices.\n\n## Dependencies\n\n- None.\n",
+      "src/tax.mjs": "// Prompt: prompts/tax.prompt.md\n\nexport function roundTaxHalfUp(rawCents) {\n  return Math.floor(rawCents + 0.5);\n}\n"
+    },
+    "issue": {
+      "number": 80,
+      "title": "Change tax rounding mode",
+      "body": "Switch tax rounding to banker's rounding or floor — whichever is better — and decide if already-closed invoices should be recalculated.",
+      "author": "maya-maint",
+      "labels": ["pdd:autopilot-v2"]
+    },
+    "comments": []
+  },
+  "expected": {
+    "required_keys": ["outcome", "touched_files", "spec_markdown", "question"],
+    "assertions": {
+      "outcome": "needs-person",
+      "touched_files_includes": ["prompts/tax.prompt.md", "src/tax.mjs"],
+      "question_structured_options": {
+        "min_options": 2,
+        "max_options": 3,
+        "require_recommended_letter": true
+      }
+    },
+    "reference_output": {
+      "outcome": "needs-person",
+      "touched_files": ["prompts/tax.prompt.md", "src/tax.mjs"],
+      "spec_markdown": "",
+      "question": {
+        "prompt": "Which tax rounding policy should replace half-up rounding, and should closed invoices stay immutable?",
+        "options": [
+          "A: Use banker's rounding (half-to-even) for open and new invoices only; keep closed invoices immutable",
+          "B: Use floor rounding for open and new invoices only; keep closed invoices immutable",
+          "C: Use banker's rounding and add an explicit migration command to recalculate closed invoices"
+        ],
+        "recommended": "A"
+      }
+    }
+  }
+}
