@@ -88,7 +88,7 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
   assert.match(out1.text, /Updated 1 PDD skill in .*\.agents\/skills: pdd/);
   assert.match(out1.text, /Removed retired PDD skills from .*\.agents\/skills: pdd-check, pdd-feature/);
   assert.equal(existsSync(releaseCache), false);
-  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes(`@promptdriven/pdd@${targetVersion}`)));
+  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && !cmd.includes('--allow-git=root') && cmd.includes(`@promptdriven/pdd@${targetVersion}`)));
   assert.ok(spawned.some(cmd => cmd[0] === process.execPath && cmd[1] === join(globalPkg, 'bin/pdd.mjs') && cmd[2] === 'setup' && cmd[3] === '--upgrade'));
 
   for (const rel of ['.agents/skills', '.codex/skills', '.claude/skills']) {
@@ -153,8 +153,43 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     cwd: repoDir,
   }, { uid: process.getuid() });
   assert.equal(resMain.exitCode, 0, errMain.text);
-  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
+  assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('--allow-git=root') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
   assert.ok(!spawned.some(cmd => cmd.includes('github:promptdriven/pdd#main')));
+
+  // 4. Release channel registry failure falls back to github: tag WITH --allow-git=root (primary registry attempt has NO --allow-git).
+  writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
+  const fallbackNpmCalls = [];
+  const outFb = captureStream(), errFb = captureStream();
+  const resFb = await runCliUpgrade({
+    env: { HOME: home, PATH: '' },
+    stdout: outFb,
+    stderr: errFb,
+    fetchImpl,
+    spawnSyncImpl: (file, args, opts) => {
+      if (file === 'npm') {
+        fallbackNpmCalls.push(args);
+        const spec = args.at(-1);
+        if (spec.startsWith('@promptdriven/pdd@')) {
+          return { status: 1, stdout: '', stderr: 'npm error E404 Not Found' };
+        }
+        if (!args.includes('--allow-git=root')) {
+          return { status: 1, stdout: '', stderr: 'npm error code EALLOWGIT' };
+        }
+        writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: targetVersion, bin: { pdd: 'bin/pdd.mjs' } }));
+        return { status: 0, stdout: 'added 2 packages\n', stderr: '' };
+      }
+      return realSpawnSync(file, args, opts);
+    },
+    packageRoot: globalPkg,
+    home,
+    cwd: repoDir,
+  }, { uid: process.getuid() });
+  assert.equal(resFb.exitCode, 0, errFb.text);
+  assert.equal(fallbackNpmCalls.length, 2);
+  assert.equal(fallbackNpmCalls[0].at(-1), `@promptdriven/pdd@${targetVersion}`);
+  assert.equal(fallbackNpmCalls[0].some(a => a.startsWith('--allow-git')), false);
+  assert.equal(fallbackNpmCalls[1].at(-1), `github:promptdriven/pdd#alpha-v${targetVersion}`);
+  assert.ok(fallbackNpmCalls[1].includes('--allow-git=root'));
 });
 
 test('#3424/#3645 pdd upgrade passes env to skillsInstall port, handles exit-2 older binary fallback, reports failures, and refuses git checkout', async t => {

@@ -9,9 +9,8 @@
 </p>
 
 <p align="center">
-  <strong>Try your features before code exists.</strong><br>
-  PDD is Prompt-Driven Development for your coding agent.<br>
-  Works with Claude Code, Codex, and Antigravity.
+  <strong>Try your prompts before code exists.</strong><br>
+  PDD brings Prompt-Driven Development to Claude Code, Codex, and Antigravity.
 </p>
 
 <p align="center">
@@ -20,7 +19,6 @@
   <a href="https://github.com/promptdriven/pdd/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/promptdriven/pdd/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0A0A23" alt="CI status"></a>
   <a href="https://github.com/promptdriven/pdd/blob/main/LICENSE"><img src="https://img.shields.io/github/license/promptdriven/pdd?style=flat-square&label=license&labelColor=0A0A23&color=0891B2" alt="MIT license"></a>
   <a href="https://discord.gg/Yp4RTh8bG7"><img src="https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white&labelColor=0A0A23" alt="Discord"></a>
-  <a href="https://github.com/promptdriven/pdd/tree/main/prompts"><img src="https://img.shields.io/badge/source-English%20prompts-8C47FF?style=flat-square&labelColor=0A0A23" alt="Source: English prompts"></a>
 </p>
 
 ## Why Prompt-Driven Development
@@ -36,8 +34,8 @@
 <p align="center"><sub>Model of one task with five prompt mistakes. Not a benchmark — your numbers will differ.</sub></p>
 
 - **Catch mistakes before coding:** Preview your app, CLI, or API directly from your prompts.
-- **Skip hours of rework:** Fix a wrong idea in minutes instead of looping through full code-and-review rounds.
-- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your implementation matches.
+- **Skip hours of rework:** Fix wrong ideas in prompts instead of looping through full code-and-review rounds.
+- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your code matches the prompts.
 
 ## How it works
 
@@ -50,57 +48,48 @@
 </p>
 
 - **You talk, your agent runs PDD:** No new CLI workflow to memorize.
-- **Try before you commit to code:** Click through the preview and adjust the spec until it feels right.
-- **Ship one verified pull request:** Approve the spec, and your agent builds, runs tests, and opens one PR.
+- **Try before you commit to code:** Click through the preview and adjust your prompts until it feels right.
+- **Ship verified code:** Once your prompts feel right, your agent builds, tests, and opens one PR.
 
 <a id="install"></a>
+<a id="access"></a>
 
 ## Quick start
 
-1. **Paste this into Codex or Claude Code to install and set up:**
+1. **Paste this into Codex or Claude Code:**
 
    ```text
-   Install @promptdriven/pdd globally (`npm install -g @promptdriven/pdd`), run `pdd setup --yes`, and run `pdd init` in this repository.
+   Install and set up pdd-cli
    ```
 
-   Or run in your terminal:
+   <sub>Or run in your terminal: <code>npm install -g @promptdriven/pdd &amp;&amp; pdd setup</code></sub>
 
-   ```sh
-   npm install -g @promptdriven/pdd && pdd setup && pdd init
-   ```
+2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
 
-2. **Open a new chat in your repository and build in prompt space:**
+3. **Open a new chat in any repo and run:**
 
    ```text
-   /pdd Build a paper-trading portfolio app with a stock watchlist, buy and sell orders, and profit/loss tracking
+   /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
    ```
 
-   In Codex, type `$pdd` instead of `/pdd` (or tell your agent: *"build this in prompt space using the PDD CLI"*).
-
-<sub>Python users can run <code>uv tool install pdd-cli</code> (or <code>pip install pdd-cli</code>) instead. Upgrade npm installs with <code>pdd upgrade</code>; upgrade PyPI installs with <code>uv tool upgrade pdd-cli &amp;&amp; pdd setup</code> or <code>pip install -U pdd-cli &amp;&amp; pdd setup</code>. Requires <a href="https://nodejs.org">Node.js</a> 22.16+ and Git. Install <code>@promptdriven/pdd</code> or <code>pdd-cli</code>: plain <code>pdd</code> is a different project.</sub>
-
-## Access
-
-- **Local workflow needs no account:** Setup, the `/pdd` skill, offline lint, and real-code verification run free on your machine.
-- **Hosted Prompt Interpreter (Step 2):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the GitHub account your [GitHub CLI](https://cli.github.com) uses (`gh auth login`) to check access or join the waitlist.
-- **Fast activation:** Approved accounts connect within 1 minute.
+   <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>
 
 ## Docs
 
-- [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — Full walkthrough from install to pull request.
-- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — Every command, flag, and option.
-- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/skills/pdd/references/prompting.md) — How to write prompts and user stories that produce clean code.
-- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md#23-start-autopilot-on-your-repository) — Run GitHub issues automatically on your own repository.
-- [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md#13-troubleshooting) — Fixes for common setup and interpreter errors.
-- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Develop locally, run tests, and open a pull request.
+- [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — From install to pull request in five steps.
+- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/docs/PROMPTING.md) — Real examples of prompts and Stories, and how to review them.
+- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — A 7-command cheat sheet, then every command.
+- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — Let PDD work on your GitHub issues automatically.
+- [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md) — Run `pdd doctor`, then find your fix.
+- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Set up in 2 minutes, run the tests, and open a pull request.
 
 [Discord](https://discord.gg/Yp4RTh8bG7) · [Releases](https://github.com/promptdriven/pdd/releases) · [promptdriven.ai](https://promptdriven.ai) · [MIT license](https://github.com/promptdriven/pdd/blob/main/LICENSE)
 
 ## Contributors
 
 <a href="https://github.com/promptdriven/pdd/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=promptdriven/pdd" alt="Contributors to promptdriven/pdd">
+  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-contributors.png" alt="Contributors to promptdriven/pdd">
 </a>
