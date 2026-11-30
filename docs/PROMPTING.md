@@ -1,0 +1,211 @@
+# Prompting guide
+
+You do **not** have to write prompt files by hand. Tell `/pdd` what you want in plain English. Your coding agent writes the files, and you review them.
+
+**Have 2 minutes?** Read [How to ask](#how-to-ask). Read the rest when you review your first prompt.
+
+## The three small files
+
+Your agent writes three kinds of files before it writes any code:
+
+| File | What it answers |
+|---|---|
+| **Story** (`user_stories/play-tictactoe.md`) | What does a user do, and what do they see? |
+| **Prompt** (`prompts/tictactoe.prompt.md`) | What must this module do, and why? |
+| **Test** (`tests/play-tictactoe.json`) | Which exact cases prove the Story? |
+
+The prompt is the source of truth. Your agent builds code from it and adds a single link at the top of each owned file:
+
+```js
+// Prompt: prompts/tictactoe.prompt.md
+```
+
+To change behavior later, update the prompt first and let the code follow.
+
+## How to ask
+
+Type `/pdd` (`$pdd` in Codex), then say **who** does **what** and **what they see**:
+
+| Weak ask | Strong ask |
+|---|---|
+| Make a game | Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button |
+| Fix the export | The export button does nothing on Safari. It must download `orders.csv`. |
+| Add validation | Refuse an order with 0 items. Show "Add at least one item" and save nothing. |
+
+Four habits make a strong ask:
+
+1. **Use real values.** Write `"Sam"`, `"08:30"`, and `"$9.00"` instead of `"a user"` or `"some amount"`.
+2. **State the failure case.** Say what happens on invalid input and what must stay unchanged.
+3. **Say what must not change.** Example: `"Clicking a filled square does nothing."`
+4. **Ask for one thing at a time.** Two features are two separate asks.
+
+You do not need special syntax. Whenever a product decision is yours, your agent asks.
+
+## What a Story looks like
+
+A Story takes under a minute to read. Here is the Story for Tic-Tac-Toe:
+
+```markdown
+# Play a game of Tic-Tac-Toe
+
+As a player sharing a screen with a friend, I want to take turns placing X and O on a 3x3 board, so that we see who wins and can start a new game cleanly.
+
+## Acceptance criteria
+
+1. Opening the game shows an empty 3x3 grid, status "Player X's turn", and a "New Game" button.
+2. Clicking the top-left square places "X" there and changes the status to "Player O's turn".
+3. Clicking an already filled square does nothing and keeps the current player's turn.
+4. Completing a row, column, or diagonal highlights the three winning squares, shows "Player X wins!" (or "Player O wins!"), and ignores further board clicks.
+5. Filling all 9 squares with no winner shows "Draw!".
+6. Clicking "New Game" clears all 9 squares and resets the status to "Player X's turn".
+```
+
+A good Story has one person, one goal, 1 to 6 observable criteria with exact text and numbers, and zero code jargon.
+
+## What a prompt looks like
+
+A prompt holds the rules for one module:
+
+```markdown
+# Tic-Tac-Toe
+
+Own the Tic-Tac-Toe game state and screen.
+
+## Domain decisions
+
+- The board has 9 squares (`0` to `8`, left-to-right, top-to-bottom), initially empty.
+- Player `X` always goes first. Turns alternate between `X` and `O`.
+- Clicking a filled square or clicking any square after a win or draw does nothing.
+- Winning lines are the 3 rows, 3 columns, and 2 diagonals. When a move completes a line, highlight the 3 winning squares and stop accepting board moves.
+- When all 9 squares are filled with no winning line, show "Draw!".
+- Clicking **New Game** clears the board and sets the turn back to `X`.
+
+## Screen
+
+- Show status text: `"Player X's turn"`, `"Player O's turn"`, `"Player X wins!"`, `"Player O wins!"`, or `"Draw!"`.
+- Render a 3x3 grid of cell buttons (`cell-0` through `cell-8`) and a `"New Game"` button below the board.
+```
+
+A good prompt:
+
+- **Says what and why, not how.** State the rules; let your agent choose internal helpers and data structures.
+- **Uses exact values.** Name units, defaults, error text, and empty/missing/zero behavior.
+- **Owns one module completely.** Most prompts are 40 to 120 lines.
+- **Keeps each rule in one place.** Link peer prompts instead of copying rules.
+
+<details>
+<summary>Non-UI example: a tiny CLI Story</summary>
+
+PDD works the same way for CLIs, APIs, and pure logic modules:
+
+```markdown
+# Finish a task
+
+As a person keeping a to-do list in the terminal, I want to mark a task as done, so that I see what is left.
+
+## Acceptance criteria
+
+1. `todo done 4` prints "Done #4: Call mom", exits with code 0, and saves task #4 as done.
+2. Task #1 stays not done.
+3. `todo done 9` prints "todo: no task #9" to stderr, exits with code 1, and saves nothing.
+```
+
+Run `pdd finish-a-task` to try `todo done 4` in a real shell before writing code.
+
+</details>
+
+## What a test looks like
+
+A test pairs concrete inputs with the exact results promised by your Story:
+
+| Case | Input | Expected result |
+|---|---|---|
+| Open board | Open the game | Empty 3x3 grid, status `"Player X's turn"`, `"New Game"` button visible. |
+| First move | X clicks top-left cell | Top-left cell shows `"X"`. Status shows `"Player O's turn"`. |
+| Filled cell | O clicks top-left cell | Nothing changes. Turn stays with O. |
+
+Your agent writes these cases in `tests/<slug>.json` and shows you a plain summary table like this before writing code.
+
+<details>
+<summary>See the JSON test file your agent writes</summary>
+
+```json
+{
+  "entry_path": "prompts/tictactoe.prompt.md",
+  "steps": [
+    {
+      "id": "open-board",
+      "op": "render",
+      "input": { "state": {} },
+      "checks": {
+        "1": [
+          ["html_text", "p#status", "=", "Player X's turn"],
+          ["html_exists", "button#new-game"]
+        ]
+      }
+    },
+    {
+      "id": "x-plays-top-left",
+      "op": "handle_event",
+      "input": { "state": { "$step": "open-board#/state" }, "event": { "id": "cell-0" } },
+      "checks": {
+        "2": [
+          ["html_text", "button#cell-0", "=", "X"],
+          ["html_text", "p#status", "=", "Player O's turn"]
+        ]
+      }
+    }
+  ]
+}
+```
+
+</details>
+
+## What to check when you review (60-second checklist)
+
+When your agent pauses before coding, check five things:
+
+1. **Is every rule your decision?** If the agent guessed a product choice, correct it.
+2. **Are expected results exact?** Check wording, numbers, units, and error messages.
+3. **Are failure cases covered?** Invalid input must leave state clean and show the right message.
+4. **Try it with your hands.** Run `pdd .` (or `pdd prompts/<app>.prompt.md`) and click through the live preview.
+5. **Is the scope small?** One Story covers one clear user loop.
+
+## How to reply
+
+Reply in plain English — no special approval phrase is needed:
+
+```text
+Looks good. Build it.
+```
+
+Or ask for a change:
+
+```text
+Change this: when X wins, let O move first in the next round. Show me again.
+```
+
+A question or change request is never treated as approval. Your agent updates the prompts and shows you again. *(To skip the pre-code pause, add `"all the way"` to your ask.)*
+
+**Expected values always come from you.** If a test fails, your agent fixes the prompt or the code — it never quietly weakens expected values to make a test pass.
+
+## Words on this page
+
+| Word | Meaning |
+|---|---|
+| **Prompt** | A Markdown file stating what one module must do. It is the source of truth. |
+| **Story** | A short file stating what a user does and sees. |
+| **Criterion** | One numbered observable check inside a Story. |
+| **Live preview** | Your prompts running before code exists (via the PDD Prompt Interpreter). |
+| **`pdd prove`** | Automated check that the real code matches the prompts. |
+
+## Full agent specification
+
+Your coding agent follows stricter technical contracts bundled inside `/pdd`. You do not need to memorize them, and you can read them anytime:
+
+- [Prompting specification for agents](../skills/pdd/references/prompting.md) — Module ownership, `// Prompt:` headers, 100% Truth, `kind: native-only`, and approvals.
+- [Story specification for agents](../skills/pdd/references/stories.md) — Stories, compact JSON test format, check targets, and operators.
+- [UI screens and design craft](../skills/pdd/references/ui-and-screens.md) — Plain-prose UI screens, `.ui.svg` mockups, and HTML checks.
+- [The `/pdd` skill](../skills/pdd/SKILL.md) — The workflow your agent follows.
+
+In your terminal, `pdd help prompting` prints a short reminder and the paths to the installed guides.
