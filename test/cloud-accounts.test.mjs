@@ -4014,11 +4014,13 @@ test('3784: pdd accounts use <cooling_account> pins cooling seats while next ski
   assert.match(dryRun.stdout, /has 1 reset credit available.*RateLimitResetCredit_mock_1/);
   assert.equal(cloud.state.accounts[0].state, 'cooling', 'dry-run must never mutate server cooling state');
 
-  // 5. Real reset inside Autopilot is blocked by default local policy (`reset: "never"`).
-  const blockedAuto = await invokeCli(['accounts', 'reset', 'cx-empty', '--yes'], { ...sb, env: autopilotEnv });
-  assert.equal(blockedAuto.exit, 1);
-  assert.match(blockedAuto.stderr, /local Autopilot policy/i);
-  assert.equal(cloud.state.accounts[0].state, 'cooling');
+  // 5. Real reset inside Autopilot or automated agent steps is blocked by default local policy (`reset: "never"`).
+  for (const autoFlag of ['PDD_AUTOPILOT_RUN', 'PDD_AUTOPILOT_WORKER', 'PDD_CLOUD_STEP_ISOLATED', 'PDD_AUTOPILOT_CONTEXT', 'PDD_AGENT_SESSION']) {
+    const blockedAuto = await invokeCli(['accounts', 'reset', 'cx-empty', '--yes'], { ...sb, env: { ...sb.env, [autoFlag]: '1' } });
+    assert.equal(blockedAuto.exit, 1, `expected ${autoFlag}=1 to block reset`);
+    assert.match(blockedAuto.stderr, /local Autopilot policy/i);
+    assert.equal(cloud.state.accounts[0].state, 'cooling');
+  }
 
   // 6. Non-interactive real reset without `--yes` fails with exit 2.
   const nonTtyNoYes = await invokeCli(['accounts', 'reset', 'cx-empty'], sb);

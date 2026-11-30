@@ -88,7 +88,13 @@ async function handleUse(operands, options, { cwd, env }, ports) {
 }
 
 function isAutopilotResetBlocked({ cwd, env }, ports) {
-  if (env?.PDD_AUTOPILOT_RUN !== '1' && env?.PDD_AUTOPILOT_WORKER !== '1') return false;
+  const inAutomatedRun =
+    env?.PDD_AUTOPILOT_RUN === '1'
+    || env?.PDD_AUTOPILOT_WORKER === '1'
+    || env?.PDD_CLOUD_STEP_ISOLATED === '1'
+    || Boolean(String(env?.PDD_AUTOPILOT_CONTEXT ?? '').trim())
+    || Boolean(String(env?.PDD_AGENT_SESSION ?? '').trim());
+  if (!inAutomatedRun) return false;
   if (env?.PDD_ACCOUNTS_ALLOW_RESET === '1') return false;
   try {
     const pool = loadLoginPool({ cwd, env }, ports);
