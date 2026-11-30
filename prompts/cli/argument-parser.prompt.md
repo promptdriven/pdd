@@ -6,7 +6,6 @@ Parses `pdd` command-line arguments purely from the local command catalog into i
 
 - [Command catalog](command-catalog.prompt.md): `PUBLIC_COMMAND_ROUTES`, `REMOVED_COMMANDS`, prefixes, operand/option declarations, and local dispositions.
 - [Runtime seam](runtime-seam.prompt.md): downstream combination checks for `test`, `lint`, and direct execution; parsing never imports it.
-- [Public boundary](public-boundary.prompt.md): shared local command policy.
 - [Prompting guide](../../skills/pdd/references/prompting.md): authoring standard.
 
 ## Domain decisions

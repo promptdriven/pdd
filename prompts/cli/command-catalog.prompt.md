@@ -4,7 +4,6 @@ Serves as the single authoritative definition of every public `pdd` command rout
 
 ## Dependencies
 
-- [Public boundary](public-boundary.prompt.md): native authoring scope and shared local command policy.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md): consume the catalog contract.
 - [Prompting guide](../../skills/pdd/references/prompting.md): authoring and generation standard.
 
