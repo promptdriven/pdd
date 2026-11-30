@@ -1562,7 +1562,7 @@ export function parseReviewerOutput(rawOutput, { resultFileText = null } = {}) {
     }
   }
 
-  // Match src/autopilot-core.mjs fail-closed verdict rule:
+  // Fail-closed review verdict rule:
   // - Any blocking mustFix item makes verdict FAIL (even if reviewer wrote PASS).
   // - A FAIL with only P3 follow-ups becomes PASS.
   // - A FAIL with empty mustFix and empty followUps remains FAIL.

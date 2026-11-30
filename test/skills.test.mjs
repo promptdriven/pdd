@@ -15,6 +15,7 @@ const EXPECTED_REFERENCES = [
   'PROMPT-REVIEW-RULES.md',
   'SOLVE.md',
   'adversarial-audit.md',
+  'design-craft.md',
   'formal.md',
   'ports-and-cli.md',
   'product.md',
@@ -107,9 +108,9 @@ test('SKILLS3: zero broken local markdown links or heading anchors inside skills
   }
 });
 
-test('SKILLS4: root guide mirrors stay removed and autopilot job rules live in src/autopilot/job-rules.md', () => {
-  assert.equal(existsSync(join(root, 'src/autopilot/job-rules.md')), true);
-  assert.equal(existsSync(join(skills, 'pdd/references/autopilot-job-rules.md')), false, 'autopilot-job-rules moved out of user-facing skills/');
+test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in src/autopilot/playbooks/WORKFLOW.md', () => {
+  assert.equal(existsSync(join(root, 'src/autopilot/playbooks/WORKFLOW.md')), true);
+  assert.equal(existsSync(join(skills, 'pdd/references/WORKFLOW.md')), false, 'autopilot playbooks live outside user-facing skills/');
   assert.equal(existsSync(join(root, 'RUNBOOK.md')), false, 'root RUNBOOK.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/prompting-guide.md')), false, 'docs/prompting-guide.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/story-guide.md')), false, 'docs/story-guide.md mirror removed');

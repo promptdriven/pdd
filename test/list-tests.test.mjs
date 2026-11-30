@@ -7,7 +7,6 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boundSuiteCommand } from '../src/autopilot-core.mjs';
 import {
   discoverTestFiles,
   EXCLUDED_TEST_FILES,
@@ -61,7 +60,7 @@ test('list-tests discovers nested unit, serial, and browser tests recursively an
 
   const files = [
     'test/top.test.mjs',
-    'test/agent-job.test.mjs',
+    'test/product-saved-checks.test.mjs',
     'test/screen-top.test.mjs',
     'test/nested/core/unit-a.test.mjs',
     'test/nested/visual/screen-modal.test.mjs',
@@ -74,9 +73,9 @@ test('list-tests discovers nested unit, serial, and browser tests recursively an
   }
 
   assert.deepEqual(discoverTestFiles({ root: dir, mode: 'all' }), [
-    'test/agent-job.test.mjs',
     'test/nested/core/unit-a.test.mjs',
     'test/nested/visual/screen-modal.test.mjs',
+    'test/product-saved-checks.test.mjs',
     'test/screen-top.test.mjs',
     'test/top.test.mjs',
   ]);
@@ -85,8 +84,8 @@ test('list-tests discovers nested unit, serial, and browser tests recursively an
     'test/top.test.mjs',
   ]);
   assert.deepEqual(discoverTestFiles({ root: dir, mode: 'serial' }), [
-    'test/agent-job.test.mjs',
     'test/nested/visual/screen-modal.test.mjs',
+    'test/product-saved-checks.test.mjs',
     'test/screen-top.test.mjs',
   ]);
   assert.deepEqual(discoverTestFiles({ root: dir, mode: 'browser' }), [
@@ -121,10 +120,8 @@ test('list-tests emits 4-part agent-teaching diagnostics on invalid flags or mis
   }
 });
 
-test('package.json test script supports bounded concurrency and fails closed when no test files exist', t => {
+test('package.json test script fails closed when no test files exist', t => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  const bounded = boundSuiteCommand('npm test', pkg, 4);
-  assert.match(bounded, /--test --test-concurrency=4\b/, 'boundSuiteCommand must inject --test-concurrency into package.json scripts.test');
 
   const dir = mkdtempSync(join(tmpdir(), 'pdd-empty-suite-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

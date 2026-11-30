@@ -16,7 +16,7 @@ import {
   readPoolCooldowns,
   resolvePoolPath,
   selectPoolLogin,
-} from '../src/autopilot/local-pool.mjs';
+} from '../src/accounts/local-pool.mjs';
 
 function makeTemp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-login-pool-'));

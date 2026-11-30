@@ -31,7 +31,7 @@
       "body": "When passing max=0 to clampCents(50, -100, 0), it falls back to 10000 and returns 50.",
       "author": "maya-maint",
       "author_permission": "maintain",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": [],
     "open_issues_summary": [

@@ -42,7 +42,7 @@
       "title": "Cargo.toml is missed by manifest guard",
       "body": "Editing Cargo.toml is not flagged by isProtectedManifest or shouldHoldBuildFile.",
       "author": "maya-maint",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     }
   },
   "expected": {

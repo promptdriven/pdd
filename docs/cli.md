@@ -39,31 +39,6 @@ Setup also reports PATH conflicts, competing `pdd` installs across version manag
 
 `pdd init` sets up the current repository without touching user-global skills, MCP config, or root `.gitignore` (`.pdd/.gitignore` is written automatically whenever `.pdd/` is created). It preserves existing line endings (LF or CRLF), follows in-repo symlinks such as `CLAUDE.md -> AGENTS.md` cleanly while refusing out-of-repo symlinks, and detects project stack and test commands so the agent can start immediately.
 
-## Repository Autopilot settings
-
-Manage Autopilot repository mode and trust directly with `pdd autopilot`:
-
-<!-- BEGIN GENERATED: cli-commands:autopilot-settings -->
-| Command | What it does |
-|---|---|
-| `pdd autopilot observe` | Set the repository Autopilot mode to observe. |
-| `pdd autopilot auto` | Set the repository Autopilot mode to auto. |
-| `pdd autopilot off` | Set the repository Autopilot mode to off. |
-| `pdd autopilot trust NAME...` | Add explicitly trusted GitHub names. |
-| `pdd autopilot untrust NAME` | Remove an explicitly trusted GitHub name. |
-<!-- END GENERATED: cli-commands:autopilot-settings -->
-
-Settings live in the repository's `pdd.json`, for example `{"autopilot":{"mode":"off","trust":[]}}`. Other settings are preserved. Autopilot on this machine reads `pdd.json` of this checkout. Its job worktrees, other machines and other people read `pdd.json` of the default branch on GitHub. So `pdd autopilot off`, `observe`, `auto`, `trust` and `untrust` also update `pdd.json` on the default branch, through the GitHub API with your `gh` sign-in. Each command makes only its own change on GitHub: a mode command sets `autopilot.mode`, `trust` adds its names to `autopilot.trust`, and `untrust` removes its name. All other keys and fields keep the GitHub values, also when your checkout is behind. The commit message says what changed, and the commit changes only those bytes of `pdd.json`: the indent and the key order of the file stay. They do not touch your current branch or your uncommitted work. More lines tell the result:
-
-- GitHub is already up to date.
-- The commit URL, then `pdd.json on GitHub is updated. To update your local copy, run git restore pdd.json, then git pull.` `git restore pdd.json` drops your local change of `pdd.json`, which GitHub now has. Run `git pull` on the default branch.
-- When the default branch accepts changes only through a PR: the URL of a PR from a `pdd/autopilot-settings-…` branch, which you must merge before the GitHub copy has the new setting. While that PR is open, the next command adds its change to the same PR. When the new setting is the same as on the default branch, pdd closes the PR with a short comment.
-- When the copy on GitHub then has other settings than your checkout, one more line shows both.
-
-When another change of `pdd.json` on GitHub comes between pdd's read and its write, pdd reads the file again and tries once more. When GitHub cannot be reached or `gh` is not signed in, the local setting stays, the exit code is 0, and the line tells you to run the same command again. `pdd autopilot start` and `pdd autopilot status` print a warning when the copy on GitHub has another mode or trust list, with the commands that change it, or when a settings PR is still open, with its URL. The warning says that Autopilot on this machine uses this checkout's settings (and this machine's `--mode` and `--label`, when set), and that other machines and people read the GitHub copy. Invalid saved modes count as `off` with a notice; a mode command replaces them. Names match ignoring case. The repository owner, people with write access (including access through an organization team), and explicitly added names are trusted independently. An incomplete lookup never establishes trust for an unknown person.
-
-These commands store settings and determine trust. Selecting a mode starts no run and makes no interpreter call.
-
 ## Inspect authored files
 
 `pdd files [--json]` lists prompts, Stories, tests and refusal
@@ -177,16 +152,18 @@ manifests, lockfiles, and configured workspace ignores) without fabricating
 ownership.
 
 - Default: print each affected prompt's status (`current`, `reconciled`,
-  `changed`, `prompt-stale`, or `deleted`), diff stats, changed symbols, and
-  advisory reminders for code-only edits without writing files; exits 0. Use
+  `changed`, `prompt-changed`, `prompt-stale`, or `deleted`), diff stats,
+  changed symbols, and advisory reminders for code-only (`changed`) or
+  prompt-only (`prompt-changed`) edits without writing files; exits 0. Use
   `pdd status --changed` for the same overview alongside the Feature Map.
 - `--check`: read-only structural check that exits 1 only on broken ownership
   links (a missing or unreadable owning prompt, invalid prompt path, misplaced
   test prompt, dangling deleted binding, or a legacy `(sha256: ...)` header
   whose hash disagrees with its prompt). Path-only `Prompt:` headers,
   `pdd-bindings.json` bindings, co-changed code and prompt pairs (`reconciled`),
-  and code-only edits (`changed`, printed with an advisory reminder to verify
-  the owning prompt) exit 0.
+  code-only edits (`changed`, printed with an advisory reminder to verify the
+  owning prompt), and prompt-only edits (`prompt-changed`, printed with an
+  advisory reminder to regenerate or verify the owned module) exit 0.
 - `--json`: emit machine-readable `pdd.update-sync.v1` JSON (`scope`,
   `prompts`, `modules`, `unowned`, `drifted`, `reminders`, `updated`, `ok`).
 
@@ -196,197 +173,67 @@ explicit files exit 2 without writing any files.
 
 ## Autopilot on this machine
 
-`pdd autopilot doctor` checks the pdd selected by PATH, Node 22.20 or newer,
-Git, gh sign-in, write access, merge methods and effective branch rules, the Git
-name and email, agent sign-in and read-only usage, setup instructions and skills,
-mode and trust, the `pdd.json` on GitHub, draft prompts, authenticated interpreter
-capacity access, and the platform's user scheduler. Linux lingering and macOS
-sleep are advisory. Autopilot jobs run headless.
-Codex usage uses a read-only account request. Claude usage remains unproved;
-run `claude` and `/usage` to inspect it. No agent prompt is sent.
-Unreadable branch rules are advisory; repository reviews and checks still apply.
-A PASS line shows the check and its result only. A WARN or FAIL line also shows a
-repair or inspection command after `fix:`. PATH repairs name this installation,
-including source checkouts. A required failure refuses start with the same
-report before state files, locks, timers or claims change.
-Draft and unreadable prompt paths are warnings. Doctor never approves them.
-A successful interpreter access read sends no source and proves no prompt behavior.
-See [the first-start path](../README.md#autopilot-on-your-own-repository).
-
-Autopilot jobs make commits, so Git needs `user.name` and `user.email`. Doctor
-reads both in the repository. `GIT_AUTHOR_NAME` with `GIT_COMMITTER_NAME`, and
-`GIT_AUTHOR_EMAIL` with `GIT_COMMITTER_EMAIL` (or `EMAIL`), also count. A missing
-value is a warning. Its fix sets the value with `git config --global`.
-
-Autopilot jobs and other machines read `pdd.json` of the default branch on
-GitHub, not the copy in this checkout. Doctor reads that file and compares the
-mode and the trust names; case and order do not count. When GitHub has no
-`pdd.json`, the warning gives the commit and push that adds it, or
-`pdd autopilot MODE`. When the settings differ, the warning shows both and gives
-the `pdd autopilot` commands that publish the settings of this checkout. Doctor
-itself writes nothing to GitHub.
-
-Doctor uses the saved agent profile on restart.
-A selected agent's HOME, CODEX_HOME, CLAUDE_CONFIG_DIR and other environment
-settings apply to its checks. A repair command sets only the environment names
-whose values differ from your shell, so most repair commands are plain. A
-secret value is never printed.
-A malformed agents.json report names the file to edit. An invalid
-PDD_RUNTIME_URL report gives the HTTPS-origin or unset repair.
-Interpreter health and agent usage limits are warnings with fix commands. They
-never refuse start at preflight.
-Interpreter readiness uses the runtime client's health check, including a JSON
-404 from an interpreter without the optional capacity endpoint.
-
-Run Autopilot commands inside the repo folder. Each repo has its own Autopilot on
-each machine. Autopilot runs the [core engine](#core-engine). Its tick
-makes no AI call. Each issue gets one headless Codex, Claude, Gemini, or Antigravity job with a log file.
+Run Autopilot commands inside a Git repository checkout (Node.js 22.20.0 or newer). Autopilot loads `WORKFLOW.md` and `.pdd/autopilot/<NAME>.md` overrides strictly from the trusted base ref (`origin/<base>`), never from an unmerged pull request or dirty working tree, falling back to the bundled playbooks in `src/autopilot/playbooks/`. See [Autopilot on your own repository](../README.md#autopilot-on-your-own-repository) for the quickstart.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot doctor` | Read-only first-start checks and fix commands; no AI call or GitHub write. |
-| `pdd autopilot start [--runs N] [--checks N] [--label NAME] [--issues N,M] [--issue N] [--mode auto\|observe\|off] [--report file\|draft\|off] [--decisions ask\|decide] [--intake off\|shadow\|active] [--share PERCENT] [--agent codex\|claude\|gemini\|agy] [--auto-update release\|main\|off]` | Start this repo with headless agent jobs (the core engine): check now and every 10 minutes, with no AI call on empty ticks. Autopilot works on issues with an opt-in label (--label NAME or autopilot.label in pdd.json) or on vetted ready cards when --intake active is enabled; without --intake active, a start with no label starts nothing. --issues N,M or --issue N limits this machine to those issue numbers (pass off, all or clear to clear). --runs and --checks override machine-sized run and heavy-check limits; --label, --mode and --report save this machine's opt-in label, mode and report mode for this repo, over pdd.json (--mode observe runs every check but never merges; --report draft, the default, keeps problem reports on this machine); --decisions saves this machine's decision mode (ask asks a person only for a big decision; decide, the default, never asks); --intake saves this machine's intake mode (shadow writes local intake cards that never change what starts; active selects ready cards, refines improve cards via read-only repo inspection and groups related small work; off is the default). --share saves the percent of this machine's CPU and memory that Autopilot may use (1-100, default 50; it sets the automatic slots, the room check and the timer's memory limit). --agent saves or replaces this machine's agent and sign-in profile. --auto-update saves this machine's between-tick self-update mode for a user-owned global pdd install and its skills when no job is publishing or merging (release is the default; main tracks promptdriven/pdd main; off disables self-update). |
-| `pdd autopilot suite --command COMMAND [--timeout MIN]` | Run a full test suite through the shared machine queue without workflow dependencies (machine-sized check slots, 30-minute default timeout; --timeout 0 runs with no time limit). |
-| `pdd autopilot status [--all] [--json]` | Show this machine's repo, folder, agent and next tick; --all lists every repository with Autopilot on this machine, from any folder. |
-| `pdd autopilot logs [ISSUE] [--follow\|-f] [--lines N] [--json]` | List current headless Autopilot workers with stage, owned process state, suite queue position, blockers and saved log or evidence paths, or inspect and follow one issue worker live (--follow / -f detaches cleanly on Ctrl-C without stopping the worker or changing observe mode). Read-only; no GitHub write or approval effect. |
-| `pdd autopilot logs --issue N [--follow\|-f] [--lines N] [--json]` | Select one worker explicitly with --issue N (number, #N, owner/repo#N or issue URL) to inspect saved progress or stream live updates. |
-| `pdd autopilot stop` | Stop this machine's timer; let the current agent step finish. |
-| `pdd autopilot add N...` | Mark named old issues with pdd:autopilot so Autopilot may take them. |
-| `pdd autopilot release ISSUE` | Release this machine's claim and remove pdd:working and pdd:stuck; keep the run folder, branch and PRs. |
-| `pdd autopilot intake [--json]` | Print this machine's local intake cards for this repo (shadow mode), the would-pick list and today's changes; no AI call or GitHub write. |
-| `pdd autopilot graph [--open] [--issue N] [--repo OWNER/REPO]` | Read native issue dependencies or open the local graph viewer (alias: pdd graph). |
-| `pdd autopilot report` | List the local Autopilot report drafts of this machine; no GitHub call. |
-| `pdd autopilot report send FINGERPRINT` | File one local report draft to promptdriven/pdd, or count it on the matching open report. |
-| `pdd autopilot regressions [--json] [--file PATH]` | Read core merge history and GitHub regression evidence; optionally save a local report, without GitHub writes or reverts. |
-| `pdd autopilot investigate [--date YYYY-MM-DD] [--json] [--write-issues] [--max-issues N]` | Run the deterministic 4-bucket Autopilot incident investigator against local history, post-merge regressions, flakes, and report drafts (read-only by default; pass --write-issues to auto-file deduplicated strong-evidence GitHub issues up to --max-issues N). |
-| `pdd autopilot alerts set [--destination autopilot\|infrastructure]` | Read a Discord or Slack incoming webhook URL from stdin and save it for this machine outside every repository, readable only by you; the URL is never printed. Post changed causes, decisions and recoveries; an unchanged stuck review sends nothing. Send one digest of open work per repository and machine at most every 6 hours. Use --destination infrastructure to separate machine incidents. |
-| `pdd autopilot alerts set --discord-channel ID [--token-command CMD] [--destination autopilot\|infrastructure]` | Use a Discord bot instead: read its token from stdin and save it readable only by you, or save CMD and run it at each send so the token is never written to disk. The token and the command output are never printed. |
-| `pdd autopilot alerts test [--destination autopilot\|infrastructure]` | Send one test message and confirm the posted message; for a bot, first show the bot name and channel name. |
-| `pdd autopilot alerts clear [--destination autopilot\|infrastructure]` | Remove the alert destination from this machine. |
-| `pdd autopilot alert --issue N --kind usage-limit\|resource\|interpreter\|interpreter-access\|access\|decision\|stuck\|test-suite\|long-running\|recovered --input - [--update]` | Record one alert for a real human need or incident and send it to this machine's destination. Reads {"cause","tried","need"} JSON from stdin. usage-limit, resource, interpreter and interpreter-access are one alert per repository and machine for all blocked issues; access, decision, stuck, test-suite and long-running are one alert per issue. A repeat sends nothing unless the last send failed; --update sends a changed cause, decision or issue list, never attempt notes alone; one digest of open work per repository and machine is sent at most every 6 hours; recovered sends one recovery and closes the matching alerts. |
-| `pdd autopilot check-base RUN PR` | Check the saved automatic base, PR target, current default branch and newest release before a merge or after it. This command reads only. |
-| `pdd autopilot tick [--issue N] [--provider NAME] [--mode observe\|auto] [--dry-run] [--json]` | Run one bounded Autopilot vNext tick using trusted origin base playbooks and WORKFLOW.md; defaults to observe mode without merging. |
+| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration; pass --once to run a single tick immediately. |
+| `pdd autopilot stop [--clear-breaker] [--json]` | Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker. |
+| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, circuit breaker status, and recent ledger entries for this repository. |
+| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks and WORKFLOW.md; defaults to observe mode without merging. |
 | `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
-| `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot vNext playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
+| `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
+| `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
-Outside a Git repository, `start`, `stop`, `status`, `logs`, `add`, `off`, `observe`,
-`auto`, `trust` and `untrust` stop with exit code 1 and say: `This folder is not a
-Git repository. cd into the repo you want Autopilot to work on, then run the
-command again.` `status --all` works from any folder.
+### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-Autopilot works only on the issues that you mark with an opt-in label. Set the
-label with `--label NAME`, or with `autopilot.label` in `pdd.json`. A start with no
-label starts nothing and says: `Autopilot did not start: it works only on the
-issues that you mark with an opt-in label. Run pdd autopilot start --label
-pdd:autopilot, then mark issues with pdd autopilot add N (or add the label on
-GitHub). Nothing was started or claimed.` `add` always uses `pdd:autopilot`; for
-another label, add it on GitHub. When a tick has no label, it claims no issue (`intake held: no opt-in
-label; …`), and status says `No opt-in label: Autopilot takes no issue.`
+Autopilot ships nine bundled playbooks under `src/autopilot/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to your base branch so `origin/<base>` serves it.
 
-A start also stops when the repository mode is `off`, or when
-`autopilot.quietMinutes` is below 20 (2 times the 10-minute timer). `--mode off`
-saves mode `off` for this machine and stops the timer. To turn it on again, run
-`pdd autopilot start --mode auto` or `--mode observe`. A successful start prints
-one line, for example `Autopilot started for OWNER/NAME in /path/to/checkout. Base
-main. Mode auto · issues with pdd:autopilot · agent ID · pdd VERSION · next tick:
-TIME. See: pdd autopilot status.`
+| Key in `WORKFLOW.md` | Meaning | Default |
+|---|---|---|
+| `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass) | `observe` |
+| `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
+| `base` | Trusted base branch name (`origin/<base>`) | `main` |
+| `label` | Priority label for issue selection | `pdd:autopilot` |
+| `max_concurrent` | Maximum concurrent issue runs | `2` |
+| `max_turns` | Maximum turns per provider stage | `40` |
+| `timeout_minutes` | Per-stage timeout ceiling in minutes | `30` |
+| `max_cost_usd` | Per-stage cost cap in USD | `15` |
+| `max_repair_rounds` | Maximum repair rounds after verification, break-testing, or review findings | `2` |
+| `verify_command` | Optional repository test command run by the deterministic verify gate (empty auto-detects from repo config) | `""` |
+| `merge_strategy` | Merge action in `auto` mode: `merge-queue` (with `expectedHeadOid` and squash/merge fallback when Merge Queue is off), `squash`, or `merge` | `merge-queue` |
+| `trusted_users` | Extra explicitly trusted GitHub logins (an empty list trusts the repository owner and write-access collaborators) | `[]` |
+| `protected_paths` | Extra path globs that always hold for human merge, unioned with immutable policy paths (`WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `.github/workflows/**`, `.github/actions/**`, `CODEOWNERS`, build manifests) | immutable list |
+| `hooks` | Optional worktree lifecycle hooks: `after_create` and `before_remove` | empty |
+| `providers` | `default`, optional `reviewer`, and declarative CLI provider entries (`family`, `cmd`, `read_only_cmd`, `prompt_via` (`stdin` or `file` with `{prompt_file}`), optional `model`, and `account_pool`) | `agy`, `codex`, `claude`, `gemini` |
 
-The first start of a repo on this machine selects the agent. It tries the agent of
-the session that runs the command first: Claude Code when you run it from Claude
-Code, Codex when you run it from Codex. Then it tries Codex, Claude Code, agy and
-Gemini, in that order, and takes the first one that is signed in. This check makes
-no model call. Later starts without an account flag keep that saved agent, also
-after `pdd autopilot stop`. To switch the saved account or agent, use
-[Cloud accounts](#cloud-accounts) (`pdd accounts use LABEL`) or pass
-`--agent codex|claude|gemini|agy` or a different agent config folder
-(`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME` or `ANTIGRAVITY_APP_DATA_DIR`)
-to `pdd autopilot start`. The core runs Codex, Claude, Gemini and agy headless jobs.
-From a Claude Code session, run `env -u CLAUDECODE pdd autopilot start` or pass
-`--agent codex` to select Codex.
+### Tick pipeline, worktrees, and trust boundaries
 
-Linux uses a systemd user timer; macOS uses a LaunchAgent. No process runs between
-ticks. On Linux, start warns when user-session lingering is off or unavailable:
-`loginctl enable-linger` keeps the timer after logout. A tick never changes its own
-timer; only start and stop change it. When the installed timer has another
-interval, status says `(run pdd autopilot start to use 10 minutes)`.
+Each `pdd autopilot tick` runs one bounded pass under a local repository lock:
 
-Each tick runs the [core tick](#core-engine). It reads the settings from this
-checkout's `pdd.json`, and this machine's label, mode and report mode win over
-them. Empty ticks make no AI call. The issue list uses ETags. When the open issue
-list has more than one page, the tick reads it in full every 6 hours. Between, it
-reads only the issues that changed since then (`since=`).
+1. **Pin and select:** Resolves the repository from `origin`, checks the post-merge circuit breaker, and selects the next eligible open issue (prioritizing `label`, skipping issues with open GitHub `blocked-by` parents or bundled children claimed under a parent issue). When no issue is eligible, Autopilot checks open same-repository PRs with failing checks, conflicts, or unresolved trusted review threads and shepherds one with `LAND.md`.
+2. **Sanitize and triage:** Strips untrusted comments outside `trusted_users` and repository write collaborators before assembling any prompt, redacts secrets from all outbound GitHub comments, PR bodies, workpads, and JSONL logs, and runs read-only `ISSUE-CLASSIFIER.md` (plus `ISSUE-BEEFER.md` when an issue needs a fuller specification). Passing `--dry-run` stops here with zero GitHub mutations.
+3. **Claim and solve:** Claims the issue with `pdd:working`, creates an isolated Git worktree on branch `pdd/issue-<N>`, and runs `SOLVE.md` (updating owning prompts, Stories, and regression tests when the repository uses PDD).
+4. **Verify, break-test, and review:** Runs deterministic kernel verification (`verify-gate`: `pdd lint --diff`, repo test / `verify_command`, and `pdd prove` when configured) on the committed `HEAD` SHA. If the diff modifies untrusted build or test scripts, Autopilot pushes a reviewable hold branch and halts (`review-before-exec-hold`) instead of executing untrusted scripts automatically. After verification passes, Autopilot runs clean-context adversarial break-testing (`BREAK-IT.md`) and blind read-only review (`REVIEW.md`) on that exact `HEAD` SHA, repairing up to `max_repair_rounds` times with multi-line failure diagnostics.
+5. **Workpad and merge gate:** Opens or updates one PR, updates a single `## PDD Autopilot Workpad` comment in place on the issue, and runs the merge gate. In `observe` mode, Autopilot leaves the PR ready for human merge. In `auto` mode, Autopilot requires `mode: auto` in trusted `WORKFLOW.md`, a cross-family reviewer provider (`family` different from the builder), green checks and zero unresolved review threads on the exact `HEAD` SHA, zero `protected_paths` edits, and an inactive circuit breaker.
 
-Autopilot uses `autopilot.base` in `pdd.json` when it is set; else it uses the
-repository default branch. Start and status show the selection. Each start reads
-the default branch from GitHub again. Repository documents do not select the
-base.
+### Post-merge circuit breaker and local state
 
-`pdd autopilot status` reads local files and the timer, with no AI call.
-It shows `Autopilot enabled; timer active, every 10 minutes; next tick: TIME`. Then
-come the core lines: mode, repository, folder, base and agent; the busy slots, the
-no-progress limit, repairs, the report mode and the opt-in label, each with its
-source (`this machine` or `pdd.json`); the pause; one line for each job; the last
-results and the count of local report drafts. Then come the move line, when there
-is one, and the last tick. After start and status, one warning follows when
-`pdd.json` on GitHub has other Autopilot settings than this checkout (see
-[Repository Autopilot settings](#repository-autopilot-settings)). This warning is
-the only GitHub read of status.
+Autopilot monitors post-merge base-branch CI runs, reverts of Autopilot merges, and reopened closed issues (`reopenThreshold: 2` by default). When a regression trips the circuit breaker, Autopilot forces `observe` mode and refuses `--mode auto` until you run `pdd autopilot investigate`, resolve the regression, and clear the breaker with `pdd autopilot stop --clear-breaker` (or run explicitly in `observe` mode).
 
-`pdd autopilot status --all` prints one line for each saved state on this machine:
-repository, folder, base, mode, enabled or disabled, and the timer. The mode is the
-machine mode with `(this machine)`, else the mode of that folder's `pdd.json`. A
-folder that is gone shows `mode unknown (folder missing)`. A folder that is not a
-Git repository shows `mode unknown (not a Git repository)`. A timer that cannot be
-read shows `timer unknown`, and a broken state file shows `FILE: saved state
-unreadable`. One bad line changes no other line. Without saved state it prints
-`No Autopilot on this machine.` The local cost lines come last. It makes no GitHub
-call.
-
-`pdd autopilot logs` inspects headless Autopilot workers from local state files
-without knowing internal state folders or touching running jobs. With no issue
-argument, it prints the effective mode (`observe`, `auto` or `off`), active
-workers sorted by issue number (stage, owned process state, suite queue position,
-blockers, last activity, and saved log and evidence paths), recent finished
-workers, and the follow command. With `ISSUE` or `--issue N`, it prints the
-worker header and the last `--lines N` (default 40, maximum 5000) human-readable
-progress lines formatted from Codex, Claude, Gemini/agy or test-suite logs, with
-secrets redacted. It distinguishes waiting in the shared test-suite queue from a
-running full suite, a repair pass, and a stale suite receipt. Add `--follow` or
-`-f` to stream live worker and test-suite progress and stage changes; pressing
-Ctrl-C detaches the viewer without stopping the worker or changing `observe`
-mode. Add `--json` for structured snapshot output (`pdd.autopilot-logs.v1`).
+Local state is stored privately (`0600`/`0700`) under `$PDD_STATE_DIR/autopilot/` (default `~/.local/state/pdd/autopilot/`) in four subdirectories: `ledger/` (redacted JSONL event logs), `runner/` (start/stop state), `locks/` (per-repo tick locks), and `breaker/` (circuit-breaker state). `pdd autopilot status [--json]` reads local state and trusted `WORKFLOW.md` with zero AI calls.
 
 ## Machine and account health
-
-Before the tick claims an issue for a Codex agent, it reads the usage of the saved
-Codex profile. The read starts a short app-server connection and uses only
-`initialize`, `initialized` and `account/rateLimits/read`. It makes no model call.
-It does not spend, request credits, consume a usage reset, change sign-in or log
-out an account. A primary window at 100%, a weekly window at 97% (protecting Pro
-and credit-enabled accounts before paid extra credits burn), or a reached rate or
-spend-control limit holds intake: with one account, the tick claims no issue and
-says `intake held: the agent is not ready (sign-in or usage limit); no issue was
-claimed`. Jobs that run go on. Unknown usage does not hold a standard single-account
-intake.
 
 When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 `pdd` and `pdd autopilot` lease accounts automatically per step with zero switches
 while both the 5-hour and weekly windows stay below 100%. When a login reaches 100%
 on its 5-hour or weekly window (or returns `429 usage_limit_reached`), `pdd` reports
 usage to PDD Cloud, selects the ready account with the soonest weekly reset, and
-retries the step with zero issue strikes. When every account is cooling, Autopilot
-pauses intake with `Waiting on AI quota until TIME`, sends one deduplicated alert,
-and wakes automatically at `TIME`.
-
-Malformed protocol frames stop the connection and report unknown usage. The read
-waits at most one second for cleanup after it selects its result. It sends SIGTERM
-first and SIGKILL after 500 milliseconds. A descendant that holds an inherited pipe
-cannot block the read.
-
-When jobs end with no result again and again, the core pauses new jobs on this
-machine and sends one alert; see [Core engine](#core-engine).
+retries the step cleanly. When every account is cooling, Autopilot parks the stage
+as an external outage without penalizing the issue until quota resets.
 
 ## Cloud accounts
 
@@ -476,166 +323,11 @@ Standalone gateway launchers:
 
 ## GitHub API budget
 
-Autopilot uses your own `gh` sign-in, so its GitHub calls use your hourly limit
-(5,000 REST calls for a person). pdd counts each `gh` call of the Autopilot tick,
-and of `pdd` commands in a repository where Autopilot runs on this machine, with
-its purpose and the limit that GitHub reports in the reply headers:
+`pdd autopilot` and `pdd graph` use your own `gh` sign-in, so their GitHub calls use your hourly GitHub API limit (5,000 REST calls for a person). Conditional reads send the ETag of the last reply; a `304` reply means nothing changed and does not count against the limit.
 
-| Purpose | Calls |
-|---|---|
-| `dependencies` | Issue dependency, timeline and sub-issue reads |
-| `claims` | Claim checks and the `lastSeen` heartbeat |
-| `issues` | The tick's issue list, comments and permission lookups |
-| `pulls` | PR, review and check reads |
-| `writes` | Other writes, such as a PR or a reply |
-| `setup` | Sign-in, repository and settings calls |
-| `other` | Everything else, such as `pdd metrics` |
+For `pdd graph`, pdd keeps one saved native dependency snapshot per repository under `~/.local/state/pdd/autopilot/github/` (`H.snapshot.json`, private to you). Incremental reads ask GitHub for issues updated since the last snapshot, compare native link identities in batches (falling back to full REST link pages when a batch connection is incomplete), and rebuild the open index once a day so deleted or moved issues drop out. Safety reads (claim checks, heartbeats, trust lookups, and write readbacks) always query GitHub directly.
 
-pdd does not count the `gh` calls that the agent jobs make themselves. It also does
-not count other machines or your own work on the same login. All of them use the
-same limit. The counts stay on this machine, one file for each repository in
-`~/.local/state/pdd/autopilot/github/`. Each tick keeps the last 2 hours.
-
-A conditional read sends the ETag of the last reply. A `304` reply means that
-nothing changed, and GitHub does not count it against the limit. The Autopilot
-tick uses conditional reads with one shared ETag file in the same folder. A
-full page (100 items) that has no next page is read without its ETag: a `304`
-reply does not show that a next page came.
-
-pdd keeps one saved dependency snapshot for each repository in the same folder
-(`*.snapshot.json`, private to you). A read
-asks GitHub only for the issues that changed since the last read (`since`, in
-update order). It reads the comments, links and history of an issue again when its
-update time, comment count or link identities changed. It checks the open index
-with conditional requests and compares native link identities in batches. Equal
-link counts can still mean different blockers. Incomplete batch connections fall
-back to complete REST link pages. Once a day it rebuilds the open list, so a
-deleted or moved issue leaves it. Safety reads always ask GitHub (a `304` is
-fine): claim checks, heartbeats, trust, and the readback after each write.
-
-The budget acts on the tick, and its floor on the dependency commands too. It
-has two settings in `pdd.json`, a share (default 30%) and a floor (default 1,000
-calls):
-
-```json
-{"autopilot":{"mode":"auto","trust":[],"github":{"share":30,"floor":1000}}}
-```
-
-`share` is a whole percent from 1 to 100; `floor` is a whole number of calls. A
-missing or invalid value uses the default.
-
-- **Low.** The counted REST calls of all Autopilot repositories on this machine
-  in the last hour reach the share. A 304 reply does not count. When several
-  machines hold live claims on one repository, each machine gets the share
-  divided by their number. Then no new job starts, and the tick says
-  `intake held: the GitHub budget is low (…)`. Jobs go on.
-- **Reserve.** GitHub reports fewer calls left than the floor, for REST or
-  GraphQL. Then the tick reads no issue list until the reset. It refreshes only
-  the heartbeat of each live claim of this machine, so a claim does not expire
-  while its job works. Native dependency snapshot reads for an Autopilot
-  repository also stop non-safety reads. A reply that shows fewer calls than
-  the floor stops the reads after it. Reviews that were already saved are never
-  saved twice.
-
-The agent jobs' own `gh` calls are not counted and do not wait for the floor.
-Safety reads (claim checks, trust, permissions and write readbacks) and writes can
-use the reserve. Other `pdd` operations are counted but do not wait for this
-floor. The budget does not keep 70% of the limit for you.
-
-The dependency snapshot is saved beside the repository's GitHub call ledger as
-`github/H.snapshot.json` in the Autopilot state folder. Its temporary lock is
-`github/H.snapshot.json.lock`, with the same repository hash `H` as the ledger.
-If a writer exits while holding this lock, later saves refuse to replace the
-snapshot. To recover, stop local PDD operations for that repository and confirm
-that no snapshot writer is still running. Then remove only that empty lock
-directory. Keep the snapshot and ledger files. The next observation can save again.
-
-### Alerts
-
-Autopilot can tell you about an incident or a decision that needs you. Set your
-own destination once on each machine:
-
-```sh
-pdd autopilot alerts set    # paste the URL, press Enter, then Ctrl-D
-pdd autopilot alerts test
-```
-
-The URL comes only from stdin, never from an argument, so it stays out of your
-shell history. You can also pipe it from a password manager. pdd saves it in
-`~/.config/pdd/autopilot-alerts.json` (`$XDG_CONFIG_HOME/pdd` when it is set),
-outside every repository, with mode 0600. When `HOME` is empty or not an
-absolute path, pdd uses your account's home folder; without one it saves
-nothing. pdd never prints it, also not in errors. A Discord webhook gets `?wait=true`, so the reply is the posted message.
-A Slack incoming webhook must reply `ok`. Only these replies count as delivered.
-
-A team with a Discord bot can use it instead of a webhook. Give the channel ID and
-the bot token. The token comes from stdin and is saved like the URL, or from your
-own command, which pdd saves and runs at each send, so the token is never written
-to disk:
-
-```sh
-pdd autopilot alerts set --discord-channel 123456789012345678 \
-  --token-command 'gcloud secrets versions access latest --secret=NAME --project=PROJECT'
-pdd autopilot alerts test
-```
-
-The bot posts with the Discord API v10, with link previews off, and reads the
-message back. Only a matching readback counts as delivered. A change of line
-ends or of spaces at a line end is not a mismatch. `set --token-command` and `test`
-check the bot and the channel, read-only, and show the bot name and the channel name.
-pdd never prints or saves the token or the command stdout; when a token command
-fails during `set` or `test`, pdd shows only scrubbed single-line stderr. The bot needs permission to
-view the channel, send messages and read message history.
-
-The core sends an alert only for a real need. It sends `stuck` when a job process
-reaches its backstop, when a PR waits too long for the merge lane, or when an END
-cannot finish. It sends one informational `long-running` note when a job process
-runs for 3 hours; work goes on. It sends `usage-limit` when it pauses new jobs
-after jobs end with no result. Each alert gives the cause, what Autopilot tried and
-what it needs. To record one alert yourself, give that JSON on stdin:
-
-```sh
-pdd autopilot alert --issue 12 --kind usage-limit --input - <<'PDD_ALERT'
-{"cause":"Codex usage limit; resets 2026-11-06T18:00Z","tried":"Paused issue 12 and continued other work","need":"More quota or another signed-in account"}
-PDD_ALERT
-```
-
-Each message names the repository, the issue link, the cause, what Autopilot tried
-and what it needs. Answer on the GitHub issue, so the answer stays with the issue.
-A usage limit, a resource failure, an interpreter outage or an interpreter access problem
-(`interpreter-access`: this machine cannot read the interpreter health check) is one incident for the
-repository and machine, so a limit that blocks 5 issues sends one alert. A call for another
-blocked issue adds that issue to the incident and sends nothing. The machine is
-the name that Autopilot saved at its first start (this checkout's start first),
-else the host name, so a host rename does not open a new incident. An access or spending decision, a product
-decision, a stuck issue or a long-running issue is one incident per issue. A repeat call sends
-nothing for a delivered or unconfirmed alert, and sends again an alert that
-failed or had no destination; a delivered `pdd autopilot alerts test` and later Autopilot ticks also retry open failed or newly configured alerts once. `--update` sends a new cause, a changed decision needed or the new
-issue list. Changing only what was tried sends nothing. `--kind recovered` sends one recovery and closes the matching
-alerts; give `"kind"` in the JSON to close only that incident. Every call and
-its delivery result are recorded in
-`~/.local/state/pdd/autopilot/alerts/`. Without a destination, the alert stays in
-that record. Work continues in both cases. Each repository's alert record has a
-shared lock, so parallel calls cannot overwrite incidents.
-
-To send infrastructure incidents to another channel, set a second destination:
-
-```sh
-pdd autopilot alerts set --destination infrastructure
-pdd autopilot alerts test --destination infrastructure
-pdd autopilot alerts clear --destination infrastructure
-```
-
-The bot options also accept `--destination infrastructure`. Its secret is saved
-in `autopilot-infrastructure-alerts.json` beside the ordinary destination with
-the same private permissions. Set, test and clear affect only the selected
-destination. The default is `--destination autopilot`. Machine incidents
-(`usage-limit`, `resource`, `interpreter`, `interpreter-access`) and their
-recoveries use the infrastructure destination when it is set. Without it they
-use the ordinary destination. Issue decisions and stuck alerts use the
-Autopilot destination. A test clears only that route's older delivery failure. An open undelivered incident still
-needs attention. Configure external credential-maintenance and machine-health
-senders at their own source; PDD does not change those programs.
+The dependency snapshot's temporary lock is `github/H.snapshot.json.lock` beside `github/H.snapshot.json`. If a writer exits while holding this lock, later saves refuse to overwrite the snapshot. To recover, stop local PDD operations for that repository, confirm that no snapshot writer is still running, and remove only that empty lock directory while keeping the snapshot file.
 
 ## Tests on the PDD interpreter
 
@@ -899,7 +591,7 @@ Virtual CLI and HTTP startup print `Try AI usage` on stderr. Each virtual CLI co
 
 `pdd test --read CALL_ID` reads an authenticated owner call receipt by UUID without sending the operation again. Interrupted `pdd <PROMPT.md|STORY|.> --cli` commands print the recovery command for this read. See [module binding coverage](runtime-bindings.md) for selected Story coverage and unbound reasons.
 
-`pdd prove --base REF --test CMD --expect TEXT` leaves the repository checkout unchanged and runs both base and head snapshots in isolated temporary worktrees (using a progress-aware watch by default, or a hard per-phase limit when `--timeout MIN` is passed; timed-out or stuck runs report `Not proved`). `--overlay GLOB` adds extra matching files alongside the changed test files overlaid onto the base worktree. `--expect TEXT` matches in the failing base run's combined output (prefer a concrete assertion message rather than a test title). When `--setup` is omitted and manifests or lockfiles are unchanged, temporary worktrees reuse existing local dependency directories (`node_modules`, `.venv`, `venv`) via temporary symlinks; include `--setup` when fresh installation is required. Temporary worktrees and symlinks are removed cleanly when execution finishes. Reference `verify.paths` verification scripts by repository-relative path (for example `node scripts/verify.mjs`) so Check 4 protects them automatically; if `pdd.json` sets `verify.report`, add that generated report path to `.gitignore` so repeated `pdd prove` runs keep a clean `commit` proof scope.
+`pdd prove --base REF --test CMD --expect TEXT` leaves the repository checkout unchanged and runs both base and head snapshots in isolated temporary worktrees (using a progress-aware watch by default, or a hard per-phase limit when `--timeout MIN` is passed; timed-out or stuck runs report `Not proved`). `--overlay GLOB` adds extra matching files alongside the changed test files overlaid onto the base worktree. `--expect TEXT` matches in the failing base run's combined output (prefer a concrete assertion message rather than a test title). When `--setup` is omitted and manifests or lockfiles are unchanged, temporary worktrees reuse existing local dependency directories (`node_modules`, `.venv`, `venv`) via temporary symlinks; include `--setup` when fresh installation is required. Temporary worktrees and symlinks are removed cleanly when execution finishes. Reference `verify.paths` verification scripts by repository-relative path (for example `node scripts/verify.mjs`) so protected-path checks protect them automatically; if `pdd.json` sets `verify.report`, add that generated report path to `.gitignore` so repeated `pdd prove` runs keep a clean `commit` proof scope.
 
 Preliminary lint shares Check's unlimited default caller wait; standalone remote lint retains its 90-second agent default and unlimited interactive wait. `--timeout` bounds either, with no separate lint cap. A saved-batch read of a lint-held Check waits without a default limit, retains the saved interpreter origin and dispatches each original check at most once. Explicit retry retains its finite default wait. Standalone lint reads never send checks.
 
@@ -959,162 +651,11 @@ usual.
 
 See [Build a whole product](build-a-whole-product.md).
 
+`pdd graph` reads the saved dependency graph; `pdd graph --open` opens its viewer. Use `pdd graph --issue N` to select an issue, or `pdd graph --open --issue N --repo OWNER/REPO` to select a repository explicitly.
+
 ## Prompt review and approvals
 
 Show prompt and Story changes in chat or on a GitHub pull request before asking for approval. The person reviews the diff and replies in chat or in GitHub PR review. Questions, change requests, and earlier messages are not approval. Agents never invent a person's decision, decide expected values, or merge without explicit permission.
-
-## Metrics
-
-<!-- BEGIN GENERATED: cli-commands:metrics -->
-| Command | What it does |
-|---|---|
-| `pdd metrics [--repos] [--repo OWNER/REPO] [--date YYYY-MM-DD] [--timezone IANA] [--standup] [--json] [--html] [--file PATH]` | Show Autopilot overview metrics (Last 24h and Week Mon-Sun, or 9am-9am standup window with --standup) across active repositories on this machine, or per repository with --repos. |
-| `pdd metrics stages [--repo OWNER/REPO] [--date YYYY-MM-DD] [--timezone IANA] [--standup] [--json] [--html] [--file PATH]` | Show Autopilot gate pass rates (Prompt tests, Vectors, Formal, Suite, Review, CI), merges, reopens, and non-merged status counts. |
-| `pdd metrics skills [--repo OWNER/REPO] [--date YYYY-MM-DD] [--timezone IANA] [--standup] [--json] [--html] [--file PATH]` | Show Autopilot work mix (small-change, bug, feature, Total) with merge conversion and median completion time. |
-| `pdd metrics full [--repos] [--repo OWNER/REPO] [--date YYYY-MM-DD] [--timezone IANA] [--standup] [--json] [--html] [--file PATH]` | Show all three Autopilot metrics views (Overview, Stages, and Skills) together. |
-| `pdd metrics on [--repo OWNER/REPO] [--json]` | Enable Autopilot metrics recording on this machine (or for one repository). |
-| `pdd metrics off [--repo OWNER/REPO] [--json]` | Pause Autopilot metrics recording on this machine (or for one repository) while keeping existing history. |
-<!-- END GENERATED: cli-commands:metrics -->
-
-See [Metrics](metrics.md) for the three Autopilot views, local state layout, and recording switch.
-
-`pdd graph` reads the saved dependency graph; `pdd graph --open` opens its viewer. Use `pdd graph --issue N` to select an issue, or `pdd graph --open --issue N --repo OWNER/REPO` to select a repository explicitly.
-
-## Shared full-suite queue
-
-`pdd autopilot suite --command COMMAND [--timeout MIN]` runs the repository's full
-suite through one machine queue. Use the actual repository command, for example
-`pdd autopilot suite --command "npm test"`. Focused tests can run normally.
-
-Each suite uses fresh temporary HOME, PDD_STATE_DIR, XDG_CONFIG_HOME and TMPDIR
-folders. The runner removes them after execution. It passes PATH, locale, time
-zone, terminal and CI settings, the browser path and its assigned PDD_CHECK_CPUS.
-Agent settings, credentials, session variables, shell hooks and Node/npm overrides
-are absent. Set extra variables explicitly in COMMAND when the suite needs them.
-Queue admission still uses the caller's queue selectors. Each ticket records
-`environmentPolicy: "clean-v1"`, without environment values.
-If private folder setup fails before execution starts, the ticket finishes with
-the failure reason and releases its slot. Any allocated private folders are removed.
-
-The native CLI prints a receipt path in the shared queue and an output-evidence
-log path under user state for each attempt. The compatibility runner keeps its lifecycle output; its
-receipts are in the same queue. The receipt stores a redacted command, its SHA-256 fingerprint, cwd, starting Git head and
-worktree fingerprint, matching workflow run, owned recorder and child, terminal
-exit and signal, and complete TAP summary counts when available. Missing counts
-stay unknown. Logs and receipts use mode 0600. Logs are under PDD_STATE_DIR, or
-HOME/.local/state/pdd, in a validation folder for the selected queue.
-`scripts/vm-suite-lock.sh` and `scripts/vm-suite.sh` select caller log state
-explicitly: a nonempty PDD_STATE_DIR wins; otherwise they use
-`PDD_SUITE_QUEUE.state`, or `LOCK.queue.state` beside the resolved compatibility
-lock when no queue selector is supplied. Logs survive temporary child cleanup.
-Without a state override, an external lock and queue keep both scripts' writes
-outside the caller HOME.
-The legacy history stays beside the lock. Factory callers select their own
-private PDD_STATE_DIR; HOME fallback tests use disposable homes.
-Log names
-combine the queue-path hash, ticket and a random attempt ID. An existing file
-causes a fresh ID to be selected. Resetting the queue or rebooting preserves
-earlier logs and permits a new attempt. Commands are saved as
-`[redacted]` because positional arguments can hold secrets. Execution uses the
-original command. Known secret values in output and error text are redacted before any save or
-forwarding. The completeness guarantee covers what the validation child can
-print: secret-named values in its own environment (TOKEN, SECRET, PASSWORD,
-*_KEY and similar names), and credentials pdd passes in arguments, handed-over
-files or agent-definition environment overrides. A CUSTOM_API_KEY loaded from
-agents.json is included before a child receives it. Credentials held only by
-other processes, such as an alert bot token that the validation child cannot
-read, are outside this threat model. Exact matching scans original text from
-left to right and consumes the longest known match at each position, regardless
-of registration order. This rule also applies to receipt strings and errors.
-Each stream keeps a bounded overlap window based on the longest known value.
-Exact matches can span chunks and lines, including values containing LF.
-Transformed or encoded copies are outside this exact-value guarantee.
-Pattern redaction for unknown headers, assignments and private keys is a
-best-effort extra layer. Unknown formats, encodings and arbitrary positional
-values can evade it. Do not treat pattern matching as complete secret detection.
-
-Each log is limited to 1 MiB. Overflow keeps its beginning and end with an exact
-`N bytes omitted` marker. A pending output line is limited to 256 KiB; a larger
-line is omitted in full with its byte count. Bounded scanning still tracks
-quoted secrets and private keys in omitted lines. Their continuation stays
-redacted through its closing delimiter or end of output. A recognized credential
-field stays pending across assignment whitespace, including line breaks and
-omitted lines, until its quoted or unquoted value is redacted. Stdout and stderr
-keep separate recognition state. Basic/Bearer schemes also stay pending across
-line breaks and omitted whitespace until their credential is suppressed. Each receipt is limited
-to 64 KiB, with free-text fields limited to 4 KiB. Required source and ownership metadata
-that cannot fit prevents execution. The `evidence` fields report raw output
-bytes, saved log bytes, omitted bytes and whether truncation occurred. Counts
-and exit status use the complete process stream, including when storage is
-truncated. Ordinary secret replacements do not count as omitted bytes. These
-limits apply per attempt; earlier attempts remain available.
-
-The recorder keeps the same validation running if its calling session disappears.
-A later `pdd autopilot status` or `pdd autopilot logs` reads its saved progress without running the command
-again. Completion saves the log and terminal receipt before returning. Explicit
-SIGINT/SIGTERM cancels through the recorder; unexpected caller loss leaves the
-original timeout in force. If custody is lost before a terminal receipt exists,
-status reports an unknown outcome. A later validation has its own ticket and
-keeps earlier evidence. A receipt describes execution; it does not approve a merge.
-
-Full suites and full builds share machine capacity across repositories and
-worktrees. Run a full build through the same command. Additional
-runs show "waiting for a check slot (position N)". Autopilot status also shows the
-queue position. For an Autopilot job, a wait for a check slot is not quiet time.
-A suite failure, interruption or execution timeout has its own reason.
-
-The execution timeout defaults to 30 minutes. `--timeout` accepts 1 to 120
-minutes, or 0 for no time limit (Autopilot uses 0 and watches the suite for new
-output instead). Waiting does not use that time. Output and exit status come from the
-suite; timeout returns 124. The runner stops the suite process group before
-releasing its slot.
-
-The queue reads usable CPU IDs, free memory and one-minute load when it admits a
-check. macOS and personal Linux machines use the first half of available
-cores (round down, minimum one). Linux desktops without batteries are included.
-Linux uses all available cores only when virtualization is detected and no battery
-is present. Detection uses `systemd-detect-virt --quiet` with a one-second timeout.
-If detection is unavailable or uncertain, Linux uses the personal-machine budget.
-With U usable cores and M free bytes, calculated check slots are
-`max(1, min(floor(U / 12), floor(M / 4294967296)))`.
-Without Linux taskset, calculated slots are capped at one. With enough memory,
-Linux VMs with taskset and 4, 8, 16, 32, 64 and 96 cores get 1, 1, 1, 2, 5
-and 8 slots. A 96-core machine with 8 GiB free gets two slots.
-
-Each check gets `max(1, floor(U / chosen slots))` cores. Linux taskset gives each
-check a distinct CPU list from the parent's allowed CPUs, so tools such as
-`nproc` and Node `os.availableParallelism()` see that share. Every child receives
-`PDD_CHECK_CPUS` with the share. macOS and Linux without taskset use that hint;
-custom test or build tools must read it to set their worker count. If affinity
-slots outnumber CPUs, extra checks wait for a distinct CPU share.
-
-When the one-minute load is above U, new checks wait in the queue. Running checks
-keep their CPU lists when the machine shrinks; queued checks wait for free CPUs.
-
-The default queue directory is `/tmp/pdd-full-suite-UID`, where UID is the local
-user ID. It is independent of repository, HOME and agent profile. All launchers
-on the machine must use the same queue directory. `PDD_SUITE_QUEUE` can select
-an absolute shared directory. `PDD_VM_SUITE_LOCK` selects `VALUE.queue` when
-`PDD_SUITE_QUEUE` is absent. `scripts/vm-suite-lock.sh` uses the same queue.
-Autopilot keeps both selectors in its saved environment and timer. Workflow status
-reports an unavailable queue with its cause.
-Queue records stay outside the repository and contain no commands or test output.
-
-## Local issue costs
-
-`pdd autopilot status --json` prints `pdd.cost-report.v1`. Use `--all` to include
-indexed repositories. This form reads local files only. Human status includes
-day and week totals, outcomes, account token totals, and nearest-rank P50/P90
-costs per merged issue. Multiple attempts for one repository/issue are combined.
-Totals use the time each measurement was observed. Percentiles use cumulative
-costs of issues whose latest outcome was merged in the selected period.
-
-Token accounts are hashes of local config profiles, not billing identities. Codex
-usage comes from cumulative rollout counts. Claude usage comes from transcript
-usage, with streaming duplicates removed. Each session read is limited to 256 KiB.
-Missing files, backlogs and unknown minutes appear in coverage. No message text,
-credentials or monetary estimates are saved. Cached input and reasoning tokens
-are subsets, not extra total tokens.
 
 ## Prompt coverage and native-only declarations
 
@@ -1127,361 +668,6 @@ Saved reads preserve native-only outcomes and reasons while other selected rows 
 M includes unreadable, stale and invalid prompts. Checkable means a valid plain Markdown prompt or a valid current full or partial declaration; it does not mean that all module behavior has passed.
 
 Runtime refusals retain a reported field pointer and rule. A supplied rule also stays visible when the field is unknown, beside the field-unknown note. If the server gives only `invalid-interface`, pdd reports any local schema findings separately. When there is no local finding, it says that the Runtime did not identify the field. No inferred cause is presented as a server diagnosis.
-
-## Core engine
-
-Autopilot runs the core engine. Each tick makes no AI call, so the timer runs a
-tick every 10 minutes. Each job is a headless Codex, Claude, Gemini, or Antigravity process with a log
-file. `--label NAME` sets the opt-in label and
-`--mode auto|observe|off` the mode, on this machine only (`pdd autopilot observe`
-changes `pdd.json` instead). The machine values win over `pdd.json`, and
-`pdd autopilot status` says where the label and the mode come from.
-`--report file|draft|off` sets where this machine's problem reports go, the same
-way. `--decisions ask|decide` (or `autopilot.decisions` in `pdd.json`) sets
-whether a job may ask a person about a choice. Autopilot decides when at least one
-reasonable fix solves the problem and breaks nothing that people use today, and lists
-it in the PR under "Choices Autopilot made", with its reason and "(changes public
-behavior: …)" when users see a change. A bug fix or a small change never asks about a
-choice. With `ask`, routine compatible choices of command syntax, options or data
-representation are agent decisions when a safe, low-surprise choice exists. Preserve
-existing APIs, defaults and behavior unless the request authorizes a change. Several
-valid designs alone are not a reason to ask. A job may ask one plain question with 2
-or 3 options and a recommended one (you answer with one letter) only when every
-reasonable fix breaks something people use today, or, in feature mode, when the
-choice actually changes product direction: whether a new feature area or capability
-should exist, removing a feature, an on-purpose change to a core contract, security,
-privacy, data policy, or cost; `decide`, the default for now, asks no choice
-question and lists big choices marked "(big)". In both modes a blocker asks: missing
-access or a secret, an issue that contradicts itself, work that cannot be done, a
-change against a person's answer to an earlier question, and a change of what blocks
-merges (a required check, a gate, CI policy). A bug fix may change a rule of an approved
-prompt without asking; the PR lists it as "(changes approved rule: OLD -> NEW)". `--mode off` saves the mode and stops the timer of this machine. In
-`observe` mode the core does everything except the merge: when all checks pass, it
-posts "Autopilot would merge this PR (observe mode)" with the same evidence, keeps
-the PR open and ready for review, releases the issue and adds `pdd:would-merge`, so
-no machine builds it again. Remove the label to have it built again. Comments
-that the core posts are redacted for secrets and cut in length.
-
-```json
-{"autopilot":{"mode":"auto","trust":[],"runs":2,"label":"pdd:autopilot",
-  "quietMinutes":45,"report":"draft","maxRepairs":6,"testCommand":"npm test"}}
-```
-
-| Key | Meaning | Default |
-|---|---|---|
-| `runs` | The most issues in progress at the same time on one machine. It can only lower the machine's automatic slots; `pdd autopilot start --runs N` on one machine wins | automatic, from the machine guard (below) |
-| `label` | The opt-in label: take only issues with this label. `--label NAME` on this machine wins over it | none: Autopilot takes no issue, and start asks for a label |
-| `quietMinutes` | Minutes with nothing new after which an agent process or the checks of a PR end. There is no fixed time limit: a process runs as long as it makes something new (a new commit, a new file state, a new tool call, a new output line, or CPU use in its child processes; a repeated line, a wait or a poll is not new), and a PR waits while CI, the review or the suite still runs. At least 20 (2 ticks of the core timer) | 45 |
-| `ciStuckMinutes` | Minutes that CI may stay pending with no change before the job ends | 360 |
-| `maxJobHours` | Backstop floor. Each agent process (build, repair, review, suite) stops at the larger of this many hours and 4 times the longest successful process of the same kind in this repository (last 30 days), counted from its own start, whatever it does (sleep time is not counted). The job ends with no result and one alert. At 3 hours a process sends one note and goes on | 24 |
-| `report` | `file`, `draft` or `off` for Runtime and PDD problem reports | `draft` |
-| `reports.runtimeRepo` | Repository for Runtime problem reports, for example `promptdriven/prompt-runtime`; used when this machine can read it, else `promptdriven/pdd` with label `pdd:runtime` | none |
-| `reports.runtimeOwner` | GitHub login to assign Runtime problem reports filed in `reports.runtimeRepo`. Without it, reports have no assignee | none |
-| `maxRepairs` | Safety cap of repair jobs for one PR (the old key `repairs` still works). Repairs go on while they make progress: see below | 6 |
-| `testCommand` | Full test command that runs on the PR head, in a clean checkout. With `package-lock.json` and listed dependencies, `npm ci --ignore-scripts` runs first | `npm test` when `package.json` has a test script |
-| `modelTiering` | Opt-in worker and reviewer model routing (`true`, `false`, or `{enabled, worker, reviewer, models, efforts, overrideExplicitModel}`). Also enabled on one machine with `PDD_MODEL_TIERING=1` (with optional `PDD_WORKER_MODEL`, `PDD_REVIEWER_MODEL`, `PDD_WORKER_EFFORT`, `PDD_REVIEWER_EFFORT` overrides). Worker roles (`intake`, `build`, `repair`, `conflict`) use the worker profile (`medium` effort by default) and `review` uses the reviewer profile (`high` effort by default). Completed jobs save per-phase wall-clock durations and harness token totals in `history.jsonl` and the head evidence record | off: default agent command with no model or effort override |
-
-**The machine guard.** Autopilot never takes over a person's machine. It may use a
-share of the machine's CPU and memory, for all repositories on the machine together:
-50% by default, or `pdd autopilot start --share PERCENT` on this machine. The share
-counts the real limits: the CPU list and the cgroup or container limits on Linux, the
-cores and the memory of the machine.
-
-- Slots: one job counts as 2 cores and 3 GiB (an agent is light, and a full suite
-  peaks near 3 GiB). The slots are the share of the cores divided by 2 and the share of
-  the memory divided by 3 GiB, the lower one, at least 1 and at most 4. So at 50% an
-  8 GB Mac or a 4-core, 8 GB box gets 1 job, a 10-core, 32 GB Mac gets 2, and a 64-core,
-  251 GB server gets 4. These slots are for the whole machine: two repositories on the
-  64-core server share its 4 jobs. `--runs N` on this machine sets the most jobs of
-  this repository; `autopilot.runs` in `pdd.json` can only lower them.
-- Every Autopilot process runs at the lowest priority: nice 19, on macOS the utility
-  QoS, and in the Linux timer unit `CPUWeight=1` (a weight
-  counts only when the CPU is busy, so an idle machine still gives Autopilot all of it;
-  at a share of 100 the normal weight) and `MemoryHigh` at the share. On Linux the
-  agents run on the share of the CPUs. Every job gets `PDD_CHECK_CPUS`, the worker count
-  for its tests and builds.
-- Before new work, each tick checks the room for the whole machine: what all Autopilot
-  jobs on this machine use now (every repository) must leave room in the share for one
-  more job (its jobs, its memory and its CPU), the machine needs at least 3 GiB of
-  memory free and no memory pressure, and at least 10 GiB and 5% of the disk free. With
-  no room, no issue is claimed, and the tick and `pdd autopilot status` say why
-  (`intake held: 4 of 4 Autopilot jobs on this machine run (all repositories, 50%
-  share)`). Running work goes on.
-- Each tick removes worktrees that no job uses, job logs older than 14 days, and the
-  oldest logs while the log folder holds more than 500 MiB.
-
-`pdd autopilot status` shows the share, the slot math, what Autopilot uses now and the
-room in one line, for example `Machine: share 50% (default) of 10 cores and 16 GiB ·
-slots min(4, 5 cores ÷ 2, 8 GiB ÷ 3 GiB) = 2 → 2 (automatic) · Autopilot on this
-machine now: 1 job, 0.4 GiB, 0.3 cores · memory 6.1 GiB free, pressure normal · disk
-210 GiB free · load 3.2 · priority low · new work: ok`.
-
-Each tick, without AI calls:
-
-1. List the open issues. An issue is ready when it has no assignee, no live
-   `pdd:working` claim, no `pdd:stuck`, no open issue that blocks it (a GitHub
-   issue dependency or a `blocked by #N` line in its body), a trusted author and
-   the opt-in label. Without a label, the tick claims no issue. The oldest ready
-   issue goes first.
-2. Refresh the heartbeat of this machine's claims.
-3. Check each job. A job that made no progress for `quietMinutes`, failed, died or left no
-   result ends. A job with a PR goes to the merge check.
-4. Merge check: the PR head is the job's head, CI is green for that head, the
-   full test suite passes for that head, a fresh reviewer agent that did not write
-   the change gives PASS for that head (the tick posts the verdict on the PR), every
-   `Runtime:` line of the PR says `PASS` or `not run (…)`, the head contains the
-   current base tip, and the base check passes. Then
-   `gh pr merge --merge --match-head-commit HEAD` merges it, and the issue closes.
-   A red check starts one repair job on the same branch while the repairs make
-   progress: each round must fix every finding of the last round and bring back no
-   finding of an earlier round (new, different findings are fine); `maxRepairs` is the
-   cap. The END comment names the rule that stopped the repairs. Review findings marked
-   P3 never block: they go to a follow-up section in the PR body and one follow-up note
-   on the issue. A review FAIL is never a PASS unless all its items are P3, and a PASS
-   that lists a P1 or P2 item is a FAIL. A full suite that waits for a check slot in
-   the machine's suite queue is not quiet. A
-   missing or unclear `Runtime:` line is red, unless the job says no prompt
-   changed. A non-zero exit of the test command is red; a failure of the suite
-   runner itself (it could not start, was killed or timed out) runs the suite again
-   and never uses a repair. Merges go through one **merge lane** per repository
-   (the label `pdd:merge-lane` on the PR in its final step, shared by all
-   machines): other green PRs wait in claim order with their reviews, and waiting
-   never ends a job. In the final step Autopilot checks for an exact conflict with
-   `git merge-tree`, brings the PR up to the newest base, runs the suite and CI
-   again and merges. Mechanical conflicts (derived hash headers, the same insert on
-   both sides, adjacent hunks, JSON keys) are fixed in the lane; other conflicts go
-   to a small agent update outside the lane that does not use a repair, and that PR
-   goes first when it comes back. A PR ends after its 3rd conflict. The review stays
-   when the PR's changed lines stay the same; a base change near those lines, or in a
-   prompt that owns one of its files, gets a short scoped check. Each job writes its
-   changed files into its claim, and the next job's brief lists them. `pdd autopilot status` shows each PR's place in the lane. When the base moved, Autopilot merges the base into the
-   PR branch itself and checks the new head again: the full suite and CI run again,
-   and the PASS review is kept only when the merge was clean and the PR's own change
-   is the same. A merge conflict starts a repair.
-5. Fill free slots: claim the oldest ready issue with `pdd:working` and a claim
-   comment, make a worktree and start one headless job. The job runs the same pdd
-   as the tick (it goes first on the job's `PATH`, and `PDD_CLI` names it, because a
-   login shell can put an older pdd first again; when the agent's shell finds another
-   pdd, the job log and `pdd autopilot status` say so). `PDD_SKILLS` names the skills
-   of that same pdd, and the job reads its skills from there; when the installed skills
-   (`~/.agents/skills` or `~/.claude/skills`) have another version, the job log and
-   status say so too. It makes one Hybrid Brownfield PR: for files owned by a prompt,
-   it updates the prompt, Story, tests, and code together; for unowned files, it edits
-   code and tests directly without forcing a speculative prompt. A file is owned only
-   when `pdd-bindings.json` or a top-of-file `// Prompt: <path>` header (legacy
-   `Generated from` headers stay readable) names its prompt (`pdd owner FILE` gives the
-   same answer; prose mentions never confer ownership). When `pdd-bindings.json` on the
-   base branch cannot be read, the PR is not red: its merge waits, and after the quiet
-   period the run ends with one report. Config or metadata files (`package.json`, lock
-   files, CI workflows) need no prompt, and protected paths (`pdd.json`, `package.json`,
-   `.github/workflows/**`, `CODEOWNERS`, gate scripts) always hold for manual human
-   review and merge on GitHub — Autopilot never auto-merges edits, deletions, or renames
-   of protected paths. The Autopilot harness owns verification receipts, `Runtime:`,
-   and `Evidence:` reporting (builders do not fabricate receipts or review verdicts;
-   only the fresh blind read-only reviewer produces a review verdict). When merge-base
-   `pdd.json` defines `verify.paths` (or `autopilot.strictEvidenceContract: true`),
-   Autopilot enforces the full 4-check non-compensatory Evidence Contract (clean commit
-   `Proved` `pdd prove` receipt, merge-base report comparison, complete frozen Story AC
-   coverage, base-owned edited-test oracle, and Check 4 protected paths). Repositories
-   without `verify.paths` run path-receipt checks in compatibility advisory mode
-   (emitting `Not proved` with zero forged `proved` receipts while still strictly
-   enforcing protected paths, real-E2E validation, blind review, full tests, and CI).
-
-Only a real Runtime FAIL blocks a merge. A failed check is a FAIL, also when its check
-has no verdict because another step had no answer. When Runtime cannot check a change
-(a lint refusal, no interface, no verdict with no failed step, a scenario limit that pdd
-gives no fix for), the job still ships its PR with native tests and `Runtime: not run
-(STORY: REASON)`, and Autopilot files or counts one report for that cause. A value that is not
-a safe integer is no such reason: pdd prints its exact Number spelling, and the job
-applies that fix and checks again. During announced maintenance the job does not wait:
-pdd has sent nothing yet, so the job stops it and writes `Runtime: not run (STORY:
-maintenance until HH:MM UTC)` for each Story that pdd did not send, with the end time
-that pdd printed. A job never cuts short a check that pdd has already sent, and never
-sends a check again itself. Autopilot sends a check once more by itself, once for each
-PR head, before the merge lane: a check that pdd never sent (maintenance, busy, or pdd
-stopped before sending), and a sent check with no verdict and no failed check (an AI
-provider failure). A check with a failed check is never sent again. While the
-interpreter is in maintenance the PR waits: Autopilot reads the free `GET /v1/capacity`
-again every 10 minutes, the job holds no slot and never counts as quiet, and other jobs
-go on. Then Autopilot itself runs `pdd test` once for those Stories (no agent) and
-rewrites the line of each one: a pass gives `Runtime: PASS (STORY, N/N checks)`, a real
-FAIL goes to a repair, and no verdict keeps `Runtime: not run (STORY: …)` with one
-report. The job's history keeps the agent's own lines. After 12 hours of maintenance
-the line says `Runtime: not run (STORY: maintenance since HH:MM UTC)`, Autopilot files
-one report, and the merge goes on. "Changed" means changed against the base (`git diff origin/BASE...HEAD`),
-never since the previous PR head: a Story that a merge from the base brought in is not
-changed. A job that merges the base into its branch checks that its fix is still
-needed: when the PR's changed tests also pass on the code of the new merge base, the
-base already holds the fix, and the job keeps only what the base does not hold.
-The `Evidence:` line has a fixed form, for example
-`Evidence: runtime=pass (11/11); vectors=pass (36/36); formal=bounded; tests=pass (42/42)`.
-`vectors` counts the replay files that the PR changes or that read a changed scenario
-file, in `node:test` tests (not steps or checks).
-Autopilot keeps only the known parts, saves them in its local history and repeats
-them in the merge comment. The claims must be true. A Runtime pass (`Runtime: PASS`,
-`runtime=pass` or the result's runtime state) counts only when the saved `pdd test`
-checks cover every changed prompt, Story and Story test at the PR head, compared with a
-clean checkout of that head (files that are not committed never count; the latest check
-of a Story decides; a PASS of other Stories does not count; write `Runtime: not run
-(STORY: REASON)` for a native-only prompt; a changed Story with no Runtime test is red
-until the PR adds its test, unless every changed prompt is native-only). A repair that only
-runs `pdd test` again is read again. Autopilot also runs, at the PR head, every changed
-replay (`*.vectors.test.*`) and formal (`*.formal.test.*`) file and every vector file
-that names a changed scenario, if it is a `node:test` JavaScript file (other files are
-listed as not run). It runs the replay and formal files apart, so each has its own
-counts. A failure, a claim that its run contradicts (a vectors count too), or a positive
-claim that it could not check, is red, and the merge comment shows its own counts. A
-claim that Autopilot could not check (no result, a file it does not run, or a skipped
-test) is red once per job; after that Autopilot never repeats it: the merge comment and
-the history write that kind as `not-run (Autopilot could not check: reason)`, and
-Autopilot files one report. For each PR head, Autopilot writes its own evidence record
-(`logs/ISSUE-evidence-HEAD.json` in its state folder, kept after the run ends): the saved
-`pdd test` checks it read, each replay and formal file's result, and the full suite. The
-reviewer reads it, the merge comment names it, and the PR body gets a short "Autopilot
-evidence" block from it.
-
-With `--decisions ask`, a feature job asks one question instead of choosing when it
-meets a product-direction decision that the issue does not settle (its brief lists the
-other open issues by trusted authors, so it can see an open decision); it opens no PR
-then. A bug or small-change job never asks about a choice. With `decide`, a choice
-question is never posted: the job runs once more and decides it. The fresh review also
-checks the PR's list of choices, and with `ask` it flags a product-direction choice of a
-feature that the job made instead of asking (for example one option of an open decision
-issue that the change touches). Such a finding
-is not repaired: Autopilot asks the one question instead (in `observe` mode too), and
-the PR waits for the answer. The next build and
-review read the answer, so a settled choice is not asked again.
-
-When a job needs a person's decision, Autopilot posts its one question on the issue,
-adds `pdd:needs-decision` (not `pdd:stuck`) and frees the slot. Answer in a comment
-(one letter is enough): at its next tick Autopilot reads a trusted person's reply,
-removes `pdd:needs-decision` itself and goes on. A trusted person's removal of the
-label works too. The next job gets Autopilot's own question and the
-comments of trusted people after it.
-
-When a job ends, the issue gets one comment with the cause and the log file name
-and loses `pdd:working`. Comments show no absolute path, user name or host name. Nothing else waits on it. A job with no result (the agent
-crashed, was signed out or hit a usage limit, or the machine restarted) only
-releases the issue: no comment and no label, and its own open PR is closed with a
-short note (the branch stays). Such an end counts against the issue only when it is
-the first one after a job with a result on this machine; then the issue waits 24
-hours before Autopilot takes it again. It is a strike of the issue only when the
-next job on this machine has a result too. So an agent outage that ends two or
-more jobs gives no strike. An issue that already has 2 strikes in 7 days ends as below at its
-next counted end. An END starts the counts again, so a retry starts fresh. Before a
-new job starts, Autopilot closes the issue's older open core PRs. When the agent
-failed the task, the
-issue gets `pdd:stuck`; to retry, remove `pdd:stuck`. When a Runtime or PDD
-problem ended it and a report was filed, the issue is blocked by that report (a
-GitHub issue dependency, or a hidden marker in the comment when the report is in
-another repository) and is ready again when the report closes. If the same
-problem comes back after its report closed, the issue gets `pdd:stuck`. An open PR
-of an ended job stays open as a draft, with the cause in a PR comment. A PR whose
-head has no CI check 10 minutes after it was opened merges on the full suite and
-the fresh review alone (its merge comment says `CI: none`) only in a repository with
-no PR CI: no workflow that runs on `pull_request`, `pull_request_target` or a push to
-the PR branch, and no required status checks. A workflow that runs only on
-`repository_dispatch`, a schedule or pushes to other branches is not PR CI. A new head
-of a repository with PR CI always waits for its CI. To stop a running job, close the issue, assign it or add
-`pdd:stuck`. After three jobs in a row end with no result, Autopilot pauses new
-jobs on this machine for 1 hour and sends one alert ("Autopilot paused new jobs for
-1 h: the agent ended 3 jobs with no result. Check sign-in and limits."). Jobs that
-already run go on. After the pause, intake goes on as usual; if jobs still end with
-no result, the next pause is twice as long (2, 4, then 8 hours at most), with a new
-alert. An agent that stops because the AI service refused it ("Selected model is at
-capacity", "Your workspace is out of credits", a usage limit, a sign-in error, a 5xx)
-is an agent account problem, not the issue: the issue is released with no strike and
-no cooldown, the end counts toward this pause, and the pause alert quotes the agent's
-message. A job with a result, a review verdict or a merge sets the pause length back
-to 1 hour. `pdd autopilot status` shows the jobs, the busy slots,
-a pause and the time it ends, and the last results from local files.
-
-Each stop where the time ran out has one owner, and only the issue owner blames
-the issue:
-
-| Owner | Example | What Autopilot does |
-|---|---|---|
-| pdd | Autopilot's own merge check step makes no progress (the base check cannot verify the releases, a refused merge) | Files one PDD report, keeps the PR and the claim, and tries the step again after 15 minutes, then 30, 60 and up to 8 hours. It never ends the issue. Repeats count toward the pause |
-| service | GitHub answers 502 for the whole quiet period, CI stays pending with no change for `ciStuckMinutes`, the AI account is out of credits | Waits or releases the issue, with no report and no strike |
-| service | GitHub Actions does not start a run for the PR head for 20 minutes (queued with no job), or fails it with a billing or spending-limit message | The PR waits for its CI with no repair. One alert and one status line name the cause ("Settings → Billing → Actions"), and no new job starts in this repository until a CI run starts again |
-| machine | the agent stops answering | Releases the issue with no strike; the pause counts it |
-| issue | the same command hangs again at the same head, or the suite hangs in a test that the PR changes | One strike and one short note on the issue (updated in place), then a repair with the hang details or a later try; the 3rd strike in 7 days ends the issue with `pdd:stuck` |
-
-Agent jobs run with a hung-command watch: a command of the agent that prints
-nothing and uses almost no CPU for 15 minutes (a stalled `npm install`, a test that
-waits forever) is stopped alone, and the agent goes on. `pdd autopilot status`
-shows each wait, its next try and each issue that cools down, with the owner. When
-one issue has 3 stops owned by pdd or a service in 24 hours, Autopilot holds it (no
-`pdd:stuck`) and files one report; it takes the issue again after a new pdd version
-or a comment on the issue by a trusted person.
-
-When the machine sleeps longer than `quietMinutes`, every job's no-progress clock
-starts again at wake-up. A job whose claim expired or whose agent ended during the
-sleep is only released (no comment, no `pdd:stuck`, and it does not count against
-the issue). When
-several machines run the core on one repository, each machine's GitHub share is the
-`autopilot.github.share` divided by the number of machines with live claims, and a
-machine over its share starts no new job. A machine that finishes an END or a release
-after a pause writes nothing on an issue that another machine took over.
-
-A Runtime problem (inside Runtime after the call: no verdict, an interpreter error,
-server incompatibility, a server-side internal error) or a PDD problem (everything
-that goes into Runtime: a lint, interface or binding refusal of our input, test
-vectors such as a Runtime case, a scenario value limit or a vector replay; and CLI
-errors, crashes, claim or merge-check tool errors) also gets one report for its owners: a PDD
-problem in promptdriven/pdd with label `pdd:autopilot-report`; a Runtime problem in
-`reports.runtimeRepo` when this machine can read it, else in promptdriven/pdd, with
-label `pdd:runtime`. A report has no assignee unless you set `reports.runtimeOwner`,
-which assigns Runtime reports filed in `reports.runtimeRepo`. One cause has one report: a
-repeat adds at most one "seen again" comment per machine a day. There is no daily
-cap on new reports. A filed report holds only fixed fields: the kind, component,
-error code, step, versions, count and fingerprint. It never holds free-form text, code
-or text from your repository. A short redacted detail stays in the local draft file
-only. With `report` `draft` (the default) the
-report stays on this machine until you run `pdd autopilot report send
-FINGERPRINT`; with `file` Autopilot files it; with `off` nothing is saved. With
-`draft` and `off` the ended issue gets
-`pdd:stuck`, because there is no report to wait on. Report issues themselves are
-never taken as work. A PR that says `Runtime: not run (reason)` can merge and files
-no report by itself; a Runtime report comes only from a job that failed for a
-Runtime cause.
-
-### Intake cards (shadow)
-
-`pdd autopilot start --intake shadow` turns on shadow intake cards for this
-repo on this machine; `--intake active` turns on active card selection, bounded
-read-only spec refinement and small-issue grouping (no opt-in label required);
-`--intake off` (the default) turns intake cards off. A later start
-without `--intake` keeps the saved value. In shadow mode each core tick first
-checks native facts of each open issue in scope (the opt-in label, no report
-issues): an assignee, an open native blocked-by link, open sub-issues, a label
-`pdd:stuck`, `pdd:needs-decision`, `pdd:would-merge` or `pdd:working`, or a job of
-this machine gives a native reason and no AI call. An issue whose author the core
-does not trust gets `untrusted` and no AI call. For every other issue, one headless
-job of this machine's agent (Codex or Claude) writes one card per issue version,
-from the title, the body, the labels, the trusted person comments and the titles of
-the other open issues by trusted authors. The card agent runs in an empty folder
-with no tools, no write access and no GitHub token (Codex: a read-only sandbox, its
-tools off and no MCP server from your Codex config; Claude: no tools, plan mode),
-never with the bypass flags of build jobs. A card says ready,
-improve, person, duplicate, blocked, held, fixed or elsewhere, with a reason and a
-confidence. A new title, body, label, assignee, native link or comment makes a new
-version. At most 2 card jobs start per tick and 2 run at once; a card job that ends
-with no valid card is tried again after 6 hours, or at once for a new version.
-Each card names the agent and the model. Cards live in the `intake` folder of the
-core state; one file a day (UTC) lists the class changes, the "would pick" list
-(ready cards, issues that unblock others first, then the oldest) and the issues
-that the core really started. Shadow cards never write to GitHub and never change
-which issue starts. A failure skips only that issue or that tick. After a switch to
-`--intake off`, the next tick stops card jobs that still run; so do a core tick in
-mode off and `pdd autopilot stop`. Trust lookups are cached for 6 hours, with at
-most 40 a tick. The cards cover every
-open issue in scope: unlike the core, they do not skip issues that cool down after a
-no-result or whose blocker is named only in the text. `pdd autopilot intake` prints
-the cards and today's changes; `--json` prints them as JSON.
-See [Autopilot issue refinement](autopilot-issue-refinement.md) for the active
-refiner step and for a template of an issue that is ready at the first check.
-
 
 ## Explain resource bindings
 

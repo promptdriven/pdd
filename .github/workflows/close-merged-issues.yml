@@ -115,7 +115,7 @@ jobs:
                 });
               }
               const labels = (issue.labels ?? []).map(l => typeof l === 'string' ? l : l?.name).filter(Boolean);
-              for (const stale of ['pdd:working', 'pdd:would-merge']) {
+              for (const stale of ['pdd:working']) {
                 if (labels.includes(stale)) await gh(`/repos/${repo}/issues/${issueNum}/labels/${encodeURIComponent(stale)}`, { method: 'DELETE' });
               }
             } catch (error) {

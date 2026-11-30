@@ -1,9 +1,11 @@
 # Short scenario compiler
 
-Own `src/scenario-compile.mjs`. Compile authored PDD Short JSON scenario documents and omitted-`criteria` `prompt-runtime.program-scenario.v1` scenarios deterministically into canonical `prompt-runtime.program-scenario.v1` JSON without network, model, GitHub, Herdr, or automatic filesystem writes, and provide reviewable explicit-criterion content-ID binding for `pdd lint --bind-criteria`.
+Own `src/scenario-compile.mjs` and its shared Layer-0 Story heading/criteria scanner `src/shared/story-criteria.mjs`. Compile authored PDD Short JSON scenario documents and omitted-`criteria` `prompt-runtime.program-scenario.v1` scenarios deterministically into canonical `prompt-runtime.program-scenario.v1` JSON without network, model, GitHub, Herdr, or automatic filesystem writes, and provide reviewable explicit-criterion content-ID binding for `pdd lint --bind-criteria`.
 
 | Export | Input | Output / Role |
 | :--- | :--- | :--- |
+| `normalizeLineEndings` / `hasAcceptanceHeading` (`src/shared/story-criteria.mjs`) | Story Markdown text | Normalize Windows CRLF (`\r\n`), lone CR (`\r`), and optional leading UTF-8 BOM (`\uFEFF`) to `\n` and detect line-starting `## Acceptance` / `## Acceptance Criteria` headings identically across LF, CRLF, CR, and mixed endings |
+| `numberedStoryCriteria` / `extractStoryCriteria` (exported from `src/shared/story-criteria.mjs`, re-exported from `src/scenario-compile.mjs`) | Story Markdown text | Extract numbered or bulleted acceptance criteria after normalizing `\r\n` / `\r` / leading UTF-8 BOM to `\n` so LF, CRLF, CR, and mixed line endings produce identical results |
 | `parseExactScenarioJson` / `stringifyExactScenarioJson` | UTF-8 JSON text or value | `BigInt`-preserving exact integer parse and `JSON.rawJSON` serialization |
 | `isShortScenarioDoc` / `needsScenarioCompile` | Parsed scenario object | Detect Short JSON constructs or omitted-`criteria` `program-scenario.v1` documents |
 | `compileScenario` / `compileScenarioText` | Scenario object or JSON text + Story context | Canonical `program-scenario.v1` document/text with `ac-sha256-...` criteria, non-breaking `warnings`, or compile refusal |
@@ -77,6 +79,6 @@ None.
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"draft","prose_sha256": "de9ed7afb9fff0de564ad3c774363b546c44cf4859564e5af3d1fe9de185e73b","reason":"Pure synchronous BigInt-preserving JSON compiler leaf loaded directly by src/runtime-seam.mjs without external ports."}
+{"kind":"native-only","status":"draft","prose_sha256":"74483903daf11164df157a65e37df44bece43aff477fe208931d65146555d349","reason":"Pure synchronous BigInt-preserving JSON compiler leaf loaded directly by src/runtime-seam.mjs without external ports."}
 ```
 </details>

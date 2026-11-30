@@ -1,6 +1,6 @@
 # Read and open the shared dependency graph
 
-Own `src/autopilot/graph/cli.mjs` (re-exported via compatibility facade `src/issue-dependency-graph.mjs`). Export module functions
+Own `src/core/graph/cli.mjs` (re-exported via compatibility facade `src/issue-dependency-graph.mjs`). Export module functions
 `readIssueGraph({cwd,repository,issue},ports)`,
 `refreshIssueGraph({cwd,repository},ports)` and
 `runIssueGraph({cwd,repository,issue,open},ports)`.
@@ -69,10 +69,9 @@ review authority; projection still follows the model.
 ## Dependencies
 
 - [Pure model](issue-dependencies.prompt.md): required for authoring, generation,
-  runtime and verification; owns the only graph/readiness rules (`src/autopilot/graph/dag.mjs`).
+  runtime and verification; owns the only graph/readiness rules (`src/core/graph/dag.mjs`).
 - [GitHub adapter](issue-dependencies-github.prompt.md): required for generation,
-  runtime and verification; default `snapshots.read` binds readDependencySnapshot.
-- [Autopilot issue claims](autopilot-claims.prompt.md): required for read-only claim ports (`createDependencyReadPorts`).
+  runtime and verification; default `snapshots.read` binds `readDependencySnapshot` and `createDependencyReadPorts`.
 - [Viewer](issue-dependency-graph-view.prompt.md): generation/verification context
-  for bundled rendering (`src/autopilot/graph/view.mjs`); no read or mutation policy is delegated to the browser.
+  for bundled rendering (`src/core/graph/view.mjs`); no read or mutation policy is delegated to the browser.
 - Layer-0 `src/shared/github-repo.mjs`: default local repository identity discovery (`resolveRepository`).

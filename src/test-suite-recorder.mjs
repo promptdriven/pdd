@@ -6,8 +6,8 @@ import {randomUUID} from 'node:crypto';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {serializeValidationReceipt, redactingLines, validationLog, safeEvidenceText} from './validation-evidence.mjs';
-import {executeSuite} from './autopilot/suite-executor.mjs';
-import {parseTestSummaryOutput} from './autopilot/core/test-runners.mjs';
+import {executeSuite} from './shared/suite-executor.mjs';
+import {parseTestSummaryOutput} from './core/polyglot-runners.mjs';
 
 export const RECORDER_ENTRY_PATH = fileURLToPath(import.meta.url);
 const isDirectEntry = () => {

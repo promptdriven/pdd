@@ -11,8 +11,6 @@ import {runTestSuite,readSuiteProgress,executeSuite} from '../src/test-suite-que
 import {checkMachine,withCheckLifetime} from './helpers/check-machine.mjs';
 import {calculateCheckCapacity} from '../src/test-suite-queue.mjs';
 import {checkRuntimeHealth} from '../src/runtime-seam.mjs';
-import {runAutopilotDoctor} from '../src/autopilot-doctor.mjs';
-import {doctorFixture} from './helpers/doctor-fixture.mjs';
 import {redactSecrets} from '../src/secret-redaction.mjs';
 import {loadAgentDefinitions} from '../src/agent-config.mjs';
 import {redactingLines,MAX_EVIDENCE_LINE_BYTES,MAX_VALIDATION_LOG_BYTES,MAX_VALIDATION_RECEIPT_BYTES} from '../src/validation-evidence.mjs';
@@ -156,16 +154,17 @@ test('integration fix-up: pending sensitive fields cover the assignment grammar 
   // Real recorder boundary: the same grammar corpus reaches disk and caller.
   // A field pending on one stream must not suppress the other stream's sentinel.
   for(const channel of ['stdout','stderr']) {
-    const program=join(f.root,`pending-${channel}.cjs`),inputPath=join(f.root,`pending-${channel}.input`);
+    const program=join(f.root,`pending-${channel}.cjs`),inputPath=join(f.root,`pending-${channel}.input`),cfgPath=join(f.root,`pending-${channel}.cfg.json`);
     const data=rows.map(row=>row.assignment+safe).join('');fs.writeFileSync(inputPath,data);
     const other=channel==='stdout'?'stderr':'stdout',sentinel=`independent-${other}\n`;
-    fs.writeFileSync(program,`const fs=require('node:fs');const data=fs.readFileSync(${JSON.stringify(inputPath)});const write=(stream,bytes)=>new Promise(done=>process[stream].write(bytes,done));(async()=>{await write(${JSON.stringify(channel)},'password=\\n');await write(${JSON.stringify(other)},${JSON.stringify(sentinel)});await write(${JSON.stringify(channel)},'"synthetic-isolated-credential"\\n');for(let i=0;i<data.length;i+=4093)await write(${JSON.stringify(channel)},data.subarray(i,i+4093));await write('stdout',${JSON.stringify(summary)});process.exitCode=7;})();`);
+    fs.writeFileSync(cfgPath,JSON.stringify({inputPath,channel,other,sentinel,summary}));
+    fs.writeFileSync(program,"const fs=require('node:fs');const cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));const data=fs.readFileSync(cfg.inputPath);const write=(stream,bytes)=>new Promise(done=>process[stream].write(bytes,done));(async()=>{await write(cfg.channel,'password=\\n');await write(cfg.other,cfg.sentinel);await write(cfg.channel,'\"synthetic-isolated-credential\"\\n');for(let i=0;i<data.length;i+=4093)await write(cfg.channel,data.subarray(i,i+4093));await write('stdout',cfg.summary);process.exitCode=7;})();");
     let forwarded='';const capture={write(bytes){
       const row=read(f.receipt);assert.ok(fs.readFileSync(row.logPath).includes(bytes));
       assert.doesNotMatch(String(bytes),/synthetic-(?:pending-\d+|isolated)-credential/);
       forwarded+=bytes;
     }};
-    const result=await runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)}`,env:f.env},
+    const result=await runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)} ${quote(cfgPath)}`,env:f.env},
       {...f.ports,stdout:capture,stderr:capture});
     const row=read(f.receipt),log=fs.readFileSync(row.logPath,'utf8');
     assert.equal(result.exitCode,7);assert.equal(row.exitCode,7);assert.equal(row.outcome,'completed');
@@ -315,10 +314,11 @@ test('validation saves full output, source and terminal counts before forwarding
 
 test('validation custody survives caller loss and a fresh session observes the same command',async t=>{
   const f=fixture(t),release=join(f.root,'release'),started=join(f.root,'started'),invocations=join(f.root,'invocations');
-  const program=join(f.root,'hold.cjs');
-  fs.writeFileSync(program,`const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(invocations)},'once\\n');process.stdout.write('before-session-change\\n'+'z'.repeat(140000)+'\\n');fs.writeFileSync(${JSON.stringify(started)},'1');const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);process.stderr.write('after-session-change\\n');process.stdout.write(${JSON.stringify(summary)});process.exitCode=7;}},10);`);
+  const program=join(f.root,'hold.cjs'),cfgPath=join(f.root,'hold.cfg.json');
+  fs.writeFileSync(cfgPath,JSON.stringify({invocations,started,release,summary}));
+  fs.writeFileSync(program,"const fs=require('node:fs');const cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));fs.appendFileSync(cfg.invocations,'once\\n');process.stdout.write('before-session-change\\n'+'z'.repeat(140000)+'\\n');fs.writeFileSync(cfg.started,'1');const timer=setInterval(()=>{if(fs.existsSync(cfg.release)){clearInterval(timer);process.stderr.write('after-session-change\\n');process.stdout.write(cfg.summary);process.exitCode=7;}},10);");
   const module=resolve('src/test-suite-queue.mjs'),machine=resolve('test/helpers/check-machine.mjs');
-  const command=`${quote(process.execPath)} ${quote(program)}`;
+  const command=`${quote(process.execPath)} ${quote(program)} ${quote(cfgPath)}`;
   const caller=spawn(process.execPath,['--input-type=module','-e',`import {runTestSuite} from ${JSON.stringify(module)};import {checkMachine} from ${JSON.stringify(machine)};const r=await runTestSuite({cwd:${JSON.stringify(f.root)},command:${JSON.stringify(command)},env:process.env},{...checkMachine({taskset:null}).ports,say:()=>{}});process.exitCode=r.exitCode;`],{env:f.env,stdio:['ignore','pipe','pipe']});
   caller.stdout.resume();caller.stderr.resume();
   const ended=new Promise(done=>caller.once('close',(code,signal)=>done({code,signal})));
@@ -418,10 +418,11 @@ test('repair 1: synthetic credentials are absent from logs, forwarded output and
 });
 
 test('repair 1: split credentials never reach disk while a partial line is pending',async t=>{
-  const f=fixture(t),program=join(f.root,'split.cjs'),release=join(f.root,'release'),ready=join(f.root,'ready');
+  const f=fixture(t),program=join(f.root,'split.cjs'),cfgPath=join(f.root,'split.cfg.json'),release=join(f.root,'release'),ready=join(f.root,'ready');
   const secret='split-only-credential-'+'xy'.repeat(20),prefix=secret.slice(0,32);
-  fs.writeFileSync(program,`const fs=require('node:fs');process.stdout.write('Authorization: Bea');process.stderr.write('password="'+${JSON.stringify(prefix)});fs.writeFileSync(${JSON.stringify(ready)},'1');const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);process.stdout.write('rer '+${JSON.stringify(secret)}+'\\n');process.stderr.write(${JSON.stringify(secret.slice(32))}+'"\\n');}},10);`);
-  const running=runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)}`,env:f.env},{...f.ports,stdout:{write(){}},stderr:{write(){}}});
+  fs.writeFileSync(cfgPath,JSON.stringify({prefix,ready,release,secret,suffix:secret.slice(32)}));
+  fs.writeFileSync(program,"const fs=require('node:fs');const cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));process.stdout.write('Authorization: Bea');process.stderr.write('password=\"'+cfg.prefix);fs.writeFileSync(cfg.ready,'1');const timer=setInterval(()=>{if(fs.existsSync(cfg.release)){clearInterval(timer);process.stdout.write('rer '+cfg.secret+'\\n');process.stderr.write(cfg.suffix+'\"\\n');}},10);");
+  const running=runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)} ${quote(cfgPath)}`,env:f.env},{...f.ports,stdout:{write(){}},stderr:{write(){}}});
   f.cleanups.push(async()=>{fs.writeFileSync(release,'1');await running;});
   await until(()=>fs.existsSync(ready),'split command reaches the partial-line boundary');
   // Give the parent pipe reader time to receive the first writes.
@@ -500,25 +501,22 @@ test(`012 fix-ups: ${scheme} and known values reach ${channel} storage and forwa
   for(const [index,name] of ['CUSTOM_TOKEN','SERVICE_SECRET','APP_PASSWORD','SERVICE_KEY','GH_TOKEN'].entries())f.env[name]=values[index];
   // Credentials learned through real PDD read boundaries are transferred to
   // the recorder in memory, even when they have no recognizable token prefix.
-  const ghCredential='opaque-gh-read-value',agentCredential='opaque-agent-read-value';
+  const ghCredential='opaque-gh-read-value';
   const health=await checkRuntimeHealth({env:{PDD_RUNTIME_URL:'https://runtime.example.test'}},
     {gh:()=>({status:0,stdout:ghCredential}),fetch:async()=>new Response('{}',{status:200})});
   assert.equal(health.state,'healthy');
-  const doctor=doctorFixture({kind:'gemini'}),unusedCredential='opaque-unused-profile-value';
-  doctor.ports.agentDefinitions=()=>[{id:'unused',kind:'claude',command:'missing-agent',env:{UNSELECTED_API_KEY:unusedCredential}},{id:'gemini',kind:'gemini',command:'gemini',env:{}}];
-  doctor.paths.set(join(doctor.input.env.HOME,'.gemini','oauth_creds.json'),JSON.stringify({refresh_token:agentCredential}));
-  assert.equal((await runAutopilotDoctor(doctor.input,doctor.ports)).exitCode,0);
-  values.push(ghCredential,agentCredential,unusedCredential);
+  values.push(ghCredential);
   const credential=scheme==='Basic'?'c3ludGhldGljOnJldmlldzAxMg==':'synthetic-review012-bearer-credential';
   const safe='safe-recovery\n';
   const data=values.map(value=>value+'\n').join('')+scheme+'\n'+credential+'\n'+safe+
     'x'.repeat(MAX_EVIDENCE_LINE_BYTES+1)+values[1]+'\n'+safe+
     (safe.repeat(Math.ceil(MAX_VALIDATION_LOG_BYTES/safe.length)))+values[0]+'\n'+safe;
   fs.writeFileSync(dataPath,data);
-  const other=channel==='stdout'?'stderr':'stdout';
-  fs.writeFileSync(program,`const fs=require('node:fs');const data=fs.readFileSync(${JSON.stringify(dataPath)});const send=(stream,bytes)=>new Promise(done=>process[stream].write(bytes,done));(async()=>{await send(${JSON.stringify(channel)},${JSON.stringify(scheme+'\n')});await send(${JSON.stringify(other)},${JSON.stringify('independent-stream\n')});await send(${JSON.stringify(channel)},${JSON.stringify(credential+'\n')});for(let offset=0;offset<data.length;offset+=4093)await send(${JSON.stringify(channel)},data.subarray(offset,offset+4093));})();`);
+  const other=channel==='stdout'?'stderr':'stdout',cfgPath=join(f.root,'known.cfg.json');
+  fs.writeFileSync(cfgPath,JSON.stringify({dataPath,channel,other,schemeLine:scheme+'\n',credLine:credential+'\n',indep:'independent-stream\n'}));
+  fs.writeFileSync(program,"const fs=require('node:fs');const cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));const data=fs.readFileSync(cfg.dataPath);const send=(stream,bytes)=>new Promise(done=>process[stream].write(bytes,done));(async()=>{await send(cfg.channel,cfg.schemeLine);await send(cfg.other,cfg.indep);await send(cfg.channel,cfg.credLine);for(let offset=0;offset<data.length;offset+=4093)await send(cfg.channel,data.subarray(offset,offset+4093));})();");
   let forwarded='';const capture={write(bytes){forwarded+=bytes;}};
-  const result=await runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)}`,env:f.env},{...f.ports,stdout:capture,stderr:capture});
+  const result=await runTestSuite({cwd:f.root,command:`${quote(process.execPath)} ${quote(program)} ${quote(cfgPath)}`,env:f.env},{...f.ports,stdout:capture,stderr:capture});
   const row=read(f.receipt),log=fs.readFileSync(row.logPath,'utf8');
   assert.equal(result.exitCode,0,result.message+'\n'+forwarded.slice(0,2000));assert.equal(row.outcome,'completed');
   for(const text of [log,forwarded]) {

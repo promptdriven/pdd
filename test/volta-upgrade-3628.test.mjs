@@ -13,7 +13,6 @@ import {
   scrubVoltaEnv,
 } from '../src/shared/install-kind.mjs';
 import { runCliUpgrade as runSetupCliUpgrade } from '../src/setup/cli-upgrade.mjs';
-import { maybeAutoUpdateAutopilot } from '../src/autopilot-update.mjs';
 
 function tempDir(t, prefix) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -245,65 +244,10 @@ test('#3628 src/setup/cli-upgrade.mjs migrates legacy unscoped pdd -> @promptdri
   assert.match(failErr, /npm install -g --ignore-scripts @promptdriven\/pdd@0\.3\.0 && pdd setup/);
 });
 
-test('#3628/#3645 maybeAutoUpdateAutopilot & runCliUpgrade upgrade Volta installs without --prefix, scrub env, and delegate setup --upgrade to newly installed binary', async t => {
-  // 1. maybeAutoUpdateAutopilot: legacy unscoped pdd -> @promptdriven/pdd under Volta (npm-first + delegated setup --upgrade).
-  const { voltaHome, home, stateDir, pkgRoot } = makeVoltaFixture(t, { packageName: 'pdd', version: '0.1.40' });
-  const scopedRoot = join(voltaHome, 'tools/image/packages/@promptdriven/pdd/lib/node_modules/@promptdriven/pdd');
-  const coreRoot = join(stateDir, 'repo-core');
-  mkdirSync(coreRoot, { recursive: true });
-  const execCalls = [];
-  const autoRes = await maybeAutoUpdateAutopilot(
-    {
-      state: { autoUpdate: 'release' },
-      packageRoot: pkgRoot,
-      coreRoot,
-      stateRoot: stateDir,
-      env: {
-        HOME: home,
-        VOLTA_HOME: voltaHome,
-        _VOLTA_TOOL_RECURSION: '1',
-        VOLTA_UNSAFE_GLOBAL: '1',
-        npm_config_prefix: '/bad/prefix',
-      },
-    },
-    {
-      now: () => 1_700_000_000_000,
-      fetchLatestRelease: async () => [{ tag_name: 'v0.2.0', draft: false, prerelease: false }],
-      execute: async (cmd, args, opts) => {
-        execCalls.push({ cmd, args, opts });
-        if (args[0] === 'uninstall') {
-          rmSync(join(voltaHome, 'tools/image/packages/pdd'), { recursive: true, force: true });
-          return { code: 0, stdout: '', stderr: '' };
-        }
-        if (args[0] === 'install') {
-          mkdirSync(join(scopedRoot, 'bin'), { recursive: true });
-          writeFileSync(join(scopedRoot, 'bin/pdd.mjs'), '#!/usr/bin/env node\n');
-          writeFileSync(join(scopedRoot, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.2.0', bin: { pdd: 'bin/pdd.mjs' } }));
-          return { code: 0, stdout: '', stderr: '' };
-        }
-        return { code: 0, stdout: '', stderr: '' };
-      },
-    },
-  );
-  assert.equal(autoRes.action, 'updated', JSON.stringify(autoRes));
-  assert.equal(autoRes.fromVersion, '0.1.40');
-  assert.equal(autoRes.toVersion, '0.2.0');
-  assert.equal(execCalls.length, 3);
-  assert.equal(execCalls[0].cmd, join(voltaHome, 'bin', 'npm'));
-  assert.deepEqual(execCalls[0].args, ['uninstall', '-g', '--ignore-scripts', '--no-audit', '--no-fund', 'pdd']);
-  assert.equal(execCalls[1].cmd, join(voltaHome, 'bin', 'npm'));
-  assert.deepEqual(execCalls[1].args, ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', '@promptdriven/pdd@0.2.0']);
-  assert.equal(execCalls[2].cmd, process.execPath);
-  assert.deepEqual(execCalls[2].args, [join(scopedRoot, 'bin/pdd.mjs'), 'setup', '--upgrade']);
-  for (const call of execCalls) {
-    assert.equal(call.args.includes('--prefix'), false);
-    assert.equal('_VOLTA_TOOL_RECURSION' in call.opts.env, false);
-    assert.equal('VOLTA_UNSAFE_GLOBAL' in call.opts.env, false);
-    assert.equal('npm_config_prefix' in call.opts.env, false);
-    assert.equal(call.opts.env.VOLTA_HOME, voltaHome);
-  }
+test('#3628/#3645 runCliUpgrade upgrades Volta installs without --prefix, scrubs env, and delegates setup --upgrade to newly installed binary', async t => {
+  const { voltaHome, home, stateDir, pkgRoot: scopedRoot } = makeVoltaFixture(t, { packageName: '@promptdriven/pdd', version: '0.2.0' });
 
-  // 2. runSetupCliUpgrade on scoped Volta install delegates `setup --upgrade` with scrubbed Volta env + Volta-safe failure text.
+  // runSetupCliUpgrade on scoped Volta install delegates `setup --upgrade` with scrubbed Volta env + Volta-safe failure text.
   const cliCalls = [];
   let cliOut = '', cliErr = '';
   const cliOk = await runSetupCliUpgrade(

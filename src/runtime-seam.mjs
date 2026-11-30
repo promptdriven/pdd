@@ -148,7 +148,6 @@ import {
   sourceFilePort,
   staleHint,
   stepTimeLimit,
-  storyCriteria,
   storyLines as rawStoryLines,
   stringifyScenarioJson,
   summaryLine as rawSummaryLine,
@@ -992,6 +991,10 @@ export function matchTests(...args) {
 
 export function orphanSummary(...args) {
   return hostSelection().orphanSummary(...args);
+}
+
+export function storyCriteria(source) {
+  return hostScenarioCompiler().extractStoryCriteria(source);
 }
 
 const STORY_STEP_LIMIT = 15;
@@ -2216,6 +2219,7 @@ export function runtimePreflightSlice() {
     prepareHashSelection: (input, ports = {}) => mod.prepareHashSelection(input, seamSelectionPorts(ports)),
     selectTests,
     sharedSourceFiles,
+    storyCriteria,
     whyNoTests,
   };
 }
@@ -5230,7 +5234,6 @@ export {
   sourceFilePort,
   staleHint,
   stepTimeLimit,
-  storyCriteria,
   stringifyScenarioJson,
   tarFiles,
   tryUsage,

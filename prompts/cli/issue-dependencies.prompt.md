@@ -1,6 +1,6 @@
 # Shared native issue dependency model
 
-Own `src/issue-dependencies.mjs`. Export module functions
+Own `src/core/graph/dag.mjs` (re-exported via compatibility facade `src/issue-dependencies.mjs`). Export module functions
 `projectIssueGraph({snapshot})`, `validateDependencyChange({snapshot,dependent,blocker})`
 and `dependencyLinks({snapshot,issue,dependencies})`.
 Also export `issueKey(value)`: it returns the canonical issue key below for a GitHub

@@ -23,23 +23,8 @@ export async function replayRunPddVectors(t, file) {
     await t.test(step.step_id, async st => {
       assert.equal(step.operation, 'runPdd', `Not replayed: unmapped operation ${step.operation}`);
       const stdout = capture(), stderr = capture(), calls = { resources: {} }, mapped = new Set();
-      const spy = binding => {
-        const rule = scenario.simulation?.[binding];
-        if (!rule) return undefined;
-        mapped.add(binding);
-        const [resource, method] = binding.split('.');
-        const id = `pdd-cli-${resource}-${method}`;
-        calls.resources[id] = 0;
-        return async input => {
-          calls.resources[id]++;
-          if (rule.action === 'port.write') pointer(world, rule.world_pointer).push(structuredClone(input));
-          return structuredClone(rule.result_template);
-        };
-      };
-      const runAutopilotLauncher = spy('autopilotLauncher.runAutopilotLauncher');
       for (const key of Object.keys(scenario.simulation ?? {})) assert.ok(mapped.has(key), `Not replayed: unmapped simulation ${key}`);
-      const exit_code = await runPdd(step.input.argv, { stdout, stderr, workflowRunner: noDispatch,
-        autopilotLauncher: runAutopilotLauncher ? { runAutopilotLauncher } : noDispatch });
+      const exit_code = await runPdd(step.input.argv, { stdout, stderr, workflowRunner: noDispatch, autopilot: noDispatch });
       const result = { exit_code, stdout: stdout.text, stderr: stderr.text };
       for (const check of step.checks) {
         assert.ok(check.target === 'result' || check.target === 'calls', `Not replayed: unmapped target ${check.target}`);

@@ -26,13 +26,14 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
    - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, and prompt authoring.
    - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`) and scenario JSON (`tests/*.json`).
    - [`skills/pdd/references/ports-and-cli.md`](../skills/pdd/references/ports-and-cli.md): ports, interfaces, CLI programs, HTTP routes, and persistence.
-   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings, app maps, and Prompt Interpreter verification.
+   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens, realistic `.ui.svg` mockups, app maps, and Prompt Interpreter previews.
+   - [`skills/pdd/references/design-craft.md`](../skills/pdd/references/design-craft.md): visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps and shared contracts.
    - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, `pdd prove`, and independent review.
    - [`skills/pdd/references/formal.md`](../skills/pdd/references/formal.md): code-bound formal verification and mutation control (loaded only for invariant-heavy work).
 3. **Author prompt space first (`feature` and prompt-level `bug`):**
    - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), skip prompt edits and proceed straight to Red→Green TDD.
-   - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive user loop (ask before creating more than 3 Stories). Expected values come from the person and Stories, never from reading code output.
+   - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive standalone user loop, sizing Story count to genuinely independent user loops. Expected values come from the person and Stories, never from reading code output.
    - For `small-change` (non-product files only with zero owned/product code touched), skip prompts and Stories.
 4. **Lint, test, and run:**
    - Run offline `pdd lint` (0 AI, 0 network) to catch structural, SVG, scenario, and diff problems immediately.
@@ -49,21 +50,21 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 
 | | Interactive (`/pdd` in your coding agent) | Autonomous (`pdd autopilot`) |
 |---|---|---|
-| Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot add N` and `pdd autopilot start --label pdd:autopilot` |
-| Isolation | Works directly in your checkout or chosen branch | Isolated worktree, branch, and headless worker job per issue |
-| Inspection | `pdd status`, `pdd lint`, `pdd update`, `pdd prove` | `pdd autopilot status`, `pdd autopilot logs [ISSUE] [-f]`, `pdd graph` |
-| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Operator's `pdd autopilot start` authorizes issue runs in `auto`/`observe` mode; required GitHub branch reviews still apply |
-| PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges after CI, fresh review, and full test suite pass (in `observe` mode posts "would merge") |
+| Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
+| Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
+| Inspection | `pdd status`, `pdd lint`, `pdd update`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate`, `pdd graph` |
+| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
+| PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges or enqueues after verification, break-testing, cross-family blind review, and CI pass (in `observe` mode holds for a person to merge) |
 
 ## Headless Autopilot workflow (`pdd autopilot`)
 
-Autopilot runs headless agent workers (`codex`, `claude`, `gemini`, or `agy`) on a 10-minute user timer (`systemd` on Linux, `LaunchAgent` on macOS). Empty ticks make zero AI calls.
+Autopilot executes bounded, playbook-driven stages against GitHub issues using declarative provider commands in `WORKFLOW.md` (loaded strictly from trusted `origin/<base>`, falling back to the bundled playbooks in [`src/autopilot/playbooks/`](../src/autopilot/playbooks/WORKFLOW.md)).
 
-1. **Preflight:** `pdd autopilot doctor` checks tools, sign-ins, permissions, GitHub `pdd.json` parity, and interpreter access read-only.
-2. **Queue and execute:** Each tick claims ready opt-in issues (`pdd:autopilot` or vetted ready cards under `--intake active`), allocates an isolated worktree, and runs a headless worker following [`src/autopilot/job-rules.md`](../src/autopilot/job-rules.md).
-3. **Inspect live progress:** Run `pdd autopilot status` for an overview, `pdd autopilot logs` to list active workers, or `pdd autopilot logs ISSUE -f` to follow one worker live without disturbing it.
-4. **Full-suite queue:** Parallel jobs serialize heavy test suites through the shared machine queue (`pdd autopilot suite --command "npm test"`), sizing check slots to CPU and memory limits.
-5. **Merge lane and verification:** Before merging in `auto` mode, Autopilot verifies green CI, a passing full test suite on the current head, verified `Runtime:` and `Evidence:` records, and a fresh independent reviewer PASS.
+1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook name such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository (`WORKFLOW.md` or `.pdd/autopilot/<NAME>.md`), then commit and push it to your base branch.
+2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to identify independent work, small same-file bundles, and native `blocked-by` links.
+3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next unblocked issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
+4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
+5. **Inspect state:** `pdd autopilot status [--json]` reports the effective mode, workflow ref, runner state, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
 
 ## Product plans (`pdd product`)
 
