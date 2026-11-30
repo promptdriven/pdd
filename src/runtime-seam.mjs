@@ -1094,7 +1094,12 @@ function enrichFoundWithCompiledScenarios(found, readText) {
 }
 
 export function findTests(input, ports = {}) {
-  const found = rawFindTests(input, seamSelectionPorts(ports));
+  const selectionPorts = seamSelectionPorts(ports);
+  if (!ports.matchTests && typeof input?.root === 'string' && input.root) {
+    const baseMatchTests = selectionPorts.matchTests;
+    selectionPorts.matchTests = (storyPaths, files) => baseMatchTests(storyPaths, files, { root: input.root });
+  }
+  const found = rawFindTests(input, selectionPorts);
   if (!found || !Array.isArray(found.tests) || !found.root) return found;
   return enrichFoundWithCompiledScenarios(found, relPath => initialReadFileSync(join(found.root, relPath), 'utf8'));
 }

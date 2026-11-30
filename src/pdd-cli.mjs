@@ -9,6 +9,12 @@ import { gitContext as defaultGitContext, gitFiles } from './shared/git-context.
 import { PACKAGE_ROOT } from './shared/package-root.mjs';
 import { causeText } from './shared/safe-read.mjs';
 import { resolvePddStateBase } from './shared/state-dir.mjs';
+import {
+  NON_SCENARIO_JSON_NAME_RE,
+  NON_SCENARIO_TEST_DIRS,
+  isCandidateScenarioJsonPath,
+  isPddScenarioJsonFile,
+} from './shared/test-paths.mjs';
 
 async function maybeCheckReleaseNotice(releaseNotice, input, ports) {
   if (releaseNotice) return releaseNotice(input, ports);
@@ -261,25 +267,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
 ];
 const isStandaloneProgramTarget = word =>
   typeof word === 'string' && (/\.prompt\.md$/i.test(word) || basename(word).toLowerCase() === 'app-map.json');
-const NON_SCENARIO_TEST_DIRS = new Set([
-  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
-  'data', 'testdata', 'golden', 'cassettes',
-]);
-const NON_SCENARIO_JSON_NAME_RE =
-  /^(?:\..+|cases|.*-cases|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
-function isRuntimeScenarioJsonPath(rel) {
-  if (!rel.endsWith('.json')) return false;
-  const parts = rel.split('/');
-  const file = parts.at(-1);
-  const dirs = parts.slice(0, -1);
-  let lastTestDir = -1;
-  for (let i = dirs.length - 1; i >= 0; i -= 1) {
-    if (dirs[i] === 'test' || dirs[i] === 'tests') { lastTestDir = i; break; }
-  }
-  if (lastTestDir < 0) return false;
-  if (dirs.slice(lastTestDir + 1).some(part => NON_SCENARIO_TEST_DIRS.has(part.toLowerCase()))) return false;
-  return !NON_SCENARIO_JSON_NAME_RE.test(file);
-}
 const NATIVE_STORY_MARKER_RE = /^(?:##\s+Native\s+validation\b|kind:\s*native\b)/im;
 const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
@@ -332,14 +319,32 @@ async function collectProjectLintErrors(runtime, root, cwd, words, options) {
   } catch { return []; }
 }
 
+function matchesStoryStem(relPath, storyStems) {
+  if (!storyStems.size) return false;
+  const base = basename(relPath, '.json');
+  if (storyStems.has(base)) return true;
+  for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
+    if (storyStems.has(base.slice(0, at))) return true;
+  }
+  return false;
+}
+
 function inspectLocalLintRepoFeatures(cwd) {
   let hasNativeStory = false;
   let hasScenarioJson = false;
   const root = resolveLintRoot(cwd);
   let files = [];
   try { files = gitFiles(root); } catch { files = []; }
+  const storyStems = new Set();
   for (const rel of files) {
-    if (!hasScenarioJson && isRuntimeScenarioJsonPath(rel)) hasScenarioJson = true;
+    if (rel.endsWith('.md') && rel.split('/').slice(0, -1).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(rel))) {
+      storyStems.add(basename(rel, '.md'));
+    }
+  }
+  for (const rel of files) {
+    if (!hasScenarioJson && isCandidateScenarioJsonPath(rel) && (matchesStoryStem(rel, storyStems) || isPddScenarioJsonFile(root, rel))) {
+      hasScenarioJson = true;
+    }
     if (!hasNativeStory && /^(?:user_stories|stories)\/.*\.md$/i.test(rel)) {
       try {
         const text = readFileSync(join(root, rel), 'utf8');
@@ -456,9 +461,7 @@ function resolveLocalDirectTarget(word, cwd) {
       if (rel.endsWith('.md') && parts.slice(0, -1).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(base)) {
         return { kind: 'story', operand };
       }
-      const testDirIdx = parts.slice(0, -1).findIndex(p => p === 'test' || p === 'tests');
-      if (rel.endsWith('.json') && testDirIdx >= 0 && !NON_SCENARIO_JSON_NAME_RE.test(base)
-        && !parts.slice(testDirIdx + 1, -1).some(p => NON_SCENARIO_TEST_DIRS.has(p.toLowerCase()))) {
+      if (isCandidateScenarioJsonPath(rel)) {
         return { kind: 'story', operand };
       }
     }

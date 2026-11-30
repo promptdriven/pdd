@@ -1,6 +1,6 @@
 // Single source of truth for test-directory and test-file path classification across Core and Autopilot.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { parse as parseToml } from './toml/parse.js';
 
@@ -34,6 +34,115 @@ const TEST_PROMPT_PREFIX_RE = new RegExp(`(?:^|/)prompts/(?:${TEST_DIR_PATTERN})
 const TEST_FIXTURES_SUBDIR_RE = new RegExp(`(?:^|/)(?:${TEST_DIR_PATTERN})/fixtures/`, 'i');
 const TOP_HELPER_RE = /^(?:fixtures|helpers|harbor|conftest|[^/]*harness)(?:\/|$)/i;
 const DEV_TOOL_KEYS = new Set(['ruff', 'mypy', 'coverage', 'flake8', 'black', 'isort', 'pylint', 'pyright', 'ty']);
+
+export const NON_SCENARIO_TEST_DIRS = new Set([
+  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
+  'data', 'testdata', 'golden', 'cassettes',
+]);
+export const NON_SCENARIO_JSON_NAME_RE =
+  /^(?:\..+|cases|.*[-.]cases|app-map|.*\.app-map|pdd|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
+
+export function isCandidateScenarioJsonPath(relPath, { allowDunderTests = false } = {}) {
+  if (typeof relPath !== 'string' || !relPath.toLowerCase().endsWith('.json')) return false;
+  const parts = relPath.replaceAll('\\', '/').split('/');
+  const base = parts.at(-1) ?? '';
+  const dirs = parts.slice(0, -1);
+  let lastTestDir = -1;
+  for (let i = dirs.length - 1; i >= 0; i -= 1) {
+    const seg = dirs[i].toLowerCase();
+    if (seg === 'test' || seg === 'tests' || (allowDunderTests && seg === '__tests__')) {
+      lastTestDir = i;
+      break;
+    }
+  }
+  if (lastTestDir < 0) return false;
+  if (dirs.slice(lastTestDir + 1).some(part => NON_SCENARIO_TEST_DIRS.has(part.toLowerCase()))) return false;
+  return !NON_SCENARIO_JSON_NAME_RE.test(base);
+}
+
+export function isPddScenarioDocument(doc) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+  const sv = typeof doc.schema_version === 'string' ? doc.schema_version.trim() : '';
+  if (Array.isArray(doc.cases) || sv.startsWith('pdd.native-cases.') || sv.startsWith('prompt-runtime.app-map.')) {
+    return false;
+  }
+  if (sv.startsWith('prompt-runtime.program-scenario.') || sv.startsWith('pdd.scenario.')) return true;
+  if (sv) return false;
+  if (Array.isArray(doc.steps)) {
+    if (
+      typeof doc.story_path === 'string'
+      || Array.isArray(doc.criteria)
+      || (doc.initial_world && typeof doc.initial_world === 'object')
+      || typeof doc.entry_path === 'string'
+      || Array.isArray(doc.entry_paths)
+      || (doc.seeds && typeof doc.seeds === 'object')
+      || (doc.simulation && typeof doc.simulation === 'object')
+      || Array.isArray(doc.app_maps)
+    ) return true;
+    if (doc.steps.slice(0, 5).some(step =>
+      step && typeof step === 'object' && !Array.isArray(step) && (
+        typeof step.step_id === 'string'
+        || typeof step.entry_path === 'string'
+        || typeof step.operation === 'string'
+        || Object.hasOwn(step, 'checks')
+      ),
+    )) return true;
+  }
+  return typeof doc.story_path === 'string' && doc.story_path.trim().length > 0;
+}
+
+export function looksLikePddScenarioText(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  try {
+    return isPddScenarioDocument(JSON.parse(text));
+  } catch {
+    if (/"schema_version"\s*:\s*"(?:pdd\.native-cases\.|prompt-runtime\.app-map\.)/i.test(text)) return false;
+    if (/"cases"\s*:\s*\[/.test(text)) return false;
+    if (/"schema_version"\s*:\s*"(?:prompt-runtime\.program-scenario\.|pdd\.scenario\.)/i.test(text)) return true;
+    return /"story_path"\s*:\s*"[^"]+"/.test(text)
+      && !/"schema_version"\s*:\s*"(?!(?:prompt-runtime\.program-scenario\.|pdd\.scenario\.))/i.test(text);
+  }
+}
+
+function readBoundedPrefixUtf8(filePath, maxBytes = 256 * 1024) {
+  const flags = (fsConstants?.O_RDONLY ?? 0) | (fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = openSync(filePath, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    if (stat.size === 0) return '';
+    const cap = Math.min(maxBytes, stat.size);
+    const buf = Buffer.allocUnsafe(cap);
+    let len = 0;
+    while (len < cap) {
+      const n = readSync(fd, buf, len, cap - len, null);
+      if (!n) break;
+      len += n;
+    }
+    return buf.subarray(0, len).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function isPddScenarioJsonFile(root, relPath, { maxBytes = 256 * 1024, readFile } = {}) {
+  if (typeof readFile === 'function') {
+    try {
+      const raw = readFile(relPath);
+      return typeof raw === 'string' && looksLikePddScenarioText(raw.slice(0, maxBytes));
+    } catch {
+      return false;
+    }
+  }
+  if (typeof root !== 'string' || !root || typeof relPath !== 'string' || !relPath) return false;
+  const raw = readBoundedPrefixUtf8(join(root, relPath), maxBytes);
+  return raw !== null && looksLikePddScenarioText(raw);
+}
 
 export const isTestDirSegment = seg => typeof seg === 'string' && TEST_DIR_NAME_RE.test(seg);
 export const hasTestDirSegment = path => typeof path === 'string' && path.split('/').some(isTestDirSegment);

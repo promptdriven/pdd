@@ -2,7 +2,13 @@
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
-import { TEST_DIR_PREFIX_RE, TEST_HELPER_SUBDIR_RE, TEST_SETUP_FILE_RE } from './shared/test-paths.mjs';
+import {
+  TEST_DIR_PREFIX_RE,
+  TEST_HELPER_SUBDIR_RE,
+  TEST_SETUP_FILE_RE,
+  isCandidateScenarioJsonPath,
+  isPddScenarioJsonFile,
+} from './shared/test-paths.mjs';
 
 const AC_HEADING = /(?<![^\n])##[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*(?![^\n])/i;
 const storyName = path => basename(path).replace(/\.md$/, '');
@@ -15,28 +21,7 @@ export const isStoryPath = path =>
 
 export const hasAcceptance = text => AC_HEADING.test(text);
 
-const NON_SCENARIO_TEST_DIRS = new Set([
-  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
-  'data', 'testdata', 'golden', 'cassettes',
-]);
-const NON_SCENARIO_JSON_NAME_RE =
-  /^(?:\..+|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
-
-const isTestFolderJson = path => {
-  if (!path.endsWith('.json')) return false;
-  const dirs = folders(path);
-  let lastTestDir = -1;
-  for (let i = dirs.length - 1; i >= 0; i -= 1) {
-    if (dirs[i] === 'test' || dirs[i] === 'tests') {
-      lastTestDir = i;
-      break;
-    }
-  }
-  if (lastTestDir < 0) return false;
-  if (dirs.slice(lastTestDir + 1).some(part => NON_SCENARIO_TEST_DIRS.has(part.toLowerCase()))) return false;
-  if (NON_SCENARIO_JSON_NAME_RE.test(basename(path))) return false;
-  return true;
-};
+const isTestFolderJson = path => isCandidateScenarioJsonPath(path);
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const listed = items => (items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
@@ -54,7 +39,7 @@ function ownerNames(name, names) {
   return fits;
 }
 
-export function matchTests(storyPaths, files) {
+export function matchTests(storyPaths, files, options = {}) {
   const groups = new Map(), names = new Set();
   for (const path of [...new Set(storyPaths)].sort(byText)) {
     const name = storyName(path);
@@ -62,12 +47,17 @@ export function matchTests(storyPaths, files) {
     if (!groups.has(name)) groups.set(name, { stories: [], files: new Map() });
     groups.get(name).stories.push(path);
   }
+  const inspectOrphans = Boolean(
+    options && (typeof options.readFile === 'function' || (typeof options.root === 'string' && options.root)),
+  );
   const tests = [], untested = [], orphans = [], claimed = new Set();
   for (const path of [...new Set(files)].sort(byText)) {
     if (!isTestFolderJson(path)) continue;
     const base = basename(path, '.json'), owners = ownerNames(base, names);
     if (!owners.length) {
-      orphans.push({ path, line: `${path} matches no Story (user_stories/**/${base}.md).` });
+      if (!inspectOrphans || isPddScenarioJsonFile(options.root, path, { readFile: options.readFile })) {
+        orphans.push({ path, line: `${path} matches no Story (user_stories/**/${base}.md).` });
+      }
       continue;
     }
     if (owners.length > 1) {
