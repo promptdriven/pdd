@@ -148,7 +148,7 @@ For `runtime-jobs`, dynamically import the [Runtime seam](runtime-seam.prompt.md
 
 ## Runtime commands
 
-For the `runtime-check` and `runtime-try` plans, validate owner-local command flag usage fail-closed with exit 2 before importing runtime modules: refuse `--command-manifest` or `--allow-live-writes` without `--live-local`, refuse `--live-local` without a non-blank `--command-manifest` path, refuse `--live-local` combined with incompatible `test` modes (`--lint`, `--codex`, `--local`, `--remote`, `--target`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--files`, `--explain-bindings`, `--app-map`, `--screen`, `--drawing`, `--look`, `--emit-v1`, `--write`, `--bind-criteria`, `--affected`, `--journeys`, `--lf`, `--cache-clear`, `--diff`, `--base`, `--issue`, `--request`) or incompatible direct-run modes (`--product`, `--parts`, `--journey`, `--stop`, `--save-last`, `--no-wait`, `--agent`, `--cli`, `--shell`, `--serve`, `--data`, `--show-data`, `--quiet`, `-q`), and refuse standalone `.prompt.md` or `app-map.json` operands with `--live-local`. Also refuse `--live-local`, `--command-manifest`, `--allow-live-writes`, and `--retry-unresolved` on `pdd test --lint`. .
+For the `runtime-check` and `runtime-try` plans, validate owner-local command flag usage fail-closed with exit 2 before importing runtime modules: refuse `--command-manifest` or `--allow-live-writes` without `--live-local`, refuse `--live-local` without a non-blank `--command-manifest` path, refuse `--live-local` combined with incompatible `test` modes (`--lint`, `--codex`, `--local`, `--remote`, `--target`, `--ports`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--files`, `--explain-bindings`, `--app-map`, `--screen`, `--drawing`, `--look`, `--emit-v1`, `--write`, `--bind-criteria`, `--affected`, `--journeys`, `--lf`, `--cache-clear`, `--diff`, `--base`, `--issue`, `--request`) or incompatible direct-run modes (`--product`, `--parts`, `--journey`, `--stop`, `--save-last`, `--no-wait`, `--agent`, `--cli`, `--shell`, `--serve`, `--data`, `--show-data`, `--quiet`, `-q`), and refuse standalone `.prompt.md` or `app-map.json` operands with `--live-local`. Also refuse `--live-local`, `--command-manifest`, `--allow-live-writes`, `--ports`, and `--retry-unresolved` on `pdd test --lint`, and refuse `--ports` when neither `--target code` nor `--target both` is set. For `pdd test --target code` accept `--json`, `--ports`, and Story selections; for `pdd test --target both` accept `--fresh`, `--max-calls`, `--timeout`, `--json`, `--ports`, and Story selections.
 
 ## Progress and unexpected errors
 
@@ -183,7 +183,7 @@ finite local cause and returns 5. Catalog owns all syntax.
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "4daa6405d1071935ddfeb08e61ea2064089046d7de01284d22b175b49105c841",
+  "prose_sha256": "1bb526f5fe06454830fcaf2806a53fc3b13ee5b31cdb18424051fd21bf1a1aef",
   "entries": [
     {
       "operation": "runPdd",

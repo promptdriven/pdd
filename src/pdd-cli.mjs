@@ -247,10 +247,10 @@ const LINT_FORBIDDEN_TEST_FLAGS = [
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--affected', '--journeys', '--lf', '--cache-clear', '--fresh', '--read', '--retry', '--retry-unresolved',
   '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look',
-  '--target', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
+  '--target', '--ports', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
-  '--lint', '--codex', '--local', '--remote', '--target',
+  '--lint', '--codex', '--local', '--remote', '--target', '--ports',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
   '--screen', '--drawing', '--look', '--emit-v1', '--write', '--bind-criteria',
   '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request', '--blind-build', '--builds', '--agent', '--resume',
@@ -1061,14 +1061,18 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           return await runBlindBuild({ root: cwd, words: [...plan.operands], builds: Number(plan.options['--builds'] ?? 1), agent: plan.options['--agent'] ?? null, timeout: Number(plan.options['--timeout'] ?? 30), resume: plan.options['--resume'] ?? null, json: !!plan.options['--json'] }, { stdout, stderr, env });
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'code') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json, --ports and Story selections.'); return 2; }
           const { runCompiledTest } = await import('./compiled-test.mjs');
-          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'] }, { stdout, stderr });
+          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'], ports: plan.options['--ports'] ?? null }, { stdout, stderr });
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'both') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --ports and Story selections.'); return 2; }
           const { runTargetBoth } = await import('./core/target-both.mjs');
           return await runTargetBoth({ root: cwd, words: [...plan.operands], options: { ...plan.options }, json: !!plan.options['--json'] }, { stdout, stderr, env });
+        }
+        if (plan.local === 'runtime-check' && plan.options['--ports'] !== undefined) {
+          line(stderr, '--ports requires --target code or --target both.');
+          return 2;
         }
         const runtime = await import('./runtime-seam.mjs');
         if (plan.local === 'runtime-check') {

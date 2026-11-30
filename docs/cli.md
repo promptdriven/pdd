@@ -376,9 +376,9 @@ Changed criterion text and other malformed test rules still refuse the test.
 <!-- BEGIN GENERATED: cli-commands:interpreter -->
 | Command | What it does |
 |---|---|
-| `pdd test --target code [PATH\|STORY...] [--json]` | Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI code without AI calls. |
-| `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--json]` | Run the same Story cases on declared CLI code, then on the interpreter, and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh. |
-| `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
+| `pdd test --target code [PATH\|STORY...] [--ports real] [--json]` | Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls (--ports real runs result and error checks against real databases or services while reporting unbridged world and calls checks honestly as not run). |
+| `pdd test --target both [STORY...] [--ports real] [--fresh] [--max-calls N] [--timeout MIN] [--json]` | Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh. |
+| `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
 | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
 | `pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]` | Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN. |
 | `pdd test --affected --files [--app-map PATH] [--json]` | Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls. |
@@ -414,28 +414,34 @@ Changed criterion text and other malformed test rules still refuse the test.
 | `pdd --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter link of a Story, prompt, or exact Try ID. |
 <!-- END GENERATED: cli-commands:interpreter -->
 
-For `--target code`, a plain-Markdown entry prompt (no Runtime interface) takes
-its command from the root `pdd.json`, keyed by the entry path:
-`{"code": {"commands": {"prompts/tip.prompt.md": "node bin/tip.mjs"}}}`. Its steps
-show that it is a CLI call: string `argv`, optional `stdin`, and only the checks
-below. A prompt with an embedded Runtime interface declares
+For `--target code`, root `pdd.json` binds entry prompts under `code.targets` (or
+alias `code.entries`) using typed bindings with `kind: "cli" | "http" | "mcp" | "door"`,
+plus the shorthand CLI alias `code.commands` (`{"code": {"commands": {"prompts/tip.prompt.md": "node bin/tip.mjs"}}}`)
+for plain-Markdown prompts. A prompt with an embedded Runtime interface can declare
 `"implementation": {"kind": "cli", "command": "node bin/tip.mjs"}` on each tested
-entry instead, and `pdd.json` does not override it. The command
-is split into words without a shell; quoted or shell-dependent command strings
-are unsupported. Cases supply string `argv` and optional UTF-8 `stdin`.
-The runner supports `equals` checks on `/exit_code`, `/stdout` and `/stderr`.
-Other checks, HTTP and call entries, and world or port simulations without a
-native bridge report `not run` with a reason. Results are saved in
-`.pdd/code-test/latest.json` with the commit and worktree dirty state; a failed
-or unrun Story makes the command nonzero.
+entry, and `code.commands` does not override an embedded Runtime interface. Commands
+run directly with `shell: false`; shell metacharacters, NUL bytes, and newlines are
+rejected. CLI targets supply string `argv` and optional UTF-8 `stdin`; HTTP targets
+either start a managed server with `PORT` / `{port}` plus a `ready` probe (stopped
+cleanly when done) or call a pre-running `url`; MCP targets speak JSON-RPC 2.0
+(`initialize` and `tools/call`) over stdio. All 16 check operators, `json_path`,
+`$step_result` references, and exact `BigInt` values are graded locally. With
+`--ports real`, `result`, `error`, and `input` checks run directly against real
+databases or services while unbridged `world` and `calls` checks report `not run`
+honestly without faking a pass. Without `--ports real`, stateful world or port
+simulation steps stay `not run`. Results are saved in `.pdd/code-test/latest.json`
+with the commit and worktree dirty state; a failed or unrun Story makes the command
+nonzero.
 
-`--target both` runs the code target first; a selection error stops before any
-interpreter call. It then runs the same Stories on the interpreter exactly like
-`pdd test` (unchanged passing Stories are reused unless `--fresh`) and matches
-each check by scenario file, step, criterion and path. A check is `disagree`
-when one side passed and the other failed, or both failed with different
-values. The report lists each disagreement with the expected value and both
-actual values.
+`--target both` runs the code target first in memory (preserving exact `BigInt`
+values); a selection error stops before any interpreter call. It then runs the same
+Stories on the interpreter with `--no-jit` enforced (unchanged passing Stories are
+reused unless `--fresh`), refuses any local JIT or non-interpreter row, and matches
+each check by scenario file, step, criterion, target (`result`, `world`, `calls`,
+`error`, or `input`), and path while preserving real measured actual values across
+all check operators. A check is `disagree` when one side passed and the other failed,
+or both failed with different values. The report lists each disagreement with the
+expected value and both actual values.
 
 Ordinary `pdd test` reuses complete unchanged Story passes from the Git-ignored `.pdd/cache/test/` folder, showing their previous pass time and zero current AI calls. `pdd test --lf` selects the last known failures; a later attempt without a verdict keeps a failure selected until it passes. With no failures in the selected scope it uses the normal selection, including unchanged-pass reuse. Completed saved reads populate the cache after source verification, dated from the original batch start, never the later read time. `pdd test --cache-clear` discards prior local evidence and runs the normal selected scope; it takes precedence over `--lf`. It sends again and prints one stderr notice with the selected Story count; the interpreter may return a saved answer for the same key.
 
