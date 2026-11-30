@@ -13,21 +13,79 @@ import { causeText } from '../../shared/safe-read.mjs';
 import { githubReply, nativeGithubCounter } from '../../github-calls.mjs';
 import { runtimeClientSlice } from '../../runtime-seam.mjs';
 import { invalid } from './markdown-utils.mjs';
-import { marker, ownProductMarker, productPrefix } from './pr-matching.mjs';
+import { createConcurrencyLimiter, marker, ownProductMarker, productPrefix } from './pr-matching.mjs';
 
 const { createSavedStoryEvidenceReader } = runtimeClientSlice();
 const ordinary = promisify(execute);
 const REPO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const PAGE_SIZE = 10;
+const DEFAULT_GH_TIMEOUT_MS = 8_000;
+const DEFAULT_GIT_TIMEOUT_MS = 10_000;
+const DEFAULT_GITHUB_BUDGET_MS = 10_000;
 
 const canonicalRoot = cwd => { try { return realpathSync(cwd); } catch { return resolve(cwd); } };
 const parseJson = text => { try { return JSON.parse(text); } catch { invalid('GitHub returned unreadable JSON.'); } };
 const nonControlText = value => typeof value === 'string' && value.length > 0 && !/[\u0000-\u001f\u007f]/u.test(value);
+const formatTimeout = ms => (ms >= 1000 ? `${Number((ms / 1000).toFixed(1))}s` : `${ms}ms`);
+
+function timeoutError(file, args, ms, budgetExceeded = false) {
+  const subcmd = Array.isArray(args)
+    ? args.slice(0, 2).filter(arg => typeof arg === 'string' && !arg.startsWith('-')).join(' ')
+    : '';
+  const label = subcmd ? `${file} ${subcmd}` : file;
+  const detail = budgetExceeded
+    ? `GitHub time budget (${formatTimeout(ms)}) exceeded`
+    : `after ${formatTimeout(ms)}`;
+  return Object.assign(
+    Error(`Timed out running ${label} (${detail}). Check network connectivity and gh auth status, then rerun.`),
+    { code: 'ETIMEDOUT', killed: true, timeoutMs: ms },
+  );
+}
+
+function createDefaultExecFile(ports = {}) {
+  const ghTimeout = Number.isFinite(ports?.commandTimeoutMs) && ports.commandTimeoutMs > 0
+    ? Math.floor(ports.commandTimeoutMs) : DEFAULT_GH_TIMEOUT_MS;
+  const gitTimeout = Number.isFinite(ports?.commandTimeoutMs) && ports.commandTimeoutMs > 0
+    ? Math.floor(ports.commandTimeoutMs) : DEFAULT_GIT_TIMEOUT_MS;
+  const ghBudget = Number.isFinite(ports?.githubTimeoutMs) && ports.githubTimeoutMs > 0
+    ? Math.floor(ports.githubTimeoutMs) : DEFAULT_GITHUB_BUDGET_MS;
+  let ghStartedAt = null;
+  return nativeGithubCounter(async (file, args, options) => {
+    const isGh = file === 'gh';
+    let timeout = isGh ? ghTimeout : gitTimeout;
+    if (isGh) {
+      const now = Date.now();
+      if (ghStartedAt === null) ghStartedAt = now;
+      const remaining = ghBudget - (now - ghStartedAt);
+      if (remaining <= 0) throw timeoutError(file, args, ghBudget, true);
+      timeout = Math.min(ghTimeout, remaining);
+    }
+    const env = {
+      ...process.env,
+      GH_PROMPT_DISABLED: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      ...options?.env,
+    };
+    try {
+      return await ordinary(file, args, { ...options, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout });
+    } catch (error) {
+      if (error && (error.killed || error.code === 'ETIMEDOUT')) {
+        throw timeoutError(file, args, timeout, false);
+      }
+      throw error;
+    }
+  });
+}
 
 export async function command(p, cwd, file, args, allowAbsent = false) {
   let response;
   try { response = await p.execFile(file, args, { cwd }); }
   catch (error) {
+    if (error && (error.code === 'ETIMEDOUT' || error.killed)) {
+      throw (error instanceof Error && /timed out/i.test(error.message))
+        ? error
+        : timeoutError(file, args, error.timeoutMs ?? (file === 'gh' ? DEFAULT_GH_TIMEOUT_MS : DEFAULT_GIT_TIMEOUT_MS), false);
+    }
     if (allowAbsent && Number.isInteger(error.code) && error.code === 1) return null;
     throw Error(`Could not run ${file}: ${causeText(error.message)}`);
   }
@@ -41,7 +99,7 @@ export async function command(p, cwd, file, args, allowAbsent = false) {
 
 export async function resolveProductRepository({ cwd } = {}, ports = {}) {
   if (!nonControlText(cwd)) throw Error('Git repository cwd is required to resolve product repository.');
-  const execFile = ports.execFile ?? nativeGithubCounter((file, args, options) => ordinary(file, args, { ...options, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }));
+  const execFile = ports.execFile ?? createDefaultExecFile(ports);
   const p = { execFile };
   let remoteRaw;
   try {
@@ -143,7 +201,7 @@ async function listLocalRuns({ cwd }, { execFile }) {
 }
 
 export function portsFor(given = {}, { defaultStoryEvidence = async () => [] } = {}) {
-  const execFile = given.execFile ?? nativeGithubCounter((file, args, options) => ordinary(file, args, { ...options, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }));
+  const execFile = given.execFile ?? createDefaultExecFile(given);
   const p = {
     readFile: path => readFile(path, 'utf8'),
     listRuns: input => listLocalRuns(input, { execFile }),
@@ -167,7 +225,14 @@ export function portsFor(given = {}, { defaultStoryEvidence = async () => [] } =
   p.issueByNumber ??= async ({ cwd, repository, number }) => {
     let reply;
     try { reply = await p.execFile('gh', ['api', `repos/${repository}/issues/${number}`, '--include'], { cwd }); }
-    catch (error) { reply = error; }
+    catch (error) {
+      if (error && (error.code === 'ETIMEDOUT' || error.killed)) {
+        throw (error instanceof Error && /timed out/i.test(error.message))
+          ? error
+          : timeoutError('gh', ['api', `repos/${repository}/issues/${number}`], error.timeoutMs ?? DEFAULT_GH_TIMEOUT_MS, false);
+      }
+      reply = error;
+    }
     const parsed = githubReply(reply?.stdout);
     if (parsed) {
       if (parsed.status >= 200 && parsed.status < 300) return parseJson(parsed.body);
@@ -334,7 +399,7 @@ export async function issueLookup(p, cwd, repository, localRuns, warning) {
   const localFor = (number, run) => localRuns.find(record => record.number === number
     && (record.workflow === undefined || record.workflow === 'feature')
     && (record.productMarker === undefined || record.productMarker === marker(run)));
-  const direct = new Map(), excluded = new Map();
+  const direct = new Map(), excluded = new Map(), prefetched = new Map();
   const excludedFor = run => { if (!excluded.has(run)) excluded.set(run, new Set()); return excluded.get(run); };
   const failure = (run, number, reason, confirmed) => {
     const diagnostic = `Warning: Issue #${number} for ${run} is unverified: ${reason}. Run pdd product start ${run} to link it again.`;
@@ -344,8 +409,20 @@ export async function issueLookup(p, cwd, repository, localRuns, warning) {
   };
   const inspect = async (run, number) => {
     let issue;
-    try { issue = await p.issueByNumber({ ...scope, number }); }
-    catch { return failure(run, number, 'GitHub issue lookup is unavailable', false); }
+    try {
+      if (prefetched.has(number)) {
+        const entry = prefetched.get(number);
+        if (!entry.ok) throw entry.error;
+        issue = entry.issue;
+      } else {
+        issue = await p.issueByNumber({ ...scope, number });
+      }
+    } catch (error) {
+      const reason = error?.code === 'ETIMEDOUT' || error?.killed
+        ? 'GitHub issue lookup timed out'
+        : 'GitHub issue lookup is unavailable';
+      return failure(run, number, reason, false);
+    }
     let reason, confirmed = false;
     if (issue && Number.isInteger(issue.status) && typeof issue.message === 'string') {
       confirmed = issue.status === 404; reason = confirmed ? 'the saved issue is gone (404)' : `GitHub returned HTTP ${issue.status}`;
@@ -359,12 +436,28 @@ export async function issueLookup(p, cwd, repository, localRuns, warning) {
     if (confirmed) { excludedFor(run).add(number); await mutate({ remove: { run, issue: number } }); }
     return failure(run, number, reason, confirmed);
   };
+  const boundNumbersFor = run => new Set([
+    ...state.bindings.filter(row => row.run === run).map(row => row.issue),
+    ...localRuns.filter(record => record.workflow === 'feature' && record.productMarker === marker(run)).map(record => record.number),
+  ].filter(number => Number.isSafeInteger(number) && number > 0 && !excludedFor(run).has(number)));
+  const prefetchBound = async (runs, limit = createConcurrencyLimiter()) => {
+    const uniqueNumbers = new Set();
+    for (const run of runs) {
+      if (direct.has(run)) continue;
+      for (const number of boundNumbersFor(run)) {
+        if (!prefetched.has(number)) uniqueNumbers.add(number);
+      }
+    }
+    if (uniqueNumbers.size <= 1) return;
+    await Promise.all([...uniqueNumbers].map(number => limit(async () => {
+      try { prefetched.set(number, { ok: true, issue: await p.issueByNumber({ ...scope, number }) }); }
+      catch (error) { prefetched.set(number, { ok: false, error }); }
+    })));
+  };
+  const clearPrefetched = () => { prefetched.clear(); };
   const bound = async (run, repair = false) => {
     if (direct.has(run)) return direct.get(run);
-    const numbers = new Set([
-      ...state.bindings.filter(row => row.run === run).map(row => row.issue),
-      ...localRuns.filter(record => record.workflow === 'feature' && record.productMarker === marker(run)).map(record => record.number),
-    ].filter(number => Number.isSafeInteger(number) && number > 0 && !excludedFor(run).has(number)));
+    const numbers = boundNumbersFor(run);
     const candidates = [], failed = [];
     for (const number of numbers) { const candidate = await inspect(run, number); (candidate.unverified ? failed : candidates).push(candidate); }
     candidates.sort((a, b) => compareIssues(a.issue, b.issue, a.local, b.local));
@@ -415,7 +508,7 @@ export async function issueLookup(p, cwd, repository, localRuns, warning) {
     return { issue: trusted[0], local: localFor(trusted[0].number, run), unverified: false };
   };
   return {
-    bound, bind,
+    bound, bind, prefetchBound, clearPrefetched,
     async find(run, create = false) {
       const known = await bound(run, create); if (known) return known;
       if (snapshot === null) await refresh();

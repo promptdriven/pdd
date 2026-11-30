@@ -5,8 +5,26 @@ import { invalid } from './markdown-utils.mjs';
 
 const THROUGH = ['prompt-pr', 'code'];
 const PAGE_SIZE = 10;
+export const MAX_GITHUB_CONCURRENCY = 6;
 const PRODUCT_LINE_RE = /^<!-- pdd-product: run=([^\s\r\n]+?)(?: stage=(prompt-pr|prompt|code))? -->$/;
 const PRODUCT_TOKEN_RE = /<!-- pdd-product: run=[^\r\n]+? -->/g;
+
+export function createConcurrencyLimiter(limit = MAX_GITHUB_CONCURRENCY) {
+  const cap = Math.max(1, Number.isSafeInteger(limit) ? limit : MAX_GITHUB_CONCURRENCY);
+  let active = 0;
+  const queue = [];
+  return fn => new Promise((resolve, reject) => {
+    const start = () => {
+      active++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        active--;
+        if (queue.length) queue.shift()();
+      });
+    };
+    if (active < cap) start();
+    else queue.push(start);
+  });
+}
 
 export const productPrefix = '<!-- pdd-product: run=';
 export const marker = run => `<!-- pdd-product: run=${run} -->`;
@@ -89,10 +107,10 @@ export function eligiblePr(pr, number, repository, run, local, warning, issueNum
     || reject();
 }
 
-export async function pullRequests(p, cwd, repository, issue, local, run, warning) {
+export async function pullRequests(p, cwd, repository, issue, local, run, warning, limit = createConcurrencyLimiter()) {
   const numbers = new Set((local?.pr ?? []).map(pr => pr.number).filter(number => Number.isSafeInteger(number) && number > 0));
   for (let page = 1; ; page++) {
-    const events = await p.timelinePage({ cwd, repository, issue: issue.number, page, perPage: PAGE_SIZE });
+    const events = await limit(() => p.timelinePage({ cwd, repository, issue: issue.number, page, perPage: PAGE_SIZE }));
     if (!Array.isArray(events) || events.length > PAGE_SIZE) invalid(`GitHub returned an invalid timeline for issue #${issue.number}.`);
     for (const event of events) {
       if (event?.event !== 'cross-referenced') continue;
@@ -101,10 +119,12 @@ export async function pullRequests(p, cwd, repository, issue, local, run, warnin
     }
     if (events.length < PAGE_SIZE) break;
   }
+  const prNumbers = [...numbers];
+  const fetched = await Promise.all(prNumbers.map(number => limit(() => p.pullRequest({ cwd, repository, number }))));
   const prs = [];
   let hasMergedSameRepoPr = false;
-  for (const number of numbers) {
-    const pr = await p.pullRequest({ cwd, repository, number });
+  for (let i = 0; i < prNumbers.length; i++) {
+    const number = prNumbers[i], pr = fetched[i];
     const eligible = eligiblePr(pr, number, repository, run, local, warning, issue.number);
     if (eligible) prs.push(pr);
     if (pr?.state === 'MERGED' && (eligible || (sameRepoPr(pr, number, repository) && !foreignProductMarkerOnly(pr.body, run)))) {
