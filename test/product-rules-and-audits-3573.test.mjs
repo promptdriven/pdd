@@ -1086,3 +1086,48 @@ test('#3631 regression: extractPromptRefsFromLine ignores bare `.prompt.md`, `*.
   });
   assert.deepEqual(audit.drift, []);
 });
+
+test('optional ## Screens table in product/map.md preserves parsed product structure and produces zero audit drift', () => {
+  const baseline = parseProductDocuments({ mapText: SAMPLE_MAP, planText: SAMPLE_PLAN });
+  const populatedScreens = [
+    '## Screens',
+    '| Screen | Part | Purpose | States | Drawing |',
+    '|---|---|---|---|---|',
+    '| Portfolio | ledger | Holdings summary, KPIs, and equity trend chart | default, empty, loading | views/portfolio__wide.ui.svg |',
+    '| Activity | trust | Filterable issuance and approval history | default, error | views/activity__wide.ui.svg |',
+    '',
+  ].join('\n');
+  const emptyScreens = [
+    '## Screens',
+    '| Screen | Part | Purpose | States | Drawing |',
+    '|---|---|---|---|---|',
+    '',
+  ].join('\n');
+
+  const promptFiles = [
+    { path: 'prompts/ledger/cap-table.prompt.md', content: '# Cap table\n\nCalls `trust/audit.record` and `trust/approval.consume`.\n' },
+    { path: 'prompts/trust/audit.prompt.md', content: '# Audit\n\nDefines `audit.record`.\n' },
+    { path: 'prompts/trust/approval.prompt.md', content: '# Approval\n\nDefines `approval.consume`.\n' },
+    { path: 'prompts/cli/command.prompt.md', content: '# CLI\n\nCalls `ledger/cap-table.issue`.\n' },
+  ];
+
+  const variants = [
+    ['populated between Parts and Stories', SAMPLE_MAP.replace('## Stories', `${populatedScreens}\n## Stories`)],
+    ['empty between Parts and Stories', SAMPLE_MAP.replace('## Stories', `${emptyScreens}\n## Stories`)],
+    ['populated at end of file', `${SAMPLE_MAP}\n${populatedScreens}`],
+  ];
+
+  for (const [label, mapText] of variants) {
+    const parsed = parseProductDocuments({ mapText, planText: SAMPLE_PLAN });
+    assert.deepEqual(parsed.product.parts, baseline.product.parts, `${label}: parts`);
+    assert.deepEqual(parsed.product.stories, baseline.product.stories, `${label}: stories`);
+    assert.deepEqual(parsed.product.journeys, baseline.product.journeys, `${label}: journeys`);
+    assert.deepEqual(parsed.product.questions, baseline.product.questions, `${label}: questions`);
+    assert.deepEqual(parsed.product, baseline.product, `${label}: full product object`);
+
+    const audit = auditProductPlan({ mapText, planText: SAMPLE_PLAN, promptFiles });
+    assert.deepEqual(audit.drift, [], `${label}: drift`);
+    assert.deepEqual(audit.unwiredBoundaries, [], `${label}: unwiredBoundaries`);
+    assert.deepEqual(audit.findings, [], `${label}: findings`);
+  }
+});

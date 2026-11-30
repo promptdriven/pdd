@@ -7,7 +7,8 @@ Start with the [README](../README.md).
   - [Story guide](../skills/pdd/references/stories.md): Stories, compact scenario JSON, targets, operators, and schemas.
   - [Product roadmaps](../skills/pdd/references/product.md): multi-part maps, plans, contracts, and `--through prompt-pr`.
   - [Ports and CLI](../skills/pdd/references/ports-and-cli.md): external fakes, 3-Port Adoption Rule, CLI programs, and `pdd mcp`.
-  - [UI and screens](../skills/pdd/references/ui-and-screens.md): single-file plain-prose UI, optional `app-map.json`, `.ui.svg`, and running UI prompts directly with `pdd`.
+  - [UI and screens](../skills/pdd/references/ui-and-screens.md): single-screen and multi-view plain-prose UI, realistic `.ui.svg` mockups, optional `app-map.json`, and Prompt Interpreter previews.
+  - [UI design craft](../skills/pdd/references/design-craft.md): visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states.
   - [Verification](../skills/pdd/references/verification.md): real-path tests, Feature Maps (`verify.paths`), Deliberate-Break Probe, and `pdd prove`.
   - [Formal verification](../skills/pdd/references/formal.md): 3-tier code-bound stack, Z3 isolation, mutation control, and Rule Coverage reporting.
 - [Usage guide](USAGE.md): install, `pdd setup`, `pdd init`, `pdd status`, interactive `/pdd`, Autopilot, interpreter checks, the Prompt Interpreter, and fixes.
