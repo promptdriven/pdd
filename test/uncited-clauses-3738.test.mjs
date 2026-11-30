@@ -3,7 +3,7 @@ import './helpers/test-net-guard.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPdd } from '../src/pdd-cli.mjs';
@@ -459,4 +459,17 @@ test('3738 Blocking #3: bare --read and --retry BATCH report uncited clauses in 
   // Single-UUID `--read <UUID>` must not fall back to `last_batch` and emit unrelated batch uncited clauses.
   const uuidRead = await runPddSubprocess(['test', '--read', '11111111-1111-4111-8111-111111111111', '--details'], { cwd: setup.repo, env });
   assert.doesNotMatch(uuidRead.out, /prompt clauses are/);
+
+  // PreflightError (exit 4) during `--retry BATCH` emits coverage-only / rows:[] error output and must NOT leak stale batch uncited clauses.
+  unlinkSync(join(setup.repo, SHOUT));
+  const retryErrJson = await runPddSubprocess(['test', '--retry', payload.batch, '--json'], { cwd: setup.repo, env });
+  assert.equal(retryErrJson.code, 4, retryErrJson.err);
+  const errPayload = JSON.parse(retryErrJson.out);
+  assert.deepEqual(errPayload.rows, []);
+  assert.equal('uncited_clauses' in errPayload, false, `exit 4 error JSON leaked uncited_clauses: ${retryErrJson.out}`);
+  assert.equal('clause_citations' in errPayload, false, `exit 4 error JSON leaked clause_citations: ${retryErrJson.out}`);
+
+  const retryErrText = await runPddSubprocess(['test', '--retry', payload.batch, '--details'], { cwd: setup.repo, env });
+  assert.equal(retryErrText.code, 4, retryErrText.err);
+  assert.doesNotMatch(retryErrText.out, /prompt clauses are/, `exit 4 error text leaked uncited clauses: ${retryErrText.out}`);
 });

@@ -2753,6 +2753,18 @@ function readRepoLastBatch(stateDir, root) {
   }
 }
 
+function hasSavedSummaryError(stateDir, batchId) {
+  if (!stateDir || typeof batchId !== 'string' || !BATCH_RE.test(batchId)) return false;
+  const sumPath = join(stateDir, 'batches', batchId, 'summary.json');
+  if (!isSafeRegularJsonFile(sumPath, 16 * 1024 * 1024)) return false;
+  try {
+    const savedSummary = JSON.parse(initialReadFileSync(sumPath, 'utf8'));
+    return isPlainObject(savedSummary) && typeof savedSummary.message === 'string';
+  } catch {
+    return false;
+  }
+}
+
 // #3738: prompt clauses no step cited in a saved batch, or null (wrong repo, no clause table, or no complete citations).
 async function uncitedClausesForBatch(stateDir, batchId, root) {
   if (!stateDir || !root || typeof batchId !== 'string' || !BATCH_RE.test(batchId)) return null;
@@ -3746,22 +3758,6 @@ export async function runCheck(input = {}, ports = {}) {
     const isJson = rawOptions['--json'] === true;
     // #3738: JSON output is held so uncited prompt clauses can join it; text output streams as before.
     const capturedStdout = eligibleTargetedSlices.size > 0 || isJson ? captureStreamSink() : null;
-    let stdoutWrote = false;
-    const observedStdout = !capturedStdout
-      ? Object.assign(Object.create(realStdout), {
-          ...(realStdout.isTTY !== undefined ? { isTTY: realStdout.isTTY } : {}),
-          write(chunk, ...rest) {
-            if (
-              Buffer.isBuffer(chunk) || chunk instanceof Uint8Array
-                ? chunk.length > 0
-                : chunk !== undefined && chunk !== null && String(chunk).length > 0
-            ) {
-              stdoutWrote = true;
-            }
-            return realStdout.write(chunk, ...rest);
-          },
-        })
-      : null;
     let observedBatchId = null;
     const observedStderr =
       eligibleTargetedSlices.size > 0 || !isJson
@@ -3808,6 +3804,39 @@ export async function runCheck(input = {}, ports = {}) {
       }),
       { cwd },
     );
+    const summaryLabel = checkPorts.promptTestsLabel ?? PROMPT_TESTS_LABEL;
+    const lineIsBatchSummary = lineText =>
+      lineText.startsWith(`${summaryLabel}:`) || lineText.startsWith(`${summaryLabel} (`);
+    const hasBatchSummaryLine = text =>
+      typeof text === 'string' && text.split('\n').some(lineIsBatchSummary);
+    let stdoutRenderedBatch = false;
+    let stdoutLineTail = '';
+    const observedStdout = !capturedStdout
+      ? Object.assign(Object.create(realStdout), {
+          ...(realStdout.isTTY !== undefined ? { isTTY: realStdout.isTTY } : {}),
+          write(chunk, ...rest) {
+            if (!stdoutRenderedBatch && chunk !== undefined && chunk !== null) {
+              const text =
+                typeof chunk === 'string'
+                  ? chunk
+                  : Buffer.isBuffer(chunk) || chunk instanceof Uint8Array
+                    ? Buffer.from(chunk).toString('utf8')
+                    : String(chunk);
+              if (text.length > 0) {
+                const combined = stdoutLineTail + text;
+                const parts = combined.split('\n');
+                stdoutLineTail = parts.pop() ?? '';
+                if (stdoutLineTail.length > 256) stdoutLineTail = stdoutLineTail.slice(0, 256);
+                if (parts.some(lineIsBatchSummary) || lineIsBatchSummary(stdoutLineTail)) {
+                  stdoutRenderedBatch = true;
+                  stdoutLineTail = '';
+                }
+              }
+            }
+            return realStdout.write(chunk, ...rest);
+          },
+        })
+      : null;
     if (capturedStdout) checkPorts.stdout = capturedStdout;
     else if (observedStdout) checkPorts.stdout = observedStdout;
     if (observedStderr) checkPorts.stderr = observedStderr;
@@ -3830,7 +3859,7 @@ export async function runCheck(input = {}, ports = {}) {
       rawOptions['--screen'] !== undefined ||
       rawOptions['--reconcile'] !== undefined ||
       rawOptions['--reconcile-stale'] !== undefined;
-    if (!capturedStdout && (code === 2 || code === 5 || !stdoutWrote || isNonBatchMode)) {
+    if (!capturedStdout && (code === 2 || code === 5 || !stdoutRenderedBatch || isNonBatchMode)) {
       return code;
     }
     const root = repoTopRoot(cwd);
@@ -3851,7 +3880,7 @@ export async function runCheck(input = {}, ports = {}) {
     };
     const details = rawOptions['--details'] === true;
     const writeUncitedText = async (batchId, rendered) => {
-      if (code === 2 || code === 5 || !rendered) return;
+      if (code === 2 || code === 5 || !rendered || hasSavedSummaryError(state.dir, batchId)) return;
       const result = await uncitedClausesForBatch(state.dir, batchId, root);
       if (!result) return;
       const { uncitedClauseLines } = await import('./core/uncited-clauses.mjs');
@@ -3859,13 +3888,19 @@ export async function runCheck(input = {}, ports = {}) {
     };
     const withUncitedJson = async summaryObject => {
       if (code === 2 || code === 5) return summaryObject;
-      if (!isPlainObject(summaryObject) || !Array.isArray(summaryObject.rows) || typeof summaryObject.batch !== 'string') return summaryObject;
+      if (
+        !isPlainObject(summaryObject) ||
+        !Array.isArray(summaryObject.rows) ||
+        summaryObject.rows.length === 0 ||
+        typeof summaryObject.batch !== 'string' ||
+        typeof summaryObject.message === 'string'
+      ) return summaryObject;
       const result = await uncitedClausesForBatch(state.dir, summaryObject.batch, root);
       if (!result) return summaryObject;
       return { ...summaryObject, uncited_clauses: result.uncited, clause_citations: { total: result.total, cited: result.cited, not_counted: result.not_counted } };
     };
     if (!capturedStdout) {
-      await writeUncitedText(resolveTextBatchId(), stdoutWrote);
+      await writeUncitedText(resolveTextBatchId(), stdoutRenderedBatch);
       return code;
     }
 
@@ -3894,7 +3929,7 @@ export async function runCheck(input = {}, ports = {}) {
         realStdout.write(joined === summary ? capturedStdout.text : `${JSON.stringify(joined)}\n`);
       } else {
         if (capturedStdout.text) realStdout.write(capturedStdout.text);
-        if (!isJson) await writeUncitedText(resolveTextBatchId(), capturedStdout.text.length > 0);
+        if (!isJson) await writeUncitedText(resolveTextBatchId(), hasBatchSummaryLine(capturedStdout.text));
       }
       return code;
     }

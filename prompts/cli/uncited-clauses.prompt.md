@@ -22,8 +22,8 @@ Own `src/core/uncited-clauses.mjs`. After `pdd test` (including `pdd test --read
 
 ## Output (in `runCheck`, `src/runtime-seam.mjs`)
 
-- Text: after the runtime's own output, only when `runtimeRunCheck` did not fail on usage/auth/ownership errors (`code !== 2 && code !== 5`) and actually rendered output to `stdout`, for the batch named on stderr (`pdd test --read BATCH`), explicit `--read BATCH`, bare `--read` (resolved via the repository's saved `last_batch`), or `--retry BATCH` (never falling back to `last_batch` on single-UUID `--read UUID` or non-batch modes). Always verify `batch.root` matches the current repository root (`realishPath`) and the saved batch has Check intent before reading clauses.
-- JSON: the summary gains `uncited_clauses` and `clause_citations: { total, cited, not_counted }` only when `code !== 2 && code !== 5` and the saved batch belongs to the current repository root with Check intent. Without a result, the JSON is written unchanged.
+- Text: after the runtime's own output, only when `runtimeRunCheck` did not fail on usage/auth/ownership errors (`code !== 2 && code !== 5`), rendered an actual batch summary line (`<promptTestsLabel>:` or `<promptTestsLabel> (`, not empty or coverage-only error output), and saved no top-level error `message` in `summary.json`, for the batch named on stderr (`pdd test --read BATCH`), explicit `--read BATCH`, bare `--read` (resolved via the repository's saved `last_batch`), or `--retry BATCH` (never falling back to `last_batch` on single-UUID `--read UUID` or non-batch modes). Always verify `batch.root` matches the current repository root (`realishPath`) and the saved batch has Check intent before reading clauses.
+- JSON: the summary gains `uncited_clauses` and `clause_citations: { total, cited, not_counted }` only when `code !== 2 && code !== 5`, the payload carries rendered `rows` (`rows.length > 0`) with no top-level error `message`, and the saved batch belongs to the current repository root with Check intent. Without a result, the JSON is written unchanged.
 
 ## Dependencies
 
