@@ -57,7 +57,7 @@ Uses zero English-judgment prose regexes and applies exact top-to-bottom precede
 ### Bounded stage supervision (`runStageInWorktree`)
 
 - Register host secrets in memory, acquire a provider account (returning `outage` without spawning on `all_cooling`), and pass `providerEnv` into `buildChildEnv` only when `account.status` is `"ok"` (never a host-env clone on `"none"`).
-- Build a shell-free invocation forwarding `extraArgs`, spawn detached on POSIX, and supervise with `process.kill(-pid, 0)` liveness checks so stubborn grandchildren die while exited groups clear `killTimer` immediately for PID-reuse safety.
+- Build a shell-free invocation forwarding `extraArgs`, spawn detached on POSIX, and supervise with `process.kill(-pid, 0)` liveness checks keeping `SIGKILL` armed while stubborn grandchildren survive past child exit, and clearing `killTimer` immediately on clean group exit for PID-reuse safety.
   - Destroy stuck stdio pipes on stop, and never signal real OS groups for mocked `spawnFn` without `killFn`.
 - Enforce total wall-clock timeout, activity/stall watchdog (default `min(timeoutMs, 10m)`, overridable via `limits.stallTimeoutMs` or `stall_timeout_ms`), `signal` abort, `maxOutputBytes` (default `8 MiB`), and streaming + post-run `max_turns` and `max_cost_usd` caps.
 - Forward `providerArgv: [inv.bin, ...inv.args]` into `parseProviderOutput` so custom-named `agy` aliases preserve `agy` fail-closed locks; fail closed on `exitCode: null`, signal, abort, or output overflow.

@@ -52,9 +52,9 @@ flowchart TD
   - Takeovers bound orphan Gen-1 by `gen0.created_at` and retain `srvC` when within `15m` of `nowMs` or synced to active/orphan server timestamps.
   - When both sides are server-verified, takeovers compare reader-independent `(effMs, aClaimMs, aLastMs)` (clamping above `srv + fSkew` to `srv`, else `min(..., nowMs)` and `(claimedMs, lastSeenMs)`), requiring post-`aLastMs` timestamps after `released: true` or expiry/`staleGaps` (`cap - gs >= ttl`, tight `fSkew`/`0` if `cGe - gs < ttl`, `rawSrvC - rawActC <= cGe - aClaimMs + zSkew + fSkew`).
 - Fresh claims set `staleGaps: []` and persist `leaseTtlMs`; losers delete only their own comment without touching `pdd:working`.
-- `heartbeatClaim` verifies live ownership before `PATCH` (passing only explicit caller `leaseTtlMs`, allowing uncontested self-recovery, zero `PATCH`es for non-owners) and persists `active.leaseTtlMs` in one `PATCH`.
+- `heartbeatClaim` verifies live ownership before `PATCH` (passing only explicit caller `leaseTtlMs`, allowing uncontested self-recovery, making zero `PATCH`es with `reason: "not-claimed"` or `"not-owner"` otherwise) and persists `active.leaseTtlMs` in one `PATCH`.
   - Derives monotonic `lastSeen` from server state (anchoring `lastSeen > srvU + fSkew(effTtl)` to `srvU` when verified, else falling back past `nowMs + effTtl`) and bounded `staleGaps` (at most `16`, sealing/pruning via `cGe - gs >= effTtl`).
-- `releaseClaim` re-verifies live ownership via per-link persisted `leaseTtlMs`, deletes `pdd:working`, and marks the owner's comment `released: true` with monotonic `lastSeen`.
+- `releaseClaim` re-verifies live ownership via per-link persisted `leaseTtlMs` (making zero mutations with `reason: "not-claimed"` or `"not-owner"` otherwise), deletes `pdd:working`, and marks the owner's comment `released: true` with monotonic `lastSeen`.
 
 ### Local PID/token tick lock and GraphQL backlog ordering
 
