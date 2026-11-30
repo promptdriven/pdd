@@ -46,6 +46,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd autopilot cluster          Plan backlog bundles & blocked-by links.",
       "  pdd autopilot investigate      Audit post-merge health & circuit breaker.",
       "  pdd autopilot eject PLAYBOOK   Copy a bundled playbook into this repo.",
+      "  pdd metrics [--window DUR]     Measure Autopilot PR quality & merge rate.",
     ]),
     group("Cloud accounts (pdd accounts --help)", [
       "  pdd accounts [list|status]     Show enrolled/shared Codex & Claude.",
@@ -255,6 +256,20 @@ const routes = [
   { id: 'autopilot.eject', prefix: ['autopilot', 'eject'], local: 'autopilot-eject', operands: [{ name: 'playbook', type: 'text' }],
     options: [{ name: '--force', kind: 'flag' }, { name: '--json', kind: 'flag' }],
     forms: [form('pdd autopilot eject PLAYBOOK [--force] [--json]', 'Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file.')] },
+  // Metrics
+  { id: 'metrics', prefix: ['metrics'], local: 'metrics', operands: [],
+    options: [
+      { name: '--repo', kind: 'text', repeat: true },
+      { name: '--tz', kind: 'text' },
+      { name: '--day-start', kind: 'text' },
+      { name: '--window', kind: 'text' },
+      { name: '--since', kind: 'text' },
+      { name: '--until', kind: 'text' },
+      { name: '--json', kind: 'flag' },
+      { name: '--markdown', kind: 'flag' },
+      { name: '--offline', kind: 'flag' },
+    ],
+    forms: [form('pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR|today|yesterday] [--since ISO] [--until ISO] [--markdown|--json] [--offline]', 'Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration.')] },
   // Shell & help
   { id: 'completion', prefix: ['completion'], local: 'completion', operands: [{ name: 'shell', type: 'choice:bash,zsh' }], options: [],
     forms: [form('pdd completion bash|zsh', 'Print local shell completion.')] },

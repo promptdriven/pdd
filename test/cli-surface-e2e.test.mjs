@@ -925,6 +925,8 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Autopilot
   'autopilot.start', 'autopilot.stop', 'autopilot.status',
   'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject',
+  // Metrics
+  'metrics',
 ]);
 
 test('catalog completeness guard: every public command in src/command-catalog.mjs has an E2E entry', () => {
@@ -1649,6 +1651,21 @@ test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME a
   const clusterDry = await fx.cli(['autopilot', 'cluster', '--limit', '5', '--json'], { extraEnv: ghEnv });
   assert.doesNotMatch(clusterDry.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('autopilot.cluster');
+
+  // 8. metrics (--offline + custom timezone/day-start/window, markdown & json, invalid options exit 2)
+  const metricsJson = await fx.cli(['metrics', '--repo', 'acme/demo', '--tz', 'America/Los_Angeles', '--day-start', '09:00', '--window', '24h', '--offline', '--json']);
+  assert.equal(metricsJson.code, 0, metricsJson.stderr);
+  const parsedMetrics = JSON.parse(metricsJson.stdout);
+  assert.equal(parsedMetrics.schema, 'pdd.metrics.v1');
+  assert.deepEqual(parsedMetrics.repos, ['acme/demo']);
+  assert.equal(parsedMetrics.window.timezone, 'America/Los_Angeles');
+  assert.equal(parsedMetrics.window.dayStart, '09:00');
+  const metricsMd = await fx.cli(['metrics', '--repo', 'acme/demo', '--tz', 'UTC', '--day-start', '06:00', '--window', '48h', '--offline', '--markdown']);
+  assert.equal(metricsMd.code, 0, metricsMd.stderr);
+  assert.match(metricsMd.stdout, /PDD Autopilot Metrics/);
+  const metricsConflict = await fx.cli(['metrics', '--repo', 'acme/demo', '--json', '--markdown', '--offline']);
+  assert.equal(metricsConflict.code, 2);
+  markExecuted('metrics');
 });
 
 test('removed commands, quiet aliases, and invalid flag/operand errors return exit code 2 cleanly', async () => {

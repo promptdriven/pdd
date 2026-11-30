@@ -6,7 +6,7 @@ Own `src/story-lint.mjs`. Run deterministic structural checks on authored Story 
 
 `isLintableStoryPath(path)` returns `true` when `path` is a canonical repository-relative `.md` path (at most 1,000 characters, `/` separators, no empty, `.`, `..`, `.git` or control-character segments) inside a `user_stories` or `pdd/stories` folder at any depth, except `PLAN.md` and `README.md` (any letter case).
 
-When scanning a Story's lines (1-based line numbers):
+When scanning a Story's lines (1-based line numbers, normalizing LF `\n`, Windows CRLF `\r\n`, lone CR `\r`, and optional leading UTF-8 BOM via `normalizeLineEndings` from `src/shared/story-criteria.mjs`):
 
 - Treat Markdown fenced code blocks (```` ``` ```` or `~~~`, closed by a fence of the same mark and at least the opening length) and HTML comments (`<!-- … -->`, including multi-line comments) strictly as formatting while preserving original line numbers of surrounding text.
 

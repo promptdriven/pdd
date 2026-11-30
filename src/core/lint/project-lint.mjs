@@ -9,7 +9,7 @@ import { auditProductPlan } from '../../product-documents.mjs';
 import { isLintableStoryPath, lintStory } from '../../story-lint.mjs';
 import { gitFiles } from '../../shared/git-context.mjs';
 import { causeText, isSecretPath } from '../../shared/safe-read.mjs';
-import { ROOT_TEST_SCENARIO_JSON_RE, TEST_SCENARIO_JSON_RE } from '../../shared/test-paths.mjs';
+import { ROOT_TEST_SCENARIO_JSON_RE, TEST_SCENARIO_JSON_RE, looksLikePddScenarioText } from '../../shared/test-paths.mjs';
 import { workspace } from '../../shared/workspace-policy.mjs';
 import { HEAD_BYTES, canonicalRepoPath, formatDiagnosticLine, formatTeachingDetail, readSafeHeadUtf8, readSafeUtf8, scrubChildEnv } from './diagnostics.mjs';
 import {
@@ -409,7 +409,7 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
   const counts = {
     prompts: targetPrompts.length,
     stories: targetStories.length,
-    scenarios: targetScenarios.filter(isCandidateScenarioJson).length,
+    scenarios: targetScenarios.filter(sc => isCandidateScenarioJson(sc) && looksLikePddScenarioText(getFull(sc))).length,
   };
   return { ok: errors.length === 0, configured: lintConfig.configured, warnings, errors, findings, commands: effectiveCommands, mutationCommand: effectiveMutationCommand, untrustedConfigOverrides, counts };
 }

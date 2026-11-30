@@ -20,9 +20,12 @@ const PLAYBOOK_SET = new Set(PLAYBOOK_NAMES);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', '<<']);
 const TOP_KEYS = new Set([
   'mode', 'allow_same_family_in_observe', 'base', 'label', 'max_concurrent', 'max_turns', 'timeout_minutes',
-  'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'providers',
+  'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'metrics', 'providers',
 ]);
 const HOOK_KEYS = new Set(['after_create', 'before_remove']);
+const METRICS_KEYS = new Set(['timezone', 'day_start', 'window']);
+const METRICS_DAY_START_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const METRICS_WINDOW_RE = /^(?:today|yesterday|([1-9]\d{0,3})([hd]))$/i;
 const PROVIDER_KEYS = new Set(['family', 'cmd', 'read_only_cmd', 'prompt_via', 'model', 'account_pool']);
 const ESC_MAP = { '\\': '\\', '"': '"', '/': '/', n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', '0': '\0' };
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
@@ -320,6 +323,16 @@ export function validateWorkflowConfig(raw) {
   const rawAfter = own(rawHooks, 'after_create'), rawBefore = own(rawHooks, 'before_remove');
   const hooks = { after_create: rawAfter === undefined ? '' : rawAfter, before_remove: rawBefore === undefined ? '' : rawBefore };
   if (typeof hooks.after_create !== 'string' || hooks.after_create.includes('\0') || typeof hooks.before_remove !== 'string' || hooks.before_remove.includes('\0')) fail('hooks values must be NUL-free strings', 'invalid_field', 'hooks');
+  const rawMetricsVal = own(raw, 'metrics'), rawMetrics = rawMetricsVal === undefined ? {} : rawMetricsVal;
+  if (!isPlainObj(rawMetrics)) fail('metrics must be a mapping', 'invalid_field', 'metrics');
+  checkKeys(rawMetrics, METRICS_KEYS, 'metrics.');
+  const mTz = own(rawMetrics, 'timezone') ?? '', mDay = own(rawMetrics, 'day_start') ?? '', mWin = own(rawMetrics, 'window') ?? '';
+  if (typeof mTz !== 'string' || hasCtrl(mTz)) fail('metrics.timezone must be a string', 'invalid_field', 'metrics.timezone');
+  if (mTz) { try { new Intl.DateTimeFormat('en-US', { timeZone: mTz }).format(new Date(0)); } catch { fail(`metrics.timezone "${mTz}" is invalid`, 'invalid_field', 'metrics.timezone'); } }
+  if (typeof mDay !== 'string' || (mDay && !METRICS_DAY_START_RE.test(mDay))) fail('metrics.day_start must be HH:MM', 'invalid_field', 'metrics.day_start');
+  const mWinMatch = typeof mWin === 'string' && mWin ? METRICS_WINDOW_RE.exec(mWin) : null;
+  if (typeof mWin !== 'string' || (mWin && (!mWinMatch || (mWinMatch[2] && Number(mWinMatch[1]) > (mWinMatch[2].toLowerCase() === 'h' ? 8760 : 365))))) fail('metrics.window is invalid', 'invalid_field', 'metrics.window');
+  const metrics = { timezone: mTz, day_start: mDay, window: mWin };
   const rawProviders = own(raw, 'providers'), defaultProvider = isPlainObj(rawProviders) ? own(rawProviders, 'default') : undefined;
   if (!isPlainObj(rawProviders) || typeof defaultProvider !== 'string' || !defaultProvider) fail('providers.default is required', 'invalid_field', 'providers.default');
   const rawReviewer = own(rawProviders, 'reviewer'), reviewer = rawReviewer === undefined ? '' : rawReviewer;
@@ -334,7 +347,7 @@ export function validateWorkflowConfig(raw) {
     timeout_minutes: reqInt(own(raw, 'timeout_minutes'), 1, 240, 'timeout_minutes'), max_cost_usd: maxCost,
     max_repair_rounds: reqInt(own(raw, 'max_repair_rounds'), 0, 5, 'max_repair_rounds'), verify_command: verifyCmd,
     merge_strategy: mergeStrategy, trusted_users: [...new Set(rawUsers)],
-    protected_paths: [...new Set([...IMMUTABLE_PROTECTED_PATHS, ...rawProtected])], hooks, providers,
+    protected_paths: [...new Set([...IMMUTABLE_PROTECTED_PATHS, ...rawProtected])], hooks, metrics, providers,
   });
 }
 

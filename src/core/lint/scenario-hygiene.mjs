@@ -3,29 +3,15 @@
 // Offline scenario structural size hygiene evaluator (Layer-1 Core: 0 AI, 0 network, 0 writes).
 import { posix } from 'node:path';
 import { parseExactScenarioJson, stringifyExactScenarioJson } from '../../scenario-compile.mjs';
-import { TEST_SCENARIO_JSON_RE } from '../../shared/test-paths.mjs';
+import { isCandidateScenarioJsonPath } from '../../shared/test-paths.mjs';
 import { readSafeUtf8 } from './diagnostics.mjs';
 
 export const DEFAULT_SCENARIO_MAX_STEPS = 15;
 export const DEFAULT_SCENARIO_MAX_WORLD_BYTES = 16384;
 
-const NON_SCENARIO_TEST_SUBDIR_RE = /(?:^|\/)(?:fixtures|__fixtures__|mocks|__mocks__|snapshots|__snapshots__|data|testdata|golden|cassettes)\//i;
-const TOOLING_CONFIG_JSON = new Set([
-  'jsconfig.json', 'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'composer.json',
-  'biome.json', 'deno.json', 'jsr.json', 'eslint.json', 'prettier.json', 'vitest.json', 'jest.json', 'babel.json',
-]);
-
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function isCandidateScenarioPath(relPath) {
-  if (typeof relPath !== 'string' || !TEST_SCENARIO_JSON_RE.test(relPath) || NON_SCENARIO_TEST_SUBDIR_RE.test(relPath)) {
-    return false;
-  }
-  const base = posix.basename(relPath).toLowerCase();
-  if (TOOLING_CONFIG_JSON.has(base) || /^tsconfig.*\.json$/.test(base)) return false;
-  if (base === 'cases.json' || base.endsWith('-cases.json')) return false;
-  return true;
-}
+const isCandidateScenarioPath = relPath => isCandidateScenarioJsonPath(relPath, { allowDunderTests: true });
 
 function serializedBytes(value) {
   try {

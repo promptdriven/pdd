@@ -936,6 +936,7 @@ registerHooks({
     'issue-dependency-graph',
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
+    'metrics',
     'accounts', 'upgrade', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
@@ -976,6 +977,7 @@ registerHooks({
     ['cli:autopilot-tick', [bin, 'autopilot', 'tick', '--mode', 'bad', '--json'], nonGit],
     ['cli:autopilot-cluster', [bin, 'autopilot', 'cluster', '--json'], nonGit],
     ['cli:autopilot-eject', [bin, 'autopilot', 'eject', 'UNKNOWN.md', '--json'], nonGit],
+    ['cli:metrics', [bin, 'metrics', '--repo', 'acme/demo', '--offline', '--json'], nonGit],
     ['child:try-doors-launcher', ['--input-type=commonjs', '-e', launcherScript, '--', pathToFileURL(join(root, 'src/try-doors.mjs')).href, join(scratch, 'missing.door.json')], nonGit],
     ['lib:svg-layout.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/svg-layout.mjs')).href)})`], nonGit],
     ['lib:file-owner.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/file-owner.mjs')).href)})`], nonGit],

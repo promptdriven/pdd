@@ -185,6 +185,7 @@ Run Autopilot commands inside a Git repository checkout (Node.js 22.20.0 or newe
 | `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
 | `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
 | `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
+| `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR\|today\|yesterday] [--since ISO] [--until ISO] [--markdown\|--json] [--offline]` | Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
@@ -207,6 +208,7 @@ Autopilot ships nine bundled playbooks under `src/autopilot/playbooks/`: `WORKFL
 | `trusted_users` | Extra explicitly trusted GitHub logins (an empty list trusts the repository owner and write-access collaborators) | `[]` |
 | `protected_paths` | Extra path globs that always hold for human merge, unioned with immutable policy paths (`WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `.github/workflows/**`, `.github/actions/**`, `CODEOWNERS`, build manifests) | immutable list |
 | `hooks` | Optional worktree lifecycle hooks: `after_create` and `before_remove` | empty |
+| `metrics` | Optional default window settings for `pdd metrics`: `timezone` (IANA), `day_start` (`HH:MM`), and `window` (`today`, `yesterday`, `<N>h`, `<N>d`) | empty (system timezone, `00:00`, `7d`) |
 | `providers` | `default`, optional `reviewer`, and declarative CLI provider entries (`family`, `cmd`, `read_only_cmd`, `prompt_via` (`stdin` or `file` with `{prompt_file}`), optional `model`, and `account_pool`) | `agy`, `codex`, `claude`, `gemini` |
 
 ### Tick pipeline, worktrees, and trust boundaries

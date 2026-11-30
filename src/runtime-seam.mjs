@@ -148,7 +148,6 @@ import {
   sourceFilePort,
   staleHint,
   stepTimeLimit,
-  storyCriteria,
   storyLines as rawStoryLines,
   stringifyScenarioJson,
   summaryLine as rawSummaryLine,
@@ -994,6 +993,10 @@ export function orphanSummary(...args) {
   return hostSelection().orphanSummary(...args);
 }
 
+export function storyCriteria(source) {
+  return hostScenarioCompiler().extractStoryCriteria(source);
+}
+
 const STORY_STEP_LIMIT = 15;
 const STORY_LINE_LIMIT = 1000;
 
@@ -1094,7 +1097,12 @@ function enrichFoundWithCompiledScenarios(found, readText) {
 }
 
 export function findTests(input, ports = {}) {
-  const found = rawFindTests(input, seamSelectionPorts(ports));
+  const selectionPorts = seamSelectionPorts(ports);
+  if (!ports.matchTests && typeof input?.root === 'string' && input.root) {
+    const baseMatchTests = selectionPorts.matchTests;
+    selectionPorts.matchTests = (storyPaths, files) => baseMatchTests(storyPaths, files, { root: input.root });
+  }
+  const found = rawFindTests(input, selectionPorts);
   if (!found || !Array.isArray(found.tests) || !found.root) return found;
   return enrichFoundWithCompiledScenarios(found, relPath => initialReadFileSync(join(found.root, relPath), 'utf8'));
 }
@@ -2216,6 +2224,7 @@ export function runtimePreflightSlice() {
     prepareHashSelection: (input, ports = {}) => mod.prepareHashSelection(input, seamSelectionPorts(ports)),
     selectTests,
     sharedSourceFiles,
+    storyCriteria,
     whyNoTests,
   };
 }
@@ -5180,7 +5189,6 @@ export {
   sourceFilePort,
   staleHint,
   stepTimeLimit,
-  storyCriteria,
   stringifyScenarioJson,
   tarFiles,
   tryUsage,

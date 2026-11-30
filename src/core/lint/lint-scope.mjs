@@ -7,7 +7,7 @@ import { posix, relative, resolve, sep } from 'node:path';
 import { headerEntries, isTestOwnedPath } from '../../file-owner.mjs';
 import { isLintableStoryPath } from '../../story-lint.mjs';
 import { isSecretPath } from '../../shared/safe-read.mjs';
-import { TEST_SCENARIO_JSON_RE } from '../../shared/test-paths.mjs';
+import { NON_SCENARIO_JSON_NAME_RE, TEST_SCENARIO_JSON_RE } from '../../shared/test-paths.mjs';
 import { workspace } from '../../shared/workspace-policy.mjs';
 import { HEAD_BYTES, canonicalRepoPath, readSafeHeadUtf8, readSafeUtf8 } from './diagnostics.mjs';
 import { extractDependencyLinks, isNativeOnlyPrompt } from './prompt-metadata.mjs';
@@ -115,9 +115,6 @@ function extractPromptSvgTargets(promptText, promptPath) {
   }
   return [...targets];
 }
-
-const NON_SCENARIO_JSON_NAME_RE =
-  /^(?:\..+|cases|.*-cases|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
 
 function buildStoryInferrer(storyPaths) {
   const byStem = new Map();

@@ -65,6 +65,10 @@ Catalog exactly 7 Autopilot routes, all executed by [Autopilot CLI and ledger](.
 - `autopilot.investigate` (`autopilot investigate`, local `autopilot-investigate`): options `--provider` (text), `--json` (flag). Form: `pdd autopilot investigate [--provider NAME] [--json]`.
 - `autopilot.eject` (`autopilot eject`, local `autopilot-eject`): operand `playbook` (text), options `--force` (flag), `--json` (flag). Form: `pdd autopilot eject PLAYBOOK [--force] [--json]`.
 
+## Metrics route
+
+- `metrics` (`metrics`, local `metrics`, [Universal Autopilot metrics CLI](metrics-command.prompt.md)): repeatable `--repo` (text, `repeat: true`), `--tz` (text), `--day-start` (text), `--window` (text), `--since` (text), `--until` (text), `--json` (flag), `--markdown` (flag), `--offline` (flag). Form: `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR|today|yesterday] [--since ISO] [--until ISO] [--markdown|--json] [--offline]`. Surfaced under the `Autopilot (pdd autopilot --help)` group in root help.
+
 ## Shell, help, and version routes
 
 - `completion` (`completion bash|zsh`)
