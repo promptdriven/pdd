@@ -236,24 +236,238 @@ export function resolveInstalledBinEntry(pkgRoot, fs = nativeFs) {
   return null;
 }
 
+const ARCHIVE_EXT_RE = /\.(?:tgz|tar\.gz|tar|zip|tbz2|tar\.bz2|txz|tar\.xz)$/i;
+const SAFE_UNQUOTED_SPEC_RE = /^[A-Za-z0-9@._:/+][A-Za-z0-9@._:/+#=-]*$/;
+const NON_GIT_PREFIXES = ['file:', 'npm:', 'workspace:', 'link:', 'portal:', 'patch:'];
+const HOSTED_SHORTCUTS = new Set(['github', 'gitlab', 'bitbucket', 'gist', 'sourcehut']);
+const GIT_TRANSPORT_PREFIXES = [
+  'git+https://',
+  'git+http://',
+  'git+ssh://',
+  'git+file://',
+  'git+ftp://',
+  'git+rsync://',
+  'git://',
+  'ssh://',
+];
+const HOSTNAME_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])$/;
+const DOTTED_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+const NPM_PKG_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+
+function hasForbiddenSpecChar(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+    if (';|&`$\'"\\()'.includes(text[i])) return true;
+  }
+  return /\s/.test(text);
+}
+
+function hasCleanSegments(segments) {
+  return segments.length > 0 && segments.every(seg => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function isDirectGitInstallSpec(spec) {
+  if (!spec || spec.startsWith('-')) return false;
+  const lower = spec.toLowerCase();
+  if (NON_GIT_PREFIXES.some(prefix => lower.startsWith(prefix))) return false;
+  if (
+    spec === '.'
+    || spec === '..'
+    || spec === '~'
+    || spec.startsWith('/')
+    || spec.startsWith('./')
+    || spec.startsWith('../')
+    || spec.startsWith('~/')
+  ) {
+    return false;
+  }
+  if (/^[A-Za-z]:(?:\/|$)/.test(spec)) return false;
+
+  const hashIdx = spec.indexOf('#');
+  if (hashIdx !== -1 && spec.slice(hashIdx + 1).length === 0) return false;
+  const base = hashIdx === -1 ? spec : spec.slice(0, hashIdx);
+  if (!base) return false;
+  const baseLower = base.toLowerCase();
+
+  // 1. Hosted Git shortcuts: github:, gitlab:, bitbucket:, gist:, sourcehut:
+  const colonIdx = base.indexOf(':');
+  if (colonIdx > 0 && !base.includes('://')) {
+    const scheme = baseLower.slice(0, colonIdx);
+    if (HOSTED_SHORTCUTS.has(scheme)) {
+      const rest = base.slice(colonIdx + 1);
+      if (!rest || rest.startsWith('/') || rest.endsWith('/') || rest.includes(':') || rest.includes('@') || rest.includes('?')) {
+        return false;
+      }
+      if (ARCHIVE_EXT_RE.test(rest)) return false;
+      const segments = rest.split('/');
+      if (!hasCleanSegments(segments)) return false;
+      if (scheme === 'gist') return segments.length === 1 || segments.length === 2;
+      if (scheme === 'gitlab') return segments.length >= 2 && !segments.includes('-');
+      return segments.length === 2;
+    }
+  }
+
+  // 2. Explicit Git transport URLs: git+https://, git+http://, git+ssh://, git+file://, git+ftp://, git+rsync://, git://, ssh://
+  for (const prefix of GIT_TRANSPORT_PREFIXES) {
+    if (!baseLower.startsWith(prefix)) continue;
+    const rest = base.slice(prefix.length);
+    if (!rest || rest.includes('?')) return false;
+    if (prefix === 'git+file://') {
+      const trimmed = rest.replace(/^\/+/, '').replace(/\/+$/, '');
+      if (!trimmed) return false;
+      return hasCleanSegments(trimmed.split('/'));
+    }
+    if (prefix === 'git+ssh://' || prefix === 'ssh://') {
+      const firstSlash = rest.indexOf('/');
+      const atInAuth = rest.indexOf('@');
+      const hostStart = atInAuth !== -1 && (firstSlash === -1 || atInAuth < firstSlash) ? atInAuth + 1 : 0;
+      const hostAndPath = rest.slice(hostStart);
+      if (!hostAndPath.startsWith('[')) {
+        const colonInHost = hostAndPath.indexOf(':');
+        const slashInHost = hostAndPath.indexOf('/');
+        if (colonInHost > 0 && (slashInHost === -1 || colonInHost < slashInHost)) {
+          const host = hostAndPath.slice(0, colonInHost);
+          const afterColon = hostAndPath.slice(colonInHost + 1);
+          if (!/^\d+(?:\/|$)/.test(afterColon)) {
+            if (!HOSTNAME_RE.test(host) || !afterColon || afterColon.startsWith(':') || afterColon.startsWith('//')) {
+              return false;
+            }
+            if (ARCHIVE_EXT_RE.test(afterColon)) return false;
+            const trimmed = afterColon.replace(/^\/+/, '').replace(/\/+$/, '');
+            return trimmed.length > 0 && hasCleanSegments(trimmed.split('/'));
+          }
+        }
+      }
+    }
+    try {
+      const parsed = new URL(base);
+      if (!parsed.hostname || !HOSTNAME_RE.test(parsed.hostname)) return false;
+      const pathStart = base.indexOf('/', prefix.length);
+      if (pathStart === -1) return false;
+      const rawPath = base.slice(pathStart).replace(/\/+$/, '');
+      if (!rawPath || rawPath === '/') return false;
+      return hasCleanSegments(rawPath.slice(1).split('/'));
+    } catch {
+      return false;
+    }
+  }
+
+  // 3. HTTP / HTTPS URLs: any host ending in <name>.git, or known hosted Git repo URLs.
+  if (baseLower.startsWith('https://') || baseLower.startsWith('http://')) {
+    if (base.includes('?')) return false;
+    let parsed;
+    try {
+      parsed = new URL(base);
+    } catch {
+      return false;
+    }
+    if (!parsed.hostname || !HOSTNAME_RE.test(parsed.hostname)) return false;
+    const schemeEnd = base.indexOf('://') + 3;
+    const pathStart = base.indexOf('/', schemeEnd);
+    if (pathStart === -1) return false;
+    const rawPath = base.slice(pathStart).replace(/\/+$/, '');
+    if (!rawPath || rawPath === '/') return false;
+    if (ARCHIVE_EXT_RE.test(rawPath)) return false;
+    const segments = rawPath.slice(1).split('/');
+    if (!hasCleanSegments(segments)) return false;
+
+    const last = segments[segments.length - 1];
+    if (last.toLowerCase().endsWith('.git') && last.length > 4) return true;
+
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'github.com') {
+      return segments.length === 2 || (segments.length >= 4 && segments[2] === 'tree');
+    }
+    if (host === 'gitlab.com') {
+      const dashIdx = segments.indexOf('-');
+      if (dashIdx !== -1) {
+        return dashIdx >= 2 && segments[dashIdx + 1] === 'tree' && segments.length > dashIdx + 2;
+      }
+      return segments.length >= 2;
+    }
+    if (host === 'bitbucket.org') {
+      return segments.length === 2 || (segments.length >= 4 && segments[2] === 'src');
+    }
+    if (host === 'gist.github.com') {
+      return segments.length === 1 || segments.length === 2;
+    }
+    if (host === 'git.sr.ht') {
+      return segments.length === 2 || (segments.length >= 4 && segments[2] === 'tree');
+    }
+    return false;
+  }
+
+  // 4. SCP-style Git specs: user@host.tld:org/repo(.git)
+  if (colonIdx > 0 && !base.includes('://')) {
+    const scp = /^([A-Za-z0-9._-]+)@([^/:@#]+):(.+)$/.exec(base);
+    if (scp) {
+      const [, , host, scpPath] = scp;
+      if (!DOTTED_HOST_RE.test(host)) return false;
+      if (!scpPath || scpPath.startsWith(':') || scpPath.startsWith('//') || /^\d+$/.test(scpPath) || scpPath.includes('?')) {
+        return false;
+      }
+      if (ARCHIVE_EXT_RE.test(scpPath)) return false;
+      const trimmed = scpPath.replace(/^\/+/, '').replace(/\/+$/, '');
+      if (!trimmed) return false;
+      const segs = trimmed.split('/');
+      if (!hasCleanSegments(segs)) return false;
+      const last = segs[segs.length - 1];
+      return segs.length >= 2 || (last.toLowerCase().endsWith('.git') && last.length > 4);
+    }
+    return false;
+  }
+
+  // 5. Bare GitHub shorthand: owner/repo (never scoped @org/pkg, multi-slash paths, or archives)
+  if (!base.startsWith('@') && !base.includes('@') && !base.includes(':') && !base.includes('?')) {
+    if (ARCHIVE_EXT_RE.test(base)) return false;
+    const segments = base.split('/');
+    if (segments.length !== 2) return false;
+    const [owner, repo] = segments;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(owner)) return false;
+    if (!/^[A-Za-z0-9._-]+$/.test(repo) || repo === '.' || repo === '..' || repo.startsWith('-')) return false;
+    return true;
+  }
+
+  return false;
+}
+
+// npm 12+ defaults allow-git to "none"; root-only keeps transitive Git dependencies blocked.
+export function isGitInstallSpec(spec) {
+  if (typeof spec !== 'string' || !spec || hasForbiddenSpecChar(spec)) return false;
+  if (isDirectGitInstallSpec(spec)) return true;
+  const atIdx = spec.indexOf('@', 1);
+  if (atIdx > 0) {
+    const pkgName = spec.slice(0, atIdx);
+    const innerSpec = spec.slice(atIdx + 1);
+    if (NPM_PKG_NAME_RE.test(pkgName) && innerSpec) {
+      return isDirectGitInstallSpec(innerSpec);
+    }
+  }
+  return false;
+}
+
 export function npmCommandForInstall(install, action, spec, env = process.env) {
+  const gitArgs = action === 'install' && isGitInstallSpec(spec) ? ['--allow-git=root'] : [];
   if (install?.kind === 'volta') {
     return {
       command: install.npmBin,
-      args: [action, '-g', '--ignore-scripts', '--no-audit', '--no-fund', spec],
+      args: [action, '-g', '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
       env: scrubVoltaEnv(env, install.voltaHome),
     };
   }
   return {
     command: 'npm',
-    args: [action, '-g', '--prefix', install.prefix, '--ignore-scripts', '--no-audit', '--no-fund', spec],
+    args: [action, '-g', '--prefix', install.prefix, '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
     env,
   };
 }
 
 export function formatNpmInstallCommand(install, spec) {
-  if (install?.kind === 'volta') return `npm install -g --ignore-scripts ${spec}`;
-  return `npm install -g --prefix ${quoteShellArg(install.prefix)} --ignore-scripts ${spec}`;
+  const flags = isGitInstallSpec(spec) ? '--ignore-scripts --allow-git=root' : '--ignore-scripts';
+  const formattedSpec = typeof spec === 'string' && SAFE_UNQUOTED_SPEC_RE.test(spec) ? spec : quoteShellArg(spec);
+  if (install?.kind === 'volta') return `npm install -g ${flags} ${formattedSpec}`;
+  return `npm install -g --prefix ${quoteShellArg(install.prefix)} ${flags} ${formattedSpec}`;
 }
 
 export function formatNpmUninstallCommand(install) {

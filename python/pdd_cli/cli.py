@@ -10,6 +10,7 @@ import subprocess
 import sys
 import sysconfig
 from typing import Mapping, Sequence
+from urllib.parse import urlsplit
 import uuid
 
 from . import __version__
@@ -23,6 +24,227 @@ ENTRY_SCRIPTS: dict[str, str] = {
 }
 _PY_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?)$")
 _SEMVER_PRE_RE = re.compile(r"^(\d+\.\d+\.\d+)-(alpha|a|beta|b|rc)\.?(\d+)$", re.IGNORECASE)
+_ARCHIVE_EXT_RE = re.compile(r"\.(?:tgz|tar\.gz|tar|zip|tbz2|tar\.bz2|txz|tar\.xz)$", re.IGNORECASE)
+_NON_GIT_PREFIXES = ("file:", "npm:", "workspace:", "link:", "portal:", "patch:")
+_HOSTED_SHORTCUTS = frozenset({"github", "gitlab", "bitbucket", "gist", "sourcehut"})
+_GIT_TRANSPORT_PREFIXES = (
+    "git+https://",
+    "git+http://",
+    "git+ssh://",
+    "git+file://",
+    "git+ftp://",
+    "git+rsync://",
+    "git://",
+    "ssh://",
+)
+_HOSTNAME_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[?[0-9A-Fa-f:.]+\]?)$"
+)
+_DOTTED_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+)
+_NPM_PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:/|$)")
+_PORT_PREFIX_RE = re.compile(r"^\d+(?:/|$)")
+_SCP_RE = re.compile(r"^([A-Za-z0-9._-]+)@([^/:@#]+):(.+)$")
+_SHORTHAND_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SHORTHAND_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FORBIDDEN_SPEC_CHARS = frozenset(";|&`$'\"\\()")
+
+
+def _has_forbidden_spec_char(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code <= 0x20 or (0x7F <= code <= 0x9F) or ch.isspace() or ch in _FORBIDDEN_SPEC_CHARS:
+            return True
+    return False
+
+
+def _has_clean_segments(segments: list[str]) -> bool:
+    return bool(segments) and all(seg and seg not in (".", "..") for seg in segments)
+
+
+def _is_valid_hostname(host: str | None) -> bool:
+    return bool(host) and bool(_HOSTNAME_RE.match(host))
+
+
+def _is_direct_git_install_spec(spec: str) -> bool:
+    if not spec or spec.startswith("-"):
+        return False
+    lower = spec.lower()
+    if any(lower.startswith(prefix) for prefix in _NON_GIT_PREFIXES):
+        return False
+    if spec in (".", "..", "~") or spec.startswith(("/", "./", "../", "~/")):
+        return False
+    if _WIN_DRIVE_RE.match(spec):
+        return False
+
+    hash_idx = spec.find("#")
+    if hash_idx != -1 and not spec[hash_idx + 1 :]:
+        return False
+    base = spec if hash_idx == -1 else spec[:hash_idx]
+    if not base:
+        return False
+    base_lower = base.lower()
+
+    # 1. Hosted Git shortcuts: github:, gitlab:, bitbucket:, gist:, sourcehut:
+    colon_idx = base.find(":")
+    if colon_idx > 0 and "://" not in base:
+        scheme = base_lower[:colon_idx]
+        if scheme in _HOSTED_SHORTCUTS:
+            rest = base[colon_idx + 1 :]
+            if not rest or rest.startswith("/") or rest.endswith("/") or ":" in rest or "@" in rest or "?" in rest:
+                return False
+            if _ARCHIVE_EXT_RE.search(rest):
+                return False
+            segments = rest.split("/")
+            if not _has_clean_segments(segments):
+                return False
+            if scheme == "gist":
+                return len(segments) in (1, 2)
+            if scheme == "gitlab":
+                return len(segments) >= 2 and "-" not in segments
+            return len(segments) == 2
+
+    # 2. Explicit Git transport URLs
+    for prefix in _GIT_TRANSPORT_PREFIXES:
+        if not base_lower.startswith(prefix):
+            continue
+        rest = base[len(prefix) :]
+        if not rest or "?" in rest:
+            return False
+        if prefix == "git+file://":
+            trimmed = rest.lstrip("/").rstrip("/")
+            return bool(trimmed) and _has_clean_segments(trimmed.split("/"))
+        if prefix in ("git+ssh://", "ssh://"):
+            first_slash = rest.find("/")
+            at_in_auth = rest.find("@")
+            host_start = at_in_auth + 1 if (at_in_auth != -1 and (first_slash == -1 or at_in_auth < first_slash)) else 0
+            host_and_path = rest[host_start:]
+            if not host_and_path.startswith("["):
+                colon_in_host = host_and_path.find(":")
+                slash_in_host = host_and_path.find("/")
+                if colon_in_host > 0 and (slash_in_host == -1 or colon_in_host < slash_in_host):
+                    host = host_and_path[:colon_in_host]
+                    after_colon = host_and_path[colon_in_host + 1 :]
+                    if not _PORT_PREFIX_RE.match(after_colon):
+                        if not _is_valid_hostname(host) or not after_colon or after_colon.startswith((":", "//")):
+                            return False
+                        if _ARCHIVE_EXT_RE.search(after_colon):
+                            return False
+                        trimmed = after_colon.lstrip("/").rstrip("/")
+                        return bool(trimmed) and _has_clean_segments(trimmed.split("/"))
+        try:
+            parsed = urlsplit(base)
+            _ = parsed.port
+        except ValueError:
+            return False
+        if not _is_valid_hostname(parsed.hostname):
+            return False
+        path_start = base.find("/", len(prefix))
+        if path_start == -1:
+            return False
+        raw_path = base[path_start:].rstrip("/")
+        if not raw_path or raw_path == "/":
+            return False
+        return _has_clean_segments(raw_path[1:].split("/"))
+
+    # 3. HTTP / HTTPS URLs: any host ending in <name>.git, or known hosted Git repo URLs.
+    if base_lower.startswith(("https://", "http://")):
+        if "?" in base:
+            return False
+        try:
+            parsed = urlsplit(base)
+            _ = parsed.port
+        except ValueError:
+            return False
+        if not _is_valid_hostname(parsed.hostname):
+            return False
+        scheme_end = base.find("://") + 3
+        path_start = base.find("/", scheme_end)
+        if path_start == -1:
+            return False
+        raw_path = base[path_start:].rstrip("/")
+        if not raw_path or raw_path == "/":
+            return False
+        if _ARCHIVE_EXT_RE.search(raw_path):
+            return False
+        segments = raw_path[1:].split("/")
+        if not _has_clean_segments(segments):
+            return False
+
+        last = segments[-1]
+        if last.lower().endswith(".git") and len(last) > 4:
+            return True
+
+        host = (parsed.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host == "github.com":
+            return len(segments) == 2 or (len(segments) >= 4 and segments[2] == "tree")
+        if host == "gitlab.com":
+            if "-" in segments:
+                dash_idx = segments.index("-")
+                return dash_idx >= 2 and dash_idx + 2 < len(segments) and segments[dash_idx + 1] == "tree"
+            return len(segments) >= 2
+        if host == "bitbucket.org":
+            return len(segments) == 2 or (len(segments) >= 4 and segments[2] == "src")
+        if host == "gist.github.com":
+            return len(segments) in (1, 2)
+        if host == "git.sr.ht":
+            return len(segments) == 2 or (len(segments) >= 4 and segments[2] == "tree")
+        return False
+
+    # 4. SCP-style Git specs: user@host.tld:org/repo(.git)
+    if colon_idx > 0 and "://" not in base:
+        match = _SCP_RE.match(base)
+        if match:
+            _, host, scp_path = match.groups()
+            if not _DOTTED_HOST_RE.match(host):
+                return False
+            if not scp_path or scp_path.startswith((":", "//")) or scp_path.isdigit() or "?" in scp_path:
+                return False
+            if _ARCHIVE_EXT_RE.search(scp_path):
+                return False
+            trimmed = scp_path.lstrip("/").rstrip("/")
+            if not trimmed:
+                return False
+            segs = trimmed.split("/")
+            if not _has_clean_segments(segs):
+                return False
+            last = segs[-1]
+            return len(segs) >= 2 or (last.lower().endswith(".git") and len(last) > 4)
+        return False
+
+    # 5. Bare GitHub shorthand: owner/repo
+    if not base.startswith("@") and "@" not in base and ":" not in base and "?" not in base:
+        if _ARCHIVE_EXT_RE.search(base):
+            return False
+        segments = base.split("/")
+        if len(segments) != 2:
+            return False
+        owner, repo = segments
+        if not _SHORTHAND_OWNER_RE.match(owner):
+            return False
+        if not _SHORTHAND_REPO_RE.match(repo) or repo in (".", "..") or repo.startswith("-"):
+            return False
+        return True
+
+    return False
+
+
+def _is_git_install_spec(spec: object) -> bool:
+    if not isinstance(spec, str) or not spec or _has_forbidden_spec_char(spec):
+        return False
+    if _is_direct_git_install_spec(spec):
+        return True
+    at_idx = spec.find("@", 1)
+    if at_idx > 0:
+        pkg_name = spec[:at_idx]
+        inner_spec = spec[at_idx + 1 :]
+        if _NPM_PKG_NAME_RE.match(pkg_name) and inner_spec:
+            return _is_direct_git_install_spec(inner_spec)
+    return False
 
 
 def _to_pep440(version: str) -> str:
@@ -177,6 +399,8 @@ def _install_into_cache(
     )
     last_err = ""
     for spec in specs:
+        # npm 12+ defaults allow-git to "none"; root-only keeps transitive Git dependencies blocked.
+        git_args = ["--allow-git=root"] if _is_git_install_spec(spec) else []
         proc = subprocess.run(
             [
                 npm_bin,
@@ -184,6 +408,7 @@ def _install_into_cache(
                 "--prefix",
                 str(cache_dir),
                 "--ignore-scripts",
+                *git_args,
                 "--no-audit",
                 "--no-fund",
                 "--package-lock=false",
