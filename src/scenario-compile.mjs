@@ -2,6 +2,9 @@
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { extractStoryCriteria, numberedStoryCriteria } from './shared/story-criteria.mjs';
+
+export { extractStoryCriteria, numberedStoryCriteria };
 
 export const V1_SCENARIO_SCHEMA = 'prompt-runtime.program-scenario.v1';
 export const SHORT_SCENARIO_SCHEMA = 'pdd.scenario.short.v1';
@@ -11,26 +14,6 @@ export function criterionContentId(text, storyPath = '') {
 }
 
 const EXACT_INTEGER = /^-?(?:0|[1-9][0-9]*)$/;
-const PY_SPACE = '[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]';
-const PY_SPACE_CHAR = new RegExp(PY_SPACE);
-function pyStrip(text) {
-  let start = 0;
-  let end = text.length;
-  while (start < end && PY_SPACE_CHAR.test(text[start])) start += 1;
-  while (end > start && PY_SPACE_CHAR.test(text[end - 1])) end -= 1;
-  return start === 0 && end === text.length ? text : text.slice(start, end);
-}
-const pyWords = text => text.split(new RegExp(`${PY_SPACE}+`)).filter(Boolean).join(' ');
-function pySplitLines(text) {
-  const lines = text.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/);
-  if (lines.at(-1) === '') lines.pop();
-  return lines;
-}
-
-const AC_HEADING = /(?<![^\n])##[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*(?![^\n])/i;
-const NEXT_HEADING = /(?<![^\n])##[ \t]+/;
-const NUMBERED_ITEM = /^([1-9][0-9]*)[.)][ \t]+(.+)$/;
-const BULLET_ITEM = /(?<![^\n])[ \t]*[-*][ \t]+([\s\S]+?)(?=\n[ \t]*[-*][ \t]+|(?![\s\S]))/g;
 
 const V1_TOP_KEYS = new Set([
   'schema_version', 'story_path', 'criteria', 'initial_world', 'steps', 'entry_paths',
@@ -127,49 +110,6 @@ export function jsonSafeScenario(value) {
     return out;
   }
   return value;
-}
-
-export function numberedStoryCriteria(source, { requireHeading = false } = {}) {
-  if (typeof source !== 'string' || !source) return [];
-  const heading = AC_HEADING.exec(source);
-  if (requireHeading && !heading) return [];
-  const body = heading ? source.slice(heading.index + heading[0].length) : source;
-  const result = [];
-  let current = null;
-  let expected = 1;
-  for (const line of pySplitLines(body)) {
-    const match = NUMBERED_ITEM.exec(line);
-    if (match) {
-      if (Number(match[1]) !== expected) {
-        if (result.length || current !== null) break;
-        continue;
-      }
-      if (current !== null) result.push(current.join(' '));
-      current = [pyStrip(match[2])];
-      expected += 1;
-    } else if (current !== null) {
-      if (!pyStrip(line) || line.startsWith('#')) {
-        result.push(current.join(' '));
-        current = null;
-      } else {
-        current.push(pyStrip(line));
-      }
-    }
-  }
-  if (current !== null) result.push(current.join(' '));
-  return result;
-}
-
-export function extractStoryCriteria(source) {
-  if (typeof source !== 'string' || !source) return [];
-  const result = numberedStoryCriteria(source);
-  if (result.length) return result;
-  const heading = AC_HEADING.exec(source);
-  if (!heading) return result;
-  const body = source.slice(heading.index + heading[0].length);
-  const next = NEXT_HEADING.exec(body);
-  const section = next ? body.slice(0, next.index) : body;
-  return [...section.matchAll(BULLET_ITEM)].map(match => pyWords(match[1]));
 }
 
 const refusal = (code, section, message, extra = {}) => ({

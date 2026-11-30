@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { TEST_DIR_PREFIX_RE, TEST_HELPER_SUBDIR_RE, TEST_SETUP_FILE_RE } from './shared/test-paths.mjs';
+import { hasAcceptanceHeading } from './shared/story-criteria.mjs';
 
-const AC_HEADING = /(?<![^\n])##[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*(?![^\n])/i;
 const storyName = path => basename(path).replace(/\.md$/, '');
 const folders = path => path.split('/').slice(0, -1);
 
@@ -13,7 +13,7 @@ const folders = path => path.split('/').slice(0, -1);
 export const isStoryPath = path =>
   path.endsWith('.md') && folders(path).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(path));
 
-export const hasAcceptance = text => AC_HEADING.test(text);
+export const hasAcceptance = text => hasAcceptanceHeading(text);
 
 const NON_SCENARIO_TEST_DIRS = new Set([
   'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
