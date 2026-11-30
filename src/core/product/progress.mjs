@@ -10,7 +10,7 @@ import { PROMPT_TESTS_LABEL, PROMPT_TESTS_WORDS } from '../../prompt-tests-words
 import { runtimePreflightSlice } from '../../runtime-seam.mjs';
 import { computeProductWaves, parseProductDocuments } from './documents.mjs';
 import { basePlan, command, issueLookup, portsFor, resolveBaseSha } from './github-state.mjs';
-import { completedPr, pullRequests, validBase, validThrough } from './pr-matching.mjs';
+import { completedPr, createConcurrencyLimiter, MAX_GITHUB_CONCURRENCY, pullRequests, validBase, validThrough } from './pr-matching.mjs';
 import { invalid } from './markdown-utils.mjs';
 
 const { captureSource } = runtimePreflightSlice();
@@ -345,7 +345,7 @@ export async function progress(input, given, target) {
   const docs = await documents(input, p), { product } = docs, cwd = input.cwd;
   const planBase = validBase(product.base);
   const completionTarget = explicitThrough ?? product.through ?? 'code';
-  const localRuns = await p.listRuns({ cwd }), repo = await p.resolveRepository({ cwd });
+  const [localRuns, repo] = await Promise.all([p.listRuns({ cwd }), p.resolveRepository({ cwd })]);
   const parent = localRuns.find(run => run.workflow === 'product'), warning = cycles(product), views = new Map();
   const effectiveBase = explicitBase ?? planBase ?? parent?.baseBranch ?? repo.defaultBranch;
   const baseSha = typeof p.resolveBaseSha === 'function'
@@ -353,9 +353,15 @@ export async function progress(input, given, target) {
     : (!p._customExecFile && existsSync(join(cwd, '.git')) ? await resolveBaseSha(p, { cwd, baseBranch: effectiveBase }) : null);
   const planReady = product.runs.some(run => run.needs.includes('plan PR')) ? await basePlan(p, { cwd, baseBranch: effectiveBase }) : true;
   const lookup = await issueLookup(p, cwd, repo.repository, localRuns, warning);
+  const githubLimit = createConcurrencyLimiter(MAX_GITHUB_CONCURRENCY);
   const targetBound = target ? await lookup.bound(target, true) : null;
   const plannedRuns = targetBound ? product.runs.filter(run => run.run === target) : product.runs;
-  for (const run of plannedRuns) await lookup.bound(run.run);
+  await lookup.prefetchBound(plannedRuns.map(run => run.run), githubLimit);
+  try {
+    for (const run of plannedRuns) await lookup.bound(run.run);
+  } finally {
+    lookup.clearPrefetched();
+  }
   const details = [], savedReads = new Map();
   const savedFor = async (root, comparisonRoot) => {
     const key = JSON.stringify([root, comparisonRoot]);
@@ -369,16 +375,27 @@ export async function progress(input, given, target) {
     return savedReads.get(key);
   };
   try {
+    const selections = [];
     for (const run of plannedRuns) {
-      const selected = await lookup.find(run.run, run.run === target), { issue = null, local = null, unverified = false } = selected ?? {};
+      selections.push({ run, selected: await lookup.find(run.run, run.run === target) });
+    }
+    const prResults = await Promise.all(selections.map(async ({ run, selected }) => {
+      const { issue = null, local = null, unverified = false } = selected ?? {};
+      if (unverified || !issue) return { prs: [], hasMergedSameRepoPr: false, runWarnings: [] };
+      const runWarnings = [];
+      const res = await pullRequests(p, cwd, repo.repository, issue, local, run.run, runWarnings, githubLimit);
+      return { ...res, runWarnings };
+    }));
+    for (let i = 0; i < selections.length; i++) {
+      const { run, selected } = selections[i];
+      const { issue = null, local = null, unverified = false } = selected ?? {};
       if (unverified) {
         const evidence = (await savedFor(cwd, cwd)).filter(row => run.stories.some(id => storyMatches(row.story, id)));
         details.push({ run, issue, local: null, prs: [], evidence, fromPr: null, done: false, unverified: true, reason: selected.reason });
         continue;
       }
-      const { prs, hasMergedSameRepoPr } = issue
-        ? await pullRequests(p, cwd, repo.repository, issue, local, run.run, warning)
-        : { prs: [], hasMergedSameRepoPr: false };
+      const { prs, hasMergedSameRepoPr, runWarnings } = prResults[i];
+      warning.push(...runWarnings);
       const done = prs.some(pr => pr.state === 'MERGED' && completedPr(pr, local, completionTarget, run.run, issue?.number));
       const latest = [...prs].filter(pr => recordedRuntimeLines(pr.body).some(row => row.story))
         .sort((a, b) => String(a.updatedAt ?? '').localeCompare(String(b.updatedAt ?? '')) || a.number - b.number).at(-1);
