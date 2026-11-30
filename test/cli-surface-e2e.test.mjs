@@ -21,7 +21,6 @@ import { fileURLToPath } from 'node:url';
 import { PUBLIC_COMMAND_IDS, PUBLIC_COMMAND_ROUTES } from '../src/command-catalog.mjs';
 import { proseSha256 } from '../src/runtime-seam.mjs';
 import { promptHeaderHash } from '../src/file-owner.mjs';
-import { configureCheckCapacity } from '../src/test-suite-queue.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_ENTRY = join(PACKAGE_ROOT, 'bin', 'pdd.mjs');
@@ -559,7 +558,7 @@ if (process.argv[2] === '--fail') {
       2,
     ) + '\n',
   );
-  writeText(repo, 'pdd.json', JSON.stringify({ autopilot: { mode: 'off', trust: [] } }, null, 2) + '\n');
+  writeText(repo, 'pdd.json', JSON.stringify({ name: 'cli-fixture' }, null, 2) + '\n');
 
   writeText(
     repo,
@@ -924,13 +923,8 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Graph
   'graph',
   // Autopilot
-  'autopilot.doctor', 'autopilot.start', 'autopilot.suite', 'autopilot.status', 'autopilot.logs', 'autopilot.stop',
-  'autopilot.observe', 'autopilot.auto', 'autopilot.off', 'autopilot.trust', 'autopilot.untrust',
-  'autopilot.add', 'autopilot.release', 'autopilot.intake', 'autopilot.graph', 'autopilot.report', 'autopilot.regressions', 'autopilot.investigate',
-  'autopilot.alerts', 'autopilot.alert', 'autopilot.check-base',
-  'autopilot.tick', 'autopilot.cluster', 'autopilot.eject',
-  // Metrics
-  'metrics', 'metrics.stages', 'metrics.skills', 'metrics.full', 'metrics.on', 'metrics.off',
+  'autopilot.start', 'autopilot.stop', 'autopilot.status',
+  'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject',
 ]);
 
 test('catalog completeness guard: every public command in src/command-catalog.mjs has an E2E entry', () => {
@@ -1591,206 +1585,13 @@ test('graph and dependencies commands execute end-to-end safely offline', async 
   assert.match(graphSeeded.stdout, /Root E2E issue/);
   assert.match(graphSeeded.stdout, /no recorded open blocker/);
   markExecuted('graph');
-
-  const apGraphSeeded = await fx.cli(['autopilot', 'graph', '--repo', 'example/cli-fixture', '--issue', '1']);
-  assert.equal(apGraphSeeded.code, 0, apGraphSeeded.stderr);
-  assert.match(apGraphSeeded.stdout, /Root E2E issue/);
-  markExecuted('autopilot.graph');
 });
 
-test('all 19 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
+test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
   const fx = makeIsolatedFixture('autopilot');
   const ghEnv = { PDD_E2E_FAKE_GH: 'ok', PDD_E2E_REPO: 'example/cli-fixture' };
 
-  // 1. autopilot doctor (read-only checks with safe shims)
-  const doctorRes = await fx.cli(['autopilot', 'doctor'], { extraEnv: ghEnv });
-  const doctorOut = `${doctorRes.stdout}\n${doctorRes.stderr}`;
-  assert.match(doctorOut, /\b(?:PASS|WARN|FAIL)\b/);
-  assert.doesNotMatch(doctorOut, /ReferenceError|TypeError|SyntaxError/);
-  markExecuted('autopilot.doctor');
-
-  // 2-6. autopilot observe / auto / off / trust / untrust (writes pdd.json locally, exits 0 even offline)
-  for (const [routeId, mode] of [
-    ['autopilot.observe', 'observe'],
-    ['autopilot.auto', 'auto'],
-    ['autopilot.off', 'off'],
-  ]) {
-    const res = await fx.cli(['autopilot', mode]);
-    assert.equal(res.code, 0, `autopilot ${mode} failed: ${res.stderr}`);
-    assert.equal(JSON.parse(readFileSync(join(fx.repo, 'pdd.json'), 'utf8')).autopilot.mode, mode);
-    markExecuted(routeId);
-  }
-
-  const trustRes = await fx.cli(['autopilot', 'trust', 'alice', 'bob']);
-  assert.equal(trustRes.code, 0, trustRes.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(join(fx.repo, 'pdd.json'), 'utf8')).autopilot.trust, ['alice', 'bob']);
-  markExecuted('autopilot.trust');
-
-  const untrustRes = await fx.cli(['autopilot', 'untrust', 'alice']);
-  assert.equal(untrustRes.code, 0, untrustRes.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(join(fx.repo, 'pdd.json'), 'utf8')).autopilot.trust, ['bob']);
-  markExecuted('autopilot.untrust');
-
-  // 7. autopilot status (default, --all, --json)
-  const apStatus = await fx.cli(['autopilot', 'status']);
-  assert.equal(apStatus.code, 0, apStatus.stderr);
-  assert.match(apStatus.stdout, /Autopilot disabled/);
-  const apStatusAll = await fx.cli(['autopilot', 'status', '--all']);
-  assert.equal(apStatusAll.code, 0, apStatusAll.stderr);
-  const apStatusJson = await fx.cli(['autopilot', 'status', '--json']);
-  assert.equal(apStatusJson.code, 0, apStatusJson.stderr);
-  assert.doesNotThrow(() => JSON.parse(apStatusJson.stdout));
-  markExecuted('autopilot.status');
-
-  // 8. autopilot logs (list, --json, --lines, --issue)
-  const logsText = await fx.cli(['autopilot', 'logs']);
-  assert.equal(logsText.code, 0, logsText.stderr);
-  const logsJson = await fx.cli(['autopilot', 'logs', '--json', '--lines', '25']);
-  assert.equal(logsJson.code, 0, logsJson.stderr);
-  assert.doesNotThrow(() => JSON.parse(logsJson.stdout));
-  const logsIssue = await fx.cli(['autopilot', 'logs', '--issue', '42', '--json']);
-  assert.doesNotMatch(logsIssue.stderr, /ReferenceError|TypeError|SyntaxError/);
-  markExecuted('autopilot.logs');
-
-  // 9. autopilot start (cleanly refuses missing label for observe mode, and exercises flags safely)
-  const startNoLabel = await fx.cli(['autopilot', 'start', '--mode', 'observe'], { extraEnv: ghEnv });
-  assert.equal(startNoLabel.code, 1);
-  assert.match(startNoLabel.stderr, /label/i);
-  const startFullEngine = await fx.cli(['autopilot', 'start', '--engine', 'full'], { extraEnv: ghEnv });
-  assert.equal(startFullEngine.code, 2);
-  const startBadIssues = await fx.cli(['autopilot', 'start', '--issues', 'abc'], { extraEnv: ghEnv });
-  assert.equal(startBadIssues.code, 2);
-  markExecuted('autopilot.start');
-
-  // 9b. autopilot suite (direct queue-backed suite without workflow dependencies)
-  const suiteMissingCmd = await fx.cli(['autopilot', 'suite']);
-  assert.equal(suiteMissingCmd.code, 2);
-  await configureCheckCapacity({
-    env: { PDD_SUITE_QUEUE: join(fx.home, '.local', 'state', 'pdd-suite-queue') },
-    checks: 1,
-    runs: 2,
-    resources: {
-      memory: { available: 16 * 1024 ** 3 },
-      load: 0,
-      check: { cpuIds: [0, 1, 2, 3], platform: 'other', battery: false, virtualized: true, taskset: null },
-    },
-  });
-  const suitePass = await fx.cli(['autopilot', 'suite', '--command', "node -e 'console.log(\"autopilot-suite-ok\")'", '--timeout', '1']);
-  assert.equal(suitePass.code, 0, suitePass.stderr);
-  assert.match(suitePass.stdout, /autopilot-suite-ok|passed|completed|finished/i);
-  markExecuted('autopilot.suite');
-
-  // 10. autopilot stop (safe with launchctl/systemctl shims)
-  const stopRes = await fx.cli(['autopilot', 'stop']);
-  assert.equal(stopRes.code, 0, stopRes.stderr);
-  assert.match(stopRes.stdout, /Autopilot stopped/);
-  markExecuted('autopilot.stop');
-
-  // 11-12. autopilot add & release (with safe fake gh shim)
-  const addIssue = await fx.cli(['autopilot', 'add', '42'], { extraEnv: ghEnv });
-  assert.equal(addIssue.code, 0, `autopilot add failed: ${addIssue.stderr}\n${addIssue.stdout}`);
-  assert.match(addIssue.stdout, /Marked 1 issue\(s\) with pdd:autopilot/);
-  markExecuted('autopilot.add');
-
-  const releaseIssue = await fx.cli(['autopilot', 'release', '42'], { extraEnv: ghEnv });
-  assert.notEqual(releaseIssue.code, 2, releaseIssue.stderr);
-  assert.doesNotMatch(releaseIssue.stderr, /ReferenceError|TypeError|SyntaxError/);
-  markExecuted('autopilot.release');
-
-  // 13. autopilot intake [--json] (100% local)
-  const intakeText = await fx.cli(['autopilot', 'intake']);
-  assert.equal(intakeText.code, 0, intakeText.stderr);
-  assert.match(intakeText.stdout, /Intake:/);
-  const intakeJson = await fx.cli(['autopilot', 'intake', '--json']);
-  assert.equal(intakeJson.code, 0, intakeJson.stderr);
-  assert.equal(JSON.parse(intakeJson.stdout).intake, 'off');
-  markExecuted('autopilot.intake');
-
-  // 14. autopilot report (list + send missing fingerprint)
-  const reportList = await fx.cli(['autopilot', 'report']);
-  assert.equal(reportList.code, 0, reportList.stderr);
-  assert.match(reportList.stdout, /No local Autopilot report drafts/);
-  const reportSend = await fx.cli(['autopilot', 'report', 'send', 'deadbeef']);
-  assert.notEqual(reportSend.code, 0);
-  assert.notEqual(reportSend.code, 2, reportSend.stderr);
-  markExecuted('autopilot.report');
-
-  // 15. autopilot regressions (--json and --file)
-  const regFile = join(fx.dir, 'regressions-report.md');
-  const regRes = await fx.cli(['autopilot', 'regressions', '--json', '--file', regFile], { extraEnv: ghEnv });
-  assert.notEqual(regRes.code, 2, regRes.stderr);
-  assert.doesNotMatch(regRes.stderr, /ReferenceError|TypeError|SyntaxError/);
-  markExecuted('autopilot.regressions');
-
-  // 15b. autopilot investigate (--json read-only)
-  const invRes = await fx.cli(['autopilot', 'investigate', '--json'], { extraEnv: ghEnv });
-  assert.equal(invRes.code, 0, invRes.stderr);
-  assert.doesNotMatch(invRes.stderr, /ReferenceError|TypeError|SyntaxError/);
-  assert.equal(JSON.parse(invRes.stdout).schema, 'pdd.autopilot.investigator.v1');
-  markExecuted('autopilot.investigate');
-
-  // 16. autopilot alerts (set webhook -> verify secret redacted & 0600 -> clear -> test)
-  const fakeWebhook = 'https://discord.com/api/webhooks/123456789012345678/e2e_secret_token_value';
-  const alertSet = await fx.cli(['autopilot', 'alerts', 'set', '--destination', 'autopilot'], {
-    stdin: `${fakeWebhook}\n`,
-  });
-  assert.equal(alertSet.code, 0, alertSet.stderr);
-  assert.doesNotMatch(`${alertSet.stdout}\n${alertSet.stderr}`, /e2e_secret_token_value/);
-  const savedAlertCfg = join(fx.home, '.config', 'pdd', 'autopilot-alerts.json');
-  assert.ok(existsSync(savedAlertCfg), 'alerts config must be saved in temp HOME');
-  assert.equal(statSync(savedAlertCfg).mode & 0o077, 0, 'alerts config must be owner-only (0600)');
-
-  const botStdinSet = await fx.cli(
-    ['autopilot', 'alerts', 'set', '--discord-channel', '123456789012345678', '--destination', 'infrastructure'],
-    { stdin: 'e2e_synthetic_discord_bot_token_12345\n' },
-  );
-  assert.equal(botStdinSet.code, 0, botStdinSet.stderr);
-  assert.doesNotMatch(`${botStdinSet.stdout}\n${botStdinSet.stderr}`, /e2e_synthetic_discord_bot_token_12345/);
-
-  // --token-command performs live Discord API verification, so offline network guard fails cleanly with exit 1
-  const botCmdOffline = await fx.cli([
-    'autopilot', 'alerts', 'set',
-    '--discord-channel', '123456789012345678',
-    '--token-command', 'echo e2e_synthetic_discord_bot_token_12345',
-    '--destination', 'infrastructure',
-  ]);
-  assert.equal(botCmdOffline.code, 1, botCmdOffline.stderr);
-  assert.match(`${botCmdOffline.stdout}\n${botCmdOffline.stderr}`, /Discord bot check failed/);
-
-  const alertClear = await fx.cli(['autopilot', 'alerts', 'clear', '--destination', 'autopilot']);
-  assert.equal(alertClear.code, 0, alertClear.stderr);
-  assert.equal(existsSync(savedAlertCfg), false);
-
-  const alertTestNoDest = await fx.cli(['autopilot', 'alerts', 'test', '--destination', 'autopilot']);
-  assert.notEqual(alertTestNoDest.code, 0);
-  assert.notEqual(alertTestNoDest.code, 2, alertTestNoDest.stderr);
-  markExecuted('autopilot.alerts');
-
-  // 17. autopilot alert (records local incident in temp HOME when no webhook configured)
-  const sendAlert = await fx.cli(
-    ['autopilot', 'alert', '--issue', '42', '--kind', 'stuck', '--input', '-'],
-    {
-      stdin: JSON.stringify({ cause: 'Fixture blocked', tried: 'Local check', need: 'Human review' }),
-      extraEnv: ghEnv,
-    },
-  );
-  assert.equal(sendAlert.code, 0, `autopilot alert failed: ${sendAlert.stderr}\n${sendAlert.stdout}`);
-  const updateAlert = await fx.cli(
-    ['autopilot', 'alert', '--issue', '42', '--kind', 'stuck', '--update', '--input', '-'],
-    {
-      stdin: JSON.stringify({ cause: 'Fixture still blocked', tried: 'Retried locally', need: 'Human review' }),
-      extraEnv: ghEnv,
-    },
-  );
-  assert.equal(updateAlert.code, 0, `autopilot alert --update failed: ${updateAlert.stderr}\n${updateAlert.stdout}`);
-  markExecuted('autopilot.alert');
-
-  const checkBaseRes = await fx.cli(['autopilot', 'check-base', '999', '55'], { extraEnv: ghEnv });
-  assert.equal(checkBaseRes.code, 1);
-  assert.doesNotMatch(checkBaseRes.stderr, /ReferenceError|TypeError|SyntaxError/);
-  markExecuted('autopilot.check-base');
-
-  // 18-20. autopilot eject / tick / cluster (Autopilot vNext side-by-side commands)
+  // 1. autopilot eject (copies bundled playbook locally and refuses overwrite without --force)
   const ejectRes = await fx.cli(['autopilot', 'eject', 'WORKFLOW.md', '--json']);
   assert.equal(ejectRes.code, 0, ejectRes.stderr);
   assert.equal(JSON.parse(ejectRes.stdout).subcommand, 'eject');
@@ -1799,65 +1600,55 @@ test('all 19 autopilot commands execute end-to-end safely in isolated temp HOME 
   assert.equal(ejectDup.code, 2);
   markExecuted('autopilot.eject');
 
+  // 2. autopilot status (text and --json)
+  const apStatus = await fx.cli(['autopilot', 'status']);
+  assert.equal(apStatus.code, 0, apStatus.stderr);
+  assert.match(apStatus.stdout, /Autopilot/);
+  const apStatusJson = await fx.cli(['autopilot', 'status', '--json']);
+  assert.equal(apStatusJson.code, 0, apStatusJson.stderr);
+  const parsedStatus = JSON.parse(apStatusJson.stdout);
+  assert.equal(parsedStatus.subcommand, 'status');
+  assert.equal(parsedStatus.effectiveMode, 'observe');
+  markExecuted('autopilot.status');
+
+  // 3. autopilot start (starts in observe mode, refuses --mode auto when trusted WORKFLOW.md is observe)
+  const startObserve = await fx.cli(['autopilot', 'start', '--mode', 'observe', '--json'], { extraEnv: ghEnv });
+  assert.equal(startObserve.code, 0, startObserve.stderr);
+  assert.equal(JSON.parse(startObserve.stdout).subcommand, 'start');
+  const startAutoRefused = await fx.cli(['autopilot', 'start', '--mode', 'auto', '--json'], { extraEnv: ghEnv });
+  assert.equal(startAutoRefused.code, 2);
+  const startBadMode = await fx.cli(['autopilot', 'start', '--mode', 'invalid'], { extraEnv: ghEnv });
+  assert.equal(startBadMode.code, 2);
+  markExecuted('autopilot.start');
+
+  // 4. autopilot stop (records stopped runner state and supports --clear-breaker)
+  const stopRes = await fx.cli(['autopilot', 'stop', '--clear-breaker', '--json']);
+  assert.equal(stopRes.code, 0, stopRes.stderr);
+  const parsedStop = JSON.parse(stopRes.stdout);
+  assert.equal(parsedStop.subcommand, 'stop');
+  assert.equal(parsedStop.running, false);
+  markExecuted('autopilot.stop');
+
+  // 5. autopilot investigate (--json read-only)
+  const invRes = await fx.cli(['autopilot', 'investigate', '--json'], { extraEnv: ghEnv });
+  assert.equal(invRes.code, 0, invRes.stderr);
+  assert.doesNotMatch(invRes.stderr, /ReferenceError|TypeError|SyntaxError/);
+  assert.equal(JSON.parse(invRes.stdout).subcommand, 'investigate');
+  markExecuted('autopilot.investigate');
+
+  // 6. autopilot tick (validates flags and runs --dry-run safely)
   const tickBadMode = await fx.cli(['autopilot', 'tick', '--mode', 'invalid', '--json']);
   assert.equal(tickBadMode.code, 2);
   const tickDry = await fx.cli(['autopilot', 'tick', '--dry-run', '--json'], { extraEnv: ghEnv });
   assert.doesNotMatch(tickDry.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('autopilot.tick');
 
+  // 7. autopilot cluster (validates bounds and runs read-only safely)
   const clusterBadLimit = await fx.cli(['autopilot', 'cluster', '--limit', '999']);
   assert.equal(clusterBadLimit.code, 2);
   const clusterDry = await fx.cli(['autopilot', 'cluster', '--limit', '5', '--json'], { extraEnv: ghEnv });
   assert.doesNotMatch(clusterDry.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('autopilot.cluster');
-});
-
-test('all 6 metrics commands and major flags work end-to-end offline', async () => {
-  const fx = makeIsolatedFixture('metrics');
-
-  // metrics on & off (--json and --repo)
-  const offRes = await fx.cli(['metrics', 'off', '--repo', 'example/cli-fixture', '--json']);
-  assert.equal(offRes.code, 0, offRes.stderr);
-  assert.equal(JSON.parse(offRes.stdout).enabled, false);
-  markExecuted('metrics.off');
-
-  const onRes = await fx.cli(['metrics', 'on', '--repo', 'example/cli-fixture', '--json']);
-  assert.equal(onRes.code, 0, onRes.stderr);
-  assert.equal(JSON.parse(onRes.stdout).enabled, true);
-  markExecuted('metrics.on');
-
-  // overview, stages, skills, full: text, --json, --date, --timezone, --html --file
-  const views = [
-    { id: 'metrics', args: [], supportsRepos: true },
-    { id: 'metrics.stages', args: ['stages'], supportsRepos: false },
-    { id: 'metrics.skills', args: ['skills'], supportsRepos: false },
-    { id: 'metrics.full', args: ['full'], supportsRepos: true },
-  ];
-  for (const view of views) {
-    const textRes = await fx.cli(['metrics', ...view.args]);
-    assert.equal(textRes.code, 0, `${view.id} text: ${textRes.stderr}`);
-    assert.ok(textRes.stdout.trim().length > 0);
-
-    const jsonArgs = [
-      'metrics', ...view.args,
-      ...(view.supportsRepos ? ['--repos'] : []),
-      '--repo', 'example/cli-fixture',
-      '--date', '2026-11-18',
-      '--timezone', 'UTC',
-      '--json',
-    ];
-    const jsonRes = await fx.cli(jsonArgs);
-    assert.equal(jsonRes.code, 0, `${view.id} json: ${jsonRes.stderr}`);
-    const data = JSON.parse(jsonRes.stdout);
-    assert.ok(data && typeof data === 'object');
-
-    const htmlPath = join(fx.dir, `${view.id}.html`);
-    const htmlRes = await fx.cli(['metrics', ...view.args, '--html', '--file', htmlPath]);
-    assert.equal(htmlRes.code, 0, `${view.id} html: ${htmlRes.stderr}`);
-    assert.ok(existsSync(htmlPath), `${view.id} must write HTML report`);
-    assert.match(readFileSync(htmlPath, 'utf8'), /<!doctype html>|<html/i);
-    markExecuted(view.id);
-  }
 });
 
 test('removed commands, quiet aliases, and invalid flag/operand errors return exit code 2 cleanly', async () => {
@@ -1889,13 +1680,6 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['workflow', 'list'], match: /pdd workflow was removed[\s\S]*\/pdd[\s\S]*pdd prove[\s\S]*pdd autopilot/ },
     // Cross-flag semantic validation (exit 2)
     { args: ['test', '--target', 'code', '--timeout', '5'], match: /accepts only --json/ },
-    { args: ['metrics', '--json', '--html'], match: /either --json or --html/ },
-    { args: ['metrics', '--file', 'out.html'], match: /requires "--html"/ },
-    { args: ['autopilot', 'logs', '--follow', '--json'], match: /cannot be combined with --follow/ },
-    { args: ['autopilot', 'logs', '--follow'], match: /Select an issue to follow/ },
-    { args: ['autopilot', 'logs', 'not-an-issue'], match: /valid issue number/ },
-    { args: ['autopilot', 'alert', '--issue', '42', '--kind', 'stuck'], match: /--input -/ },
-    { args: ['autopilot', 'alerts', 'clear', '--discord-channel', '123456789012345678'], match: /only with pdd autopilot alerts set/ },
     { args: ['lint', '--local', '--remote'], match: /either --local or --remote/ },
     { args: ['accounts', 'share', 'e2e-primary', '--all', '--with', 'alice'], match: /either LABEL or --all/ },
     { args: ['accounts', 'add', '--provider', 'claude', '--device-auth'], match: /only supported for Codex/ },

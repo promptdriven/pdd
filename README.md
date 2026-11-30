@@ -13,7 +13,7 @@ flowchart LR
   A --> K["Build & Prove<br/>code · pdd prove"]
 ```
 
-PDD is the `pdd` command and one `/pdd` skill (`$pdd` in Codex, `/pdd` in Claude Code) with on-demand references for your coding agent. In interactive workflows, you approve changed prompts in chat or GitHub PR review and authorize pull requests. An explicit Autopilot auto setup and start can delegate ordinary gates; required human reviews still need a person.
+PDD is the `pdd` command and one `/pdd` skill (`$pdd` in Codex, `/pdd` in Claude Code) with on-demand references for your coding agent. In interactive workflows, you approve changed prompts in chat or GitHub PR review and authorize pull requests. An explicit `mode: auto` setting in trusted `WORKFLOW.md` on the base branch can delegate ordinary Autopilot gates and merges; edits to `protected_paths` and required human reviews still need a person.
 
 ## Install
 
@@ -165,7 +165,7 @@ pdd prove --base origin/main
 | `pdd update [FILE...] [--branch] [--check]` | Inspect changed code vs owning prompts offline. |
 | `pdd upgrade [--main]` | Update global `@promptdriven/pdd` and run `pdd setup --upgrade` (`--main` tracks pinned `main`). |
 | `pdd product status\|next\|start` | Track multi-part product plans and prepare scoped `/pdd` run handoffs. |
-| `pdd autopilot doctor\|start\|status\|logs` | Preflight, start, inspect, and follow headless Autopilot workers. |
+| `pdd autopilot start\|stop\|status\|tick\|cluster\|eject\|investigate` | Run, schedule, inspect, plan, customize, and investigate headless Autopilot runs. |
 | `pdd accounts` | Manage enrolled and shared Codex/Claude logins in PDD Cloud and optional shell auto-switch. |
 | `pdd help prompting` | Show the quick PDD authoring workflow and local guide paths. |
 
@@ -189,7 +189,9 @@ The `/pdd` skill and all other commands (`pdd setup`, `pdd init`, `pdd status`, 
 
 ## Autopilot on your own repository
 
-Autopilot runs headless background workers on GitHub issues you mark with an opt-in label. For each issue, it opens one pull request, runs a fresh Blind Read-Only Reviewer, runs your full test suite, and verifies the mechanical evidence contract (`pdd prove` + merge-base `verify.paths`). In `auto` mode, Autopilot merges the PR when CI, blind review, full tests, and the evidence contract pass; repositories with merge-base `verify.paths` (or `autopilot.strictEvidenceContract: true`) require clean commit-bound `Proved` receipts, while repositories without `verify.paths` run path receipts in compatibility advisory mode (emitting `Not proved` with zero forged `proved` receipts). Protected paths (`pdd.json`, `package.json`, `.github/workflows/**`, `CODEOWNERS`, gate scripts) always hold for manual human review and merge on GitHub. In `observe` mode, Autopilot runs the same checks and posts `"would merge"` for a person to merge. Required branch reviews and checks still apply.
+Autopilot runs bounded, playbook-driven stages on GitHub issues using a `WORKFLOW.md` configuration and playbooks loaded strictly from your trusted base ref (`origin/<base>`). Bundled playbooks (`src/autopilot/playbooks/`) work out of the box and can be customized locally with `pdd autopilot eject`. For each unblocked issue, Autopilot triages in read-only mode, solves in an isolated Git worktree (`pdd/issue-<N>`), runs deterministic verification (`pdd lint --diff`, repo tests, and `pdd prove`), runs clean-context adversarial break-testing (`BREAK-IT.md`) and blind read-only review (`REVIEW.md`) on the exact committed `HEAD` SHA, opens one pull request, and updates a single `## PDD Autopilot Workpad` comment in place.
+
+In `observe` mode (the default), Autopilot completes verification, break-testing, and review, opens the PR, and holds for a person to merge. In `auto` mode (enabled by committing `mode: auto` to `WORKFLOW.md` on the base branch), Autopilot requires a cross-family blind reviewer and enqueues or merges the PR on the exact verified `HEAD` SHA once CI passes. Edits to `protected_paths` (always including `WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `.github/workflows/**`, `CODEOWNERS`, and build manifests) and required GitHub branch reviews always hold for a person. A post-merge circuit breaker monitors base CI regressions, reverts, and reopened issues, tripping back to `observe` mode until you investigate and clear it.
 
 Use a repository you own or can write to (fork first if needed), with **Node.js 22.20.0 or newer**.
 
@@ -205,33 +207,34 @@ Use a repository you own or can write to (fork first if needed), with **Node.js 
    pdd --version
    ```
 
-2. Install and sign in to one coding agent (for Codex: `npm install -g @openai/codex && codex login && codex login status`; for Claude Code: `npm install -g @anthropic-ai/claude-code && claude auth login && claude auth status --json`).
-3. Initialize your repository and pick a mode (`observe` recommended first):
+2. Install and sign in to at least one coding agent (for Codex: `npm install -g @openai/codex && codex login && codex login status`; for Claude Code: `npm install -g @anthropic-ai/claude-code && claude auth login && claude auth status --json`; Antigravity CLI `agy` and Gemini CLI are also supported). For `auto` mode, sign in to two providers from different model families so `REVIEW.md` runs cross-family.
+3. Initialize your repository and optionally eject `WORKFLOW.md` (or any individual playbook) to customize settings such as `base`, `label`, `providers`, `trusted_users`, `protected_paths`, or `mode`:
 
    ```sh
    cd your-repo
    pdd init
-   pdd autopilot observe   # or: pdd autopilot auto
+   pdd autopilot eject WORKFLOW.md
    ```
 
-   An empty `trust: []` trusts the repo owner and write-access collaborators; add explicit logins with `pdd autopilot trust NAME...`.
-4. Commit and push your repo setup (`git add pdd.json AGENTS.md && git commit -m "Set up PDD" && git push`). If you cannot push directly to the default branch, `pdd autopilot observe|auto` updates `pdd.json` via GitHub API or opens a PR.
-5. Run read-only preflight checks:
+   Commit and push `WORKFLOW.md` (and any `.pdd/autopilot/*.md` overrides) to your base branch (`origin/<base>`). An empty `trusted_users: []` trusts the repo owner and write-access collaborators.
+4. Plan backlog dependencies and preview or run a bounded tick:
 
    ```sh
-   pdd autopilot doctor
+   pdd autopilot cluster
+   pdd autopilot tick --issue 12 --dry-run
+   pdd autopilot tick --issue 12
    ```
 
-6. Opt in issues and start the 10-minute timer:
+5. Start the runner, inspect state, or investigate post-merge incidents:
 
    ```sh
-   pdd autopilot add 12 15
-   pdd autopilot start --label pdd:autopilot
-   pdd autopilot status
-   pdd autopilot logs 12 -f
+   pdd autopilot start --mode observe   # or: pdd autopilot start --mode auto (requires mode: auto in WORKFLOW.md)
+   pdd autopilot status --json
+   pdd autopilot investigate
+   pdd autopilot stop
    ```
 
-   When Autopilot needs a human decision, it comments one question and adds `pdd:needs-decision` (reply, then remove the label). Stop the timer with `pdd autopilot stop`. On Linux, `loginctl enable-linger` keeps user timers active after logout; on macOS, `caffeinate -i` keeps the machine awake.
+   Issues with the `pdd:autopilot` label (configurable via `label:` in `WORKFLOW.md`) get queue priority, and issues with open GitHub `blocked-by` parents wait until unblocked. When Autopilot needs a human decision, it records the question in its `## PDD Autopilot Workpad` comment and pauses that issue until a trusted person replies. If the post-merge circuit breaker trips, run `pdd autopilot investigate`, resolve the regression, and clear it with `pdd autopilot stop --clear-breaker`.
 
 See the [CLI reference](docs/cli.md#autopilot-on-this-machine) for all options and safeguards.
 
@@ -254,7 +257,7 @@ See the [CLI reference](docs/cli.md#autopilot-on-this-machine) for all options a
 | `This Try session is busy.` | Wait for the current Prompt Interpreter command to finish. |
 | `The runtime is busy` (exit 5) or `Too many Try links are open.` | Wait a few minutes or close unused sessions with `pdd --stop STORY`. |
 | `This Try has ended` | Session hit its call limit or 24-hour TTL; run `pdd STORY --new`. |
-| `Autopilot did not start: it works only on the issues that you mark with an opt-in label.` | Run `pdd autopilot add N`, then `pdd autopilot start --label pdd:autopilot`. |
+| `Refusing --mode auto: trusted … sets mode: observe` or active circuit breaker | Commit `mode: auto` to `WORKFLOW.md` on your base branch, or run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker` after resolving a post-merge regression. |
 | `pdd --version` does not print `0.1.56` | Another `pdd` comes first on PATH. Run `"$(npm prefix -g)/bin/pdd" --version` for the exact fix line. |
 
 The [usage guide](docs/USAGE.md#13-troubleshooting) has more.

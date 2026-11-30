@@ -19,8 +19,8 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { runPdd } from '../src/pdd-cli.mjs';
-import { parseAgentAuthStatus, runStepAgentProcess } from '../src/agent-adapters.mjs';
-import { cleanupAgentJob, jobEnvironment } from '../src/agent-job.mjs';
+import { parseAgentAuthStatus } from '../src/shared/agent-process.mjs';
+import { runStepAgentProcess } from '../src/accounts/step-runner.mjs';
 import { parseCodexUsageWindows } from '../src/codex-limits.mjs';
 import {
   CloudAccountsError,
@@ -59,9 +59,6 @@ import {
 } from '../src/login-pool.mjs';
 import { parse as parseToml } from '../src/shared/toml/parse.js';
 import { redactSecrets } from '../src/secret-redaction.mjs';
-import { coreWorld } from './helpers/core-world.mjs';
-import { tickAutopilot, runAutopilotLauncher } from '../src/autopilot-launcher.mjs';
-import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 function makeJwt(payload) {
@@ -1026,7 +1023,7 @@ test('3252 T5: runStepAgentProcess enforces Stick-Until-100%, burst-429 same-acc
   assert.equal(cooledC.state, 'cooling');
   assert.equal(cooledC.cooling_until, '2026-11-16T06:00:00Z');
 
-  // 5. Shared Claude step isolation: passes CLAUDE_CODE_OAUTH_TOKEN + ANTHROPIC_BASE_URL through jobEnvironment!
+  // 5. Shared Claude step isolation: passes CLAUDE_CODE_OAUTH_TOKEN + ANTHROPIC_BASE_URL and strips CLAUDECODE!
   assert.equal((await invokeCli(['accounts', 'list'], sb)).exit, 0);
   const claudeStep = await runStepAgentProcess({
     agent: 'claude',
@@ -1034,11 +1031,9 @@ test('3252 T5: runStepAgentProcess enforces Stick-Until-100%, burst-429 same-acc
     cwd: sb.cwd,
     env: { ...sb.env, CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli' },
     run: async (_cmd, _args, opts) => {
-      const sanitized = jobEnvironment(opts.env);
-      assert.equal(sanitized.CLAUDE_CODE_OAUTH_TOKEN, 'pddg_cl-shared-step_shortlived9999');
-      assert.match(sanitized.ANTHROPIC_BASE_URL, new RegExp(`^${cloud.serverUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/v1/accounts/claude-gateway/lse_`));
-      assert.equal(sanitized.CLAUDECODE, undefined);
-      assert.equal(sanitized.CLAUDE_CODE_ENTRYPOINT, undefined);
+      assert.equal(opts.env.CLAUDE_CODE_OAUTH_TOKEN, 'pddg_cl-shared-step_shortlived9999');
+      assert.match(opts.env.ANTHROPIC_BASE_URL, new RegExp(`^${cloud.serverUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/v1/accounts/claude-gateway/lse_`));
+      assert.equal(opts.env.CLAUDECODE, undefined);
       return { code: 0, stdout: 'claude ok\n', stderr: '' };
     },
   });
@@ -1055,143 +1050,7 @@ test('3252 T5: runStepAgentProcess enforces Stick-Until-100%, burst-429 same-acc
   assert.equal(windows98.weekly_used_percent, 98);
 });
 
-test('3252 T6: Autopilot Cloud rotation switches on 100% with zero strikes, pauses with "Waiting on AI quota until <wake_at>" on all_cooling, and auto-wakes', async t => {
-  const baseMs = Date.parse('2026-11-10T12:00:00Z');
-  const wakeIso = '2026-11-10T14:00:00.000Z';
-  const cloud = await createMockCloudServer(t, {
-    nowMs: baseMs,
-    accounts: [
-      {
-        account_id: 'acc_ap_1',
-        label: 'ap-1',
-        provider: 'codex',
-        plan: 'pro',
-        owner_login: 'Serhan-Asad',
-        shared: false,
-        state: 'ready',
-        five_hour_used_percent: 90,
-        five_hour_reset_at: wakeIso,
-        weekly_used_percent: 98,
-        weekly_reset_at: '2026-11-15T00:00:00.000Z',
-        cooling_until: null,
-        created_at: '2026-11-01T00:00:00Z',
-      },
-      {
-        account_id: 'acc_ap_2',
-        label: 'ap-2',
-        provider: 'codex',
-        plan: 'pro',
-        owner_login: 'Serhan-Asad',
-        shared: false,
-        state: 'ready',
-        five_hour_used_percent: 30,
-        five_hour_reset_at: '2026-11-10T15:00:00.000Z',
-        weekly_used_percent: 50,
-        weekly_reset_at: '2026-11-14T00:00:00.000Z',
-        cooling_until: null,
-        created_at: '2026-11-02T00:00:00Z',
-      },
-    ],
-  });
-
-  const w = await coreWorld(t, { settings: { runs: 1 } });
-  cloud.state.nowMs = w.now();
-  const sb = makeTempSandbox(t, cloud.serverUrl);
-  assert.equal((await invokeCli(['accounts', 'use', 'ap-1'], sb, { now: () => w.now() })).exit, 0);
-
-  writeFileSync(join(w.cwd, 'pdd.json'), JSON.stringify({ autopilot: { mode: 'auto', trust: [], testCommand: 'npm test', runs: 1 } }));
-  w.issue(17, { labels: ['pdd:autopilot'] });
-  w.issue(18, { labels: ['pdd:autopilot'] });
-
-  const cwd = w.git(w.cwd, 'rev-parse', '--show-toplevel');
-  const stateRoot = join(w.dir, 'launcher-state');
-  mkdirSync(stateRoot, { recursive: true });
-  const stateFile = join(stateRoot, `${createHash('sha256').update(cwd).digest('hex').slice(0, 20)}.json`);
-  writeFileSync(stateFile, JSON.stringify({
-    enabled: true,
-    cwd,
-    repo: 'acme/widgets',
-    defaultBranch: 'main',
-    coordinatorId: 'coord-cloud',
-    machine: 'machine-cloud',
-    engine: 'core',
-    label: 'pdd:autopilot',
-    agent: { id: 'codex', kind: 'codex', command: 'codex' },
-    packageRoot: join(w.dir, 'pkg'),
-  }));
-
-  const alerts = [];
-  const ports = {
-    stateRoot,
-    now: () => { cloud.state.nowMs = w.now(); return w.now(); },
-    env: sb.env,
-    timer: async () => true,
-    warn: () => {},
-    sendAlert: async input => { alerts.push(input); return { exitCode: 0, message: 'sent' }; },
-    run: async (command, args, options = {}) => {
-      if (command === 'gh') return w.gh(args, options);
-      if (command !== 'git') assert.fail(`unexpected program ${command}`);
-      const r = spawnSync('git', args, { cwd: options.cwd ?? cwd, encoding: 'utf8' });
-      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
-    },
-    machineGuard: w.machineGuard,
-    corePorts: {
-      jobs: w.jobs,
-      checkBase: async () => ({ exitCode: 0, message: 'ok' }),
-    },
-  };
-
-  // 1. Tick 1 starts Issue #17 on ap-1 (at 98% weekly — Stick-Until-100%) inside a 0700 pdd-cx-* overlay!
-  const t1 = await tickAutopilot(stateFile, ports);
-  assert.match(t1.message, /1 started/);
-  const build1 = w.job(17, 'build');
-  assert.ok(build1);
-  assert.match(basename(build1.env.CODEX_HOME), /^pdd-cx-/);
-  assert.equal(statSync(build1.env.CODEX_HOME).mode & 0o777, 0o700);
-  const build1Overlay = build1.env.CODEX_HOME;
-
-  // 2. Build 1 hits 100% quota (`usage_limit_reached`) -> rotates in-place to ap-2 with 0 strikes and cleans up build1's overlay!
-  writeFileSync(build1.log, `Error 429: usage_limit_reached (resets at ${wakeIso})\n`);
-  w.finish(17, 'build', { code: 1 });
-  for (const dir of build1.cleanupDirs ?? []) rmSync(dir, { recursive: true, force: true });
-
-  const t2 = await tickAutopilot(stateFile, ports);
-  assert.equal(existsSync(build1Overlay), false);
-  const savedJobAfterRotate = JSON.parse(readFileSync(join(stateFile.replace(/\.json$/, '-core'), 'jobs', '17.json'), 'utf8'));
-  assert.equal(savedJobAfterRotate.agent.loginId, 'acc_ap_2', `expected rotation to acc_ap_2, got ${savedJobAfterRotate.agent?.loginId} (${t2.message})`);
-  assert.ok(!w.labels(17).includes('pdd:stuck'), 'zero strikes on quota failover');
-
-  // Finish Issue #17 build, review, and suite -> merges cleanly!
-  const { pr } = w.build(17);
-  await tickAutopilot(stateFile, ports);
-  w.review(17, 'PASS');
-  w.suite(17, 0);
-  await tickAutopilot(stateFile, ports);
-  assert.deepEqual(w.github.merges, [pr.number]);
-
-  // 3. Now ap-2 also hits 100% on Issue #18 -> all accounts cooling -> "Waiting on AI quota until <wakeIso>"!
-  await tickAutopilot(stateFile, ports); // claims #18 on ap-2
-  const build18 = w.job(18, 'build');
-  assert.ok(build18);
-  cloud.state.accounts[1].five_hour_reset_at = '2026-11-10T15:00:00.000Z';
-  writeFileSync(build18.log, 'Error 429: usage_limit_reached (resets at 2026-11-10T15:00:00.000Z)\n');
-  w.finish(18, 'build', { code: 1 });
-
-  const allCoolingTick = await tickAutopilot(stateFile, ports);
-  assert.match(allCoolingTick.message, /Waiting on AI quota until 2026-11-10T14:00:00\.000Z/);
-  assert.equal(alerts.length, 1, 'one deduplicated usage-limit alert sent');
-
-  const statusWhileCooling = await runAutopilotLauncher({ command: 'status', cwd, packageRoot: join(w.dir, 'pkg'), env: sb.env }, ports);
-  assert.match(statusWhileCooling.message, /Waiting on AI quota until 2026-11-10T14:00:00\.000Z/);
-
-  // 4. Advance clock past wakeIso (2h + 1m) -> ap-1 auto-wakes and Autopilot claims Issue #18 automatically!
-  w.advance(121 * 60 * 1000);
-  const wokeTick = await tickAutopilot(stateFile, ports);
-  assert.match(wokeTick.message, /1 started/);
-  assert.ok(w.job(18, 'build'), 'Autopilot auto-woke at wake_at and resumed Issue #18');
-});
-
-test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolation, alias safety, and burst rotation invariants', async t => {
+test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolation, and alias safety invariants', async t => {
   const cloud = await createMockCloudServer(t, {
     accounts: [
       {
@@ -1238,7 +1097,7 @@ test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolatio
   assert.doesNotMatch(scrubbed, /eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9/);
   assert.equal(scrubbed, 'grant=[redacted] refresh=[redacted] jwt=[redacted]');
 
-  // 2. Overlay mkdtempSync + 0700 + signal/exit sweep + cleanupAgentJob when !alive && !processManifest(saved)
+  // 2. Overlay mkdtempSync + 0700 + signal/exit sweep
   const sigintBefore = process.listenerCount('SIGINT');
   const sigtermBefore = process.listenerCount('SIGTERM');
   const ov = createCodexStepOverlay(
@@ -1251,14 +1110,6 @@ test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolatio
   assert.equal(existsSync(ov.overlayDir), false, 'sweepActiveCodexOverlays wipes active overlay');
   assert.equal(process.listenerCount('SIGINT'), sigintBefore, 'signal listeners restored to exact baseline');
   assert.equal(process.listenerCount('SIGTERM'), sigtermBefore, 'SIGTERM listeners restored to exact baseline');
-
-  const deadJobOverlay = mkdtempSync(join(sb.root, 'pdd-cx-'));
-  chmodSync(deadJobOverlay, 0o700);
-  writeFileSync(join(deadJobOverlay, 'auth.json'), '{"tokens":{"access_token":"x"}}', { mode: 0o600 });
-  const deadSpec = join(sb.root, 'dead-job.spec.json');
-  writeFileSync(deadSpec, JSON.stringify({ command: 'codex', args: [], cwd: sb.cwd, cleanupDirs: [deadJobOverlay] }));
-  await cleanupAgentJob({ pid: 999991, token: deadSpec }, { alive: () => false, list: () => [] });
-  assert.equal(existsSync(deadJobOverlay), false, 'cleanupAgentJob removes pdd-cx-* even when !alive && !processManifest(saved)');
 
   // 3 & 6. Strip ambient CLAUDE_CODE_OAUTH_TOKEN & managed /v1/accounts/claude-gateway ANTHROPIC_BASE_URL
   const dirtyAmbient = {
@@ -1352,82 +1203,13 @@ test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolatio
   assert.equal((await invokeCli(['accounts', 'auto', 'on'], sb)).exit, 0);
   for (const sh of ['/bin/bash', '/bin/zsh']) {
     if (existsSync(sh)) {
-      const parseCheck = spawnSync(sh, ['-c', `source ${JSON.stringify(aliasZsh)}`], { encoding: 'utf8' });
+      const parseCheck = spawnSync(sh, ['-c', 'source ./.zshrc'], { cwd: sb.home, encoding: 'utf8' });
       assert.equal(parseCheck.status, 0, `${sh} sourced profile with prior aliases cleanly: ${parseCheck.stderr}`);
     }
   }
-
-  // 11 & 12. Autopilot keepEnv preserves PDD_STATE_DIR/PDD_CLOUD_URL/PDD_ACCOUNTS_URL/XDG_STATE_HOME, and burst 429 retry counts rotation when /lease switches accounts!
-  const w = await coreWorld(t, { settings: { runs: 1 } });
-  cloud.state.nowMs = w.now();
-  assert.equal((await invokeCli(['accounts', 'use', 'r1-1'], sb, { now: () => w.now() })).exit, 0);
-  writeFileSync(join(w.cwd, 'pdd.json'), JSON.stringify({ autopilot: { mode: 'auto', trust: [], testCommand: 'npm test', runs: 1 } }));
-  w.issue(31, { labels: ['pdd:autopilot'] });
-  const cwd = w.git(w.cwd, 'rev-parse', '--show-toplevel');
-  const stateRoot = join(w.dir, 'launcher-state-r1');
-  mkdirSync(stateRoot, { recursive: true });
-  const launcherEnv = {
-    ...sb.env,
-    XDG_STATE_HOME: join(sb.root, 'xdg-state'),
-    PDD_ACCOUNTS_URL: cloud.serverUrl,
-    PDD_TOKEN: cloud.state.bearerToken,
-  };
-  const basePorts = {
-    stateRoot,
-    now: () => { cloud.state.nowMs = w.now(); return w.now(); },
-    env: launcherEnv,
-    timer: async () => true,
-    warn: () => {},
-    sendAlert: async () => ({ exitCode: 0, message: 'sent' }),
-    doctor: async () => ({ exitCode: 0, ok: true, message: 'ok', warnings: [] }),
-    run: async (command, args, options = {}) => {
-      if (command === 'codex' && args[0] === 'login') return { code: 0, stdout: 'Logged in using ChatGPT\n', stderr: '' };
-      if (command === 'codex' && args[0] === '--help') return { code: 0, stdout: '--sandbox\n', stderr: '' };
-      if (command === 'gh') return w.gh(args, options);
-      if (command !== 'git') assert.fail(`unexpected program ${command}`);
-      const r = spawnSync('git', args, { cwd: options.cwd ?? cwd, encoding: 'utf8' });
-      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
-    },
-    machineGuard: w.machineGuard,
-    corePorts: {
-      jobs: w.jobs,
-      burstRetryMs: 1,
-      checkBase: async () => ({ exitCode: 0, message: 'ok' }),
-    },
-  };
-  const startedRes = await runAutopilotLauncher({
-    command: 'start',
-    cwd,
-    packageRoot: process.cwd(),
-    label: 'pdd:autopilot',
-    mode: 'auto',
-    agent: 'codex',
-    env: launcherEnv,
-  }, basePorts);
-  assert.equal(startedRes.exitCode, 0, startedRes.message);
-  const stateFile = join(stateRoot, `${createHash('sha256').update(cwd).digest('hex').slice(0, 20)}.json`);
-  const savedLauncherState = JSON.parse(readFileSync(stateFile, 'utf8'));
-  assert.equal(savedLauncherState.environment.PDD_STATE_DIR, sb.stateDir);
-  assert.equal(savedLauncherState.environment.XDG_STATE_HOME, launcherEnv.XDG_STATE_HOME);
-  assert.equal(savedLauncherState.environment.PDD_ACCOUNTS_URL, cloud.serverUrl);
-  assert.equal(savedLauncherState.environment.PDD_CLOUD_URL, cloud.serverUrl);
-  assert.equal(savedLauncherState.environment.PDD_TOKEN, undefined, 'never persist secret tokens in launcher state');
-  assert.equal(savedLauncherState.environment.GH_TOKEN, undefined, 'never persist GH_TOKEN in launcher state');
-
-  // Issue #31 started on acc_r1_1. Simulate server pausing acc_r1_1 right before burst-429 retry so /lease switches to acc_r1_2!
-  const build31 = w.job(31, 'build');
-  assert.equal(build31.loginId, 'acc_r1_1');
-  cloud.state.accounts[0].state = 'paused';
-  writeFileSync(build31.log, '429 Too Many Requests: rate limit exceeded\n');
-  w.finish(31, 'build', { code: 1 });
-  await tickAutopilot(stateFile, basePorts);
-  const job31 = JSON.parse(readFileSync(join(stateFile.replace(/\.json$/, '-core'), 'jobs', '31.json'), 'utf8'));
-  assert.equal(job31.agent.loginId, 'acc_r1_2', 'burst retry switched to acc_r1_2 when acc_r1_1 paused');
-  assert.equal(job31.poolRotations, 1, 'server-switched burst retry counted as a pool rotation');
-  assert.equal(job31.agent.burstRetried, undefined, 'fresh account retains its own burst-retry budget');
 });
 
-test('3252 T8: Round 2 single-provider Cloud enrollment preserves un-enrolled local agents, heals leave/list state, and runs --agent agy with Cloud active intake', async t => {
+test('3252 T8: Round 2 single-provider Cloud enrollment preserves un-enrolled local agents, heals leave/list state, and records all_cooling enrollment', async t => {
   const baseMs = Date.parse('2026-11-14T18:00:00Z');
   const cloud = await createMockCloudServer(t, {
     nowMs: baseMs,
@@ -1544,83 +1326,7 @@ test('3252 T8: Round 2 single-provider Cloud enrollment preserves un-enrolled lo
   );
   cxAcc.state = 'ready';
 
-  // 3. Autopilot with `--agent agy --intake active` while `codex` is enrolled in Cloud:
-  //    - Active intake card job leases Cloud `codex` inside a disposable `0700` `pdd-cx-*` overlay!
-  //    - Main `build` job runs on `agy` (NEVER hijacked onto `codex`)!
-  const w = await coreWorld(t, { settings: { runs: 1, intake: 'active' } });
-  cloud.state.nowMs = w.now();
-  writeFileSync(join(w.cwd, 'pdd.json'), JSON.stringify({ autopilot: { mode: 'auto', intake: 'active', trust: [], testCommand: 'npm test', runs: 1 } }));
-  w.issue(41, { title: 'Fix typo in help text', body: 'Change teh to the in src/help.mjs.', labels: [] });
-  const cwd = w.git(w.cwd, 'rev-parse', '--show-toplevel');
-  const stateRoot = join(w.dir, 'launcher-state-r2');
-  mkdirSync(stateRoot, { recursive: true });
-  const fakeBin = join(sb.root, 'fake-bin');
-  mkdirSync(fakeBin, { recursive: true });
-  writeFileSync(join(fakeBin, 'agy'), '#!/bin/sh\necho "agy ready"\n', { mode: 0o755 });
-  const agyEnv = { ...sb.env, PATH: `${fakeBin}:${sb.env.PATH}` };
-  const ports = {
-    stateRoot,
-    now: () => { cloud.state.nowMs = w.now(); return w.now(); },
-    env: agyEnv,
-    timer: async () => true,
-    warn: () => {},
-    sendAlert: async () => ({ exitCode: 0, message: 'sent' }),
-    run: async (command, args, options = {}) => {
-      if (command === 'agy' || command.endsWith('/agy')) return { code: 0, stdout: 'agy models\n', stderr: '' };
-      if (command === 'gh') return w.gh(args, options);
-      if (command !== 'git') assert.fail(`unexpected program ${command}`);
-      const r = spawnSync('git', args, { cwd: options.cwd ?? cwd, encoding: 'utf8' });
-      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
-    },
-    machineGuard: w.machineGuard,
-    corePorts: {
-      jobs: w.jobs,
-      burstRetryMs: 1,
-      checkBase: async () => ({ exitCode: 0, message: 'ok' }),
-    },
-  };
-
-  const agyStart = await runAutopilotLauncher({
-    command: 'start',
-    cwd,
-    packageRoot: process.cwd(),
-    mode: 'auto',
-    intake: 'active',
-    agent: 'agy',
-    env: agyEnv,
-  }, ports);
-  assert.equal(agyStart.exitCode, 0, agyStart.message);
-  const stateFile = join(stateRoot, `${createHash('sha256').update(cwd).digest('hex').slice(0, 20)}.json`);
-
-  // First tick started an intake card job for #41 using the leased Cloud `codex` account inside a `pdd-cx-*` overlay!
-  const cardJob41 = w.started.find(j => j.role === 'intake' && j.issue === 41);
-  assert.ok(cardJob41, 'active intake started card job for #41');
-  assert.equal(cardJob41.command, 'codex', 'intake card job uses enrolled Cloud codex');
-  assert.match(cardJob41.env.CODEX_HOME ?? '', /pdd-cx-/, 'intake card job runs inside disposable 0700 pdd-cx-* overlay');
-
-  // Complete card job #41 as `ready`, then tick again -> main `build` job starts on `agy`, NOT hijacked to `codex`!
-  const cardOutPath = cardJob41.args[cardJob41.args.indexOf('--output-last-message') + 1];
-  writeFileSync(cardOutPath, JSON.stringify({
-    class: 'ready',
-    reason: 'Clear one-line fix.',
-    confidence: 0.95,
-    canonical: null,
-    suggested_links: [],
-    question: null,
-    area_hint: ['src/help.mjs'],
-    model: 'gpt-test',
-  }));
-  writeFileSync(cardJob41.exit, JSON.stringify({ code: 0, signal: null, at: w.now() }));
-  w.alive.delete(cardJob41.pid);
-
-  const buildTick = await tickAutopilot(stateFile, ports);
-  assert.match(buildTick.message, /1 started/);
-  const buildJob41 = w.job(41, 'build');
-  assert.ok(buildJob41, 'main build job started for #41');
-  assert.equal(buildJob41.command, 'agy', 'main build job uses --agent agy and is NOT hijacked onto Cloud codex');
-  assert.equal(buildJob41.agentKind, 'agy');
-
-  // 4. Importing an already-exhausted (100%) Codex or Claude login when initial `/v1/accounts/lease` returns `all_cooling`
+  // 3. Importing an already-exhausted (100%) Codex or Claude login when initial `/v1/accounts/lease` returns `all_cooling`
   //    STILL records `enrolled: true`, `providers`, and `cooling.<provider>.wake_at` in `accounts-state.json`!
   const coolingCloud = await createMockCloudServer(t, { nowMs: baseMs });
   coolingCloud.state.enrollCoolingUntil = '2026-11-14T22:30:00Z';

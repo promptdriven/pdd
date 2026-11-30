@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setupSkills, syncOwnedUserSkills } from '../src/shared/skills-install.mjs';
 import { createDependencyReadPorts, readDependencySnapshot } from '../src/issue-dependencies-github.mjs';
-import { projectIssueGraph } from '../src/autopilot/graph/dag.mjs';
+import { projectIssueGraph } from '../src/core/graph/dag.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = join(ROOT, 'bin', 'pdd.mjs');

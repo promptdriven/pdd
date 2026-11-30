@@ -2,7 +2,7 @@
 
 Own `src/pdd-cli.mjs`; export `renderHelp(prefix, packageRoot)` (packageRoot defaults to this package's root) and `runPdd(argv, dependencies)`. Help, ordinary version, completion, and local inspection operate using public local files only. Focused command/family help (`pdd <command> --help`) renders only the matching manifest forms and descriptions without the root footer, wrapping command forms (preserving balanced nested brackets such as `[--diff [BASE]]` and breaking overlong `|`-delimited enums cleanly) and descriptions to at most 80 columns. pdd prints no guide text: help names the installed skill and guide files and gives a short summary ([Learn PDD](command-catalog.prompt.md#learn-pdd)); the agent loads `/pdd` and its references on demand. Parse with `parseArgv` from the required argument-parser contract before reading skills; unsupported input gets a finite stderr diagnostic/exit2 and no private fallback.
 
-Use the package-root metadata version. For the catalog's ordinary version route, print only that version followed by one newline, without the package name or any prefix. Then call [skills install](skills-install.prompt.md) `findSkills` with the same arguments as setup (plus `codexHome` when `CODEX_HOME` is set), and for each agent result whose `stale` is `'older'` or whose `staleSkills` includes an older skill print the stale line below to stderr. Then call [cached release notice](release-notice.prompt.md) `checkReleaseNotice` (or injected `releaseNotice` with `releaseNoticePorts`) and print any returned update line to stderr; on interactive non-help, non-completion, non-JSON routes (`stderr.isTTY === true` or injected `releaseNotice`, excluding `project-files`, `setup`, `init`, `status`, `lint`, `prove`, `update-sync`, and `upgrade`), emit the 24-hour cached notice on stderr after command completion without changing stdout or exit code. A failure of either check prints nothing and never changes the exit code. Preserve stdout for successful values and stderr for errors. `setup` is laptop-wide (never edits repo files, never runs `setupProject` or `ignorePddFolder`, never probes coding-agent logins, and never asks Autopilot questions): first it runs a non-blocking `gh auth token` check and prints a sign-in status/hint line; next it calls [skills install](skills-install.prompt.md) `setupSkills({packageRoot, cwd, home, claudeConfigDir, env, codexHome, skillsDir})` with `home` from `env.HOME` (else `os.homedir()`) and `CLAUDE_CONFIG_DIR`. For each agent result it prints plugin-managed skip lines (and any cleaned retired skills or cleanup error) when `pluginManaged` is true, `Updated N PDD skills in ROOT: NAMES` when it updated copies, then, when found, `PDD skills found in FOLDER`, or when `stale` is set the stale line `PDD skills in FOLDER are older than pdd VERSION. DETAILS. For copies installed by pdd in user folders, run: pdd setup. For other copies, run: npx skills add promptdriven/pdd -g -a codex -a claude-code -y` (`differ from the skills of pdd VERSION` for `'differs'`; VERSION from the package metadata; leave out ` -g` when FOLDER is `<cwd>/.agents/skills`, `<cwd>/.codex/skills` or `<cwd>/.claude/skills`). `DETAILS` names every affected skill and its installed version from `staleSkills`. Omit ` DETAILS.` when there are no details. Print `npx skills add`, never `npx skills update`. Else `Installed N PDD skills to ROOT: NAMES` when it copied any. NAMES are the skill folder names, joined by `, `, in the order of `PDD_SKILL_NAMES`. Use `skill` instead of `skills` when N is 1. An agent error prints `pdd setup: the PDD skills could not be installed in ROOT (REASON).` to stderr. Next it calls [agent MCP setup](agent-mcp-setup.prompt.md) `setupAgentMcp` with `{ yes, interactive }`. Each part runs even when the other fails; exit 1 if any part failed, else 0. Per-repository setup is `pdd init`, which calls [project setup](project-setup.prompt.md) `initProject({cwd, packageRoot})` (or injected `setupProject`) and prints `Wrote the PDD block in FILE.` or `FILE already has this PDD block. No change.` plus detected stack/test command without editing `.gitignore`. Discovery and machine-output routes never write skills; normal CLI commands sync existing marker-owned user skill folders once per CLI version, and `pdd upgrade` updates a global npm or Volta `@promptdriven/pdd` installation and its user skills via [CLI upgrade](cli-upgrade.prompt.md). pdd starts Autopilot through its launcher; `product start` creates or reuses the scoped run issue and prints a `/pdd` handoff prompt. Keep imports and injection defaults self-contained, with no private transport/backend dependency.
+Use the package-root metadata version. For the catalog's ordinary version route, print only that version followed by one newline, without the package name or any prefix. Then call [skills install](skills-install.prompt.md) `findSkills` with the same arguments as setup (plus `codexHome` when `CODEX_HOME` is set), and for each agent result whose `stale` is `'older'` or whose `staleSkills` includes an older skill print the stale line below to stderr. Then call [cached release notice](release-notice.prompt.md) `checkReleaseNotice` (or injected `releaseNotice` with `releaseNoticePorts`) and print any returned update line to stderr; on interactive non-help, non-completion, non-JSON routes (`stderr.isTTY === true` or injected `releaseNotice`, excluding `project-files`, `setup`, `init`, `status`, `lint`, `prove`, `update-sync`, and `upgrade`), emit the 24-hour cached notice on stderr after command completion without changing stdout or exit code. A failure of either check prints nothing and never changes the exit code. Preserve stdout for successful values and stderr for errors. `setup` is laptop-wide (never edits repo files, never runs `setupProject` or `ignorePddFolder`, never probes coding-agent logins, and never asks Autopilot questions): first it runs a non-blocking `gh auth token` check and prints a sign-in status/hint line; next it calls [skills install](skills-install.prompt.md) `setupSkills({packageRoot, cwd, home, claudeConfigDir, env, codexHome, skillsDir})` with `home` from `env.HOME` (else `os.homedir()`) and `CLAUDE_CONFIG_DIR`. For each agent result it prints plugin-managed skip lines (and any cleaned retired skills or cleanup error) when `pluginManaged` is true, `Updated N PDD skills in ROOT: NAMES` when it updated copies, then, when found, `PDD skills found in FOLDER`, or when `stale` is set the stale line `PDD skills in FOLDER are older than pdd VERSION. DETAILS. For copies installed by pdd in user folders, run: pdd setup. For other copies, run: npx skills add promptdriven/pdd -g -a codex -a claude-code -y` (`differ from the skills of pdd VERSION` for `'differs'`; VERSION from the package metadata; leave out ` -g` when FOLDER is `<cwd>/.agents/skills`, `<cwd>/.codex/skills` or `<cwd>/.claude/skills`). `DETAILS` names every affected skill and its installed version from `staleSkills`. Omit ` DETAILS.` when there are no details. Print `npx skills add`, never `npx skills update`. Else `Installed N PDD skills to ROOT: NAMES` when it copied any. NAMES are the skill folder names, joined by `, `, in the order of `PDD_SKILL_NAMES`. Use `skill` instead of `skills` when N is 1. An agent error prints `pdd setup: the PDD skills could not be installed in ROOT (REASON).` to stderr. Next it calls [agent MCP setup](agent-mcp-setup.prompt.md) `setupAgentMcp` with `{ yes, interactive }`. Each part runs even when the other fails; exit 1 if any part failed, else 0. Per-repository setup is `pdd init`, which calls [project setup](project-setup.prompt.md) `initProject({cwd, packageRoot})` (or injected `setupProject`) and prints `Wrote the PDD block in FILE.` or `FILE already has this PDD block. No change.` plus detected stack/test command without editing `.gitignore`. Discovery and machine-output routes never write skills; normal CLI commands sync existing marker-owned user skill folders once per CLI version, and `pdd upgrade` updates a global npm or Volta `@promptdriven/pdd` installation and its user skills via [CLI upgrade](cli-upgrade.prompt.md). pdd runs Autopilot subcommands through [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md); `product start` creates or reuses the scoped run issue and prints a `/pdd` handoff prompt. Keep imports and injection defaults self-contained, with no private transport/backend dependency.
 
 For setup and version reporting, use [PATH diagnostics](path-diagnostic.prompt.md). Print the returned lines to stderr. Setup uses the full report; `--version` uses its conflict-only mode while stdout remains exactly the package version and newline. Other commands, help and invalid syntax do not discover or probe PATH. A diagnostic failure must not prevent the requested command. No installer script is part of this package; setup is the supported install check.
 
@@ -11,8 +11,6 @@ and return its exitCode (2). Every line written to stdout or stderr ends with
 one newline. Preserve other commands and their existing dispatch and effects.
 
 A [removed name](argument-parser.prompt.md#removed-names) (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`) is a `CommandInputError`, so pdd prints its one line and runs nothing: no help, PATH probe, skill check, sign-in, file read or interpreter call.
-
-Forward `autopilot status --json` as `json:true` to the launcher, and skip settings-on-GitHub warnings for this local JSON route.
 
 ## Detailed version dispatch
 
@@ -66,13 +64,9 @@ All existing interface declarations and transport defaults remain in force.
 
 Read the entire [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories. Follow [public alpha boundary](public-boundary.prompt.md) for native authoring/generation scope and shared local command policy. Runtime parsing/forwarding receives no guide input; applicable concrete validation and route facts remain with the required parser/catalog contracts.
 
-Dispatch catalog dispositions `autopilot.off`, `autopilot.observe`, `autopilot.auto`, `autopilot-trust` and `autopilot-untrust` to [Autopilot settings](autopilot.prompt.md) `runAutopilot`, with action mode and the named mode, or trust/untrust and parsed names respectively. For settings writes, supply the launcher’s native `withAutopilotModeLock({cwd,env}, action, ports)` as the settings write boundary. Preserve the settings result and non-repository behavior. Print its message once to stdout on exit 0, stderr otherwise, and return its exit code. After a `mode` action with exit 0, best-effort invoke the launcher's `resetAutopilotCircuitBreaker({cwd, env, mode}, {...autopilotPorts, ...autopilotLauncherPorts})` (#3484) so `pdd autopilot auto`, `observe` and `off` clear any tripped circuit breaker and stale machine `observe` override. Autopilot workers start from the default branch on GitHub and read `pdd.json` there. So after a mode, trust or untrust action with exit 0, call [Autopilot settings on GitHub](autopilot-github.prompt.md) `publishAutopilotSettings({cwd, action, mode, names, retry}, autopilotGithubPorts)` with the parsed names and with retry the same command (`pdd autopilot MODE`, or `pdd autopilot trust|untrust NAMES`), and print its nonempty message to stdout. Tests may inject `dependencies.autopilotGithub` (the module) and `autopilotGithubPorts`. When that call throws, print `pdd.json on GitHub was not updated. To retry, run RETRY.` This line never changes the exit code, and the local write stays. Permit injected module and ports; a thrown error yields one finite diagnostic and exit 1. No Autopilot settings route starts a workflow or interpreter.
-
-Dispatch `issue-dependency-graph` (both `pdd graph` and `pdd autopilot graph`) to injected `issueGraph` (default `src/issue-dependency-graph.mjs`) module function `runIssueGraph({cwd,repository,issue,open}, issueGraphPorts)`, mapping repository and issue from the corresponding options and open to a Boolean. Print its message to stdout on exit 0, stderr otherwise, and return its exitCode. On a throw, print a finite diagnostic and return 1.
+Dispatch `issue-dependency-graph` (`pdd graph`) to injected `issueGraph` (default `src/issue-dependency-graph.mjs`) module function `runIssueGraph({cwd,repository,issue,open}, issueGraphPorts)`, mapping repository and issue from the corresponding options and open to a Boolean. Print its message to stdout on exit 0, stderr otherwise, and return its exitCode. On a throw, print a finite diagnostic and return 1.
 
 Dispatch default `lint` offline (`pdd lint [STORY...] [--diff [BASE]] [--json]`) directly to `src/core/lint/run-local-lint.mjs` (`runLocalLint`) with 0 AI calls, 0 network calls, and 0 batch-state writes; `pdd lint --local` also uses `runLocalLint` unless repo-wide `--local` or the selected `--local` targets exercise scenario `.json` files (or explicit prompt targets in a scenario-bearing repo), in which case `--local` forwards to [Runtime seam](runtime-seam.prompt.md) `lint` for offline local scenario/criterion assessment (0 AI/network calls) while using upfront `resolveLintScope` for deterministic project error collection. Forward `--ai` (and hidden `--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) to [Adaptive AI lint](ai-lint.prompt.md) `runAdaptiveAiLint` (accepting `--diff`, `--base`, `--provider`, hidden `--model`, `--json`, `--timeout`; refusing conflicting `--codex`/`--remote`/`--local`/`--emit-v1`/`--write`/`--bind-criteria`/`--max-calls` or `--provider`/`--model` without `--ai` (or on `pdd test`) with exit 2). Forward `--codex` to [Codex lint](codex-lint.prompt.md) and `--remote`, `--emit-v1`, `--write`, or `--bind-criteria` to [Runtime seam](runtime-seam.prompt.md) `lint`. Dispatch `vector-export` offline directly to [Formal-to-Vector Short JSON export](vector-export.prompt.md) `runVectorExport` (0 AI calls, 0 network calls; skips skill sync and release notice). Dispatch `prove` directly to [Stateless proof](prove.prompt.md) `runProve`.
-
-Dispatch `autopilot-suite` directly to `runTestSuite` in `src/test-suite-queue.mjs` with `cwd`, `env`, `command` from `--command`, optional integer `timeout` from `--timeout`, and `{ say }` writing live queue lines to stdout; require a nonblank `--command` (exit 2 otherwise) before importing execution. For `autopilot-start`, forward `--issues` as `allowedIssues` and `--issue` as `issue` to `runAutopilotLauncher`.
 
 Dispatch `project-files` to `runProjectFiles({cwd,json}, {stdout,stderr})`
 from the files view module, with json from --json. Return its exit code. This
@@ -92,25 +86,6 @@ exit code, catches unexpected errors with one finite stderr line and exit 1,
 imports no Runtime client, spawns zero AI subprocesses, and skips post-upgrade
 skill sync and the cached release notice.
 
-Dispatch autopilot-doctor through the launcher with command doctor, the normal cwd/packageRoot/env and injected launcher ports. Preserve multi-line output and exit status. Do not run the remote settings warning for doctor. Dispatch catalog disposition `autopilot.release` to the launcher with command `release`, the single issue operand in `issues`, and the normal cwd, env and launcher ports. Preserve its reply and exit status; the launcher owns locking, custody checks, durable cleanup retries and label removal.
-
-Dispatch `autopilot-regressions` directly to
-[regression detection](autopilot-regressions.prompt.md)
-`runAutopilotRegressions({cwd,env,json,file}, autopilotRegressionsPorts)`, with json
-true only for --json and file from --file. Allow dependencies.autopilotRegressions
-and autopilotRegressionsPorts for tests. Validate the normal {exitCode,message}
-reply, print once to stdout on zero and stderr otherwise. An exception prints a
-finite safe failure and exits 1. Do not load the launcher or remote settings.
-
-Dispatch `autopilot-investigate` directly to
-[Autopilot core engine](autopilot-core.prompt.md)
-`runAutopilotInvestigate({cwd,env,date,json,writeIssues,maxIssues}, autopilotInvestigatePorts)`,
-with `json` true only for `--json`, `writeIssues` true only for `--write-issues`,
-`date` from `--date`, and `maxIssues` from `--max-issues`. Allow
-`dependencies.autopilotInvestigate` and `autopilotInvestigatePorts` for tests.
-Validate the `{exitCode,message}` reply, print once to stdout on zero and stderr
-otherwise, and catch unexpected errors with one finite stderr line and exit 1.
-
 ## Dependencies
 
 - [Compiled Story checker](compiled-test.prompt.md): required native generation and verification context for code-target dispatch.
@@ -119,58 +94,27 @@ otherwise, and catch unexpected errors with one finite stderr line and exit 1.
 - [Codex readability and quality lint](codex-lint.prompt.md): required native generation and verification context for `pdd lint --codex` dispatch.
 - [Repo hygiene and extensible project lint](repo-hygiene-lint.prompt.md): required native generation and verification context for default-on deterministic structural error rules and `pdd.json` `"lint"` error-severity rule enforcement.
 - [Formal-to-Vector Short JSON export](vector-export.prompt.md): required native generation and verification context for offline `pdd vector export` dispatch.
-
 - [Detailed version](interpreter-version.prompt.md): required generation, runtime and verification context for the single detailed-version call and result.
-
 - [Repo status](status.prompt.md): required generation, runtime and verification context for offline `pdd status`.
 - [CLI upgrade](cli-upgrade.prompt.md): required generation, runtime and verification context for `pdd upgrade [--main]`.
-
-- [Regression detection](autopilot-regressions.prompt.md): required native generation/verification context for regression command dispatch.
-
 - [PDD to Runtime seam](runtime-seam.prompt.md#public-contract): required generation and verification context for Runtime command and reader dispatch (`check`, `lint`, `runTry`, `jobs`, `mcp`, `contracts`, and `causeText`).
-
-- [Shared full-suite queue](test-suite-queue.prompt.md): required execution, status and paused inactivity contract.
-
-
 - [Files view](files.prompt.md): required generation/verification/testing context for read-only file inspection and exits.
-
 - [File owner lookup](file-owner.prompt.md): required generation/verification/testing context for the read-only owner command and its exits.
 - [Code-to-prompt sync](update-sync.prompt.md): required generation/verification/testing context for the offline scoped `pdd update` command and per-module derived hash sync.
-
-- [Metrics command](metrics-command.prompt.md): required native generation/verification context for local metrics dispatch.
-
 - [Issue dependency graph](issue-dependency-graph.prompt.md): required generation and verification context for graph dispatch.
 - [Stateless proof](prove.prompt.md): required generation and verification context for `pdd prove` dispatch.
-
-- [Autopilot launcher](autopilot-launcher.prompt.md): required native generation/verification context for launch, tick, stop, status and backlog selection. These native effects are not bound by the existing syntax transport. Launcher ports are separate from the settings module's `autopilotPorts`.
-- [Autopilot v2 CLI and ledger](../autopilot-v2/cli-and-ledger.prompt.md): required native context for side-by-side Autopilot vNext subcommands (`tick`, `cluster`, `eject`) and opt-in `--engine vnext` / `pdd.json` routing.
-
-- [Autopilot settings](autopilot.prompt.md): required authoring, generation, runtime, verification and testing context for setup, Autopilot settings and `autopilot logs` subcommand dispatch.
-- [Autopilot worker logs](autopilot-logs.prompt.md): required native generation, verification and testing context for read-only worker listing and live log following (`pdd autopilot logs`).
-- [Autopilot settings on GitHub](autopilot-github.prompt.md): required generation, verification and testing context for the GitHub copy of the settings after the mode, trust, untrust, start and status commands.
-
-- [Autopilot alerts](autopilot-alerts.prompt.md): required native generation, verification and testing context for alert and destination dispatch.
-
+- [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md): required native context for Autopilot subcommand dispatch (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`).
 - [Command catalog](command-catalog.prompt.md): required authoring/generation/runtime/verification/testing context for route facts, complete help entries and `PUBLIC_HELP_TEXT` heading, closing, Learn PDD and prompting topic templates. This module renders the common help wrapper and forwards parsed values; it does not own a second help table.
-
 - [Argument parser](argument-parser.prompt.md) is required for authoring,
   generation, runtime, verification and testing: it owns command validation and
   exact input-error messages. The CLI owns only their stream and exit handling.
-
 - [Skills install](skills-install.prompt.md), [CLI upgrade](cli-upgrade.prompt.md), [Host doctor](doctor.prompt.md), [project setup](project-setup.prompt.md), [agent MCP setup](agent-mcp-setup.prompt.md), [PATH diagnostics](path-diagnostic.prompt.md), and [cached release notice](release-notice.prompt.md): required authoring/generation/runtime/verification/testing context for laptop `pdd setup`, read-only `pdd doctor [--json]`, per-repo `pdd init`, automatic post-upgrade sync of marker-owned user skill folders, `pdd upgrade [--main]` dispatch, their streams and consent, optional PATH reporting, and the 24-hour cached CLI update notice.
 
 Native integration uses the public APIs linked in the route sections below. Runtime bindings cover only the declared operations and supplied replies; unrelated command effects remain native.
 
-Dispatch `autopilot-check-base` to the launcher with command check-base and both
-operands in issues. Use the same reply and stream rules; no remote settings warning.
-
 ## Autopilot dispatch
 
-For catalog dispositions `autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-add`, `autopilot-release` and `autopilot-check-base`, dynamically import [Autopilot launcher](autopilot-launcher.prompt.md). Call its module function `runAutopilotLauncher({command, issues, runs, checks, share, all, cwd, packageRoot, env}, ports)`: command is the disposition suffix, issues are the operands unchanged, runs is the --runs text when present, checks is the --checks text when present, share is the --share text when present (#3231), and all is true only for `autopilot status --all`. Tests may inject `dependencies.autopilotLauncher` and `autopilotLauncherPorts`. Print its {exitCode,message} once, stdout on zero and stderr otherwise, and return that code. After `autopilot-start` or `autopilot-status` without `--all` with exit 0, call [Autopilot settings on GitHub](autopilot-github.prompt.md) `checkAutopilotSettings({cwd}, autopilotGithubPorts)` and print its nonempty warning as one stderr line; a throw prints nothing. This check never writes, never changes the exit code, and start never writes `pdd.json` to GitHub. Invalid replies or exceptions produce one finite diagnostic and exit 1 without retry. Help and parsing do not load the launcher or check sign-ins. Existing admission applies only to setup and workflow-run; the launcher owns its own startup checks.
-
-For catalog disposition `autopilot-logs`, skip post-upgrade skill sync and GitHub settings checks on this read-only local viewer. Parse `operands[0]` and `--issue` as issue selectors (`N`, `#N`, `owner/repo#N`, or GitHub issue URL), rejecting invalid selectors, conflicting parsed issue numbers or repository qualifiers, missing issue with `--follow`/`-f`, or `--follow`/`-f` combined with `--json` with exit 2 and one finite stderr line before importing execution. Dynamically delegate `{cwd, env, issue, follow, lines, json}` to `dependencies.autopilotLogs.runAutopilotLogs` when injected, else [Autopilot settings](autopilot.prompt.md) `runAutopilotSubcommand("logs", {cwd, env, issue, follow, lines, json}, {stdout, stderr, ...autopilotLogsPorts})`. When `streamed` is true, output has already been streamed to `stdout`; otherwise print nonempty `message` once to `stdout` on exit 0 and `stderr` otherwise, and return `exitCode`. An unexpected exception prints one finite safe failure and returns 1.
-
-For catalog dispositions `autopilot-alert` and `autopilot-alerts`, dynamically import [Autopilot alerts](autopilot-alerts.prompt.md) and call its module function `runAutopilotAlerts({action, cwd, env, text, issue, kind, update}, ports)`. The action is `alert` for `autopilot-alert`, else the `set`, `test` or `clear` operand. For `alert`, `--input` must be `-`; otherwise return 2 with one line before importing the module. Read all stdin as UTF-8 `text` for `alert` and `set` only, and not for `set` with `--token-command`; when `set` reads a terminal, first print one hint line to stderr. Pass `--issue`, `--kind` and the `--update` flag unchanged, pass `--destination` as `destination` only when given, and pass `--discord-channel` as `discordChannel` and `--token-command` as `tokenCommand` only when given. Either of these two options with `test` or `clear` returns 2 with one line. Tests may inject `dependencies.autopilotAlerts` and `autopilotAlertsPorts`. Print the reply once, stdout on zero and stderr otherwise. An invalid reply or exception prints one fixed line without the error text, so a webhook URL can never reach the output, and returns 1.
+For the 7 Autopilot catalog dispositions (`autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`), lazily import [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md) (`autopilot ?? await import('./autopilot/cli-and-ledger.mjs')`) and call `runAutopilotCommand({ subcommand: plan.local.slice(10), args: [...plan.operands], flags: { ...plan.options }, cwd, env, deps: autopilotPorts })`. Support optional `dependencies.autopilot` and `dependencies.autopilotPorts` for tests, keeping `src/autopilot/cli-and-ledger.mjs` lazily imported only when an Autopilot route runs (never for `--help`, `--version`, or completion). Validate that `exitCode` is an integer in `0..255`, write any non-empty `stdout` or `stderr` with one trailing newline, and return `exitCode`. An invalid reply or exception prints one finite stderr line (`Autopilot failed.` plus `reason(error)`) and returns `1`. Skip post-command skill sync and cached release notices on all 7 `autopilot-*` routes.
 
 ## Product commands
 
@@ -231,17 +175,6 @@ for native tests. Call `contracts` (or `runContracts` on an injected test module
 cwd and env/stdout/stderr; return its exit code. Do not do runtime authentication,
 slot admission, skill discovery or PATH probing here. A thrown error prints one
 finite local cause and returns 5. Catalog owns all syntax.
-
-The `autopilotLauncher` Runtime resource below models only this CLI dispatch and
-its `{exitCode,message}` reply. It does not model or test the launcher's native
-timer, process, state, or network behavior; that behavior remains in the child
-prompt's native dependency context.
-
-Runtime `autopilotLauncher.runAutopilotLauncher` binds the injected
-`dependencies.autopilotLauncher.runAutopilotLauncher` callback or the existing
-default module. It forwards the constructed dispatch input, including Runtime's
-closed environment projection, unchanged and returns its `{exitCode,message}`
-reply.
 
 <details>
 <summary>Runtime interface</summary>
@@ -1079,143 +1012,6 @@ reply.
           }
         }
       ]
-    },
-    {
-      "name": "autopilotLauncher",
-      "kind": "port",
-      "access": "write",
-      "operations": [
-        {
-          "name": "runAutopilotLauncher",
-          "access": "write",
-          "arguments_schema": {
-            "type": "object",
-            "properties": {
-              "command": {
-                "type": "string",
-                "enum": [
-                  "doctor",
-                  "audit",
-                  "check-base",
-                  "start",
-                  "stop",
-                  "status",
-                  "add",
-                  "release",
-                  "report",
-                  "intake"
-                ]
-              },
-              "issues": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "runs": {
-                "type": "string"
-              },
-              "checks": {
-                "type": "string"
-              },
-              "engine": {
-                "type": "string"
-              },
-              "label": {
-                "type": "string"
-              },
-              "share": {
-                "type": "string"
-              },
-              "agent": {
-                "type": "string"
-              },
-              "pool": {
-                "type": "string"
-              },
-              "autoUpdate": {
-                "type": "string"
-              },
-              "mode": {
-                "type": "string"
-              },
-              "report": {
-                "type": "string"
-              },
-              "decisions": {
-                "type": "string"
-              },
-              "intake": {
-                "type": "string"
-              },
-              "all": {
-                "type": "boolean"
-              },
-              "json": {
-                "type": "boolean"
-              },
-              "cwd": {
-                "type": "string"
-              },
-              "packageRoot": {
-                "type": "string"
-              },
-              "env": {
-                "type": "object",
-                "properties": {
-                  "HOME": {
-                    "type": "string"
-                  },
-                  "PATH": {
-                    "type": "string"
-                  },
-                  "CODEX_HOME": {
-                    "type": "string"
-                  },
-                  "CLAUDE_CONFIG_DIR": {
-                    "type": "string"
-                  },
-                  "GEMINI_CLI_HOME": {
-                    "type": "string"
-                  },
-                  "ANTIGRAVITY_APP_DATA_DIR": {
-                    "type": "string"
-                  },
-                  "PDD_RUNTIME_URL": {
-                    "type": "string"
-                  }
-                },
-                "required": [],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "command",
-              "issues",
-              "cwd",
-              "packageRoot",
-              "env"
-            ],
-            "additionalProperties": false
-          },
-          "result_schema": {
-            "type": "object",
-            "properties": {
-              "exitCode": {
-                "type": "integer"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "exitCode",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        }
-      ]
     }
   ],
   "limits": {
@@ -1228,10 +1024,6 @@ reply.
 
 </details>
 
-Dispatch each metrics route to [metrics command](metrics-command.prompt.md) with the selected arguments, current cwd, stdout and stderr; return its exit code without an interpreter call. Forward optional origin, decisionId and outcome metadata alongside existing base, adoptCorpus and draft fields to startRun; these observations grant no workflow authority.
-
-Dispatch `autopilot-report` to the Autopilot launcher with command report and its operands in issues, with the same reply validation and stream rules and no remote settings warning. Dispatch `autopilot-intake` the same way with command intake and `--json` as `json`. For `autopilot-start`, also pass `--engine` as `engine` and `--label` as `label`, `--mode` as `mode`, `--report` as `report`, `--decisions` as `decisions`, `--intake` as `intake`, `--agent` as `agent`, `--pool` as `pool` and `--auto-update` as `autoUpdate` when given.
-
 Route `pdd test --target code` to the local compiled Story checker without contacting the interpreter. Reject other test options except `--json` for this route.
 
 Route `pdd test --blind-build` (before the `--target code` route) to [Blind build](blind-build.prompt.md) `runBlindBuild({root: cwd, words, builds, agent, timeout, resume, json}, {stdout, stderr, env})` without contacting the interpreter, with `--builds` (default 1), `--agent`, `--timeout` (default 30), `--resume`, `--json`, and optional `--target code`. Reject any other test option (including any `--target` value other than `code`) with exit 2, reject Story selections, `--builds` or `--agent` together with `--resume` with exit 2, and reject `--builds`, `--agent` or `--resume` on `pdd test` without `--blind-build` with exit 2 before contacting the interpreter.
@@ -1240,14 +1032,4 @@ Route `pdd test --target both` to [Both targets](target-both.prompt.md) `runTarg
 
 Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin}, accountsPorts)`. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
 
-Before command dispatch on normal CLI invocations (excluding `help`, `version`, `version-detailed`, `completion`, `workflow-list`, `project-files`, `file-owner`, `status`, `init`, `update-sync`, `mcp`, `setup`, `doctor`, `upgrade`, `autopilot-logs`, `autopilot-tick`, `autopilot-cluster`, `autopilot-eject`, `accounts` with `--quiet`, and any command with `--json` in `plan.options` or `argv`), call [skills install](skills-install.prompt.md) `syncOwnedUserSkills({packageRoot, home: env.HOME || homedir(), claudeConfigDir: env.CLAUDE_CONFIG_DIR, codexHome: env.CODEX_HOME, stateRoot: env.PDD_STATE_DIR, env})` (or injected `syncOwnedUserSkills`) fail-open (#3424). When `updated.length > 0` and `stderr?.isTTY === true`, write `Updated PDD skills to VERSION (FOLDERS).` to `stderr`. Dispatch local `upgrade` by dynamically importing [CLI upgrade](cli-upgrade.prompt.md) (`cliUpgrade ?? await import('./setup/cli-upgrade.mjs')`) and calling `runCliUpgrade({env, stdout, stderr, main: plan.options['--main'] === true, packageRoot, home: env.HOME || homedir(), cwd}, cliUpgradePorts)`; return its `exitCode` without running the post-command release notice.
-
-## Autopilot vNext dispatch
-
-Support optional `dependencies.autopilotV2` and `dependencies.autopilotV2Ports` for tests, keeping `src/autopilot/v2/cli-and-ledger.mjs` lazily imported only when a vNext route or opt-in is selected. Never load vNext modules for `--help`, `--version`, completion, or legacy `core` runs. Skip post-command skill sync, release notices, and legacy remote `pdd.json` GitHub warnings on vNext routes.
-
-| Route / local disposition | Routing rule | Target & stream contract |
-|---|---|---|
-| `autopilot-tick`, `autopilot-cluster`, `autopilot-eject` | Always vNext | Dynamically import `src/autopilot/v2/cli-and-ledger.mjs` (or `autopilotV2`), invoke `runAutopilotV2Command({ subcommand, args, flags, cwd, env, deps: autopilotV2Ports })`, write non-empty `stdout`/`stderr` with one trailing newline, and return `exitCode` |
-| `autopilot-investigate` | `--engine full` -> exit `2` (`FULL_ENGINE_REMOVED`); `--engine vnext` or omitted `--engine` with `pdd.json` `autopilot.engine === "vnext"` -> vNext; else legacy | Delegates to `runAutopilotV2Command({ subcommand: 'investigate', ... })` when opted in, otherwise runs legacy `src/autopilot-core.mjs` unchanged |
-| `autopilot-start`, `autopilot-stop`, `autopilot-status` | Forward `--engine`, `--once`, `--provider`, `--json` to launcher (plus `autopilotV2`/`autopilotV2Ports` only when injected) | Launcher handles opt-in delegation and returns `{ exitCode, message, engine: 'vnext' }`; skip `checkAutopilotSettings` when `result.engine === 'vnext'` or `--engine vnext` |
+Before command dispatch on normal CLI invocations (excluding `help`, `version`, `version-detailed`, `completion`, `project-files`, `file-owner`, `status`, `init`, `update-sync`, `mcp`, `setup`, `doctor`, `upgrade`, `autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`, `accounts` with `--quiet`, and any command with `--json` in `plan.options` or `argv`), call [skills install](skills-install.prompt.md) `syncOwnedUserSkills({packageRoot, home: env.HOME || homedir(), claudeConfigDir: env.CLAUDE_CONFIG_DIR, codexHome: env.CODEX_HOME, stateRoot: env.PDD_STATE_DIR, env})` (or injected `syncOwnedUserSkills`) fail-open (#3424). When `updated.length > 0` and `stderr?.isTTY === true`, write `Updated PDD skills to VERSION (FOLDERS).` to `stderr`. Dispatch local `upgrade` by dynamically importing [CLI upgrade](cli-upgrade.prompt.md) (`cliUpgrade ?? await import('./setup/cli-upgrade.mjs')`) and calling `runCliUpgrade({env, stdout, stderr, main: plan.options['--main'] === true, packageRoot, home: env.HOME || homedir(), cwd}, cliUpgradePorts)`; return its `exitCode` without running the post-command release notice.

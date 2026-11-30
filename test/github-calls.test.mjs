@@ -1,11 +1,9 @@
 import './helpers/test-home.mjs';
-import { isolatedCheckCapacity } from './helpers/check-machine.mjs';
-import { healthyMachine } from './helpers/healthy-machine.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { countGithubCalls, githubBudget, githubLedger, githubPurpose, githubReply, githubStateRoot, githubStatusLine, githubUsage, githubEtagCache, nativeGithubCounter } from '../src/github-calls.mjs';
 import { createDependencyReadPorts, readDependencySnapshot, saveDependencyReview } from '../src/issue-dependencies-github.mjs';
@@ -22,86 +20,6 @@ const reply = (status, body, { etag, remaining = 4000, resource = 'core', link }
   'X-Ratelimit-Limit: 5000', `X-Ratelimit-Remaining: ${remaining}`, `X-Ratelimit-Reset: ${reset()}`, `X-Ratelimit-Resource: ${resource}`, `X-Ratelimit-Used: ${5000 - remaining}`,
   '', status === 304 ? '' : JSON.stringify(body)].join('\r\n');
 const endpointOf = args => args.find((word, index) => index > 0 && !String(word).startsWith('-') && !['GET', 'POST', 'PATCH'].includes(word) && !/^[A-Z][A-Za-z-]+: /.test(word) && args[index - 1] !== '--input');
-const claimBody = fields => `Autopilot claim on machine-a.\n\n\`\`\`json\n${JSON.stringify({ repository: repo, labelEventId: '701', lastSeen: '', ...fields })}\n\`\`\``;
-
-// The no-AI tick with a fake gh that answers like GitHub. The dependency intake is a fake that reads
-// through the GitHub runner that the tick gives it, like the native intake.
-async function tickWorld(t, { github } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'pdd-github-calls-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cwd = join(dir, 'repo'), home = join(dir, 'home');
-  mkdirSync(cwd); mkdirSync(home);
-  writeFileSync(join(cwd, 'pdd.json'), JSON.stringify({ autopilot: { mode: 'auto', trust: [], ...(github ? { github } : {}) } }));
-  const w = { time: NOW, remaining: 4000, issues: [], since: [], gh: [], patches: [], intakes: 0, prompts: [], claim: null, warnings: [] };
-  w.ports = {
-    ...healthyMachine,
-    allocationCheck: async () => ({ state: 'ready', message: '' }),
-    checkCapacityPorts: isolatedCheckCapacity(dir), stateRoot: join(home, 'state'), now: () => w.time, readRunProgress: async () => [], warn: text => w.warnings.push(text),
-    selectAgent: async () => ({ id: 'codex', kind: 'codex', command: 'codex', env: {} }), pathDiagnostic: () => [], timer: async () => true,
-    run: async (command, args, options = {}) => {
-      if (command === 'git') return { code: 0, stdout: `${cwd}\n`, stderr: '' };
-      if (command === 'herdr') return { code: 0, stdout: '1.0', stderr: '' };
-      if (command !== 'gh') throw Error(`unexpected process ${command}`);
-      w.gh.push(args);
-      if (args[0] === 'repo') return { code: 0, stdout: JSON.stringify({ nameWithOwner: repo, defaultBranchRef: { name: 'main' }, url: `https://github.com/${repo}` }), stderr: '' };
-      if (args[0] === 'auth') return { code: 0, stdout: '', stderr: '' };
-      const endpoint = endpointOf(args), sent = args.find(word => /^If-None-Match: /.test(word))?.slice(15), method = args.includes('--method') ? args[args.indexOf('--method') + 1] : 'GET';
-      const answer = (status, body, extra) => ({ code: status === 304 ? 1 : 0, stdout: reply(status, body, { remaining: status === 304 ? w.remaining : --w.remaining, ...extra }), stderr: status === 304 ? 'gh: HTTP 304\n' : '' });
-      const listed = (rows, tag) => sent === tag ? answer(304) : answer(200, rows, { etag: tag });
-      // The open list has two pages: the first issue, then the rest.
-      if (endpoint.startsWith(`repos/${repo}/issues?state=open`)) {
-        const second = endpoint.endsWith('&page=2'), rows = second ? w.issues.slice(1) : w.issues.slice(0, 1);
-        const tag = `"open-${second ? 2 : 1}-${JSON.stringify(rows).length}"`;
-        return sent === tag ? answer(304) : answer(200, rows, { etag: tag, ...(second ? {} : { link: `<https://api.github.com/repos/${repo}/issues?state=open&sort=updated&direction=desc&per_page=100&page=2>; rel="next"` }) });
-      }
-      if (endpoint.startsWith(`repos/${repo}/issues?state=all`)) { w.sinceReads = [...(w.sinceReads ?? []), endpoint]; return listed(w.since, `"since-${endpoint}-${JSON.stringify(w.since).length}"`); }
-      const subject = endpoint.match(new RegExp(`^repos/${repo}/issues/(\\d+)$`));
-      if (subject) { const row = w.issues.find(row => row.number === Number(subject[1])); return answer(row ? 200 : 404, row ?? {}); }
-      if (endpoint === `repos/${repo}/issues/comments/901`) {
-        if (method === 'PATCH') { const { body } = JSON.parse(options.input); w.patches.push(body); w.claim = { ...w.claim, body, updated_at: at(w.time) }; }
-        const response = answer(200, {...w.claim, issue_url:`https://api.github.com/repos/${repo}/issues/7`});
-        if (!args.includes('--include')) response.stdout = JSON.stringify({...w.claim, issue_url:`https://api.github.com/repos/${repo}/issues/7`});
-        return response;
-      }
-      if (endpoint.includes('/reviews?')) return answer(200, []);
-      if (endpoint === 'graphql') return answer(200, { data: {} }, { resource: 'graphql' });
-      if (endpoint.includes('/timeline')) return answer(200, []);
-      return answer(200, []);
-    },
-    reconcileDependencyIntake: async (input, ports) => {
-      w.intakes++;
-      // A bulk GraphQL read and a claim check, as the native intake makes them.
-      await ports.execFile('gh', ['api', '--include', '--method', 'POST', 'graphql', '-H', 'Accept: application/vnd.github+json', '--input', '-'], { input: '{}' });
-      await ports.execFile('gh', ['api', '--include', '--method', 'GET', `repos/${repo}/issues/7/timeline?per_page=100`, '-H', 'Accept: application/vnd.github+json'], { purpose: 'claims' });
-      const state = w.state();
-      return { eligible: [], queued: [], skipped: [], claims: w.claim ? [{ issue: key(7), active: true, owner: state.coordinatorId, coordinatorId: state.coordinatorId, machine: state.machine, commentId: '901', labelEventId: '701', lastSeen: w.claim.updated_at }] : [] };
-    },
-    herdr: async args => {
-      if (args[0] === 'status') return { running: true };
-      const live = { pane_id: 'p1', workspace_id: 'w1', cwd, foreground_cwd: cwd, tab_id: 't1', terminal_id: 'term1', agent: 'codex', agent_status: 'idle', agent_session: 'session' };
-      if (args[0] === 'workspace') return { result: { type: 'workspace_info', workspace: { workspace_id: 'w1' }, root_pane: { pane_id: 'p1' } } };
-      // #3123 admission reads complete native pane inventory before allocation.
-      if (args[0] === 'pane' && args[1] === 'list') return {result: {type: 'pane_list', panes: [live]}};
-      if (args[0] === 'pane' && args[1] === 'get') return { result: { type: 'pane_info', pane: live } };
-      if (args[0] === 'agent' && args[1] === 'get') { if (!w.agentStarted) throw Object.assign(Error('agent_not_found'), { code: 'agent_not_found' }); return { result: { type: 'agent_info', agent: live } }; }
-      if (args[0] === 'pane' && args[1] === 'run') { w.agentStarted = true; return {}; }
-      if (args[0] === 'pane' && args[1] === 'read') return '';
-      if (args[0] === 'agent' && args[1] === 'prompt') w.prompts.push(args.at(-1));
-      return {};
-    },
-  };
-  const launcher = await import('../src/autopilot-launcher.mjs');
-  w.stateFile = () => join(w.ports.stateRoot, readdirSync(w.ports.stateRoot).find(name => name.endsWith('.json')));
-  w.state = () => { try { return JSON.parse(readFileSync(w.stateFile(), 'utf8')); } catch { return {}; } };
-  w.invoke = command => launcher.runAutopilotLauncher({ command, cwd, env: { HOME: home, PATH: process.env.PATH }, packageRoot: resolve('.'), issues: [] }, w.ports);
-  w.tick = () => launcher.tickAutopilot(w.stateFile(), w.ports);
-  w.ledger = () => githubLedger({ root: w.ports.stateRoot, repository: repo });
-  w.ownClaim = () => { const { coordinatorId, machine } = w.state(); w.claim = { id: 901, user: { login: 'owner' }, created_at: at(w.time), updated_at: at(w.time), body: claimBody({ coordinatorId, machine }) }; };
-  w.issue = (n, extra = {}) => ({ number: n, state: 'open', title: `Issue ${n}`, body: 'trusted body', user: { login: 'owner' }, created_at: at(NOW - 48 * hour), updated_at: at(w.time), comments: 0, labels: [], html_url: key(n), ...extra });
-  // Earlier calls in the last hour on this machine, as another tick wrote them.
-  w.seed = (count, fields = {}) => { const ledger = githubLedger({ root: w.ports.stateRoot, repository: 'other/repo' }); for (let i = 0; i < count; i++) ledger.record({ at: w.time, api: 'rest', purpose: 'dependencies', status: 200, ...fields }); };
-  return w;
-}
 
 // The native dependency reader with a fake gh: one open issue and its pages.
 function readerWorld() {
@@ -268,26 +186,6 @@ test('ETag: a full last page is read again, so comment 101 after exactly 100 com
   assert.equal(page.sent, undefined, 'the full first page with no next page is read without its ETag');
   assert.ok(second.some(call => call.endpoint === `repos/${repo}/issues/7/comments?per_page=100&page=2`), 'and the new second page is read');
   assert.ok(second.filter(call => call.endpoint.includes('/dependencies/') || call.endpoint.includes('/timeline')).every(call => call.sent), 'a page that is not full stays conditional');
-});
-
-test('ETag: a claim check through the cache sees a new claim era after a full last page of history and comments', async t => {
-  const dir = etagDir(t), w = pagedWorld();
-  const event = (id, extra = {}) => ({ id, event: 'subscribed', actor: { login: 'owner' }, created_at: at(NOW - 2 * hour + id), ...extra });
-  const claim = (n, coordinatorId, labelEventId) => w.comment(n, `Autopilot claim on machine-a.\n\n\`\`\`json\n${JSON.stringify({ repository: repo, coordinatorId, machine: 'machine-a', labelEventId, lastSeen: '' })}\n\`\`\``);
-  w.issue.labels = [{ name: 'pdd:working' }];
-  w.timeline = [...Array.from({ length: 99 }, (_, i) => event(i + 1)), event(701, { event: 'labeled', label: { name: 'pdd:working' } })];
-  w.comments = [...Array.from({ length: 99 }, (_, i) => w.comment(i + 1)), claim(100, 'coordinator-a', '701')];
-  const owners = cache => createDependencyReadPorts({}, w.ports(cache, { owners: undefined })).owners.read({ repository: repo, issues: [key(7)] }).then(raw => JSON.parse(raw.json).claims);
-  const [first] = await cachedRead(dir, owners);
-  assert.deepEqual([first.coordinatorId, first.labelEventId, first.active], ['coordinator-a', '701', true]);
-  // The label is removed and added again by another coordinator, which posts its own claim: item 101 and 102.
-  w.timeline.push(event(702, { event: 'unlabeled', label: { name: 'pdd:working' } }), event(703, { event: 'labeled', label: { name: 'pdd:working' } }));
-  w.comments.push(claim(101, 'coordinator-b', '703'));
-  w.issue = { ...w.issue, updated_at: at(NOW - hour) };
-  const [second] = await cachedRead(dir, owners);
-  const [fresh] = await owners(null);
-  assert.deepEqual([fresh.coordinatorId, fresh.labelEventId], ['coordinator-b', '703']);
-  assert.deepEqual(second, fresh, 'the cached claim check sees the new claim, not the old one');
 });
 
 test('ETag: a repeated record append through the cache finds its own comment after a full last page and posts no copy', async t => {

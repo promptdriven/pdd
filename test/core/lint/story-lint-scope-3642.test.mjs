@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { buildAiLintPrompt } from '../../../src/autopilot/ai-lint.mjs';
+import { buildAiLintPrompt } from '../../../src/cli/ai-lint.mjs';
 import { gitFiles, runtimePreflightSlice, sharedSourceFiles } from '../../../src/runtime-seam.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -323,7 +323,6 @@ test('3642 Test E: AI lint prompt and reviewer/skill guides explicitly inspect f
   assert.match(prompt, /short examples/i);
 
   for (const rel of [
-    'src/autopilot/job-rules.md',
     'skills/pdd/references/stories.md',
     'skills/pdd/references/verification.md',
   ]) {
@@ -332,6 +331,10 @@ test('3642 Test E: AI lint prompt and reviewer/skill guides explicitly inspect f
     assert.match(text, /implementation code/i, `${rel} must flag implementation code in Stories`);
     assert.match(text, /`\.prompt\.md`/, `${rel} must direct implementation details to .prompt.md`);
   }
+  const reviewPlaybook = readFileSync(join(REPO_ROOT, 'src/autopilot/playbooks/REVIEW.md'), 'utf8');
+  assert.match(reviewPlaybook, /fenced blocks/i, 'REVIEW.md must cover fenced blocks in Stories');
+  assert.match(reviewPlaybook, /implementation code/i, 'REVIEW.md must flag implementation code in Stories');
+  assert.match(reviewPlaybook, /`\.prompt\.md`/, 'REVIEW.md must direct implementation details to .prompt.md');
 });
 
 test('3642 Test F: targeted pdd lint --local in a scenario-bearing repo scopes cleanly, catches prompt/cwd-relative errors, and handles non-scenario targets without exit 2', t => {

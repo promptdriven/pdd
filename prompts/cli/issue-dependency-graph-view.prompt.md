@@ -1,6 +1,6 @@
 # Interactive native dependency graph
 
-Own `src/autopilot/graph/view.mjs` (re-exported via compatibility facade `src/issue-dependency-graph-view.mjs`). Export module function
+Own `src/core/graph/view.mjs` (re-exported via compatibility facade `src/issue-dependency-graph-view.mjs`). Export module function
 `renderIssueGraph({graph,query,filter,selected,sync,lastSync})` returning HTML and
 the visible facts declared below. Browser events bind search, filter, selection,
 pan, zoom and refresh display to that same renderer and shared model. The browser

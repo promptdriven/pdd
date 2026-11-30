@@ -93,7 +93,7 @@ test('S6 workflow-free productStart prints crisp /pdd handoff with wave and SHA-
   assert.match(started.message, /Wave 1/);
   assert.match(started.message, new RegExp(`release/v2 @ ${headSha.slice(0, 7)}`));
   assert.match(started.message, /\/pdd for issue #301/);
-  assert.match(started.message, /pdd autopilot start --issue 301/);
+  assert.match(started.message, /pdd autopilot tick --issue 301/);
   assert.match(f.state.creates[0].body, /^Part of #42 \(product\)\./m);
 
   // Origin-first SHA resolution: when origin/release/v2 points to a different commit than local release/v2, origin wins (matching basePlan).

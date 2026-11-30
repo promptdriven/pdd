@@ -1,5 +1,5 @@
 // Prompt: prompts/cli/codex-lint.prompt.md
-// Backwards-compatible facade over `src/autopilot/ai-lint.mjs` (zero runtime-seam imports).
+// Backwards-compatible facade over `src/cli/ai-lint.mjs` (zero runtime-seam imports).
 export {
   buildAiLintPrompt,
   buildCodexLintPrompt,
@@ -8,4 +8,4 @@ export {
   runAdaptiveAiLint,
   runAiLint,
   runCodexLint,
-} from './autopilot/ai-lint.mjs';
+} from './cli/ai-lint.mjs';
