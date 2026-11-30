@@ -1,22 +1,39 @@
 # PDD documentation
 
-Start with the [README](../README.md).
+New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 
-- [The `/pdd` skill](../skills/pdd/SKILL.md): single-entry workflow router (`product`, `bug`, `feature`, `small-change`) and co-located guides:
-  - [Prompting guide](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers, 100% Truth, `kind: native-only` specs, and approvals.
-  - [Story guide](../skills/pdd/references/stories.md): Stories, compact scenario JSON, targets, operators, and schemas.
-  - [Product roadmaps](../skills/pdd/references/product.md): multi-part maps, plans, contracts, and `--through prompt-pr`.
-  - [Ports and CLI](../skills/pdd/references/ports-and-cli.md): external fakes, 3-Port Adoption Rule, CLI programs, and `pdd mcp`.
-  - [UI and screens](../skills/pdd/references/ui-and-screens.md): single-screen and multi-view plain-prose UI, realistic `.ui.svg` mockups, optional `app-map.json`, and Prompt Interpreter previews.
-  - [UI design craft](../skills/pdd/references/design-craft.md): visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states.
-  - [Verification](../skills/pdd/references/verification.md): real-path tests, Feature Maps (`verify.paths`), Deliberate-Break Probe, and `pdd prove`.
-  - [Formal verification](../skills/pdd/references/formal.md): 3-tier code-bound stack, Z3 isolation, mutation control, and Rule Coverage reporting.
-- [Usage guide](USAGE.md): install, `pdd setup`, `pdd init`, `pdd status`, interactive `/pdd`, Autopilot, interpreter checks, the Prompt Interpreter, and fixes.
-- [Workflows in depth](workflows.md): interactive `/pdd` modes, headless `pdd autopilot`, product plans, and skill locations.
-- [Build a whole product](build-a-whole-product.md): map a multi-part product, contracts, waves, and planned runs.
-- [CLI reference](cli.md): every command form, option, and running from a source checkout.
-- [Interpreter boundaries](runtime-boundaries.md): offline review, server lint, native factory bindings, and call-accounting evidence.
-- [Interpreter capacity & retries](lint-capacity.md): remote lint wait queues, slot limits (`PDD_MAX_JOBS`), and retry behavior.
-- [Runtime bindings](runtime-bindings.md) & [Runtime interface admission](runtime-interface-admission.md): resource binding resolution and hosted interface admission rules.
-- [Prompt re-entry verification](prompt-reentry-verification.md): verifying edits to prompts and code ownership parity.
+## Start here
+
+- [Usage guide](USAGE.md): from install to pull request in five steps.
+- [Prompting guide](PROMPTING.md): how to ask, and what a prompt and a Story look like.
+- [Troubleshooting](TROUBLESHOOTING.md): fixes for common problems.
+
+## Do more
+
+- [CLI reference](cli.md): the cheat sheet and every command.
+- [Autopilot](AUTOPILOT.md): let PDD work on your GitHub issues.
+- [Build a whole product](build-a-whole-product.md): plan a product with several parts.
+- [Workflows in depth](workflows.md): the four modes of `/pdd`, and Autopilot.
 - [Report a problem](ISSUES.md): how you or your agent files a clear issue about pdd.
+
+## For agents
+
+Your agent reads these files. They are the full rules.
+
+- [The `/pdd` skill](../skills/pdd/SKILL.md): the steps for `product`, `bug`, `feature` and `small-change`.
+- [Prompting guide for agents](../skills/pdd/references/prompting.md): module ownership, `// Prompt:` headers and approvals.
+- [Story guide](../skills/pdd/references/stories.md): Stories, test files and checks.
+- [Product roadmaps](../skills/pdd/references/product.md): maps, plans and contracts for a product with several parts.
+- [Ports and CLI](../skills/pdd/references/ports-and-cli.md): fakes for outside services, command-line programs and `pdd mcp`.
+- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings and previews.
+- [UI design craft](../skills/pdd/references/design-craft.md): layout, type, colors and realistic sample data.
+- [Verification](../skills/pdd/references/verification.md): real-path tests and `pdd prove`.
+- [Formal verification](../skills/pdd/references/formal.md): checks for modules with strict rules.
+
+## Advanced reference
+
+- [CLI details](cli-internals.md): exact limits, file formats, caches, waits and recovery steps.
+- [Interpreter boundaries](runtime-boundaries.md): what the interpreter can and cannot run.
+- [Interpreter capacity and retries](lint-capacity.md): wait queues, slot limits and retries.
+- [Runtime bindings](runtime-bindings.md) and [Runtime interface admission](runtime-interface-admission.md): how resources bind.
+- [Prompt re-entry verification](prompt-reentry-verification.md): checks after an edit to a prompt.
