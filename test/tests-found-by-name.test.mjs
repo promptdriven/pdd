@@ -40,13 +40,14 @@ async function check(setup, words, options = {}) {
 
 // Wrong: pdd opened every JSON file to decide what is a test, so a scenario anywhere was a test and an unreadable
 // fixture in a test folder broke discovery for every Story.
-test('NAME1: the tests of Story S are S.json and S.<variant>.json in a test or tests folder at any depth; no other JSON file is opened', t => {
+test('NAME1: the tests of Story S are S.json and S.<variant>.json in a test or tests folder at any depth; unreadable fixtures never break discovery', t => {
   const setup = repoWith(t, {
     'user_stories/alpha.md': story('Alpha'), 'tests/alpha.json': scenario('user_stories/alpha.md'), 'tests/alpha.empty-shop.json': scenario('user_stories/alpha.md'),
     'user_stories/sub/beta.md': story('Beta'), 'tests/runtime/beta.json': scenario('user_stories/sub/beta.md'),
     'user_stories/gamma.md': story('Gamma'), 'runtime/tests/gamma.json': scenario('user_stories/gamma.md'),
     'user_stories/delta.md': story('Delta'), 'scenarios/delta.json': scenario('user_stories/delta.md'),
     'tests/blob.json': '{"not": "a test"}\n',
+    'tests/orphan.json': scenario('user_stories/missing.md'),
   });
   chmodSync(join(setup.repo, 'tests/blob.json'), 0o000);
   let found;
@@ -59,7 +60,7 @@ test('NAME1: the tests of Story S are S.json and S.<variant>.json in a test or t
   assert.ok(found.tests.every(item => item.doc?.schema_version === 'prompt-runtime.program-scenario.v1'));
   assert.deepEqual(found.warnings, [
     'Warning: user_stories/delta.md has no test: expected tests/delta.json (or delta.json in any test or tests folder).',
-    'Warning: tests/blob.json matches no Story (user_stories/**/blob.md).']);
+    'Warning: tests/orphan.json matches no Story (user_stories/**/orphan.md).']);
   assert.deepEqual(selectTests(found, ['alpha']).selected.map(item => item.path), ['tests/alpha.empty-shop.json', 'tests/alpha.json']);
   assert.deepEqual(selectTests(found, ['alpha.empty-shop']).selected.map(item => item.path), ['tests/alpha.empty-shop.json']);
 });
@@ -108,11 +109,13 @@ test('NAME3: a Story with no test prints the expected path; selecting it stops w
   assert.deepEqual(findTests({ root: nested.repo }).warnings, ['Warning: app/user_stories/p18.md has no test: expected app/tests/p18.json (or p18.json in any test or tests folder).']);
 });
 
-// Wrong: a JSON file in a test folder that matched no Story was skipped with no line.
-test('NAME4: JSON files in test folders that match no Story print one line; --files and --json list each file', async t => {
+// Wrong: an orphan PDD scenario JSON in a test folder that matched no Story was skipped with no line,
+// while plain non-scenario JSON fixtures in polyglot test folders must not produce false orphan warnings.
+test('NAME4: orphan PDD scenario JSON files in test folders print one line; --files and --json list each file while ignoring plain JSON fixtures', async t => {
   const setup = repoWith(t, { 'user_stories/place-order.md': story(), 'tests/place-order.json': scenario('user_stories/place-order.md'),
-    'tests/notes.json': scenario('user_stories/place-order.md'), 'test/extra/data.json': '[]\n', 'docs/other.json': '{}\n' });
-  const lines = ['Warning: test/extra/data.json matches no Story (user_stories/**/data.md).', 'Warning: tests/notes.json matches no Story (user_stories/**/notes.md).'];
+    'tests/notes.json': scenario('user_stories/place-order.md'), 'test/extra/orphan-scenario.json': scenario('user_stories/missing.md'),
+    'test/extra/data.json': '[]\n', 'docs/other.json': '{}\n' });
+  const lines = ['Warning: test/extra/orphan-scenario.json matches no Story (user_stories/**/orphan-scenario.md).', 'Warning: tests/notes.json matches no Story (user_stories/**/notes.md).'];
   assert.deepEqual(findTests({ root: setup.repo }).warnings, [
     'Warning: 2 JSON files in test folders match no Story (the tests of user_stories/**/S.md are S.json and S.<variant>.json). pdd test --files lists them.']);
   const files = await check(setup, ['place-order'], { '--files': true });
@@ -123,7 +126,7 @@ test('NAME4: JSON files in test folders that match no Story print one line; --fi
   assert.equal(await runCheck({ words: ['place-order'], options: { '--json': true }, cwd: setup.repo }, ports), 0, ports.stderr.text);
   const json = JSON.parse(ports.stdout.text);
   for (const text of lines) assert.ok(json.warnings.includes(text), text);
-  const one = repoWith(t, { 'user_stories/place-order.md': story(), 'tests/place-order.json': scenario('user_stories/place-order.md'), 'tests/notes.json': '{}' });
+  const one = repoWith(t, { 'user_stories/place-order.md': story(), 'tests/place-order.json': scenario('user_stories/place-order.md'), 'tests/notes.json': scenario('user_stories/missing.md'), 'tests/fixture.json': '{}' });
   assert.deepEqual(findTests({ root: one.repo }).warnings, [lines[1]]);
 });
 
