@@ -104,6 +104,7 @@ skill sync and the cached release notice.
 - [Issue dependency graph](issue-dependency-graph.prompt.md): required generation and verification context for graph dispatch.
 - [Stateless proof](prove.prompt.md): required generation and verification context for `pdd prove` dispatch.
 - [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md): required native context for Autopilot subcommand dispatch (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`).
+- [Universal Autopilot metrics CLI](metrics-command.prompt.md): required native context for `pdd metrics` dispatch.
 - [Command catalog](command-catalog.prompt.md): required authoring/generation/runtime/verification/testing context for route facts, complete help entries and `PUBLIC_HELP_TEXT` heading, closing, Learn PDD and prompting topic templates. This module renders the common help wrapper and forwards parsed values; it does not own a second help table.
 - [Argument parser](argument-parser.prompt.md) is required for authoring,
   generation, runtime, verification and testing: it owns command validation and
@@ -115,6 +116,8 @@ Native integration uses the public APIs linked in the route sections below. Runt
 ## Autopilot dispatch
 
 For the 7 Autopilot catalog dispositions (`autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`), lazily import [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md) (`autopilot ?? await import('./autopilot/cli-and-ledger.mjs')`) and call `runAutopilotCommand({ subcommand: plan.local.slice(10), args: [...plan.operands], flags: { ...plan.options }, cwd, env, deps: autopilotPorts })`. Support optional `dependencies.autopilot` and `dependencies.autopilotPorts` for tests, keeping `src/autopilot/cli-and-ledger.mjs` lazily imported only when an Autopilot route runs (never for `--help`, `--version`, or completion). Validate that `exitCode` is an integer in `0..255`, write any non-empty `stdout` or `stderr` with one trailing newline, and return `exitCode`. An invalid reply or exception prints one finite stderr line (`Autopilot failed.` plus `reason(error)`) and returns `1`. Skip post-command skill sync and cached release notices on all 7 `autopilot-*` routes.
+
+For `metrics` (`pdd metrics`), lazily import [Universal Autopilot metrics CLI](metrics-command.prompt.md) (`metrics ?? await import('./cli/metrics-command.mjs')`) and call `runMetricsCommand({ options: { ...plan.options }, cwd, env, deps: metricsPorts })`. Support optional `dependencies.metrics` and `dependencies.metricsPorts` for tests. Validate `exitCode` in `0..255`, write non-empty `stdout`/`stderr` with one trailing newline, and return `exitCode` (on invalid reply or unexpected throw, print `Metrics failed.` plus `reason(error)` to stderr and return `1`). Skip post-command skill sync and cached release notices on `metrics`.
 
 ## Product commands
 
@@ -148,7 +151,7 @@ For `runtime-jobs`, dynamically import the [Runtime seam](runtime-seam.prompt.md
 
 ## Runtime commands
 
-For the `runtime-check` and `runtime-try` plans, validate owner-local command flag usage fail-closed with exit 2 before importing runtime modules: refuse `--command-manifest` or `--allow-live-writes` without `--live-local`, refuse `--live-local` without a non-blank `--command-manifest` path, refuse `--live-local` combined with incompatible `test` modes (`--lint`, `--codex`, `--local`, `--remote`, `--target`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--files`, `--explain-bindings`, `--app-map`, `--screen`, `--drawing`, `--look`, `--emit-v1`, `--write`, `--bind-criteria`, `--affected`, `--journeys`, `--lf`, `--cache-clear`, `--diff`, `--base`, `--issue`, `--request`) or incompatible direct-run modes (`--product`, `--parts`, `--journey`, `--stop`, `--save-last`, `--no-wait`, `--agent`, `--cli`, `--shell`, `--serve`, `--data`, `--show-data`, `--quiet`, `-q`), and refuse standalone `.prompt.md` or `app-map.json` operands with `--live-local`. Also refuse `--live-local`, `--command-manifest`, `--allow-live-writes`, and `--retry-unresolved` on `pdd test --lint`. .
+For the `runtime-check` and `runtime-try` plans, validate owner-local command flag usage fail-closed with exit 2 before importing runtime modules: refuse `--command-manifest` or `--allow-live-writes` without `--live-local`, refuse `--live-local` without a non-blank `--command-manifest` path, refuse `--live-local` combined with incompatible `test` modes (`--lint`, `--codex`, `--local`, `--remote`, `--target`, `--ports`, `--read`, `--retry`, `--retry-unresolved`, `--reconcile`, `--reconcile-stale`, `--files`, `--explain-bindings`, `--app-map`, `--screen`, `--drawing`, `--look`, `--emit-v1`, `--write`, `--bind-criteria`, `--affected`, `--journeys`, `--lf`, `--cache-clear`, `--diff`, `--base`, `--issue`, `--request`) or incompatible direct-run modes (`--product`, `--parts`, `--journey`, `--stop`, `--save-last`, `--no-wait`, `--agent`, `--cli`, `--shell`, `--serve`, `--data`, `--show-data`, `--quiet`, `-q`), and refuse standalone `.prompt.md` or `app-map.json` operands with `--live-local`. Also refuse `--live-local`, `--command-manifest`, `--allow-live-writes`, `--ports`, and `--retry-unresolved` on `pdd test --lint`, and refuse `--ports` when neither `--target code` nor `--target both` is set. For `pdd test --target code` accept `--json`, `--ports`, and Story selections; for `pdd test --target both` accept `--fresh`, `--max-calls`, `--timeout`, `--json`, `--ports`, and Story selections.
 
 ## Progress and unexpected errors
 
@@ -183,7 +186,7 @@ finite local cause and returns 5. Catalog owns all syntax.
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "4daa6405d1071935ddfeb08e61ea2064089046d7de01284d22b175b49105c841",
+  "prose_sha256": "1bb526f5fe06454830fcaf2806a53fc3b13ee5b31cdb18424051fd21bf1a1aef",
   "entries": [
     {
       "operation": "runPdd",

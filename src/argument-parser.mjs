@@ -69,7 +69,7 @@ function consumeOption(route, options, words, index, { speculative = false } = {
   };
   const option = route.options.find(item => item.name === word);
   if (!option) return speculative ? -1 : failUnknownOption(route, word);
-  if (Object.hasOwn(options, word)) return bad();
+  if (!option.repeat && Object.hasOwn(options, word)) return bad();
   if (option.kind === 'flag') {
     options[word] = true;
     return index;
@@ -103,7 +103,12 @@ function consumeOption(route, options, words, index, { speculative = false } = {
   }
   const value = words[++index];
   if (!optionValue(option, value)) return bad();
-  options[word] = value;
+  if (option.repeat) {
+    const prev = Object.hasOwn(options, word) ? options[word] : [];
+    options[word] = Object.freeze([...prev, value]);
+  } else {
+    options[word] = value;
+  }
   return index;
 }
 

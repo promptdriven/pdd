@@ -5,9 +5,8 @@
 </p>
 
 <p align="center">
-  <strong>Try your features before code exists.</strong><br>
-  <code>pdd-cli</code> installs PDD: Prompt-Driven Development for your coding agent.<br>
-  Works with Claude Code, Codex, and Antigravity.
+  <strong>Try your prompts before code exists.</strong><br>
+  <code>pdd-cli</code> brings Prompt-Driven Development to Claude Code, Codex, and Antigravity.
 </p>
 
 <p align="center">
@@ -27,8 +26,8 @@
 <p align="center"><sub>Model of one task with five prompt mistakes. Not a benchmark — your numbers will differ.</sub></p>
 
 - **Catch mistakes before coding:** Preview your app, CLI, or API directly from your prompts.
-- **Skip hours of rework:** Fix a wrong idea in minutes instead of looping through full code-and-review rounds.
-- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your implementation matches.
+- **Skip hours of rework:** Fix wrong ideas in prompts instead of looping through full code-and-review rounds.
+- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your code matches the prompts.
 
 ## How it works
 
@@ -37,38 +36,28 @@
 </p>
 
 - **You talk, your agent runs PDD:** No new CLI workflow to memorize.
-- **Try before you commit to code:** Click through the preview and adjust the spec until it feels right.
-- **Ship one verified pull request:** Approve the spec, and your agent builds, runs tests, and opens one PR.
+- **Try before you commit to code:** Click through the preview and adjust your prompts until it feels right.
+- **Ship verified code:** Once your prompts feel right, your agent builds, tests, and opens one PR.
 
 ## Quick start
 
-1. **Paste this into Codex or Claude Code to install and set up:**
+1. **Paste this into Codex or Claude Code:**
 
    ```text
-   Install pdd-cli (`uv tool install pdd-cli`), run `pdd setup --yes`, and run `pdd init` in this repository.
+   Install and set up pdd-cli
    ```
 
-   Or run in your terminal:
+   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code></sub>
 
-   ```sh
-   uv tool install pdd-cli && pdd setup && pdd init
-   ```
+2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
 
-2. **Open a new chat in your repository and build in prompt space:**
+3. **Open a new chat in any repo and run:**
 
    ```text
-   /pdd Build a paper-trading portfolio app with a stock watchlist, buy and sell orders, and profit/loss tracking
+   /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
    ```
 
-   In Codex, type `$pdd` instead of `/pdd` (or tell your agent: *"build this in prompt space using the PDD CLI"*).
-
-<sub><code>pipx install pdd-cli</code> and <code>pip install pdd-cli</code> work too. Upgrade with <code>uv tool upgrade pdd-cli &amp;&amp; pdd setup</code> or <code>pip install -U pdd-cli &amp;&amp; pdd setup</code>. Requires <a href="https://nodejs.org">Node.js</a> 22.16+ on your <code>PATH</code> and Git. Install <code>pdd-cli</code>: plain <code>pdd</code> on PyPI is a different project.</sub>
-
-## Access
-
-- **Local workflow needs no account:** Setup, the `/pdd` skill, offline lint, and real-code verification run free on your machine.
-- **Hosted Prompt Interpreter (Step 2):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the GitHub account your [GitHub CLI](https://cli.github.com) uses (`gh auth login`) to check access or join the waitlist.
-- **Fast activation:** Approved accounts connect within 1 minute.
+   <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
 
 ## Docs
 
