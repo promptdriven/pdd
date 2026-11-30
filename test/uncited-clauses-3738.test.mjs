@@ -2,10 +2,14 @@ import './helpers/test-home.mjs';
 import './helpers/test-net-guard.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { TOKEN, fakeRuntime, harbor, sink } from './helpers/runtime-fake.mjs';
+
+const BIN_PDD = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'pdd.mjs');
 
 const SHOUT_PROMPT = [
   '# shout',
@@ -33,13 +37,24 @@ const SHOUT_TEST = `${JSON.stringify({
   ],
 }, null, 2)}\n`;
 
-function fakeGhBin(sandbox) {
-  const binDir = join(sandbox, 'fake-gh-bin');
+function fakeGhBin(sandbox, { login = 'octo', userId = '4242', token = TOKEN, dirName = 'fake-gh-bin' } = {}) {
+  const binDir = join(sandbox, dirName);
   mkdirSync(binDir, { recursive: true });
   const ghPath = join(binDir, 'gh');
-  writeFileSync(ghPath, `#!/bin/sh\nif [ "$1" = "auth" ]; then printf '%s\\n' ${JSON.stringify(TOKEN)}; exit 0; fi\nprintf 'octo 4242\\n'\n`);
+  writeFileSync(ghPath, `#!/bin/sh\nif [ "$1" = "auth" ]; then printf '%s\\n' ${JSON.stringify(token)}; exit 0; fi\nprintf '%s %s\\n' ${JSON.stringify(login)} ${JSON.stringify(userId)}\n`);
   chmodSync(ghPath, 0o755);
   return `${binDir}${delimiter}${process.env.PATH ?? ''}`;
+}
+
+function runPddSubprocess(argv, { cwd, env }) {
+  return new Promise((resolveDone, rejectDone) => {
+    const child = spawn(process.execPath, [BIN_PDD, ...argv], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', chunk => { out += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { err += chunk.toString('utf8'); });
+    child.on('error', rejectDone);
+    child.on('close', code => resolveDone({ code, out, err }));
+  });
 }
 
 async function shoutRepo(t) {
@@ -163,4 +178,285 @@ test('3738 uncitedClauses counts only sent rows with citations, within their clo
   ]);
   assert.equal(uncitedClauses({ clauses: [], rows: batch.rows }, id => answers[id]), null);
   assert.equal(uncitedClauses({ clauses: table, rows: [batch.rows[2]] }, id => answers[id]), null);
+
+  // Minor #4: zero-clause prompt inside a multi-prompt batch returns null instead of "All 0 prompt clauses...".
+  const zeroClauseBatch = {
+    clauses: table,
+    rows: [{ test: 'tests/diagram.json', request_ids: ['id-1'], binding_plan: plan(['prompts/diagram-only.prompt.md']) }],
+  };
+  assert.equal(uncitedClauses(zeroClauseBatch, id => answers[id] ?? null), null);
+
+  // Minor #5: omit "--fresh" hint when no not_counted row has reason "not sent in this batch".
+  assert.deepEqual(
+    uncitedClauseLines({ total: 2, cited: 1, uncited: [table[1]], not_counted: [{ test: 'tests/d.json', reason: 'no step citations' }] }),
+    [
+      '1 of 2 prompt clauses are not covered by any step (per the interpreter). Run with --details to list them.',
+      'Not counted: tests/d.json (no step citations).',
+    ],
+  );
+  assert.deepEqual(
+    uncitedClauseLines({
+      total: 2,
+      cited: 2,
+      uncited: [],
+      not_counted: [
+        { test: 'tests/e.json', reason: 'answer unavailable' },
+        { test: 'tests/f.json', reason: 'incomplete step citations' },
+      ],
+    }),
+    [
+      'All 2 prompt clauses are covered by at least one step (per the interpreter).',
+      'Not counted: tests/e.json (answer unavailable), tests/f.json (incomplete step citations).',
+    ],
+  );
+
+  // Blocking #2 (unit): legacy fail-only answers (missing citations on passing step/check, or only failed steps cited) return null.
+  const failOnlyMixed = {
+    'id-fail-mixed': {
+      requestId: 'id-fail-mixed',
+      state: 'failed',
+      result: {
+        report: {
+          samples: [{
+            steps: [
+              { step_id: 'pass-step', checks: [{ passed: true }] },
+              { step_id: 'fail-step', clauses: ['a'], checks: [{ passed: false }] },
+            ],
+          }],
+        },
+      },
+    },
+    'id-fail-checks': {
+      requestId: 'id-fail-checks',
+      state: 'failed',
+      result: {
+        report: {
+          samples: [{
+            steps: [{ step_id: 's', checks: [{ passed: true }, { passed: false, clauses: ['a'] }] }],
+          }],
+        },
+      },
+    },
+    'id-all-failed': {
+      requestId: 'id-all-failed',
+      state: 'failed',
+      result: {
+        report: {
+          samples: [{
+            steps: [{ step_id: 'fail-only', clauses: ['a'], checks: [{ passed: false }] }],
+          }],
+        },
+      },
+    },
+    'id-pass-no-cite': {
+      requestId: 'id-pass-no-cite',
+      state: 'passed',
+      result: { report: { samples: [{ steps: [{ step_id: 'ok', checks: [{ passed: true }] }] }] } },
+    },
+    'id-full-mixed': {
+      requestId: 'id-full-mixed',
+      state: 'failed',
+      result: {
+        report: {
+          samples: [{
+            steps: [
+              { step_id: 'pass-step', clauses: ['a'], checks: [{ passed: true }] },
+              { step_id: 'fail-step', clauses: ['b'], checks: [{ passed: false }] },
+            ],
+          }],
+          steps: [{ step_id: 'pass-step' }, { step_id: 'fail-step' }],
+        },
+      },
+    },
+  };
+  assert.equal(
+    uncitedClauses({ clauses: table, rows: [{ test: 'tests/a.json', request_ids: ['id-fail-mixed'], binding_plan: plan(['prompts/a.prompt.md']) }] }, id => failOnlyMixed[id]),
+    null,
+  );
+  assert.equal(
+    uncitedClauses({ clauses: table, rows: [{ test: 'tests/a.json', request_ids: ['id-fail-checks'], binding_plan: plan(['prompts/a.prompt.md']) }] }, id => failOnlyMixed[id]),
+    null,
+  );
+  assert.equal(
+    uncitedClauses({ clauses: table, rows: [{ test: 'tests/a.json', request_ids: ['id-all-failed'], binding_plan: plan(['prompts/a.prompt.md']) }] }, id => failOnlyMixed[id]),
+    null,
+  );
+  assert.equal(
+    uncitedClauses(
+      {
+        clauses: table,
+        rows: [
+          { test: 'tests/p.json', request_ids: ['id-pass-no-cite'], binding_plan: plan(['prompts/a.prompt.md']) },
+          { test: 'tests/f.json', request_ids: ['id-all-failed'], binding_plan: plan(['prompts/a.prompt.md']) },
+        ],
+      },
+      id => failOnlyMixed[id],
+    ),
+    null,
+  );
+  // Contrast: when both passing and failing steps carry citations (even if report.steps has uncited summary entries), report uncited clauses.
+  assert.deepEqual(
+    uncitedClauses({ clauses: table, rows: [{ test: 'tests/a.json', request_ids: ['id-full-mixed'], binding_plan: plan(['prompts/a.prompt.md']) }] }, id => failOnlyMixed[id]),
+    { total: 2, cited: 2, uncited: [], not_counted: [] },
+  );
+});
+
+test('3738 Blocking #1: --read does not leak uncited clauses on cross-repo, wrong-user, or usage errors (live bin/pdd.mjs)', async t => {
+  const { setup, at } = await shoutRepo(t);
+  const fake = await citingServer(t, { word: [at(3).id], digits: [at(3).id, at(8).id] });
+  const aliceEnv = {
+    ...process.env,
+    HOME: setup.home,
+    PDD_STATE_DIR: setup.state,
+    PDD_RUNTIME_URL: fake.origin,
+    PATH: fakeGhBin(setup.sandbox, { login: 'alice', userId: '1001', token: 'gho_alice_token_1111111111111111', dirName: 'gh-alice' }),
+  };
+
+  const created = await runPddSubprocess(['test', 'shout', '--json'], { cwd: setup.repo, env: aliceEnv });
+  assert.equal(created.code, 0, created.err);
+  const payload = JSON.parse(created.out);
+  const batchId = payload.batch;
+  assert.ok(batchId);
+  assert.equal(payload.uncited_clauses.length, 3);
+
+  // 1a. Cross-repo: Repo B sharing PDD_STATE_DIR gets exit 2 and zero stdout leak.
+  const repoB = harbor(t, repo => {
+    writeFileSync(join(repo, 'prompts/other.prompt.md'), '# other\n\nAnother repo.\n');
+  });
+  const crossRepo = await runPddSubprocess(['test', '--read', batchId, '--details'], {
+    cwd: repoB.repo,
+    env: { ...aliceEnv, HOME: repoB.home, PDD_STATE_DIR: setup.state },
+  });
+  assert.equal(crossRepo.code, 2, crossRepo.err);
+  assert.match(crossRepo.err, /different repository/i);
+  assert.equal(crossRepo.out, '', `cross-repo --read leaked stdout:\n${crossRepo.out}`);
+
+  const crossRepoRetry = await runPddSubprocess(['test', '--retry', batchId, '--details'], {
+    cwd: repoB.repo,
+    env: { ...aliceEnv, HOME: repoB.home, PDD_STATE_DIR: setup.state },
+  });
+  assert.equal(crossRepoRetry.code, 2, crossRepoRetry.err);
+  assert.equal(crossRepoRetry.out, '', `cross-repo --retry leaked stdout:\n${crossRepoRetry.out}`);
+
+  // 1b. Wrong user: Bob in Repo A gets exit 5 and zero stdout leak (explicit batch, bare --read, and --retry).
+  const bobEnv = {
+    ...aliceEnv,
+    PATH: fakeGhBin(setup.sandbox, { login: 'bob', userId: '2002', token: 'gho_bob_token_222222222222222222', dirName: 'gh-bob' }),
+  };
+  const wrongUser = await runPddSubprocess(['test', '--read', batchId, '--details'], { cwd: setup.repo, env: bobEnv });
+  assert.equal(wrongUser.code, 5, wrongUser.err);
+  assert.match(wrongUser.err, /belong to alice/i);
+  assert.equal(wrongUser.out, '', `wrong-user --read leaked stdout:\n${wrongUser.out}`);
+
+  const wrongUserBare = await runPddSubprocess(['test', '--read', '--details'], { cwd: setup.repo, env: bobEnv });
+  assert.equal(wrongUserBare.code, 5, wrongUserBare.err);
+  assert.match(wrongUserBare.err, /belong to alice/i);
+  assert.equal(wrongUserBare.out, '', `wrong-user bare --read leaked stdout:\n${wrongUserBare.out}`);
+
+  const wrongUserRetry = await runPddSubprocess(['test', '--retry', batchId, '--details'], { cwd: setup.repo, env: bobEnv });
+  assert.equal(wrongUserRetry.code, 5, wrongUserRetry.err);
+  assert.match(wrongUserRetry.err, /belong to alice/i);
+  assert.equal(wrongUserRetry.out, '', `wrong-user --retry leaked stdout:\n${wrongUserRetry.out}`);
+
+  // 1c. Invalid option mix: exits 2 with zero stdout leak.
+  const badMix = await runPddSubprocess(['test', '--read', batchId, '--lf'], { cwd: setup.repo, env: aliceEnv });
+  assert.equal(badMix.code, 2, badMix.err);
+  assert.match(badMix.err, /does not work together/i);
+  assert.equal(badMix.out, '', `invalid option mix leaked stdout:\n${badMix.out}`);
+});
+
+test('3738 Blocking #2: legacy #3665 fail-only server omits uncited_clauses in JSON, text, and --read (live bin/pdd.mjs)', async t => {
+  const { setup, at } = await shoutRepo(t);
+  const failOnlyFake = await fakeRuntime(t, (entry, f) => {
+    if (entry.method === 'POST' && entry.command === 'lint') {
+      return { status: 200, json: f.lint(entry.request.requestId, [{ path: SHOUT, state: 'draft', admission_state: 'draft', interface: { calls: [] } }]) };
+    }
+    if (entry.method === 'POST' && entry.command === 'check') {
+      const passCheck = { step_id: 'word', criterion_id: 'AC1', passed: true, target: 'result', path: '/stdout', op: 'equals', expected: 'ABC\n', actual: 'ABC\n' };
+      const failCheck = { step_id: 'digits', criterion_id: 'AC2', passed: false, target: 'result', path: '/stdout', op: 'equals', expected: 'A\n', actual: 'A1\n' };
+      const answer = f.check(entry.request.requestId, 'failed', [passCheck, failCheck]);
+      answer.result.report.samples = [{
+        sample: 1,
+        steps: [
+          { step_id: 'word', checks: [passCheck] },
+          { step_id: 'digits', clauses: [at(8).id], checks: [failCheck] },
+        ],
+      }];
+      return { status: 200, json: answer };
+    }
+    return f.normal(entry);
+  });
+  failOnlyFake.capacity = () => ({ status: 200, json: { features: ['lazy-interfaces', 'clause-citations-v1'] } });
+  const env = envFor(setup, failOnlyFake);
+
+  const jsonRes = await runPddSubprocess(['test', 'shout', '--fresh', '--json'], { cwd: setup.repo, env });
+  assert.equal(jsonRes.code, 1, jsonRes.err);
+  const payload = JSON.parse(jsonRes.out);
+  assert.equal(payload.rows[0].failed_checks[0].clauses[0].id, at(8).id);
+  assert.equal('uncited_clauses' in payload, false, `fail-only server must not emit uncited_clauses: ${jsonRes.out}`);
+  assert.equal('clause_citations' in payload, false, `fail-only server must not emit clause_citations: ${jsonRes.out}`);
+
+  const textRes = await runPddSubprocess(['test', 'shout', '--fresh', '--details'], { cwd: setup.repo, env });
+  assert.equal(textRes.code, 1, textRes.err);
+  assert.match(textRes.out, /Prompt \(cited by the interpreter\): prompts\/shout\.prompt\.md:8/);
+  assert.doesNotMatch(textRes.out, /prompt clauses are|Not counted:/);
+
+  const readRes = await runPddSubprocess(['test', '--read', payload.batch, '--details'], { cwd: setup.repo, env });
+  assert.equal(readRes.code, 1, readRes.err);
+  assert.doesNotMatch(readRes.out, /prompt clauses are|Not counted:/);
+});
+
+test('3738 Blocking #3: bare --read and --retry BATCH report uncited clauses in text mode (live bin/pdd.mjs)', async t => {
+  const { setup, at } = await shoutRepo(t);
+  let checkAttempts = 0;
+  const fake = await fakeRuntime(t, (entry, f) => {
+    if (entry.method === 'POST' && entry.command === 'lint') {
+      return { status: 200, json: f.lint(entry.request.requestId, [{ path: SHOUT, state: 'draft', admission_state: 'draft', interface: { calls: [] } }]) };
+    }
+    if (entry.method === 'POST' && entry.command === 'check') {
+      checkAttempts += 1;
+      const checks = [
+        { step_id: 'word', criterion_id: 'AC1', passed: true, target: 'result', path: '/stdout', op: 'equals', expected: 'ABC\n', actual: 'ABC\n' },
+        { step_id: 'digits', criterion_id: 'AC2', passed: true, target: 'result', path: '/stdout', op: 'equals', expected: 'A\n', actual: 'A\n' },
+      ];
+      const answer = f.check(entry.request.requestId, 'passed', checks);
+      answer.result.report.samples = [{
+        sample: 1,
+        steps: [
+          { step_id: 'word', clauses: [at(3).id], checks: [checks[0]] },
+          { step_id: 'digits', clauses: [at(3).id, at(8).id], checks: [checks[1]] },
+        ],
+      }];
+      return { status: 200, json: answer };
+    }
+    return f.normal(entry);
+  });
+  fake.capacity = () => ({ status: 200, json: { features: ['lazy-interfaces', 'clause-citations-v1'] } });
+  const env = envFor(setup, fake);
+
+  // Create last_batch with --json.
+  const initial = await runPddSubprocess(['test', 'shout', '--json'], { cwd: setup.repo, env });
+  assert.equal(initial.code, 0, initial.err);
+  const payload = JSON.parse(initial.out);
+  assert.equal(checkAttempts, 1);
+
+  // Bare `pdd test --read` (summary line) and `pdd test --read --details` (full clause list).
+  const bareSummary = await runPddSubprocess(['test', '--read'], { cwd: setup.repo, env });
+  assert.equal(bareSummary.code, 0, bareSummary.err);
+  assert.match(bareSummary.out, /^3 of 5 prompt clauses are not covered by any step \(per the interpreter\)\. Run with --details to list them\.$/m);
+
+  const bareDetails = await runPddSubprocess(['test', '--read', '--details'], { cwd: setup.repo, env });
+  assert.equal(bareDetails.code, 0, bareDetails.err);
+  assert.match(bareDetails.out, /^3 of 5 prompt clauses are not covered by any step \(per the interpreter\):$/m);
+  assert.ok(bareDetails.out.includes(`  ${SHOUT}:7  Leading and trailing spaces are removed.\n`), bareDetails.out);
+
+  // `pdd test --retry BATCH --details` in text mode reports the same uncited clauses.
+  const retryDetails = await runPddSubprocess(['test', '--retry', payload.batch, '--details'], { cwd: setup.repo, env });
+  assert.equal(retryDetails.code, 0, retryDetails.err);
+  assert.match(retryDetails.out, /^3 of 5 prompt clauses are not covered by any step \(per the interpreter\):$/m);
+  assert.ok(retryDetails.out.includes(`  ${SHOUT}:7  Leading and trailing spaces are removed.\n`), retryDetails.out);
+
+  // Single-UUID `--read <UUID>` must not fall back to `last_batch` and emit unrelated batch uncited clauses.
+  const uuidRead = await runPddSubprocess(['test', '--read', '11111111-1111-4111-8111-111111111111', '--details'], { cwd: setup.repo, env });
+  assert.doesNotMatch(uuidRead.out, /prompt clauses are/);
 });
