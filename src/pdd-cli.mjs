@@ -285,6 +285,7 @@ const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
   'autopilot-start', 'autopilot-stop', 'autopilot-status',
   'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
+  'metrics',
   'project-files', 'file-owner', 'status', 'init', 'lint', 'prove', 'update-sync', 'vector-export',
   'mcp', 'setup', 'doctor', 'upgrade',
 ]);
@@ -487,7 +488,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   cwd = process.cwd(), packageRoot = PACKAGE_ROOT, env = process.env,
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, contracts, product, productPorts, gitContext,
   issueGraph, issueGraphPorts = {}, setupSkills,
-  setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, pathDiagnostic,
+  setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
   readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, codexLint, codexLintPorts = {}, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
   try { plan = parseArgv(argv, { resolveTarget: word => resolveLocalDirectTarget(word, cwd) }); }
@@ -525,6 +526,21 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
         return res.exitCode;
       } catch (error) { line(stderr, `Autopilot failed.${reason(error)}`); return 1; }
+    }
+    case 'metrics': {
+      try {
+        const mod = metrics ?? await import('./cli/metrics-command.mjs');
+        const res = await mod.runMetricsCommand({
+          options: { ...plan.options },
+          cwd,
+          env,
+          deps: metricsPorts,
+        });
+        if (!res || !Number.isInteger(res.exitCode) || res.exitCode < 0 || res.exitCode > 255) throw Error('Invalid metrics reply');
+        if (typeof res.stdout === 'string' && res.stdout) line(stdout, res.stdout.replace(/\n$/, ''));
+        if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
+        return res.exitCode;
+      } catch (error) { line(stderr, `Metrics failed.${reason(error)}`); return 1; }
     }
     case 'accounts': {
       try {
@@ -1141,7 +1157,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       }
     } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {
