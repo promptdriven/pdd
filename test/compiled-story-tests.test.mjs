@@ -31,7 +31,7 @@ test('passes arguments literally, stdin, nonzero exit and stderr',()=>{const mar
 test('bounded unsupported bindings and checks never pass',()=>{const cases=[
  {implementation:null}, {implementation:{kind:'http',command:'node app.mjs'}}, {implementation:{kind:'cli',command:'node app.mjs; touch BAD'}},
  {resources:[{name:'db',kind:'port'}]}, {change:d=>{d.initial_world={x:1};}}, {change:d=>{d.simulation={x:1};}},
- {change:d=>{d.steps[0].checks[0].target='world';}}, {change:d=>{d.steps[0].checks[0].path='/other';}}, {change:d=>{d.steps[0].checks[0].op='contains';}},
+ {change:d=>{d.steps[0].checks[0].target='world';}}, {change:d=>{d.steps[0].checks[0].path='/other';}}, {change:d=>{d.steps[0].checks[0].op='matches';}},
  {change:d=>{d.steps[0].checks=[];}}, {change:d=>{d.steps[0].input.argv=[3];}}
  ];for(const spec of cases){const {out,data}=outcome(project(spec));assert.notEqual(out.status,0,JSON.stringify(spec));assert.notEqual(data.stories[0].status,'passed',JSON.stringify(spec));assert.ok(data.stories[0].steps.every(step=>step.status!=='passed'),JSON.stringify(spec));}});
 
@@ -278,7 +278,7 @@ test('3641 plain prompt commands keep the no-shell rule and the step rules',()=>
  const extra=outcome(plainProject({change:doc=>{doc.steps[0].input.env='x';}}));
  assert.equal(extra.data.stories[0].steps[0].status,'not run');
  assert.equal(extra.data.stories[0].steps[0].reason,'CLI input is unsupported.');
- const check=outcome(plainProject({change:doc=>{doc.steps[0].checks[0].op='contains';}}));
+ const check=outcome(plainProject({change:doc=>{doc.steps[0].checks[0].path='/body';}}));
  assert.equal(check.data.stories[0].steps[0].status,'not run');
  assert.equal(check.data.stories[0].steps[0].reason,'A check is unsupported.');
 });

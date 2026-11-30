@@ -62,8 +62,8 @@ test('3296: both targets pass the same checks, so the Story agrees and the comma
   assert.deepEqual(report.summary, { compared: 4, agree: 4, disagree: 0, not_compared: 0 });
   assert.equal(report.stories[0].status, 'agree');
   assert.equal(report.interpreter.calls, 2);
-  // Only interpreter options pdd test understands are passed on, with --json for the comparison.
-  assert.deepEqual(interpreter.calls[0].options, { '--fresh': true, '--max-calls': 20, '--json': true });
+  // Only interpreter options pdd test understands are passed on, with --json and --no-jit for exact interpreter comparison.
+  assert.deepEqual(interpreter.calls[0].options, { '--fresh': true, '--max-calls': 20, '--json': true, '--no-jit': true });
   assert.deepEqual(interpreter.calls[0].words, ['demo']);
 });
 

@@ -55,7 +55,7 @@ After removed commands, help, and all explicit subcommands (`prefix.length > 0`)
 ## Argument validation
 
 Routes accept exactly their catalogued operands and options:
-- `text`: any one nonblank value, preserving exact bytes including leading/trailing spaces and option-like strings such as `--help`.
+- `text`: any one nonblank value, preserving exact bytes including leading/trailing spaces and option-like strings such as `--help`. When the catalog marks an option `repeat: true`, repeated occurrences accumulate into a frozen array of strings in invocation order; all non-repeating options still refuse duplicates with exit 2.
 - `text-list`: one or more nonblank words up to the next `-` token or end of argv.
 - `integer`: decimal digits with no sign and no leading zero (`0` only when `min` is `0`), within `min..max`.
 - `optional-integer`: consumes the next token when decimal digits within `min..max`, else stores the catalog default string.

@@ -78,7 +78,7 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
 });
 
 test('3496: focused family and command help exposes complete options, defaults, and constraints within 80 columns', async () => {
-  const families = ['test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot'];
+  const families = ['test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot', 'metrics'];
   for (const family of families) {
     const res = await runHelp([family, '--help']);
     assert.equal(res.exit, 0, `${family} --help`);

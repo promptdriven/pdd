@@ -58,7 +58,10 @@ against an expected commit SHA.
 - **Shell-free verification and post-run drift lock.** Executes `pdd lint
   --diff origin/<base>`, conditional `pdd test` (when `runPddTest === true`, or
   `runPddTest !== false` with changed Stories via `isLintableStoryPath`,
-  `stories/*.md`, or runtime scenario JSON under `tests?/`), conditional
+  `stories/*.md`, or candidate runtime scenario JSON classified by shared
+  `isCandidateScenarioJsonPath` in `src/shared/test-paths.mjs` and—when
+  `hasRealGit` is true on a real worktree—verified as a PDD scenario via
+  bounded safe `isPddScenarioJsonFile`), conditional
   `pdd prove --base origin/<base>` (appending `--focused` when merge-base
   `pdd.json` defines `verify.paths[]` recipes; only exit `0` passes; runs when
   `runPddProve === true`, or when `runPddProve !== false` and either

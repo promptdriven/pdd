@@ -13,8 +13,9 @@ Own `src/core/blind-build.mjs`. `pdd test --blind-build` asks whether a prompt a
   - **Prober** (only with 2 builds, fresh, prompt packet only): writes `pdd-probes.json`, the places where it thinks the prompt allows more than one reading, each with inputs that would tell the readings apart. It never writes expected values: deciding them is the person's job, and an agent's guess would bring the shared point of failure back.
   - **pdd** (no AI): runs the Story cases on each build, runs every collected input on both builds, compares, and merges the three sources.
 - **Builder decisions are leads, not proof.** A builder misses choices it did not notice (for example accepting `-0`). Differences between two builds are measured; decisions and probes are agent text. The report keeps them apart.
-- **Comparing builds.** Compare the full result of every input (`exit_code`, `stdout` and `stderr`, exactly), not only the fields a case checks, except that each build's own folder path (as given and as resolved) in `stdout` or `stderr` becomes `BUILD`: the folders differ by name, so an error message that names a file would otherwise always differ. Only two finished builds are compared; when either build did not finish, there is no comparison and the report says why. Inputs come from three sources: every runnable case step, every decision example and every probe input. An input that the entry's input schema does not admit is dropped and listed with the reason; it is never run.
-- **Outcome.** Exit 0 only when every case step of every build passed and, with 2 builds, every compared input agreed. Any failed or not-run case, any difference, any builder that failed to finish, or any unknown commit exits 1. Selection errors and invalid options exit 2. A not-run step never counts as passed.
+- **Comparing builds.** Compare the full result of every input across supported `cli` and `http` targets (`exit_code`, `stdout`, and `stderr` for `cli`; `status`, normalized headers excluding volatile `date`, and exact-`BigInt` `body` for `http`), replacing each build's own folder path (as given and as resolved) with `BUILD` so folder names never cause false differences. Use exact-`BigInt` JSON parsing and serialization (`parseScenarioJson`/`stringifyScenarioJson`) and `exactValue` equality so integers above `2^53 - 1` compare without rounding. Only two finished builds are compared; when either build did not finish, there is no comparison and the report says why. Inputs come from three sources: every runnable case step, every decision example, and every probe input. An input that the entry's input schema does not admit is dropped and listed with the reason; it is never run.
+- **Never count harness, transport, or infrastructure errors as agreement.** Classify any build result carrying `not_run`, `transport_error`, or a harness/infra error code (`door-*`, `transport-*`, `unbound-port`, `unknown-sim-port`, `fixture-lookup-miss`, `missing-fixture-case`, `spawn-error`) as **inconclusive (harness/transport failure)**, NEVER as `agreed`—even when both builds fail with the exact same infrastructure error. Record inconclusive inputs separately under `comparison.inconclusive`, leave `differs: null` on related decisions/probes, and exit `1` whenever `comparison.inconclusive.length > 0`.
+- **Outcome.** Exit 0 only when every case step of every build passed and, with 2 builds, every compared input agreed with zero differences and zero inconclusive harness/transport failures. Any failed or not-run case, any difference, any inconclusive harness/transport failure, any builder that failed to finish, or any unknown commit exits 1. Selection errors and invalid options exit 2. A not-run step never counts as passed.
 
 Each reported item lands in the first group whose condition holds, checked in this order:
 
@@ -33,12 +34,13 @@ Each reported item lands in the first group whose condition holds, checked in th
 - `ports`: `stdout`, `stderr`, `spawn` (synchronous process runner, default `spawnSync`), `runAgent({agent, cwd, input, env, log})` (async; resolves `{code}`), `agents` (agent definitions, default `loadAgentDefinitions`), `tmpdir` (default `os.tmpdir()`), `env` (default `process.env`), `now` and `id`.
 - Agent choice: `agent` matches a definition's `name` or `id`, ignoring case; without it, the first definition. An unknown name prints `Unknown agent: NAME` to `stderr` and exits 2 before any work. The agent command and arguments come from `agentCommand`. The agent's environment is `jobEnvironment(env, {stripGithubTokens: true})` plus the definition's own `env`, so a builder cannot change GitHub. Builders and the prober run at the same time. An agent run that passes its time limit is stopped (the whole process group) and counts as not finished.
 - Steps:
-  1. Resolve the Git root and the selected Stories with the compiled checker's selection rules. Only Stories with at least one runnable CLI step can be built; when none has one, print `Blind build needs a Story with a CLI entry: STORY: REASON` lines and exit 2.
+  1. Resolve the Git root and the selected Stories with the compiled checker's selection rules. Stories with at least one runnable `cli` or `http` step can be built; when none has one, print `Blind build needs a Story with a CLI entry (or HTTP target): STORY: REASON` lines and exit 2.
   2. Build the packet and write the manifest to `.pdd/blind-build/ID/manifest.json`: `{id, commit, dirty, stories, files: [{path, sha256, bytes}], excluded: ["user_stories/", "tests/", "selected scenarios", "code", "chat"], isolation: "folder"}`.
   3. Make `TMP/pdd-blind-ID/build-N/` (and `probe/` with 2 builds), copy the packet into each, and start the agents with the briefs below. Agent logs go to `.pdd/blind-build/ID/build-N.log` and `probe.log`.
-  4. For each finished build, run the compiled checker with `implementationRoot` set to the build folder. An unfinished build is not checked.
-  5. With 2 finished builds, run each collected input on both builds with the compiled checker's CLI rules and compare.
+  4. For each finished build, run `executeCodeTestReport` with `implementationRoot` set to the build folder. An unfinished build is not checked.
+  5. With 2 finished builds, run each collected input on both builds over its transport (`cli` via `runCliStep`, `http` via managed `createHttpSession` shut down cleanly in `finally`) and compare via `compareBuilds` (never counting harness/transport/infra errors as agreement).
   6. Write the report to `.pdd/blind-build/ID/report.json` and `.pdd/blind-build/latest.json`, then print it.
+- Export `isHarnessOrInfraFailure(result)` and `compareBuilds(builds, collected, ports)` for direct verification of transport/infra failure classification and multi-transport comparison.
 - Same `.pdd` symlink guards and `.pdd/.gitignore` seeding as the compiled checker. The build folders are kept so a person can read the code; the report names them.
 
 ### Briefs
@@ -80,7 +82,7 @@ An agent that runs out of time may only need more time, or it may be stuck on a 
 `{target: "blind-build", id, commit, dirty, agent_runs, agent, isolation: "folder", manifest, builds, comparison, decisions, probes}`:
 
 - `builds`: one per build, `{build, folder, finished, checkpoint, cases: {passed, total}, stories}` (`checkpoint` is null for a finished build), where `stories` has the compiled checker's Story rows. An unfinished build has `cases: null` and `stories: []`.
-- `comparison` (null with 1 build, and null with `comparison_skipped: "build-N not finished"` when a build did not finish): `{inputs, agreed, differences, dropped}`. Each difference is `{source, topic, entry_path, operation, input, results}` with `source` `case`, `decision` or `probe`, and `results` one `{exit_code, stdout, stderr}` (or `{not_run: REASON}`) per build. `dropped` lists `{source, topic, input, reason}`.
+- `comparison` (null with 1 build, and null with `comparison_skipped: "build-N not finished"` when a build did not finish): `{inputs, agreed, differences, inconclusive, dropped}`. Each difference is `{source, topic, entry_path, operation, input, results}` with `source` `case`, `decision` or `probe`, and `results` one transport result per build. Each `inconclusive` entry is `{source, topic, entry_path, operation, input, reason, results}` for any input where either build suffered a harness, transport, or infrastructure failure. `dropped` lists `{source, topic, input, reason}`.
 - `decisions`: per build, the list from `pdd-decisions.json` with `differs` set to true, false or null (not compared) for its example.
 - `probes`: the prober's list with `differs` per probe (true when any of its inputs differs) and `separating_inputs`.
 
@@ -94,7 +96,8 @@ With one build: `Blind build: 12/12 cases · 1 build · 5 decisions`. With 2 bui
 
 ## Dependencies
 
-- [Compiled Story checker](compiled-test.prompt.md): Story selection, CLI step rules, `implementationRoot` and the CLI input runner.
-- [Runtime seam](runtime-seam.prompt.md#public-contract): `captureSource` selects the prompt packet; `checkInput` admits inputs.
+- [Compiled Story checker](compiled-test.prompt.md): Story selection, `executeCodeTestReport`, `implementationRoot`, `runCliStep`, and `writeLocalReport`.
+- [Language-agnostic code transports](code-transports.prompt.md): `createHttpSession` and `isTransportOrHarnessError`.
+- [Runtime seam](runtime-seam.prompt.md#public-contract): `captureSource`, `checkInput`, `exactValue`, `parseScenarioJson`, and `stringifyScenarioJson`.
 - [Own-agent adapters](agent-adapters.prompt.md): `agentCommand` and `jobEnvironment` (from `src/shared/agent-process.mjs`).
 - [Agent definitions](agent-config.prompt.md): `loadAgentDefinitions`.
