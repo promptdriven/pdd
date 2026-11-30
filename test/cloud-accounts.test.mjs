@@ -1203,7 +1203,7 @@ test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolatio
   assert.equal((await invokeCli(['accounts', 'auto', 'on'], sb)).exit, 0);
   for (const sh of ['/bin/bash', '/bin/zsh']) {
     if (existsSync(sh)) {
-      const parseCheck = spawnSync(sh, ['-c', 'source "$1"', '--', aliasZsh], { encoding: 'utf8' });
+      const parseCheck = spawnSync(sh, ['-c', 'source ./.zshrc'], { cwd: sb.home, encoding: 'utf8' });
       assert.equal(parseCheck.status, 0, `${sh} sourced profile with prior aliases cleanly: ${parseCheck.stderr}`);
     }
   }
