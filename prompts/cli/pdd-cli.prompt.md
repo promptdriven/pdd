@@ -104,6 +104,7 @@ skill sync and the cached release notice.
 - [Issue dependency graph](issue-dependency-graph.prompt.md): required generation and verification context for graph dispatch.
 - [Stateless proof](prove.prompt.md): required generation and verification context for `pdd prove` dispatch.
 - [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md): required native context for Autopilot subcommand dispatch (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`).
+- [Universal Autopilot metrics CLI](metrics-command.prompt.md): required native context for `pdd metrics` dispatch.
 - [Command catalog](command-catalog.prompt.md): required authoring/generation/runtime/verification/testing context for route facts, complete help entries and `PUBLIC_HELP_TEXT` heading, closing, Learn PDD and prompting topic templates. This module renders the common help wrapper and forwards parsed values; it does not own a second help table.
 - [Argument parser](argument-parser.prompt.md) is required for authoring,
   generation, runtime, verification and testing: it owns command validation and
@@ -115,6 +116,8 @@ Native integration uses the public APIs linked in the route sections below. Runt
 ## Autopilot dispatch
 
 For the 7 Autopilot catalog dispositions (`autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`), lazily import [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md) (`autopilot ?? await import('./autopilot/cli-and-ledger.mjs')`) and call `runAutopilotCommand({ subcommand: plan.local.slice(10), args: [...plan.operands], flags: { ...plan.options }, cwd, env, deps: autopilotPorts })`. Support optional `dependencies.autopilot` and `dependencies.autopilotPorts` for tests, keeping `src/autopilot/cli-and-ledger.mjs` lazily imported only when an Autopilot route runs (never for `--help`, `--version`, or completion). Validate that `exitCode` is an integer in `0..255`, write any non-empty `stdout` or `stderr` with one trailing newline, and return `exitCode`. An invalid reply or exception prints one finite stderr line (`Autopilot failed.` plus `reason(error)`) and returns `1`. Skip post-command skill sync and cached release notices on all 7 `autopilot-*` routes.
+
+For `metrics` (`pdd metrics`), lazily import [Universal Autopilot metrics CLI](metrics-command.prompt.md) (`metrics ?? await import('./cli/metrics-command.mjs')`) and call `runMetricsCommand({ options: { ...plan.options }, cwd, env, deps: metricsPorts })`. Support optional `dependencies.metrics` and `dependencies.metricsPorts` for tests. Validate `exitCode` in `0..255`, write non-empty `stdout`/`stderr` with one trailing newline, and return `exitCode` (on invalid reply or unexpected throw, print `Metrics failed.` plus `reason(error)` to stderr and return `1`). Skip post-command skill sync and cached release notices on `metrics`.
 
 ## Product commands
 

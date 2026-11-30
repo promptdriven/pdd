@@ -3,6 +3,7 @@
 // Layer-1 core check: verify every Story acceptance criterion has >=1 check in paired runtime JSON scenario(s).
 import { posix } from 'node:path';
 import { V1_SCENARIO_SCHEMA, criterionContentId, extractStoryCriteria } from '../../scenario-compile.mjs';
+import { normalizeLineEndings } from '../../shared/story-criteria.mjs';
 import { isCandidateScenarioJsonPath } from '../../shared/test-paths.mjs';
 import { formatTeachingDetail, readSafeUtf8 } from './diagnostics.mjs';
 
@@ -19,7 +20,7 @@ export function isCandidateScenarioJson(relPath) {
 }
 
 function findCriterionLines(storyText, acs) {
-  const lines = String(storyText ?? '').split(/\r?\n/);
+  const lines = normalizeLineEndings(String(storyText ?? '')).split('\n');
   const result = new Map();
   let inCriteria = false;
   let acIdx = 0;

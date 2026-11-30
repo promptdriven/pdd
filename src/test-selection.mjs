@@ -9,8 +9,8 @@ import {
   isCandidateScenarioJsonPath,
   isPddScenarioJsonFile,
 } from './shared/test-paths.mjs';
+import { hasAcceptanceHeading } from './shared/story-criteria.mjs';
 
-const AC_HEADING = /(?<![^\n])##[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*(?![^\n])/i;
 const storyName = path => basename(path).replace(/\.md$/, '');
 const folders = path => path.split('/').slice(0, -1);
 
@@ -19,7 +19,7 @@ const folders = path => path.split('/').slice(0, -1);
 export const isStoryPath = path =>
   path.endsWith('.md') && folders(path).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(path));
 
-export const hasAcceptance = text => AC_HEADING.test(text);
+export const hasAcceptance = text => hasAcceptanceHeading(text);
 
 const isTestFolderJson = path => isCandidateScenarioJsonPath(path);
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
