@@ -243,8 +243,13 @@ function classifyLedgerRun(e) {
 }
 
 function webPrUrl(raw, repo, number) {
-  if (typeof raw?.html_url === 'string' && raw.html_url.startsWith('https://')) return raw.html_url;
-  if (typeof raw?.url === 'string' && raw.url.startsWith('https://') && !raw.url.includes('api.github.com')) return raw.url;
+  for (const cand of [raw?.html_url, raw?.url]) {
+    if (typeof cand !== 'string') continue;
+    try {
+      const u = new URL(cand);
+      if (u.protocol === 'https:' && u.hostname === 'github.com') return cand;
+    } catch {}
+  }
   return `https://github.com/${repo}/pull/${number}`;
 }
 
@@ -275,7 +280,12 @@ export function calculateMetricsReport({ repos = [], windowSpec, nowMs = Date.no
       if (!det.match) continue;
       const createdMs = parseMs(raw.createdAt ?? raw.created_at), mergedMs = parseMs(raw.mergedAt ?? raw.merged_at), closedMs = parseMs(raw.closedAt ?? raw.closed_at);
       const state = Number.isFinite(mergedMs) || String(raw.state ?? '').toUpperCase() === 'MERGED' ? 'merged' : (String(raw.state ?? '').toLowerCase() === 'open' ? 'open' : 'closed');
-      if (state === 'merged' && inWin(mergedMs)) { rc.mergedInWindow += 1; totals.mergedInWindow += 1; }
+      if (state === 'merged' && inWin(mergedMs)) {
+        rc.mergedInWindow += 1;
+        totals.mergedInWindow += 1;
+        const mRow = dailyMap.get(bucketDayForMs(mergedMs, windowSpec.timezone, windowSpec.dayStart).isoDate);
+        if (mRow) mRow.mergedInWindow += 1;
+      }
       if (!inWin(createdMs)) continue;
       const mergeSha = normSha(raw.mergeCommitSha ?? raw.merge_commit_sha ?? raw.mergeCommit?.oid);
       const reverted = state === 'merged' && (revertedPrs.has(number) || (mergeSha !== null && revertedShas.some(s => sameShaPrefix(s, mergeSha))));

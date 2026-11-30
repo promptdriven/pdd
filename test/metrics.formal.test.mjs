@@ -131,6 +131,7 @@ test('formal PRNG (250 worlds): conservation laws, denominator bounds, and zero-
     assert.equal(report.daily.reduce((s, d) => s + d.open, 0), tot.open, `world ${world}: daily open sum`);
     assert.equal(report.daily.reduce((s, d) => s + d.closedUnmerged, 0), tot.closedUnmerged, `world ${world}: daily closed sum`);
     assert.equal(report.daily.reduce((s, d) => s + d.reverted, 0), tot.reverted, `world ${world}: daily reverted sum`);
+    assert.equal(report.daily.reduce((s, d) => s + d.mergedInWindow, 0), tot.mergedInWindow, `world ${world}: daily mergedInWindow sum`);
 
     // Rate nullability and [0, 100] bounds
     if (tot.decided === 0) assert.equal(tot.mergeRateDecidedPct, null);
