@@ -5037,8 +5037,427 @@ export async function applyPendingCaseWithHandoff(input, ports = {}) {
   return rawApplyPendingCaseWithHandoff(input, seamCasePorts(ports));
 }
 
+const SAVED_BATCH_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
+const SAVED_BATCH_HEAD_BYTES = 2048;
+const SAVED_BATCH_HEAD_CONCURRENCY = 32;
+const SAVED_SHA256_RE = /^[a-f0-9]{64}$/;
+
+function scanJsonStringEnd(text, start) {
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 92) {
+      i++;
+      if (i >= text.length) return -1;
+      continue;
+    }
+    if (ch === 34) return i;
+  }
+  return -1;
+}
+
+function peekTopLevelBatchRoot(head, expectedBatchName) {
+  let i = 0;
+  const n = head.length;
+  const skipWs = () => {
+    while (i < n) {
+      const ch = head.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i++;
+      else break;
+    }
+  };
+  skipWs();
+  if (i >= n || head.charCodeAt(i) !== 123) return null;
+  i++;
+  while (i < n) {
+    skipWs();
+    if (i >= n) return null;
+    if (head.charCodeAt(i) === 125) return null;
+    if (head.charCodeAt(i) !== 34) return null;
+    const keyEnd = scanJsonStringEnd(head, i);
+    if (keyEnd === -1) return null;
+    let key;
+    try { key = JSON.parse(head.slice(i, keyEnd + 1)); } catch { return null; }
+    i = keyEnd + 1;
+    skipWs();
+    if (i >= n || head.charCodeAt(i) !== 58) return null;
+    i++;
+    skipWs();
+    if (i >= n) return null;
+    const ch = head.charCodeAt(i);
+    if (ch === 34) {
+      const valEnd = scanJsonStringEnd(head, i);
+      if (valEnd === -1) return null;
+      let val;
+      try { val = JSON.parse(head.slice(i, valEnd + 1)); } catch { return null; }
+      i = valEnd + 1;
+      if (key === 'batch' && val !== expectedBatchName) return null;
+      if (key === 'version') return null;
+      if (key === 'root') return val;
+    } else if (ch === 123 || ch === 91) {
+      if (key === 'root' || key === 'batch' || key === 'version') return null;
+      let depth = 1;
+      i++;
+      while (i < n && depth > 0) {
+        const c = head.charCodeAt(i);
+        if (c === 34) {
+          const end = scanJsonStringEnd(head, i);
+          if (end === -1) return null;
+          i = end + 1;
+        } else {
+          if (c === 123 || c === 91) depth++;
+          else if (c === 125 || c === 93) depth--;
+          i++;
+        }
+      }
+      if (depth !== 0) return null;
+    } else {
+      const valStart = i;
+      while (i < n) {
+        const c = head.charCodeAt(i);
+        if (c === 44 || c === 125 || c === 32 || c === 9 || c === 10 || c === 13) break;
+        i++;
+      }
+      if (i === valStart || i >= n) return null;
+      const raw = head.slice(valStart, i);
+      if (key === 'version' && raw !== '1') return null;
+      if (key === 'root' || key === 'batch') return null;
+    }
+    skipWs();
+    if (i >= n) return null;
+    if (head.charCodeAt(i) === 44) { i++; continue; }
+    if (head.charCodeAt(i) === 125) return null;
+    return null;
+  }
+  return null;
+}
+
+const isPlainSavedObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isSafeSavedRelative = path => typeof path === 'string' && path.length > 0 && !path.startsWith('/') && !path.includes('\\')
+  && path.split('/').every(part => part && part !== '.' && part !== '..');
+const isDiagnosticSavedBatch = batch => batch?.diagnostic_subset === true || batch?.rows?.some(row => row?.diagnostic_subset === true);
+const isValidSavedStorySnapshot = (snapshot, story, tests) => isPlainSavedObject(snapshot)
+  && snapshot.story_path === story
+  && !(Array.isArray(snapshot.unavailable) && snapshot.unavailable.length > 0)
+  && Array.isArray(snapshot.tests) && tests.every(test => snapshot.tests.includes(test))
+  && Array.isArray(snapshot.files) && snapshot.files.length > 0
+  && snapshot.files.every(file => isPlainSavedObject(file) && typeof file.path === 'string' && SAVED_SHA256_RE.test(file.sha256 ?? ''))
+  && Array.isArray(snapshot.references)
+  && snapshot.references.every(ref => isPlainSavedObject(ref) && typeof ref.kind === 'string' && typeof ref.target === 'string');
+
+function resolveSavedBatchStory(batch, row) {
+  if (row.story.endsWith('.md')) return row.story;
+  if (isSafeSavedRelative(row.story_path) && row.story_path.endsWith('.md') && basename(row.story_path, '.md') === row.story) {
+    return row.story_path;
+  }
+  const candidates = [...new Set((Array.isArray(batch.files) ? batch.files : []).filter(file => isSafeSavedRelative(file)
+    && file.endsWith('.md') && basename(file, '.md') === row.story))];
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function hasCustomSavedEvidencePorts(ports) {
+  return typeof ports?.readDir === 'function'
+    || typeof ports?.readFile === 'function'
+    || typeof ports?.captureSource === 'function';
+}
+
+function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
+  const env = ports.env ?? process.env;
+  const canonical = ports.realpath ?? realpathSync;
+  const realCache = new Map();
+  const snapshotSets = new Map();
+  const standardCaptureCache = new Map();
+
+  const real = async targetPath => {
+    if (realCache.has(targetPath)) return realCache.get(targetPath);
+    let resolved;
+    try { resolved = await canonical(targetPath); } catch { resolved = resolve(targetPath); }
+    realCache.set(targetPath, resolved);
+    return resolved;
+  };
+
+  const runStandardCapture = (folder, opts, capKey) => {
+    if (standardCaptureCache.has(capKey)) {
+      const cached = standardCaptureCache.get(capKey);
+      if (cached.ok) return cached.value;
+      throw cached.error;
+    }
+    try {
+      const value = captureSource(folder, opts);
+      standardCaptureCache.set(capKey, { ok: true, value });
+      return value;
+    } catch (error) {
+      standardCaptureCache.set(capKey, { ok: false, error });
+      throw error;
+    }
+  };
+
+  const ensureSnapshotSet = (compareKey, folder, excludeFixtureProjects, allowMissingInterfaces, neededSeedTestsByStory) => {
+    let state = snapshotSets.get(compareKey);
+    if (!state) {
+      state = {
+        discovered: null,
+        storiesByPath: new Map(),
+        boundaryStories: new Set(),
+        perStoryCache: new Map(),
+        attemptedStories: new Set(),
+      };
+      snapshotSets.set(compareKey, state);
+    }
+
+    const pendingEntries = [...(neededSeedTestsByStory?.entries() ?? [])].filter(([story]) => !state.attemptedStories.has(story));
+    if (pendingEntries.length > 0) {
+      for (const [story] of pendingEntries) state.attemptedStories.add(story);
+      const seedTests = [...new Set(pendingEntries.flatMap(([, list]) => list).filter(Boolean))].sort();
+      if (seedTests.length > 0) {
+        try {
+          const capUnion = captureSource(folder, {
+            tests: seedTests,
+            appMap: null,
+            ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}),
+            ...(allowMissingInterfaces ? { allowMissingInterfaces: true } : {}),
+          });
+          const plans = Array.isArray(capUnion?.bindingPlans) ? capUnion.bindingPlans : [];
+          const scopedPlans = plans.filter(plan => plan?.boundary !== null);
+          const allScoped = scopedPlans.length > 0 && scopedPlans.length === plans.length;
+          const boundaryStorySet = new Set(scopedPlans.map(plan => plan?.story).filter(Boolean));
+          for (const boundaryStory of boundaryStorySet) state.boundaryStories.add(boundaryStory);
+          if (!allScoped && Array.isArray(capUnion?.stories)) {
+            for (const entry of capUnion.stories) {
+              if (typeof entry?.story_path === 'string' && !boundaryStorySet.has(entry.story_path)) {
+                state.storiesByPath.set(entry.story_path, entry);
+              }
+            }
+          }
+        } catch {
+          // Fall back cleanly to per-Story or standard capture when any Story fails preflight.
+        }
+      }
+    }
+    return state;
+  };
+
+  const ensureDiscovered = (state, folder, excludeFixtureProjects) => {
+    if (state.discovered) return state.discovered;
+    const found = findTests({ root: folder, ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}) });
+    const visibleSet = found?.visible instanceof Set ? found.visible : new Set();
+    const testsByStory = new Map();
+    for (const item of Array.isArray(found?.tests) ? found.tests : []) {
+      const storyPath = item?.storyPath ?? item?.doc?.story_path;
+      if (typeof storyPath !== 'string' || !storyPath) continue;
+      let set = testsByStory.get(storyPath);
+      if (!set) { set = new Set(); testsByStory.set(storyPath, set); }
+      for (const testPath of Array.isArray(item.files) ? item.files : [item.path]) {
+        if (typeof testPath === 'string' && testPath) set.add(testPath);
+      }
+    }
+    state.discovered = { visibleSet, testsByStory };
+    return state.discovered;
+  };
+
+  return async ({ root, comparisonRoot = root, withTests = false, anyRoot = false, limit = null } = {}) => {
+    const directory = join(resolve(env.PDD_STATE_DIR || join(env.HOME || homedir(), '.pdd', 'runtime')), 'batches');
+    let names;
+    try {
+      names = await fs.promises.readdir(directory);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { stories: [], warnings: [] };
+      return rawCreateSavedStoryEvidenceReader(seamSelectionPorts(ports))({ root, comparisonRoot, withTests, anyRoot, limit });
+    }
+    const all = names.filter(name => typeof name === 'string' && SAVED_BATCH_RE.test(name)).sort();
+    const windowed = Number.isSafeInteger(limit) && limit > 0 ? all.slice(-limit) : all;
+    if (!windowed.length) return { stories: [], warnings: [] };
+
+    const wanted = anyRoot ? null : await real(root);
+    const keepFlags = Array.from({ length: windowed.length }, () => true);
+
+    if (!anyRoot) {
+      let cursor = 0;
+      const concurrency = Math.min(SAVED_BATCH_HEAD_CONCURRENCY, windowed.length);
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        const buf = Buffer.allocUnsafe(SAVED_BATCH_HEAD_BYTES);
+        while (cursor < windowed.length) {
+          const idx = cursor++;
+          const batchPath = join(directory, windowed[idx], 'batch.json');
+          let fh;
+          try {
+            fh = await fs.promises.open(batchPath, 'r');
+            const { bytesRead } = await fh.read(buf, 0, SAVED_BATCH_HEAD_BYTES, 0);
+            const head = buf.subarray(0, bytesRead).toString('utf8');
+            const peekedRoot = peekTopLevelBatchRoot(head, windowed[idx]);
+            if (typeof peekedRoot === 'string' && await real(peekedRoot) !== wanted) {
+              keepFlags[idx] = false;
+            }
+          } catch {
+            // Keep unreadable or malformed entries so the raw reader reports exact warnings.
+          } finally {
+            if (fh) await fh.close();
+          }
+        }
+      }));
+    }
+
+    const selectedNames = [];
+    const batchTextByPath = new Map();
+    const snapshotOnlyKeys = new Map();
+    const wholeBatchKeys = new Set();
+    const neededStoriesByCompareKey = new Map();
+    const compareFolder = comparisonRoot === null ? null : await real(comparisonRoot);
+
+    for (let i = 0; i < windowed.length; i++) {
+      if (!keepFlags[i]) continue;
+      const name = windowed[i];
+      const batchPath = join(directory, name, 'batch.json');
+      let text;
+      try {
+        text = await fs.promises.readFile(batchPath, 'utf8');
+        batchTextByPath.set(batchPath, text);
+      } catch {
+        selectedNames.push(name);
+        continue;
+      }
+      let batch;
+      try {
+        batch = JSON.parse(text);
+        if (!isPlainSavedObject(batch) || batch.version !== 1 || batch.batch !== name
+          || typeof batch.root !== 'string' || !Array.isArray(batch.rows)) {
+          throw Error('invalid batch');
+        }
+      } catch {
+        selectedNames.push(name);
+        continue;
+      }
+      if (isDiagnosticSavedBatch(batch)) continue;
+      if (!anyRoot && await real(batch.root) !== wanted) continue;
+      const legacy = !Object.hasOwn(batch, 'intent');
+      if (batch.intent !== 'check' && !legacy) continue;
+
+      const rowsValid = batch.rows.every(row => isPlainSavedObject(row)
+        && isSafeSavedRelative(row.test) && isSafeSavedRelative(row.story) && Array.isArray(row.request_ids));
+      const resolvedStories = rowsValid ? batch.rows.map(row => resolveSavedBatchStory(batch, row)) : null;
+      const allStoriesResolved = Boolean(resolvedStories && resolvedStories.every(s => s !== null));
+
+      if (!withTests && !legacy && allStoriesResolved && batch.rows.every(row => row.request_ids.length === 0)) {
+        continue;
+      }
+
+      selectedNames.push(name);
+
+      if (compareFolder !== null && allStoriesResolved && SAVED_SHA256_RE.test(batch.source_sha256 ?? '')) {
+        const excludeFixtureProjects = batch.exclude_fixture_projects === true;
+        const allowMissingInterfaces = batch.lazy_interfaces === true;
+        const compareKey = JSON.stringify([compareFolder, excludeFixtureProjects, allowMissingInterfaces]);
+        const selectedByStory = new Map();
+        for (let r = 0; r < batch.rows.length; r++) {
+          const story = resolvedStories[r];
+          if (!selectedByStory.has(story)) selectedByStory.set(story, new Set());
+          selectedByStory.get(story).add(batch.rows[r].test);
+        }
+        const snapshots = Array.isArray(batch.contract_snapshots) ? batch.contract_snapshots : [];
+        let needsWholeBatch = false;
+        for (const [story, testSet] of selectedByStory) {
+          const storyTests = [...testSet].sort();
+          if (snapshots.some(item => isValidSavedStorySnapshot(item, story, storyTests))) {
+            const capKey = JSON.stringify([compareFolder, storyTests, excludeFixtureProjects, allowMissingInterfaces]);
+            if (!wholeBatchKeys.has(capKey)) {
+              const prev = snapshotOnlyKeys.get(capKey);
+              if (prev && prev.story !== story) {
+                snapshotOnlyKeys.delete(capKey);
+                wholeBatchKeys.add(capKey);
+              } else {
+                snapshotOnlyKeys.set(capKey, { story, compareKey, excludeFixtureProjects, allowMissingInterfaces });
+                if (!neededStoriesByCompareKey.has(compareKey)) neededStoriesByCompareKey.set(compareKey, new Map());
+                // Overwrite so the newest batch supplies the seed test list for each Story.
+                if (storyTests.length) neededStoriesByCompareKey.get(compareKey).set(story, storyTests);
+              }
+            }
+          } else {
+            needsWholeBatch = true;
+          }
+        }
+        if (needsWholeBatch) {
+          const allBatchTests = [...new Set(batch.rows.map(row => row.test))].sort();
+          const batchCapKey = JSON.stringify([compareFolder, allBatchTests, excludeFixtureProjects, allowMissingInterfaces]);
+          wholeBatchKeys.add(batchCapKey);
+          snapshotOnlyKeys.delete(batchCapKey);
+        }
+      }
+    }
+
+    if (!selectedNames.length) return { stories: [], warnings: [] };
+
+    const fastCapture = (folder, opts = {}) => {
+      const excludeFixtureProjects = opts.excludeFixtureProjects === true;
+      const allowMissingInterfaces = opts.allowMissingInterfaces === true;
+      const tests = Array.isArray(opts.tests) ? opts.tests : [];
+      const compareKey = JSON.stringify([folder, excludeFixtureProjects, allowMissingInterfaces]);
+      const capKey = JSON.stringify([folder, tests, excludeFixtureProjects, allowMissingInterfaces]);
+
+      if (snapshotOnlyKeys.has(capKey) && !wholeBatchKeys.has(capKey)) {
+        const { story } = snapshotOnlyKeys.get(capKey);
+        const state = ensureSnapshotSet(
+          compareKey,
+          folder,
+          excludeFixtureProjects,
+          allowMissingInterfaces,
+          neededStoriesByCompareKey.get(compareKey),
+        );
+        if (state.boundaryStories.has(story)) {
+          return runStandardCapture(folder, opts, capKey);
+        }
+        const live = state.storiesByPath.get(story);
+        if (live && Array.isArray(live.tests) && tests.every(testPath => live.tests.includes(testPath))) {
+          return { sha256: null, stories: [live] };
+        }
+        const { visibleSet, testsByStory } = ensureDiscovered(state, folder, excludeFixtureProjects);
+        const storySiblings = testsByStory.get(story);
+        if (storySiblings && tests.length > 0 && tests.every(testPath => storySiblings.has(testPath) && visibleSet.has(testPath))) {
+          const allSiblingsSelected = tests.length === storySiblings.size;
+          if (!state.perStoryCache.has(story)) {
+            try {
+              const single = captureSource(folder, {
+                tests: [...storySiblings].sort(),
+                appMap: null,
+                ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}),
+                ...(allowMissingInterfaces ? { allowMissingInterfaces: true } : {}),
+              });
+              const hasBoundary = Array.isArray(single?.bindingPlans)
+                && single.bindingPlans.some(plan => plan?.boundary !== null);
+              if (hasBoundary) state.boundaryStories.add(story);
+              const value = { sha256: null, stories: Array.isArray(single?.stories) ? single.stories : null };
+              state.perStoryCache.set(story, { ok: true, hasBoundary, value });
+            } catch (error) {
+              state.perStoryCache.set(story, { ok: false, error });
+            }
+          }
+          const cached = state.perStoryCache.get(story);
+          if (cached.ok) {
+            if (!cached.hasBoundary || allSiblingsSelected) return cached.value;
+          } else if (allSiblingsSelected) {
+            throw cached.error;
+          }
+        }
+      }
+
+      return runStandardCapture(folder, opts, capKey);
+    };
+
+    const rawReader = rawCreateSavedStoryEvidenceReader(seamSelectionPorts({
+      ...ports,
+      env,
+      realpath: real,
+      readDir: () => selectedNames,
+      readFile: filePath => (batchTextByPath.has(filePath) ? batchTextByPath.get(filePath) : initialReadFileSync(filePath, 'utf8')),
+      captureSource: fastCapture,
+    }));
+    return rawReader({ root, comparisonRoot, withTests, anyRoot, limit: null });
+  };
+}
+
 export function createSavedStoryEvidenceReader(ports = {}) {
-  return rawCreateSavedStoryEvidenceReader(seamSelectionPorts(ports));
+  if (hasCustomSavedEvidencePorts(ports)) {
+    return rawCreateSavedStoryEvidenceReader(seamSelectionPorts(ports));
+  }
+  return createFastDefaultSavedStoryEvidenceReader(ports);
 }
 
 export async function resendableStoryChecks(input, ports = {}) {
@@ -5046,7 +5465,10 @@ export async function resendableStoryChecks(input, ports = {}) {
 }
 
 export async function savedStoryEvidence(input, ports = {}) {
-  return rawSavedStoryEvidence(input, seamSelectionPorts(ports));
+  if (hasCustomSavedEvidencePorts(ports)) {
+    return rawSavedStoryEvidence(input, seamSelectionPorts(ports));
+  }
+  return createFastDefaultSavedStoryEvidenceReader(ports)(input);
 }
 
 function commandWords(input = {}) {
