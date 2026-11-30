@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/story-lint.prompt.md
 import { isAbsolute } from 'node:path';
+import { normalizeLineEndings } from './shared/story-criteria.mjs';
 
 const NUMBERED_ITEM = /^\s*\d+[.)]\s+\S/;
 const BULLET_ITEM = /^ {0,3}[-*+]\s+\S/;
@@ -25,8 +26,9 @@ const trimExcerpt = line => {
 };
 
 export function lintStory(text, { path = 'user_stories/story.md', criteriaHygiene = true } = {}) {
-  const cleaned = String(text ?? '').replace(/<!--[\s\S]*?-->/g, comment => comment.replace(/[^\r\n]/g, ' '));
-  const rawLines = String(text ?? '').split(/\r?\n/), lines = cleaned.split(/\r?\n/);
+  const normalized = normalizeLineEndings(String(text ?? ''));
+  const cleaned = normalized.replace(/<!--[\s\S]*?-->/g, comment => comment.replace(/[^\n]/g, ' '));
+  const rawLines = normalized.split('\n'), lines = cleaned.split('\n');
   const problems = [];
   const numberedCriteria = [], bulletCriteria = [];
   let fence = null, section = 'intro', criteriaHeadingLine = null, criteriaHeadingRaw = '';

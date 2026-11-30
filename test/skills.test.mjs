@@ -15,6 +15,7 @@ const EXPECTED_REFERENCES = [
   'PROMPT-REVIEW-RULES.md',
   'SOLVE.md',
   'adversarial-audit.md',
+  'design-craft.md',
   'formal.md',
   'ports-and-cli.md',
   'product.md',

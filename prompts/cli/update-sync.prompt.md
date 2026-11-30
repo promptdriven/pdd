@@ -1,6 +1,6 @@
 # Changed-file ownership map
 
-Own `src/core/changed-map.mjs` and the read-only compatibility wrapper `src/update-sync.mjs`. Export `analyzeChangedMap`, `extractDiffSummary`, `formatChangedMapText`, and `formatChangedMapJson` from `src/core/changed-map.mjs`, and `runUpdate`, `analyzeUpdate`, `extractDiffSummary`, `formatUpdateText`, and `formatUpdateJson` from `src/update-sync.mjs`.
+Own `src/core/changed-map.mjs` and the read-only compatibility wrapper `src/update-sync.mjs`. Export `analyzeChangedMap`, `extractDiffSummary`, `reminderForModule`, `formatChangedMapText`, and `formatChangedMapJson` from `src/core/changed-map.mjs`, and `runUpdate`, `analyzeUpdate`, `extractDiffSummary`, `formatUpdateText`, and `formatUpdateJson` from `src/update-sync.mjs`.
 
 Map touched repository files (explicit paths, a Git `--from RANGE`, `--branch`, `--all`, or working-tree changes) to their owning `.prompt.md` contracts through [File owner lookup](file-owner.prompt.md), summarize unified diff line counts and changed top-level symbols across JS/TS, Python, Go, and Rust, report genuine unowned product source files without noisy non-product clutter, and perform instant offline structural checks with zero file writes and zero AI or network calls.
 
@@ -8,7 +8,7 @@ Map touched repository files (explicit paths, a Git `--from RANGE`, `--branch`, 
 
 - **Strictly read-only offline core.** Inspect local Git metadata and working-tree files only. Spawn zero AI subprocesses, make zero network or interpreter calls, and never write `.pdd/sync/` sidecars, `.prompt.md` files, source headers, or `pdd-bindings.json`.
 - **Scoped target selection (mutually exclusive modes).**
-  - Explicit `files`: scope strictly to those repository-relative regular files. Reject combining `files` with `--from`, `--branch`, or `--all` (`exit 2`). Detect untracked explicit files so newly added files report full line additions and symbols.
+  - Explicit `files`: scope strictly to those repository-relative regular files. Reject combining `files` with `--from`, `--branch`, or `--all` (`exit 2`). Reuse the repository's working-tree Git status (`status`, `renamedFrom`, `untracked`) for queried files, discovered modules, and needed owning prompts (without inspecting unrelated dirty paths in the repository) so newly staged, intent-to-add, untracked, renamed, and 0-byte added files match `working-tree` scope (including full line additions and symbols on unborn repositories).
   - Range `from`: accept `<base>..<head>` or `<base>` (normalized to `<base>..HEAD`). Reject empty strings, length `> 256`, whitespace, ASCII control characters, `...`, multiple `..`, or any segment starting with `-` (`exit 2`) before calling Git. Resolve touched paths with `--literal-pathspecs`, `core.quotepath=false`, and `--no-ext-diff`.
   - Branch mode (`branch: true` / `--branch`): resolve the local default base ref (`origin/HEAD`, `origin/main`, `origin/master`, `main`, or `master`), compute `merge-base(defaultBranch, HEAD)..HEAD` merged with working-tree changes, and compute unified diff stats against that merge base.
   - Full-repo mode (`all: true` / `--all`): inspect all Git-tracked non-secret regular files merged with working-tree status (distinguishing unmodified tracked entries from working-tree changes) so every prompt-owned module is audited without silent skips.
@@ -25,14 +25,26 @@ Map touched repository files (explicit paths, a Git `--from RANGE`, `--branch`, 
   - When a touched path is a `.prompt.md`, refuse active misplaced test prompts (`isTestPromptPath`, `exit 1`) and gather owned modules from bindings, `promptClaims`, and eligible non-secret production code files.
   - Refuse missing/unreadable owning prompts for active modules, invalid or non-`.prompt.md` prompt paths, prompt-less `pdd-bindings.json` entries, and misplaced test prompt owners (`exit 1`).
   - Extract `+added`/`-removed` line counts and changed top-level symbols across JS/TS, Python, Go, and Rust (`added`, `removed`, `updated`).
-  - Track which owning prompts actually changed in the inspected scope (`changedPromptTargets`: touched/renamed prompts in `working-tree`, `from`, and `branch` scopes; working-tree-modified prompts in `all` scope; diff-touched or added prompts in `files` scope).
+  - Track which owning prompts actually changed in the inspected scope (`changedPromptTargets`: touched/renamed prompts in `working-tree`, `from`, and `branch` scopes; working-tree-modified prompts in `all` scope; working-tree-touched or diff-touched queried/owning prompts in `files` scope). In `files` scope, also preserve working-tree Git status (staged-added, intent-to-add, untracked, renamed) for discovered modules when a touched prompt pulls in owned code files.
   - Classify each `(module, owner)` pair in strict precedence order:
     1. `deleted`: a bound module path is missing/deleted on disk while still bound in `pdd-bindings.json`.
     2. `prompt-stale`: strictly when a leftover legacy `(sha256: ...)` / `sha256=` code header exists and its hash disagrees with the current prompt (`headerState === 'stale'`).
     3. `reconciled`: the code module changed in scope (`diff.added > 0 || diff.removed > 0 || renamedFrom || untracked || status === 'A'`) AND its owning prompt also changed in the same scope (`changedPromptTargets.has(owner)`).
     4. `changed`: the code module changed in scope AND its owning prompt did NOT change in scope. This is an informational advisory status (valid for pure code bugfixes or 2-PR prompt/code workflows), NEVER a hard `--check` failure.
-    5. `current`: valid modern hashless `// Prompt:` headers (`headerState === 'none'`), matching legacy hashes (`headerState === 'current'`), and `pdd-bindings.json` entries (`headerRow === null && promptText !== null`) pointing to an existing prompt when the code module did not change. Never emit failing `unpinned`.
-  - Aggregate each prompt group's `status` by precedence `prompt-stale` > `deleted` > `changed` > `reconciled` > `current`, and include `prompt_changed: boolean`.
+    5. `prompt-changed`: the code module did NOT change in scope AND its owning prompt changed in scope (`changedPromptTargets.has(owner)`), with a valid hashless header, `pdd-bindings.json` binding, or non-stale legacy hash. This is an informational advisory status (valid when a prompt edit does not change behavior or in prompt-first PRs), NEVER a hard `--check` failure.
+    6. `current`: valid modern hashless `// Prompt:` / `Generated from` headers (`headerState === 'none'`), matching legacy hashes (`headerState === 'current'`), and `pdd-bindings.json` entries (`headerRow === null && promptText !== null`) pointing to an existing prompt when neither the code module nor its owning prompt changed in scope. Never emit failing `unpinned`.
+
+  | Condition (in precedence order) | Module `status` | `--check` | Reminder message (`reminderForModule`) |
+  |---|---|---|---|
+  | Bound module missing/deleted on disk | `deleted` | fail (`exit 1`) | `null` (added to `drifted`) |
+  | Legacy `sha256` header disagrees (`headerState === 'stale'`) | `prompt-stale` | fail (`exit 1`) | `null` (added to `drifted`) |
+  | `codeChanged && promptChanged` | `reconciled` | pass (`exit 0`) | `null` |
+  | `codeChanged && !promptChanged` | `changed` | pass (`exit 0`) | `Verify <owner> still matches <path> (OK for pure bugfixes or split prompt/code PRs).` |
+  | `!codeChanged && promptChanged` | `prompt-changed` | pass (`exit 0`) | `<owner> changed; regenerate or verify <path> (OK when the edit does not change behavior).` |
+  | `!codeChanged && !promptChanged` | `current` | pass (`exit 0`) | `null` |
+
+  - Aggregate each prompt group's `status` by precedence `prompt-stale` > `deleted` > `changed` > `prompt-changed` > `reconciled` > `current`, and include `prompt_changed: boolean`.
+  - Keep `reminderForModule({ path, owner, status })` in `src/core/changed-map.mjs` as the single source of truth for advisory reminders, shared by `formatChangedMapText` and `src/update-sync.mjs`.
 - **Clean `unowned` filtering.**
   - In implicit scopes (`working-tree`, `from`, `branch`, `all`), exclude intentionally non-prompt-owned files from `unowned`: test files (`isTestOwnedPath`), `docs/**` / `doc/**`, `user_stories/**`, `prompts/**`, `fixtures/**`, `examples/**`, `.github/**`, `.pdd/**`, dotfiles and files inside dot-directories (such as `.local/config`), `pdd*.json`, `package*.json`, manifests/lockfiles/build configs (`Makefile`, `Dockerfile`, `tsconfig*.json`, etc.), non-code doc/data/config/asset extensions, paths excluded by `pdd-workspace.json` (`allowed_paths`), and configured ignore globs in `pdd.json` (`ignore`, `workspace.ignore`, `update.ignore`).
   - Still report genuine unowned product source code files (for example `src/legacy.py`) and eligible unowned binary files, and in explicit `files` scope report queried unowned files directly.
@@ -41,8 +53,8 @@ Map touched repository files (explicit paths, a Git `--from RANGE`, `--branch`, 
   - Forward `{ cwd, files, from, all, branch, check, write }`.
   - Refuse `--write` (`write: true`) or `--check --write` with `exit 2`, zero writes, and a 4-part diagnostic naming location, read-only invariant, fix, and rerun command.
   - In default working-tree `--check` mode (`check: true`, no `files`/`--from`/`--all`/`--branch`), whenever `modules.length === 0 && prompts.length === 0` (regardless of whether `scope.files` contains untracked non-module files such as `.local/config`), automatically widen to `all: true` (`scope.widened_from = "working-tree"`) and propagate any widening error (`exit 1` / `exit 2`) fail-closed instead of swallowing it.
-  - Populate `drifted` ONLY with objectively broken/stale module entries (`status === 'prompt-stale' || status === 'deleted'`). Populate `reminders` with advisory code-only changes (`status === 'changed'`), each with message `Verify <prompt> still matches <module> (OK for pure bugfixes or split prompt/code PRs).` and include clear per-prompt `instructions` and human text `reminder:` lines.
-  - In `--check` mode, return `ok: false, exitCode: 1` ONLY when `drifted.length > 0` (or on structural ownership errors such as missing prompt, invalid prompt path, or misplaced test prompt); return `ok: true, exitCode: 0` for valid hashless/binding `current`, co-changed `reconciled`, and code-only `changed` reminders.
+  - Populate `drifted` ONLY with objectively broken/stale module entries (`status === 'prompt-stale' || status === 'deleted'`). Populate `reminders` from `reminderForModule(mod)` for advisory code-only (`status === 'changed'`) and prompt-only (`status === 'prompt-changed'`) entries, and include those messages in per-prompt `instructions` and human text `reminder:` lines.
+  - In `--check` mode, return `ok: false, exitCode: 1` ONLY when `drifted.length > 0` (or on structural ownership errors such as missing prompt, invalid prompt path, or misplaced test prompt); return `ok: true, exitCode: 0` for valid hashless/binding `current`, co-changed `reconciled`, code-only `changed`, and prompt-only `prompt-changed` reminders.
   - In plan mode (`check: false, write: false`), return `schema_version: "pdd.update-sync.v1"` with `ok: true, exitCode: 0`, `updated: []`, and zero writes.
 
 ## Public contract
@@ -50,6 +62,7 @@ Map touched repository files (explicit paths, a Git `--from RANGE`, `--branch`, 
 - `src/core/changed-map.mjs`:
   - `analyzeChangedMap({ cwd, files, from, all, branch }, ports) -> { ok, exitCode, error, root, report }` (`schema_version: "pdd.changed-map.v1"`, `report: { schema_version, ok, scope, prompts, modules, unowned }`)
   - `extractDiffSummary(diffText) -> { added, removed, changed_symbols }`
+  - `reminderForModule({ path, owner, status }) -> string | null`
   - `formatChangedMapText(report, heading?) -> string`
   - `formatChangedMapJson(report) -> string`
 - `src/update-sync.mjs`:

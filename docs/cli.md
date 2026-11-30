@@ -152,16 +152,18 @@ manifests, lockfiles, and configured workspace ignores) without fabricating
 ownership.
 
 - Default: print each affected prompt's status (`current`, `reconciled`,
-  `changed`, `prompt-stale`, or `deleted`), diff stats, changed symbols, and
-  advisory reminders for code-only edits without writing files; exits 0. Use
+  `changed`, `prompt-changed`, `prompt-stale`, or `deleted`), diff stats,
+  changed symbols, and advisory reminders for code-only (`changed`) or
+  prompt-only (`prompt-changed`) edits without writing files; exits 0. Use
   `pdd status --changed` for the same overview alongside the Feature Map.
 - `--check`: read-only structural check that exits 1 only on broken ownership
   links (a missing or unreadable owning prompt, invalid prompt path, misplaced
   test prompt, dangling deleted binding, or a legacy `(sha256: ...)` header
   whose hash disagrees with its prompt). Path-only `Prompt:` headers,
   `pdd-bindings.json` bindings, co-changed code and prompt pairs (`reconciled`),
-  and code-only edits (`changed`, printed with an advisory reminder to verify
-  the owning prompt) exit 0.
+  code-only edits (`changed`, printed with an advisory reminder to verify the
+  owning prompt), and prompt-only edits (`prompt-changed`, printed with an
+  advisory reminder to regenerate or verify the owned module) exit 0.
 - `--json`: emit machine-readable `pdd.update-sync.v1` JSON (`scope`,
   `prompts`, `modules`, `unowned`, `drifted`, `reminders`, `updated`, `ok`).
 

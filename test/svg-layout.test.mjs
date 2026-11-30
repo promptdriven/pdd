@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { lintSvgLayouts } from '../src/svg-layout.mjs';
+import { lintRepoProject } from '../src/repo-hygiene-lint.mjs';
 import { discoverTestAndAppMaps } from '../src/core/ui/app-map-lint.mjs';
 import { workspace } from '../src/shared/workspace-policy.mjs';
 import { format, proseSha256, runCheck } from '../src/runtime-seam.mjs';
@@ -188,4 +189,139 @@ test('discoverTestAndAppMaps finds default app-map.json and scenario-declared ap
   });
   assert.deepEqual(testJsonPaths, ['tests/s.json']);
   assert.deepEqual([...mapPaths].sort(), ['app-map.json', 'custom/map.json']);
+});
+
+test('realistic .ui.svg mockups and 35-line CSS design-token fences pass offline lint while negative controls still fail/warn', t => {
+  const root = temp(t);
+  mkdirSync(join(root, 'prompts/views'), { recursive: true });
+  mkdirSync(join(root, 'src'), { recursive: true });
+
+  const cssTokens = [
+    ':root {',
+    '  --surface: #0b1120;',
+    '  --surface-raised: #111827;',
+    '  --surface-subtle: #1e293b;',
+    '  --ink: #f8fafc;',
+    '  --ink-muted: #94a3b8;',
+    '  --accent: #38bdf8;',
+    '  --accent-strong: #0284c7;',
+    '  --accent-ink: #082f49;',
+    '  --border: #334155;',
+    '  --border-strong: #475569;',
+    '  --positive: #10b981;',
+    '  --positive-bg: #064e3b;',
+    '  --negative: #f43f5e;',
+    '  --negative-bg: #4c0519;',
+    '  --warning: #f59e0b;',
+    '  --focus-ring: #7dd3fc;',
+    '  --font-sans: system-ui, -apple-system, sans-serif;',
+    '  --font-mono: ui-monospace, SFMono-Regular, monospace;',
+    '  --text-base: 16px;',
+    '  --text-sm: 14px;',
+    '  --text-lg: 20px;',
+    '  --text-xl: 28px;',
+    '  --leading-body: 1.5;',
+    '  --radius-sm: 6px;',
+    '  --radius-md: 12px;',
+    '  --radius-pill: 999px;',
+    '  --space-1: 4px;',
+    '  --space-2: 8px;',
+    '  --space-3: 12px;',
+    '  --space-4: 16px;',
+    '  --space-5: 24px;',
+    '  --space-6: 32px;',
+    '  --max-width: 1120px;',
+    '}',
+  ];
+  assert.equal(cssTokens.length, 35);
+
+  const validPrompt = [
+    '# PaperHands portfolio',
+    '',
+    'Multi-view simulated stock portfolio screen with Portfolio, Market, and Activity views.',
+    '',
+    '## Appearance',
+    '',
+    '![Portfolio wide mockup](views/portfolio__wide.ui.svg)',
+    '',
+    'Illustrative relational mockup with design tokens:',
+    '',
+    '```css',
+    ...cssTokens,
+    '```',
+    '',
+    '## Operations',
+    '',
+    '- `render({ state }) -> { state, html }`',
+    '- `handle_event({ state, event }) -> { state, html }`',
+    '',
+    '## Dependencies',
+    '',
+    'None.',
+  ].join('\n') + '\n';
+
+  const realisticSvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540">',
+    '  <title>PaperHands portfolio</title>',
+    '  <desc>Illustrative relational mockup with realistic sample values and chart axes.</desc>',
+    '  <rect width="960" height="540" fill="#0b1120"/>',
+    '  <g id="kpi-strip">',
+    '    <rect x="24" y="24" width="280" height="96" rx="12" fill="#111827" stroke="#334155"/>',
+    '    <text x="40" y="64" fill="#f8fafc">$12,450.80</text>',
+    '    <text x="40" y="96" fill="#f43f5e">−1.46%</text>',
+    '  </g>',
+    '  <g id="holdings-list">',
+    '    <text x="40" y="156" fill="#f8fafc">AAPL</text>',
+    '    <text x="140" y="156" fill="#94a3b8">Jan 31</text>',
+    '    <text data-sample="true" x="260" y="156" fill="#10b981">NVDA +3.82%</text>',
+    '  </g>',
+    '  <g id="equity-chart">',
+    '    <line x1="40" y1="460" x2="900" y2="460" stroke="#334155" stroke-width="1"/>',
+    '    <line x1="40" y1="220" x2="40" y2="460" stroke="#334155" stroke-width="1"/>',
+    '    <path d="M 40 420 L 280 370 L 560 320 L 900 250" fill="none" stroke="#10b981" stroke-width="2.5"/>',
+    '  </g>',
+    '</svg>',
+  ].join('\n') + '\n';
+
+  const smallOwnedCode = '// Prompt: prompts/portfolio.prompt.md\n\nexport const appTitle = "PaperHands";\n';
+  writeFileSync(join(root, 'prompts/portfolio.prompt.md'), validPrompt);
+  writeFileSync(join(root, 'prompts/views/portfolio__wide.ui.svg'), realisticSvg);
+  writeFileSync(join(root, 'src/portfolio-screen.mjs'), smallOwnedCode);
+
+  const pairedFiles = ['prompts/portfolio.prompt.md', 'prompts/views/portfolio__wide.ui.svg', 'src/portfolio-screen.mjs'];
+  const standaloneFiles = ['prompts/portfolio.prompt.md', 'prompts/views/portfolio__wide.ui.svg'];
+
+  assert.deepEqual(lintSvgLayouts({ root, files: pairedFiles }), []);
+  for (const files of [pairedFiles, standaloneFiles]) {
+    const report = lintRepoProject({ root, files });
+    assert.equal(report.ok, true, JSON.stringify(report.findings));
+    assert.deepEqual(report.errors, []);
+    assert.deepEqual(report.warnings, []);
+    assert.deepEqual(report.findings, []);
+  }
+
+  writeFileSync(join(root, 'prompts/portfolio.prompt.md'), validPrompt.replace('```\n\n## Operations', '\n## Operations'));
+  const unclosedFenceReport = lintRepoProject({ root, files: pairedFiles });
+  assert.equal(unclosedFenceReport.ok, false);
+  assert.ok(
+    unclosedFenceReport.findings.some(f => f.path === 'prompts/portfolio.prompt.md' && f.code === 'truncated-markdown-fence' && f.severity === 'error'),
+    JSON.stringify(unclosedFenceReport.findings),
+  );
+  writeFileSync(join(root, 'prompts/portfolio.prompt.md'), validPrompt);
+
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    realisticSvg.replace('fill="#0b1120"', 'fill="url(https://example.test/bg.svg#p)"'),
+  );
+  const externalUrlWarnings = lintSvgLayouts({ root, files: pairedFiles });
+  assert.equal(externalUrlWarnings.length, 1);
+  assert.match(externalUrlWarnings[0], /external SVG resources/);
+
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    realisticSvg.replace('viewBox="0 0 960 540"', 'viewBox="0 0 0 100"'),
+  );
+  const badViewBoxWarnings = lintSvgLayouts({ root, files: pairedFiles });
+  assert.equal(badViewBoxWarnings.length, 1);
+  assert.match(badViewBoxWarnings[0], /viewBox:.*positive/i);
 });

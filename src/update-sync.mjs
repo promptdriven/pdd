@@ -1,10 +1,12 @@
-// Generated from prompts/cli/update-sync.prompt.md.
+// Prompt: prompts/cli/update-sync.prompt.md
+
 // Read-only compatibility wrapper delegating diff -> owner -> changed-symbols inspection to src/core/changed-map.mjs.
 import {
   analyzeChangedMap,
   extractDiffSummary,
   formatChangedMapJson,
   formatChangedMapText,
+  reminderForModule,
 } from './core/changed-map.mjs';
 
 export { extractDiffSummary };
@@ -17,7 +19,6 @@ const WRITE_RETIRED_MESSAGE = [
 ].join('\n');
 
 const FAILING_STATUSES = new Set(['prompt-stale', 'deleted']);
-const reminderFor = mod => `Verify ${mod.owner} still matches ${mod.path} (OK for pure bugfixes or split prompt/code PRs).`;
 
 export function analyzeUpdate({ cwd = process.cwd(), files = [], from, all = false, branch = false, check = false, write = false } = {}, ports = {}) {
   if (check && write) {
@@ -59,9 +60,10 @@ export function analyzeUpdate({ cwd = process.cwd(), files = [], from, all = fal
   const drifted = base.modules
     .filter(mod => FAILING_STATUSES.has(mod.status))
     .map(mod => ({ path: mod.path, owner: mod.owner, status: mod.status }));
-  const reminders = base.modules
-    .filter(mod => mod.status === 'changed')
-    .map(mod => ({ path: mod.path, owner: mod.owner, status: mod.status, message: reminderFor(mod) }));
+  const reminders = base.modules.flatMap(mod => {
+    const message = reminderForModule(mod);
+    return message ? [{ path: mod.path, owner: mod.owner, status: mod.status, message }] : [];
+  });
   const ok = mode === 'check' ? drifted.length === 0 : true;
   const exitCode = mode === 'check' && drifted.length > 0 ? 1 : 0;
 
@@ -81,14 +83,12 @@ export function analyzeUpdate({ cwd = process.cwd(), files = [], from, all = fal
     if (deleted.length) {
       out.push(`Bound module(s) missing on disk (${deleted.join(', ')}); remove stale entries from pdd-bindings.json or restore the file.`);
     }
-    for (const mod of rows.filter(r => r.status === 'changed')) {
-      out.push(reminderFor(mod));
+    for (const mod of rows) {
+      const reminder = reminderForModule(mod);
+      if (reminder) out.push(reminder);
     }
     if (out.length) return out;
     if (group.status === 'reconciled') return [`Co-changed with ${group.prompt}; reconciled.`];
-    if (group.prompt_changed) {
-      return [`${group.prompt} changed without code edits; verify owned modules (${group.modules.join(', ')}) match (OK for prompt-first PRs).`];
-    }
     return ['In sync; no action needed.'];
   };
 

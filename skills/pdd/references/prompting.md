@@ -20,7 +20,7 @@ Make every observable input and output field, unit, and error shape explicit:
 - Without a shared `$contract` schema, name every input/output field and type (never write bare untyped `"object"` — list concrete properties or explicitly say `"open object"`). Avoid polymorphic write-port payloads; split distinct shapes into separate `<port>.<op>` operations or a tagged envelope.
 - Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table or `flowchart TD` Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max, `<= 15` lines per code fence).
+- Use a compact Markdown table or `flowchart TD` Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences — such as a CSS design-token fence (up to ~40 lines) under `## Appearance` or declarative `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas — are allowed; keep imperative implementation code dumps out of prompts.
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
@@ -51,7 +51,7 @@ reason: <concrete physical effect bound ports cannot fake, e.g. fsync, live sock
 ```
 
 - Every `kind: native-only` prompt is a complete executable boundary specification (never a thin stub). Include `## Dependencies` linking the checkable domain prompt(s) it wires (never the reverse) and three parts:
-  1. **Boundary & runtime contract:** concrete DDL/SQL/HTTP/wire schemas (declarative `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` fences are exempt from fence-length limits), locking/concurrency rules, CLI/OS/TTY boundaries, and exact `<port>.<op>` bindings matching linked checkable prompts.
+  1. **Boundary & runtime contract:** concrete DDL/SQL/HTTP/wire schemas (declarative `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` fences are allowed; keep imperative implementation code out), locking/concurrency rules, CLI/OS/TTY boundaries, and exact `<port>.<op>` bindings matching linked checkable prompts.
   2. **Error mapping & failure behavior:** how driver, transport, permission, sandbox, timeout, and malformed-input failures map fail-closed to observable exit codes, HTTP statuses, or domain errors.
   3. **Real-host verification cases:** concrete non-mocked probes exercising real binaries, drivers, local servers, OS sandboxes, `/dev/tty`, multi-turn CLI state, and payloads `> 4 KiB`.
 

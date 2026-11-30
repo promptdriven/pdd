@@ -6,7 +6,7 @@ A **Story** states one cohesive standalone user loop — who acts, what they do,
 
 - **`0` Stories + `"No Story: <reason>"` PR line:** Internal refactors, `kind: native-only` plumbing, or changes already covered by an existing Story over an injected port.
 - **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
-- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together. Create `2–3` Stories only for genuinely independent user loops, and ask before `> 3`.
+- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together; size Story count to the genuinely independent user loops in the product (each Story stays `<= 35` lines with `1–6` criteria).
 - **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
 
 ## 2. Story structure
@@ -96,3 +96,4 @@ Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtim
 - **Explicit `$contract` / `state_schema` rules:** top-level `"type": "object"`, explicit `properties`, `required`, `"additionalProperties": false`; single-string `type` (nullable uses `oneOf`); arrays require `items`; `$ref`, `$defs`, `anyOf`, `if` are refused.
 - **Money & dates:** follow [prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning) for integer minor units and rounding; use ISO-8601 date strings and inject clocks as input or a `clock.now` port.
 - **Commands:** `pdd lint` (offline deterministic check), `pdd lint --remote` (hosted whole-program cross-prompt lint, 0 AI calls), `pdd test [STORY...]`, `pdd test --read <batch> --details`.
+- **Two-strike non-prompt/service stop rule:** Follow [SKILL.md](../SKILL.md) Step 2: if `pdd test` fails twice for a non-prompt/service reason (exit `5` service/auth/quota/maintenance/network unavailable, unfixable server-side exit `4`, or unresolved exit `3` after `--read`), stop retrying and stop debugging the PDD runtime; report the exact command, exit code, and sanitized error line cleanly (disclosing `Not proved` for prompt checks). Keep normal repair loops for real behavior check failures (exit `1`) and locally fixable scenario/lint refusals (such as invalid compact scenario JSON or `impossible-result-value-pointer`).

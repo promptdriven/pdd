@@ -1,4 +1,5 @@
-// Generated from prompts/cli/update-sync.prompt.md.
+// Prompt: prompts/cli/update-sync.prompt.md
+
 // Read-only polyglot diff -> owning prompt -> changed-symbols extractor for `pdd status --changed` and `pdd update`.
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
@@ -137,7 +138,8 @@ function parsePorcelainZ(buffer) {
     const x = rec[0], y = rec[1], path = rec.slice(3);
     const renamedFrom = (x === 'R' || x === 'C' || y === 'R' || y === 'C') ? ((x === 'R' || y === 'R') ? (tokens[i++] ?? null) : (tokens[i++], null)) : null;
     const untracked = x === '?' && y === '?', deleted = !untracked && (x === 'D' || y === 'D') && x !== 'A' && y !== 'A';
-    entries.push({ path, status: untracked ? 'A' : deleted ? 'D' : renamedFrom ? 'R' : (x === 'A' || y === 'A') ? 'A' : 'M', renamedFrom, deleted, untracked });
+    const added = untracked || (!deleted && (x === 'A' || y === 'A' || x === 'C' || y === 'C'));
+    entries.push({ path, status: added ? 'A' : deleted ? 'D' : renamedFrom ? 'R' : 'M', renamedFrom, deleted, untracked });
   }
   return entries;
 }
@@ -149,7 +151,16 @@ function defaultGitRangeEntries(root, range) {
 
 function defaultGitWorkingEntries(root) {
   const byPath = new Map();
-  const add = e => { const p = byPath.get(e.path); byPath.set(e.path, p ? { ...p, renamedFrom: p.renamedFrom ?? e.renamedFrom, deleted: p.deleted && e.deleted, untracked: p.untracked || e.untracked } : e); };
+  const add = e => {
+    const p = byPath.get(e.path);
+    byPath.set(e.path, p ? {
+      ...p,
+      status: (p.deleted && !e.deleted) ? e.status : ((p.status === 'A' || e.status === 'A') ? 'A' : p.status),
+      renamedFrom: p.renamedFrom ?? e.renamedFrom,
+      deleted: p.deleted && e.deleted,
+      untracked: p.untracked || e.untracked,
+    } : e);
+  };
   if (hasGitHead(root)) { try { for (const e of parseNameStatusZ(gitExec(root, [...SAFE_GIT_DIFF_PREFIX, 'diff', '--name-status', '-z', '-M', '--no-ext-diff', 'HEAD', '--']))) add(e); } catch {} }
   try { for (const e of parsePorcelainZ(gitExec(root, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall']))) add(e); }
   catch (error) { throw new ChangedMapStop(2, `Git status failed: ${sanitizeOneLine(error.message)}.`); }
@@ -209,13 +220,6 @@ function defaultGitAllEntries(root, listFiles, ports = {}) {
     if (!isPddInternalPath(e.path)) byPath.set(e.path, { ...e, trackedOnly: false });
   }
   return [...byPath.values()].sort((a, b) => cmpPath(a.path, b.path));
-}
-
-function defaultGitUntrackedSet(root, paths) {
-  const set = new Set();
-  if (!paths.length) return set;
-  try { for (const e of parsePorcelainZ(gitExec(root, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall', '--', ...paths]))) if (e.untracked) set.add(e.path); } catch {}
-  return set;
 }
 
 function defaultGitUnifiedDiff(root, range, paths) {
@@ -372,6 +376,22 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
     const ignoreMatchers = loadIgnoreMatchers(readBytes);
 
     const codeBytesMap = new Map(), unownedMap = new Map(), touchedMap = new Map();
+    let filesWorkingByPath = null;
+    const filesEntryFor = (rel, { deleted = false } = {}) => {
+      if (deleted) return { path: rel, status: 'D', renamedFrom: null, deleted: true, untracked: false };
+      const work = filesWorkingByPath?.get(rel);
+      if (!work) return { path: rel, status: 'M', renamedFrom: null, deleted: false, untracked: false };
+      if (work.renamedFrom && (!canonicalPath(work.renamedFrom) || isBlockedSecretPath(work.renamedFrom))) {
+        throw new ChangedMapStop(2, `Invalid or secret renamed path: ${sanitizeOneLine(work.renamedFrom)}.`);
+      }
+      return {
+        path: rel,
+        status: work.deleted ? 'M' : work.status,
+        renamedFrom: work.renamedFrom ?? null,
+        deleted: false,
+        untracked: Boolean(work.untracked),
+      };
+    };
     if (scopeKind === 'files') {
       let realCwd;
       try { realCwd = ports.realCwd ? ports.realCwd(cwd) : realpathSync(cwd); } catch { realCwd = root; }
@@ -393,8 +413,9 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
         codeBytesMap.set(rel, read.bytes);
         resolved.push(rel);
       }
-      const untracked = ports.gitUntrackedSet ? ports.gitUntrackedSet(root, resolved) : defaultGitUntrackedSet(root, resolved);
-      for (const rel of resolved) touchedMap.set(rel, { path: rel, status: untracked.has(rel) ? 'A' : 'M', renamedFrom: null, deleted: false, untracked: untracked.has(rel) });
+      const workingEntries = ports.gitWorkingEntries ? ports.gitWorkingEntries(root) : defaultGitWorkingEntries(root);
+      filesWorkingByPath = new Map(workingEntries.map(e => [e.path, e]));
+      for (const rel of resolved) touchedMap.set(rel, filesEntryFor(rel));
     } else {
       let rawEntries;
       if (scopeKind === 'from') {
@@ -540,7 +561,15 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
           if (nonPromptMap.has(row.path) || !row.owners.some(o => touchedPromptTargets.has(o))) continue;
           const probe = probeBytes(row.path, BINARY_PROBE_BYTES);
           if (probe.status === 'symlink') throw new ChangedMapStop(2, `Symlinks are not allowed: ${row.path}.`);
-          if (probe.status !== 'non-file') nonPromptMap.set(row.path, { path: row.path, status: probe.status === 'missing' ? 'D' : 'M', renamedFrom: null, deleted: probe.status === 'missing', untracked: false });
+          if (probe.status !== 'non-file') {
+            const deleted = probe.status === 'missing';
+            nonPromptMap.set(
+              row.path,
+              scopeKind === 'files'
+                ? filesEntryFor(row.path, { deleted })
+                : { path: row.path, status: deleted ? 'D' : 'M', renamedFrom: null, deleted, untracked: false },
+            );
+          }
         }
       }
     }
@@ -577,7 +606,9 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       if (text !== null) promptTextMap.set(promptPath, text);
     }
 
-    const extraPromptDiffPaths = scopeKind === 'files' ? touchedPrompts.map(e => e.path) : [];
+    const extraPromptDiffPaths = scopeKind === 'files'
+      ? unique([...touchedPrompts.map(e => e.path), ...neededPrompts]).sort(cmpPath)
+      : [];
     const diffPaths = unique([
       ...ownedPairs.flatMap(p => [p.entry.path, ...(p.entry.renamedFrom ? [p.entry.renamedFrom] : [])]),
       ...extraPromptDiffPaths,
@@ -589,7 +620,20 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       for (const e of touchedPrompts) if (!e.trackedOnly) changedPromptTargets.add(e.path);
       for (const e of touchedEntries) if (!e.trackedOnly && e.renamedFrom?.endsWith('.prompt.md')) changedPromptTargets.add(e.renamedFrom);
     } else if (scopeKind === 'files') {
-      for (const e of touchedPrompts) if (e.untracked || e.status === 'A' || e.deleted || diffChunks.has(e.path)) changedPromptTargets.add(e.path);
+      for (const promptPath of extraPromptDiffPaths) {
+        const entry = touchedMap.get(promptPath);
+        if (
+          filesWorkingByPath?.has(promptPath)
+          || entry?.untracked
+          || entry?.status === 'A'
+          || entry?.status === 'C'
+          || entry?.deleted
+          || Boolean(entry?.renamedFrom)
+          || diffChunks.has(promptPath)
+        ) {
+          changedPromptTargets.add(promptPath);
+        }
+      }
     } else {
       for (const p of touchedPromptTargets) changedPromptTargets.add(p);
     }
@@ -599,17 +643,21 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       const promptText = promptTextMap.get(owner) ?? null;
       const prompt_sha256 = promptText !== null ? promptHeaderHash(promptText) : null;
       const chunk = diffChunks.get(entry.path);
-      const diff = chunk ? extractDiffSummary(chunk) : (!entry.deleted && (entry.untracked || entry.status === 'A') ? summarizeWholeFile(codeTextMap.get(entry.path) ?? '') : { added: 0, removed: 0, changed_symbols: [] });
+      const isAdded = !entry.deleted && (entry.untracked || entry.status === 'A' || entry.status === 'C');
+      const diff = chunk ? extractDiffSummary(chunk) : (isAdded ? summarizeWholeFile(codeTextMap.get(entry.path) ?? '') : { added: 0, removed: 0, changed_symbols: [] });
       const headerRow = !entry.deleted ? (headerEntries(codeTextMap.get(entry.path)).find(h => h.prompt === owner) ?? null) : null;
       const headerState = headerRow && promptText !== null ? headerHashState(headerRow.sha256, promptText).state : null;
-      const codeChanged = diff.added > 0 || diff.removed > 0 || Boolean(entry.renamedFrom) || (!entry.deleted && (entry.untracked || entry.status === 'A'));
+      const codeChanged = diff.added > 0 || diff.removed > 0 || Boolean(entry.renamedFrom) || isAdded;
+      const promptChanged = changedPromptTargets.has(owner);
       const status = entry.deleted
         ? 'deleted'
         : headerState === 'stale'
           ? 'prompt-stale'
           : codeChanged
-            ? (changedPromptTargets.has(owner) ? 'reconciled' : 'changed')
-            : 'current';
+            ? (promptChanged ? 'reconciled' : 'changed')
+            : promptChanged
+              ? 'prompt-changed'
+              : 'current';
       const row = {
         path: entry.path, owner, owners: ownerRow.owners, source: ownerRow.source, certain: ownerRow.certain, status,
         prompt_sha256, header_state: headerState, diff_stats: { added: diff.added, removed: diff.removed },
@@ -633,9 +681,11 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
           ? 'deleted'
           : statuses.has('changed')
             ? 'changed'
-            : statuses.has('reconciled')
-              ? 'reconciled'
-              : 'current';
+            : statuses.has('prompt-changed')
+              ? 'prompt-changed'
+              : statuses.has('reconciled')
+                ? 'reconciled'
+                : 'current';
       return {
         prompt, status, prompt_changed: changedPromptTargets.has(prompt), prompt_sha256: rows[0]?.prompt_sha256 ?? null, owner_certain: rows.every(r => r.certain),
         modules: rows.map(r => r.path), diff_stats: { added, removed },
@@ -653,6 +703,17 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
 
 const formatSymbols = symbols => (symbols?.length ? `; symbols: ${symbols.map(s => `${({ added: '+', removed: '-', updated: '~' })[s.kind] ?? ''}${s.symbol}`).join(', ')}` : '');
 
+export function reminderForModule(mod) {
+  if (!mod) return null;
+  if (mod.status === 'changed') {
+    return `Verify ${mod.owner} still matches ${mod.path} (OK for pure bugfixes or split prompt/code PRs).`;
+  }
+  if (mod.status === 'prompt-changed') {
+    return `${mod.owner} changed; regenerate or verify ${mod.path} (OK when the edit does not change behavior).`;
+  }
+  return null;
+}
+
 export function formatChangedMapJson(report) { return `${JSON.stringify(report)}\n`; }
 
 export function formatChangedMapText(report, heading = 'pdd status --changed') {
@@ -665,8 +726,9 @@ export function formatChangedMapText(report, heading = 'pdd status --changed') {
     for (const mod of byPrompt.get(group.prompt) ?? []) {
       const renamed = mod.renamed_from ? ` (renamed from ${mod.renamed_from})` : '';
       lines.push(`  - ${mod.path} [${mod.status}] (+${mod.diff_stats.added}/-${mod.diff_stats.removed})${formatSymbols(mod.changed_symbols)}${renamed}`);
-      if (mod.status === 'changed') {
-        lines.push(`    reminder: Verify ${mod.owner} still matches ${mod.path} (OK for pure bugfixes or split prompt/code PRs).`);
+      const reminder = reminderForModule(mod);
+      if (reminder) {
+        lines.push(`    reminder: ${reminder}`);
       } else if (mod.status === 'prompt-stale') {
         lines.push(`    error: Legacy header hash disagrees with ${mod.owner}; verify behavior and update or remove the legacy sha256 header.`);
       } else if (mod.status === 'deleted') {

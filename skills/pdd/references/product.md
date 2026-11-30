@@ -18,12 +18,13 @@ Start with `# <Product name>: map`, `Sentence: "<the person's sentence>"`, and `
 | Heading | Columns |
 |---|---|
 | `## Parts` | `Part`, `Folder`, `What it is` |
+| `## Screens` *(optional, user-facing parts)* | `Screen`, `Part`, `Purpose`, `States`, `Drawing` |
 | `## Stories` | `Id`, `Part`, `Story`, `Tag` (`CORE` or `LATER`) |
 | `## Journeys` | `Id`, `Journey`, `Stories` |
 | `## Questions` | `Id`, `Question`, `Recommendation`, `Example`, `Answer` |
 | `## Rules to check` *(optional)* | `Id`, `Owner`, `Rule`, `Verified By` |
 
-- State whether each part faces a person or runs headless (only user-facing parts get screens and `.ui.svg` drawings; backend servers, APIs, CLIs, routers, and daemons stay screenless).
+- State whether each part faces a person or runs headless (only user-facing parts get screens, `## Screens` rows, and `.ui.svg` mockups following [ui-and-screens.md](ui-and-screens.md) and [design-craft.md](design-craft.md); backend servers, APIs, CLIs, routers, and daemons stay screenless).
 - Write Stories in plain customer words (`As a <person>, I want <goal>, so that <reason>`). Never write component-actor Stories (`"I want the router to..."`) or duplicate plumbing Stories (`1` user goal = `1` Story).
 - Leave unanswered questions blank with a clear recommendation and concrete example; never invent the person's answer.
 
