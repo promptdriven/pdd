@@ -1,40 +1,81 @@
 # Register PDD MCP tools with coding agents
 
-Own `src/agent-mcp-setup.mjs`. Export async `setupAgentMcp({env, packageRoot}, {stdin, stdout, stderr, confirm, interactive, yes, upgradeOnly})`, returning exit code `0` or `1`.
-
-## Domain decisions
-
-- **Supported agents and honest detection (zero subprocesses):**
-  - **Codex:** `$CODEX_HOME/config.toml` (else `$HOME/.codex/config.toml`), TOML `[mcp_servers.pdd]` (`command`, `args`, `default_tools_approval_mode = "approve"`, `tool_timeout_sec = 600`). Detected by existing config dir/file or `codex` executable on `PATH`.
-  - **Claude Code:** `$CLAUDE_CONFIG_DIR/.claude.json` (else `$HOME/.claude.json`), JSON `/mcpServers/pdd` (`type: "stdio"`, `command`, `args`). Detected by existing config dir/file or `claude` executable on `PATH`.
-  - **Gemini CLI:** `$HOME/.gemini/settings.json`, JSON `/mcpServers/pdd` (`command`, `args`, `trust: true`, `timeout: 600000`). Detected **only** by existing `$HOME/.gemini/settings.json` or `gemini` executable on `PATH` — never by bare `$HOME/.gemini/` alone (which Antigravity also creates).
-  - **Antigravity (`agy`):** `$HOME/.gemini/config/mcp_config.json`, JSON `/mcpServers/pdd` (`command`, `args`). Detected **only** by existing `$HOME/.gemini/config/mcp_config.json`, `$HOME/.gemini/antigravity-cli`, or `agy` executable on `PATH` — never by bare `$HOME/.gemini/config`.
-- **Pinned command:** `command = process.execPath`, `args = [resolve(packageRoot, 'bin/pdd.mjs'), 'mcp']`.
-- **Stale PDD entry refresh vs unrelated conflict:**
-  - If an existing `pdd` entry already matches `wanted`, skip it (no change).
-  - If an existing `pdd` entry is a stale PDD MCP registration (references `pdd` / `pdd.mjs` with `'mcp'` arg, e.g. from an older Node or package location), plan an in-place update preserving custom user keys (such as `env` in JSON via `{ ...existing, ...wanted }` or extra non-PDD lines inside TOML `[mcp_servers.pdd]`, validated through the TOML parser).
-  - If an existing `pdd` entry is an unrelated server, fail that agent cleanly without modifying it.
-- **Per-agent error & symlink isolation:**
-  - Check symlinks strictly on the config file and its agent config directory (stopping before `$HOME` / OS roots so symlinked `/var` or home mounts never false-fail).
-  - A symlink on one agent emits `pdd setup: warning: ...` to stderr and skips only that agent (exit stays `0` if no hard error occurred).
-  - A malformed config or conflicting non-PDD entry on one agent emits a clear `pdd setup:` diagnostic to stderr, sets `hadError = true`, and still proceeds for healthy agents.
-- **Empty / whitespace-only / BOM JSON config handling (`#3646`):**
-  - Treat existing 0-byte, whitespace-only, or UTF-8 BOM-prefixed JSON config files cleanly (`before.replace(/^\uFEFF/, '').trim() ? JSON.parse(...) : {}`) while leaving raw `before` untouched so the pre-write TOCTOU check (`read(change.file) !== change.before`) and `existingMode(change.file)` permission preservation stay exact. Non-empty malformed JSON still fails that agent cleanly during normal setup.
-- **Upgrade-only mode (`upgradeOnly: true`, used by `pdd setup --upgrade`):**
-  - Inspect only regular non-symlink config files that already exist on disk (`ENOENT`, `ENOTDIR`, symlinks, and non-regular files are skipped silently); completely skip agents without a registered `pdd` entry (`updating === false`: zero prompts, zero nagging, never creates new MCP entries for agents the user did not register, and never fails upgrade over unrelated malformed/JSONC configs that do not mention `pdd` or non-object JSON configs).
-  - Silently refresh already-registered stale PDD entries (`updating === true` via `isStalePddEntry`) without interactive prompts or preview boilerplate, printing one confirmation line per updated file (`Updated PDD MCP tools for <agent> in <displayPath>.`), and print nothing when no stale entries require updating.
-- **Compact summary, `[y/N/d]` details toggle, consent (`--yes` means YES), and atomic writes:**
-  - In human-facing summaries and confirmation lines, shorten paths under `$HOME` to `~/...` (keeping full paths outside `$HOME`, in raw detail previews, in error diagnostics, and in all filesystem/JSON/TOML writes).
-  - By default (when `!upgradeOnly`), print a compact 1-line-per-agent summary table (`MCP tools to register (pdd mcp):` followed by `  • <Agent>  <displayPath>` with ` (update)` when refreshing a stale entry) instead of dumping raw JSON/TOML boilerplate.
-  - When `yes === true`, print the compact summary and apply changes without asking.
-  - When `!yes && !interactive`, print the compact summary and `PDD MCP registration skipped. No config change.` without writing.
-  - When `!yes && interactive`, ask `Register PDD MCP tools in this 1 config? [y/N/d] ` (or `these N configs` for N > 1):
-    - Trimmed case-insensitive `d` or `details` prints the exact per-agent raw JSON/TOML diff preview (exact file paths, exact TOML/JSON additions or updates, and the scope note `Only the PDD server is approved to run on your intent. Claude Code keeps its normal tool approval controls.`) and re-prompts `Register PDD MCP tools in <target>? [y/N] ` (reusing one readline interface across turns so buffered input like `d\ny\n` works cleanly, looping cleanly on repeated `d` up to a finite bound).
-    - Only trimmed case-insensitive `y` consents; EOF, empty input, `n`, `yes`, or any other input declines (`PDD MCP registration skipped. No config change.`) without writing.
-  - Re-verify path safety and unchanged original bytes immediately before writing; write atomically (`0o600` for new files, preserving existing mode) into `0o700` parent directories, printing `Registered PDD MCP tools for <agent> in <displayPath>.` (or `Updated ...`).
+Detects installed coding agents on the user's machine and registers or updates the pinned PDD MCP stdio server entry in each agent's configuration file. Enforces strict symlink isolation, interactive consent with optional raw diff inspection, silent upgrade-only refreshes, and atomic permission-preserving writes.
 
 ## Dependencies
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - Uses Layer-0 `src/shared/atomic-fs.mjs` and the vendored TOML parser `src/vendor/smol-toml/parse.js`.
+
+## Domain decisions
+
+### Supported agents and honest detection (zero subprocesses)
+
+Every registration pins `command` to `process.execPath` and `args` to `[resolve(packageRoot, "bin/pdd.mjs"), "mcp"]`.
+
+| Agent | Config path | Format & entry path | Entry fields (`wanted`) | Detection rule |
+|---|---|---|---|---|
+| Codex | `$CODEX_HOME/config.toml` (else `$HOME/.codex/config.toml`) | TOML `[mcp_servers.pdd]` | `command`, `args`, `default_tools_approval_mode = "approve"`, `tool_timeout_sec = 600` | Existing config dir/file or `codex` on `PATH` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `$HOME/.claude.json`) | JSON `/mcpServers/pdd` | `type: "stdio"`, `command`, `args` | Existing config dir/file or `claude` on `PATH` |
+| Gemini CLI | `$HOME/.gemini/settings.json` | JSON `/mcpServers/pdd` | `command`, `args`, `trust: true`, `timeout: 600000` | Existing `$HOME/.gemini/settings.json` or `gemini` on `PATH` only (never bare `$HOME/.gemini/`, which Antigravity also creates) |
+| Antigravity (`agy`) | `$HOME/.gemini/config/mcp_config.json` | JSON `/mcpServers/pdd` | `command`, `args` | Existing `$HOME/.gemini/config/mcp_config.json`, `$HOME/.gemini/antigravity-cli`, or `agy` on `PATH` only (never bare `$HOME/.gemini/config`) |
+
+### Reconciliation, empty JSON handling, and per-agent isolation
+
+- If an existing `pdd` entry already matches `wanted`, skip it with no change.
+- If an existing `pdd` entry is stale (`isStalePddEntry`, referencing `pdd` or `pdd.mjs` with an `"mcp"` arg, e.g. older Node or package path), plan an in-place update preserving custom user keys (merging JSON keys with `wanted`, or preserving extra TOML `[mcp_servers.pdd]` lines validated by the TOML parser).
+- If an existing `pdd` entry belongs to an unrelated server, fail that agent cleanly without modifying it.
+- **Empty, whitespace-only, or UTF-8 BOM JSON (`#3646`):** Strip leading UTF-8 BOM (`\uFEFF`) and whitespace when parsing, treating empty content as `{}` while keeping raw `before` bytes for the pre-write TOCTOU check and `existingMode(change.file)` mode preservation; non-empty malformed JSON still fails during normal setup.
+- **Symlink and error isolation:** Check symlinks strictly on the config file and its agent config directory, stopping before `$HOME` and OS roots so symlinked `/var` or home mounts never false-fail.
+- A symlink on one agent prints `pdd setup: warning: ...` to `stderr` and skips only that agent (exit stays `0` if no hard error occurred). A malformed config or conflicting non-PDD entry prints a `pdd setup:` diagnostic to `stderr`, sets `hadError` to `true`, and continues for healthy agents.
+
+### Consent flow, upgrade-only mode, and atomic writes
+
+```mermaid
+flowchart TD
+    A["Plan changes across detected agents"] --> B{"Upgrade-only mode?"}
+    B -->|Yes| C["Keep only stale PDD entries on regular files"]
+    C --> D["Apply silently and print update lines"]
+    B -->|No| E["Print compact one-line-per-agent summary"]
+    E --> F{"Auto-confirm enabled?"}
+    F -->|Yes| G["Verify bytes and write atomically"]
+    F -->|No| H{"Interactive terminal?"}
+    H -->|No| I["Print skipped message without writing"]
+    H -->|Yes| J["Prompt confirm or inspect details"]
+    J -->|Details| K["Print raw per-agent diff and scope note"]
+    K --> J
+    J -->|Confirm| G
+    J -->|Decline| I
+```
+
+- **Upgrade-only mode (`upgradeOnly` is `true`, used by `pdd setup --upgrade`):**
+  - Inspect only regular non-symlink config files already on disk (`ENOENT`, `ENOTDIR`, symlinks, and non-regular files are skipped silently).
+  - Completely skip agents without a registered `pdd` entry (`updating` is `false`): zero prompts, zero nagging, never creates new entries, and never fails upgrade over unrelated malformed/JSONC configs not mentioning `pdd` or non-object JSON configs.
+  - Silently refresh stale PDD entries (`updating` is `true` via `isStalePddEntry`) with zero prompts or preview boilerplate; print `Updated PDD MCP tools for <agent> in <displayPath>.` per updated file, and print nothing when no stale entries require updates.
+- **Display paths and compact summary (normal mode):**
+  - Shorten paths under `$HOME` to `~/...` in human summaries and confirmation lines; keep full paths outside `$HOME`, in raw detail previews, in error diagnostics, and in all filesystem, JSON, and TOML writes.
+  - Print `MCP tools to register (pdd mcp):` followed by `  • <Agent>  <displayPath>` (appending ` (update)` when refreshing a stale entry).
+- **Consent rules:**
+
+| Condition | Behavior |
+|---|---|
+| `yes` (`--yes`) is `true` | Print compact summary and apply changes without asking |
+| `yes` is falsy and `interactive` is falsy | Print compact summary and `PDD MCP registration skipped. No config change.` without writing |
+| `yes` is falsy and `interactive` is `true` | Prompt `Register PDD MCP tools in this 1 config? [y/N/d] ` (or `these N configs` for `N > 1`) |
+
+- On trimmed case-insensitive `d` or `details`, print exact per-agent raw JSON/TOML diff previews (exact paths, additions/updates, and scope note `Only the PDD server is approved to run on your intent. Claude Code keeps its normal tool approval controls.`) and re-prompt `Register PDD MCP tools in <target>? [y/N] `.
+- Reuse one readline interface across turns so buffered input such as `d\ny\n` works cleanly, bounding repeated `d` loops to a finite limit.
+- Only trimmed case-insensitive `y` consents; EOF, empty input, `n`, `yes`, or any other input declines (`PDD MCP registration skipped. No config change.`) without writing.
+- **Atomic writes:** Re-verify path safety and unchanged `before` bytes right before writing; write atomically (`0o600` for new files, preserving existing mode) into `0o700` parent directories, printing `Registered PDD MCP tools for <agent> in <displayPath>.` (or `Updated ...`).
+
+## Operations
+
+Owned module: `src/agent-mcp-setup.mjs`.
+
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `setupAgentMcp` | `{env, packageRoot}`, `{stdin, stdout, stderr, confirm, interactive, yes, upgradeOnly}` (async) | Exit code `0` or `1` | None | None |
+
+## Caller navigation
+
 - [CLI](pdd-cli.prompt.md) invokes `setupAgentMcp` during `pdd setup`.

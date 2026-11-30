@@ -1,44 +1,6 @@
 # Repo hygiene and offline PDD lint
 
-Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs`, and `src/shared/glob-match.mjs`. Run 100% offline, deterministic, structural PDD lint in `<1s` with zero AI calls, zero network calls, zero batch-state writes, zero `autopilot/` imports, and zero `runtime-seam` imports. Semantic prose, clarity, and port-parity review belong in AI lint (`pdd lint --ai`), not offline regexes.
-
-## Domain decisions
-
-- **Strict Layer-1 DAG:** `src/core/lint/*.mjs` imports only peer `src/core/lint/*`, Layer-1 core helpers (`file-owner`, `story-lint`, `product-documents`, `svg-layout`), and Layer-0 `src/shared/*` (including `src/shared/test-paths.mjs` for the canonical `isCandidateScenarioJsonPath` / `NON_SCENARIO_JSON_NAME_RE` filter shared with `test-selection`, `scenario-hygiene`, `lint-scope`, `pdd-cli`, and `autopilot/verify-gate`). Linear DP glob matching (`compileGlobMatcher`, `matchGlobSegments`, `normalizeGlob`, `MAX_GLOB_WILDCARDS`) lives in Layer-0 `src/shared/glob-match.mjs` so `changed-map`, `prove`, and `verify-paths` reuse it cleanly.
-- **Workspace scope and safety:** Resolve `realRoot = realpathSync(root)`, list Git-visible paths once via `gitFiles(realRoot)` unless `files` is supplied, resolve `workspacePolicy` from `workspacePolicy` / `workspaceRoot` / `realRoot`, exclude secret paths (`isSecretPath`) and paths outside `workspace.allows`, and skip `fixtures/` unless explicitly selected. Open regular in-root files with `O_NOFOLLOW | O_NONBLOCK` and verify `dev`/`ino` parity without throwing on unreadable, escaping, symlinked, binary, or oversized files.
-- **Single-pass I/O and upfront scope resolution (`src/core/lint/lint-scope.mjs`):** Build ONE upfront reporting scope before running checks while ALWAYS keeping the full repository lookup index for resolving prompt links, headers, dependencies, scenarios, and ownership (so unchanged linked prompts or files never trigger false missing-dependency or broken-header errors). Bare `pdd lint` uses full-repository scope. `pdd lint <targets...>` scopes strictly to targeted files plus their directly linked prompt/Story/scenario/owned-code/app-map closure without pulling in unrelated sibling Stories or untouched broken files. `pdd lint --diff [BASE]` computes `BASE..WORKTREE` changes FIRST (committed + staged + unstaged + untracked + renames/deletions, failing closed if base is unavailable), removes working-tree deleted paths from the live lookup index, follows **old paths on renames and deletions** so callers/headers/dependencies/app-maps/scenarios referencing a deleted or renamed file ARE included in scope and flagged, and scopes ALL checks strictly to that closure. Share single-pass file caches across `lintRepoProject` and `lintSvgLayouts`. Read only the 4 KiB header window of eligible production code files to check `broken-prompt-header` and resolve prompt ownership.
-- **4-part agent-teaching diagnostics:** Every `error` finding — and every `warn` finding that supplies a fix hint — includes location (`path:line [code]`), invariant violated, a concrete 1-line `Fix:` (citing `pdd` skill guide names or `pdd help prompting`, never fake repo-relative `skills/pdd/references/` paths), and a `Rerun:` command (default `pdd lint`).
-- **Offline CLI handler (`runLocalLint`):** Computes `--diff [BASE]` first when requested, resolves one upfront `LintScope`, runs `lintRepoProject`, scoped `.ui.svg`/app-map/scenario structural checks (`svg-layout`, forwarding scoped `promptPaths`, `appMapPaths`, and `scenarioPaths` with `includeShortDiagnostics: true`, and promoting compact-scenario compile refusals to `problems` in 4-part `Error: scenario: <path>:1 [compact-scenario-compile] ... Fix: ... Rerun: pdd lint` form so broken compact scenarios exit `1`), optional base-trusted `lint.commands` loaded strictly from `git show <baseSha>:pdd.json` (skipping untrusted working-tree command edits unless `--trust-working-tree` is explicitly requested), and opt-in `upstream-linters.mjs` (`includeUpstream` defaults to `false` so slow external compilers never run on the default `<1s` `pdd lint` path unless explicitly requested).
-- **Unmistakable 1-line offline summary:**
-  - When `problems.length === 0`: print `Lint OK: N prompt(s), M story/scenario(s), K app-map(s), J drawing(s) validated offline (0 errors, W warning(s))` to `stdout` with empty `stderr` and exit `0` (using `0 warnings` / `1 warning` / `W warnings`).
-  - When `problems.length > 0`: print errors to `stderr`, print `Lint FAILED: N prompt(s), M story/scenario(s), K app-map(s), J drawing(s) validated offline (E error(s), W warning(s))` to `stdout`, and exit `1`.
-  - `--json` emits `{schema_version: 'pdd.local-lint.v1', ok, exit_code, local_only: true, summary_line, counts: {prompts, stories, scenarios, app_maps, drawings}, problems, warnings, findings, diff?, commands?, upstream_linters?}`.
-
-## Built-in deterministic structural rules
-
-| Rule IDs | Default | Target | Invariant |
-| --- | --- | --- | --- |
-| `lint-config-invalid` | `error` | `pdd.json`, `rules/lint/*.json` | Valid JSON, schema (`disable`, `rules`, `scenario`, base-trusted `commands` <= 16 and `mutation_command`), no symlinks. |
-| `broken-prompt-header` | `error` | Production code headers in scope | Every `// Prompt: <path>` or `// Generated from <path>` header points to an existing Git-visible `.prompt.md` file (path-only; ignores sha256 staleness). |
-| `broken-dependency-link` | `error` | Prompt `## Dependencies` in scope | Every relative Markdown link resolves to an existing Git-visible file or directory with exact letter case (explicitly flags case mismatches before Linux CI). |
-| `broken-relative-link` | `error` | Prompt Markdown links in scope (outside `## Dependencies`, code fences, and inline code spans) | Every relative CommonMark link resolves to an existing Git-visible file or directory with exact letter case (explicitly flags case mismatches before Linux CI). |
-| `truncated-markdown-fence` | `error` | `.prompt.md` and lintable Stories in scope | Every opened Markdown fenced code block (```` ``` ```` or `~~~`) has a matching closing fence before EOF. |
-| `truncated-markdown-table` | `error` | `.prompt.md` and lintable Stories in scope | Every data row inside a closed-pipe GFM table (`| ... |`) ends with a closing `|` rather than terminating mid-cell. |
-| `app-map-whole-event-ref` | `error` | `app-map.json`, `app/maps/*.json`, and scenario `app_maps` in scope | Handler and timer `input` bindings must not use whole-event `{"$ref": "/event"}`; use a specific field pointer such as `"/event/value"`, `"/event/key"`, or a literal value. |
-| `prompt-malformed-operations-cell` | `error` | `.prompt.md` `## Operations` tables and `Calls:` entries in scope | `Calls` cells/lines must not carry trailing parenthetical prose (e.g. `None (...)` or `mod.op (...)`), and `Error codes` cells must not attach trailing parenthetical prose after `None`/`N/A`. |
-| `story-missing-criteria` | `error` | Story in scope | Stories include `## Acceptance criteria` with >= 1 item outside Markdown fences and HTML comments. |
-| `diff-focus-only`, `diff-conflict-marker`, `diff-shadow-bin`, `misplaced-test-prompt` (in `--diff`) | `error` | `BASE..WORKTREE` diff | No executable focused-test markers (`.only`, `fit`, `fdescribe`, `@pytest.mark.only`) in touched test files, no merge conflict markers in non-doc files, no tracked/untracked/on-disk shadow binaries under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` (diagnostics MUST cite the actual matched prefix rather than hardcoding `node_modules/.bin/`, and give actionable `.gitignore` guidance for local Python virtual environments), and no newly added/modified misplaced test prompts. |
-| `duplicate-owner`, `misplaced-test-prompt` (repo-wide), `lint-config-untrusted`, `inverted-native-only-dependency` (checkable prompt linking a `kind: native-only` prompt under `## Dependencies`), `prompt-dependency-cycle` (across all non-fenced relative `.prompt.md` Markdown links outside `## Caller navigation` / `## Consumer navigation`), `prompt-missing-title`, `prompt-missing-dependencies`, `story-unbound-criteria` (binding both filename stems and explicit `story_path` in `story-criteria-parity.mjs`), `scenario-oversized` (default `max_steps: 15` and `max_world_bytes: 16384` via [Scenario size hygiene](scenario-hygiene.prompt.md)), `product-prompt-inventory-drift`, `product-boundary-unwired`, `product-boundaries-unparseable` | `warn` | PDD files in scope | Advisory structural and graph checks (`duplicate-owner` fires strictly when 2+ Git-visible prompts explicitly own the same non-test file via `Prompt:` / `Generated from` headers or `pdd-bindings.json`, including `.json` files explicitly bound in `pdd-bindings.json` — never from prose mentions) configurable to `"off"`, `"warn"`, or `"error"` via `pdd.json` (in `--diff` and `pdd prove`, merge-base `pdd.json` and `rules/lint/*.json` control disables/weakenings and untrusted overrides emit `lint-config-untrusted`). |
-
-## Project lint config (`src/core/lint/project-config.mjs`)
-
-`loadProjectLintConfig` loads workspace-local `rules/lint/*.json` before `pdd.json` `"lint"`:
-- `disable`, `rules`, `scenario` (optional `{ max_steps, max_world_bytes }` positive integer overrides for `scenario-oversized`; invalid values fail closed with `lint-config-invalid`), `commands` (up to 16 repo-native linter commands allowed only in merge-base `pdd.json`, never in `rules/lint/*.json`), and optional `mutation_command` (nonblank formal mutation-control command string allowed only in merge-base `pdd.json`, never in `rules/lint/*.json`). Legacy `custom_rules` regex DSL entries are ignored without compiling user regexes.
-- `loadBaseTrustedLintOverrides` reads merge-base `rules/lint/*.json` and `pdd.json` so `pdd lint --diff` and `pdd prove` ignore untrusted working-tree/branch rule disables, severity weakenings, or `lint.scenario` threshold relaxations.
-
-## Structural `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
-
-- Diffs `BASE..WORKTREE` (failing closed when base comparison is unavailable; includes tracked changes plus untracked non-ignored files), catches executable focused-test markers (`diff-focus-only`: `test.only`/`it.only`/`describe.only`/`suite.only`/`context.only`, `fit`/`fdescribe` with comment/string/regex masking, and `@pytest.mark.only`), shadow binaries under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` (`diff-shadow-bin`, matching root or nested directories, distinguishing untracked vs git-tracked vs on-disk core runtime binaries via `matchShadowBinPath` and `formatShadowBinaryError`, reporting the actual matched path prefix, guiding users to add `.venv/` or `venv/` to `.gitignore` when a local Python virtual environment is untracked or untrack + ignore when git-tracked, while always requiring removal of core runtime binaries under `node_modules/.bin/` and never flagging deleted shadow binaries), leftover merge conflict markers (`diff-conflict-marker` via line scan and `git diff --check`), and newly added/modified misplaced test prompts (`misplaced-test-prompt`), and reports advisories for `*.snap` edits and test-harness / `pdd.json` / `rules/lint/*.json` / `scripts.test` / CI edits.
+Run deterministic, offline structural PDD lint in under one second with zero AI calls, zero network calls, zero batch-state writes, zero `autopilot/` imports, and zero `runtime-seam` imports. Enforce workspace safety, structural prompt/Story/scenario/app-map invariants, and base-trusted diff hygiene, leaving semantic prose and port-parity review to AI lint (`pdd lint --ai`).
 
 ## Dependencies
 
@@ -47,3 +9,93 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs`, and `src/s
 - [File owner lookup](file-owner.prompt.md): `findTestPromptViolations`, `headerEntries`, `isTestOwnedPath`, and `resolveOwners`.
 - [SVG layout lint](svg-layout.prompt.md): `lintSvgLayouts`.
 - [Product plans and progress](product.prompt.md): `auditProductPlan`.
+
+## Domain decisions
+
+### Layering and workspace safety
+
+- **Strict Layer-1 DAG:** `src/core/lint/*.mjs` imports only peer `src/core/lint/*`, Layer-1 helpers (`file-owner`, `story-lint`, `product-documents`, `svg-layout`), and Layer-0 `src/shared/*`.
+- **Shared scenario classifier:** reuse `isCandidateScenarioJsonPath` and `NON_SCENARIO_JSON_NAME_RE` from `src/shared/test-paths.mjs` (shared with `test-selection`, `scenario-hygiene`, `lint-scope`, `pdd-cli`, `autopilot/verify-gate`).
+- **Shared glob matching:** `compileGlobMatcher`, `matchGlobSegments`, `normalizeGlob`, and `MAX_GLOB_WILDCARDS` live in Layer-0 `src/shared/glob-match.mjs` (linear DP) for reuse by `changed-map`, `prove`, and `verify-paths`.
+- **Workspace scope:** resolve `realRoot` (`realpathSync(root)`), list Git-visible paths once via `gitFiles(realRoot)` unless `files` is supplied, resolve `workspacePolicy` from `workspacePolicy`/`workspaceRoot`/`realRoot`, drop `isSecretPath` and paths outside `workspace.allows`, and skip `fixtures/` unless explicitly selected.
+- **Safe reads:** open regular in-root files with `O_NOFOLLOW | O_NONBLOCK` and check `dev`/`ino` parity without throwing on unreadable, escaping, symlinked, binary, or oversized files.
+
+### Upfront scope resolution and single-pass I/O (`src/core/lint/lint-scope.mjs`)
+
+```mermaid
+flowchart TD
+  A["Resolve scope mode"] --> B["Build full lookup index"]
+  B --> C{"Diff mode?"}
+  C -- "Yes" --> D["Drop deleted; trace old rename paths"]
+  C -- "No" --> E["Keep live lookup index"]
+  D --> F["Run scoped checks with shared cache"]
+  E --> F
+```
+
+- **Full lookup index:** resolve one upfront `LintScope` while always retaining the full repo lookup index for links, headers, dependencies, scenarios, and ownership so unchanged linked files never trigger false missing-dependency or broken-header errors.
+- **Single-pass I/O:** share file caches across `lintRepoProject` and `lintSvgLayouts`; read only 4 KiB headers of eligible production code files for `broken-prompt-header` and ownership.
+
+| Mode | Scope |
+|---|---|
+| Bare `pdd lint` | Full repository |
+| `pdd lint <targets...>` | Targeted files plus directly linked prompt/Story/scenario/owned-code/app-map closure; excludes unrelated sibling Stories and untouched broken files |
+| `pdd lint --diff [BASE]` | `BASE..WORKTREE` (committed, staged, unstaged, untracked, renames, deletions; fail closed if base unavailable); drops deleted paths from live index and traces old paths on renames/deletions so referencing callers, headers, dependencies, app-maps, and scenarios enter scope |
+
+### Built-in deterministic structural rules
+
+| Rule IDs | Default | Target | Invariant |
+|---|---|---|---|
+| `lint-config-invalid` | `error` | `pdd.json`, `rules/lint/*.json` | Valid JSON and schema (`disable`, `rules`, `scenario`, base-trusted `commands` up to `16`, `mutation_command`), no symlinks |
+| `broken-prompt-header` | `error` | Code headers in scope | Every `// Prompt: <path>` or `// Generated from <path>` resolves to an existing Git-visible `.prompt.md` (path-only; ignores sha256 staleness) |
+| `broken-dependency-link` | `error` | Prompt `## Dependencies` in scope | Relative Markdown link resolves to existing Git-visible file/dir with exact letter case (catches Linux CI case mismatches) |
+| `broken-relative-link` | `error` | Prompt links outside `## Dependencies`, fences, inline code | Relative CommonMark link resolves to existing Git-visible file/dir with exact letter case (catches Linux CI case mismatches) |
+| `truncated-markdown-fence` | `error` | `.prompt.md` and lintable Stories | Every opened fence (```` ``` ```` or `~~~`) closes before EOF |
+| `truncated-markdown-table` | `error` | `.prompt.md` and lintable Stories | Every data row in a closed-pipe GFM table (`| ... |`) ends with `|` |
+| `app-map-whole-event-ref` | `error` | `app-map.json`, `app/maps/*.json`, scenario `app_maps` | Handler/timer `input` bindings reject `{"$ref": "/event"}`; use `"/event/value"`, `"/event/key"`, or literals |
+| `prompt-malformed-operations-cell` | `error` | `.prompt.md` `## Operations` tables, `Calls:` lines | No trailing parenthetical prose in `Calls` cells/lines (e.g. `None (...)`, `mod.op (...)`) or after `None`/`N/A` in `Error codes` |
+| `story-missing-criteria` | `error` | Story in scope | `## Acceptance criteria` has at least `1` item outside fences and HTML comments |
+| `diff-focus-only`, `diff-conflict-marker`, `diff-shadow-bin`, `misplaced-test-prompt` (in `--diff`) | `error` | `BASE..WORKTREE` diff | No focused-test markers, conflict markers, shadow binaries, or newly added/modified misplaced test prompts |
+| Advisory structural/graph rules | `warn` | PDD files in scope | Configurable to `"off"`, `"warn"`, `"error"` via `pdd.json`; merge-base governs `--diff` and `pdd prove` (untrusted overrides emit `lint-config-untrusted`) |
+
+Advisory `warn` rule IDs:
+
+- `duplicate-owner`: 2+ Git-visible prompts explicitly own the same non-test file via `Prompt:` / `Generated from` headers or `pdd-bindings.json` (including `.json` in `pdd-bindings.json`, never prose mentions).
+- `misplaced-test-prompt` (repo-wide), `lint-config-untrusted`, `prompt-missing-title`, `prompt-missing-dependencies`.
+- `inverted-native-only-dependency` (checkable prompt linking `kind: native-only` under `## Dependencies`) and `prompt-dependency-cycle` (non-fenced relative `.prompt.md` links outside `## Caller navigation` / `## Consumer navigation`).
+- `story-unbound-criteria` (filename stems + explicit `story_path` in `story-criteria-parity.mjs`) and `scenario-oversized` (default `max_steps: 15`, `max_world_bytes: 16384` via [Scenario size hygiene](scenario-hygiene.prompt.md)).
+- `product-prompt-inventory-drift`, `product-boundary-unwired`, `product-boundaries-unparseable`.
+
+### Project lint config (`src/core/lint/project-config.mjs`)
+
+- `loadProjectLintConfig` loads workspace-local `rules/lint/*.json` before `pdd.json` `"lint"`: `disable`, `rules`, and optional positive-integer `scenario` (`{ max_steps, max_world_bytes }`; invalid values fail closed with `lint-config-invalid`).
+- `commands` (up to `16` repo-native commands) and optional nonblank `mutation_command` (formal mutation-control command) are allowed only in merge-base `pdd.json`, never `rules/lint/*.json`. Ignore legacy `custom_rules` regex DSL entries without compiling regexes.
+- `loadBaseTrustedLintOverrides` reads merge-base `rules/lint/*.json` and `pdd.json` so `pdd lint --diff` and `pdd prove` ignore untrusted working-tree/branch disables, weakenings, or `lint.scenario` relaxations.
+
+### Structural `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
+
+- Diff `BASE..WORKTREE` (fail closed if base unavailable; tracked changes + untracked non-ignored files), flagging newly added/modified `misplaced-test-prompt` and advisories for `*.snap`, test-harness, `pdd.json`, `rules/lint/*.json`, `scripts.test`, and CI edits.
+- `diff-focus-only`: executable focused-test markers (`test.only`, `it.only`, `describe.only`, `suite.only`, `context.only`, `fit`/`fdescribe` with comment/string/regex masking, `@pytest.mark.only`) in touched test files.
+- `diff-conflict-marker`: leftover merge conflict markers in non-doc files via line scan and `git diff --check`.
+- `diff-shadow-bin`: tracked, untracked, or on-disk shadow binaries under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` (root or nested) via `matchShadowBinPath` and `formatShadowBinaryError`; never flag deleted shadow binaries.
+- Cite the actual matched prefix (never hardcoding `node_modules/.bin/`); guide adding `.venv/` or `venv/` to `.gitignore` when untracked (or untrack + ignore when git-tracked), and always require removing core runtime binaries under `node_modules/.bin/`.
+
+### Diagnostics, CLI handler, and output (`runLocalLint`)
+
+- **4-part diagnostics:** every `error` (and every `warn` with a fix hint) gives location (`path:line [code]`), violated invariant, 1-line `Fix:` (citing `pdd` skill guide names or `pdd help prompting`, never fake repo-relative `skills/pdd/references/` paths), and `Rerun:` (default `pdd lint`).
+- **Execution (`runLocalLint`):** compute `--diff [BASE]` first when requested, build one `LintScope`, run `lintRepoProject`, and run scoped `.ui.svg`/app-map/scenario checks (`lintSvgLayouts`, forwarding `promptPaths`, `appMapPaths`, `scenarioPaths`, `includeShortDiagnostics: true`).
+- **Configured & upstream linters:** run base-trusted `lint.commands` strictly from `git show <baseSha>:pdd.json` (skipping untrusted working-tree edits unless `--trust-working-tree` is set) and opt-in `upstream-linters.mjs` (`includeUpstream: false` default).
+- **Compact scenarios:** promote compact-scenario compile refusals to `problems` as 4-part `Error: scenario: <path>:1 [compact-scenario-compile] ... Fix: ... Rerun: pdd lint` so broken compact scenarios exit `1`.
+- **Summary lines:** zero problems prints `Lint OK: N prompt(s), M story/scenario(s), K app-map(s), J drawing(s) validated offline (0 errors, W warning(s))` (`0 warnings` / `1 warning` / `W warnings`) to `stdout`, empty `stderr`, exit `0`; problems print errors to `stderr`, `Lint FAILED: ... (E error(s), W warning(s))` to `stdout`, exit `1`.
+- **JSON (`--json`):** `{ schema_version: 'pdd.local-lint.v1', ok, exit_code, local_only: true, summary_line, counts: { prompts, stories, scenarios, app_maps, drawings }, problems, warnings, findings, diff?, commands?, upstream_linters? }`.
+
+## Operations
+
+Modules: `src/repo-hygiene-lint.mjs` (facade), `src/core/lint/*.mjs`, `src/shared/glob-match.mjs`.
+
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `runLocalLint` | CLI options, ports | Exit `0`/`1` + summary or `pdd.local-lint.v1` | `lintRepoProject`, `lintSvgLayouts` | Exit `1` |
+| `lintRepoProject` | Root, scope, config, cache | `{ problems, warnings, findings, ... }` | `isLintableStoryPath`, `lintStory`, `collectScenarioHygieneFindings`, `evaluateScenarioHygiene`, `findTestPromptViolations`, `headerEntries`, `isTestOwnedPath`, `resolveOwners`, `auditProductPlan` | None |
+| `loadProjectLintConfig`, `loadBaseTrustedLintOverrides` | Root, files / base ref | Config or base overrides | None | `lint-config-invalid` |
+| `matchShadowBinPath`, `formatShadowBinaryError` | Path, git status | Match descriptor / diagnostic | None | None |
+| `compileGlobMatcher`, `matchGlobSegments`, `normalizeGlob`, `MAX_GLOB_WILDCARDS` | Glob pattern/segments | Matcher, bool, glob, constant | None | None |

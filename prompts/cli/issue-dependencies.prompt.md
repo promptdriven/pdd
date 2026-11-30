@@ -1,249 +1,129 @@
 # Shared native issue dependency model
 
-Own `src/core/graph/dag.mjs` (re-exported via compatibility facade `src/issue-dependencies.mjs`). Export module functions
-`projectIssueGraph({snapshot})`, `validateDependencyChange({snapshot,dependent,blocker})`
-and `dependencyLinks({snapshot,issue,dependencies})`.
-Also export `issueKey(value)`: it returns the canonical issue key below for a GitHub
-issue URL in any owner/repository letter case, else `null`. Callers that compare an
-issue URL with graph keys use it, so one canonical form serves every module.
-These pure functions own identities, current-review selection, freshness, native edge
-meaning, link facts and dependency eligibility. They use supplied observations only. They have
-no AI, filesystem, network, clock, scheduler or browser port. This is a new interface;
-preserve the existing workflow, trust and allocation owners.
-
-## Native facts and identity
-
-`key` is a canonical `https://github.com/OWNER/REPO/issues/N` URL. Canonicalize
-repository spelling for equality; retain full repository and positive issue number.
-`nodeId` is the decimal string of raw REST issue `id`. It is the stable REST
-write identity, distinct from issue `number` and GraphQL `node_id`. Do not infer
-it from either. An inaccessible placeholder uses an empty nodeId and cannot be
-written. GraphQL identity is not needed by this interface. Edges point from dependent to
-blocker. Only `snapshot.edges` creates graph edges. Saved proposals never do.
-Deduplicate native edges and retain input issue order, adding missing linked nodes
-as unknown placeholders. A partial snapshot establishes clear dependencies for a subject only with the explicit current coverage below.
-A native edge with no qualifying saved reason shows `GitHub dependency; no saved reason`.
-A person's native "blocked by" link applies at once from GitHub; it needs no AI review.
-PDD never removes a link. So a link that a complete head names and that is absent in
-native state was removed by a person: that head is stale and shows `Human dependency change`.
-The person's change wins; a new review must not add the link back ([link facts](#link-facts)).
-
-## Partial observation coverage
-
-A partial snapshot may carry `coverage` and body-free `warnings`. Coverage has
-boolean `scope`, and unique issue rows with `key`, boolean `issue`, `authority`,
-`comments`, `blockedBy`, `blocking`, `timeline`, `context`, `execution`, and
-`reviewImpact`, plus body-free `missing` reasons. All members are required.
-Scope establishes the complete current root index and candidate revisions.
-The subject and its full transitive blocker closure need their current issue,
-authority, comments, relationships, timeline, relevant required context and
-execution. For the selected head, apply the freshness rule below: only an
-input or named-prerequisite revision deficit requires current relevant impact discovery.
-When that discovery is required, `reviewImpact` must be true; unavailable
-evidence is unknown, not proof that a missing record affects the subject. An
-unavailable required locator of the selected head gives the body-free reason
-`Required context unavailable` and holds that subject. Missing, duplicate or malformed
-coverage holds; legacy partial snapshots never imply coverage. Preserve global
-`complete: false` and warnings, while applying all existing current-review,
-candidate, impact, trust, condition, execution and ownership requirements.
-
-## Current review and coverage
-
-The adapter supplies version-1 parsed records with actual comment `id`, current
-repository-bound `authority` (trusted, outsider, or unverified) and `intact` (unaltered structured bytes since creation).
-A record identifies one `analysis`, its superseded `base` comment IDs, and optional
-`continuation` ID (empty string means none). IDs are opaque, not time ordering.
-The snapshot `inputs` table supplies current non-issue input revisions.
-Each input key is its durable locator: the canonical issue URL, native comment
-URL (`.../issues/N#issuecomment-ID`), or source/plan URL
-`https://github.com/OWNER/REPO/blob/HEAD/PATH` with an encoded repository path.
-HEAD here denotes the selected repository's current source, not a commit pin.
-Revision is the actual item's content revision; absent/unreadable items have no
-current revision row and cannot match. Never substitute an entire commit or a
-caller-supplied revision for a read. These same key/revision rows bind evidence,
-review inputs and revalidation; no second context store is required.
-Review inputs identify the subject, examined requirement comments, only relevant
-source/plan revisions and the subject's link row ([link facts](#link-facts)). Candidate coverage lists the examined issue revisions; it
-supplies the examined revision of each named prerequisite, not a staleness list.
-The adapter excludes unchanged PDD review/claim bookkeeping from those revisions.
-An empty completed dependency list is an explicit checked result.
-
-```mermaid
-flowchart TD
-  A[All records for this issue] --> B{Any unresolved edit or trust loss?}
-  B -->|Yes| U[Unverified; no fallback]
-  B -->|No| C[Find unsuperseded analysis heads]
-  C --> D{Exactly one current head?}
-  D -->|No heads| N[Unchecked or stale]
-  D -->|Competing heads| X[Conflict]
-  D -->|One| E{Inputs, links and named prerequisites current?}
-  E -->|No| S[Stale]
-  E -->|Yes| F{Outcome?}
-  F -->|Question| Q[Question]
-  F -->|Pending| P[Pending]
-  F -->|Complete| R[Current]
-```
-
-**Heads.** Ignore copied markers from known untrusted outsiders as authority.
-A previously accepted record whose authority is now unknown/revoked, an edited
-structured record, or an unreadable newer trusted record leaves `unverified`.
-The adapter represents these as unverified or non-intact records with their known
-issue/base identity; it must not silently omit the unresolved record. An intact
-trusted record supersedes only the named known base heads for this issue. A fresh
-root has empty base; two roots or two children of one base conflict. A continuation
-must name an existing pending record with the same analysis, base, issue, inputs,
-candidates and dependencies. A valid confirmed continuation supersedes only that pending record.
-Only its confirmed complete continuation can finish
-that intent. Invalid continuations are unresolved, never alternative completions.
-A resolution names every competing head in base. A newer question or pending head
-suppresses its base complete result. Comment arrival time alone never breaks ties.
-Record cycles, missing bases and unsupported records remain unverified. An
-unresolved observation is one not explicitly resolved by a current intact trusted
-head naming its identity in base; superseded old revisions or authority loss do
-not invalidate that replacement.
-
-**Display-only saved reason.** When the authoritative selection has no current
-reason for a native edge, the same head and continuation rules may select one
-intact non-outsider observation for display, treating unknown authority only
-as sufficient to inspect its structure. Known outsiders are excluded. All
-substantive `inputs` of the selected observation must match current revisions;
-candidate coverage or impact gaps do not hide this observation. If exactly one
-structurally valid unsuperseded head qualifies and names that native edge, show
-its reason prefixed `Unverified saved reason: ` and its evidence. An edited,
-invalid, competing, superseded or input-changed observation supplies no reason.
-This display grants no authority, eligibility or permission to write; review and
-dependency states and intake decisions retain their existing rules.
-
-**Freshness.** A review is stale only when something it depends on changes: a
-required input (its subject, examined requirement comments, source/plan rows and
-link row), the examined candidate revision of an issue it names as a prerequisite,
-or a named link that a person removed. So a link that a person changes to or from
-its issue makes it stale. A link that PDD writes for another issue's review does
-not ([link facts](#link-facts)): "B blocked by A", written from B's review, never
-makes A stale. A question head is also stale when its issue has a trusted
-requirement comment row in snapshot `inputs` that the head did not examine: that
-is a person's answer, so the issue is reviewed again. A new issue, or an edit to an
-issue that the review did not use or name, never makes it stale.
-Compare substantive revisions by identity and value, never
-`updated_at` or an entire repository commit alone. Unknown or changed required
-rows are stale. A completed intact trusted impact record may extend named
-review IDs across its examined changed input revisions, only when those inputs
-are still current and the issue is not in `affected`. A current applicable one
-that names the head's issue in `affected` makes that head stale. The impact's `reviews` names
-the exact still-applicable review heads checked for impact. An impact can prove
-freshness for a head only when its saved comment is hosted in that head's root
-repository. This keeps one repository's graph decisions from being overridden
-by an unrelated repository's comment. Unfinished, stale, foreign or untrusted
-coverage grants nothing. For each exact prior head and changed input revision, applicable positive impact
-wins over negative coverage in either input order. A known edited or unverified
-competing impact also leaves that coverage unresolved; a known outsider grants
-nothing. Impact authority is explicit when available; legacy trusted true means
-trusted, false without a known outsider observation means unverified. No arrival-order tie break applies. A current trusted replacement review
-that examines the disputed revisions resolves it; impacts for old heads cannot
-stale that replacement. Report disputed old heads as stale/ineligible.
-Affected work queues reanalysis;
-unaffected work reuses its completed review on an empty local cache.
-An unrelated source commit or unchanged PDD bookkeeping does not invalidate reviews.
-
-<a id="link-facts"></a>
-**Link facts.** `dependencyLinks({snapshot,issue,dependencies})` returns `{row,removed}`
-for one issue; a malformed snapshot or issue gives `invalid-snapshot`. A PDD link is
-a native link "D blocked by X" that a trusted, intact review of D with pending or
-confirmed effects names. `row` is the issue's link row `{key,revision}`. Its key is
-the canonical issue URL plus `#dependencies`. Its revision is the sorted JSON list of
-the person-made links of the issue: each native `blocked-by URL` without the "blocked
-by" links to the issues in `dependencies`, each native `blocking URL` that is not a
-PDD link, and `blocking-removed URL` for each PDD link to the issue that a confirmed
-review names and that is absent now (PDD never removes a link, so a person removed
-it). Freshness compares a head's saved row, without the entries that are PDD links
-now, with the row computed from the current links and the head's own dependencies.
-So the head's own link effects, and PDD links of other issues, never make it stale.
-A head with no saved link row has no link baseline: of the link changes, only a
-removed named link makes it stale. `removed` lists each blocker that a trusted,
-intact, confirmed review of the issue names and that is not linked now.
-
-## Dependency and execution results
-
-`reviewState` follows the view above. No accepted record gives `unchecked`; an
-applicable but changed record gives `stale`. A head whose own outcome is `pending`
-with effects other than `pending` also gives `stale`: it has no link to apply, so
-intake reviews it again. `review` is the selected head ID or
-empty when unresolved. Incomplete reads give dependencyState `unknown`.
-Persist unresolved install/deploy/product requirements as `questions` on a
-question review. An explicit trusted replacement resolves them; a restart does
-not erase them. A subject's own supplied conditions prevent eligibility. When
-checking a prerequisite, retain its supplied conditions and unresolved saved
-questions, including questions whose current authority cannot be verified.
-A blocker is satisfied only when its native state is `completed` and it has no
-such unresolved condition. A completed blocker with no saved review needs no
-invented review merely to establish its native completion. Open blockers wait even after a PR merge. `not_planned`,
-unknown/inaccessible issues and missing install/deploy/product conditions wait.
-Preserve native cycles (including cross-repository cycles) as `cycle` for affected
-nodes. Never remove a human edge to break a cycle. Unknown linked facts give
-`unknown`; otherwise unresolved blockers give `waiting`, and no blocker gives
-`clear`. These dependency states do not overwrite review or execution state.
-
-Issue `assignees`, when present, is the current complete GitHub Assignees list; an
-empty array means unassigned. Missing or malformed assignee facts are unknown and
-prevent new automatic selection. A nonempty list prevents new automatic selection.
-The `pdd:working` claim also prevents new automatic selection. A hold that starts
-with `Expired claim` is a note: show it in reasons, but it does not hold execution
-or selection. The GitHub reader supplies it in place of an expired claim. An open PR or a
-saved active or completed workflow alone is not an ownership hold. These rules
-apply to new automatic selection, not as a new global manual-workflow gate.
-
-Optional issue executionClaim and runIds retain current claim/run provenance for
-the intake owner's own-claim start check. They do not relax model eligibility.
-Execution is `running` only from current live run/claim evidence supplied as running;
-a saved workflow record alone is not live run evidence. Otherwise holds give `held`,
-then preserve idle/unknown. For the existing shared automatic start check only,
-after the intake owner verifies current coordinator, machine, claim identity and
-capacity, it may project a copy with that matching claim represented as unclaimed
-when executionClaim matches the verified claim and the intake owner's fresh,
-complete current occupancy observation confirms no occupied slot for this issue.
-The intake owner applies its existing occupied-slot classification; runIds remains
-provenance and does not itself establish occupancy. Clear only the claim/running
-holds and execution in that copy; retain executionClaim and runIds as provenance. Never mutate the actual claim.
-All assignee, authority, review, dependency, coverage and other holds still apply. `eligible` means only
-native state open AND current completed review AND clear dependencies AND trusted subject AND idle
-execution AND no supplied holds AND complete relevant observation coverage, and for
-new automatic selection the current assignees are known empty and no working claim
-is present. A saved workflow alone must not turn execution into a selection hold. It is a dependency handoff,
-not proof of account room, approval, backlog activation, or permission to start.
-Reasons explain each independent hold. For an incomplete selected subject or
-its transitive blocker closure, identify each unavailable issue, authority,
-comments, relationship direction, timeline, context or execution resource with
-its canonical issue key. When an actual freshness deficit needs unavailable impact
-discovery, identify that resource and any known source issue. Report an unavailable
-root index separately. Construct these body-free reasons from validated keys and
-coverage flags; never echo arbitrary warning, missing, body or comment text. A completed subject emits `Issue completed`;
-a not-planned subject emits `Issue not planned` and neither is eligible for new work.
-Each node retains `nativeState` and `facts`, alongside filterable reason codes.
-A fact has `{kind,text,issue,source,inputs}`: kind question or condition, exact text,
-its owning issue, canonical source URL and the relevant examined key/revision rows.
-Question sources are their actual owning issue/comment URLs, including unresolved
-heads; keep supplied issue conditions even without a review. Optional issue
-`conditionSources` supplies `{text,source,inputs}`; absent provenance uses the issue
-URL and subject revision, without inventing deployment evidence. Retain unresolved
-prerequisite facts on the dependent as well as on their own node. A trusted
-replacement drops resolved old questions and exposes its current facts. Cache and
-viewer consume these facts directly; no comment reread or semantic inference.
- Emit stable reason codes `Unchecked`,
-`Stale review`, `Review question`, `Pending effects`, `Unverified review`,
-`Conflicting reviews`, `Incomplete sync`, `Open prerequisite`, `Unknown prerequisite`,
-`Prerequisite not planned`, `Required condition`, `Dependency cycle`, `Untrusted issue`,
-and the supplied holds, plus the native/human difference labels above. Reasons are
-unique in encounter order. No missing fact is treated as ready.
-
-**Change validation.** Return `{allowed,reason}`. Self edge: `self`; existing edge:
-`duplicate`; either endpoint missing/unknown or its prerequisite reachability
-incomplete: `unknown`; in a partial snapshot, complete explicit coverage of both
-endpoints and their prerequisite closures establishes that reachability. An edge
-that closes any reachable
-same- or cross-repo cycle: `cycle`; otherwise `ok`. Use that precedence. This
-validation promises no atomic transaction across machines. Post-write projection
-must expose a concurrent cycle and stop affected starts.
+Project normalized GitHub issue snapshots into deterministic dependency graphs, current-review selections, freshness verdicts, link facts, and eligibility decisions using supplied observations only. Keep all identity, trust, cycle, and readiness logic pure with zero AI, filesystem, network, clock, scheduler, or browser ports while preserving existing workflow, trust, and allocation owners.
 
 ## Dependencies
 
-None. Pure module over normalized dependency snapshots (`projectIssueGraph`, `validateDependencyChange`, `dependencyLinks`, `issueKey`). Empty `continuation` and `review` mean absent identity.
+None. Pure module over normalized dependency snapshots (empty `continuation` and `review` mean absent identity).
+
+## Domain decisions
+
+### Native facts and identity
+
+- `issueKey(value)` returns the canonical `https://github.com/OWNER/REPO/issues/N` URL for a GitHub issue URL in any owner/repository letter case, else `null`. Canonicalize repository spelling for equality while retaining full repository and positive issue number.
+- `nodeId` is the decimal string of raw REST issue `id`—the stable REST write identity, distinct from issue `number` and GraphQL `node_id` (never infer it from either). An inaccessible placeholder uses an empty `nodeId` and cannot be written; GraphQL identity is not needed.
+- Edges point from dependent to blocker. Only `snapshot.edges` creates graph edges; saved proposals never do. Deduplicate native edges, retain input issue order, and add missing linked nodes as unknown placeholders.
+- A native edge with no qualifying saved reason shows `GitHub dependency; no saved reason`.
+- A person's native "blocked by" link applies immediately from GitHub without AI review.
+- PDD never removes a link: a link named by a complete head that is absent in native state was removed by a person, making that head stale with `Human dependency change`. The person's change wins and a new review must not re-add it (see [Link facts](#link-facts)).
+
+### Partial observation coverage
+
+- A partial snapshot establishes clear dependencies for a subject only with explicit current `coverage` and body-free `warnings`; legacy partial snapshots never imply coverage, and missing, duplicate, or malformed coverage holds.
+- `coverage` requires boolean `scope` (establishing the complete current root index and candidate revisions) and unique issue rows with all required fields: `key`, booleans `issue`, `authority`, `comments`, `blockedBy`, `blocking`, `timeline`, `context`, `execution`, `reviewImpact`, and body-free `missing` reasons.
+- The subject and its full transitive blocker closure require current `issue`, `authority`, `comments`, `blockedBy`, `blocking`, `timeline`, relevant required `context`, and `execution`.
+- Apply freshness to the selected head: only an input or named-prerequisite revision deficit requires `reviewImpact: true`; unavailable evidence is unknown, never proof that a missing record affects the subject.
+- An unavailable required locator of the selected head emits the body-free reason `Required context unavailable` and holds that subject. Preserve global `complete: false` and warnings while applying all review, candidate, impact, trust, condition, execution, and ownership rules.
+
+### Current review, heads, and freshness
+
+```mermaid
+flowchart TD
+  A["All records for this issue"] --> B{"Unresolved edit or trust loss?"}
+  B -->|Yes| U["Unverified with no fallback"]
+  B -->|No| C["Find unsuperseded analysis heads"]
+  C --> D{"How many current heads?"}
+  D -->|Zero| N["Unchecked or stale"]
+  D -->|Multiple| X["Conflict"]
+  D -->|One| E{"Inputs, links, and prerequisites current?"}
+  E -->|No| S["Stale"]
+  E -->|Yes| F{"Head outcome"}
+  F -->|Question| Q["Question"]
+  F -->|Pending| P["Pending"]
+  F -->|Complete| R["Current"]
+```
+
+- **Records and inputs:** the adapter supplies v1 parsed records with actual comment `id`, repository-bound `authority` (`trusted`, `outsider`, or `unverified`), `intact` (unaltered structured bytes since creation), `analysis`, superseded `base` comment IDs, and optional `continuation` ID (`""` means none). IDs are opaque, never time ordering.
+- `snapshot.inputs` maps durable locators to actual content revisions: canonical issue URL, native comment URL (`.../issues/N#issuecomment-ID`), or source/plan URL `https://github.com/OWNER/REPO/blob/HEAD/PATH` (encoded path; `HEAD` is selected repo current source, not a commit pin).
+  - Absent or unreadable items have no current row and cannot match; never substitute an entire commit or caller-supplied revision.
+- The same key/revision rows bind evidence, review inputs, and revalidation (no second context store). Review inputs name the subject, examined requirement comments, relevant source/plan revisions, and the subject's link row ([Link facts](#link-facts)).
+  - Candidate coverage supplies examined revisions of named prerequisites, not a staleness list. Adapter excludes unchanged PDD bookkeeping; empty `dependencies` on a completed review is an explicit checked result.
+- **Head resolution:**
+  - Ignore copied markers from known untrusted outsiders as authority.
+  - A previously accepted record with unknown/revoked authority, an edited structured record, or an unreadable newer trusted record leaves `unverified` (adapter supplies unverified/non-intact records with issue/base identity rather than omitting them).
+  - An intact trusted record supersedes only named known `base` heads for this issue. A fresh root has empty `base`; two roots or two children of one base conflict.
+  - A `continuation` must name an existing `pending` record with identical `analysis`, `base`, `issue`, `inputs`, `candidates`, and `dependencies`. A valid confirmed continuation supersedes only that pending record and is the only way to finish that intent; invalid continuations stay unresolved, never alternative completions.
+  - A resolution names every competing head in `base`. A newer question or pending head suppresses its base complete result. Arrival time never breaks ties. Cycles, missing bases, and unsupported records stay `unverified`.
+  - An unresolved observation is one not explicitly resolved by a current intact trusted head naming it in `base`; superseded old revisions or authority loss do not invalidate that replacement.
+- **Display-only saved reason:** when authoritative selection yields no current reason for a native edge, apply the same head/continuation rules to intact non-outsider observations (excluding known outsiders; treating unknown authority only as sufficient to inspect structure).
+  - All substantive `inputs` of the selected observation must match current revisions (candidate coverage or impact gaps do not hide it). If exactly one structurally valid unsuperseded head qualifies and names that native edge, show its reason prefixed `Unverified saved reason: ` and its evidence.
+  - Edited, invalid, competing, superseded, or input-changed observations supply no reason. This display grants zero authority, eligibility, or write permission.
+- **Freshness:** a review is stale only when something it depends on changes: a required input (subject, examined requirement comments, source/plan rows, link row), the examined candidate revision of a named prerequisite, or a named link removed by a person.
+  - Human link changes to or from an issue stale it; a PDD link written for another issue's review does not (`B blocked by A` from B's review never stales A).
+  - A question head is also stale when its issue has a trusted requirement comment row in `snapshot.inputs` that the head did not examine (a person's answer triggers re-review).
+  - A new issue, an edit to an unused/unnamed issue, an unrelated source commit, or unchanged PDD bookkeeping never stales a review. Compare substantive revisions by identity and value, never `updated_at` or a whole repo commit; unknown or changed required rows are stale.
+- **Impact records:** a completed, intact, trusted impact record hosted in the head's root repository extends its named `reviews` IDs across examined changed input revisions while those inputs remain current and the issue is not in `affected`. An applicable current impact naming the issue in `affected` makes that head stale.
+  - Unfinished, stale, foreign-repo, or untrusted impact records grant nothing. For each exact prior head and changed input revision, applicable positive impact wins over negative coverage in either input order; a known edited or unverified competing impact leaves coverage unresolved; known outsiders grant nothing.
+  - Impact authority is explicit when available; legacy `trusted: true` means `trusted`, and `false` without a known outsider means `unverified`. No arrival-order tie break applies.
+  - A current trusted replacement examining disputed revisions resolves the dispute (old-head impacts cannot stale the replacement); disputed old heads report stale/ineligible. Affected work queues reanalysis; unaffected work reuses completed reviews on an empty local cache.
+
+### Link facts
+
+- `dependencyLinks({ snapshot, issue, dependencies })` returns `{ row, removed }` for one issue, or error `invalid-snapshot` on a malformed snapshot or issue.
+- A PDD link is a native link "D blocked by X" named by a trusted, intact review of D with `pending` or `confirmed` effects.
+- `row` is `{ key, revision }`: `key` is the canonical issue URL plus `#dependencies`; `revision` is the sorted JSON list of person-made links of the issue:
+  - each native `blocked-by URL` excluding issues in `dependencies`;
+  - each native `blocking URL` that is not a PDD link;
+  - `blocking-removed URL` for each PDD link to the issue named by a confirmed review that is absent now (PDD never removes a link, so a person removed it).
+- Freshness strips entries that are PDD links now from a head's saved link row before comparing with the current row computed for the head's own dependencies (so the head's own effects and other issues' PDD links never stale it). A head with no saved link row has no link baseline: among link changes, only a removed named link stales it.
+- `removed` lists each blocker named by a trusted, intact, confirmed review of the issue that is not linked now.
+
+### Dependency states, execution, and eligibility
+
+- `reviewState` follows the head flow (`unchecked`, `stale`, `question`, `pending`, `unverified`, `conflict`, `current`). No accepted record gives `unchecked`; an applicable changed record, or a `pending` head whose effects are not `pending`, gives `stale`. `review` is the selected head ID or `""` when unresolved.
+- `dependencyState`: incomplete reads or unknown linked facts give `unknown`; native cycles (including cross-repo cycles; never remove a human edge to break a cycle) give `cycle` for affected nodes; unresolved blockers give `waiting`; no blockers give `clear`. Never overwrite `reviewState` or `execution`.
+- Persist unresolved install/deploy/product requirements as `questions` on a question review (an explicit trusted replacement resolves them; restarts do not erase them). A subject's own supplied conditions prevent eligibility.
+- Prerequisite checks retain supplied conditions and unresolved saved questions (including those whose authority cannot be verified). A blocker is satisfied only when its native state is `completed` with no unresolved condition (a completed blocker needs no invented review).
+  - Open blockers (even after PR merge), `not_planned`, unknown/inaccessible issues, and missing conditions wait.
+- **Assignees, claims, and execution:**
+  - `assignees`, when present, is the complete current GitHub Assignees list (`[]` = unassigned). Missing/malformed assignees are unknown and block new automatic selection; nonempty `assignees` or `pdd:working` claim blocks new automatic selection.
+  - A hold starting with `Expired claim` is an informational note (shown in reasons, does not hold execution or selection). An open PR or a saved active/completed workflow alone is neither an ownership hold nor live run evidence. Ownership holds apply to new automatic selection, not as a global manual-workflow gate.
+  - `execution` is `running` only from current live run/claim evidence supplied as running; otherwise holds give `held`; otherwise preserve `idle`/`unknown`. Optional `executionClaim` and `runIds` retain provenance without relaxing model eligibility.
+  - For the shared automatic start check only, after verifying coordinator, machine, claim identity, and capacity, the intake owner may project a copy with a matching `executionClaim` as unclaimed when fresh, complete occupancy confirms no occupied slot (`runIds` is provenance, not occupancy).
+  - Clear only claim/running holds and execution in that copy while retaining `executionClaim`, `runIds`, and all assignee, authority, review, dependency, coverage, and other holds; never mutate the actual claim.
+- **`eligible`:** true ONLY when native state is `open`, review is current and completed, dependencies are `clear`, subject is trusted, `execution` is `idle`, supplied holds are empty, relevant observation coverage is complete, and (for new automatic selection) `assignees` is known empty with no `pdd:working` claim.
+  - Eligibility is a dependency handoff only—never proof of account room, approval, backlog activation, or start permission.
+- **Subject terminal states & incomplete coverage reasons:** a `completed` subject emits `Issue completed`; a `not_planned` subject emits `Issue not planned`; neither is eligible.
+  - For incomplete subjects or transitive blocker closures, name each unavailable issue, authority, comments, relationship direction, timeline, context, or execution resource with its canonical issue key; report unavailable root index separately.
+  - For freshness deficits needing unavailable impact discovery, name that resource and any known source issue. Construct body-free reasons only from validated keys and coverage flags—never echo arbitrary warning, missing, body, or comment text.
+- **Node facts & stable reason codes:** each node retains `nativeState`, `facts`, and unique encounter-ordered reason codes (never treating a missing fact as ready):
+  - Fact record `{ kind, text, issue, source, inputs }`: `kind` is `question` or `condition`, with exact text, owning issue, canonical source URL, and examined key/revision rows. Question sources use actual owning issue/comment URLs (including unresolved heads).
+  - Keep supplied conditions even without a review; optional `conditionSources` supplies `{ text, source, inputs }` (absent provenance uses issue URL and subject revision without inventing deployment evidence).
+  - Retain unresolved prerequisite facts on both dependent and own node; trusted replacement drops resolved questions. Cache and viewer consume facts directly.
+  - Stable reason codes: `Unchecked`, `Stale review`, `Review question`, `Pending effects`, `Unverified review`, `Conflicting reviews`, `Incomplete sync`, `Open prerequisite`, `Unknown prerequisite`, `Prerequisite not planned`, `Required condition`, `Dependency cycle`, `Untrusted issue`.
+  - Also include supplied holds and the native, human-change, coverage, and terminal labels above.
+
+### Change validation
+
+`validateDependencyChange({ snapshot, dependent, blocker })` returns `{ allowed, reason }` in strict precedence order:
+
+| Precedence | Condition | `allowed` | `reason` |
+|---|---|---|---|
+| 1 | Dependent equals blocker (self edge) | `false` | `self` |
+| 2 | Native edge already exists | `false` | `duplicate` |
+| 3 | Either endpoint missing/unknown or prerequisite reachability incomplete (partial snapshot requires complete explicit coverage of both endpoints and their prerequisite closures) | `false` | `unknown` |
+| 4 | Edge closes any reachable same-repo or cross-repo cycle | `false` | `cycle` |
+| 5 | Otherwise | `true` | `ok` |
+
+Validation promises no atomic transaction across machines; post-write projection must expose any concurrent cycle and stop affected starts.
+
+## Operations
+
+Module: `src/core/graph/dag.mjs` (compatibility facade `src/issue-dependencies.mjs`)
+
+| Operation | Input | Output | Errors |
+|---|---|---|---|
+| `projectIssueGraph` | `{ snapshot }` | Projected graph (`nodes`, `edges`, `complete`, `warnings`, per-node `reviewState`, `review`, `dependencyState`, `execution`, `eligible`, `nativeState`, `reasons`, `facts`) | None |
+| `validateDependencyChange` | `{ snapshot, dependent, blocker }` | `{ allowed, reason }` (`self`, `duplicate`, `unknown`, `cycle`, `ok`) | None |
+| `dependencyLinks` | `{ snapshot, issue, dependencies }` | `{ row: { key, revision }, removed }` | `invalid-snapshot` |
+| `issueKey` | `value` (string) | Canonical `https://github.com/OWNER/REPO/issues/N` or `null` | None |

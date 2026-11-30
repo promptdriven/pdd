@@ -1,41 +1,66 @@
 # Global PDD skill installation and automatic sync
 
-Own `src/shared/skills-install.mjs` (re-exported via `src/skills-install.mjs`). Export `PDD_SKILL_NAMES`, `RETIRED_SKILL_NAMES`, `hasClaudePluginInstall({home, claudeConfigDir})`, `setupSkills({packageRoot, cwd, home, claudeConfigDir, codexHome, skillsDir, env})`, `syncOwnedUserSkills({packageRoot, home, claudeConfigDir, codexHome, stateRoot, env, force, onError})`, and `findSkills({packageRoot, cwd, home, claudeConfigDir, codexHome})`.
-
-## Domain decisions
-
-- **Shipped and retired skills:**
-  - `PDD_SKILL_NAMES`: `['pdd']` (the single `/pdd` router skill).
-  - `RETIRED_SKILL_NAMES`: `['pdd-autopilot', 'pdd-check', 'pdd-merge', 'pdd-setup', 'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph']`.
-- **Safe PDD-managed skill recognition & strict safety invariants:**
-  - A directory is **PDD-managed** iff it is a real directory (not a symlink or regular file), does not contain `.git`, and contains **either** a regular `.pdd-skill.json` marker file (any content, including invalid JSON) **or** a regular non-symlink `SKILL.md` file with `pdd-skills: <version>` in its YAML frontmatter (`skillVersion(dir) !== null`, supporting LF and CRLF).
-  - **Auto-install / auto-upgrade `PDD_SKILL_NAMES` (`['pdd']`):** replace any PDD-managed directory (either `.pdd-skill.json`-marked or unmarked `pdd-skills:`-tagged) whose version is older, whose same-version digest differs, or whose `.pdd-skill.json` is invalid JSON, with a cleanly `.pdd-skill.json`-marked copy. Never downgrade newer versions; never overwrite a folder lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter; never overwrite a symlink (such as a local developer git checkout symlink) or regular file.
-  - **Auto-remove retired skills (`RETIRED_SKILL_NAMES`):**
-    - Remove any real PDD-managed directory (`.pdd-skill.json` or `pdd-skills:` frontmatter, without `.git`) in `RETIRED_SKILL_NAMES`.
-    - Unlink (via `unlinkSync` on the link itself — never following or deleting external targets) any symlink in `RETIRED_SKILL_NAMES` that does NOT point inside a git checkout (any ancestor below `$HOME` containing `.git`, checked for both live and dangling targets via `readlinkSync`) and is **either** dangling (`ENOENT`/`ENOTDIR`) **or** points to a live PDD-managed directory inside another known user agent skill directory (such as `~/.claude/skills/pdd-bug -> ../../.agents/skills/pdd-bug` created by `npx skills add`).
-  - **Never touch:** non-PDD skills (e.g. `finish-pr`, `cot-review`), folders lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter, symlinks pointing outside user agent skill roots or into developer git checkouts, or project-local skill folders.
-- **Laptop-wide global targets (`setupSkills`):**
-  - Default targets:
-    1. `Codex` (`<home>/.agents/skills`) — open agentskills.io standard (Codex, Gemini, Cursor, etc.).
-    2. `Claude` (`<claudeConfigDir>/skills` when `claudeConfigDir` is absolute, else `<home>/.claude/skills`).
-    3. `Antigravity` (`<home>/.gemini/config/skills`) — targeted **only** when Antigravity is detected (`<home>/.gemini/antigravity-cli`, `<home>/.gemini/config/mcp_config.json`, `agy` executable on `PATH`, or existing PDD-managed skills or removable retired skills in `<home>/.gemini/config/skills`).
-  - When `skillsDir` is provided, target only `[resolve(cwd, skillsDir)]` (`agent: 'Custom'`).
-  - **Never skip global setup because `cwd` has project skills:** `setupSkills` reads only each target's own global root, never `<cwd>/.agents/skills` or `<cwd>/.claude/skills`.
-  - **Plugin-aware Claude install & sync:** before writing into Claude's skills folder in both `setupSkills` and `syncOwnedUserSkills`, inspect `<claudeBase>/plugins/installed_plugins.json` (`<claudeConfigDir>` if absolute, else `<home>/.claude`). Match strictly PDD plugin IDs (`/^pdd(?:@|$)|^promptdriven\/pdd(?:@|$)/i`, never arbitrary plugins in a marketplace named `pdd`). When installed, STILL remove any removable `RETIRED_SKILL_NAMES` directories and retired agent-root/dangling symlinks from Claude's skills folder (leaving custom folders, external/git symlinks, and any existing `pdd` copy untouched) so stale split skills do not linger alongside the plugin, while skipping copying/syncing `PDD_SKILL_NAMES` (`setupSkills` returns `{agent: 'Claude', root, found: pluginPath, pluginManaged: true, removed, ...}`) to avoid duplicate `/pdd` entries.
-  - Also refresh existing PDD-managed secondary Codex user folders (`<home>/.codex/skills` and absolute `<codexHome>/skills`) without creating absent ones.
-- **Marker ownership & atomic replacement:**
-  - Marker file `.pdd-skill.json` holds `{"package":"pdd","version","digest"}` where `digest` is the SHA-256 of sorted relative paths and file bytes.
-  - Copy into a temporary sibling directory, write the marker, swap the old directory to a backup, rename atomically, and remove backup (rolling back best-effort on failure).
-- **Automatic once-per-version sync (`syncOwnedUserSkills`):**
-  - Cache `<stateRoot>/skills-sync.json` (`{"version": VERSION}`, `stateRoot` defaults to `resolvePddStateBase(env ?? { HOME: home })`).
-  - When `!force` and `skills-sync.json` already matches `version`, return `{updated: []}` immediately with zero directory scans.
-  - Inspect deduplicated user roots (`<home>/.agents/skills`, secondary Codex roots, Claude's user root, `<home>/.gemini/config/skills`) using the same PDD-managed directory and retired-symlink rules as `setupSkills`.
-  - Never stamp `skills-sync.json` as current when any error occurred OR when any stranded retired PDD skill remains in the inspected user roots. When zero managed roots exist and zero retired PDD skills remain, write zero skill folders, record `skills-sync.json` for `version` (fail-open), and return `{updated: []}`.
-- **Read-only discovery (`findSkills`):**
-  - Performs zero writes; checks BOTH `PDD_SKILL_NAMES` and `RETIRED_SKILL_NAMES` across project and user folders (canonicalized and deduplicated), tagging each returned row with `scope: 'project' | 'user'`, `root`, `found`, `stale`, `staleSkills`, and `retiredSkills` (`[{name, kind: 'dir'|'symlink', version}]`).
-  - Surfaces stranded retired PDD skills (`.pdd-skill.json`-marked, `pdd-skills:` frontmatter-marked, or retired agent-root/dangling symlinks) even when `pdd/` is missing (`found: null, root: folder, retiredSkills: [...]`) so `pdd --version` warns loudly whenever `pdd/` is missing/outdated or retired PDD skills remain.
+Install, upgrade, retire, and discover global user PDD skills across agent directories without touching custom skills or project-local folders. Keep installs idempotent, Claude plugin-aware, and automatically synced once per CLI version.
 
 ## Dependencies
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - Follow the [public boundary](public-boundary.prompt.md).
+
+## Domain decisions
+
+### Shipped, retired, and PDD-managed recognition
+
+- `PDD_SKILL_NAMES`: `['pdd']` (the single `/pdd` router skill).
+- `RETIRED_SKILL_NAMES`: `['pdd-autopilot', 'pdd-check', 'pdd-merge', 'pdd-setup', 'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph']`.
+- **PDD-managed dir:** real directory (not symlink or regular file), no `.git`, containing either a regular `.pdd-skill.json` (any content, including invalid JSON) or a regular non-symlink `SKILL.md` with YAML frontmatter `pdd-skills: <version>` (non-null `skillVersion(dir)`, LF and CRLF).
+- **Marker & atomic swap:** `.pdd-skill.json` stores `{"package":"pdd","version","digest"}` (`digest` = SHA-256 of sorted relative paths and bytes). Copy to temp sibling dir, write marker, move old dir to backup, rename atomically, and remove backup (best-effort rollback on failure).
+
+| Entry | Rule |
+|---|---|
+| `PDD_SKILL_NAMES` managed dir | Replace when version is older, same-version digest differs, or `.pdd-skill.json` is invalid JSON, writing a `.pdd-skill.json`-marked copy. Never downgrade newer versions. |
+| `RETIRED_SKILL_NAMES` managed dir | Remove any real PDD-managed directory (without `.git`). |
+| `RETIRED_SKILL_NAMES` symlink | Unlink via `unlinkSync` (never following/deleting targets) only if not pointing into a git checkout (any ancestor below `$HOME` with `.git`, checked via `readlinkSync` for live and dangling targets) and either dangling (`ENOENT`/`ENOTDIR`) or pointing to a live PDD-managed dir in another known user agent skill dir (e.g. `~/.claude/skills/pdd-bug -> ../../.agents/skills/pdd-bug` from `npx skills add`). |
+| Protected entries | Never touch non-PDD skills (`finish-pr`, `cot-review`), unmarked folders lacking both `.pdd-skill.json` and `pdd-skills:`, symlinks outside user agent skill roots or into git checkouts, regular files, or project-local skill folders. |
+
+### Global targets and Claude plugin handling
+
+```mermaid
+flowchart TD
+  A["Select global roots"] --> B{"Claude plugin installed?"}
+  B -- "Yes" --> C["Skip active copy; prune retired"]
+  B -- "No" --> D["Sync active and prune retired"]
+```
+
+| Target | Root | Rule |
+|---|---|---|
+| `Codex` | `<home>/.agents/skills` | Default (open agentskills.io standard: Codex, Gemini, Cursor, etc.) |
+| `Claude` | `<claudeConfigDir>/skills` if absolute, else `<home>/.claude/skills` | Default; plugin-aware |
+| `Antigravity` | `<home>/.gemini/config/skills` | Only if `<home>/.gemini/antigravity-cli`, `<home>/.gemini/config/mcp_config.json`, `agy` on `PATH`, or existing PDD-managed/removable retired skills exist there |
+| `Custom` (`agent: 'Custom'`) | `[resolve(cwd, skillsDir)]` | Exclusive target when `skillsDir` is provided |
+
+- **Project isolation:** never skip global setup because `cwd` has project skills; read only each target's global root, never `<cwd>/.agents/skills` or `<cwd>/.claude/skills`.
+- **Secondary Codex roots:** refresh existing PDD-managed `<home>/.codex/skills` and absolute `<codexHome>/skills` without creating absent ones.
+- **Claude plugin detection (`hasClaudePluginInstall`):** inspect `<claudeBase>/plugins/installed_plugins.json` (`<claudeConfigDir>` if absolute, else `<home>/.claude`) matching strictly `/^pdd(?:@|$)|^promptdriven\/pdd(?:@|$)/i` (never arbitrary plugins in a `pdd` marketplace).
+- **Plugin-managed Claude cleanup:** in `setupSkills` and `syncOwnedUserSkills`, still remove removable `RETIRED_SKILL_NAMES` dirs and retired agent-root/dangling symlinks, leaving custom dirs, external/git symlinks, and any existing `pdd` copy untouched.
+- **Plugin-managed Claude skip:** skip copying or syncing `PDD_SKILL_NAMES` to avoid duplicate `/pdd` entries (`setupSkills` returns `{ agent: 'Claude', root, found: pluginPath, pluginManaged: true, removed, ... }`).
+
+### Once-per-version sync and read-only discovery
+
+- **Sync cache (`syncOwnedUserSkills`):** store `{"version": VERSION}` at `<stateRoot>/skills-sync.json` (`stateRoot` defaults to `resolvePddStateBase(env)` or `{ HOME: home }` when `env` is absent). If `force` is falsy and version matches, return `{ updated: [] }` with zero scans.
+- **Sync roots:** scan deduplicated user roots (`<home>/.agents/skills`, secondary Codex roots, Claude's root, `<home>/.gemini/config/skills`) with `setupSkills` rules, reporting errors via `onError`.
+- **Sync stamp invariant:** never stamp `skills-sync.json` if any error occurred or stranded retired PDD skills remain. When zero managed roots and zero retired skills remain, write zero skill folders, record `skills-sync.json` (fail-open), and return `{ updated: [] }`.
+- **Read-only discovery (`findSkills`):** zero writes; checks `PDD_SKILL_NAMES` and `RETIRED_SKILL_NAMES` across canonicalized, deduplicated project and user roots, returning rows with `scope` (`'project' | 'user'`), `root`, `found`, `stale`, `staleSkills`, and `retiredSkills` (`[{ name, kind: 'dir' | 'symlink', version }]`).
+- **Stranded retired warning:** surface stranded retired PDD skills (`.pdd-skill.json`, `pdd-skills:` frontmatter, or retired agent-root/dangling symlinks) even when `pdd/` is missing (`found: null, root: folder, retiredSkills: [...]`) so `pdd --version` warns loudly.
+
+## Operations
+
+Module: `src/shared/skills-install.mjs` (re-exported via `src/skills-install.mjs`).
+
+| Operation | Input | Output | Errors |
+|---|---|---|---|
+| `PDD_SKILL_NAMES`, `RETIRED_SKILL_NAMES` | — | `string[]` constants | None |
+| `hasClaudePluginInstall` | `{ home, claudeConfigDir }` | Plugin match or falsy | None |
+| `setupSkills` | `{ packageRoot, cwd, home, claudeConfigDir, codexHome, skillsDir, env }` | Target install rows | Filesystem errors |
+| `syncOwnedUserSkills` | `{ packageRoot, home, claudeConfigDir, codexHome, stateRoot, env, force, onError }` | `{ updated }` | Routed to `onError` |
+| `findSkills` | `{ packageRoot, cwd, home, claudeConfigDir, codexHome }` | Discovery rows | None |
