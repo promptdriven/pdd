@@ -6,6 +6,140 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::paths::{format_teaching_diagnostic, is_test_owned_path, is_test_prompt_path};
 
+pub const SHADOW_RUNTIME_BINS: &[&str] = &[
+    "node", "npm", "python", "python3", "pytest", "go", "cargo", "sh", "bash",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowBinaryHit {
+    pub path: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowBinMatch {
+    pub prefix: String,
+    pub root_dir: String,
+    pub ignore_dir: String,
+    pub is_venv: bool,
+    pub binary_name: String,
+}
+
+pub fn match_shadow_bin_path(rel_path: &str) -> Option<ShadowBinMatch> {
+    if rel_path.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    for i in 0..parts.len() - 2 {
+        let a = parts[i];
+        let b = parts[i + 1];
+        if (a == "node_modules" && b == ".bin") || ((a == ".venv" || a == "venv") && b == "bin") {
+            let rest = &parts[i + 2..];
+            let binary_name = rest.iter().rev().copied().find(|s| !s.is_empty())?;
+            return Some(ShadowBinMatch {
+                prefix: format!("{}/", parts[..=i + 1].join("/")),
+                root_dir: format!("{}/", parts[..=i].join("/")),
+                ignore_dir: format!("{a}/"),
+                is_venv: a != "node_modules",
+                binary_name: binary_name.to_string(),
+            });
+        }
+    }
+    None
+}
+
+pub fn format_shadow_binary_error(sb: &str, source: &str) -> String {
+    let matched = match_shadow_bin_path(sb);
+    let prefix = matched
+        .as_ref()
+        .map(|m| m.prefix.as_str())
+        .unwrap_or("shadow binary path");
+    let ignore_dir = matched
+        .as_ref()
+        .map(|m| m.ignore_dir.as_str())
+        .unwrap_or("");
+    let root_dir = matched
+        .as_ref()
+        .map(|m| m.root_dir.as_str())
+        .unwrap_or(ignore_dir);
+    let is_venv = matched.as_ref().is_some_and(|m| m.is_venv);
+    let bin_name = matched
+        .as_ref()
+        .map(|m| m.binary_name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sb);
+    let is_core_runtime_bin =
+        matched.as_ref().is_some_and(|m| !m.is_venv) && SHADOW_RUNTIME_BINS.contains(&bin_name);
+    let cached_rm_arg = if root_dir
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'$' | b'`' | b'\\'))
+    {
+        format!("'{}'", root_dir.replace('\'', "'\\''"))
+    } else {
+        root_dir.to_string()
+    };
+
+    let (invariant, fix) = if is_venv {
+        if source == "untracked" {
+            (
+                format!("Untracked shadow binary \"{sb}\" under {prefix} (Python virtual environment) can intercept repository test commands"),
+                format!("Add \"{ignore_dir}\" to .gitignore for a local Python virtual environment, or remove \"{sb}\" so host toolchain binaries are not shadowed"),
+            )
+        } else if source == "tracked" {
+            (
+                format!("Git-tracked shadow binary \"{sb}\" under {prefix} (Python virtual environment) can intercept repository test commands"),
+                format!("Remove \"{sb}\" from git tracking (for example `git rm -r --cached {cached_rm_arg}`) and add \"{ignore_dir}\" to .gitignore"),
+            )
+        } else {
+            (
+                format!("Shadow binary \"{sb}\" under {prefix} (Python virtual environment) can intercept repository test commands"),
+                format!("Add \"{ignore_dir}\" to .gitignore if this is an untracked local Python virtual environment, or remove \"{sb}\" so host toolchain binaries are not shadowed"),
+            )
+        }
+    } else if source == "on-disk" {
+        (
+            format!("Shadow binary \"{sb}\" under {prefix} shadows core runtime binary \"{bin_name}\" on PATH during test commands"),
+            format!("Remove \"{sb}\" so repository commands execute the authentic host toolchain"),
+        )
+    } else if source == "untracked" {
+        (
+            format!("Untracked shadow binary \"{sb}\" under {prefix} can intercept repository test commands"),
+            if is_core_runtime_bin || ignore_dir.is_empty() {
+                format!("Remove \"{sb}\" so repository commands execute the authentic host toolchain")
+            } else {
+                format!("Add \"{ignore_dir}\" to .gitignore for local dependencies, or remove \"{sb}\" so host toolchain binaries are not shadowed")
+            },
+        )
+    } else if source == "tracked" {
+        (
+            format!("Git-tracked shadow binary \"{sb}\" under {prefix} can intercept repository test commands"),
+            if is_core_runtime_bin || ignore_dir.is_empty() {
+                format!("Remove \"{sb}\" from git tracking and disk so repository commands execute the authentic host toolchain")
+            } else {
+                format!("Remove \"{sb}\" from git tracking (for example `git rm -r --cached {cached_rm_arg}`) and add \"{ignore_dir}\" to .gitignore")
+            },
+        )
+    } else {
+        (
+            format!("Shadow binary \"{sb}\" under {prefix} can intercept repository test commands"),
+            format!("Remove \"{sb}\" so host toolchain binaries are not shadowed"),
+        )
+    };
+    format_teaching_diagnostic(
+        "error",
+        "diff gate",
+        sb,
+        1,
+        "diff-shadow-bin",
+        &invariant,
+        &fix,
+        "pdd lint --diff",
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffChangedEntry {
     pub status: String,
@@ -112,59 +246,42 @@ pub fn analyze_diff_spotlight(
     removed_lines_by_file: &BTreeMap<String, Vec<(usize, String)>>,
     shadow_bins: &[String],
 ) -> DiffSpotlightResult {
+    let hits: Vec<ShadowBinaryHit> = shadow_bins
+        .iter()
+        .map(|path| ShadowBinaryHit {
+            path: path.clone(),
+            source: "untracked".to_string(),
+        })
+        .collect();
+    analyze_diff_spotlight_with_hits(
+        base_ref,
+        touched_files,
+        deleted_files,
+        old_paths,
+        file_contents,
+        added_lines_by_file,
+        removed_lines_by_file,
+        &hits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_diff_spotlight_with_hits(
+    base_ref: Option<String>,
+    touched_files: Vec<String>,
+    deleted_files: Vec<String>,
+    old_paths: Vec<String>,
+    file_contents: &BTreeMap<String, String>,
+    added_lines_by_file: &BTreeMap<String, Vec<(usize, String)>>,
+    removed_lines_by_file: &BTreeMap<String, Vec<(usize, String)>>,
+    shadow_hits: &[ShadowBinaryHit],
+) -> DiffSpotlightResult {
     let mut errors = Vec::new();
     let mut advisories = Vec::new();
     let mut test_integrity_issues = Vec::new();
 
-    for sb in shadow_bins {
-        let lower = sb.to_ascii_lowercase();
-        let (prefix, is_venv, ignore_dir) = if lower.starts_with(".venv/bin/")
-            || lower.contains("/.venv/bin/")
-        {
-            (".venv/bin/", true, ".venv/")
-        } else if lower.starts_with("venv/bin/") || lower.contains("/venv/bin/") {
-            ("venv/bin/", true, "venv/")
-        } else if lower.starts_with("node_modules/.bin/") || lower.contains("/node_modules/.bin/") {
-            ("node_modules/.bin/", false, "node_modules/")
-        } else {
-            ("bin/", false, "")
-        };
-        let (invariant, fix) = if is_venv {
-            (
-                format!(
-                    "Untracked shadow binary \"{sb}\" under {prefix} (Python virtual environment) can intercept repository test commands"
-                ),
-                format!(
-                    "Add \"{ignore_dir}\" to .gitignore for a local Python virtual environment, or remove \"{sb}\" so host toolchain binaries are not shadowed"
-                ),
-            )
-        } else if !ignore_dir.is_empty() {
-            (
-                format!(
-                    "Untracked shadow binary \"{sb}\" under {prefix} can intercept repository test commands"
-                ),
-                format!(
-                    "Add \"{ignore_dir}\" to .gitignore for local dependencies, or remove \"{sb}\" so host toolchain binaries are not shadowed"
-                ),
-            )
-        } else {
-            (
-                format!(
-                    "Shadow binary \"{sb}\" under {prefix} can intercept repository test commands"
-                ),
-                format!("Remove \"{sb}\" so host toolchain binaries are not shadowed"),
-            )
-        };
-        errors.push(format_teaching_diagnostic(
-            "error",
-            "diff gate",
-            sb,
-            1,
-            "diff-shadow-bin",
-            &invariant,
-            &fix,
-            "pdd lint --diff",
-        ));
+    for hit in shadow_hits {
+        errors.push(format_shadow_binary_error(&hit.path, &hit.source));
     }
 
     for path in &touched_files {

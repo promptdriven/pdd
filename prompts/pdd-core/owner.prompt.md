@@ -54,3 +54,6 @@ Own `crates/pdd-core/src/core/owner.rs`. Answer which `.prompt.md` file(s) own e
 ## Moving-target parity notes
 
 - When parsing `pdd-bindings.json` (`schema_version: "pdd.bindings.v1"` with array `modules`), entries lacking a string `module` field are skipped cleanly rather than invalidating the entire table, matching living `pdd`.
+- `prompt_header_hash` preserves a leading UTF-8 BOM byte-for-byte (matching JS `TextDecoder(utf-8, { ignoreBOM: true })`).
+- `prompt_claims` extracts opening-sentence file mentions containing either `/` or `.` (such as root `Cargo.toml`), stripping trailing sentence dots, and advisory name/path hints report `matched by path to ...` vs `matched by file name to ...`.
+- Absent (`ENOENT`) queried files have no unreadable-head uncertainty (`certain: true`, empty `note`), whereas symlink, non-regular, permission, or binary files set `certain: false`.

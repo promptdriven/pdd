@@ -1293,3 +1293,145 @@ pub fn lint_screen_design(
     warnings.dedup();
     warnings
 }
+
+/// Structural offline `.ui.svg` validator wired into live `pdd-core lint` (matching JS `svg-layout.mjs` + `svg-xml.mjs`).
+/// Uses `roxmltree` (zero regex XML parsing, zero DTD/XXE expansion) and omits retired prose-to-SVG control matching.
+pub fn validate_svg_structural(
+    prompt_path: &str,
+    drawing_path: &str,
+    svg_xml: &str,
+    plain_link_only: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |part: &str, reason: &str| {
+        out.push((
+            format!("{prompt_path}\0{drawing_path}\0{part}\0{reason}"),
+            format!("Warning: SVG layout {prompt_path} -> {drawing_path}: {part}: {reason}."),
+        ));
+    };
+
+    if plain_link_only {
+        push(
+            "link syntax",
+            "plain Markdown link outside \"## Dependencies\" is skipped by scoped uploads (causes dependency-file-unreadable); use image syntax ![label](...) or link it under \"## Dependencies\"",
+        );
+    }
+
+    let xml = svg_xml.strip_prefix('\u{feff}').unwrap_or(svg_xml);
+    let doc = match Document::parse(xml) {
+        Ok(d) => d,
+        Err(e) => {
+            let emsg = e.to_string();
+            let reason =
+                if emsg.contains("DTD") || emsg.contains("DOCTYPE") || emsg.contains("entity") {
+                    "malformed XML element"
+                } else {
+                    "malformed SVG"
+                };
+            push("drawing", reason);
+            return out;
+        }
+    };
+
+    for node in doc.descendants() {
+        if node.node_type() == NodeType::PI {
+            if let Some(pi) = node.pi() {
+                if !pi.target.eq_ignore_ascii_case("xml") {
+                    push(
+                        "drawing",
+                        &format!("disallowed processing instruction <?{}?>", pi.target),
+                    );
+                    return out;
+                }
+            }
+        }
+    }
+
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+        push("drawing", "root element is not <svg>");
+        return out;
+    }
+
+    for node in doc.descendants() {
+        if node.node_type() != NodeType::Element {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        if tag.eq_ignore_ascii_case("script")
+            || tag.eq_ignore_ascii_case("foreignobject")
+            || tag.eq_ignore_ascii_case("iframe")
+            || tag.eq_ignore_ascii_case("object")
+            || tag.eq_ignore_ascii_case("embed")
+        {
+            push("drawing", &format!("unsafe element <{tag}>"));
+            return out;
+        }
+        for attr in node.attributes() {
+            let name_lower = attr.name().to_ascii_lowercase();
+            let val = attr.value().trim();
+            if name_lower.starts_with("on") && name_lower.len() > 2 {
+                push(
+                    "drawing",
+                    &format!("unsafe event attribute \"{}\"", attr.name()),
+                );
+                return out;
+            }
+            if matches!(name_lower.as_str(), "href" | "src") && !val.starts_with('#') {
+                push(
+                    "drawing",
+                    &format!("external reference in \"{}\"", attr.name()),
+                );
+                return out;
+            }
+            if name_lower == "style" && has_external_css_url_or_import(val) {
+                push(
+                    "drawing",
+                    "external SVG stylesheet resources are not allowed",
+                );
+                return out;
+            }
+        }
+        if tag.eq_ignore_ascii_case("style") {
+            let mut css_text = String::new();
+            for ch in node.children() {
+                if ch.node_type() == NodeType::Text {
+                    if let Some(t) = ch.text() {
+                        css_text.push_str(t);
+                    }
+                }
+            }
+            if has_external_css_url_or_import(&css_text) {
+                push(
+                    "drawing",
+                    "external SVG stylesheet resources are not allowed",
+                );
+                return out;
+            }
+        }
+    }
+
+    match root.attribute("viewBox") {
+        None => push("viewBox", "missing viewBox attribute"),
+        Some(raw_vb) => {
+            if let Some((vx, vy, vw, vh)) = parse_viewbox(raw_vb) {
+                let ratio = (vw / vh).max(vh / vw);
+                if vw < 1e-3
+                    || vh < 1e-3
+                    || !ratio.is_finite()
+                    || ratio > 50.0
+                    || vx.abs() > 1_000_000.0
+                    || vy.abs() > 1_000_000.0
+                    || vw > 1_000_000.0
+                    || vh > 1_000_000.0
+                {
+                    push("viewBox", &format!("invalid viewBox {raw_vb:?}"));
+                }
+            } else {
+                push("viewBox", &format!("invalid viewBox {raw_vb:?}"));
+            }
+        }
+    }
+
+    out
+}

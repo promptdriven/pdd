@@ -17,8 +17,10 @@ pub(super) const MAX_LINT_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_UPDATE_FILE_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-pub(super) struct HeadRead {
-    pub content: String,
+pub(super) enum HeadReadOutcome {
+    Ok(String),
+    Absent,
+    Unreadable,
 }
 
 fn check_no_symlink_ancestors(root: &Path, rel: &str) -> Result<PathBuf, FileReadOutcome> {
@@ -122,15 +124,13 @@ pub(super) fn read_file_nofollow_checked(
     if reject_binary && is_binary_prefix(&bytes) {
         return FileReadOutcome::Binary;
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => FileReadOutcome::Ok(s),
-        Err(_) => {
-            if reject_binary {
-                FileReadOutcome::Binary
-            } else {
-                FileReadOutcome::Unreadable("file is not valid UTF-8".to_string())
-            }
+    if reject_binary {
+        match String::from_utf8(bytes) {
+            Ok(s) => FileReadOutcome::Ok(s),
+            Err(_) => FileReadOutcome::Binary,
         }
+    } else {
+        FileReadOutcome::Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -143,35 +143,39 @@ pub(super) fn read_file_nofollow_text(root: &Path, rel: &str, max_bytes: usize) 
 
 /// Read up to 4,097 bytes (4,096 + 1 probe) safely without following symlinks.
 /// When > 4,096 bytes, drops the final potentially cut line so callers never see a partial header line.
-pub(super) fn read_head_nofollow(root: &Path, rel: &str) -> Option<HeadRead> {
-    let path = check_no_symlink_ancestors(root, rel).ok()?;
-    let root_canon = fs::canonicalize(root).ok()?;
+pub(super) fn read_head_nofollow_status(root: &Path, rel: &str) -> HeadReadOutcome {
+    let path = match check_no_symlink_ancestors(root, rel) {
+        Ok(p) => p,
+        Err(FileReadOutcome::Absent) => return HeadReadOutcome::Absent,
+        Err(_) => return HeadReadOutcome::Unreadable,
+    };
+    let Ok(root_canon) = fs::canonicalize(root) else {
+        return HeadReadOutcome::Unreadable;
+    };
     if !check_canonical_containment(&root_canon, &path) {
-        return None;
+        return HeadReadOutcome::Unreadable;
     }
-    let mut file = open_nofollow(&path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let mut file = match open_nofollow(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HeadReadOutcome::Absent,
+        Err(_) => return HeadReadOutcome::Unreadable,
+    };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return HeadReadOutcome::Unreadable;
     }
-    let (bytes, exceeded) = read_bounded(&mut file, HEAD_MAX_BYTES).ok()?;
-    if is_binary_prefix(&bytes) {
-        return None;
-    }
-    // Truncate cleanly at valid UTF-8 boundary if cut mid-codepoint
-    let mut end = bytes.len();
-    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
-        end -= 1;
-    }
-    let raw = std::str::from_utf8(&bytes[..end]).ok()?;
+    let Ok((bytes, exceeded)) = read_bounded(&mut file, HEAD_MAX_BYTES) else {
+        return HeadReadOutcome::Unreadable;
+    };
+    let raw = String::from_utf8_lossy(&bytes);
     let content = if exceeded {
         match raw.rfind('\n') {
             Some(pos) => raw[..pos].to_string(),
             None => String::new(),
         }
     } else {
-        raw.to_string()
+        raw.into_owned()
     };
-    Some(HeadRead { content })
+    HeadReadOutcome::Ok(content)
 }
 
 /// Read repo-root `pdd-bindings.json` capped at 65,536 bytes (65,537 probe), refusing symlinks.
@@ -242,12 +246,7 @@ pub(super) fn read_instruction_status(root: &Path) -> InstructionStatus {
                 has_pdd_block: false,
             };
         }
-        let Ok(text) = String::from_utf8(bytes) else {
-            return InstructionStatus {
-                instruction_file: Some(name.to_string()),
-                has_pdd_block: false,
-            };
-        };
+        let text = String::from_utf8_lossy(&bytes);
         return InstructionStatus {
             instruction_file: Some(name.to_string()),
             has_pdd_block: has_balanced_pdd_block(&text),
@@ -258,25 +257,6 @@ pub(super) fn read_instruction_status(root: &Path) -> InstructionStatus {
         instruction_file: None,
         has_pdd_block: false,
     }
-}
-
-pub(super) fn scan_shadow_binaries(root: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    for dir in ["node_modules/.bin", ".venv/bin", "venv/bin"] {
-        let full = root.join(dir);
-        if let Ok(entries) = fs::read_dir(&full) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if !name.is_empty() && !name.starts_with('.') {
-                        found.push(format!("{dir}/{name}"));
-                    }
-                }
-            }
-        }
-    }
-    found.sort();
-    found.dedup();
-    found
 }
 
 pub(super) fn list_root_entries(root: &Path) -> (Vec<String>, bool) {

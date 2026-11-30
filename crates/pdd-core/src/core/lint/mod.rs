@@ -15,9 +15,11 @@ use crate::core::discovery::{
 use crate::core::lint::config::{parse_lint_config, LintConfig};
 use crate::core::lint::diff_spotlight::DiffSpotlightResult;
 use crate::core::lint::rules::{evaluate_structural_rules, LintFinding, RuleEvaluationContext};
+use crate::core::owner::{header_entries, parse_bindings_json};
 use crate::core::paths::{
     format_teaching_diagnostic, is_production_surface_file, is_test_owned_path,
 };
+use crate::core::svg_lint::validate_svg_structural;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalLintCounts {
@@ -468,6 +470,35 @@ pub fn run_local_lint<P: LintPorts>(
         }
     }
 
+    // In --diff mode, expand touched production code files to their owning prompts (matching JS lint-scope.mjs)
+    if input.diff && !full_repo && !scoped_code_files.is_empty() {
+        let parsed_bindings = file_texts
+            .get("pdd-bindings.json")
+            .map(|raw| parse_bindings_json(Some(raw)));
+        let mut added_prompts = Vec::new();
+        for cf in &scoped_code_files {
+            if let Some(ref pb) = parsed_bindings {
+                if let Some(entries) = pb.modules.get(cf) {
+                    for p in entries.iter().flatten() {
+                        if all_prompts.contains(p) {
+                            added_prompts.push(p.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(code_txt) = file_texts.get(cf) {
+                for h in header_entries(code_txt, false) {
+                    if all_prompts.contains(&h.prompt) {
+                        added_prompts.push(h.prompt);
+                    }
+                }
+            }
+        }
+        for p in added_prompts {
+            scoped_prompts.insert(p);
+        }
+    }
+
     // Parse lint config + check merge-base trust under --diff
     let pdd_json_raw = file_texts.get("pdd.json").map(String::as_str);
     let extra_rule_files: Vec<(String, String)> = file_texts
@@ -548,6 +579,7 @@ pub fn run_local_lint<P: LintPorts>(
     // Compute linked drawings & offline SVG/app-map/scenario advisories (matching svg-layout.mjs)
     let mut linked_drawings = BTreeSet::new();
     let mut drawings_by_prompt: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut svg_structural_warnings: Vec<(String, String)> = Vec::new();
     let svg_prompts: Vec<String> = if full_repo {
         all_visible
             .iter()
@@ -559,18 +591,31 @@ pub fn run_local_lint<P: LintPorts>(
     };
     for p in &svg_prompts {
         if let Some(txt) = file_texts.get(p) {
-            let mut prompt_drawings: Vec<String> =
-                crate::core::lint::rules::extract_linked_svg_drawings_pub(p, txt)
-                    .into_iter()
-                    .map(|(svg_p, _)| svg_p)
-                    .filter(|svg_p| all_visible.contains(svg_p))
-                    .collect();
+            let raw_links = crate::core::lint::rules::extract_linked_svg_drawings_pub(p, txt);
+            let mut prompt_drawings: Vec<String> = Vec::new();
+            for (svg_p, plain_link_only) in raw_links {
+                if !all_visible.contains(&svg_p) {
+                    continue;
+                }
+                linked_drawings.insert(svg_p.clone());
+                prompt_drawings.push(svg_p.clone());
+                if let Some(svg_xml) = file_texts.get(&svg_p) {
+                    svg_structural_warnings.extend(validate_svg_structural(
+                        p,
+                        &svg_p,
+                        svg_xml,
+                        plain_link_only,
+                    ));
+                } else {
+                    svg_structural_warnings.push((
+                        format!("{p}\0{svg_p}\0drawing\0symlink paths are not allowed"),
+                        format!("Warning: SVG layout {p} -> {svg_p}: drawing: symlink paths are not allowed."),
+                    ));
+                }
+            }
             prompt_drawings.sort();
             prompt_drawings.dedup();
             if !prompt_drawings.is_empty() {
-                for d in &prompt_drawings {
-                    linked_drawings.insert(d.clone());
-                }
                 drawings_by_prompt.insert(p.clone(), prompt_drawings);
             }
         }
@@ -591,7 +636,7 @@ pub fn run_local_lint<P: LintPorts>(
     let app_map_count = app_map_paths.len();
     let drawing_count = linked_drawings.len();
 
-    let mut keyed_svg_warnings: Vec<(String, String)> = Vec::new();
+    let mut keyed_svg_warnings: Vec<(String, String)> = svg_structural_warnings;
     for map_path in &app_map_paths {
         let Some(raw) = file_texts.get(map_path) else {
             continue;

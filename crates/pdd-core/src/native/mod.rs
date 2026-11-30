@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use self::fs::{
     list_root_entries, read_bindings_nofollow, read_file_nofollow_checked, read_file_nofollow_text,
-    read_head_nofollow, read_instruction_status, scan_shadow_binaries, MAX_LINT_FILE_BYTES,
+    read_head_nofollow_status, read_instruction_status, HeadReadOutcome, MAX_LINT_FILE_BYTES,
     MAX_UPDATE_FILE_BYTES,
 };
 use self::git::{
-    apply_bug_contrast_overlays, git_changed_files, git_diff_for_file, git_diff_spotlight,
-    git_ls_files, git_resolve_merge_base, git_show_file, git_tracked_files,
+    apply_bug_contrast_overlays, detect_shadow_binaries, git_changed_files, git_diff_for_file,
+    git_diff_spotlight, git_ls_files, git_resolve_merge_base, git_show_file, git_tracked_files,
     git_update_entries_for_scope, resolve_git_root_and_rel, WorktreePair,
 };
 use self::process::{
@@ -215,7 +215,17 @@ impl StatusPorts for NativeStatusPorts {
     fn find_owners(&mut self, path: &str) -> Option<StatusFileOwner> {
         self.ensure_owner_cache();
         let root = self.root.as_ref()?;
-        let head = read_head_nofollow(root, path).map(|h| h.content);
+        let heads_vec = match read_head_nofollow_status(root, path) {
+            HeadReadOutcome::Ok(content) => vec![HeadInput {
+                path: path.to_string(),
+                content: Some(content),
+            }],
+            HeadReadOutcome::Unreadable => vec![HeadInput {
+                path: path.to_string(),
+                content: None,
+            }],
+            HeadReadOutcome::Absent => Vec::new(),
+        };
         let (bindings_text, bindings_unreadable) = match &self.bindings {
             None => (None, false),
             Some(None) => (None, true),
@@ -226,10 +236,7 @@ impl StatusPorts for NativeStatusPorts {
             &self.all_files,
             bindings_text,
             bindings_unreadable,
-            &[HeadInput {
-                path: path.to_string(),
-                content: head,
-            }],
+            &heads_vec,
             &self.prompts,
         );
         res.files.into_iter().next().map(|f| StatusFileOwner {
@@ -281,7 +288,19 @@ impl OwnerPorts for NativeOwnerPorts {
 
     fn read_head(&mut self, path: &str) -> Option<String> {
         let r = self.root.as_ref()?;
-        read_head_nofollow(r, path).map(|h| h.content)
+        match read_head_nofollow_status(r, path) {
+            HeadReadOutcome::Ok(content) => Some(content),
+            _ => None,
+        }
+    }
+
+    fn read_head_status(&mut self, path: &str) -> Option<Option<String>> {
+        let r = self.root.as_ref()?;
+        match read_head_nofollow_status(r, path) {
+            HeadReadOutcome::Ok(content) => Some(Some(content)),
+            HeadReadOutcome::Unreadable => Some(None),
+            HeadReadOutcome::Absent => None,
+        }
     }
 
     fn read_bindings(&mut self) -> Option<Option<String>> {
@@ -638,8 +657,11 @@ impl NativeProvePorts {
 fn check_verify_tampering(root: &Path, base_sha: &str, base_verify: &VerifyConfig) -> Vec<String> {
     let mut reasons = Vec::new();
 
-    // 1. Shadow binaries
-    let shadows = scan_shadow_binaries(root);
+    // 1. Shadow binaries (gitignore-aware + core runtime shadow binaries on disk)
+    let shadows: Vec<String> = detect_shadow_binaries(root, Some(base_sha), &[])
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
     if !shadows.is_empty() {
         reasons.push(format!(
             "[diff-shadow-bin] shadow binaries present: {}",

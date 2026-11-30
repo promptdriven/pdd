@@ -11,13 +11,16 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 use crate::core::glob::matches_glob;
-use crate::core::lint::diff_spotlight::{analyze_diff_spotlight, DiffSpotlightResult};
+use crate::core::lint::diff_spotlight::{
+    analyze_diff_spotlight_with_hits, match_shadow_bin_path, DiffSpotlightResult, ShadowBinaryHit,
+    SHADOW_RUNTIME_BINS,
+};
 use crate::core::paths::{
     canonical_repo_path_checked, is_test_owned_path, resolve_default_base_ref,
 };
 use crate::core::prove::MergeBaseInfo;
 use crate::core::update::GitChangeEntry;
-use crate::native::fs::{read_file_nofollow_text, scan_shadow_binaries, MAX_LINT_FILE_BYTES};
+use crate::native::fs::{read_file_nofollow_text, MAX_LINT_FILE_BYTES};
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<Output> {
     Command::new("git")
@@ -876,21 +879,126 @@ pub(super) fn git_diff_spotlight(
         }
     }
 
-    let shadow_bins = scan_shadow_binaries(root);
+    let touched_vec: Vec<String> = touched_set.into_iter().collect();
+    let shadow_hits = detect_shadow_binaries(root, Some(&mb.base_sha), &touched_vec);
 
-    let mut res = analyze_diff_spotlight(
+    let mut res = analyze_diff_spotlight_with_hits(
         Some(mb.base_ref),
-        touched_set.into_iter().collect(),
+        touched_vec,
         deleted_set.into_iter().collect(),
         old_paths_set.into_iter().collect(),
         &file_contents,
         &added_by_file,
         &removed_by_file,
-        &shadow_bins,
+        &shadow_hits,
     );
     res.base_sha = Some(mb.base_sha);
     res.changed_entries = changed_entries;
     Some(res)
+}
+
+pub(super) fn detect_shadow_binaries(
+    root: &Path,
+    base_sha: Option<&str>,
+    touched_files: &[String],
+) -> Vec<ShadowBinaryHit> {
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add_hit = |rel: String, source: &str| {
+        if rel.is_empty() || seen.contains(&rel) || match_shadow_bin_path(&rel).is_none() {
+            return;
+        }
+        seen.insert(rel.clone());
+        hits.push(ShadowBinaryHit {
+            path: rel,
+            source: source.to_string(),
+        });
+    };
+
+    if let Some(sha) = base_sha {
+        if let Some(out) = run_git(
+            root,
+            &[
+                "ls-files",
+                "-z",
+                "--",
+                ":(glob)**/.venv/bin/**",
+                ":(glob)**/venv/bin/**",
+            ],
+        ) {
+            if out.status.success() {
+                for tok in out.stdout.split(|&b| b == 0) {
+                    if let Ok(rel) = std::str::from_utf8(tok) {
+                        if !rel.is_empty() {
+                            add_hit(rel.to_string(), "tracked");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(out) = run_git(
+            root,
+            &[
+                "diff",
+                "--diff-filter=d",
+                "--name-only",
+                "-z",
+                sha,
+                "--",
+                ":(glob)**/node_modules/.bin/**",
+                ":(glob)**/.venv/bin/**",
+                ":(glob)**/venv/bin/**",
+            ],
+        ) {
+            if out.status.success() {
+                for tok in out.stdout.split(|&b| b == 0) {
+                    if let Ok(rel) = std::str::from_utf8(tok) {
+                        if !rel.is_empty() {
+                            add_hit(rel.to_string(), "tracked");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(out) = run_git(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ":(glob)**/node_modules/.bin/**",
+                ":(glob)**/.venv/bin/**",
+                ":(glob)**/venv/bin/**",
+            ],
+        ) {
+            if out.status.success() {
+                for tok in out.stdout.split(|&b| b == 0) {
+                    if let Ok(rel) = std::str::from_utf8(tok) {
+                        if !rel.is_empty() {
+                            add_hit(rel.to_string(), "untracked");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for bin in SHADOW_RUNTIME_BINS {
+        let full = root.join("node_modules").join(".bin").join(bin);
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.is_file() || meta.file_type().is_symlink() {
+                add_hit(format!("node_modules/.bin/{bin}"), "on-disk");
+            }
+        }
+    }
+
+    for rel in touched_files {
+        add_hit(rel.clone(), "diff");
+    }
+
+    hits
 }
 
 /// RAII guard for disposable temporary git worktrees.

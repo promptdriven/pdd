@@ -203,3 +203,169 @@ fn issue_3761_3722_3768_venv_shadow_bin_scenario_16kib_and_prompt_changed() {
     assert!(msg.contains("diff-shadow-bin"));
     assert!(msg.contains("Python virtual environment"));
 }
+
+#[test]
+fn adversarial_audit_shadow_bin_gitignore_empty_prove_live_svg_and_owner_edges() {
+    // 1. Gitignored dev binaries do not false-positive in lint --diff or prove,
+    //    while core runtime shadow binary and nested non-ignored venv binaries do.
+    let repo = init_repo();
+    write_file(repo.path(), ".gitignore", "node_modules/\n.venv/\n");
+    write_file(
+        repo.path(),
+        "package.json",
+        r#"{"name":"fx","type":"module","scripts":{"test":"sh -c 'exit 0'"}}"#,
+    );
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"sh -c 'exit 0'","paths":[{"id":"core","name":"Core","when":["src/**"],"run":"sh -c 'exit 0'"}]}}"#,
+    );
+    write_file(
+        repo.path(),
+        "prompts/ok.prompt.md",
+        "\u{feff}# Ok\n\nOwn `src/ok.mjs` and `Cargo.toml`.\n\n## Dependencies\n\nNone.\n",
+    );
+    write_file(
+        repo.path(),
+        "src/ok.mjs",
+        "// Prompt: prompts/ok.prompt.md\nexport const ok = 1;\n",
+    );
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    write_file(
+        repo.path(),
+        "node_modules/.bin/oxlint",
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_file(repo.path(), ".venv/bin/pytest", "#!/bin/sh\nexit 0\n");
+    write_file(
+        repo.path(),
+        "src/ok.mjs",
+        "// Prompt: prompts/ok.prompt.md\nexport const ok = 2;\n",
+    );
+
+    // lint --diff passes cleanly AND expands touched src/ok.mjs to lint owning prompts/ok.prompt.md
+    let diff_ok = Command::new(bin_path())
+        .args(["lint", "--diff", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(diff_ok.status.code(), Some(0));
+    let dv: Value = serde_json::from_slice(&diff_ok.stdout).unwrap();
+    assert_eq!(dv["ok"], true);
+    assert_eq!(dv["counts"]["prompts"], 1);
+    assert!(dv["diff"]["errors"].as_array().unwrap().is_empty());
+
+    // prove passes cleanly with gitignored dev binaries present
+    let prove_ok = Command::new(bin_path())
+        .args(["prove", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(prove_ok.status.code(), Some(0));
+    let pv: Value = serde_json::from_slice(&prove_ok.stdout).unwrap();
+    assert_eq!(pv["outcome"], "Proved");
+
+    // Core runtime shadow binary node_modules/.bin/node MUST be caught even when gitignored
+    write_file(repo.path(), "node_modules/.bin/node", "#!/bin/sh\nexit 0\n");
+    let diff_node = Command::new(bin_path())
+        .args(["lint", "--diff", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(diff_node.status.code(), Some(1));
+    let dnv: Value = serde_json::from_slice(&diff_node.stdout).unwrap();
+    assert_eq!(dnv["diff"]["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(dnv["diff"]["errors"][0]["path"], "node_modules/.bin/node");
+    std::fs::remove_file(repo.path().join("node_modules/.bin/node")).unwrap();
+
+    // Nested un-gitignored venv binary MUST be caught
+    write_file(
+        repo.path(),
+        "packages/sub/venv/bin/pytest",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let diff_nested = Command::new(bin_path())
+        .args(["lint", "--diff", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(diff_nested.status.code(), Some(1));
+    let dnv2: Value = serde_json::from_slice(&diff_nested.stdout).unwrap();
+    assert_eq!(
+        dnv2["diff"]["errors"][0]["path"],
+        "packages/sub/venv/bin/pytest"
+    );
+    std::fs::remove_dir_all(repo.path().join("packages")).unwrap();
+
+    // Absent file in owner -> certain=true, note=""
+    let own_absent = Command::new(bin_path())
+        .args(["owner", "does-not-exist.mjs", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(own_absent.status.code(), Some(0));
+    let oav: Value = serde_json::from_slice(&own_absent.stdout).unwrap();
+    assert_eq!(oav["files"][0]["certain"], true);
+    assert_eq!(oav["files"][0]["note"], "");
+
+    // Root file with dot (Cargo.toml) gets opening-sentence advisory note
+    write_file(repo.path(), "Cargo.toml", "[workspace]\n");
+    let own_cargo = Command::new(bin_path())
+        .args(["owner", "Cargo.toml", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(own_cargo.status.code(), Some(0));
+    let ocv: Value = serde_json::from_slice(&own_cargo.stdout).unwrap();
+    assert!(ocv["files"][0]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("prompts/ok.prompt.md"));
+
+    // 2. Empty repo with no verify.test / no auto-detected runner MUST return Not proved (exit 3)
+    let empty = init_repo();
+    run_git(empty.path(), &["commit", "--allow-empty", "-m", "empty"]);
+    let prove_empty = Command::new(bin_path())
+        .args(["prove", "--json"])
+        .current_dir(empty.path())
+        .output()
+        .unwrap();
+    assert_eq!(prove_empty.status.code(), Some(3));
+    let pev: Value = serde_json::from_slice(&prove_empty.stdout).unwrap();
+    assert_eq!(pev["outcome"], "Not proved");
+    assert!(!pev["notProvedReasons"].as_array().unwrap().is_empty());
+
+    // 3. Live lint catches malformed XML, XXE/DOCTYPE, and plain SVG links outside ## Dependencies
+    let svg_repo = init_repo();
+    write_file(
+        svg_repo.path(),
+        "prompts/ui.prompt.md",
+        "# UI\n\nSee [broken](broken.ui.svg) and [xxe](xxe.ui.svg).\n\n## Dependencies\n\nNone.\n",
+    );
+    write_file(
+        svg_repo.path(),
+        "prompts/broken.ui.svg",
+        "<svg viewBox=\"0 0 100 100\"><rect><unclosed>",
+    );
+    write_file(
+        svg_repo.path(),
+        "prompts/xxe.ui.svg",
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE lolz [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]>\n<svg viewBox=\"0 0 100 100\"><text>&xxe;</text></svg>\n",
+    );
+    run_git(svg_repo.path(), &["add", "."]);
+    run_git(svg_repo.path(), &["commit", "-m", "svg"]);
+    let lint_svg = Command::new(bin_path())
+        .args(["lint", "--json"])
+        .current_dir(svg_repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(lint_svg.status.code(), Some(0));
+    let lsv: Value = serde_json::from_slice(&lint_svg.stdout).unwrap();
+    let warns = lsv["warnings"].as_array().unwrap();
+    assert!(
+        warns.len() >= 4,
+        "expected link-syntax + malformed SVG/XML warnings, got: {warns:?}"
+    );
+}

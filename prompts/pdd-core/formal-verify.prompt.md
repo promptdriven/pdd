@@ -17,7 +17,7 @@ Own `crates/pdd-core/src/core/prove/formal.rs` and `crates/pdd-core/src/core/pro
   - Build per-file isolated commands using `scrub_child_env` (stripping `VIRTUAL_ENV`, `PYTHONHOME`, `NODE_OPTIONS`, `NODE_TEST_CONTEXT`, and credentials), setting `CI=true` and `--` operand separators:
     - Rust: `cargo test --test <stem>` (for `tests/*.rs`) or `cargo test`.
     - Go: `go test -json ./...`.
-    - Python: untracked non-symlink `.venv/bin/pytest` or `venv/bin/pytest`, else `pytest`, with `-v --junitxml=<tmp>`, `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONPATH=src` if `crates/pdd-core/src/` exists.
+    - Python: untracked non-symlink `.venv/bin/pytest` or `venv/bin/pytest`, else `pytest`, with `-v --junitxml=<tmp>`, `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONPATH=src` if `src/` exists.
     - JS/TS: `node --test-reporter=tap -- <file>` / Vitest / Jest.
   - Parse TAP v13, JUnit XML (using real XML parser `roxmltree`, rejecting `<!DOCTYPE` entity declarations), `go test -json`, `cargo test` summaries, and pytest/Vitest verbose output. Fail closed on non-zero exit, failing assertions, `total == 0`, `skipped > 0`, timeout, or missing runner binary.
 - **Tier classification:**

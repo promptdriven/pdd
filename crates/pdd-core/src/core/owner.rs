@@ -86,6 +86,10 @@ pub struct ParsedBindings {
 pub trait OwnerPorts {
     fn git_files(&mut self, root: &str) -> Option<Vec<String>>;
     fn read_head(&mut self, path: &str) -> Option<String>;
+    /// Distinguish absent (`None`), unreadable (`Some(None)`), and readable (`Some(Some(content))`).
+    fn read_head_status(&mut self, path: &str) -> Option<Option<String>> {
+        Some(self.read_head(path))
+    }
     fn read_bindings(&mut self) -> Option<Option<String>> {
         // Default: None means absent; Some(None) means unreadable; Some(Some(s)) means content
         None
@@ -310,7 +314,8 @@ pub fn header_entries(content: &str, truncated: bool) -> Vec<RawHeaderEntry> {
 }
 
 pub fn prompt_header_hash(content: &str) -> String {
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // Preserve leading UTF-8 BOM byte-for-byte to match JS TextDecoder('utf-8', { ignoreBOM: true })
+    let text = content;
     // Match JS src/file-owner.mjs::promptHeaderHash:
     // keep raw text byte-for-byte except JSON inside `<details><summary>Runtime interface</summary> ... ```json ... ``` ... </details>`
     // where `status` and `prose_sha256` keys are stripped.
@@ -457,9 +462,9 @@ pub fn prompt_claims(prompt_content: &str) -> Vec<String> {
     let mut parts = sentence.split('`');
     let _outside = parts.next();
     while let Some(code_span) = parts.next() {
-        let candidate = code_span.trim();
+        let candidate = code_span.trim().trim_end_matches('.');
         if !candidate.to_ascii_lowercase().ends_with(".prompt.md")
-            && candidate.contains('/')
+            && (candidate.contains('/') || candidate.contains('.'))
             && canonical_repo_path_checked(candidate).is_ok()
             && seen.insert(candidate.to_string())
         {
@@ -544,7 +549,7 @@ pub fn parse_bindings_json(raw: Option<&str>) -> ParsedBindings {
     ParsedBindings { ok: true, modules }
 }
 
-fn mirrored_prompt_hint(path: &str, visible_prompts: &[String]) -> Option<String> {
+fn mirrored_prompt_hint(path: &str, visible_prompts: &[String]) -> Option<(&'static str, String)> {
     if is_implicit_unowned_excluded(path, &[]) {
         return None;
     }
@@ -561,7 +566,7 @@ fn mirrored_prompt_hint(path: &str, visible_prompts: &[String]) -> Option<String
             .unwrap_or(p_base)
             .to_ascii_lowercase();
         if p_stem == stem_lower || p_stem.replace('-', "_") == stem_lower.replace('-', "_") {
-            return Some(p.clone());
+            return Some(("file name", p.clone()));
         }
     }
     None
@@ -633,7 +638,7 @@ pub fn resolve_owners(
         let head_unreadable = heads_map
             .get(path.as_str())
             .map(|v| v.is_none())
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let raw_headers = match head_opt {
             Some(content) => header_entries(content, false),
@@ -707,9 +712,9 @@ pub fn resolve_owners(
                     "named only in the opening sentence of {}; add a // Prompt: header or a pdd-bindings.json entry",
                     claiming.join(", ")
                 )
-            } else if let Some(mirrored) = mirrored_prompt_hint(path, &visible_prompts) {
+            } else if let Some((kind, mirrored)) = mirrored_prompt_hint(path, &visible_prompts) {
                 format!(
-                    "matched by path/file name to {mirrored}; add a // Prompt: header or a pdd-bindings.json entry"
+                    "matched by {kind} to {mirrored}; add a // Prompt: header or a pdd-bindings.json entry"
                 )
             } else {
                 String::new()
@@ -848,11 +853,12 @@ pub fn run_owner<P: OwnerPorts>(
 
     let mut heads = Vec::with_capacity(resolved_paths.len());
     for p in &resolved_paths {
-        let content = ports.read_head(p);
-        heads.push(HeadInput {
-            path: p.clone(),
-            content,
-        });
+        if let Some(content) = ports.read_head_status(p) {
+            heads.push(HeadInput {
+                path: p.clone(),
+                content,
+            });
+        }
     }
 
     let mut prompts = Vec::new();

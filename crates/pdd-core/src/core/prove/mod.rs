@@ -127,6 +127,13 @@ impl ProveReceipt {
             // In verify mode, replace `test` string with rich `test_obj` and `paths` with rich `paths_json`
             if let Some(tobj) = obj.remove("test_obj") {
                 obj.insert("test".to_string(), tobj);
+            } else if self.mode == "verify" && self.completed_phases.is_some() {
+                obj.entry("test".to_string())
+                    .or_insert(serde_json::Value::Null);
+            }
+            if self.mode == "verify" && self.completed_phases.is_some() {
+                obj.entry("configSource".to_string())
+                    .or_insert(serde_json::Value::Null);
             }
             if let Some(pjson) = obj.remove("paths_json") {
                 obj.insert("paths".to_string(), pjson);
@@ -813,6 +820,14 @@ fn run_prove_mode_a<P: ProvePorts>(input: &RunProveInput, ports: &mut P) -> RunP
         }
     }
 
+    if repo_test_cmd.is_none() {
+        test_phase_status = "not-proved";
+        not_proved_reasons.push(
+            "No verify.test command configured in merge-base pdd.json and no standard test runner detected."
+                .to_string(),
+        );
+    }
+
     if extra.formal_summary.as_ref().is_some_and(|f| !f.ok) {
         any_failed = true;
     }
@@ -820,7 +835,7 @@ fn run_prove_mode_a<P: ProvePorts>(input: &RunProveInput, ports: &mut P) -> RunP
     let (outcome, exit_code, reason) = if any_failed {
         ("Failed", 1, Some("tests-failed".to_string()))
     } else if !not_proved_reasons.is_empty() {
-        ("Not proved", 3, Some("not-proved".to_string()))
+        ("Not proved", 3, None)
     } else {
         ("Proved", 0, None)
     };
@@ -834,13 +849,20 @@ fn run_prove_mode_a<P: ProvePorts>(input: &RunProveInput, ports: &mut P) -> RunP
         .as_ref()
         .map(|f| f.state.clone())
         .unwrap_or_else(|| "not-applicable".to_string());
-    let completed_phases = vec![
+    let mut completed_phases = vec![
         serde_json::json!({ "phase": "lint", "status": if extra.lint_failed { "failed" } else { "ok" } }),
         serde_json::json!({ "phase": "diff", "status": "ok" }),
-        serde_json::json!({ "phase": "paths", "status": format!("{paths_ok_count}/{} ok", phase_results.len()) }),
-        serde_json::json!({ "phase": "formal", "status": formal_state }),
-        serde_json::json!({ "phase": "test", "status": test_phase_status }),
     ];
+    if !phase_results.is_empty() {
+        completed_phases.push(serde_json::json!({
+            "phase": "paths",
+            "status": format!("{paths_ok_count}/{} ok", phase_results.len())
+        }));
+    }
+    completed_phases.push(serde_json::json!({ "phase": "formal", "status": formal_state }));
+    if repo_test_cmd.is_some() {
+        completed_phases.push(serde_json::json!({ "phase": "test", "status": test_phase_status }));
+    }
     let sim_runs: Vec<String> = repo_test_cmd.clone().into_iter().collect();
     let real_runs: Vec<String> = phase_results.iter().map(|p| p.id.clone()).collect();
     let proof_tiers = serde_json::json!({

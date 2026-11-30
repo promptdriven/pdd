@@ -71,5 +71,7 @@ Own `crates/pdd-core/src/core/lint/mod.rs`, `crates/pdd-core/src/core/lint/rules
 - Enforce `scenario-oversized` thresholds of 15 steps and 16384 serialized state bytes (`initial_world` plus `seeds`), matching `pdd.json` defaults.
 - Audit `product/plan.md` `## Prompts` inventory drift even when the repository has zero on-disk prompts.
 - Preserve Git `changedEntries` (`status`, `oldPath`, `newPath`) in exact diff-then-untracked order in `--diff --json`.
-- Emit SVG/app-map stylesheet and story-reachable native-only link advisories in `warnings` (outside `findings`), and count only PDD scenario JSON documents in `counts.scenarios`.
+- Run structural `.ui.svg` XML/security/viewBox/link-syntax validation (`svg_lint::validate_svg_structural` via `roxmltree`, rejecting malformed XML, DTD/XXE, unsafe elements/attrs, external stylesheet resources, invalid `viewBox`, and plain Markdown SVG links outside `## Dependencies`), app-map stylesheet checks, and story-reachable native-only link advisories into `warnings` (outside `findings`), and count only PDD scenario JSON documents in `counts.scenarios`.
+- In `--diff` mode, expand touched production code files to their owning Git-visible `.prompt.md` files (via `// Prompt:` headers and `pdd-bindings.json`) so owning prompts and their linked drawings are linted.
+- Classify `[diff-shadow-bin]` hits by source (`tracked`, `untracked`, `on-disk` core runtime shadow binary, or `diff`) and never flag gitignored third-party binaries inside `node_modules/.bin/` or `.venv/bin/`.
 - Keep `LintConfig` fields encapsulated inside `impl LintConfig` with zero external field leaks.
