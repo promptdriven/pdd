@@ -1,0 +1,24 @@
+[package]
+name = "pdd-core"
+version = "0.1.56"
+edition = "2021"
+description = "Native offline deterministic core CLI for Prompt-Driven Development (Wave 1 offline commands)"
+
+[lib]
+name = "pdd_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdd-core"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1.13"
+roxmltree = "0.20"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

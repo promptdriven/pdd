@@ -1,0 +1,149 @@
+{
+  "entry_path": "prompts/core/lint.prompt.md",
+  "initial_world": {
+    "repo_files": {
+      "/repo-clean": ["prompts/pay.prompt.md", "src/pay.rs"],
+      "/repo-broken": ["prompts/pay.prompt.md", "prompts/shell.prompt.md", "src/pay.rs"],
+      "/repo-warn": ["prompts/a.prompt.md", "prompts/b.prompt.md"],
+      "/repo-diff": ["prompts/pay.prompt.md", "tests/pay_test.js"]
+    },
+    "diff_spotlights": {
+      "/repo-diff": {
+        "ok": false,
+        "baseRef": "main",
+        "touchedFiles": ["tests/pay_test.js"],
+        "errors": [
+          "Error: diff: tests/pay_test.js:2 [diff-focus-only] Focused test marker `.only` found in diff. Fix: remove `.only`. Rerun: `pdd lint --diff`."
+        ],
+        "advisories": []
+      }
+    },
+    "files": {
+      "/repo-clean:prompts/pay.prompt.md": "# Pay\n\nOwn `src/pay.rs`.\n\n## Dependencies\n\nNone.\n",
+      "/repo-clean:src/pay.rs": "// Prompt: prompts/pay.prompt.md\n\npub const PAY: i32 = 1;\n",
+      "/repo-broken:prompts/pay.prompt.md": "# Pay\n\n## Dependencies\n\n- [Missing](missing.prompt.md)\n- [Shell](shell.prompt.md)\n",
+      "/repo-broken:prompts/shell.prompt.md": "---\nkind: native-only\nreason: OS socket\n---\n# Shell\n\n## Dependencies\n\nNone.\n",
+      "/repo-broken:src/pay.rs": "// Prompt: prompts/gone.prompt.md\n\npub const PAY: i32 = 1;\n",
+      "/repo-warn:prompts/a.prompt.md": "# A\n\n## Dependencies\n\n- [B](b.prompt.md)\n",
+      "/repo-warn:prompts/b.prompt.md": "# B\n\n## Dependencies\n\n- [A](a.prompt.md)\n",
+      "/repo-diff:prompts/pay.prompt.md": "# Pay\n\n## Dependencies\n\nNone.\n",
+      "/repo-diff:tests/pay_test.js": "import test from 'node:test';\ntest.only('pay', () => {});\n"
+    }
+  },
+  "simulation": {
+    "git.files": {
+      "action": "key-value.get",
+      "world_pointer": "/repo_files",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "git.diffSpotlight": {
+      "action": "key-value.get",
+      "world_pointer": "/diff_spotlights",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "fs.readFile": {
+      "action": "key-value.get",
+      "world_pointer": "/files",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "lint-clean-repo",
+      "op": "runLocalLint",
+      "input": {"cwd": "/repo-clean", "words": [], "json": true},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/output/schema_version", "=", "pdd.local-lint.v1"],
+          ["result", "/output/ok", "=", true],
+          ["result", "/output/exit_code", "=", 0],
+          ["result", "/output/local_only", "=", true],
+          ["result", "/output/counts/prompts", "=", 1],
+          ["result", "/output/problems", "=", []],
+          ["result", "/output/warnings", "=", []],
+          ["result", "/output/findings", "=", []],
+          ["result", "/output/summary_line", "=", "Lint OK: 1 prompt(s), 0 story/scenario(s), 0 app-map(s), 0 drawing(s) validated offline (0 errors, 0 warnings)"]
+        ]
+      }
+    },
+    {
+      "id": "lint-broken-header-dep-and-inverted-native-only",
+      "op": "runLocalLint",
+      "input": {"cwd": "/repo-broken", "words": [], "json": true},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/output/ok", "=", false],
+          ["result", "/output/problems", "count", 2],
+          ["result", "/output/warnings", "count", 1],
+          ["result", "/stdout", "contains", "broken-prompt-header"],
+          ["result", "/stdout", "contains", "broken-dependency-link"],
+          ["result", "/stdout", "contains", "inverted-native-only-dependency"]
+        ]
+      }
+    },
+    {
+      "id": "lint-advisory-warnings-exit-0",
+      "op": "runLocalLint",
+      "input": {"cwd": "/repo-warn", "words": [], "json": true},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/output/ok", "=", true],
+          ["result", "/output/problems", "=", []],
+          ["result", "/output/warnings", "len>=", 1]
+        ]
+      }
+    },
+    {
+      "id": "lint-diff-focus-only-blocks",
+      "op": "runLocalLint",
+      "input": {"cwd": "/repo-diff", "words": [], "diff": true, "json": true},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/output/ok", "=", false],
+          ["result", "/stdout", "contains", "diff-focus-only"]
+        ]
+      }
+    },
+    {
+      "id": "lint-unmatched-target-exit-2",
+      "op": "runLocalLint",
+      "input": {"cwd": "/repo-clean", "words": ["no-such-story.md"], "json": true},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/output/unmatched", "=", ["no-such-story.md"]]
+        ]
+      }
+    },
+    {
+      "id": "lint-outside-git-exit-2",
+      "op": "runLocalLint",
+      "input": {"cwd": "/tmp/not-a-repo", "words": [], "json": false},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "fs.readFile", "=", 0]
+        ]
+      }
+    }
+  ]
+}

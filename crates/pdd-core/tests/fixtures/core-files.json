@@ -1,0 +1,183 @@
+{
+  "entry_path": "prompts/core/files.prompt.md",
+  "initial_world": {
+    "roots": {
+      "/repo": "/repo",
+      "/repo-unreadable": "/repo-unreadable"
+    },
+    "found": {
+      "/repo": {
+        "discoveryVisible": ["prompts/host.prompt.md", "prompts/ledger.prompt.md", "prompts/tax.prompt.md"],
+        "visible": ["prompts/host.prompt.md", "prompts/ledger.prompt.md", "prompts/tax.prompt.md"],
+        "stories": [{"path": "user_stories/ledger.md", "title": "Ledger"}],
+        "tests": [{"path": "test/runtime/ledger.json", "files": ["test/runtime/ledger.json"], "storyPaths": ["user_stories/ledger.md"]}],
+        "orphans": [{"path": "test/runtime/stray.json", "line": "Orphan test: test/runtime/stray.json"}],
+        "warnings": []
+      },
+      "/repo-unreadable": {
+        "discoveryVisible": ["prompts/broken.prompt.md", "prompts/ledger.prompt.md"],
+        "visible": ["prompts/broken.prompt.md", "prompts/ledger.prompt.md"],
+        "stories": [],
+        "tests": [],
+        "orphans": [],
+        "warnings": []
+      }
+    },
+    "prompts": {
+      "prompts/host.prompt.md": {"text": "---\nkind: native-only\nreason: OS socket\n---\n# Host\n", "blocks": [], "interface": {"kind": "native-only"}},
+      "prompts/ledger.prompt.md": {"text": "# Ledger\n\n## Dependencies\n\n- [Tax](tax.prompt.md)\n", "blocks": [], "interface": null},
+      "prompts/tax.prompt.md": {"text": "# Tax\n", "blocks": [], "interface": null},
+      "prompts/broken.prompt.md": {"error": {"code": "source-unreadable", "message": "Permission denied"}}
+    },
+    "markdown_targets": {
+      "prompts/ledger.prompt.md": ["prompts/tax.prompt.md"],
+      "prompts/host.prompt.md": [],
+      "prompts/tax.prompt.md": []
+    },
+    "prompt_refusals": {
+      "prompts/host.prompt.md": null,
+      "prompts/ledger.prompt.md": null,
+      "prompts/tax.prompt.md": null
+    },
+    "schema_refusals": {
+      "prompts/host.prompt.md": [],
+      "prompts/ledger.prompt.md": [],
+      "prompts/tax.prompt.md": []
+    },
+    "test_preflight": {
+      "test/runtime/ledger.json": {
+        "entry_paths": ["prompts/ledger.prompt.md"],
+        "refusals": []
+      }
+    }
+  },
+  "simulation": {
+    "repo.resolveRoot": {
+      "action": "key-value.get",
+      "world_pointer": "/roots",
+      "key_argument_pointer": "/cwd",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "preflight.findTests": {
+      "action": "key-value.get",
+      "world_pointer": "/found",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "preflight.readPrompt": {
+      "action": "key-value.get",
+      "world_pointer": "/prompts",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "preflight.promptMarkdownTargets": {
+      "action": "key-value.get",
+      "world_pointer": "/markdown_targets",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": []},
+      "result_value_pointer": "/value"
+    },
+    "preflight.promptRefusal": {
+      "action": "key-value.get",
+      "world_pointer": "/prompt_refusals",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "preflight.promptSchemaRefusals": {
+      "action": "key-value.get",
+      "world_pointer": "/schema_refusals",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": []},
+      "result_value_pointer": "/value"
+    },
+    "preflight.preflight": {
+      "action": "key-value.get",
+      "world_pointer": "/test_preflight",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "files-json-inventory-and-closure",
+      "op": "inspectProjectFiles",
+      "input": {"root": "/repo"},
+      "checks": {
+        "1": [
+          ["result", "/schema_version", "=", "pdd.files.v1"],
+          ["result", "/prompts/0/path", "=", "prompts/host.prompt.md"],
+          ["result", "/prompts/0/native_only", "=", true],
+          ["result", "/prompts/1/path", "=", "prompts/ledger.prompt.md"],
+          ["result", "/prompts/1/native_only", "=", false],
+          ["result", "/orphans", "count", 1]
+        ],
+        "3": [
+          ["result", "/tests/0/prompts", "=", ["prompts/ledger.prompt.md", "prompts/tax.prompt.md"]]
+        ]
+      }
+    },
+    {
+      "id": "files-human-text",
+      "op": "runProjectFiles",
+      "input": {"cwd": "/repo", "json": false},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "Prompt: prompts/host.prompt.md (native-only)"],
+          ["result", "/stdout", "contains", "Story: user_stories/ledger.md; tests: test/runtime/ledger.json"],
+          ["result", "/stdout", "contains", "Test: test/runtime/ledger.json; Stories: user_stories/ledger.md; prompts: prompts/ledger.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "files-unreadable-prompt-isolation",
+      "op": "runProjectFiles",
+      "input": {"cwd": "/repo-unreadable", "json": true},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "source-unreadable"],
+          ["result", "/stdout", "contains", "prompts/ledger.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "files-outside-git",
+      "op": "runProjectFiles",
+      "input": {"cwd": "/tmp/not-a-repo", "json": false},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "=", "pdd files works in a Git repository.\n"],
+          ["calls", "preflight.findTests", "=", 0]
+        ]
+      }
+    }
+  ]
+}

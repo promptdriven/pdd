@@ -11,3 +11,5 @@ python/build/
 python/dist/
 python/*.egg-info/
 python/pdd_cli/_bundled/
+
+/target/

@@ -1,0 +1,146 @@
+{
+  "entry_path": "prompts/core/owner.prompt.md",
+  "initial_world": {
+    "repo_files": {
+      "/repo": [
+        "prompts/pay.prompt.md",
+        "prompts/pay-extra.prompt.md",
+        "prompts/tax.prompt.md",
+        "prompts/tests/pay.prompt.md",
+        "src/pay.rs",
+        "src/tax.rs",
+        "src/missing.rs",
+        "docs/guide.md"
+      ]
+    },
+    "heads": {
+      "prompts/tests/pay.prompt.md": "# Test prompt\n"
+    }
+  },
+  "simulation": {
+    "git.files": {
+      "action": "key-value.get",
+      "world_pointer": "/repo_files",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "fs.readHead": {
+      "action": "key-value.get",
+      "world_pointer": "/heads",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "binding-and-header-precedence",
+      "op": "resolveOwners",
+      "input": {
+        "paths": ["src/pay.rs"],
+        "allPaths": ["prompts/pay.prompt.md", "prompts/pay-extra.prompt.md", "src/pay.rs"],
+        "bindings": "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[{\"module\":\"src/pay.rs\",\"prompt\":\"prompts/pay.prompt.md\"}]}",
+        "heads": [{"path": "src/pay.rs", "content": "// Prompt: prompts/pay-extra.prompt.md\n\npub const PAY: i32 = 1;\n"}],
+        "prompts": [
+          {"path": "prompts/pay.prompt.md", "content": "# Pay\n"},
+          {"path": "prompts/pay-extra.prompt.md", "content": "# Pay extra\n"}
+        ]
+      },
+      "checks": {
+        "1": [
+          ["result", "/schema_version", "=", "pdd.owner.v1"],
+          ["result", "/files/0/owner", "=", "prompts/pay.prompt.md"],
+          ["result", "/files/0/owners", "=", ["prompts/pay.prompt.md", "prompts/pay-extra.prompt.md"]],
+          ["result", "/files/0/source", "=", "binding"],
+          ["result", "/files/0/certain", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "ignore-fenced-code-header",
+      "op": "resolveOwners",
+      "input": {
+        "paths": ["docs/guide.md"],
+        "allPaths": ["prompts/pay.prompt.md", "docs/guide.md"],
+        "bindings": null,
+        "heads": [{"path": "docs/guide.md", "content": "# Guide\n\n```rust\n// Prompt: prompts/pay.prompt.md\n```\n"}],
+        "prompts": [{"path": "prompts/pay.prompt.md", "content": "# Pay\n"}]
+      },
+      "checks": {
+        "2": [
+          ["result", "/files/0/owner", "=", null],
+          ["result", "/files/0/owners", "=", []],
+          ["result", "/files/0/source", "=", null],
+          ["result", "/files/0/certain", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "advisory-prose-hint-only",
+      "op": "resolveOwners",
+      "input": {
+        "paths": ["src/tax.rs"],
+        "allPaths": ["prompts/tax.prompt.md", "src/tax.rs"],
+        "bindings": null,
+        "heads": [{"path": "src/tax.rs", "content": "pub fn tax(n: i64) -> i64 { n }\n"}],
+        "prompts": [{"path": "prompts/tax.prompt.md", "content": "# Tax\n\nOwn `src/tax.rs`.\n"}]
+      },
+      "checks": {
+        "3": [
+          ["result", "/files/0/owner", "=", null],
+          ["result", "/files/0/owners", "=", []],
+          ["result", "/files/0/source", "=", null],
+          ["result", "/files/0/certain", "=", true],
+          ["result", "/files/0/note", "contains", "prompts/tax.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "missing-prompt-uncertain",
+      "op": "resolveOwners",
+      "input": {
+        "paths": ["src/missing.rs"],
+        "allPaths": ["src/missing.rs"],
+        "bindings": null,
+        "heads": [{"path": "src/missing.rs", "content": "// Prompt: prompts/gone.prompt.md\n"}],
+        "prompts": []
+      },
+      "checks": {
+        "4": [
+          ["result", "/files/0/certain", "=", false],
+          ["result", "/files/0/note", "contains", "prompts/gone.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "misplaced-test-prompt-exit-1",
+      "op": "runOwner",
+      "input": {"cwd": "/repo", "paths": ["prompts/tests/pay.prompt.md"], "json": false},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "Error: misplaced test prompt:"]
+        ]
+      }
+    },
+    {
+      "id": "escaping-path-exit-2",
+      "op": "runOwner",
+      "input": {"cwd": "/repo", "paths": ["../outside.rs"], "json": false},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "=", "../outside.rs is not a file path inside this repository.\n"],
+          ["calls", "git.files", "=", 0]
+        ]
+      }
+    }
+  ]
+}

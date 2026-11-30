@@ -1,0 +1,95 @@
+{
+  "entry_path": "prompts/core/svg-lint.prompt.md",
+  "initial_world": {},
+  "simulation": {},
+  "steps": [
+    {
+      "id": "svg-clean-wireframe",
+      "op": "lintSvgDocument",
+      "input": {
+        "promptPath": "prompts/board.prompt.md",
+        "promptText": "# Board\n\n## Appearance\n\n`header` bar shows Status.\nUse `<button id=\"refresh\">Refresh</button>`.\n",
+        "drawingPath": "prompts/views/board__main.ui.svg",
+        "svgXml": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 200\"><rect width=\"400\" height=\"200\" fill=\"#fff\"/><g id=\"header\"><rect x=\"10\" y=\"10\" width=\"380\" height=\"40\"/><text x=\"20\" y=\"35\">Status</text></g><g id=\"refresh\"><rect x=\"10\" y=\"70\" width=\"120\" height=\"40\"/><text x=\"20\" y=\"95\">Refresh</text></g></svg>",
+        "plainLinkOnly": false
+      },
+      "checks": {
+        "1": [
+          ["result", "/ok", "=", true],
+          ["result", "/warnings", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "svg-missing-viewbox",
+      "op": "lintSvgDocument",
+      "input": {
+        "promptPath": "prompts/board.prompt.md",
+        "promptText": "# Board\n",
+        "drawingPath": "prompts/views/bad.ui.svg",
+        "svgXml": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"50\" height=\"50\"/></svg>",
+        "plainLinkOnly": false
+      },
+      "checks": {
+        "2": [
+          ["result", "/warnings", "len>=", 1],
+          ["result", "/warnings/0", "contains", "viewBox:"]
+        ]
+      }
+    },
+    {
+      "id": "svg-overlap-and-bounds",
+      "op": "lintSvgDocument",
+      "input": {
+        "promptPath": "prompts/board.prompt.md",
+        "promptText": "# Board\n\n## Appearance\n\n`card-a`, `card-b`, `footer`.\n",
+        "drawingPath": "prompts/views/overlap.ui.svg",
+        "svgXml": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><rect id=\"card-a\" x=\"10\" y=\"10\" width=\"80\" height=\"40\"/><rect id=\"card-b\" x=\"50\" y=\"20\" width=\"80\" height=\"40\"/><rect id=\"footer\" x=\"150\" y=\"80\" width=\"80\" height=\"40\"/></svg>",
+        "plainLinkOnly": false
+      },
+      "checks": {
+        "3": [
+          ["result", "/warnings", "len>=", 2],
+          ["result", "/warnings/0", "contains", "bounds #footer"],
+          ["result", "/warnings/1", "contains", "overlap #card-a / #card-b"]
+        ]
+      }
+    },
+    {
+      "id": "svg-controls-ignore-noncontrol-and-negation",
+      "op": "lintSvgDocument",
+      "input": {
+        "promptPath": "prompts/board.prompt.md",
+        "promptText": "# Board\n\n<div id=\"app-shell\" class=\"app\" role=\"status\"><button id=\"refresh\">Refresh</button><button id=\"sign-out\">Sign out</button></div>\nNo button shows \"Loading...\".\n",
+        "drawingPath": "prompts/views/controls.ui.svg",
+        "svgXml": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 200\"><g id=\"refresh\"><rect x=\"10\" y=\"10\" width=\"100\" height=\"40\"/><text x=\"20\" y=\"35\">Refresh</text></g></svg>",
+        "plainLinkOnly": false
+      },
+      "checks": {
+        "4": [
+          ["result", "/warnings", "count", 2],
+          ["result", "/warnings/0", "contains", "Sign out"],
+          ["result", "/warnings/1", "contains", "sign-out"]
+        ]
+      }
+    },
+    {
+      "id": "svg-reverse-label-and-region",
+      "op": "lintSvgDocument",
+      "input": {
+        "promptPath": "prompts/board.prompt.md",
+        "promptText": "# Board\n\nTrack score data.\n",
+        "drawingPath": "prompts/views/reverse.ui.svg",
+        "svgXml": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 200\"><g id=\"score-box\"><rect x=\"10\" y=\"10\" width=\"100\" height=\"40\"/><text x=\"20\" y=\"35\">READY</text></g></svg>",
+        "plainLinkOnly": false
+      },
+      "checks": {
+        "5": [
+          ["result", "/warnings", "count", 2],
+          ["result", "/warnings/0", "contains", "label \"READY\""],
+          ["result", "/warnings/1", "contains", "region #score-box"]
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,186 @@
+{
+  "entry_path": "prompts/core/status.prompt.md",
+  "initial_world": {
+    "roots": {
+      "/repo": "/repo"
+    },
+    "preflight": {
+      "/repo": {
+        "discoveryVisible": ["prompts/pay.prompt.md", "prompts/tax.prompt.md"],
+        "visible": ["prompts/pay.prompt.md", "prompts/tax.prompt.md"],
+        "stories": [{"path": "user_stories/pay.md", "title": "Pay"}],
+        "tests": [{"path": "test/runtime/pay.json", "files": ["test/runtime/pay.json"], "storyPaths": ["user_stories/pay.md"]}],
+        "orphans": [],
+        "warnings": []
+      }
+    },
+    "changed_files": {
+      "/repo": ["src/pay.rs"]
+    },
+    "instructions": {
+      "/repo": {
+        "instruction_file": "CLAUDE.md",
+        "has_pdd_block": true
+      }
+    },
+    "verify_configs": {
+      "/repo": {
+        "test": "cargo test",
+        "paths": [
+          {
+            "id": "payments",
+            "name": "Payment flow",
+            "when": ["src/pay.rs"],
+            "run": "cargo test --test payments",
+            "needs": []
+          }
+        ],
+        "errors": []
+      }
+    },
+    "owners": {
+      "src/pay.rs": {
+        "path": "src/pay.rs",
+        "owner": "prompts/pay.prompt.md",
+        "owners": ["prompts/pay.prompt.md"],
+        "source": "header",
+        "certain": true,
+        "note": ""
+      }
+    }
+  },
+  "simulation": {
+    "repo.resolveRoot": {
+      "action": "key-value.get",
+      "world_pointer": "/roots",
+      "key_argument_pointer": "/cwd",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "preflight.findTests": {
+      "action": "key-value.get",
+      "world_pointer": "/preflight",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "git.changedFiles": {
+      "action": "key-value.get",
+      "world_pointer": "/changed_files",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": []},
+      "result_value_pointer": "/value"
+    },
+    "fs.readInstruction": {
+      "action": "key-value.get",
+      "world_pointer": "/instructions",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "verify.loadConfig": {
+      "action": "key-value.get",
+      "world_pointer": "/verify_configs",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "owner.findOwners": {
+      "action": "key-value.get",
+      "world_pointer": "/owners",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "status-json-overview",
+      "op": "inspectStatus",
+      "input": {"cwd": "/repo", "paths": [], "changed": false},
+      "checks": {
+        "1": [
+          ["result", "/schema_version", "=", "pdd.status.v1"],
+          ["result", "/root", "=", "/repo"],
+          ["result", "/instruction_file", "=", "CLAUDE.md"],
+          ["result", "/has_pdd_block", "=", true],
+          ["result", "/counts/prompts", "=", 2],
+          ["result", "/counts/stories", "=", 1],
+          ["result", "/counts/tests", "=", 1],
+          ["result", "/counts/orphans", "=", 0],
+          ["result", "/counts/warnings", "=", 0],
+          ["result", "/counts/verify_paths", "=", 1],
+          ["result", "/verify/paths/0/id", "=", "payments"]
+        ]
+      }
+    },
+    {
+      "id": "status-human-summary",
+      "op": "runStatus",
+      "input": {"cwd": "/repo", "paths": [], "changed": false, "json": false},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "PDD status: 2 prompts, 1 Story, 1 test"],
+          ["result", "/stdout", "contains", "Repo init: ready (CLAUDE.md)"]
+        ]
+      }
+    },
+    {
+      "id": "status-changed-files",
+      "op": "inspectStatus",
+      "input": {"cwd": "/repo", "paths": [], "changed": true},
+      "checks": {
+        "3": [
+          ["result", "/changed", "=", ["src/pay.rs"]],
+          ["result", "/files/0/path", "=", "src/pay.rs"],
+          ["result", "/files/0/owner", "=", "prompts/pay.prompt.md"],
+          ["result", "/files/0/source", "=", "header"],
+          ["result", "/verify/matched", "=", ["payments"]]
+        ]
+      }
+    },
+    {
+      "id": "status-outside-git",
+      "op": "runStatus",
+      "input": {"cwd": "/tmp/not-a-repo", "paths": [], "changed": false, "json": false},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "=", "pdd status works inside a Git repository.\n"],
+          ["calls", "preflight.findTests", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "status-escaping-path",
+      "op": "runStatus",
+      "input": {"cwd": "/repo", "paths": ["../outside.rs"], "changed": false, "json": false},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "=", "../outside.rs is not a file path inside this repository.\n"],
+          ["calls", "preflight.findTests", "=", 0]
+        ]
+      }
+    }
+  ]
+}

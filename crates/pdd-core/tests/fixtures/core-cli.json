@@ -1,0 +1,125 @@
+{
+  "entry_path": "prompts/core/cli.prompt.md",
+  "initial_world": {},
+  "simulation": {},
+  "steps": [
+    {
+      "id": "cli-version",
+      "op": "parseCli",
+      "input": {"argv": ["--version"]},
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/action", "=", "version"],
+          ["result", "/stdout", "=", "0.1.56\n"],
+          ["result", "/stderr", "=", ""]
+        ]
+      }
+    },
+    {
+      "id": "cli-root-help",
+      "op": "parseCli",
+      "input": {"argv": ["--help"]},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/action", "=", "help"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "status"],
+          ["result", "/stdout", "contains", "owner"],
+          ["result", "/stdout", "contains", "files"],
+          ["result", "/stdout", "contains", "update"],
+          ["result", "/stdout", "contains", "lint"],
+          ["result", "/stdout", "contains", "prove"]
+        ]
+      }
+    },
+    {
+      "id": "cli-subcommand-help",
+      "op": "parseCli",
+      "input": {"argv": ["lint", "--help"]},
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/action", "=", "help"],
+          ["result", "/stdout", "contains", "lint"],
+          ["result", "/stderr", "=", ""]
+        ]
+      }
+    },
+    {
+      "id": "cli-dispatch-status",
+      "op": "parseCli",
+      "input": {"argv": ["status", "--changed", "--json"]},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", null],
+          ["result", "/action", "=", "dispatch"],
+          ["result", "/command", "=", "status"]
+        ]
+      }
+    },
+    {
+      "id": "cli-dispatch-lint-diff",
+      "op": "parseCli",
+      "input": {"argv": ["lint", "--diff", "main", "--json"]},
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", null],
+          ["result", "/action", "=", "dispatch"],
+          ["result", "/command", "=", "lint"]
+        ]
+      }
+    },
+    {
+      "id": "cli-unknown-command-help",
+      "op": "parseCli",
+      "input": {"argv": ["nope", "--help"]},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/action", "=", "error"],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "nope"]
+        ]
+      }
+    },
+    {
+      "id": "cli-unknown-flag",
+      "op": "parseCli",
+      "input": {"argv": ["status", "--bogus"]},
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/action", "=", "error"],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--bogus"]
+        ]
+      }
+    },
+    {
+      "id": "cli-owner-missing-path",
+      "op": "parseCli",
+      "input": {"argv": ["owner"]},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/action", "=", "error"],
+          ["result", "/stdout", "=", ""]
+        ]
+      }
+    },
+    {
+      "id": "cli-prove-invalid-timeout",
+      "op": "parseCli",
+      "input": {"argv": ["prove", "--timeout", "0"]},
+      "checks": {
+        "5": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/action", "=", "error"],
+          ["result", "/stdout", "=", ""]
+        ]
+      }
+    }
+  ]
+}

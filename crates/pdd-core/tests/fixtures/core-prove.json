@@ -1,0 +1,199 @@
+{
+  "entry_path": "prompts/core/prove.prompt.md",
+  "initial_world": {
+    "merge_bases": {
+      "/repo-proved": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/pay.rs"]},
+      "/repo-unmapped": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/orphan.rs"]},
+      "/repo-failed": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/pay.rs"]},
+      "/repo-bug-proved": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/pay.rs", "tests/pay_test.rs"]},
+      "/repo-bug-head-fails": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/pay.rs", "tests/pay_test.rs"]},
+      "/repo-bug-setup": {"baseRef": "main", "baseSha": "aaaa1111", "headSha": "bbbb2222", "touchedFiles": ["src/pay.rs", "tests/pay_test.rs"]}
+    },
+    "verify_configs": {
+      "/repo-proved": {
+        "test": "cargo test",
+        "paths": [
+          {
+            "id": "payments",
+            "name": "Payment flow",
+            "when": ["src/pay.rs"],
+            "run": "cargo test --test pay",
+            "needs": []
+          }
+        ],
+        "errors": []
+      },
+      "/repo-unmapped": {
+        "test": "cargo test",
+        "paths": [
+          {
+            "id": "payments",
+            "name": "Payment flow",
+            "when": ["src/pay.rs"],
+            "run": "cargo test --test pay",
+            "needs": []
+          }
+        ],
+        "errors": []
+      },
+      "/repo-failed": {
+        "test": "cargo test",
+        "paths": [
+          {
+            "id": "payments",
+            "name": "Payment flow",
+            "when": ["src/pay.rs"],
+            "run": "cargo test --test pay",
+            "needs": []
+          }
+        ],
+        "errors": []
+      }
+    },
+    "commands": {
+      "/repo-proved:git status --porcelain": {"status": 0, "stdout": "", "stderr": ""},
+      "/repo-proved:cargo test": {"status": 0, "stdout": "ok 1\n", "stderr": ""},
+      "/repo-proved:cargo test --test pay": {"status": 0, "stdout": "ok pay\n", "stderr": ""},
+      "/repo-unmapped:git status --porcelain": {"status": 0, "stdout": "", "stderr": ""},
+      "/repo-failed:git status --porcelain": {"status": 0, "stdout": "", "stderr": ""},
+      "/repo-failed:cargo test": {"status": 0, "stdout": "ok 1\n", "stderr": ""},
+      "/repo-failed:cargo test --test pay": {"status": 1, "stdout": "", "stderr": "assertion failed\n"},
+      "/repo-bug-proved:base:cargo test": {"status": 1, "stdout": "", "stderr": "assertion failed: expected 200 got 500\n"},
+      "/repo-bug-proved:head:cargo test": {"status": 0, "stdout": "ok 1\n", "stderr": ""},
+      "/repo-bug-head-fails:base:cargo test": {"status": 1, "stdout": "", "stderr": "assertion failed: expected 200 got 500\n"},
+      "/repo-bug-head-fails:head:cargo test": {"status": 1, "stdout": "", "stderr": "assertion failed: still failing\n"},
+      "/repo-bug-setup:base:cargo test": {"status": 1, "stdout": "", "stderr": "error[E0432]: expected 200 helper missing\n"},
+      "/repo-bug-setup:head:cargo test": {"status": 0, "stdout": "ok 1\n", "stderr": ""}
+    },
+    "capabilities": {
+      "docker": false
+    }
+  },
+  "simulation": {
+    "git.mergeBase": {
+      "action": "key-value.get",
+      "world_pointer": "/merge_bases",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "verify.loadConfig": {
+      "action": "key-value.get",
+      "world_pointer": "/verify_configs",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "cmd.exec": {
+      "action": "key-value.get",
+      "world_pointer": "/commands",
+      "key_argument_pointer": "/key",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    },
+    "host.capabilities": {
+      "action": "key-value.get",
+      "world_pointer": "/capabilities",
+      "key_argument_pointer": "/name",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": false},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "verify-proved",
+      "op": "runProve",
+      "input": {"cwd": "/repo-proved", "base": "main", "json": true},
+      "checks": {
+        "1": [
+          ["result", "/exitCode", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/receipt/schema_version", "=", "pdd.prove.v1"],
+          ["result", "/receipt/mode", "=", "verify"]
+        ]
+      }
+    },
+    {
+      "id": "verify-unmapped-surface-not-proved",
+      "op": "runProve",
+      "input": {"cwd": "/repo-unmapped", "base": "main", "json": true},
+      "checks": {
+        "2": [
+          ["result", "/exitCode", "=", 3],
+          ["result", "/outcome", "=", "Not proved"],
+          ["result", "/receipt/notProvedReasons", "len>=", 1]
+        ]
+      }
+    },
+    {
+      "id": "verify-recipe-failed",
+      "op": "runProve",
+      "input": {"cwd": "/repo-failed", "base": "main", "json": true},
+      "checks": {
+        "3": [
+          ["result", "/exitCode", "=", 1],
+          ["result", "/outcome", "=", "Failed"]
+        ]
+      }
+    },
+    {
+      "id": "bug-contrast-proved",
+      "op": "runProve",
+      "input": {"cwd": "/repo-bug-proved", "base": "main", "test": "cargo test", "expect": "expected 200", "json": true},
+      "checks": {
+        "4": [
+          ["result", "/exitCode", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/receipt/mode", "=", "bug-contrast"]
+        ]
+      }
+    },
+    {
+      "id": "bug-contrast-head-fails",
+      "op": "runProve",
+      "input": {"cwd": "/repo-bug-head-fails", "base": "main", "test": "cargo test", "expect": "expected 200", "json": true},
+      "checks": {
+        "4": [
+          ["result", "/exitCode", "=", 1],
+          ["result", "/outcome", "=", "Failed"],
+          ["result", "/receipt/reason", "=", "head-fails"]
+        ]
+      }
+    },
+    {
+      "id": "bug-contrast-setup-error-not-proved",
+      "op": "runProve",
+      "input": {"cwd": "/repo-bug-setup", "base": "main", "test": "cargo test", "expect": "expected 200", "json": true},
+      "checks": {
+        "4": [
+          ["result", "/exitCode", "=", 3],
+          ["result", "/outcome", "=", "Not proved"],
+          ["result", "/receipt/reason", "=", "setup-error"]
+        ]
+      }
+    },
+    {
+      "id": "invalid-timeout-usage-exit-2",
+      "op": "runProve",
+      "input": {"cwd": "/repo-proved", "timeoutMinutes": 0, "json": true},
+      "checks": {
+        "5": [
+          ["result", "/exitCode", "=", 2],
+          ["calls", "cmd.exec", "=", 0]
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,138 @@
+{
+  "entry_path": "prompts/core/update.prompt.md",
+  "initial_world": {
+    "entries": {
+      "/repo-advisory": [
+        {"path": "src/pay.rs", "status": "M"},
+        {"path": "tests/pay_test.rs", "status": "M"},
+        {"path": "docs/guide.md", "status": "M"},
+        {"path": ".github/workflows/ci.yml", "status": "M"},
+        {"path": "src/new_helper.rs", "status": "A"}
+      ],
+      "/repo-stale": [
+        {"path": "src/legacy.rs", "status": "M"}
+      ]
+    },
+    "diffs": {
+      "src/pay.rs": "+pub fn pay(v: i64) -> i64 { v }\n",
+      "src/legacy.rs": "+pub fn legacy() -> i64 { 2 }\n",
+      "src/new_helper.rs": "+pub fn helper() -> i64 { 1 }\n"
+    },
+    "files": {
+      "prompts/pay.prompt.md": "# Pay\n",
+      "prompts/legacy.prompt.md": "# Legacy updated\n",
+      "src/pay.rs": "// Prompt: prompts/pay.prompt.md\n\npub fn pay(v: i64) -> i64 { v }\n",
+      "src/legacy.rs": "// Generated from prompts/legacy.prompt.md (sha256: 0000000000000000000000000000000000000000000000000000000000000000).\npub fn legacy() -> i64 { 2 }\n",
+      "src/new_helper.rs": "pub fn helper() -> i64 { 1 }\n"
+    }
+  },
+  "simulation": {
+    "git.entries": {
+      "action": "key-value.get",
+      "world_pointer": "/entries",
+      "key_argument_pointer": "/root",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": []},
+      "result_value_pointer": "/value"
+    },
+    "git.diff": {
+      "action": "key-value.get",
+      "world_pointer": "/diffs",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": ""},
+      "result_value_pointer": "/value"
+    },
+    "fs.readFile": {
+      "action": "key-value.get",
+      "world_pointer": "/files",
+      "key_argument_pointer": "/path",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {"value": null},
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "extract-diff-symbols",
+      "op": "extractDiffSummary",
+      "input": {
+        "diffText": "--- a/src/tax.rs\n+++ b/src/tax.rs\n@@ -1,2 +1,3 @@\n-pub fn old_tax() {}\n+pub fn compute_tax(cents: i64) -> i64 {\n+    cents\n"
+      },
+      "checks": {
+        "1": [
+          ["result", "/added", "=", 2],
+          ["result", "/removed", "=", 1],
+          ["result", "/changed_symbols", "=", [
+            {"kind": "added", "symbol": "compute_tax"},
+            {"kind": "removed", "symbol": "old_tax"}
+          ]]
+        ]
+      }
+    },
+    {
+      "id": "check-advisory-and-unowned-filtering",
+      "op": "analyzeUpdate",
+      "input": {"cwd": "/repo-advisory", "files": [], "all": false, "branch": false, "check": true, "write": false},
+      "checks": {
+        "2": [
+          ["result", "/exitCode", "=", 0],
+          ["result", "/report/schema_version", "=", "pdd.update-sync.v1"],
+          ["result", "/report/ok", "=", true],
+          ["result", "/report/drifted", "=", []],
+          ["result", "/report/updated", "=", []],
+          ["result", "/report/reminders", "count", 1],
+          ["result", "/report/reminders/0/path", "=", "src/pay.rs"]
+        ],
+        "4": [
+          ["result", "/report/unowned", "count", 1],
+          ["result", "/report/unowned/0/path", "=", "src/new_helper.rs"]
+        ]
+      }
+    },
+    {
+      "id": "check-stale-legacy-hash-fails",
+      "op": "analyzeUpdate",
+      "input": {"cwd": "/repo-stale", "files": [], "all": false, "branch": false, "check": true, "write": false},
+      "checks": {
+        "3": [
+          ["result", "/exitCode", "=", 1],
+          ["result", "/report/ok", "=", false],
+          ["result", "/report/updated", "=", []],
+          ["result", "/report/drifted", "count", 1],
+          ["result", "/report/drifted/0/status", "=", "prompt-stale"]
+        ]
+      }
+    },
+    {
+      "id": "refuse-write-flag",
+      "op": "analyzeUpdate",
+      "input": {"cwd": "/repo-advisory", "files": [], "all": false, "branch": false, "check": false, "write": true},
+      "checks": {
+        "5": [
+          ["result", "/exitCode", "=", 2],
+          ["result", "/error", "contains", "Location: pdd update --write"],
+          ["calls", "git.entries", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "refuse-check-and-write",
+      "op": "analyzeUpdate",
+      "input": {"cwd": "/repo-advisory", "files": [], "all": false, "branch": false, "check": true, "write": true},
+      "checks": {
+        "5": [
+          ["result", "/exitCode", "=", 2],
+          ["result", "/error", "=", "Cannot combine --check and --write."],
+          ["calls", "git.entries", "=", 0]
+        ]
+      }
+    }
+  ]
+}
