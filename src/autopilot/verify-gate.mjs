@@ -6,6 +6,7 @@ import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectRepoTestCommand } from '../core/prove.mjs';
 import { loadVerifyConfig } from '../core/verify-paths.mjs';
+import { isCandidateScenarioJsonPath, isPddScenarioJsonFile } from '../shared/test-paths.mjs';
 import { isLintableStoryPath } from '../story-lint.mjs';
 import { FAIL_CLOSED_REDACTED, redactOutbound, registerEnvSecrets } from './secret-redaction.mjs';
 import { buildChildEnv } from './workspace-runner.mjs';
@@ -13,8 +14,6 @@ import { buildChildEnv } from './workspace-runner.mjs';
 const DEFAULT_PDD_BIN_PATH = fileURLToPath(new URL('../../bin/pdd.mjs', import.meta.url));
 const SHA40_RE = /^[0-9a-f]{40}$/i, DRIVE_RE = /^[A-Za-z]:/, DOT_ESC = String.fromCharCode(1), MAX_SUMMARY = 500, MAX_FAIL_SUMMARY = 1500, MAX_FAIL_LINES = 12, MAX_TAIL = 16384;
 const SAFE_INLINE_ENV = new Set(['PYTHONPATH', 'NODE_ENV', 'CI', 'TZ', 'LANG', 'GOFLAGS', 'RUST_BACKTRACE', 'CARGO_TERM_COLOR']);
-const NON_SCENARIO_DIRS = new Set(['fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__', 'data', 'testdata', 'golden', 'cassettes']);
-const CONFIG_JSON = new Set(['package.json', 'package-lock.json', 'tsconfig.json', 'jsconfig.json', 'pdd.json', 'biome.json', 'biome.jsonc']);
 export const UNTRUSTED_SCRIPT_GLOBS = Object.freeze((
   '**/pdd.json workflow.md .pdd/autopilot/** **/package.json **/.npmrc **/.yarnrc **/.yarnrc.yml **/.pnpmfile.cjs **/pnpm-workspace.yaml '
   + '**/vitest.config.* **/jest.config.* **/mocha.opts **/.mocharc.* **/ava.config.* **/playwright.config.* **/babel.config.* **/webpack.config.* '
@@ -87,14 +86,14 @@ export function detectBuildScriptEdits(changedFiles) {
   return { hasUntrustedScriptEdits: matchedFiles.length > 0, matchedFiles };
 }
 
-function hasStoryChanges(changedFiles) {
+function hasStoryChanges(changedFiles, realWorktreeRoot = null) {
   for (const raw of changedFiles) {
     const p = normalizeSafeRelPath(raw);
     if (!p.safe) continue;
     const base = p.segs.at(-1).toLowerCase(), head = p.segs[0].toLowerCase();
     if (isLintableStoryPath(p.norm)) return true;
     if (head === 'stories' && base.endsWith('.md') && base !== 'plan.md' && base !== 'readme.md') return true;
-    if ((head === 'test' || head === 'tests') && base.endsWith('.json') && !CONFIG_JSON.has(base) && !p.segs.slice(1, -1).some(d => NON_SCENARIO_DIRS.has(d.toLowerCase()))) return true;
+    if (isCandidateScenarioJsonPath(p.norm) && (!realWorktreeRoot || isPddScenarioJsonFile(realWorktreeRoot, p.norm))) return true;
   }
   return false;
 }
@@ -232,7 +231,7 @@ export async function runVerifyGate(rawOpts = {}) {
   }
   if (scriptCheck.hasUntrustedScriptEdits) checks.push({ name: 'review-before-exec', command: 'detectBuildScriptEdits', exitCode: 0, durationMs: 0, passed: true, summary: 'review-before-exec approved for script edits' });
   checks.push((await step('pdd-lint', process.execPath, [pddBin, 'lint', '--diff', trustedBaseRef])).check);
-  if (opts.runPddTest === true || (opts.runPddTest !== false && hasStoryChanges(changedFiles))) checks.push((await step('pdd-test', process.execPath, [pddBin, 'test'])).check);
+  if (opts.runPddTest === true || (opts.runPddTest !== false && hasStoryChanges(changedFiles, hasRealGit ? worktreePath : null))) checks.push((await step('pdd-test', process.execPath, [pddBin, 'test'])).check);
   const baseVerifyCfg = hasRealGit ? loadVerifyConfig(worktreePath, { gitRef: trustedBaseRef }) : null;
   const hasTrustedVerify = Boolean(baseVerifyCfg && baseVerifyCfg.loadStatus !== 'absent');
   const shouldProve = opts.runPddProve === true || (opts.runPddProve !== false && (!hasRealGit || hasTrustedVerify));

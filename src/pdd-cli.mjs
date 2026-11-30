@@ -9,6 +9,12 @@ import { gitContext as defaultGitContext, gitFiles } from './shared/git-context.
 import { PACKAGE_ROOT } from './shared/package-root.mjs';
 import { causeText } from './shared/safe-read.mjs';
 import { resolvePddStateBase } from './shared/state-dir.mjs';
+import {
+  NON_SCENARIO_JSON_NAME_RE,
+  NON_SCENARIO_TEST_DIRS,
+  isCandidateScenarioJsonPath,
+  isPddScenarioJsonFile,
+} from './shared/test-paths.mjs';
 
 async function maybeCheckReleaseNotice(releaseNotice, input, ports) {
   if (releaseNotice) return releaseNotice(input, ports);
@@ -247,10 +253,10 @@ const LINT_FORBIDDEN_TEST_FLAGS = [
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--affected', '--journeys', '--lf', '--cache-clear', '--fresh', '--read', '--retry', '--retry-unresolved',
   '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look',
-  '--target', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
+  '--target', '--ports', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
-  '--lint', '--codex', '--local', '--remote', '--target',
+  '--lint', '--codex', '--local', '--remote', '--target', '--ports',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
   '--screen', '--drawing', '--look', '--emit-v1', '--write', '--bind-criteria',
   '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request', '--blind-build', '--builds', '--agent', '--resume',
@@ -261,30 +267,12 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
 ];
 const isStandaloneProgramTarget = word =>
   typeof word === 'string' && (/\.prompt\.md$/i.test(word) || basename(word).toLowerCase() === 'app-map.json');
-const NON_SCENARIO_TEST_DIRS = new Set([
-  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
-  'data', 'testdata', 'golden', 'cassettes',
-]);
-const NON_SCENARIO_JSON_NAME_RE =
-  /^(?:\..+|cases|.*-cases|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
-function isRuntimeScenarioJsonPath(rel) {
-  if (!rel.endsWith('.json')) return false;
-  const parts = rel.split('/');
-  const file = parts.at(-1);
-  const dirs = parts.slice(0, -1);
-  let lastTestDir = -1;
-  for (let i = dirs.length - 1; i >= 0; i -= 1) {
-    if (dirs[i] === 'test' || dirs[i] === 'tests') { lastTestDir = i; break; }
-  }
-  if (lastTestDir < 0) return false;
-  if (dirs.slice(lastTestDir + 1).some(part => NON_SCENARIO_TEST_DIRS.has(part.toLowerCase()))) return false;
-  return !NON_SCENARIO_JSON_NAME_RE.test(file);
-}
 const NATIVE_STORY_MARKER_RE = /^(?:##\s+Native\s+validation\b|kind:\s*native\b)/im;
 const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
   'autopilot-start', 'autopilot-stop', 'autopilot-status',
   'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
+  'metrics',
   'project-files', 'file-owner', 'status', 'init', 'lint', 'prove', 'update-sync', 'vector-export',
   'mcp', 'setup', 'doctor', 'upgrade',
 ]);
@@ -332,14 +320,32 @@ async function collectProjectLintErrors(runtime, root, cwd, words, options) {
   } catch { return []; }
 }
 
+function matchesStoryStem(relPath, storyStems) {
+  if (!storyStems.size) return false;
+  const base = basename(relPath, '.json');
+  if (storyStems.has(base)) return true;
+  for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
+    if (storyStems.has(base.slice(0, at))) return true;
+  }
+  return false;
+}
+
 function inspectLocalLintRepoFeatures(cwd) {
   let hasNativeStory = false;
   let hasScenarioJson = false;
   const root = resolveLintRoot(cwd);
   let files = [];
   try { files = gitFiles(root); } catch { files = []; }
+  const storyStems = new Set();
   for (const rel of files) {
-    if (!hasScenarioJson && isRuntimeScenarioJsonPath(rel)) hasScenarioJson = true;
+    if (rel.endsWith('.md') && rel.split('/').slice(0, -1).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(rel))) {
+      storyStems.add(basename(rel, '.md'));
+    }
+  }
+  for (const rel of files) {
+    if (!hasScenarioJson && isCandidateScenarioJsonPath(rel) && (matchesStoryStem(rel, storyStems) || isPddScenarioJsonFile(root, rel))) {
+      hasScenarioJson = true;
+    }
     if (!hasNativeStory && /^(?:user_stories|stories)\/.*\.md$/i.test(rel)) {
       try {
         const text = readFileSync(join(root, rel), 'utf8');
@@ -456,9 +462,7 @@ function resolveLocalDirectTarget(word, cwd) {
       if (rel.endsWith('.md') && parts.slice(0, -1).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(base)) {
         return { kind: 'story', operand };
       }
-      const testDirIdx = parts.slice(0, -1).findIndex(p => p === 'test' || p === 'tests');
-      if (rel.endsWith('.json') && testDirIdx >= 0 && !NON_SCENARIO_JSON_NAME_RE.test(base)
-        && !parts.slice(testDirIdx + 1, -1).some(p => NON_SCENARIO_TEST_DIRS.has(p.toLowerCase()))) {
+      if (isCandidateScenarioJsonPath(rel)) {
         return { kind: 'story', operand };
       }
     }
@@ -487,7 +491,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   cwd = process.cwd(), packageRoot = PACKAGE_ROOT, env = process.env,
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, contracts, product, productPorts, gitContext,
   issueGraph, issueGraphPorts = {}, setupSkills,
-  setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, pathDiagnostic,
+  setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
   readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, codexLint, codexLintPorts = {}, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
   try { plan = parseArgv(argv, { resolveTarget: word => resolveLocalDirectTarget(word, cwd) }); }
@@ -525,6 +529,21 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
         return res.exitCode;
       } catch (error) { line(stderr, `Autopilot failed.${reason(error)}`); return 1; }
+    }
+    case 'metrics': {
+      try {
+        const mod = metrics ?? await import('./cli/metrics-command.mjs');
+        const res = await mod.runMetricsCommand({
+          options: { ...plan.options },
+          cwd,
+          env,
+          deps: metricsPorts,
+        });
+        if (!res || !Number.isInteger(res.exitCode) || res.exitCode < 0 || res.exitCode > 255) throw Error('Invalid metrics reply');
+        if (typeof res.stdout === 'string' && res.stdout) line(stdout, res.stdout.replace(/\n$/, ''));
+        if (typeof res.stderr === 'string' && res.stderr) line(stderr, res.stderr.replace(/\n$/, ''));
+        return res.exitCode;
+      } catch (error) { line(stderr, `Metrics failed.${reason(error)}`); return 1; }
     }
     case 'accounts': {
       try {
@@ -1061,14 +1080,18 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           return await runBlindBuild({ root: cwd, words: [...plan.operands], builds: Number(plan.options['--builds'] ?? 1), agent: plan.options['--agent'] ?? null, timeout: Number(plan.options['--timeout'] ?? 30), resume: plan.options['--resume'] ?? null, json: !!plan.options['--json'] }, { stdout, stderr, env });
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'code') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json, --ports and Story selections.'); return 2; }
           const { runCompiledTest } = await import('./compiled-test.mjs');
-          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'] }, { stdout, stderr });
+          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'], ports: plan.options['--ports'] ?? null }, { stdout, stderr });
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'both') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --ports and Story selections.'); return 2; }
           const { runTargetBoth } = await import('./core/target-both.mjs');
           return await runTargetBoth({ root: cwd, words: [...plan.operands], options: { ...plan.options }, json: !!plan.options['--json'] }, { stdout, stderr, env });
+        }
+        if (plan.local === 'runtime-check' && plan.options['--ports'] !== undefined) {
+          line(stderr, '--ports requires --target code or --target both.');
+          return 2;
         }
         const runtime = await import('./runtime-seam.mjs');
         if (plan.local === 'runtime-check') {
@@ -1141,7 +1164,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       }
     } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {
