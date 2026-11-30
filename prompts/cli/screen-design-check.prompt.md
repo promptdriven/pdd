@@ -1,147 +1,88 @@
 # Screen design check
 
-Own `src/screen-design-check.mjs` (backed by `src/core/ui/screen-design-check.mjs`); export pure module functions
-`lintScreenDesign({appMaps, stylesheets, prompts})` and
-`evaluateScreenLook({viewport, reference, actual})`. These functions catch HTML
-screens that drop their approved `.ui.svg` design by omitting stylesheets or CSS
-classes before simulation, or by rendering bare browser defaults without painted
-surfaces, matching colors, box bounds or card spacing during an optional look
-comparison. Preserve supplied inputs without mutation, file reads, network calls
-or AI calls.
-
-## Stylesheet and class-name advisory (`lintScreenDesign`)
-
-`lintScreenDesign({appMaps, stylesheets, prompts})` returns a fresh `{warnings}`
-object whose `warnings` array holds sorted, deduplicated `Warning: SVG layout ...`
-strings. Keep advisory behavior: warnings never refuse admission or approve a
-prompt.
-
-Inputs use these record shapes:
-
-- `appMaps`: array of `{path, stylesheets, screens}` records from discovered
-  `prompt-runtime.app-map.v1` maps. Each screen has `{id, prompt_path, source,
-  format, stylesheets}`.
-- `stylesheets`: array of `{path, content, error}` records for referenced CSS
-  files (`content` is string when readable, else `null`; `error` is string when
-  unreadable or unsafe, else `null`).
-- `prompts`: array of `{path, prose, drawings}` records for inspected prompts,
-  with Runtime interface blocks and comments already stripped from `prose` and
-  linked `.ui.svg` repository-relative paths in `drawings`.
-
-Inspect only screens where `source === "operation"` and `format === "html"`,
-`prompts` contains an entry with `path === screen.prompt_path`, and that prompt's
-`drawings` array is nonempty. SVG mockup screens (`source === "mockup"`) carry
-their own SVG paint, and HTML screens without `.ui.svg` links declare no drawn
-reference; emit no stylesheet warning for either.
-
-For each eligible HTML screen, let `firstDrawing` be the lexicographically
-smallest path in `prompt.drawings`, and let `effectiveStylesheets` be
-`[...appMap.stylesheets, ...screen.stylesheets]` deduplicated in first-seen
-order:
-
-1. **No stylesheet in app map.** When `effectiveStylesheets` is empty, emit:
-   `Warning: SVG layout <appMap.path> -> <prompt.path>: stylesheets: HTML screen "<screen.id>" links <firstDrawing> with no stylesheet in "stylesheets".`
-2. **Missing or unreadable stylesheet.** When `effectiveStylesheets` is nonempty,
-   look up each `cssPath` in `stylesheets` by `path === cssPath`. For any entry
-   that is absent, has `error !== null`, or has `content === null`, emit:
-   `Warning: SVG layout <appMap.path> -> <cssPath>: stylesheet: <error || "stylesheet is missing or unreadable">.`
-3. **No design class named in prompt.** When `effectiveStylesheets` is nonempty
-   and every referenced stylesheet has `error === null` and string `content`,
-   extract CSS class selectors from each stylesheet: remove `/* ... */` block
-   comments and single- or double-quoted CSS string literals, then inspect only
-   selector text outside `{ ... }` declaration blocks and collect every
-   `.([A-Za-z_-][A-Za-z0-9_-]*)` class name. When at least one effective
-   stylesheet defines one or more class names, check whether `prompt.prose`
-   either declares inline styles (`/\bstyle\s*=|<\s*style\b/i`) or mentions at
-   least one extracted class name `name` on token boundaries
-   (`(?<![A-Za-z0-9_-])\.?<name>(?![A-Za-z0-9_-])`, case-sensitive). If neither
-   holds, choose the first effective stylesheet with at least one class selector
-   (`firstSheet`) and its lexicographically smallest class name (`firstClass`),
-   and emit:
-   `Warning: SVG layout <prompt.path> -> <firstSheet.path>: stylesheet classes: HTML screen "<screen.id>" links <firstDrawing> and names no CSS class from its stylesheet (for example .<firstClass>).`
-   A stylesheet that styles semantic elements or ids only and defines zero CSS
-   classes emits no class-name warning.
-
-Return `{warnings}` deduplicated and sorted in standard ascending code-unit
-order.
-
-## Optional look comparison (`evaluateScreenLook`)
-
-`evaluateScreenLook({viewport, reference, actual})` compares rendered canvas and
-box appearance within layout tolerances, never requiring pixel equality, and
-returns a fresh `{rows, passed}` object. Each row is `{part, kind: "look",
-expected, actual, status}` with `status` equal to `"pass"` or `"look"`, and
-`passed` equal to `rows.every(row => row.status === "pass")`.
-
-Format any `[r, g, b]` color (`0..255` integers) as lowercase `#rrggbb`, and
-measure color distance with Euclidean RGB distance
-`Math.hypot(r1 - r2, g1 - g2, b1 - b2)`:
-
-1. **Canvas color row.** When `reference.canvasColor !== null`, emit first row
-   `part: "canvas"`, `kind: "look"`, `expected: "canvas #<refHex>"`. If
-   `actual.canvasColor !== null` and RGB distance is `<= 80`, set
-   `status: "pass"` and `actual: "canvas #<actualHex>"`; otherwise set
-   `status: "look"` and
-   `actual: actual.canvasColor ? "canvas #<actualHex>" : "absent"`. When
-   `reference.canvasColor === null`, emit no canvas row.
-2. **Adjacent sibling spacing target.** For each `reference.boxes[i]` (`ref`),
-   find earlier boxes `prev` in `reference.boxes.slice(0, i)`:
-   - Vertical candidates have horizontal overlap
-     `Math.min(ref.box.x + ref.box.width, prev.box.x + prev.box.width) - Math.max(ref.box.x, prev.box.x) > 0`
-     and vertical gap `gap = ref.box.y - (prev.box.y + prev.box.height) >= 6`.
-     If any exist, choose the candidate with the smallest `gap` (ties keep the
-     earlier candidate) with `axis: "y"`.
-   - Otherwise, horizontal candidates have vertical overlap
-     `Math.min(ref.box.y + ref.box.height, prev.box.y + prev.box.height) - Math.max(ref.box.y, prev.box.y) > 0`
-     and horizontal gap `gap = ref.box.x - (prev.box.x + prev.box.width) >= 6`.
-     If any exist, choose the candidate with the smallest `gap` (ties keep the
-     earlier candidate) with `axis: "x"`.
-   - Otherwise the box has no spacing target (`spacing = null`).
-3. **Painted box rows.** For each `ref` in `reference.boxes`, in order, emit a
-   row with `part: "#<ref.id> look"`, `kind: "look"`, and `expected` equal to
-   `"painted <round(ref.box.width)>×<round(ref.box.height)>"` followed by
-   `" #<hex(ref.fill)>"` when `ref.fill !== null` and
-   `", gap <round(spacing.gap)>px"` when `spacing !== null`.
-   Match `hits = actual.boxes.filter(box => box.id === ref.id)`:
-   - `hits.length === 0` -> `status: "look"`, `actual: "absent"`.
-   - `hits.length > 1` -> `status: "look"`, `actual: "duplicate id"`.
-   - `!hits[0].visible` -> `status: "look"`, `actual: "hidden/outside"`.
-   - Otherwise let `hit = hits[0]` and collect failures in this order:
-     a. **Box paint:** if `!hit.painted`, record `"unpainted box"`.
-     b. **Box fill color:** when `ref.fill !== null` and
-        (`reference.canvasColor === null` or
-        `rgbDistance(ref.fill, reference.canvasColor) > 12`), skip fill-color
-        mismatch checks for intentionally painted active/selected interactive
-        states (marked via `activeState: true`, `active: true`, `selected: true`,
-        `aria-current` other than `"false"`, `aria-selected="true"`,
-        `aria-pressed="true"`, `aria-checked="true"`, `data-active="true"`,
-        `data-selected="true"`, `data-state` in
-        `active|selected|current|checked|on`, `:active`/`:checked` pseudo-states,
-        or active/selected CSS class tokens while `hit.painted` is true).
-        Otherwise, if `hit.fill !== null` and `rgbDistance(ref.fill, hit.fill) > 90`,
-        record `"color #<hex(hit.fill)>"`; else if `hit.fill === null`,
-        `ref.stroke === null`, and (`reference.canvasColor === null` or
-        `rgbDistance(ref.fill, reference.canvasColor) > 40`), record
-        `"missing fill"`.
-     c. **Box dimensions:** require `hit.box.width` within
-        `[Math.max(12, ref.box.width * 0.5 - 12), ref.box.width * 1.8 + 24]`
-        and `hit.box.height` within
-        `[Math.max(12, ref.box.height * 0.5 - 12), ref.box.height * 1.8 + 24]`;
-        outside either interval, record
-        `"size <round(hit.box.width)>×<round(hit.box.height)>"`.
-     d. **Box spacing:** when `spacing !== null` and `actual.boxes` has a single
-        visible match `prevHit` for `spacing.prevId`, compute `actualGap` as
-        `hit.box.y - (prevHit.box.y + prevHit.box.height)` for `axis === "y"` or
-        `hit.box.x - (prevHit.box.x + prevHit.box.width)` for `axis === "x"`.
-        Require `actualGap >= Math.min(2, spacing.gap * 0.25)` and
-        `actualGap <= Math.max(spacing.gap * 3 + 24, 48)`; outside that range,
-        record `"gap <round(actualGap)>px"`.
-   - With no failures, set `status: "pass"` and `actual` to
-     `"painted <round(hit.box.width)>×<round(hit.box.height)>"` followed by
-     `" #<hex(hit.fill)>"` when `hit.fill !== null` and
-     `", gap <round(actualGap)>px"` when `actualGap` was measured. With one or
-     more failures, set `status: "look"` and `actual: failures.join("; ")`.
+Detect HTML screens that drop their approved `.ui.svg` design by omitting stylesheets or CSS classes before simulation, or by rendering bare browser defaults without painted surfaces, matching colors, box bounds, or card spacing during look comparison. Both operations are pure deterministic functions that preserve inputs without mutation, file reads, network calls, or AI calls.
 
 ## Dependencies
 
-None. Both operations are pure deterministic functions over supplied data.
+None.
+
+## Domain decisions
+
+### Stylesheet and class-name advisory (`lintScreenDesign`)
+
+Return a fresh `{ warnings }` object with deduplicated `Warning: SVG layout ...` strings sorted in ascending code-unit order. Warnings are purely advisory: they never refuse admission or approve a prompt.
+
+| Input list | Record shape |
+|---|---|
+| `appMaps` | `{ path, stylesheets, screens }` from `prompt-runtime.app-map.v1` maps; each screen has `{ id, prompt_path, source, format, stylesheets }` |
+| `stylesheets` | `{ path, content, error }` (`content` is string when readable, else `null`; `error` is string when unreadable or unsafe, else `null`) |
+| `prompts` | `{ path, prose, drawings }` (Runtime interface blocks and comments stripped from `prose`; `drawings` lists linked repo-relative `.ui.svg` paths) |
+
+- **Eligibility:** Inspect only screens with `source` `"operation"`, `format` `"html"`, a matching `prompts` entry (`path` equal to `screen.prompt_path`), and nonempty `drawings`. Emit no warning for SVG mockups (`source` `"mockup"`) or HTML screens without `.ui.svg` links.
+- For each eligible screen, set `firstDrawing` to the lexicographically smallest path in `prompt.drawings`, and `effectiveStylesheets` to `appMap.stylesheets` followed by `screen.stylesheets`, deduplicated in first-seen order.
+- Evaluate rules in order:
+  1. **No stylesheet in app map:** When `effectiveStylesheets` is empty, emit:
+     `Warning: SVG layout <appMap.path> -> <prompt.path>: stylesheets: HTML screen "<screen.id>" links <firstDrawing> with no stylesheet in "stylesheets".`
+  2. **Missing or unreadable stylesheet:** Look up each `cssPath` in `stylesheets` by exact `path`. For any absent entry, non-`null` `error`, or `null` `content`, emit:
+     `Warning: SVG layout <appMap.path> -> <cssPath>: stylesheet: <detail>.` (`<detail>` is `error` if present, else `"stylesheet is missing or unreadable"`).
+  3. **No design class named in prompt:** Runs only when `effectiveStylesheets` is nonempty and every referenced stylesheet has `null` `error` and string `content`.
+     - Extract CSS class selectors per stylesheet: strip `/* ... */` comments and single/double-quoted CSS strings, scan selector text outside `{ ... }` declaration blocks, and collect every `.([A-Za-z_-][A-Za-z0-9_-]*)` class name.
+     - Pass if zero classes are defined across effective stylesheets (element/id-only CSS), or if `prompt.prose` declares inline styles (`/\bstyle\s*=|<\s*style\b/i`) or mentions any extracted class `name` on token boundaries (`(?<![A-Za-z0-9_-])\.?<name>(?![A-Za-z0-9_-])`, case-sensitive).
+     - Otherwise pick the first effective stylesheet defining classes (`firstSheet`) and its lexicographically smallest class name (`firstClass`), and emit:
+       `Warning: SVG layout <prompt.path> -> <firstSheet.path>: stylesheet classes: HTML screen "<screen.id>" links <firstDrawing> and names no CSS class from its stylesheet (for example .<firstClass>).`
+
+### Optional look comparison (`evaluateScreenLook`)
+
+```mermaid
+flowchart TD
+  Ref["Reference box"] --> Match{"Unique visible page box?"}
+  Match -- "No" --> FailCard["Emit absent, duplicate, or hidden look row"]
+  Match -- "Yes" --> Checks["Check paint, fill color, size, and gap"]
+  Checks --> Any{"Any look failure?"}
+  Any -- "Yes" --> Fail["Status look with joined failures"]
+  Any -- "No" --> Pass["Status pass with measured metrics"]
+```
+
+Compare rendered canvas and box appearance within layout tolerances without requiring pixel equality. Return fresh `{ rows, passed }` where each row is `{ part, kind: "look", expected, actual, status }` (`status`: `"pass"` or `"look"`) and `passed` is `true` only when every row has `status` `"pass"`.
+
+- **Color format and distance:** Format `[r, g, b]` (`0..255` integers) as lowercase `#rrggbb`; measure color distance via Euclidean RGB distance `sqrt((r1 - r2)^2 + (g1 - g2)^2 + (b1 - b2)^2)`.
+- **Canvas color row:** Omit when `reference.canvasColor` is `null`. Otherwise emit first row `part: "canvas"`, `kind: "look"`, `expected: "canvas #<refHex>"`.
+  - If `actual.canvasColor` is non-`null` and RGB distance is at most `80`, set `status: "pass"` and `actual: "canvas #<actualHex>"`.
+  - Otherwise set `status: "look"` and `actual` to `"canvas #<actualHex>"` when non-`null`, else `"absent"`.
+- **Adjacent sibling spacing target:** For each `reference.boxes[i]` (`ref`), search earlier `prev` in `reference.boxes[0..i-1]`:
+  - Vertical candidates: positive horizontal overlap (`min(ref.x + ref.w, prev.x + prev.w) - max(ref.x, prev.x) > 0`) and vertical gap `ref.y - (prev.y + prev.h) >= 6`. Pick smallest gap (ties keep earlier) with `axis: "y"`.
+  - Else horizontal candidates: positive vertical overlap (`min(ref.y + ref.h, prev.y + prev.h) - max(ref.y, prev.y) > 0`) and horizontal gap `ref.x - (prev.x + prev.w) >= 6`. Pick smallest gap (ties keep earlier) with `axis: "x"`.
+  - Otherwise `spacing` is `null`.
+- **Painted box rows:** For each `ref` in `reference.boxes` in order, emit `part: "#<ref.id> look"`, `kind: "look"`, and `expected` = `"painted <round(ref.box.width)>×<round(ref.box.height)>"` + (`" #<hex(ref.fill)>"` if `ref.fill` non-`null`) + (`", gap <round(spacing.gap)>px"` if `spacing` non-`null`).
+
+Match `hits` in `actual.boxes` where `box.id` equals `ref.id`:
+
+| Match outcome | `status` | `actual` |
+|---|---|---|
+| `0` hits | `"look"` | `"absent"` |
+| `2+` hits | `"look"` | `"duplicate id"` |
+| Single hit with `visible` false | `"look"` | `"hidden/outside"` |
+| Single visible `hit`, `0` failures | `"pass"` | `"painted <round(w)>×<round(h)>"` + (`" #<hex(hit.fill)>"` if non-`null`) + (`", gap <round(actualGap)>px"` if measured) |
+| Single visible `hit`, `1+` failures | `"look"` | Failure strings joined with `"; "` in check order below |
+
+Collect failures on single visible `hit` in order:
+
+1. **Box paint:** If `hit.painted` is false, record `"unpainted box"`.
+2. **Box fill color:** Applies when `ref.fill` is non-`null` and (`reference.canvasColor` is `null` or RGB distance from `reference.canvasColor` exceeds `12`).
+   - Skip mismatch checks when `hit.painted` is `true` and `hit` carries an active/selected interactive state: `activeState: true`, `active: true`, `selected: true`, `aria-current` not `"false"`, `aria-selected="true"`, `aria-pressed="true"`, `aria-checked="true"`, or `data-active="true"`.
+   - Also skip for `data-selected="true"`, `data-state` in `"active"`, `"selected"`, `"current"`, `"checked"`, or `"on"`, `:active`/`:checked` pseudo-states, or active/selected CSS class tokens while `hit.painted` is `true`.
+   - Else if `hit.fill` is non-`null` and RGB distance from `ref.fill` exceeds `90`, record `"color #<hex(hit.fill)>"`.
+   - Else if `hit.fill` is `null`, `ref.stroke` is `null`, and (`reference.canvasColor` is `null` or RGB distance between `ref.fill` and `reference.canvasColor` exceeds `40`), record `"missing fill"`.
+3. **Box dimensions:** Require `hit.box.width` in `[max(12, ref.box.width * 0.5 - 12), ref.box.width * 1.8 + 24]` and `hit.box.height` in `[max(12, ref.box.height * 0.5 - 12), ref.box.height * 1.8 + 24]`; outside either bound, record `"size <round(hit.box.width)>×<round(hit.box.height)>"`.
+4. **Box spacing:** Runs when `spacing` is non-`null` and `actual.boxes` has a single visible match `prevHit` for `spacing.prevId`.
+   - Compute `actualGap` = `hit.box.y - (prevHit.box.y + prevHit.box.height)` (`axis: "y"`) or `hit.box.x - (prevHit.box.x + prevHit.box.width)` (`axis: "x"`).
+   - Require `actualGap` in `[min(2, spacing.gap * 0.25), max(spacing.gap * 3 + 24, 48)]`; outside that range, record `"gap <round(actualGap)>px"`.
+
+## Operations
+
+Owned modules: `src/screen-design-check.mjs`, `src/core/ui/screen-design-check.mjs`
+
+| Operation | Input | Output | Errors |
+|---|---|---|---|
+| `lintScreenDesign` | `{ appMaps, stylesheets, prompts }` | `{ warnings }` | None |
+| `evaluateScreenLook` | `{ viewport, reference, actual }` | `{ rows, passed }` | None |

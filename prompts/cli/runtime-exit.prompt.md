@@ -1,10 +1,14 @@
 # PDD state-to-exit table
 
-Own `src/runtime-exit.mjs`: the fixed PDD mapping from Runtime check and lint outcome states to process exit codes, plus PDD's command/selection error exit code `2`. Pure module: no I/O, clock, network, or mutable state.
+Maps Runtime check and lint outcome states to fixed PDD process exit codes, plus the command and test-selection error exit code. Pure module with no I/O, clock, network, or mutable state.
 
-## Exit code table
+## Dependencies
 
-Runtime decides each row state and the group `overall` state; PDD maps `overall` to the process exit code with this fixed table:
+None.
+
+## Domain decisions
+
+Runtime decides each row state and group `overall`; PDD maps `overall` to the process exit code with this fixed table:
 
 | Outcome or public state | Verdict | Exit code |
 |---|---|---|
@@ -15,16 +19,19 @@ Runtime decides each row state and the group `overall` state; PDD maps `overall`
 | `not_run`, `not run` | NOT RUN | `5` |
 | PDD command or test-selection error | none | `2` (`COMMAND_EXIT_CODE`) |
 
-## Public contract
+- `STATE_EXIT_CODES` is frozen and maps the 11 outcome state keys above (`passed` through `'not run'`) to those exit codes.
+- `exitFor` accepts a state string or `{ overall?, state? }` (preferring `overall`, falling back to `state`) and defaults unrecognized or missing open states to `3`.
+- `outcomeExitCode` and alias `exitCodeFor` require `ports.outcomeOverall` (throwing an unbound-port `Error` if omitted) and return `exitFor` of its result.
 
-- Export frozen `STATE_EXIT_CODES`: `{ passed: 0, failed: 1, unknown: 3, waiting: 3, sent: 3, partial: 3, queued: 3, running: 3, refused: 4, not_run: 5, 'not run': 5 }`.
-- Export `COMMAND_EXIT_CODE = 2`.
-- Export pure `exitFor(value)`: accepts either a state string or a result object `{ overall }` (falling back to `value?.state`), and returns its integer exit code from `STATE_EXIT_CODES`, defaulting unrecognized or missing open states to `3`.
-- Export pure `outcomeExitCode(outcomes, options, ports = {})` and alias `exitCodeFor(outcomes, options, ports = {})`: require `ports.outcomeOverall` (throwing an unbound-port `Error` when omitted) and return `exitFor(ports.outcomeOverall(outcomes, options))`.
+## Operations
 
-## Dependencies
+Owned module: `src/runtime-exit.mjs`. Exports constants `STATE_EXIT_CODES` (frozen map) and `COMMAND_EXIT_CODE` (`2`).
 
-None.
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `exitFor` | `value` | Integer exit code | None | None |
+| `outcomeExitCode` | `outcomes`, `options`, `ports={}` | Integer exit code | `ports.outcomeOverall` | Unbound-port `Error` |
+| `exitCodeFor` | `outcomes`, `options`, `ports={}` | Integer exit code | `ports.outcomeOverall` | Unbound-port `Error` |
 
 ## Caller navigation
 
@@ -33,6 +40,6 @@ None.
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"approved","prose_sha256":"c785f36f244316c342061f4be5760e3d45cf2d7c64d859885ec3771e4133a452","reason":"Provides PDD CLI exit-code constants and synchronous callback wrappers over Runtime outcome aggregation."}
+{"kind":"native-only","status":"approved","prose_sha256":"bff373eaa00b6e61192a204b67a9a6687f0cefe68d0bfa2d027e0b7a9627b490","reason":"Provides PDD CLI exit-code constants and synchronous callback wrappers over Runtime outcome aggregation."}
 ```
 </details>

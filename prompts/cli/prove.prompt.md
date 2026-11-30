@@ -1,8 +1,16 @@
 # Unified stateless proof and feature map verification
 
-Own `src/core/prove.mjs` and `src/core/verify-paths.mjs`. Provide one stateless, repository-agnostic and language-agnostic proof engine (`runProve`) backed by the universal `pdd.json` `"verify"` feature map (`loadVerifyConfig`, `parseVerifyConfig`, `matchVerifyPaths`, `detectHostCapabilities`, `matchCapabilities`).
+Provides a stateless, repository-agnostic and language-agnostic proof engine (`runProve`) backed by the universal `pdd.json` `"verify"` feature map. Supports zero-flag merge-base verification and isolated base-vs-head bug-contrast proofs while strictly separating assertion failures from missing runners, untrusted edits, or stuck commands.
+
+## Dependencies
+
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `runDiffSpotlight`, `detectShadowBinaries`, `formatShadowBinaryError`, `resolveDefaultBaseRef`, `compileGlobMatcher`, and safe file read helpers.
+- [Formal verification](formal-verify.prompt.md): `runFormalVerification` for isolated code-bound formal proof execution and classification.
+- [File owner lookup](file-owner.prompt.md): `isTestOwnedPath`.
 
 ## Domain decisions
+
+### Outcomes and exit codes
 
 | Condition | Outcome | Exit |
 |---|---|---|
@@ -11,40 +19,117 @@ Own `src/core/prove.mjs` and `src/core/verify-paths.mjs`. Provide one stateless,
 | Missing runner (`126`/`127`, `ENOENT`, `hardSetupFailure`), stuck/timed-out command, missing capability, unmapped surface, or untrusted config/script edit | `Not proved` | `3` |
 | All checks, matched verify paths, formal verification, and tests green | `Proved` | `0` |
 
-- **Three distinct outcomes:** Every invocation resolves cleanly to `Proved` (exit `0`), `Failed` (exit `1`), or `Not proved` (exit `3`); invalid CLI arguments return exit `2`. Missing recipes, absent host capabilities, missing test runners, hard environment setup failures, and stuck or timed-out commands produce `Not proved` with explicit reasons and actionable fix guidance, and never report `Proved` or `Failed`.
-- **Non-surface path exclusions (`isProductionSurfaceFile`):** Documentation (`docs/**`), prompts (`prompts/**`, `*.prompt.md`), Stories (`user_stories/**`, `pdd/stories/**`), contracts (`contracts/**`), Markdown (`*.md`, `*.mdx`), root repo docs (`README`, `CHANGELOG`, `LICENSE`, `AGENTS`, `CLAUDE`), PDD config JSONs (`pdd.json`, `pdd-workspace.json`, `pdd-bindings.json`), test-owned paths, cache/OS/environment artifacts (`node_modules/`, `.venv/`, `venv/`, `.DS_Store`, `.gitignore`), and GitHub ownership metadata (`CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`, matched case-insensitively) are non-surface files excluded from `unmappedSurfaces` (though explicit repo `verify.paths` globs still match them when configured). CI/workflow definitions (`.github/workflows/**`, `.github/actions/**`) and runtime manifests remain production surfaces.
-- **Universal Feature Map (`pdd.json` `"verify"`):** Declares optional `test` command, optional `report` path, optional `formal_command` (any language/solver formal command such as `crosshair check`, `cargo kani`, or `dafny`), optional `mutation_command`, and `paths[]` entries `{id, name?, scope?, tier?, when, run, needs?}` (max 100 entries, unique IDs; optional `tier` is `"simulated"`, `"real-host"`, or `"adversarial"`). `when` globs compile via the strictly linear DP glob matcher (`compileGlobMatcher`). `needs` accepts open capability strings (`tty`, `browser`, `docker`, `ios-simulator`, `account:<name>`, or custom strings) matched lazily against detected or injected host capabilities with zero hardcoded capability schema fields or repository names.
-- **Universal environment-aware runner discovery (`detectRepoTestCommand`):** Explicit merge-base `pdd.json` `verify.test` always wins. When auto-detecting a repository test command, prefer repo-local environments before bare global commands:
-  - **Node (`package.json`):** Lockfile-aware selection when `scripts.test` is defined (`pnpm-lock.yaml` -> `pnpm test`, `yarn.lock` -> `yarn test`, `bun.lock` or `bun.lockb` -> `bun run test`, else `npm test`); without a real `scripts.test`, fall back to `npx vitest run` when `vitest` is declared or `bun test` when a Bun lockfile exists.
-  - **Python (`pyproject.toml`, `pytest.ini`, `setup.cfg`, `conftest.py`):** Prefer safe untracked non-symlink repo-local `.venv/bin/pytest`, then `venv/bin/pytest`, then `uv run pytest` (when `uv.lock` or `[tool.uv]` and `uv` is available), then `poetry run pytest` (when `poetry.lock` or `[tool.poetry]` and `poetry` is available), then `python3 -m pytest` (when `pytest` is absent on `PATH` and `python3` can import `pytest`), else `pytest`. Prepend `PYTHONPATH=src ` whenever a `src/` directory exists.
-  - **Polyglot fallbacks:** `go test ./...` (`go.mod`), `cargo test` (`Cargo.toml`), legacy Python `[PYTHONPATH=src ]python3 -m unittest discover -s <tests|test>` (`setup.py` or `requirements.txt` with `tests/` or `test/`), `bundle exec rspec` (`Gemfile` with `.rspec`, `spec/`, or `rspec`), `ruby run-test.rb` (`run-test.rb`), `rake test` (`Rakefile` with `test/` or `spec/`), `swift test` (`Package.swift`), `./gradlew test` (`gradlew`), `mvn test` (`pom.xml`), and `ctest` (`CTestTestfile.cmake` or `CMakeLists.txt`).
-- **Honest missing-runner classification and warning-safe summaries:** Any missing test runner or hard environment setup failure (`exitCode` `126`/`127`, `ENOENT`, spawn error, non-timeout signal or exit `129..192`, `hardSetupFailure`, or missing-runner stderr such as `No module named pytest` or `command not found`) on `verify.test`, auto-detected tests, or `verify.paths` recipes resolves to `Not proved` (exit `3`) with actionable fix guidance and marks the affected proof tier `Not proved` — never `Failed` (exit `1`). `summarizeTestOutput` ignores warning lines (`PytestWarning:`, `DeprecationWarning:`, `UserWarning:`, `WARN`, `WARNING:`) and prefers canonical test-runner summary lines (`=== N passed ===`, `# tests N`, `test result:`, `ok`/`FAIL`, `Tests run:`, etc.); process exit status remains the sole pass/fail truth.
-- **Multi-part integration guard (`#3575`):** When `product/plan.md` defines `>=2` distinct product parts (from `product/plan.md` `## Runs`/`## Parts`/`## Prompts`/`## Boundaries` using canonical columns or `Service`/`App`/`Component`/`Module`/`Consumer`/`Provider` aliases, and optional `product/map.md` `## Parts` tables or bullet lists) and merge-base `pdd.json` `verify.paths` has no recipe covering cross-part integration (`scope: "integration"`/`"journey"`/`"cross-part"`, integration/journey/cross-part/e2e in `id`/`name`, `when` covering `product/plan.md` / `product/**`, or `when` globs spanning `>=2` distinct product parts), `runProve` emits an explicit `Not proved` reason (`pdd.json:1 [multi-part-integration-missing]`) formatted as a 4-part agent-teaching diagnostic (`invariant`, `Fix:`, `Rerun: \`pdd prove\``). If `product/plan.md` is non-empty alongside `product/map.md` or `contracts/*.md` and `>=2` distinct subdirectories under `prompts/`, `src/`, or `services/` yet fewer than 2 parts parse, fail closed with `product/plan.md:1 [multi-part-plan-unparseable]`. Unwired or unparseable product boundaries (`[product-boundary-unwired]`, `[product-boundaries-unparseable]`) also produce `Not proved`. Single-part and non-product repositories are unaffected.
-- **Base-trusted config and tamper defenses:** Zero-flag `runProve` loads `verify` config (including `verify.formal_command` and optional `verify.mutation_command` parsed/fingerprinted for tamper detection) strictly from the merge base (`git show <baseSha>:pdd.json`), enforces merge-base lint rule severities/disables and base-trusted `lint.commands` / `lint.mutation_command` (ignoring untrusted working-tree `pdd.json` or `rules/lint/*.json` disables/weakenings/command edits), and checks `package.json` `scripts.test` plus any npm/pnpm/yarn/bun script or repo-relative script referenced by merge-base `verify.test`, `verify.formal_command`, `verify.mutation_command`, or `verify.paths` against `baseSha`. Uncommitted or branch-only edits to `verify`, lint overrides/commands, referenced `package.json` scripts, or referenced repo scripts produce `Not proved` — and when referenced `package.json` scripts, referenced repo scripts, or shadow binaries were tampered with, `runProve` refuses to execute repository test/verify/formal commands. Any tracked, untracked, or on-disk shadow binary under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` fails closed (`[diff-shadow-bin]`, `Failed`) before executing repository test commands.
-- **Honest proof-tier labels (`#3633`):** Every verify-mode run computes and reports 3 honest proof-tier labels (`simulated`, `real-host run`, and `adversarial run`) strictly from commands that actually executed during that run (`classifyVerifyPathTier`, `summarizeProofTiers`, `formatProofTiersLine`). `simulated` reflects `verify.test` (or auto-detected unit tests) plus any `tier: "simulated"` (`scope: "simulated"` / `"unit"`) verify paths; `real-host run` reflects executed real-host verify paths (default verify paths or explicit `tier: "real-host"`); `adversarial run` reflects executed `tier: "adversarial"` (`scope: "adversarial"` / `"break-it"`) verify paths. Any tier that did not execute, timed out, aborted as stuck, or hit a missing-runner / hard setup failure is reported honestly as `Not proved`. Both JSON (`receipt.proofTiers`) and human output (`Proof tiers: simulated=<...>, real-host run=<...>, adversarial run=<...>`) surface all 3 labels without changing overall exit codes or scanning test source with static regexes.
-- **Streaming execution and progress-aware stuck watcher:** Shell commands execute via async streaming `spawn` (honoring injected `ports.spawnSync` when provided by synchronous tests) in detached process groups on POSIX so live stdout/stderr progress is observed and cleanup kills the full process group cleanly (`SIGTERM` then `SIGKILL`). Explicit `--timeout MIN` (`1..120` whole minutes) enforces a hard wall-clock limit per step and reports `Not proved` with a `--timeout MIN` hint. When `--timeout` is omitted, no rigid wall-clock cutoff applies: commands that keep emitting new output lines run without LLM calls; if output stays silent across the idle window (default 5 minutes, configurable for tests) or repeats identical normalized lines in a loop, invoke a lightweight read-only LLM stuck-check on the last ~50 redacted lines (injectable via `ports.checkStuck`, defaulting to an installed read-only agent CLI when available and disabled offline or when `PDD_PROVE_LLM_WATCH=0`). Continue when the check judges genuine slow progress; kill cleanly and report `Not proved` with the aborted phase, completed phases, and frozen log tail when stuck/looping or when an offline idle-silence cutoff expires.
-- **Zero-flag verification mode (fast checks first):** Resolves the local merge base offline (failing closed as `Not proved` if base comparison is unavailable), runs fast deterministic checks first — offline `lintRepoProject` (with merge-base lint trust), `runDiffSpotlight`, base-trust/tamper/shadow-bin/cleanliness checks, matched base-trusted `verify.paths[]` recipes whose `needs` are satisfied, and shared code-bound formal verification (`runFormalVerification` from [Formal verification](formal-verify.prompt.md)) — before running the full repository test suite (`verify.test` or auto-detected runner; when `focused: true` / `--focused` is passed and `unmappedSurfaces` is empty with either matched `verify.paths[]` recipes or zero changed production surfaces, skips repo-wide `verify.test` while still running lint, diff spotlight, shadow/tamper checks, every matched `verify.paths[]` recipe, and formal verification), recording `completedPhases` in the receipt so aborted runs clearly report every completed phase alongside the frozen log tail. Formal verification reports `Formal: proved_solver_code (...)`, `Formal: bounded (...)`, `Formal: proved_spec_model (not code-bound)`, `Formal: not-applicable`, or `Formal: missing (advisory: ...)`, returning `Not proved` for disconnected `proved_spec_model` proofs or missing/timed-out runners and `Failed` on failing formal tests or refused code-bound claims. Flags `Not proved` on touched Stories with unbound acceptance criteria (`[story-unbound-criteria]`), and emits a structured `pdd.prove.v1` provenance JSON receipt (`--json`, including `formal` and `completedPhases`) or human summary.
-- **Bug-contrast mode (`--test CMD --expect TEXT`):**
-  1. Overlays colocated test files (`src/**/*.test.*`, `*.spec.*`, `*_test.go`, `test_*.py`, `*_test.py`, `*_test.rs`, `test/**`, `tests/**`, `__tests__/**`, `fixtures/**`) plus any explicit `--overlay GLOB` matches, mirroring deleted test files into the base worktree so deleting a failing test never yields a fake pass.
-  2. Resolves `--base REF` strictly offline from local Git refs without network fetches.
-  3. Mirrors modified, deleted, and untracked files into isolated disposable base and head worktrees (`git worktree add --detach`) while validating every path segment against symlink escapes and opening destinations with `O_NOFOLLOW`, so the caller's checkout is never mutated. When `--setup` is omitted and the diff against merge base does not touch dependency manifests or lockfiles (`package.json`, lockfiles, `pyproject.toml`, `requirements*.txt`, `setup.py`, `setup.cfg`, `Pipfile*`), safely symlinks existing non-symlink repo-root dependency directories (`node_modules`, `.venv`, `venv`) into the disposable worktrees (skipping any path already present) and unlinks those symlinks explicitly before removing the worktrees on exit.
-  4. Scrubs credential and session environment variable families (`GH_*`, `GITHUB_*`, `CLAUDE*`, `ANTHROPIC_*`, `OPENAI_*`, `CODEX_*`, `HERDR_*`, `PDD_*`, `AWS_*`, `*_TOKEN`, `*_SECRET`, `*_API_KEY`, `*_PASSWORD`) before running `--setup` and `--test` in the disposable base and head worktrees, always removing both worktrees on exit.
-  5. Detects setup, missing-dependency, import, syntax, compile errors, and signalled processes on base or head (`ERR_MODULE_NOT_FOUND`, `Cannot find module`, `ModuleNotFoundError`, `ImportError`, `SyntaxError`, `ENOENT`, `command not found`, exit `126`/`127`, `[build failed]`, `ERROR collecting`, `error[E...]`, non-timeout signals) by scanning stderr before stdout and normalizing leading diagnostic prefixes (`# `, `E `) once; classifies them as `Not proved` (`setup-error`), never as a causal proof; clears `SyntaxError`/`ImportError`/`FileNotFoundError` ONLY when the process did not suffer an independent hard failure (never clearing exit `126`/`127`, signals, exit `129..192`, or spawn errors) AND `--expect` names that error class with detail (never the bare class name alone) AND matches on that exact normalized diagnostic error line (never a separate banner). Only a non-setup base failure whose output contains `--expect` paired with a passing head run yields `Proved`. Timeouts and stuck detections resolve cleanly to `Not proved` with frozen tail diagnostics and a `--timeout MIN` hint when applicable. Zero-flag verification inspects `git status --porcelain` before executing tests/recipes (recording `dirty`, `dirtyFiles`, and `proofScope`: `"commit"`, `"working-tree"`, or `"unknown"`), fails closed as `Not proved` if `git status` itself fails, and supports per-step environment isolation via `ports.envForStep({ phase, recipeId, command, baseEnv })`.
+- Missing recipes, absent capabilities, missing runners, hard environment setup failures, and stuck or timed-out commands always yield `Not proved` with explicit reasons and fix guidance—never `Proved` or `Failed`.
 
-## Public contract
+### Feature map and surface filtering
 
-- `parseVerifyConfig(raw, {sourcePath})`: pure parser returning `{configured, source, test, report, formalCommand, mutationCommand, paths, errors}`.
-- `loadVerifyConfig(rootOrObject, {gitRef})`: loads `pdd.json` safely from disk (no symlinks) or from `git show <gitRef>:pdd.json`, returning `{configured, source, test, report, formalCommand, mutationCommand, paths, errors, loadStatus}` where `loadStatus` is one of four values: `'ok'` (parsed clean config), `'absent'` (verified directory, Git commit, or object input has no `pdd.json` or no `verify` block), `'invalid'` (malformed JSON or schema errors), or `'unreadable'` (unreadable path or unavailable Git commit object).
-- `isProductionSurfaceFile(filePath)`: returns `true` for canonical repo-relative production surface paths (excluding test-owned paths and non-surface metadata/environment directories such as docs, prompts, Stories, `CODEOWNERS`, `node_modules/`, `.venv/`, `venv/`, `.DS_Store`, and `.gitignore`).
-- `matchVerifyPaths(verifyConfig, touchedFiles)`: returns `{matched, changedSurfaces, unmappedSurfaces}` (excluding non-surface metadata and environment directories such as docs, prompts, Stories, `CODEOWNERS`, `node_modules/`, `.venv/`, `venv/`, `.DS_Store`, and `.gitignore`).
-- `detectHostCapabilities(requiredNeeds, {env, capabilities, probe, isTTY})`: lazily checks only requested capabilities and returns `{available, checked}`.
-- `matchCapabilities(needs, capabilityState)`: returns `{satisfied, missing}`.
-- `detectRepoTestCommand(root, {env, probe})`: discovers the repository test runner command using repo-local environments before bare global commands, returning a shell command string or `null`.
-- `summarizeTestOutput(stdout, stderr, setupError, timedOut, stuckReason)`: extracts a concise runner summary string while ignoring warning lines (`PytestWarning:`, `DeprecationWarning:`, `WARN`, etc.).
-- `runProve({cwd, base, focused, test, expect, overlay, setup, timeoutMinutes, idleTimeoutMs, repeatLoopThreshold, json, capabilities, env}, ports)`: async proof engine resolving to `{exitCode, outcome, receipt}` and writing human text or JSON receipt to `stdout`/`stderr`.
+- `pdd.json` `"verify"` declares optional `test`, `report`, `formal_command` (any solver such as `crosshair check`, `cargo kani`, `dafny`), `mutation_command`, and `paths[]` entries `{id, name?, scope?, tier?, when, run, needs?}` (max `100`, unique IDs; optional `tier`: `"simulated"`, `"real-host"`, `"adversarial"`).
+- Compile `when` globs via strictly linear DP `compileGlobMatcher`.
+- Accept open capability strings in `needs` (`tty`, `browser`, `docker`, `ios-simulator`, `account:<name>`, or custom strings) matched lazily against detected or injected host capabilities with zero hardcoded capability schemas or repo names.
+- **Non-surface exclusions (`isProductionSurfaceFile`):** Excluded from `unmappedSurfaces` (explicit `verify.paths` globs still match when configured):
+  - Docs/prompts/Stories/contracts/Markdown: `docs/**`, `prompts/**`, `*.prompt.md`, `user_stories/**`, `pdd/stories/**`, `contracts/**`, `*.md`, `*.mdx`, root docs (`README`, `CHANGELOG`, `LICENSE`, `AGENTS`, `CLAUDE`).
+  - Configs/tests/env/ownership: `pdd.json`, `pdd-workspace.json`, `pdd-bindings.json`, `isTestOwnedPath`, `node_modules/`, `.venv/`, `venv/`, `.DS_Store`, `.gitignore`, case-insensitive `CODEOWNERS` (`.github/CODEOWNERS`, `docs/CODEOWNERS`, `CODEOWNERS`).
+- CI/workflows (`.github/workflows/**`, `.github/actions/**`) and runtime manifests remain production surfaces.
 
-## Dependencies
+### Runner discovery, missing runners, and summaries
 
-- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `runDiffSpotlight`, `detectShadowBinaries`, `formatShadowBinaryError`, `resolveDefaultBaseRef`, `compileGlobMatcher`, and safe file read helpers.
-- [Formal verification](formal-verify.prompt.md): `runFormalVerification` for isolated code-bound formal proof execution and classification.
-- [File owner lookup](file-owner.prompt.md): `isTestOwnedPath`.
+Explicit merge-base `pdd.json` `verify.test` always wins. When auto-detecting (`detectRepoTestCommand`), prefer repo-local environments before bare global commands:
+
+| Ecosystem | Markers | Command preference |
+|---|---|---|
+| Node | `package.json` | With `scripts.test`: `pnpm-lock.yaml` -> `pnpm test`, `yarn.lock` -> `yarn test`, `bun.lock`/`bun.lockb` -> `bun run test`, else `npm test`; without real `scripts.test`: `npx vitest run` (`vitest` declared) or `bun test` (Bun lockfile) |
+| Python | `pyproject.toml`, `pytest.ini`, `setup.cfg`, `conftest.py` | Untracked non-symlink `.venv/bin/pytest`, `venv/bin/pytest`, `uv run pytest` (`uv.lock`/`[tool.uv]` + `uv`), `poetry run pytest` (`poetry.lock`/`[tool.poetry]` + `poetry`), `python3 -m pytest` (`pytest` absent on `PATH` and importable), else `pytest`; prepend `PYTHONPATH=src ` when `src/` exists |
+| Polyglot | Build/test files | `go test ./...` (`go.mod`), `cargo test` (`Cargo.toml`), `[PYTHONPATH=src ]python3 -m unittest discover -s <tests or test>` (`setup.py`/`requirements.txt` + `tests/`/`test/`), `bundle exec rspec` (`Gemfile` + `.rspec`/`spec/`/`rspec`), `ruby run-test.rb` (`run-test.rb`), `rake test` (`Rakefile` + `test/`/`spec/`), `swift test` (`Package.swift`), `./gradlew test` (`gradlew`), `mvn test` (`pom.xml`), `ctest` (`CTestTestfile.cmake`/`CMakeLists.txt`) |
+
+- **Missing runners:** On `verify.test`, auto-detected tests, or `verify.paths`, exit `126`/`127`, `ENOENT`, spawn error, non-timeout signal or exit `129..192`, `hardSetupFailure`, or missing-runner stderr (`No module named pytest`, `command not found`) yields `Not proved` with fix guidance and marks the tier `Not proved`, never `Failed`.
+- **`summarizeTestOutput`:** Ignore warning lines (`PytestWarning:`, `DeprecationWarning:`, `UserWarning:`, `WARN`, `WARNING:`) and prefer canonical summary lines (`=== N passed ===`, `# tests N`, `test result:`, `ok`/`FAIL`, `Tests run:`, etc.); process exit status remains the sole pass/fail truth.
+
+### Multi-part integration, base trust, and tamper defenses
+
+- **Multi-part detection (`#3575`):** Applies when `product/plan.md` defines `>=2` distinct parts (from `## Runs`/`## Parts`/`## Prompts`/`## Boundaries` via canonical or `Service`/`App`/`Component`/`Module`/`Consumer`/`Provider` columns, plus optional `product/map.md` `## Parts`). Single-part and non-product repos are unaffected.
+- **Missing cross-part recipe:** Require a merge-base `verify.paths` recipe covering integration (`scope: "integration"`/`"journey"`/`"cross-part"`, integration/journey/cross-part/e2e in `id`/`name`, `when` matching `product/plan.md`/`product/**`, or `when` spanning `>=2` parts).
+- Otherwise emit `Not proved` with `pdd.json:1 [multi-part-integration-missing]` as a 4-part agent-teaching diagnostic (`invariant`, `Fix:`, `Rerun: \`pdd prove\``).
+- **Unparseable plan or boundaries:** If non-empty `product/plan.md` sits alongside `product/map.md` or `contracts/*.md` with `>=2` subdirs under `prompts/`, `src/`, or `services/` yet `<2` parts parse, fail closed with `product/plan.md:1 [multi-part-plan-unparseable]`.
+- Unwired or unparseable product boundaries (`[product-boundary-unwired]`, `[product-boundaries-unparseable]`) also produce `Not proved`.
+- **Base-trusted config:** Zero-flag `runProve` loads `verify` (including `verify.formal_command` and optional `verify.mutation_command` fingerprinted for tamper detection) strictly from `git show <baseSha>:pdd.json`.
+- Enforce merge-base lint severities/disables and base-trusted `lint.commands`/`lint.mutation_command`, ignoring untrusted working-tree `pdd.json` or `rules/lint/*.json` edits.
+- **Script tamper & shadow binaries:** Check `package.json` `scripts.test` and any npm/pnpm/yarn/bun or repo-relative script referenced by merge-base `verify.test`, `verify.formal_command`, `verify.mutation_command`, or `verify.paths` against `baseSha`.
+- Uncommitted or branch-only edits to `verify`, lint overrides/commands, or referenced scripts yield `Not proved`; when referenced scripts or shadow binaries were tampered with, refuse to run repository test/verify/formal commands.
+- Any tracked, untracked, or on-disk shadow binary under `node_modules/.bin/`, `.venv/bin/`, or `venv/bin/` fails closed (`[diff-shadow-bin]`, `Failed`) before executing repository test commands.
+
+### Proof tiers, streaming execution, and stuck watcher
+
+Every verify-mode run reports 3 honest proof-tier labels (`#3633`) strictly from executed commands (`classifyVerifyPathTier`, `summarizeProofTiers`, `formatProofTiersLine`) in JSON (`receipt.proofTiers`) and text (`Proof tiers: simulated=<...>, real-host run=<...>, adversarial run=<...>`) without altering exit codes or regex-scanning test source:
+
+| Tier label | Executed sources |
+|---|---|
+| `simulated` | `verify.test` (or auto-detected unit tests) plus `tier: "simulated"` (`scope: "simulated"` / `"unit"`) verify paths |
+| `real-host run` | Executed default verify paths or explicit `tier: "real-host"` verify paths |
+| `adversarial run` | Executed `tier: "adversarial"` (`scope: "adversarial"` / `"break-it"`) verify paths |
+
+- Any tier that did not run, timed out, aborted as stuck, or hit a missing-runner/hard setup failure reports `Not proved`.
+- **Streaming & timeout:** Execute via async streaming `spawn` (honoring `ports.spawnSync` in sync tests) in detached POSIX process groups, killing the full group (`SIGTERM` then `SIGKILL`) on cleanup. `--timeout MIN` (`1..120` whole minutes) sets a hard per-step limit reporting `Not proved` with a `--timeout MIN` hint.
+- **Idle & loop stuck watcher:** Without `--timeout`, commands emitting new output lines run with zero LLM calls. On idle silence (default 5 min, configurable) or repeated identical normalized lines, invoke a read-only LLM stuck-check on the last ~50 redacted lines.
+- Stuck-check is injectable via `ports.checkStuck`, defaults to an installed read-only agent CLI, and is disabled offline or when `PDD_PROVE_LLM_WATCH=0`. Continue on slow progress; else kill cleanly and report `Not proved` with aborted phase, `completedPhases`, and frozen log tail (same on offline idle cutoff).
+
+### Zero-flag verification mode
+
+```mermaid
+flowchart TD
+  S["Git status and offline merge base"] --> F["Lint, diff spotlight, tamper checks"]
+  F --> P["Matched verify paths and formal verify"]
+  P --> K{"Focused skip allowed?"}
+  K -- "Yes" --> E["Emit receipt and exit"]
+  K -- "No" --> T["Run repo test suite"]
+  T --> E
+```
+
+- Inspect `git status --porcelain` before tests/recipes (`dirty`, `dirtyFiles`, `proofScope`: `"commit"`, `"working-tree"`, or `"unknown"`), failing closed as `Not proved` if `git status` fails; support per-step env isolation via `ports.envForStep({ phase, recipeId, command, baseEnv })`.
+- Resolve local merge base offline (else `Not proved`), then run fast deterministic checks first: `lintRepoProject` (base-trusted), `runDiffSpotlight`, base-trust/tamper/shadow-bin/cleanliness checks, matched base-trusted `verify.paths[]` whose `needs` are satisfied, and `runFormalVerification`.
+- Run repo-wide `verify.test` (or auto-detected runner) last. When `focused: true` (`--focused`) and `unmappedSurfaces` is empty with either matched `verify.paths[]` or zero changed production surfaces, skip repo-wide `verify.test` while still running lint, diff spotlight, shadow/tamper checks, matched `verify.paths[]`, and formal verification.
+- Formal verification prints `Formal: proved_solver_code (...)`, `Formal: bounded (...)`, `Formal: proved_spec_model (not code-bound)`, `Formal: not-applicable`, or `Formal: missing (advisory: ...)`: `Not proved` on disconnected `proved_spec_model` or missing/timed-out runners; `Failed` on failing formal tests or refused code-bound claims.
+- Flag `Not proved` on touched Stories with unbound criteria (`[story-unbound-criteria]`). Record `completedPhases` and emit a `pdd.prove.v1` JSON receipt (`--json`, with `formal`, `proofTiers`, `completedPhases`) or human summary.
+
+### Bug-contrast mode (`--test CMD --expect TEXT`)
+
+```mermaid
+flowchart TD
+  B["Offline base ref"] --> W["Disposable base and head worktrees"]
+  W --> R["Run setup and test with scrubbed env"]
+  R --> E{"Setup error?"}
+  E -- "Yes" --> N["Not proved setup error"]
+  E -- "No" --> X{"Base fails with expect and head green?"}
+  X -- "Yes" --> P["Proved"]
+  X -- "No" --> F["Failed or Not proved"]
+  N --> C["Remove worktrees"]
+  P --> C
+  F --> C
+```
+
+- **Test overlay & offline base:** Overlay colocated tests (`src/**/*.test.*`, `*.spec.*`, `*_test.go`, `test_*.py`, `*_test.py`, `*_test.rs`, `test/**`, `tests/**`, `__tests__/**`, `fixtures/**`) plus `--overlay GLOB`, mirroring deleted test files into base so deleting a failing test never fakes a pass. Resolve `--base REF` offline.
+- **Disposable worktrees:** Mirror modified, deleted, and untracked files into `git worktree add --detach` base/head worktrees, validating every segment against symlink escapes and writing with `O_NOFOLLOW` so the caller checkout stays untouched; always remove both worktrees on exit.
+- **Dependency dir symlinks:** Without `--setup` and when the diff touches no dependency manifests (`package.json`, lockfiles, `pyproject.toml`, `requirements*.txt`, `setup.py`, `setup.cfg`, `Pipfile*`), safely symlink non-symlink root `node_modules`, `.venv`, `venv` into worktrees (skip existing) and unlink before removal.
+- **Credential scrubbing:** Scrub `GH_*`, `GITHUB_*`, `CLAUDE*`, `ANTHROPIC_*`, `OPENAI_*`, `CODEX_*`, `HERDR_*`, `PDD_*`, `AWS_*`, `*_TOKEN`, `*_SECRET`, `*_API_KEY`, `*_PASSWORD` before `--setup` and `--test`.
+- **Setup-error detection:** Scan stderr before stdout (normalizing leading `# `, `E ` once) for `ERR_MODULE_NOT_FOUND`, `Cannot find module`, `ModuleNotFoundError`, `ImportError`, `SyntaxError`, `ENOENT`, `command not found`, exit `126`/`127`, `[build failed]`, `ERROR collecting`, `error[E...]`, and non-timeout signals.
+- Classify any detected setup/environment error on base or head as `Not proved` (`setup-error`), never as a causal proof.
+- **Narrow error-class clearing:** Clear `SyntaxError`, `ImportError`, or `FileNotFoundError` ONLY with zero independent hard failure (never exit `126`/`127`, signals, `129..192`, or spawn error), `--expect` naming that class with detail (never bare class name), and matching on that exact normalized diagnostic line (never a separate banner).
+- Only a non-setup base failure matching `--expect` paired with a green head run yields `Proved`; timeouts and stuck runs resolve to `Not proved` with frozen tail diagnostics and a `--timeout MIN` hint when applicable.
+
+## Operations
+
+Owned modules: `src/core/prove.mjs` and `src/core/verify-paths.mjs`.
+
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `parseVerifyConfig` | `raw`, `{ sourcePath }` | `{ configured, source, test, report, formalCommand, mutationCommand, paths, errors }` | `compileGlobMatcher` | None |
+| `loadVerifyConfig` | `rootOrObject`, `{ gitRef }` | `{ configured, source, test, report, formalCommand, mutationCommand, paths, errors, loadStatus }` | `parseVerifyConfig` | None |
+| `isProductionSurfaceFile` | `filePath` | Boolean | `isTestOwnedPath` | None |
+| `matchVerifyPaths` | `verifyConfig`, `touchedFiles` | `{ matched, changedSurfaces, unmappedSurfaces }` | `isProductionSurfaceFile` | None |
+| `detectHostCapabilities` | `requiredNeeds`, `{ env, capabilities, probe, isTTY }` | `{ available, checked }` | None | None |
+| `matchCapabilities` | `needs`, `capabilityState` | `{ satisfied, missing }` | None | None |
+| `detectRepoTestCommand` | `root`, `{ env, probe }` | Shell command string or `null` | None | None |
+| `summarizeTestOutput` | `stdout`, `stderr`, `setupError`, `timedOut`, `stuckReason` | Concise summary string | None | None |
+| `runProve` | `{ cwd, base, focused, test, expect, overlay, setup, timeoutMinutes, idleTimeoutMs, repeatLoopThreshold, json, capabilities, env }`, `ports` (async) | `{ exitCode, outcome, receipt }` | `lintRepoProject`, `runDiffSpotlight`, `detectShadowBinaries`, `formatShadowBinaryError`, `resolveDefaultBaseRef`, `runFormalVerification`, `loadVerifyConfig`, `matchVerifyPaths`, `detectHostCapabilities`, `matchCapabilities`, `detectRepoTestCommand`, `summarizeTestOutput` | None |
+
+- `loadVerifyConfig` loads `pdd.json` safely from disk (no symlinks) or `git show <gitRef>:pdd.json`; `loadStatus` is `'ok'`, `'absent'` (verified dir, commit, or object lacks `pdd.json`/`verify`), `'invalid'` (bad JSON or schema errors), or `'unreadable'` (unreadable path or unavailable commit).
+- `runProve` writes human text or JSON receipt to `stdout`/`stderr`.

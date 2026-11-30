@@ -1,108 +1,68 @@
 # Approval evidence from a native chat
 
-Own `src/approval-evidence.mjs`. A person can tell a stage agent to approve or
-request changes. This module checks for a user message in that stage's native
-session after the gate question and returns the original text and session ID for
-the caller's journal and status record. It reads files only. The caller owns the
-current gate, decision semantics, persistence and application of the decision.
-This is recording evidence of a user turn, never authority to approve a gate. The
-runner owns explicit
-approval authorization; neither even genuine "I approve" text nor freshness proves
-that the agent displayed the gate or received consent to advance. Preserve this
-reader's public interface and selection rules for recording and changes.
-
-New standalone interface; preserve the worktree/window matching rule from the
-existing session-file matcher. A native session ID is optional. When the caller
-knows it (pdd started the chat with that ID, or Herdr reported it), only that
-session's file can match.
-
-<details>
-<summary>Required function, inputs and outcomes</summary>
-
-Export async module function `readApprovalEvidence({stage, gateAskedAt, decision}, ports = {})`.
-`decision` is `approve` or `changes`. `stage` has `agent` (`codex` or `claude`),
-absolute worktree `root`, finite epoch-millisecond `startedAt` and `endedAt`, and
-an optional native `sessionId`. Optional `ignorePrefixes` is a list of text
-starts; a user message that starts with one of them (after trimming) is not
-evidence. pdd uses it for the change requests it sent itself. A message that
-starts with `[Request interrupted` is never evidence.
-Those bounds inclusively identify when the native session started, not when its
-later approval conversation must end. `gateAskedAt` is finite epoch milliseconds,
-at or after stage start, and at or before the observation time. Stage end must be
-at or after start and at or before observation time.
-
-Ports optionally supply `fs` (Node promises filesystem), `home`, `env`,
-`codexHome`, `claudeConfigDir`, and `now` (a function returning epoch milliseconds).
-Defaults are Node's filesystem, OS home, process environment and `Date.now`.
-Explicit native roots take precedence over the supplied environment, then the
-usual home defaults. Read no other accounts or homes on discovery failure.
-
-Success returns `{ok:true, decision, agent, sessionId, userMessage, userMessageAt}`;
-the text is untrimmed and timestamps are epoch milliseconds. Select the latest
-eligible user message; ties select the later record in the file. Return no file
-contents beyond that message. Failure returns `{ok:false, code, message}` with
-one plain, newline-free diagnostic. Codes are `invalid_request`,
-`session_not_found`, `session_ambiguous`, `session_unreadable`, and
-`user_message_missing`. Never print, throw ordinary filesystem/parse failures,
-write files, launch an agent, or grant a decision itself.
-
-</details>
-
-Do not read a file whose last write is older than the stage start; a person's Codex folder can hold many gigabytes. Exactly one native session must match the exact worktree and stage start window. Files with the same session ID (a resumed session) count as one session. A Codex subagent rollout (`thread_source:subagent`, a `parent_thread_id`, or a `source.subagent` object) is never a candidate: step subagents share the worktree cwd but are not the person's chat.
-Zero matches refuses; multiple files refuse even if only one has a user reply.
-Incomplete discovery must refuse rather than silently discard unreadable files
-and manufacture uniqueness. Missing discovery directories mean no matches.
-Export async module function `findNativeSessions(stage, ports = {})` for chat
-resume and recovery callers: the same stage fields, ports and matching rules
-return the distinct matching sessions as `[{id, startedAt}]` (empty when none
-match). Incomplete discovery throws code `session_unreadable`; it never returns
-an empty list that hides an unreadable file.
-Skip symlink entries and refuse over-depth discovery rather than silently truncate.
-
-<details>
-<summary>Native identity and user-message rules</summary>
-
-Codex discovery recursively reads `rollout-*.jsonl` under
-`(codexHome | env.CODEX_HOME | home/.codex)/sessions`. Its `session_meta`
-record supplies UUID `id`, exact `cwd` and start `timestamp`. Accept user text
-from `response_item` payloads with `type:message, role:user` (string content or
-`input_text`/`text` blocks), and `event_msg` payloads with `type:user_message`
-and string `message`. The outer record's timestamp dates the user turn.
-
-Claude discovery reads only direct `*.jsonl` children under
-`(claudeConfigDir | env.CLAUDE_CONFIG_DIR | home/.claude)/projects/<escaped cwd>`.
-Escape every non-ASCII-alphanumeric cwd character to `-`, as native Claude does.
-Use the first main conversation record carrying UUID `sessionId`, `cwd` and
-`timestamp` as identity/start. Native Claude needs no Codex `session_meta` record.
-Only `type:user` with `message.role:user`, matching session/cwd, and string or
-`text` content counts. Exclude `isMeta`, `isSidechain`, tool-result-only content,
-and `subagents` directories. Claude writes user rows that no person typed:
-when a row has `origin`, only `origin.kind:"human"` counts (not `task-notification`
-or `peer`); skip `isCompactSummary` and `isVisibleInTranscriptOnly` rows; and skip
-text that starts with `<task-notification>`, `<system-reminder>` or `<local-command-`
-(older versions write those without `origin`). A later conflicting identity invalidates the file.
-
-Text blocks join with newlines; blank-only text cannot serve as evidence.
-Timestamps accept finite epoch milliseconds or parseable date strings. The
-message must be strictly after the gate and no later than observation time.
-Assistant, developer, tool and system records cannot serve as user evidence.
-Codex can store generated environment context and AGENTS instructions in user-role
-records. Exclude messages consisting only of `<environment_context>` or
-`<permissions instructions>` wrappers, and messages beginning with the generated
-`# AGENTS.md instructions for ` heading or with `# AGENTS.md instructions` followed by `<INSTRUCTIONS>`. These are not a person's reply; role
-alone does not make these known generated records evidence.
-Recognizing wrapper-only context must take linear time in the message length,
-including repeated opening/closing tags followed by ordinary user text. Preserve
-the same exclusion for concatenated complete wrappers with whitespace between them;
-an incomplete wrapper or a non-wrapper suffix is user text.
-Malformed complete records in a matched file refuse; an unterminated final line
-is an in-progress write and never serves as evidence. A matched file's metadata
-and messages come from the same read snapshot.
-
-</details>
+Reads native Codex or Claude session logs to extract a user's post-gate reply and session ID for a caller's journal and status record. Captures read-only evidence only, without authorizing gates, mutating files, or launching agents.
 
 ## Dependencies
 
-- [Prompting guide](../../skills/pdd/references/prompting.md): authoring and generation.
-- [Public boundary](public-boundary.prompt.md): authoring and verification; use
-  Node built-ins only, with no services or private runtime dependencies.
+- [Public boundary](public-boundary.prompt.md): Node built-ins only; no services or private runtime dependencies.
+- [Prompting guide](../../skills/pdd/references/prompting.md): authoring standard.
+
+## Domain decisions
+
+> [!IMPORTANT]
+> Records evidence of a user turn and never authorizes gate advancement. The caller owns the current gate, decision semantics, persistence, and explicit approval authority; genuine `"I approve"` text and freshness never prove the agent displayed the gate or received consent.
+
+```mermaid
+flowchart TD
+  Req["Validate stage, gate time, decision"] -->|Invalid| Inv["Return invalid request"]
+  Req -->|Valid| Disc["Discover native sessions for worktree"]
+  Disc -->|Unreadable or over-depth| Unread["Refuse session unreadable"]
+  Disc -->|Zero matches| NotFound["Refuse session not found"]
+  Disc -->|Multiple sessions| Ambig["Refuse session ambiguous"]
+  Disc -->|One session| Parse["Parse snapshot and filter user turns"]
+  Parse -->|Malformed record| Unread
+  Parse -->|No eligible turn| Missing["Refuse user message missing"]
+  Parse -->|Found| Ok["Return latest untrimmed turn"]
+```
+
+### Request validation and port precedence
+
+Record origins: `request` holds `{ stage, gateAskedAt, decision, ignorePrefixes? }`; `stage` holds `{ agent, root, startedAt, endedAt, sessionId? }`; optional `ports` holds `{ fs, home, env, codexHome, claudeConfigDir, now }`.
+
+- `request.decision` is `'approve'` or `'changes'`; `stage.agent` is `'codex'` or `'claude'`; `stage.root` is an absolute worktree path.
+- `stage.startedAt`, `stage.endedAt`, and `request.gateAskedAt` are finite epoch ms satisfying `stage.startedAt <= stage.endedAt <= now` and `stage.startedAt <= request.gateAskedAt <= now`.
+- `stage.startedAt` and `stage.endedAt` inclusively bound when the native session started (not when its later approval chat must end).
+- Optional `stage.sessionId` (when `pdd` started the chat with that ID or Herdr reported it) restricts matching to that session's files only.
+- `ports` defaults to Node `fs/promises`, OS home, `process.env`, and `Date.now`. Native root precedence: explicit `ports.codexHome`/`ports.claudeConfigDir` > `ports.env` (`CODEX_HOME`/`CLAUDE_CONFIG_DIR`) > `ports.home` default. Never probe other accounts or homes on failure.
+
+### Session discovery and uniqueness
+
+- Skip files whose last write time precedes `stage.startedAt` (Codex folders can hold gigabytes).
+- Skip symlinks and refuse over-depth discovery (`session_unreadable`) rather than silently truncating.
+- Missing discovery directories mean zero matches; incomplete/unreadable discovery refuses (`session_unreadable`) rather than discarding unreadable files to manufacture uniqueness.
+- Files sharing the same session ID (resumed session) count as one session. Never match Codex subagent rollouts (`thread_source: "subagent"`, `parent_thread_id`, or `source.subagent` object).
+- `readApprovalEvidence` requires one matching session for the exact worktree and start window: zero matches returns `session_not_found`; multiple distinct sessions return `session_ambiguous` even if only one has a user reply.
+- `findNativeSessions` applies the exact same `stage`, `ports`, and matching rules, returning distinct `[{ id, startedAt }]` (empty when none match) and throwing code `session_unreadable` on incomplete discovery.
+- Metadata and messages come from the same read snapshot; malformed complete records refuse (`session_unreadable`); an unterminated final line is an in-progress write and never evidence.
+
+### Native identity and user-message extraction
+
+| Agent | Discovery location | Identity | Eligible user records | Exclusions |
+|---|---|---|---|---|
+| `codex` | Recursive `rollout-*.jsonl` under `<codexRoot>/sessions` (`<home>/.codex`) | `session_meta` UUID `id`, exact `cwd`, start `timestamp` | `response_item` (`type: "message"`, `role: "user"`, string or `input_text`/`text` blocks) and `event_msg` (`type: "user_message"`, string `message`); outer `timestamp` dates turn | Wrapper-only `<environment_context>` or `<permissions instructions>` (including whitespace-separated complete wrappers; incomplete wrapper or non-wrapper suffix counts as user text); text starting with `# AGENTS.md instructions for ` or `# AGENTS.md instructions` + `<INSTRUCTIONS>` |
+| `claude` | Direct `*.jsonl` under `<claudeRoot>/projects/<escaped cwd>` (`<home>/.claude`; every non-ASCII-alphanumeric char in `cwd` escaped to `-`) | First main record with UUID `sessionId`, `cwd`, `timestamp` (no `session_meta`; later conflicting identity invalidates file) | `type: "user"` with `message.role: "user"`, matching session/`cwd`, string or `text` content | `isMeta`, `isSidechain`, tool-result-only, `subagents` dirs, `isCompactSummary`, `isVisibleInTranscriptOnly`; if `origin` exists, anything except `origin.kind: "human"` (`task-notification`, `peer`); text starting with `<task-notification>`, `<system-reminder>`, or `<local-command-` |
+
+- Join text blocks with newlines; blank-only text is not evidence. Wrapper-only detection runs in linear time in message length (even with repeated tags before user text).
+- Ignore messages starting (after stripping leading whitespace) with `[Request interrupted` or any prefix in optional `request.ignorePrefixes` (used by `pdd` for self-sent change requests).
+- Accept finite epoch ms or parseable date strings; message timestamp must be strictly after `request.gateAskedAt` and at or before `ports.now()`. Exclude assistant, developer, tool, and system records.
+- Pick the latest eligible user turn (ties pick the later file record); return `userMessage` untrimmed and return no other file contents.
+- `readApprovalEvidence` never prints, writes files, launches agents, grants a decision, or throws ordinary fs/parse errors; failures return `{ ok: false, code, message }` with one plain, newline-free diagnostic.
+
+## Operations
+
+Module: `src/approval-evidence.mjs`.
+
+| Operation | Input | Output | Calls | Error codes |
+|---|---|---|---|---|
+| `readApprovalEvidence` | `{ stage, gateAskedAt, decision, ignorePrefixes? }`, optional `ports` | `Promise<{ ok: true, decision, agent, sessionId, userMessage, userMessageAt } \| { ok: false, code, message }>` | None | `invalid_request`, `session_not_found`, `session_ambiguous`, `session_unreadable`, `user_message_missing` |
+| `findNativeSessions` | `stage`, optional `ports` | `Promise<Array<{ id: string, startedAt: number }>>` | None | `session_unreadable` |
