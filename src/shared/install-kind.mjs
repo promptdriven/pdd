@@ -250,14 +250,16 @@ const GIT_TRANSPORT_PREFIXES = [
   'git://',
   'ssh://',
 ];
-const HOSTNAME_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])$/;
-const DOTTED_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+const ASCII_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+const ASCII_DIGITS_RE = /^[0-9]+$/;
+const IPV4_OCTET_RE = /^(?:0|[1-9][0-9]{0,2})$/;
+const IPV6_CHARS_RE = /^[0-9A-Fa-f:.]+$/;
 const NPM_PKG_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 function hasForbiddenSpecChar(text) {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) return true;
     if (';|&`$\'"\\()'.includes(text[i])) return true;
   }
   return /\s/.test(text);
@@ -265,6 +267,63 @@ function hasForbiddenSpecChar(text) {
 
 function hasCleanSegments(segments) {
   return segments.length > 0 && segments.every(seg => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function isValidDomainOrIpv4(host) {
+  if (!host || !ASCII_HOSTNAME_RE.test(host)) return false;
+  const labels = host.split('.');
+  if (ASCII_DIGITS_RE.test(labels[labels.length - 1])) {
+    return labels.length === 4 && labels.every(part => IPV4_OCTET_RE.test(part) && Number(part) <= 255);
+  }
+  return true;
+}
+
+function isValidIpv6(ipv6) {
+  if (!ipv6 || !IPV6_CHARS_RE.test(ipv6)) return false;
+  try {
+    new URL(`http://[${ipv6}]/`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidPortStr(portStr) {
+  if (!portStr) return true;
+  if (!ASCII_DIGITS_RE.test(portStr)) return false;
+  const trimmed = portStr.replace(/^0+/, '') || '0';
+  return trimmed.length <= 5 && Number(trimmed) <= 65535;
+}
+
+function parseUrlHost(authority) {
+  if (!authority) return null;
+  const atIdx = authority.indexOf('@');
+  let hostport = authority;
+  if (atIdx !== -1) {
+    if (authority.indexOf('@', atIdx + 1) !== -1) return null;
+    const userinfo = authority.slice(0, atIdx);
+    if (userinfo.includes('[') || userinfo.includes(']')) return null;
+    hostport = authority.slice(atIdx + 1);
+  }
+  if (!hostport) return null;
+  if (hostport.startsWith('[')) {
+    const closeIdx = hostport.indexOf(']');
+    if (closeIdx === -1) return null;
+    const ipv6 = hostport.slice(1, closeIdx);
+    if (!isValidIpv6(ipv6)) return null;
+    const portPart = hostport.slice(closeIdx + 1);
+    if (portPart && (!portPart.startsWith(':') || !isValidPortStr(portPart.slice(1)))) return null;
+    return `[${ipv6}]`;
+  }
+  if (hostport.includes('[') || hostport.includes(']')) return null;
+  const colonIdx = hostport.indexOf(':');
+  let host = hostport;
+  if (colonIdx !== -1) {
+    if (hostport.indexOf(':', colonIdx + 1) !== -1) return null;
+    host = hostport.slice(0, colonIdx);
+    if (!isValidPortStr(hostport.slice(colonIdx + 1))) return null;
+  }
+  return isValidDomainOrIpv4(host) ? host : null;
 }
 
 function isDirectGitInstallSpec(spec) {
@@ -314,23 +373,29 @@ function isDirectGitInstallSpec(spec) {
     const rest = base.slice(prefix.length);
     if (!rest || rest.includes('?')) return false;
     if (prefix === 'git+file://') {
+      if (ARCHIVE_EXT_RE.test(rest)) return false;
       const trimmed = rest.replace(/^\/+/, '').replace(/\/+$/, '');
       if (!trimmed) return false;
       return hasCleanSegments(trimmed.split('/'));
     }
     if (prefix === 'git+ssh://' || prefix === 'ssh://') {
       const firstSlash = rest.indexOf('/');
-      const atInAuth = rest.indexOf('@');
-      const hostStart = atInAuth !== -1 && (firstSlash === -1 || atInAuth < firstSlash) ? atInAuth + 1 : 0;
-      const hostAndPath = rest.slice(hostStart);
+      const head = firstSlash === -1 ? rest : rest.slice(0, firstSlash);
+      const atInAuth = head.indexOf('@');
+      if (atInAuth !== -1) {
+        if (head.indexOf('@', atInAuth + 1) !== -1) return false;
+        const userinfo = head.slice(0, atInAuth);
+        if (userinfo.includes('[') || userinfo.includes(']')) return false;
+      }
+      const hostAndPath = atInAuth !== -1 ? rest.slice(atInAuth + 1) : rest;
       if (!hostAndPath.startsWith('[')) {
         const colonInHost = hostAndPath.indexOf(':');
         const slashInHost = hostAndPath.indexOf('/');
         if (colonInHost > 0 && (slashInHost === -1 || colonInHost < slashInHost)) {
           const host = hostAndPath.slice(0, colonInHost);
           const afterColon = hostAndPath.slice(colonInHost + 1);
-          if (!/^\d+(?:\/|$)/.test(afterColon)) {
-            if (!HOSTNAME_RE.test(host) || !afterColon || afterColon.startsWith(':') || afterColon.startsWith('//')) {
+          if (!/^[0-9]+(?:\/|$)/.test(afterColon)) {
+            if (!isValidDomainOrIpv4(host) || !afterColon || afterColon.includes(':') || afterColon.startsWith('//')) {
               return false;
             }
             if (ARCHIVE_EXT_RE.test(afterColon)) return false;
@@ -340,42 +405,31 @@ function isDirectGitInstallSpec(spec) {
         }
       }
     }
-    try {
-      const parsed = new URL(base);
-      if (!parsed.hostname || !HOSTNAME_RE.test(parsed.hostname)) return false;
-      const pathStart = base.indexOf('/', prefix.length);
-      if (pathStart === -1) return false;
-      const rawPath = base.slice(pathStart).replace(/\/+$/, '');
-      if (!rawPath || rawPath === '/') return false;
-      return hasCleanSegments(rawPath.slice(1).split('/'));
-    } catch {
-      return false;
-    }
+    const pathStart = rest.indexOf('/');
+    if (pathStart === -1) return false;
+    if (!parseUrlHost(rest.slice(0, pathStart))) return false;
+    const rawPath = rest.slice(pathStart).replace(/\/+$/, '');
+    if (!rawPath || rawPath === '/' || ARCHIVE_EXT_RE.test(rawPath)) return false;
+    return hasCleanSegments(rawPath.slice(1).split('/'));
   }
 
   // 3. HTTP / HTTPS URLs: any host ending in <name>.git, or known hosted Git repo URLs.
   if (baseLower.startsWith('https://') || baseLower.startsWith('http://')) {
     if (base.includes('?')) return false;
-    let parsed;
-    try {
-      parsed = new URL(base);
-    } catch {
-      return false;
-    }
-    if (!parsed.hostname || !HOSTNAME_RE.test(parsed.hostname)) return false;
     const schemeEnd = base.indexOf('://') + 3;
     const pathStart = base.indexOf('/', schemeEnd);
     if (pathStart === -1) return false;
+    const parsedHost = parseUrlHost(base.slice(schemeEnd, pathStart));
+    if (!parsedHost) return false;
     const rawPath = base.slice(pathStart).replace(/\/+$/, '');
-    if (!rawPath || rawPath === '/') return false;
-    if (ARCHIVE_EXT_RE.test(rawPath)) return false;
+    if (!rawPath || rawPath === '/' || ARCHIVE_EXT_RE.test(rawPath)) return false;
     const segments = rawPath.slice(1).split('/');
     if (!hasCleanSegments(segments)) return false;
 
     const last = segments[segments.length - 1];
     if (last.toLowerCase().endsWith('.git') && last.length > 4) return true;
 
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = parsedHost.toLowerCase().replace(/^www\./, '');
     if (host === 'github.com') {
       return segments.length === 2 || (segments.length >= 4 && segments[2] === 'tree');
     }
@@ -403,8 +457,8 @@ function isDirectGitInstallSpec(spec) {
     const scp = /^([A-Za-z0-9._-]+)@([^/:@#]+):(.+)$/.exec(base);
     if (scp) {
       const [, , host, scpPath] = scp;
-      if (!DOTTED_HOST_RE.test(host)) return false;
-      if (!scpPath || scpPath.startsWith(':') || scpPath.startsWith('//') || /^\d+$/.test(scpPath) || scpPath.includes('?')) {
+      if (!host.includes('.') || !isValidDomainOrIpv4(host)) return false;
+      if (!scpPath || scpPath.startsWith(':') || scpPath.startsWith('//') || ASCII_DIGITS_RE.test(scpPath) || scpPath.includes('?')) {
         return false;
       }
       if (ARCHIVE_EXT_RE.test(scpPath)) return false;

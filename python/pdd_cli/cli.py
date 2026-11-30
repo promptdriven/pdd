@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,6 @@ import subprocess
 import sys
 import sysconfig
 from typing import Mapping, Sequence
-from urllib.parse import urlsplit
 import uuid
 
 from . import __version__
@@ -37,15 +37,15 @@ _GIT_TRANSPORT_PREFIXES = (
     "git://",
     "ssh://",
 )
-_HOSTNAME_RE = re.compile(
-    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[?[0-9A-Fa-f:.]+\]?)$"
+_ASCII_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
 )
-_DOTTED_HOST_RE = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
-)
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_IPV4_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+_IPV6_CHARS_RE = re.compile(r"^[0-9A-Fa-f:.]+$")
 _NPM_PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:/|$)")
-_PORT_PREFIX_RE = re.compile(r"^\d+(?:/|$)")
+_PORT_PREFIX_RE = re.compile(r"^[0-9]+(?:/|$)")
 _SCP_RE = re.compile(r"^([A-Za-z0-9._-]+)@([^/:@#]+):(.+)$")
 _SHORTHAND_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SHORTHAND_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -55,7 +55,7 @@ _FORBIDDEN_SPEC_CHARS = frozenset(";|&`$'\"\\()")
 def _has_forbidden_spec_char(text: str) -> bool:
     for ch in text:
         code = ord(ch)
-        if code <= 0x20 or (0x7F <= code <= 0x9F) or ch.isspace() or ch in _FORBIDDEN_SPEC_CHARS:
+        if code <= 0x20 or (0x7F <= code <= 0x9F) or code == 0xFEFF or ch.isspace() or ch in _FORBIDDEN_SPEC_CHARS:
             return True
     return False
 
@@ -64,8 +64,70 @@ def _has_clean_segments(segments: list[str]) -> bool:
     return bool(segments) and all(seg and seg not in (".", "..") for seg in segments)
 
 
-def _is_valid_hostname(host: str | None) -> bool:
-    return bool(host) and bool(_HOSTNAME_RE.match(host))
+def _is_valid_domain_or_ipv4(host: str | None) -> bool:
+    if not host or not _ASCII_HOSTNAME_RE.match(host):
+        return False
+    labels = host.split(".")
+    if _ASCII_DIGITS_RE.match(labels[-1]):
+        return len(labels) == 4 and all(_IPV4_OCTET_RE.match(part) and int(part) <= 255 for part in labels)
+    return True
+
+
+def _is_valid_ipv6(ipv6: str) -> bool:
+    if not ipv6 or not _IPV6_CHARS_RE.match(ipv6):
+        return False
+    try:
+        ipaddress.IPv6Address(ipv6)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_port_str(port_str: str) -> bool:
+    if not port_str:
+        return True
+    if not _ASCII_DIGITS_RE.match(port_str):
+        return False
+    trimmed = port_str.lstrip("0") or "0"
+    return len(trimmed) <= 5 and int(trimmed) <= 65535
+
+
+def _parse_url_host(authority: str) -> str | None:
+    if not authority:
+        return None
+    at_idx = authority.find("@")
+    hostport = authority
+    if at_idx != -1:
+        if authority.find("@", at_idx + 1) != -1:
+            return None
+        userinfo = authority[:at_idx]
+        if "[" in userinfo or "]" in userinfo:
+            return None
+        hostport = authority[at_idx + 1 :]
+    if not hostport:
+        return None
+    if hostport.startswith("["):
+        close_idx = hostport.find("]")
+        if close_idx == -1:
+            return None
+        ipv6 = hostport[1:close_idx]
+        if not _is_valid_ipv6(ipv6):
+            return None
+        port_part = hostport[close_idx + 1 :]
+        if port_part and (not port_part.startswith(":") or not _is_valid_port_str(port_part[1:])):
+            return None
+        return f"[{ipv6}]"
+    if "[" in hostport or "]" in hostport:
+        return None
+    colon_idx = hostport.find(":")
+    host = hostport
+    if colon_idx != -1:
+        if hostport.find(":", colon_idx + 1) != -1:
+            return None
+        host = hostport[:colon_idx]
+        if not _is_valid_port_str(hostport[colon_idx + 1 :]):
+            return None
+    return host if _is_valid_domain_or_ipv4(host) else None
 
 
 def _is_direct_git_install_spec(spec: str) -> bool:
@@ -114,13 +176,21 @@ def _is_direct_git_install_spec(spec: str) -> bool:
         if not rest or "?" in rest:
             return False
         if prefix == "git+file://":
+            if _ARCHIVE_EXT_RE.search(rest):
+                return False
             trimmed = rest.lstrip("/").rstrip("/")
             return bool(trimmed) and _has_clean_segments(trimmed.split("/"))
         if prefix in ("git+ssh://", "ssh://"):
             first_slash = rest.find("/")
-            at_in_auth = rest.find("@")
-            host_start = at_in_auth + 1 if (at_in_auth != -1 and (first_slash == -1 or at_in_auth < first_slash)) else 0
-            host_and_path = rest[host_start:]
+            head = rest if first_slash == -1 else rest[:first_slash]
+            at_in_auth = head.find("@")
+            if at_in_auth != -1:
+                if head.find("@", at_in_auth + 1) != -1:
+                    return False
+                userinfo = head[:at_in_auth]
+                if "[" in userinfo or "]" in userinfo:
+                    return False
+            host_and_path = rest[at_in_auth + 1 :] if at_in_auth != -1 else rest
             if not host_and_path.startswith("["):
                 colon_in_host = host_and_path.find(":")
                 slash_in_host = host_and_path.find("/")
@@ -128,24 +198,19 @@ def _is_direct_git_install_spec(spec: str) -> bool:
                     host = host_and_path[:colon_in_host]
                     after_colon = host_and_path[colon_in_host + 1 :]
                     if not _PORT_PREFIX_RE.match(after_colon):
-                        if not _is_valid_hostname(host) or not after_colon or after_colon.startswith((":", "//")):
+                        if not _is_valid_domain_or_ipv4(host) or not after_colon or ":" in after_colon or after_colon.startswith("//"):
                             return False
                         if _ARCHIVE_EXT_RE.search(after_colon):
                             return False
                         trimmed = after_colon.lstrip("/").rstrip("/")
                         return bool(trimmed) and _has_clean_segments(trimmed.split("/"))
-        try:
-            parsed = urlsplit(base)
-            _ = parsed.port
-        except ValueError:
-            return False
-        if not _is_valid_hostname(parsed.hostname):
-            return False
-        path_start = base.find("/", len(prefix))
+        path_start = rest.find("/")
         if path_start == -1:
             return False
-        raw_path = base[path_start:].rstrip("/")
-        if not raw_path or raw_path == "/":
+        if not _parse_url_host(rest[:path_start]):
+            return False
+        raw_path = rest[path_start:].rstrip("/")
+        if not raw_path or raw_path == "/" or _ARCHIVE_EXT_RE.search(raw_path):
             return False
         return _has_clean_segments(raw_path[1:].split("/"))
 
@@ -153,21 +218,15 @@ def _is_direct_git_install_spec(spec: str) -> bool:
     if base_lower.startswith(("https://", "http://")):
         if "?" in base:
             return False
-        try:
-            parsed = urlsplit(base)
-            _ = parsed.port
-        except ValueError:
-            return False
-        if not _is_valid_hostname(parsed.hostname):
-            return False
         scheme_end = base.find("://") + 3
         path_start = base.find("/", scheme_end)
         if path_start == -1:
             return False
-        raw_path = base[path_start:].rstrip("/")
-        if not raw_path or raw_path == "/":
+        parsed_host = _parse_url_host(base[scheme_end:path_start])
+        if not parsed_host:
             return False
-        if _ARCHIVE_EXT_RE.search(raw_path):
+        raw_path = base[path_start:].rstrip("/")
+        if not raw_path or raw_path == "/" or _ARCHIVE_EXT_RE.search(raw_path):
             return False
         segments = raw_path[1:].split("/")
         if not _has_clean_segments(segments):
@@ -177,7 +236,7 @@ def _is_direct_git_install_spec(spec: str) -> bool:
         if last.lower().endswith(".git") and len(last) > 4:
             return True
 
-        host = (parsed.hostname or "").lower()
+        host = parsed_host.lower()
         if host.startswith("www."):
             host = host[4:]
         if host == "github.com":
@@ -200,9 +259,9 @@ def _is_direct_git_install_spec(spec: str) -> bool:
         match = _SCP_RE.match(base)
         if match:
             _, host, scp_path = match.groups()
-            if not _DOTTED_HOST_RE.match(host):
+            if "." not in host or not _is_valid_domain_or_ipv4(host):
                 return False
-            if not scp_path or scp_path.startswith((":", "//")) or scp_path.isdigit() or "?" in scp_path:
+            if not scp_path or scp_path.startswith((":", "//")) or _ASCII_DIGITS_RE.match(scp_path) or "?" in scp_path:
                 return False
             if _ARCHIVE_EXT_RE.search(scp_path):
                 return False
