@@ -38,28 +38,27 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
   assert.ok(baseline.includes('  pdd <PROMPT.md|STORY|.>'), 'Core workflow leads with direct prompt execution');
   assert.doesNotMatch(baseline, /\b(?:sim|simulate|simulator)\b/i, 'root help has zero sim/simulate/Simulator wording');
 
-  // Human-first group ordering: Core PDD workflow before Product & graph, Autopilot, Cloud accounts, Metrics
+  // Human-first group ordering: Core PDD workflow before Product & graph, Autopilot, Cloud accounts, Shell & help
   const coreIdx = baseline.indexOf('Core PDD workflow:');
   const productIdx = baseline.indexOf('Product & graph (pdd product --help):');
   const autopilotIdx = baseline.indexOf('Autopilot (pdd autopilot --help):');
   const accountsIdx = baseline.indexOf('Cloud accounts (pdd accounts --help):');
-  const metricsIdx = baseline.indexOf('Metrics, shell & help:');
+  const shellIdx = baseline.indexOf('Shell & help:');
   assert.ok(coreIdx > 0 && coreIdx < productIdx, 'Core PDD workflow comes before Product & graph');
   assert.ok(productIdx < autopilotIdx, 'Product & graph comes before Autopilot');
   assert.ok(autopilotIdx < accountsIdx, 'Autopilot comes before Cloud accounts');
-  assert.ok(accountsIdx < metricsIdx, 'Cloud accounts comes before Metrics, shell & help');
+  assert.ok(accountsIdx < shellIdx, 'Cloud accounts comes before Shell & help');
 
-  // Core commands come right at the top, not buried behind metrics/internals
-  assert.ok(baseline.indexOf('  1. pdd setup') < baseline.indexOf('  pdd metrics'));
+  // Core commands come right at the top, not buried behind shell/help
+  assert.ok(baseline.indexOf('  1. pdd setup') < baseline.indexOf('  pdd completion bash|zsh'));
   const statusIdx = baseline.indexOf('  pdd status [--changed]', coreIdx);
   assert.ok(statusIdx > coreIdx && statusIdx < productIdx);
-  assert.ok(baseline.indexOf('  pdd autopilot status|logs') > autopilotIdx);
+  assert.ok(baseline.indexOf('  pdd autopilot status') > autopilotIdx);
   assert.ok(baseline.includes('  pdd --version, pdd -V, pdd -VV Show CLI version & interpreter build.'));
 
-  // No removed approve command, duplicate approval heredoc blocks or stale removed-engine migration note on root help
+  // No removed approve command or duplicate approval heredoc blocks on root help
   assert.doesNotMatch(baseline, /\bapprove\b/i);
   assert.doesNotMatch(baseline, /<<'PDD_SAID'/);
-  assert.doesNotMatch(baseline, /removed full engine/i);
 
   // Every single line of root `pdd --help` (including heading, groups, learnLines, and closingLines) fits in <= 80 columns
   for (const line of allLines) {
@@ -79,7 +78,7 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
 });
 
 test('3496: focused family and command help exposes complete options, defaults, and constraints within 80 columns', async () => {
-  const families = ['test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot', 'metrics'];
+  const families = ['test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot'];
   for (const family of families) {
     const res = await runHelp([family, '--help']);
     assert.equal(res.exit, 0, `${family} --help`);
@@ -99,17 +98,12 @@ test('3496: focused family and command help exposes complete options, defaults, 
     }
   }
 
-  // Autopilot start focused help keeps complete options and removes stale full-engine migration sentence
+  // Autopilot start focused help exposes clean options
   const startHelp = renderHelp(['autopilot', 'start']);
-  assert.match(startHelp, /--mode auto\|observe\|off/);
-  assert.match(startHelp, /--share PERCENT/);
-  assert.doesNotMatch(startHelp, /removed full engine/i);
-
-  // Autopilot logs focused help documents both positional ISSUE and --issue N forms
-  const logsHelp = renderHelp(['autopilot', 'logs']);
-  assert.match(logsHelp, /pdd autopilot logs \[ISSUE\] \[--follow\|-f\] \[--lines N\] \[--json\]/);
-  assert.match(logsHelp, /pdd autopilot logs --issue N \[--follow\|-f\] \[--lines N\] \[--json\]/);
-  assert.match(logsHelp, /observe mode/);
+  assert.match(startHelp, /--mode observe\|auto/);
+  assert.match(startHelp, /--provider NAME/);
+  assert.match(startHelp, /--once/);
+  assert.doesNotMatch(startHelp, /--engine/);
 
   // Every top-level command family in PUBLIC_COMMAND_ROUTES is discoverable from root --help
   const rootText = renderHelp([], '/opt/pdd');

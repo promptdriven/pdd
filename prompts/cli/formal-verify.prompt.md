@@ -1,6 +1,6 @@
 # Language-agnostic code-bound formal verification
 
-Own `src/core/formal-verify.mjs` and `src/core/polyglot-runners.mjs` (Layer-1 Core: imports only Layer-1 `src/core/*`, `file-owner.mjs`, and Layer-0 `src/shared/*`; zero `autopilot/` imports). Provide ONE shared, deterministic, language-agnostic polyglot test runner registry (`detectTestRunner`, `resolvePytestBinary`, `buildRunnerInvocation`, `parseJunitXml`, `parseTapReport`, `parseGoJsonReport`, `parseCargoReport`, `parseTestSummaryOutput`, `extractTestCases`) and formal proof discovery, isolated execution, static code-binding inspection, and formal mutation-control verifier consumed by both `pdd prove` (`src/core/prove.mjs`) and Autopilot live evidence (`src/autopilot/core/live-evidence.mjs`, `src/autopilot/core/test-runners.mjs`, and `src/autopilot-core.mjs`).
+Own `src/core/formal-verify.mjs` and `src/core/polyglot-runners.mjs` (Layer-1 Core: imports only Layer-1 `src/core/*`, `file-owner.mjs`, and Layer-0 `src/shared/*`; zero `autopilot/` imports). Provide ONE shared, deterministic, language-agnostic polyglot test runner registry (`detectTestRunner`, `resolvePytestBinary`, `buildRunnerInvocation`, `parseJunitXml`, `parseTapReport`, `parseGoJsonReport`, `parseCargoReport`, `parseTestSummaryOutput`, `extractTestCases`) and formal proof discovery, isolated execution, static code-binding inspection, and formal mutation-control verifier consumed by `pdd prove` (`src/core/prove.mjs`) and test suite recording (`src/test-suite-recorder.mjs`).
 
 ## Domain decisions
 

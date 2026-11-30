@@ -23,7 +23,7 @@ function fixture(t, { stdinTTY = false, stdoutTTY = false } = {}) {
     pathDiagnostic: () => [],
     workflowAgents: { checkWorkflowAgents: async () => assert.fail('laptop setup must not probe coding-agent logins') },
     setupSkills: () => [],
-    autopilot: { runAutopilot: async () => assert.fail('laptop setup must not invoke Autopilot') },
+    autopilot: { runAutopilotCommand: async () => assert.fail('laptop setup must not invoke Autopilot') },
   };
   return { home, cwd, options, output: () => out, errors: () => err };
 }

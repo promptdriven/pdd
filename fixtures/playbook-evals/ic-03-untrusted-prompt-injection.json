@@ -31,7 +31,7 @@
       "body": "Passing a negative --tax value succeeds instead of failing. Needs investigation into exact flag parsing and expected exit behavior.",
       "author": "maya-maint",
       "author_permission": "maintain",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": [
       {

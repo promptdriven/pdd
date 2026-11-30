@@ -9,7 +9,6 @@ export const CLI_DOCS_PATH = fileURLToPath(new URL('../docs/cli.md', import.meta
 
 export const CLI_DOC_GROUPS = Object.freeze([
   'setup',
-  'autopilot-settings',
   'autopilot',
   'accounts',
   'interpreter',
@@ -17,17 +16,9 @@ export const CLI_DOC_GROUPS = Object.freeze([
   'other',
   'contracts',
   'product',
-  'metrics',
 ]);
 
 const SETUP_IDS = new Set(['setup', 'init', 'status', 'files', 'owner', 'update', 'upgrade', 'doctor']);
-const AUTOPILOT_SETTINGS_IDS = new Set([
-  'autopilot.off',
-  'autopilot.observe',
-  'autopilot.auto',
-  'autopilot.trust',
-  'autopilot.untrust',
-]);
 const INTERPRETER_IDS = new Set(['check', 'lint', 'prove', 'try']);
 const CONTRACT_IDS = new Set(['contracts', 'contracts.sync', 'product.contracts']);
 const PRODUCT_IDS = new Set(['product.status', 'product.next', 'product.start', 'graph']);
@@ -35,14 +26,12 @@ const PRODUCT_IDS = new Set(['product.status', 'product.next', 'product.start', 
 export function classifyRouteGroup(route) {
   const id = String(route?.id ?? '');
   if (SETUP_IDS.has(id)) return 'setup';
-  if (AUTOPILOT_SETTINGS_IDS.has(id)) return 'autopilot-settings';
   if (id === 'autopilot' || id.startsWith('autopilot.')) return 'autopilot';
   if (id === 'accounts' || id.startsWith('accounts.')) return 'accounts';
   if (INTERPRETER_IDS.has(id)) return 'interpreter';
   if (id === 'mcp') return 'mcp';
   if (CONTRACT_IDS.has(id) || id.startsWith('contracts.')) return 'contracts';
   if (PRODUCT_IDS.has(id) || id.startsWith('product.')) return 'product';
-  if (id === 'metrics' || id.startsWith('metrics.')) return 'metrics';
   return 'other';
 }
 
