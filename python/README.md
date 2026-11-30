@@ -1,96 +1,83 @@
-# pdd-cli
+<p align="center">
+  <a href="https://promptdriven.ai">
+    <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-banner-light.png" alt="Prompt Driven: The Last Programming Language" width="890">
+  </a>
+</p>
 
-**Write plain-Markdown prompts as source. Test and run them like real apps before coding. Prove every change with your coding agent.**
+<p align="center">
+  <strong>Try your features before code exists.</strong><br>
+  <code>pdd-cli</code> installs PDD: Prompt-Driven Development for your coding agent.<br>
+  Works with Claude Code, Codex, and Antigravity.
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/pdd-cli?color=blue&label=PyPI)](https://pypi.org/project/pdd-cli/)
-[![Python](https://img.shields.io/pypi/pyversions/pdd-cli)](https://pypi.org/project/pdd-cli/)
-[![License: MIT](https://img.shields.io/pypi/l/pdd-cli)](https://github.com/promptdriven/pdd/blob/main/LICENSE)
+<p align="center">
+  <a href="https://pypi.org/project/pdd-cli/"><img src="https://img.shields.io/pypi/v/pdd-cli?style=flat-square&label=pypi&labelColor=0A0A23&color=0891B2" alt="PyPI version"></a>
+  <a href="https://www.npmjs.com/package/@promptdriven/pdd"><img src="https://img.shields.io/npm/v/%40promptdriven%2Fpdd?style=flat-square&label=npm&labelColor=0A0A23&color=0891B2" alt="npm version"></a>
+  <a href="https://github.com/promptdriven/pdd/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/promptdriven/pdd/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0A0A23" alt="CI status"></a>
+  <a href="https://github.com/promptdriven/pdd/blob/main/LICENSE"><img src="https://img.shields.io/github/license/promptdriven/pdd?style=flat-square&label=license&labelColor=0A0A23&color=0891B2" alt="MIT license"></a>
+  <a href="https://discord.gg/Yp4RTh8bG7"><img src="https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white&labelColor=0A0A23" alt="Discord"></a>
+</p>
 
-[**Website**](https://promptdriven.ai) | [**Docs**](https://github.com/promptdriven/pdd/tree/main/docs) | [**CLI Reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) | [**GitHub**](https://github.com/promptdriven/pdd) | [**Releases**](https://github.com/promptdriven/pdd/releases)
+## Why Prompt-Driven Development
 
-**`pdd-cli`** is the Python package for [**Prompt Driven Development (PDD)**](https://promptdriven.ai) (also published on npm as [`@promptdriven/pdd`](https://www.npmjs.com/package/@promptdriven/pdd)).
+<p align="center">
+  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-why-light.gif" alt="Animated timeline: ship 4 times faster with about 80 percent less AI spend" width="890">
+</p>
 
-## Why PDD?
+<p align="center"><sub>Model of one task with five prompt mistakes. Not a benchmark — your numbers will differ.</sub></p>
 
-Coding agents move fast, but they often guess requirements and write code before anyone agrees on behavior. With PDD, plain-Markdown prompts and user Stories are your source of truth:
+- **Catch mistakes before coding:** Preview your app, CLI, or API directly from your prompts.
+- **Skip hours of rework:** Fix a wrong idea in minutes instead of looping through full code-and-review rounds.
+- **Prove the real code:** Prompts stay the source of truth, and automated checks verify your implementation matches.
 
-```text
-Write Prompt & Story -> Lint & Test -> Run Prompt Live -> Approve -> Build & Prove
-```
+## How it works
 
-1. **Prompts are your source code:** Describe module rules and user Stories in plain English before generating code.
-2. **Test before writing code:** Catch missing requirements and edge cases in Markdown with offline `pdd lint` and hosted `pdd test`.
-3. **Run prompts like real apps:** Launch live UIs, CLIs, and HTTP APIs directly from a prompt (`pdd prompts/app.prompt.md`) to try the behavior early.
-4. **Prove every real user path:** Run `pdd prove` to verify lint, native tests, and end-to-end checks before opening a PR — or automate issue-to-PR delivery with `pdd autopilot`.
-5. **Works with the agents you already use:** Run `pdd setup` once to connect **Claude Code**, **Codex**, **Gemini CLI**, and **Antigravity**.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" alt="Step 1: ask your agent. Step 2: try a working preview before coding. Step 3: ship verified code." width="890">
+</p>
 
-## 1. Install
+- **You talk, your agent runs PDD:** No new CLI workflow to memorize.
+- **Try before you commit to code:** Click through the preview and adjust the spec until it feels right.
+- **Ship one verified pull request:** Approve the spec, and your agent builds, runs tests, and opens one PR.
 
-```sh
-pip install pdd-cli
-```
+## Quick start
 
-> **Note:** Install `pdd-cli`, not `pdd` (which is an unrelated package on PyPI).
+1. **Paste this into Codex or Claude Code to install and set up:**
 
-You can also install with `uv tool install pdd-cli`, `pipx install pdd-cli`, or `npm install -g @promptdriven/pdd`.
+   ```text
+   Install pdd-cli (`uv tool install pdd-cli`), run `pdd setup --yes`, and run `pdd init` in this repository.
+   ```
 
-**Requirements:**
+   Or run in your terminal:
 
-- [Node.js](https://nodejs.org) `>=22.16.0` (`>=22.20.0` for `pdd autopilot`) and [Git](https://git-scm.com). Tested on macOS and Linux.
-- Local commands (`pdd setup`, `pdd init`, `pdd status`, `pdd lint`, `pdd prove`, `pdd doctor`) and the `/pdd` skill run 100% offline.
-- Hosted Prompt Interpreter commands (`pdd test`, `pdd lint --remote`, direct `pdd <PROMPT.md|STORY|.>`) use your GitHub login (`gh auth login` via [GitHub CLI](https://cli.github.com)) after signing up at [promptdriven.ai/login](https://promptdriven.ai/login).
+   ```sh
+   uv tool install pdd-cli && pdd setup && pdd init
+   ```
 
-## 2. Quick Start
+2. **Open a new chat in your repository and build in prompt space:**
 
-```sh
-pdd setup          # Install the /pdd skill globally and connect agent MCP tools
-cd your-repo
-pdd init           # Connect your repository to PDD
-```
+   ```text
+   /pdd Build a paper-trading portfolio app with a stock watchlist, buy and sell orders, and profit/loss tracking
+   ```
 
-Open **Claude Code** (`/pdd`), **Codex** (`$pdd`), **Gemini CLI**, or **Antigravity** in your repository and ask for a feature, bug fix, product plan, or small change:
+   In Codex, type `$pdd` instead of `/pdd` (or tell your agent: *"build this in prompt space using the PDD CLI"*).
 
-```text
-/pdd Add a CSV export button to the orders page.
-```
+<sub><code>pipx install pdd-cli</code> and <code>pip install pdd-cli</code> work too. Upgrade with <code>uv tool upgrade pdd-cli &amp;&amp; pdd setup</code> or <code>pip install -U pdd-cli &amp;&amp; pdd setup</code>. Requires <a href="https://nodejs.org">Node.js</a> 22.16+ on your <code>PATH</code> and Git. Install <code>pdd-cli</code>: plain <code>pdd</code> on PyPI is a different project.</sub>
 
-Try your prompts directly before your agent writes code:
+## Access
 
-```sh
-pdd lint                         # Fast offline check (0 AI calls)
-pdd test                         # Run Story tests on the PDD interpreter
-pdd prompts/app.prompt.md        # Run a prompt as a live UI, CLI, or API
-pdd prove                        # Verify lint, repo tests, and real user paths
-```
+- **Local workflow needs no account:** Setup, the `/pdd` skill, offline lint, and real-code verification run free on your machine.
+- **Hosted Prompt Interpreter (Step 2):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the GitHub account your [GitHub CLI](https://cli.github.com) uses (`gh auth login`) to check access or join the waitlist.
+- **Fast activation:** Approved accounts connect within 1 minute.
 
-## 3. Core Commands
+## Docs
 
-| Command | What it does |
-| --- | --- |
-| `pdd setup` | Install the `/pdd` skill globally and connect agent MCP tools |
-| `pdd init` | Connect the current repository to PDD and detect its test runner |
-| `pdd status` | View prompts, Stories, ownership, and coverage offline |
-| `pdd lint` | Check prompts, Stories, SVGs, and diffs offline (0 AI calls) |
-| `pdd test` | Run Story scenario tests on the PDD interpreter |
-| `pdd <PROMPT.md\|STORY\|.>` | Run prompts directly as live UIs (`--page`), CLIs (`--cli`), or HTTP APIs (`--serve PORT`) |
-| `pdd prove` | Verify lint, repo tests, and real user paths before shipping |
-| `pdd autopilot` | Run verified, headless issue-to-PR workflows on GitHub issues |
-| `pdd doctor` | Check Node, PATH, installed skills, MCP configs, and GitHub sign-in |
+- [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — Full walkthrough from install to pull request.
+- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — Every command, flag, and option.
+- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/skills/pdd/references/prompting.md) — How to write prompts and user stories that produce clean code.
+- [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md#13-troubleshooting) — Fixes for common setup and interpreter errors.
+- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Develop locally, run tests, and open a pull request.
 
-Run `pdd --help` for the overview or read the [CLI Reference](https://github.com/promptdriven/pdd/blob/main/docs/cli.md).
+[GitHub](https://github.com/promptdriven/pdd) · [Discord](https://discord.gg/Yp4RTh8bG7) · [Releases](https://github.com/promptdriven/pdd/releases) · [promptdriven.ai](https://promptdriven.ai) · [MIT license](https://github.com/promptdriven/pdd/blob/main/LICENSE)
 
-## 4. Upgrade
-
-Upgrade `pdd-cli` with your Python package manager, then refresh installed skills and MCP entries with `pdd setup`:
-
-```sh
-pip install -U pdd-cli && pdd setup
-# or: uv tool upgrade pdd-cli && pdd setup
-# or: pipx upgrade pdd-cli && pdd setup
-```
-
-> **Note:** `pdd upgrade` updates global npm installs only and does not modify PyPI installations.
-
-## Links
-
-[promptdriven.ai](https://promptdriven.ai) · [Sign Up](https://promptdriven.ai/login) · [Documentation](https://github.com/promptdriven/pdd/tree/main/docs) · [Usage Guide](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) · [CLI Reference](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) · [npm Package](https://www.npmjs.com/package/@promptdriven/pdd) · [Issues](https://github.com/promptdriven/pdd/issues) · [MIT License](https://github.com/promptdriven/pdd/blob/main/LICENSE)
+<sub>Have <code>pdd-cli</code> 0.0.x? Version 0.1 is a different tool with other commands. Stay on 0.0.x with <code>pip install "pdd-cli&lt;0.1"</code>.</sub>
