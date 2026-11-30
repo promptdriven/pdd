@@ -166,6 +166,7 @@ pdd prove --base origin/main
 | `pdd upgrade [--main]` | Update global `@promptdriven/pdd` and run `pdd setup --upgrade` (`--main` tracks pinned `main`). |
 | `pdd product status\|next\|start` | Track multi-part product plans and prepare scoped `/pdd` run handoffs. |
 | `pdd autopilot start\|stop\|status\|tick\|cluster\|eject\|investigate` | Run, schedule, inspect, plan, customize, and investigate headless Autopilot runs. |
+| `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR]` | Measure Autopilot PR quality, merge rate, regressions, and run outcomes for any repo and custom time window. |
 | `pdd accounts` | Manage enrolled and shared Codex/Claude logins in PDD Cloud and optional shell auto-switch. |
 | `pdd help prompting` | Show the quick PDD authoring workflow and local guide paths. |
 
@@ -230,6 +231,7 @@ Use a repository you own or can write to (fork first if needed), with **Node.js 
    ```sh
    pdd autopilot start --mode observe   # or: pdd autopilot start --mode auto (requires mode: auto in WORKFLOW.md)
    pdd autopilot status --json
+   pdd metrics --tz America/Los_Angeles --day-start 09:00 --window 7d
    pdd autopilot investigate
    pdd autopilot stop
    ```

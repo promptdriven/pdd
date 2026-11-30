@@ -63,6 +63,15 @@
         "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/autopilot/*.test.mjs"
       },
       {
+        "id": "metrics",
+        "name": "Universal Autopilot metrics model, timezone windowing, and CLI",
+        "when": [
+          "src/cli/metrics-model.mjs",
+          "src/cli/metrics-command.mjs"
+        ],
+        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/metrics.test.mjs test/metrics.formal.test.mjs"
+      },
+      {
         "id": "product",
         "name": "Product plans, boundary audits, waves and workflow-free handoff",
         "when": [

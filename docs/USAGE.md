@@ -258,6 +258,7 @@ pdd autopilot tick --issue 42 --dry-run  # preview triage with zero GitHub mutat
 pdd autopilot tick --issue 42            # run one bounded tick on issue #42
 pdd autopilot start --mode observe       # start runner in observe mode (or --mode auto when WORKFLOW.md enables it)
 pdd autopilot status --json              # inspect mode, runner state, circuit breaker, and recent ledger entries
+pdd metrics --window 7d                  # inspect Autopilot PR quality, merge rate, reverts, and run outcomes
 pdd autopilot investigate                # check post-merge health and analyze incidents
 pdd autopilot stop                       # stop runner (add --clear-breaker after resolving a tripped breaker)
 ```
