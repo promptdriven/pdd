@@ -2,7 +2,7 @@ import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { productStatus, resolveProductRepository, runProduct } from '../src/product.mjs';
@@ -486,4 +486,164 @@ test('real CLI pdd product status with hanging fake gh terminates within bounded
   assert.notEqual(res.status, 0);
   assert.ok((res.stderr + res.stdout).trim().length > 0, 'Must print a clear diagnostic instead of empty stdout/stderr');
   assert.match(res.stderr, /timed out/i);
+});
+
+test('default savedStoryEvidence matches raw reader on nested root keys, malformed headers, symlinked root, empty batches, boundary Stories, and broken siblings', async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-3780-edge-')));
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-3780-edge-state-')));
+  const symDir = mkdtempSync(join(tmpdir(), 'pdd-3780-edge-sym-'));
+  const symRoot = join(symDir, 'linked-repo');
+  symlinkSync(cwd, symRoot);
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(symDir, { recursive: true, force: true });
+  });
+
+  const env = { ...process.env, PDD_STATE_DIR: stateDir };
+  const { captureSource } = runtimePreflightSlice();
+  const makeRawReader = () => createSavedStoryEvidenceReader({
+    env,
+    readDir: dir => readdirSync(dir),
+    readFile: file => readFileSync(file, 'utf8'),
+    captureSource: (folder, opts) => captureSource(folder, opts),
+  });
+  const makeReceipt = (reqId, cid) => ({
+    requestId: reqId,
+    id: reqId,
+    command: 'check',
+    state: 'passed',
+    result: {
+      report: {
+        criterion_results: [{ criterion_id: cid, status: 'passed' }],
+        samples: [{ sample: 1, steps: [{ step_id: 'step_1', checks: [{ criterion_id: cid, passed: true }] }] }],
+      },
+    },
+  });
+
+  // 1) Empty batches directory returns empty cleanly.
+  const batchesDir = join(stateDir, 'batches');
+  mkdirSync(batchesDir, { recursive: true });
+  const emptyRes = await createSavedStoryEvidenceReader({ env })({ root: cwd, comparisonRoot: cwd });
+  assert.deepEqual(emptyRes, { stories: [], warnings: [] });
+
+  // Build repo with a boundary Story (2 tests pulling different prompts), a normal Story, and a third Story.
+  mkdirSync(join(cwd, 'prompts'), { recursive: true });
+  mkdirSync(join(cwd, 'user_stories'), { recursive: true });
+  mkdirSync(join(cwd, 'tests/runtime'), { recursive: true });
+  const iface = op => JSON.stringify({
+    entries: [{ operation: op, input_schema: { type: 'object', properties: {}, additionalProperties: false }, result_schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false } }],
+    calls: [], resources: [], limits: { max_steps: 10, max_model_calls: 2 },
+  });
+  writeFileSync(join(cwd, 'prompts/a.prompt.md'), `# A\n\nHandle a. Uses [B](b.prompt.md).\n\n## Dependencies\n- [B](b.prompt.md)\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${iface('run_a')}\n\`\`\`\n</details>\n`);
+  writeFileSync(join(cwd, 'prompts/b.prompt.md'), `# B\n\nHandle b.\n\n## Dependencies\nNone.\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${iface('run_b')}\n\`\`\`\n</details>\n`);
+  writeFileSync(join(cwd, 'prompts/c.prompt.md'), `# C\n\nHandle c.\n\n## Dependencies\nNone.\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${iface('run_c')}\n\`\`\`\n</details>\n`);
+  writeFileSync(join(cwd, 'prompts/d.prompt.md'), `# D\n\nHandle d.\n\n## Dependencies\nNone.\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${iface('run_d')}\n\`\`\`\n</details>\n`);
+
+  writeFileSync(join(cwd, 'user_stories/S01-bound.md'), '# S01 boundary\n\n```pdd-boundary\nprompts/a.prompt.md\n```\n\n## Acceptance Criteria\n- Run A succeeds.\n');
+  writeFileSync(join(cwd, 'tests/runtime/S01-bound.case1.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/S01-bound.md', entry_path: 'prompts/a.prompt.md',
+    criteria: [{ id: 'S01_AC1', text: 'Run A succeeds.' }],
+    steps: [{ step_id: 'step_1', entry_path: 'prompts/a.prompt.md', operation: 'run_a', input: {}, checks: [{ criterion_id: 'S01_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }],
+  }));
+  writeFileSync(join(cwd, 'tests/runtime/S01-bound.case2.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/S01-bound.md', entry_path: 'prompts/a.prompt.md',
+    context: [{ prompt_path: 'prompts/c.prompt.md' }],
+    criteria: [{ id: 'S01_AC1', text: 'Run A succeeds.' }],
+    steps: [{ step_id: 'step_1', entry_path: 'prompts/a.prompt.md', operation: 'run_a', input: {}, checks: [{ criterion_id: 'S01_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }],
+  }));
+
+  writeFileSync(join(cwd, 'user_stories/S02-normal.md'), '# S02 normal\n\n## Acceptance Criteria\n- Run D succeeds.\n');
+  writeFileSync(join(cwd, 'tests/runtime/S02-normal.case1.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/S02-normal.md', entry_path: 'prompts/d.prompt.md',
+    criteria: [{ id: 'S02_AC1', text: 'Run D succeeds.' }],
+    steps: [{ step_id: 'step_1', entry_path: 'prompts/d.prompt.md', operation: 'run_d', input: {}, checks: [{ criterion_id: 'S02_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }],
+  }));
+
+  writeFileSync(join(cwd, 'user_stories/S03-gone.md'), '# S03 gone\n\n## Acceptance Criteria\n- Run D succeeds.\n');
+  writeFileSync(join(cwd, 'tests/runtime/S03-gone.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/S03-gone.md', entry_path: 'prompts/d.prompt.md',
+    criteria: [{ id: 'S03_AC1', text: 'Run D succeeds.' }],
+    steps: [{ step_id: 'step_1', entry_path: 'prompts/d.prompt.md', operation: 'run_d', input: {}, checks: [{ criterion_id: 'S03_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }],
+  }));
+
+  git(cwd, 'init', '-q', '-b', 'main');
+  git(cwd, 'config', 'user.name', 'Test');
+  git(cwd, 'config', 'user.email', 'test@example.invalid');
+  git(cwd, 'add', '.');
+  git(cwd, 'commit', '-qm', 'init');
+
+  const capS01 = captureSource(cwd, { tests: ['tests/runtime/S01-bound.case1.json'], appMap: null });
+  const capS02 = captureSource(cwd, { tests: ['tests/runtime/S02-normal.case1.json'], appMap: null });
+  const capS03 = captureSource(cwd, { tests: ['tests/runtime/S03-gone.json'], appMap: null });
+
+  // 2) Batch with nested "root" decoy before top-level symlinked "root" + boundary Story subset.
+  const idNested = '20261120-010000-nst1';
+  const r1 = '66666666-6666-4666-8666-000000000001';
+  const r2 = '66666666-6666-4666-8666-000000000002';
+  mkdirSync(join(batchesDir, idNested), { recursive: true });
+  writeFileSync(join(batchesDir, idNested, `${r1}.json`), JSON.stringify(makeReceipt(r1, 'S01_AC1')));
+  writeFileSync(join(batchesDir, idNested, `${r2}.json`), JSON.stringify(makeReceipt(r2, 'S02_AC1')));
+  writeFileSync(join(batchesDir, idNested, 'batch.json'), JSON.stringify({
+    meta: { root: '/foreign/decoy' },
+    version: 1,
+    batch: idNested,
+    origin: 'https://promptdriven.ai',
+    root: symRoot,
+    intent: 'check',
+    source_sha256: capS01.sha256,
+    created_at: '2026-11-20T01:00:00Z',
+    rows: [
+      { test: 'tests/runtime/S01-bound.case1.json', story: 'user_stories/S01-bound.md', request_ids: [r1], state: 'passed', ended_at: 1700000001000, criteria_total: 1, criterion_texts: { S01_AC1: 'Run A succeeds.' }, steps: [{ step_id: 'step_1', checks: [{ criterion_id: 'S01_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }] },
+      { test: 'tests/runtime/S02-normal.case1.json', story: 'user_stories/S02-normal.md', request_ids: [r2], state: 'passed', ended_at: 1700000001000, criteria_total: 1, criterion_texts: { S02_AC1: 'Run D succeeds.' }, steps: [{ step_id: 'step_1', checks: [{ criterion_id: 'S02_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }] },
+    ],
+    contract_snapshots: [...capS01.stories, ...capS02.stories],
+  }));
+
+  // 3) Batch with mismatched batch ID + foreign root (must still warn, never silently fast-skipped).
+  const idMismatch = '20261120-010001-mis1';
+  mkdirSync(join(batchesDir, idMismatch), { recursive: true });
+  writeFileSync(join(batchesDir, idMismatch, 'batch.json'), JSON.stringify({
+    version: 1, batch: 'wrong-id', root: '/foreign/other', intent: 'check', rows: [],
+  }));
+
+  // Verify exact parity (including symlinked lookup and boundary subset current === true).
+  const fast1 = await createSavedStoryEvidenceReader({ env })({ root: symRoot, comparisonRoot: symRoot });
+  const raw1 = await makeRawReader()({ root: symRoot, comparisonRoot: symRoot });
+  assert.deepEqual(fast1, raw1);
+  assert.equal(fast1.stories.find(s => s.story === 'user_stories/S01-bound.md')?.current, true);
+  assert.equal(fast1.stories.find(s => s.story === 'user_stories/S02-normal.md')?.current, true);
+  assert.ok(fast1.warnings.some(w => w.includes(idMismatch)));
+
+  // 4) Break S03 (deleted test triggers capUnion fallback) + add a broken unselected sibling on S02.
+  const idS03 = '20261120-010002-gon1';
+  const r3 = '66666666-6666-4666-8666-000000000003';
+  mkdirSync(join(batchesDir, idS03), { recursive: true });
+  writeFileSync(join(batchesDir, idS03, `${r3}.json`), JSON.stringify(makeReceipt(r3, 'S03_AC1')));
+  writeFileSync(join(batchesDir, idS03, 'batch.json'), JSON.stringify({
+    version: 1,
+    batch: idS03,
+    origin: 'https://promptdriven.ai',
+    root: cwd,
+    intent: 'check',
+    source_sha256: capS03.sha256,
+    created_at: '2026-11-20T01:00:02Z',
+    rows: [
+      { test: 'tests/runtime/S03-gone.json', story: 'user_stories/S03-gone.md', request_ids: [r3], state: 'passed', ended_at: 1700000002000, criteria_total: 1, criterion_texts: { S03_AC1: 'Run D succeeds.' }, steps: [{ step_id: 'step_1', checks: [{ criterion_id: 'S03_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }] },
+    ],
+    contract_snapshots: capS03.stories,
+  }));
+  rmSync(join(cwd, 'tests/runtime/S03-gone.json'));
+  writeFileSync(join(cwd, 'tests/runtime/S02-normal.case2.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/S02-normal.md', entry_path: 'prompts/missing.prompt.md',
+    criteria: [{ id: 'S02_AC1', text: 'Run D succeeds.' }],
+    steps: [{ step_id: 'step_1', entry_path: 'prompts/missing.prompt.md', operation: 'run_d', input: {}, checks: [{ criterion_id: 'S02_AC1', target: 'result', path: '/ok', op: 'equals', value: true }] }],
+  }));
+
+  const fast2 = await createSavedStoryEvidenceReader({ env })({ root: cwd, comparisonRoot: cwd });
+  const raw2 = await makeRawReader()({ root: cwd, comparisonRoot: cwd });
+  assert.deepEqual(fast2, raw2);
+  assert.equal(fast2.stories.find(s => s.story === 'user_stories/S01-bound.md')?.current, true);
+  assert.equal(fast2.stories.find(s => s.story === 'user_stories/S02-normal.md')?.current, false);
+  assert.equal(fast2.stories.find(s => s.story === 'user_stories/S03-gone.md')?.current, false);
 });

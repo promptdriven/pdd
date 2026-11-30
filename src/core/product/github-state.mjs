@@ -69,7 +69,7 @@ function createDefaultExecFile(ports = {}) {
     try {
       return await ordinary(file, args, { ...options, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout });
     } catch (error) {
-      if (error && (error.killed || error.code === 'ETIMEDOUT')) {
+      if (error && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error.killed || error.code === 'ETIMEDOUT')) {
         throw timeoutError(file, args, timeout, false);
       }
       throw error;
@@ -81,7 +81,7 @@ export async function command(p, cwd, file, args, allowAbsent = false) {
   let response;
   try { response = await p.execFile(file, args, { cwd }); }
   catch (error) {
-    if (error && (error.code === 'ETIMEDOUT' || error.killed)) {
+    if (error && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error.code === 'ETIMEDOUT' || error.killed)) {
       throw (error instanceof Error && /timed out/i.test(error.message))
         ? error
         : timeoutError(file, args, error.timeoutMs ?? (file === 'gh' ? DEFAULT_GH_TIMEOUT_MS : DEFAULT_GIT_TIMEOUT_MS), false);
@@ -226,7 +226,7 @@ export function portsFor(given = {}, { defaultStoryEvidence = async () => [] } =
     let reply;
     try { reply = await p.execFile('gh', ['api', `repos/${repository}/issues/${number}`, '--include'], { cwd }); }
     catch (error) {
-      if (error && (error.code === 'ETIMEDOUT' || error.killed)) {
+      if (error && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error.code === 'ETIMEDOUT' || error.killed)) {
         throw (error instanceof Error && /timed out/i.test(error.message))
           ? error
           : timeoutError('gh', ['api', `repos/${repository}/issues/${number}`], error.timeoutMs ?? DEFAULT_GH_TIMEOUT_MS, false);

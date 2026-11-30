@@ -4875,8 +4875,96 @@ export async function applyPendingCaseWithHandoff(input, ports = {}) {
 const SAVED_BATCH_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
 const SAVED_BATCH_HEAD_BYTES = 2048;
 const SAVED_BATCH_HEAD_CONCURRENCY = 32;
-const SAVED_BATCH_ROOT_RE = /"root"\s*:\s*"((?:[^"\\]|\\.)*)"/;
 const SAVED_SHA256_RE = /^[a-f0-9]{64}$/;
+
+function scanJsonStringEnd(text, start) {
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 92) {
+      i++;
+      if (i >= text.length) return -1;
+      continue;
+    }
+    if (ch === 34) return i;
+  }
+  return -1;
+}
+
+function peekTopLevelBatchRoot(head, expectedBatchName) {
+  let i = 0;
+  const n = head.length;
+  const skipWs = () => {
+    while (i < n) {
+      const ch = head.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i++;
+      else break;
+    }
+  };
+  skipWs();
+  if (i >= n || head.charCodeAt(i) !== 123) return null;
+  i++;
+  while (i < n) {
+    skipWs();
+    if (i >= n) return null;
+    if (head.charCodeAt(i) === 125) return null;
+    if (head.charCodeAt(i) !== 34) return null;
+    const keyEnd = scanJsonStringEnd(head, i);
+    if (keyEnd === -1) return null;
+    let key;
+    try { key = JSON.parse(head.slice(i, keyEnd + 1)); } catch { return null; }
+    i = keyEnd + 1;
+    skipWs();
+    if (i >= n || head.charCodeAt(i) !== 58) return null;
+    i++;
+    skipWs();
+    if (i >= n) return null;
+    const ch = head.charCodeAt(i);
+    if (ch === 34) {
+      const valEnd = scanJsonStringEnd(head, i);
+      if (valEnd === -1) return null;
+      let val;
+      try { val = JSON.parse(head.slice(i, valEnd + 1)); } catch { return null; }
+      i = valEnd + 1;
+      if (key === 'batch' && val !== expectedBatchName) return null;
+      if (key === 'version') return null;
+      if (key === 'root') return val;
+    } else if (ch === 123 || ch === 91) {
+      if (key === 'root' || key === 'batch' || key === 'version') return null;
+      let depth = 1;
+      i++;
+      while (i < n && depth > 0) {
+        const c = head.charCodeAt(i);
+        if (c === 34) {
+          const end = scanJsonStringEnd(head, i);
+          if (end === -1) return null;
+          i = end + 1;
+        } else {
+          if (c === 123 || c === 91) depth++;
+          else if (c === 125 || c === 93) depth--;
+          i++;
+        }
+      }
+      if (depth !== 0) return null;
+    } else {
+      const valStart = i;
+      while (i < n) {
+        const c = head.charCodeAt(i);
+        if (c === 44 || c === 125 || c === 32 || c === 9 || c === 10 || c === 13) break;
+        i++;
+      }
+      if (i === valStart || i >= n) return null;
+      const raw = head.slice(valStart, i);
+      if (key === 'version' && raw !== '1') return null;
+      if (key === 'root' || key === 'batch') return null;
+    }
+    skipWs();
+    if (i >= n) return null;
+    if (head.charCodeAt(i) === 44) { i++; continue; }
+    if (head.charCodeAt(i) === 125) return null;
+    return null;
+  }
+  return null;
+}
 
 const isPlainSavedObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isSafeSavedRelative = path => typeof path === 'string' && path.length > 0 && !path.startsWith('/') && !path.includes('\\')
@@ -4944,6 +5032,7 @@ function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
       state = {
         discovered: null,
         storiesByPath: new Map(),
+        boundaryStories: new Set(),
         perStoryCache: new Map(),
         attemptedStories: new Set(),
       };
@@ -4962,11 +5051,16 @@ function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
             ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}),
             ...(allowMissingInterfaces ? { allowMissingInterfaces: true } : {}),
           });
-          const hasBoundary = Array.isArray(capUnion?.bindingPlans)
-            && capUnion.bindingPlans.some(plan => plan?.boundary !== null);
-          if (!hasBoundary && Array.isArray(capUnion?.stories)) {
+          const plans = Array.isArray(capUnion?.bindingPlans) ? capUnion.bindingPlans : [];
+          const scopedPlans = plans.filter(plan => plan?.boundary !== null);
+          const allScoped = scopedPlans.length > 0 && scopedPlans.length === plans.length;
+          const boundaryStorySet = new Set(scopedPlans.map(plan => plan?.story).filter(Boolean));
+          for (const boundaryStory of boundaryStorySet) state.boundaryStories.add(boundaryStory);
+          if (!allScoped && Array.isArray(capUnion?.stories)) {
             for (const entry of capUnion.stories) {
-              if (typeof entry?.story_path === 'string') state.storiesByPath.set(entry.story_path, entry);
+              if (typeof entry?.story_path === 'string' && !boundaryStorySet.has(entry.story_path)) {
+                state.storiesByPath.set(entry.story_path, entry);
+              }
             }
           }
         } catch {
@@ -5024,12 +5118,9 @@ function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
             fh = await fs.promises.open(batchPath, 'r');
             const { bytesRead } = await fh.read(buf, 0, SAVED_BATCH_HEAD_BYTES, 0);
             const head = buf.subarray(0, bytesRead).toString('utf8');
-            const match = SAVED_BATCH_ROOT_RE.exec(head);
-            if (match) {
-              const peekedRoot = JSON.parse(`"${match[1]}"`);
-              if (typeof peekedRoot === 'string' && await real(peekedRoot) !== wanted) {
-                keepFlags[idx] = false;
-              }
+            const peekedRoot = peekTopLevelBatchRoot(head, windowed[idx]);
+            if (typeof peekedRoot === 'string' && await real(peekedRoot) !== wanted) {
+              keepFlags[idx] = false;
             }
           } catch {
             // Keep unreadable or malformed entries so the raw reader reports exact warnings.
@@ -5145,6 +5236,9 @@ function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
           allowMissingInterfaces,
           neededStoriesByCompareKey.get(compareKey),
         );
+        if (state.boundaryStories.has(story)) {
+          return runStandardCapture(folder, opts, capKey);
+        }
         const live = state.storiesByPath.get(story);
         if (live && Array.isArray(live.tests) && tests.every(testPath => live.tests.includes(testPath))) {
           return { sha256: null, stories: [live] };
@@ -5152,24 +5246,29 @@ function createFastDefaultSavedStoryEvidenceReader(ports = {}) {
         const { visibleSet, testsByStory } = ensureDiscovered(state, folder, excludeFixtureProjects);
         const storySiblings = testsByStory.get(story);
         if (storySiblings && tests.length > 0 && tests.every(testPath => storySiblings.has(testPath) && visibleSet.has(testPath))) {
-          if (state.perStoryCache.has(story)) {
-            const cached = state.perStoryCache.get(story);
-            if (cached.ok) return cached.value;
-            throw cached.error;
+          const allSiblingsSelected = tests.length === storySiblings.size;
+          if (!state.perStoryCache.has(story)) {
+            try {
+              const single = captureSource(folder, {
+                tests: [...storySiblings].sort(),
+                appMap: null,
+                ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}),
+                ...(allowMissingInterfaces ? { allowMissingInterfaces: true } : {}),
+              });
+              const hasBoundary = Array.isArray(single?.bindingPlans)
+                && single.bindingPlans.some(plan => plan?.boundary !== null);
+              if (hasBoundary) state.boundaryStories.add(story);
+              const value = { sha256: null, stories: Array.isArray(single?.stories) ? single.stories : null };
+              state.perStoryCache.set(story, { ok: true, hasBoundary, value });
+            } catch (error) {
+              state.perStoryCache.set(story, { ok: false, error });
+            }
           }
-          try {
-            const single = captureSource(folder, {
-              tests: [...storySiblings].sort(),
-              appMap: null,
-              ...(excludeFixtureProjects ? { excludeFixtureProjects: true } : {}),
-              ...(allowMissingInterfaces ? { allowMissingInterfaces: true } : {}),
-            });
-            const value = { sha256: null, stories: Array.isArray(single?.stories) ? single.stories : null };
-            state.perStoryCache.set(story, { ok: true, value });
-            return value;
-          } catch (error) {
-            state.perStoryCache.set(story, { ok: false, error });
-            throw error;
+          const cached = state.perStoryCache.get(story);
+          if (cached.ok) {
+            if (!cached.hasBoundary || allSiblingsSelected) return cached.value;
+          } else if (allSiblingsSelected) {
+            throw cached.error;
           }
         }
       }
