@@ -12,8 +12,8 @@ import { executableMissing } from '../shared/subprocess.mjs';
 import { COLOCATED_TEST_PATH_RE, TEST_SCENARIO_JSON_RE, TEST_TARGET_FILE_RE, detectPytestConfigEdits, isConfiguredTestPath, readPytestTestpaths } from '../shared/test-paths.mjs';
 import { canonicalRepoPath, formatTeachingDetail, readSafeUtf8, resolveDefaultBaseRef, scrubChildEnv } from './lint/diagnostics.mjs';
 import { lintRepoProject } from './lint/project-lint.mjs';
-import { compileGlobMatcher } from './lint/regex-safety.mjs';
-import { detectShadowBinaries, runDiffSpotlight } from './lint/test-inventory.mjs';
+import { compileGlobMatcher } from '../shared/glob-match.mjs';
+import { detectShadowBinaries, formatShadowBinaryError, runDiffSpotlight } from './lint/test-inventory.mjs';
 import { runFormalVerification } from './formal-verify.mjs';
 import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
 
@@ -634,12 +634,18 @@ export function detectRepoTestCommand(root, { env = process.env, probe } = {}) {
     }
     return `${prefix}pytest`;
   }
+  if (existsSync(join(root, 'setup.py')) || existsSync(join(root, 'requirements.txt'))) {
+    const testDir = existsSync(join(root, 'tests')) ? 'tests' : (existsSync(join(root, 'test')) ? 'test' : null);
+    if (testDir) return `${existsSync(join(root, 'src')) ? 'PYTHONPATH=src ' : ''}python3 -m unittest discover -s ${testDir}`;
+  }
   if (
     existsSync(join(root, 'Gemfile'))
     && (existsSync(join(root, '.rspec')) || existsSync(join(root, 'spec')) || /\brspec\b/i.test(readSafeUtf8(root, 'Gemfile') ?? ''))
   ) {
     return 'bundle exec rspec';
   }
+  if (existsSync(join(root, 'run-test.rb'))) return 'ruby run-test.rb';
+  if (existsSync(join(root, 'Rakefile')) && (existsSync(join(root, 'test')) || existsSync(join(root, 'spec')))) return 'rake test';
   if (existsSync(join(root, 'Package.swift'))) return 'swift test';
   if (existsSync(join(root, 'gradlew'))) return './gradlew test';
   if (existsSync(join(root, 'pom.xml'))) return 'mvn test';
@@ -1042,6 +1048,7 @@ export async function runProve(
   {
     cwd = process.cwd(),
     base,
+    focused = false,
     test,
     expect,
     overlay,
@@ -1137,16 +1144,13 @@ export async function runProve(
     notProvedReasons.push(`Working-tree/branch edits to pytest configuration (${changedPytestConfigs.join(', ')}) are not yet trusted on merge base; human review required.`);
   }
 
-  const shadowBins = detectShadowBinaries(root, { touchedFiles: diff.touchedFiles, baseSha });
+  const deletedSet = new Set(diff.deletedPaths ?? []);
+  const activeTouchedFiles = diff.touchedFiles.filter(p => !deletedSet.has(p));
+  const shadowBins = detectShadowBinaries(root, { touchedFiles: activeTouchedFiles, baseSha });
   const extraShadowErrors = [];
   for (const hit of shadowBins) {
     if (!diff.errors.some(e => e.code === 'diff-shadow-bin' && e.path === hit.path)) {
-      const detail = formatTeachingDetail({
-        invariant: `Shadow binary "${hit.path}" detected (${hit.reason})`,
-        fix: `Remove "${hit.path}" so repository commands execute the authentic host toolchain`,
-        rerun: 'pdd prove',
-      });
-      extraShadowErrors.push(`Error: diff gate: ${hit.path}:1 [diff-shadow-bin] ${detail}`);
+      extraShadowErrors.push(formatShadowBinaryError(hit, { rerun: 'pdd prove' }).formatted);
     }
   }
 
@@ -1265,58 +1269,61 @@ export async function runProve(
       notProvedReasons.push(...formalResult.notProvedReasons);
     }
 
-    // 2. Run the full repository test suite after fast checks complete.
-    if (testCommand) {
-      const testEnv = resolveStepEnv('test', null, testCommand);
-      const r = await execShellCommand(
-        testCommand,
-        {
-          cwd: root,
-          env: testEnv,
-          rawEnv: env,
-          timeoutMs: explicitTimeoutMs,
-          idleTimeoutMs: resolvedIdleMs,
-          repeatLoopThreshold: resolvedRepeat,
-          explicitRepeatThreshold,
-          phase: 'test',
-          preScrubbed: true,
-        },
-        ports,
-      );
-      const isNotProved = Boolean(r.timedOut || r.stuck || r.missingRunnerFailure);
-      testResult = {
-        command: testCommand,
-        ok: r.ok,
-        timedOut: r.timedOut,
-        stuck: r.stuck,
-        ...(r.stuckReason ? { stuckReason: r.stuckReason } : {}),
-        ...(r.timedOut || r.stuck || r.frozenTail.length ? { frozenTail: r.frozenTail } : {}),
-        hardSetupFailure: r.hardSetupFailure,
-        notProved: isNotProved,
-        exitCode: r.exitCode,
-        durationMs: r.durationMs,
-        setupError: r.setupError,
-        summary: r.summary,
-      };
-      if (r.timedOut) {
-        abortedPhase = 'test';
-        notProvedReasons.push(`Test suite timed out after ${timeoutMinutes} min during phase "test" (\`${testCommand}\`); rerun with --timeout MIN. Completed phases: ${formatCompletedPhases(completedPhases)}. Frozen log tail: ${formatFrozenTail(r.frozenTail)}`);
-      } else if (r.stuck) {
-        abortedPhase = 'test';
-        notProvedReasons.push(`Test suite aborted as stuck (${r.stuckReason || 'no progress'}) during phase "test" (\`${testCommand}\`). Completed phases: ${formatCompletedPhases(completedPhases)}. Frozen log tail: ${formatFrozenTail(r.frozenTail)}`);
-      } else if (r.missingRunnerFailure) {
-        const detail = formatTeachingDetail({
-          invariant: `Test runner unavailable or environment setup failed (\`${testCommand}\`, exit ${r.exitCode ?? 'error'}): ${r.setupError || r.summary || 'command failed to start'}`,
-          fix: 'Install the test runner on PATH, create a repo-local environment (such as .venv), or configure "verify": { "test": "<command>" } in pdd.json',
-          rerun: 'pdd prove',
-        });
-        notProvedReasons.push(`[test-runner-unavailable] ${detail}`);
-        completedPhases.push({ phase: 'test', status: 'not-proved' });
+    // 2. Run the full repository test suite after fast checks complete (unless --focused covers all changed surfaces).
+    const skipFullTest = focused === true && unmappedSurfaces.length === 0 && (matched.length > 0 || changedSurfaces.length === 0);
+    if (!skipFullTest) {
+      if (testCommand) {
+        const testEnv = resolveStepEnv('test', null, testCommand);
+        const r = await execShellCommand(
+          testCommand,
+          {
+            cwd: root,
+            env: testEnv,
+            rawEnv: env,
+            timeoutMs: explicitTimeoutMs,
+            idleTimeoutMs: resolvedIdleMs,
+            repeatLoopThreshold: resolvedRepeat,
+            explicitRepeatThreshold,
+            phase: 'test',
+            preScrubbed: true,
+          },
+          ports,
+        );
+        const isNotProved = Boolean(r.timedOut || r.stuck || r.missingRunnerFailure);
+        testResult = {
+          command: testCommand,
+          ok: r.ok,
+          timedOut: r.timedOut,
+          stuck: r.stuck,
+          ...(r.stuckReason ? { stuckReason: r.stuckReason } : {}),
+          ...(r.timedOut || r.stuck || r.frozenTail.length ? { frozenTail: r.frozenTail } : {}),
+          hardSetupFailure: r.hardSetupFailure,
+          notProved: isNotProved,
+          exitCode: r.exitCode,
+          durationMs: r.durationMs,
+          setupError: r.setupError,
+          summary: r.summary,
+        };
+        if (r.timedOut) {
+          abortedPhase = 'test';
+          notProvedReasons.push(`Test suite timed out after ${timeoutMinutes} min during phase "test" (\`${testCommand}\`); rerun with --timeout MIN. Completed phases: ${formatCompletedPhases(completedPhases)}. Frozen log tail: ${formatFrozenTail(r.frozenTail)}`);
+        } else if (r.stuck) {
+          abortedPhase = 'test';
+          notProvedReasons.push(`Test suite aborted as stuck (${r.stuckReason || 'no progress'}) during phase "test" (\`${testCommand}\`). Completed phases: ${formatCompletedPhases(completedPhases)}. Frozen log tail: ${formatFrozenTail(r.frozenTail)}`);
+        } else if (r.missingRunnerFailure) {
+          const detail = formatTeachingDetail({
+            invariant: `Test runner unavailable or environment setup failed (\`${testCommand}\`, exit ${r.exitCode ?? 'error'}): ${r.setupError || r.summary || 'command failed to start'}`,
+            fix: 'Install the test runner on PATH, create a repo-local environment (such as .venv), or configure "verify": { "test": "<command>" } in pdd.json',
+            rerun: 'pdd prove',
+          });
+          notProvedReasons.push(`[test-runner-unavailable] ${detail}`);
+          completedPhases.push({ phase: 'test', status: 'not-proved' });
+        } else {
+          completedPhases.push({ phase: 'test', status: r.ok ? 'ok' : 'failed' });
+        }
       } else {
-        completedPhases.push({ phase: 'test', status: r.ok ? 'ok' : 'failed' });
+        notProvedReasons.push('No verify.test command configured in merge-base pdd.json and no standard test runner detected.');
       }
-    } else {
-      notProvedReasons.push('No verify.test command configured in merge-base pdd.json and no standard test runner detected.');
     }
   }
   if (unmappedSurfaces.length > 0) notProvedReasons.push(`No verify.paths recipe covers changed production surface(s): ${unmappedSurfaces.join(', ')}.`);
@@ -1380,7 +1387,7 @@ export async function runProve(
     completedPhases,
     ...(abortedPhase ? { abortedPhase } : {}),
     lint: { ok: lint.ok, errors: lint.errors, warnings: lint.warnings },
-    diff: { ok: diff.ok, errors: diff.errors.map(e => e.formatted), advisories: diff.advisories },
+    diff: { ok: diff.ok && extraShadowErrors.length === 0, errors: [...diff.errors.map(e => e.formatted), ...extraShadowErrors], advisories: diff.advisories },
     test: testResult, formal: formalResult, paths: pathResults, proofTiers, notProvedReasons,
   };
 

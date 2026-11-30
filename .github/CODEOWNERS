@@ -5,4 +5,4 @@
 /.dependency-cruiser-known-violations.json @Serhan-Asad
 /.github/CODEOWNERS @Serhan-Asad
 /.github/workflows/ @Serhan-Asad
-/src/autopilot/gates/ @Serhan-Asad
+/src/autopilot/ @Serhan-Asad

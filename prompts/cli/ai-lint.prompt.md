@@ -1,6 +1,6 @@
 # Adaptive AI prompt and Story lint engine
 
-Own `src/autopilot/ai-lint-engine.mjs`. Export `AI_LINT_MODES`, `REVIEW_CHECKLISTS`, `MAX_AI_LINT_FINDINGS`, `loadBaseTrustedReviewScope`, `collectLinkedManifest`, `selectReviewChecklists`, `normalizeQuoteText`, `verifyQuoteOnDisk`, `verifyCandidateFindings`, `buildAdaptiveLintPrompt`, `buildVerifierPrompt`, `applyVerifierDecisions`, `rankAndCapFindings`, `computeAiLintCacheKey`, and `runAdaptiveAiLint(options, ports)`.
+Own `src/cli/ai-lint-engine.mjs`. Export `AI_LINT_MODES`, `REVIEW_CHECKLISTS`, `MAX_AI_LINT_FINDINGS`, `loadBaseTrustedReviewScope`, `collectLinkedManifest`, `selectReviewChecklists`, `normalizeQuoteText`, `verifyQuoteOnDisk`, `verifyCandidateFindings`, `buildAdaptiveLintPrompt`, `buildVerifierPrompt`, `applyVerifierDecisions`, `rankAndCapFindings`, `computeAiLintCacheKey`, and `runAdaptiveAiLint(options, ports)`.
 
 Run adaptive, advisory-only AI prompt and Story lint for `pdd lint --ai` and its hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) with zero `runtime-seam` imports.
 
@@ -66,7 +66,7 @@ Record `checklist_reasons` mapping each selected checklist to the triggering rul
 
 ## Dependencies
 
-- [Repo hygiene and extensible project lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `extractDeclaredPorts`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`, `resolveDefaultBaseRef`.
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`, `resolveDefaultBaseRef`.
 - [Story quality lint](story-lint.prompt.md): `isLintableStoryPath`.
 - [Agent adapters](agent-adapters.prompt.md): `runStepAgentProcess`.
 - [Secret redaction](secret-redaction.prompt.md): `knownSecretValues`, `redactSecrets`.

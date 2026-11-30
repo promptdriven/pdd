@@ -1,6 +1,6 @@
 # Shared full-suite queue
 
-Own `src/test-suite-queue.mjs` and the compatibility entrypoint
+Own `src/test-suite-queue.mjs`, `src/shared/suite-executor.mjs`, the compatibility entrypoint
 `scripts/vm-suite-lock.sh`, `src/test-suite-entry.mjs` and the detached native
 recorder `src/test-suite-recorder.mjs`, full-suite execution and validation
 state selection in `scripts/vm-suite.sh`, and evidence adapter
@@ -54,15 +54,14 @@ An explicit absolute `PDD_SUITE_QUEUE` selects a shared directory; the compatibi
 Reject relative paths, blank commands and invalid timeouts before execution.
 Timeout is an integer of 1 to 120 minutes, default 30, measured only after admission.
 A timeout of 0 means no time limit (`timeoutMs` 0: `executeSuite` starts no timer), for a
-caller that watches the run itself, such as the Autopilot core.
+caller that watches the run itself.
 The compatibility script accepts `--check` without executing, uses `SUITE` when
 nonblank, otherwise `POCKET_BROWSER_BIN=/usr/bin/google-chrome npm test`, and
 returns the child's status. `src/test-suite-entry.mjs` also accepts direct CLI
 arguments `[suite] --command COMMAND [--timeout MIN]` (running `runTestSuite`
 directly with default timeout 30, or 0 for no time limit, returning exit code 2
 with an actionable diagnostic when `--command` or `--timeout` is invalid), so
-Autopilot core executes queued suites directly without routing through
-`workflow-runner.mjs`. Preserve the compatibility queued/started/finished
+callers execute queued suites directly. Preserve the compatibility queued/started/finished
 log lines and history file at `PDD_VM_SUITE_LOCK.history`, else
 `HOME/.local/state/pdd/vm-suite/fullsuite.lock.history`. An explicit legacy lock
 path still needs an existing writable parent; the default log parent is created. No GitHub writes, private paths or live agent calls.
@@ -355,7 +354,7 @@ Retain the evidence fields owned by Durable validation evidence and the lifecycl
 fields: ticket, owner PID, child PID when known, cwd, state, timestamps,
 failure reason, assigned CPU IDs (`cpuIds`), share (`coresPerCheck`), taskset path and `environmentPolicy`. Never record inherited environment values. Report changed queue
 positions as `waiting for a check slot (position N)`, including full builds
-and waits on a busy machine. Autopilot reports the shared
+and waits on a busy machine. Callers report the shared
 work as check slots. `suiteStatusWords(suite)` checks `suite.outcome ===
 "interrupted"` before generic `suite.reason` so interrupted runs render `"full
 test suite interrupted: <reason>"` instead of `"full test suite failed: ..."`.

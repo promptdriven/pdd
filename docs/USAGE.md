@@ -1,9 +1,9 @@
 # PDD usage guide
 
-This guide is for people who install pdd 0.1.55 from `promptdriven/pdd`. Each section has commands that you can copy.
+This guide is for people who install pdd 0.1.56 from `promptdriven/pdd`. Each section has commands that you can copy.
 
 > [!WARNING]
-> **Autopilot agents run with full access.** When running headless Autopilot jobs, PDD starts Codex with `--dangerously-bypass-approvals-and-sandbox`, Claude Code with `--dangerously-skip-permissions`, Gemini CLI with `--yolo`, and Antigravity CLI with `--dangerously-skip-permissions`. The agents do not stop to ask for approval. They can read, change and delete files and run commands as your user. Use Autopilot only in projects and on machines where you accept this.
+> **Autopilot write stages run with full access.** Read-only stages (`cluster`, triage, review, and `investigate`) run each provider's `read_only_cmd` from `WORKFLOW.md`, while write stages (`SOLVE`, `BREAK-IT`, and `LAND`) run each provider's `cmd` inside an isolated Git worktree without stopping for interactive approval (for example Codex `--dangerously-bypass-approvals-and-sandbox`, Claude Code `--permission-mode bypassPermissions`, Antigravity CLI `--dangerously-skip-permissions`, or Gemini CLI `--approval-mode yolo`). Agents can read, change, and delete files and run commands as your user. Use Autopilot only in projects and on machines where you accept this.
 
 Contents:
 
@@ -67,7 +67,7 @@ You need the pdd command for offline repo tools (`pdd init`, `pdd status`, `pdd 
 ```sh
 npm install -g @promptdriven/pdd
 "$(npm prefix -g)/bin/pdd" --version  # reports PATH conflicts without changing files
-pdd --version   # prints 0.1.55
+pdd --version   # prints 0.1.56
 which -a pdd    # the first line must be in your global npm or Volta bin folder
 ```
 
@@ -101,18 +101,17 @@ npx skills add promptdriven/pdd --skill pdd       # for one project only
 ### 2.3 Start Autopilot on your repository
 
 Follow [Autopilot on your own repository](../README.md#autopilot-on-your-own-repository)
-for the ordered installation, sign-in, init, doctor, start, status and stop path.
-Use Node.js 22.20 or newer. Repository writes need write permission.
-`pdd autopilot doctor` reads readiness without GitHub writes or AI calls.
-Start runs the same checks before it changes local state or starts work.
-Only missing or signed-out agent sign-in refuses preflight. All other findings
-warn with fix commands in observe and auto mode. Native start keeps its own guards.
-Manual gates need your later approval. Explicit auto setup and start can delegate
-ordinary automatic gates and eligible merges. Required human reviews still
-need a person. An empty trust list still trusts the owner
-and write-access users. Draft prompts may need approval at the first check;
-doctor lists them without approving them. Interpreter access is checked without
-running a prompt, so native green CI and doctor do not prove prompt behavior.
+for the ordered installation, sign-in, `WORKFLOW.md`, `cluster`, `tick`, `start`, `status`, and `stop` path.
+Use Node.js 22.20.0 or newer. Repository writes need write permission.
+Autopilot loads `WORKFLOW.md` and `.pdd/autopilot/*.md` strictly from the trusted base ref (`origin/<base>`),
+falling back to bundled playbooks when the repository does not customize them.
+Run `pdd autopilot eject WORKFLOW.md` to copy the default configuration into your repository,
+commit it to your base branch, and customize `base`, `label`, `providers`, `trusted_users`, `protected_paths`, or `mode`.
+Autopilot defaults to `observe` mode: it runs read-only triage, solves in an isolated Git worktree, runs deterministic verification,
+adversarial break-testing, and blind read-only review, opens one PR, and holds for a person to merge.
+Enabling `auto` mode requires `mode: auto` in trusted `WORKFLOW.md`, a cross-family reviewer provider,
+and an inactive post-merge circuit breaker; edits to `protected_paths` and required human reviews still need a person.
+Run `pdd autopilot tick --issue N --dry-run` to preview triage with zero GitHub mutations, or `pdd autopilot status --json` to inspect runner, circuit-breaker, and ledger state.
 
 ## 3. If you have the old Python pdd
 
@@ -124,7 +123,7 @@ See all of them:
 
 ```sh
 which -a pdd
-pdd --version   # this pdd prints 0.1.55
+pdd --version   # this pdd prints 0.1.56
 ```
 
 If you choose to remove the Python installation, use the tool that installed it:
@@ -153,7 +152,7 @@ hash -r
 
 Use the absolute Node-plus-pdd command printed by the diagnostic when the environment selects a different Node installation or pdd is running from a source checkout.
 
-Autopilot workers always get the full path of this pdd. They are not affected by your PATH. Only the commands that you type are.
+Autopilot's verification gate runs this installed `pdd` binary directly, so PATH shadowing does not affect it. Only the commands that you type are affected.
 
 <a id="4-the-pdd-skills"></a>
 
@@ -184,7 +183,7 @@ Where the skill goes:
 
 Each copy that pdd writes carries a marker file, `.pdd-skill.json`. `pdd setup` upgrades any PDD-managed user copy (`.pdd-skill.json`-marked or `SKILL.md` with `pdd-skills:` frontmatter) when its version is older, when the same version has different files, or when its marker is invalid, and keeps a copy with a newer version. It removes PDD-managed user copies of retired skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) and unlinks retired symlinks that are dangling or target another PDD-managed agent skill folder, including when Claude Code has the PDD plugin installed. It never touches unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, or symlinks pointing into a local git checkout.
 
-`npx skills add promptdriven/pdd --skill pdd` installs the skill directly. `npx skills list` shows what you have. The `pdd-skills:` line at the top of `SKILL.md` shows the version of that skill, for example `pdd-skills: 0.1.55`.
+`npx skills add promptdriven/pdd --skill pdd` installs the skill directly. `npx skills list` shows what you have. The `pdd-skills:` line at the top of `SKILL.md` shows the version of that skill, for example `pdd-skills: 0.1.56`.
 
 Do not edit the installed skill folders: an update replaces your edits. The skill works in any Codex, Claude Code, Gemini CLI, or Antigravity chat.
 
@@ -250,22 +249,25 @@ pdd prove --base origin/main --test "node --test test/regression.test.mjs" --exp
 
 ### 6.2 Unattended background runs with Autopilot
 
-To process opt-in GitHub issues autonomously on a 10-minute timer, configure Autopilot in your repository:
+Use `pdd autopilot` to triage, solve, verify, break-test, review, and open pull requests for repository issues using trusted playbooks from `origin/<base>`:
 
 ```sh
-pdd autopilot doctor
-pdd autopilot observe                  # or: pdd autopilot auto
-pdd autopilot add 42
-pdd autopilot start --label pdd:autopilot
-pdd autopilot status
-pdd autopilot logs 42 -f               # follow live worker progress (Ctrl-C detaches safely)
+pdd autopilot eject WORKFLOW.md          # optional: customize WORKFLOW.md and commit to origin/<base>
+pdd autopilot cluster                    # read-only backlog grouping and dependency plan
+pdd autopilot tick --issue 42 --dry-run  # preview triage with zero GitHub mutations
+pdd autopilot tick --issue 42            # run one bounded tick on issue #42
+pdd autopilot start --mode observe       # start runner in observe mode (or --mode auto when WORKFLOW.md enables it)
+pdd autopilot status --json              # inspect mode, runner state, circuit breaker, and recent ledger entries
+pdd autopilot investigate                # check post-merge health and analyze incidents
+pdd autopilot stop                       # stop runner (add --clear-breaker after resolving a tripped breaker)
 ```
 
-- Each issue runs in an isolated Git worktree and branch using a headless worker job.
-- Full test suites run through the shared machine queue (`pdd autopilot suite --command "npm test"`).
-- In `observe` mode, Autopilot opens the PR, runs CI, fresh review, and full tests, and posts "would merge" for a person to merge.
-- In `auto` mode, Autopilot merges its own PR once CI, fresh review, and full tests pass (required GitHub branch protections still apply).
-- Run `pdd autopilot stop` to stop the timer while letting any active step finish.
+- Each issue runs in an isolated Git worktree on branch `pdd/issue-<N>` and updates one `## PDD Autopilot Workpad` comment in place.
+- Issues labeled `pdd:autopilot` (configurable via `label:` in `WORKFLOW.md`) get priority, and issues with open GitHub `blocked-by` parents wait until unblocked.
+- Before opening or merging a PR, Autopilot runs deterministic verification (`pdd lint --diff`, repo tests, and `pdd prove` when configured), clean-context adversarial break-testing (`BREAK-IT.md`), and blind read-only review (`REVIEW.md`).
+- In `observe` mode (the default), Autopilot opens the PR and holds for a person to merge.
+- In `auto` mode, Autopilot requires a cross-family reviewer provider and enqueues or merges the PR on the exact verified `HEAD` SHA once CI passes; edits to `protected_paths` and required GitHub branch protections always hold for a person.
+- If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and clear it.
 
 <a id="7-check-prompts-on-the-pdd-runtime"></a>
 
@@ -357,7 +359,7 @@ Use `--no-open` to get the link without opening a browser. Use `--no-wait` to re
 
 Configure repository-specific lint rules and real-path verification recipes in root `pdd.json`:
 
-- `"lint"`: tune built-in rules (`"off" | "warn" | "error"`), disable rules, or add `"custom_rules"` enforced by `pdd lint`.
+- `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), disable rules, set `"scenario"` size limits, or configure merge-base trusted `"commands"` enforced by `pdd lint`.
 - `"verify": { "paths": [...] }`: declare glob-matched real-path verification recipes (CLI, API, browser, or database) that `pdd status` reports and `pdd prove` runs from merge-base trusted configuration.
 
 See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).
@@ -375,7 +377,7 @@ source <(pdd completion bash)   # in ~/.bashrc
 
 ## 10. Clean up worktrees and state
 
-Autopilot ticks automatically remove unused Autopilot worktrees and prune old logs. To clean up any manual worktree or branch:
+Autopilot removes its temporary issue worktree automatically when each tick finishes. To clean up any manual worktree or branch:
 
 ```sh
 git worktree list
@@ -435,7 +437,7 @@ If setup added MCP registration, remove only its `pdd` entry from `$CODEX_HOME/c
 
 | You see | What to do |
 |---|---|
-| `pdd --version` does not print `0.1.55` | Another `pdd` comes first. See [section 3](#3-if-you-have-the-old-python-pdd). |
+| `pdd --version` does not print `0.1.56` | Another `pdd` comes first. See [section 3](#3-if-you-have-the-old-python-pdd). |
 | pdd says an agent is not installed or signed in | Install the agent and sign in, or use another agent with `--agent`. |
 | A message about `git rev-parse --show-toplevel` | You are not in a Git clone. `cd` into your clone. |
 | A message about `refs/remotes/origin/...` or a missing base | Run `git fetch origin`. |

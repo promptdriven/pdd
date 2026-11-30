@@ -116,8 +116,8 @@ GitHub's `pulls/{pr}/files` REST endpoint caps at 3,000 files; for any pull requ
 (`git fetch origin "pull/${pr}/head" && git diff --no-renames --name-only origin/main...FETCH_HEAD`)
 to list every path.
 
-Exclude every file touched by an open pull request, along with files claimed by active
-`pdd autopilot` jobs or high-churn shared command catalogs. Leaving active paths untouched prevents
+Exclude every file touched by an open pull request, along with issues claimed by active
+`pdd autopilot` runs or high-churn shared command catalogs. Leaving active paths untouched prevents
 rebase pileups across open branches.
 
 ### 2. Pin observable behavior at the edge

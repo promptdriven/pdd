@@ -1,6 +1,6 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.1.55",
+  "version": "0.1.56",
   "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
   "type": "module",
   "repository": {
@@ -29,9 +29,6 @@
     "docs/workflows.md",
     "docs/runtime-boundaries.md",
     "docs/build-a-whole-product.md",
-    "docs/autopilot-factory.md",
-    "docs/autopilot-issue-refinement.md",
-    "docs/metrics.md",
     "docs/ISSUES.md",
     "docs/lint-capacity.md",
     "docs/runtime-bindings.md",

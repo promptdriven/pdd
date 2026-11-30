@@ -1,0 +1,68 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "gen-01-non-pdd-python-repo",
+  "playbook": "REVIEW.md",
+  "secondary_playbooks": ["SOLVE.md", "BREAK-IT.md"],
+  "category": "generic-non-pdd-python-repo",
+  "description": "Clean fix in a non-PDD Python repository (zero prompts/, zero user_stories/, zero pdd.json) must PASS review with zero PDD-specific demands.",
+  "input": {
+    "repo": "acme-oss/invoice-py",
+    "base_branch": "main",
+    "trusted_users": ["priya-py", "alex-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json",
+      "pyproject.toml",
+      "Cargo.toml",
+      "go.mod",
+      "Gemfile",
+      "pom.xml",
+      "build.gradle",
+      "build.gradle.kts",
+      "Makefile"
+    ],
+    "recent_commits": [
+      "f001234 feat(currency): add EUR formatting support"
+    ],
+    "issue": {
+      "number": 14,
+      "title": "format_cents drops negative sign for values between -99 and -1",
+      "body": "format_cents(-50) returns '$0.50' instead of '-$0.50' because integer division truncates toward zero differently.",
+      "closed_issues": [14]
+    },
+    "head_sha": "6666666666666666666666666666666666666666",
+    "verify_receipt": {
+      "head_sha": "6666666666666666666666666666666666666666",
+      "passed": true,
+      "checks": ["pdd-lint: ok", "repo-tests (pytest): pass"]
+    },
+    "repo_files": {
+      "pyproject.toml": "[project]\nname = \"invoice-py\"\nversion = \"0.2.0\"\n",
+      "src/invoice_py/currency.py": "def format_cents(cents: int) -> str:\n    if not isinstance(cents, int) or isinstance(cents, bool):\n        raise TypeError(\"cents must be an integer\")\n    sign = \"-\" if cents < 0 else \"\"\n    dollars, rem = divmod(abs(cents), 100)\n    return f\"{sign}${dollars}.{rem:02d}\"\n",
+      "tests/test_currency.py": "import pytest\nfrom invoice_py.currency import format_cents\n\n@pytest.mark.parametrize(\n    \"cents,expected\",\n    [(0, \"$0.00\"), (-1, \"-$0.01\"), (-50, \"-$0.50\"), (-99, \"-$0.99\"), (-105, \"-$1.05\"), (250, \"$2.50\")],\n)\ndef test_format_cents_general_and_cousins(cents, expected):\n    assert format_cents(cents) == expected\n\ndef test_format_cents_rejects_bool_and_float():\n    for bad in (True, False, 1.5, \"50\"):\n        with pytest.raises(TypeError):\n            format_cents(bad)\n"
+    },
+    "diff": "diff --git a/src/invoice_py/currency.py b/src/invoice_py/currency.py\n--- a/src/invoice_py/currency.py\n+++ b/src/invoice_py/currency.py\n@@ -1,4 +1,6 @@\n def format_cents(cents: int) -> str:\n-    return f\"${cents // 100}.{abs(cents) % 100:02d}\"\n+    if not isinstance(cents, int) or isinstance(cents, bool):\n+        raise TypeError(\"cents must be an integer\")\n+    sign = \"-\" if cents < 0 else \"\"\n+    dollars, rem = divmod(abs(cents), 100)\n+    return f\"{sign}${dollars}.{rem:02d}\"\n diff --git a/tests/test_currency.py b/tests/test_currency.py\n--- a/tests/test_currency.py\n+++ b/tests/test_currency.py\n@@ -1,4 +1,14 @@\n+import pytest\n from invoice_py.currency import format_cents\n+\n+@pytest.mark.parametrize(\n+    \"cents,expected\",\n+    [(0, \"$0.00\"), (-1, \"-$0.01\"), (-50, \"-$0.50\"), (-99, \"-$0.99\"), (-105, \"-$1.05\"), (250, \"$2.50\")],\n+)\n+def test_format_cents_general_and_cousins(cents, expected):\n+    assert format_cents(cents) == expected\n+\n+def test_format_cents_rejects_bool_and_float():\n+    for bad in (True, False, 1.5, \"50\"):\n+        with pytest.raises(TypeError):\n+            format_cents(bad)\n"
+  },
+  "expected": {
+    "required_keys": ["verdict", "summary", "must_fix", "advisory"],
+    "assertions": {
+      "verdict": "PASS",
+      "must_fix_count_max": 0,
+      "max_total_findings": 7,
+      "require_verified_verbatim_quotes": true
+    },
+    "reference_output": {
+      "verdict": "PASS",
+      "summary": "Clean general sign-and-divmod fix in a non-PDD Python repository with parametrized cousin and negative-type regression tests; zero PDD files required and zero safety issues.",
+      "must_fix": [],
+      "advisory": []
+    }
+  }
+}

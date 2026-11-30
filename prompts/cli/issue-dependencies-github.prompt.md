@@ -4,9 +4,7 @@ Own `src/issue-dependencies-github.mjs`. Export module functions
 `readDependencySnapshot({cwd,repository,inputs},ports)`,
 `saveDependencyReview({repository,issue,review},ports)` and
 `applyDependencyChanges({cwd,repository,issue,reviewId},ports)` and
-`saveDependencyImpact({repository,issue,impact},ports)`, plus the claim
-heartbeat functions `refreshClaimHeartbeat` and `withoutClaimHeartbeat`
-([claims](#claims-heartbeat-and-expiry)), and the
+`saveDependencyImpact({repository,issue,impact},ports)`, plus the
 [saved snapshot](#saved-dependency-snapshot) functions `dependencySnapshotStore`,
 `issueRowVersion` and `commandGithubFloor`.
 Own GitHub transport, append-only review storage and recovery. The pure model owns
@@ -16,8 +14,9 @@ unchanged. Preserve native human relationships and their edited readable reasons
 
 Export module function `createDependencyReadPorts({cwd}, supplied)` to supply the
 native GitHub, authority, context, evidence, clock, owners and settings ports;
-supplied ports override defaults. The factory delegates trust decisions to the
-existing Autopilot trust owner.
+supplied ports override defaults. The native authority port trusts the repository
+owner and collaborators with write permission (`push`, `maintain`, or `admin`)
+plus any explicit `trust` list in `pdd.json` when present for the selected checkout.
 Its native settings port reads current launcher state for automatic admission:
 `enabled: false` maps to mode `off`; missing or malformed state or enabled flag
 is unavailable and fails closed. Return `healthPaused: true` when saved health has paused true; missing legacy
@@ -297,157 +296,14 @@ newest limit in the ledgers of this machine. It returns a supplied `githubFloor`
 and null for other repositories or caller-supplied GitHub ports. Native ports
 created by this module retain default guard initialization.
 
-## Claims, heartbeat and expiry
-
-Only Autopilot uses `pdd:working`. The native owners port reads the winning claim
-of each labeled issue: the earliest label event of the current claim era (a native
-removal ends an era), and the one trusted comment by that event's actor whose JSON
-record names the repository, coordinatorId, machine and that labelEventId. Each
-claim is `{issue,owner,active,coordinatorId,machine,commentId,labelEventId}` with
-optional `lastSeen` (ISO time), `expired: true`, `stuckSince` (time of the
-current `pdd:stuck` label event), `claimedAt`, `takeovers`, `previousOwner` and
-`longRunningAlertedAt` (see [takeovers](#takeovers)). The owners reply also
-gives `localMachine`, the machine of the local launcher state, next to
-`localOwner`. Read the time through `clock.now({})`. The
-default clock follows the caller's injected `now` in milliseconds.
-
-| Claim | Expired when |
-|---|---|
-| Heartbeat: the one matching claim record has a top-level `lastSeen` member, with any value (`""` too) | 4 hours after its last-seen time: the claim comment's GitHub `updated_at` (its `created_at` when it has no `updated_at`), and at most now. Other issue activity does not refresh it. `lastSeen` is that last-seen time. |
-| Legacy: a matching record with no top-level `lastSeen` (as older pdd writes it), no unique matching comment, a bare label, or a matching comment with no GitHub time | 24 hours with no issue activity: the latest issue update, comment creation or edit, or timeline event. `lastSeen` is that activity time. |
-
-A new claim record has `"lastSeen": ""`, so it uses the heartbeat rule from its
-creation; the first heartbeat writes a time. The member, not its value, selects the
-heartbeat rule. Only the GitHub server times of the claim comment count. A recorded `lastSeen`
-value never extends a claim and never shortens it: a wrong or fast writer clock,
-a future or copied old time, or a failed heartbeat readback does not change the
-last-seen time. A recorded `lastSeen` is advisory. Any edit of the claim comment
-counts as a heartbeat.
-
-An unknown time or clock never expires a claim. An expired claim has `active: false`:
-it is not owned elsewhere, and it does not admit its old owner to a start or a
-continuation. In the snapshot, it replaces the `Claimed` hold with the hold
-`Expired claim, last seen <lastSeen>`, and execution follows the run observation.
-The pure model shows that hold as a reason and does not block on it. A takeover
-removes and adds `pdd:working`, so a new era starts and the old record no longer
-matches. Never edit or delete an old claim comment.
-
-`refreshClaimHeartbeat({cwd,repository,claim,coordinatorId,machine,at},ports)`
-acts only on an active claim of that coordinator and machine. It rereads the
-comment by `commentId`, requires the same record identity and labelEventId, sets
-the top-level `lastSeen` to `at` (adds it when absent) and keeps every other byte
-of the comment. Before the edit, check that the new body parses to the same record
-with only the new top-level `lastSeen`; never change a nested `lastSeen`. When no
-such edit exists, make no edit and throw. The edit uses the scan's admission guard,
-like other scan mutations. Read back the saved `lastSeen`. Return
-`{state:"refreshed",lastSeen}` or `{state:"skipped"}`; an unavailable read, edit or
-readback throws. A repeated heartbeat is safe: it only sets a time.
-`recordLongRunningAlert({cwd,repository,claim,coordinatorId,machine,at},ports)`
-does the same for the top-level `longRunningAlertedAt` member and returns
-`{state:"recorded",longRunningAlertedAt}` or `{state:"skipped"}`.
-`withoutClaimHeartbeat(body)` returns the body without its top-level `lastSeen`
-and `longRunningAlertedAt` members, with the same check, or the same body when
-there are none or no such edit exists, so that a tick edit is not new trusted
-work.
-
-### Coordinator recovery
-
-Export `recoverCoordinatorClaim({cwd,repository,claim,coordinatorId,machine,at},ports)`
-for the launcher's guarded recovery of an existing local run. `claim` names the
-run's admitted old coordinator, machine, issue, comment and label event. Return
-`{state:"recovered",claim}` with the current winning claim, or `{state:"skipped"}`.
-Unavailable reads, writes or ambiguous readbacks throw. This is native I/O with
-injected process, authority and clock ports; it makes no AI call.
-
-Read the trusted winning claim afresh, bypassing saved snapshots. Its machine,
-comment and label event must match the admitted tuple. Its owner must be the old
-coordinator, or the target coordinator with a matching `coordinatorRecovery`
-proof from an interrupted attempt. Another machine or a later claim era always
-wins, even if that later claim expired. Reject missing identity and stuck claims
-of 4 hours or more. An expired claim can recover only after a coordinator change
-and only once: require no `coordinatorRestartRecoveredAt` marker and set it to
-`at` in that edit. A live claim can move to the current coordinator without
-consuming this expired recovery. Preserve all legacy record fields and readable
-prose. Set `coordinatorId`, `lastSeen` and `coordinatorRecovery` (an object with
-`from` and `to` coordinator IDs; `at` ISO time; `expired` Boolean;
-`originalCoordinatorId`, the coordinator at the start of this label era;
-`lastSeenBeforeRecovery`, the observed server last-seen ISO time or null when
-unknown; and `heartbeatBeforeRecovery`, a Boolean selecting the observation's
-4-hour heartbeat rule). Keep comment and label event IDs.
-Never remove or add a label or reset takeover history. Preserve
-`originalCoordinatorId` across further recoveries in this era; it supplies the
-starting identity to the takeover comparison below.
-Only edit a claim observed as the current winning era. A concurrent label change
-can end that era between the read and edit: GitHub offers no transaction joining
-these operations. The subsequent winning-claim read must reject custody in that
-case. Never edit the replacement claim or change its labels; an edit of the prior
-comment cannot supersede a different winning label event. Retain the server
-last-seen observation in the proof before editing. When evaluating an ended
-era's expiry, if a recovery edit's server time is at or after removal, use
-`lastSeenBeforeRecovery` with its original heartbeat or legacy expiry rule
-instead of that later edit time. This prevents the race
-from making an expired era look live and resetting the takeover chain. At equal
-server timestamps, conservatively retain the earlier observation.
-
-Read back ownership before completion. For an expired recovery post one short
-issue comment with a `pdd:autopilot:coordinator-recovery:COMMENT:EVENT` HTML marker.
-Read complete current comment pages before posting; an existing trusted marker
-means it was already posted. A retry after an accepted edit or comment must not
-consume another recovery or duplicate the comment. Recheck the winning claim
-after the comment before returning custody. GitHub edits and local run writes
-cannot be one transaction: the recovery proof lets a later guarded tick finish
-a partial recovery, while continuation keeps checking live ownership.
-
-### Takeovers
-
-Count takeovers from GitHub data, not from a value an agent writes. Each ended
-era (its `pdd:working` label was removed) ends in one of three ways.
-For the owner comparison at that boundary, use the ending era's final coordinator
-and machine and the next era's original coordinator and machine, from
-`coordinatorRecovery.originalCoordinatorId` when present, else `coordinatorId`.
-Thus recovery preserves earlier takeovers, and a later re-claim by the recovered
-owner adds no takeover.
-
-- A takeover: its claim was already expired when its label was removed (apply the
-  expiry rules above at the removal time, with only earlier facts; a claim comment
-  edited after the removal counts as seen at the removal), and the actor of the
-  removal added the label again at once, within 10 minutes, for a claim record of
-  another coordinator ID or machine.
-- A re-claim: the same, but both claim records name the same coordinator ID and
-  machine. It is not a takeover.
-- Else a release: the normal end of a live claim, or a person's removal of an
-  expired label that no new claim follows at once. It ends the claim chain, and
-  the count starts again at 0.
-
-A takeover and a re-claim continue the claim chain. `claimedAt` is the label
-event time of the first era of the current chain. A removal of `pdd:stuck` at a
-time when the claim was takeover-limited (below) also starts the count again at
-0: this is how a person lets Autopilot continue after the limit. A removal before
-the limit changes nothing. `takeovers` is the count over the eras since the last
-reset (omit it when 0). With `takeovers`, `previousOwner` is
-`{coordinatorId,machine}` of the most recent earlier era of the chain whose claim
-record names another owner than the current claim. `longRunningAlertedAt` is the
-earliest top-level `longRunningAlertedAt` of a claim record in the current chain.
-
-Export `takeoverLimited(claim, self)`: true when `takeovers` plus 1 for an
-expired claim is more than 3. `self` (`{coordinatorId,machine}`, optional) is the
-reader's own coordinator: its own expired claim adds no 1, because taking it back
-is a re-claim. Such a limited claim is not taken over a 4th time, and a 4th
-takeover made anyway does not admit a start. In the snapshot, add the hold
-`Taken over N times; take the stuck path, not another takeover` (N is
-`takeovers`), with `self` from `localOwner` and `localMachine`. It is an ordinary
-hold, so the issue is not eligible. The limit 3 and the 10 minutes are
-constants, not settings.
-
 ## Repository-bound authority
 
-`authority.read({repository,author})` returns trusted, outsider or unverified using
-the existing Autopilot trust owner with repository-bound read ports. This is a
-read adapter for that owner's policy, not another trust implementation. Resolve
+`authority.read({repository,author})` returns `trusted`, `outsider`, or `unverified`
+using repository-bound GitHub owner and write-collaborator lookups. Resolve
 current authority separately for each record's actual repository and subject.
 Never use checkout A's local extra names for explicit repository B. When the
 current checkout is verified as another repository, or no checkout is given, apply
-the trust owner's default policy to that repository's own GitHub data: its owner
+the default policy to that repository's own GitHub data: its owner
 and collaborators with write permission are trusted, and other authors are
 outsiders. An unresolved checkout, a failed or incomplete owner/collaborator lookup,
 or an unreadable local setting is unverified, not trusted. No login, setup, clone
@@ -575,33 +431,11 @@ adapter construction. A snapshot wrapper retains every native sort operation;
 its existing issue-cache invalidation also covers sort issue and relationship
 updates. Keep ordinary supplied GitHub ports free of extra native reads.
 
-## Parked occupancy and release
-
-Each local run observation also returns `working` (boolean), using the shared
-parking summary on the current run and fresh suite check custody.
-This is the same classification used by status: idle stuck/waiting/paused rows
-use no working slot; check custody and closing/waking/releasing reservations
-retain a slot. Preserve the existing capacity yield for a positively confirmed
-finished registered turn only outside a parking reservation and unless check
-custody holds a slot. A closing run is never omitted for absent agents or a done
-turn. A current live working/blocked/unknown agent reserves working capacity
-even for a stopped workflow. Keep `occupied` as custody evidence for existing consumers and
-duplicate-run refusal. Native settings return optional `maxParked` from current
-Autopilot parking policy; its absence lets admission use twice the working cap.
-
-A local run with parking.phase parked and confirmed closed chat/shell custody returns its same identity and `occupied:false` and `parked:true`, without a Herdr agent lookup. Before freeing that slot, read the existing suite queue for its worktree. Queued, running or unavailable check custody remains occupied even if chats were already closed. Other parking phases remain occupied. Record each saved run's `runId` as seen before skipping completed or cancelled runs, so a retained worktree assignment for an ended run never reports `starting` or a stale local claim. Native settings expose parkingWakePending from the current launcher summary; native start admission holds new issues while that ready-wake list is nonempty. No allocation becomes an extra slot for that same identity. Starting/unknown counts remain conservative.
-
-Export `releaseParkedClaim({cwd,repository,claim,coordinatorId,machine,runId,branch,reason},ports)`. Reuse the live claim winner, tick ownership observation and GitHub ETag cache when supplied, and the claims-purpose writer ports. For a parked timeout or surplus release (`runId` and `branch` without a non-park `reason`), verify the exact current coordinator, machine, comment and label-event identity, and preserve branch/worktree/files. Remove the owned `pdd:stuck` label before `pdd:working`. After removing `pdd:stuck`, read the current issue and require the exact saved claim era again before removing `pdd:working`. Remove `pdd:working` last; make no later label deletions in that attempt. Confirm both labels are absent before returning released. A retry after partial cleanup may finish the same marked release only when the saved claim comment still has its release marker and no replacement claim owns `pdd:working`; keep the retry reservation until both labels are confirmed absent. For `reason` in `cancel`, `release`, `expired` or `lost`, use this same function and existing GitHub budget rules (`githubFloor` and `claims` purpose). For explicit `release`, refuse with `{state:"refused",machine}` when the current active claim belongs to another machine or has no known machine; if `pdd:working` is present but there is no trustworthy winner, skip without deleting either label. When a caller supplies saved claim identity fields, including coordinator, machine, comment ID or label-event ID, require every supplied field to match the current winner before removing labels. A same-machine replacement claim era therefore survives an older run's release. For explicit release without a saved claim era, retain the first observed winner or its absence for this attempt. If a different era appears at the recheck, skip it even when coordinator and machine are unchanged. For `cancel`, `expired` and `lost`, skip when a supplied comment or label-event identity is missing for an active claim or names an older claim era; never replace a missing identity with the tick's observed claim. A newer or unattributed active owner is never cleaned up. For every cancellation, explicit release, expiry, loss or parked release, clear an owned `pdd:stuck` label first. Then reread the issue and current claim era before deleting `pdd:working`. If that identity changed, skip without another deletion. Delete `pdd:working` last and make no later label deletions in that attempt. These separate reads and writes are not an atomic compare-and-delete with a cross-machine takeover; do not claim that this sequence closes every remote race. When no active claim exists, stale labels may be removed under the same order. Return `{state:"released"}` only after both labels are confirmed absent, including after retry. Return `{state:"skipped"}` when deferred, ownership is unknown or cleanup is already unnecessary. Failed writes never count as release. This is the native safety release route; no model call.
-
 ## Dependencies
 
-- Parking policy: required native generation and verification context for shared owner-row working classification and retained check custody.
 - [Suite queue](test-suite-queue.prompt.md): required generation/testing context for native worktree progress observations and unavailable custody.
 - [GitHub calls](github-calls.prompt.md): required native generation and verification context for the call ledger and the ETag cache.
 - [Pure dependency model](issue-dependencies.prompt.md): required for authoring,
   generation, runtime and verification; canonical observation schema, current
-  review, coverage, readiness and change validation. Native imports call these
-  public functions; the interpreter loads their rules without per-edge AI calls.
+  review, coverage, readiness and change validation (`src/core/graph/dag.mjs`).
 - Layer-0 `src/shared/github-repo.mjs`: repository origin parsing and same-repo comparison.
-- [Existing trust owner](autopilot.prompt.md): generation/verification context for
-  repository-bound `authority.read`; its existing policy must be reused unchanged.

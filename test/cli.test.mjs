@@ -18,9 +18,9 @@ const capture = () => ({ text: '', write(value) { this.text += value; } });
 
 // Wrong: deleting the adapter leaves private catalog/validator routes or unknown help succeeds.
 test('ALPHA1: only local plans are admitted without Host disposition or forwarded arguments', () => {
-  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'product.contracts', 'graph', 'autopilot.doctor', 'autopilot.start', 'autopilot.suite', 'autopilot.status', 'autopilot.logs', 'autopilot.stop', 'autopilot.observe', 'autopilot.auto', 'autopilot.off', 'autopilot.trust', 'autopilot.untrust', 'autopilot.add', 'autopilot.release', 'autopilot.intake', 'autopilot.graph', 'autopilot.report', 'autopilot.regressions', 'autopilot.investigate', 'autopilot.alerts', 'autopilot.alert', 'autopilot.check-base', 'metrics', 'metrics.stages', 'metrics.skills', 'metrics.full', 'metrics.on', 'metrics.off', 'completion', 'help', 'version', 'version.detailed']);
+  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'product.contracts', 'graph', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'completion', 'help', 'version', 'version.detailed']);
   for (const argv of [[], ['--help'], ['-h'], ['help'], ['--version'], ['completion', 'bash'],
-    ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['autopilot', 'doctor'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--changed', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product', '--help'], ['autopilot', '--help']]) {
+    ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['autopilot', 'status'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--changed', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product', '--help'], ['autopilot', '--help']]) {
     const input = [...argv], plan = parseArgv(input);
     assert.equal(plan.hostArgv, undefined); assert.equal(plan.host, undefined); assert.deepEqual(input, argv);
   }
@@ -49,7 +49,7 @@ test('ALPHA4: actual packed package runs every advertised local command without 
     { cwd: root, env, encoding: 'utf8', timeout: 30000 }))[0];
   const archive = join(sandbox, pack.filename), names = pack.files.map(f => f.path);
   for (const required of ['bin/pdd.mjs', 'skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md',
-    'skills/pdd/references/stories.md', 'skills/pdd/references/verification.md', 'src/autopilot/job-rules.md']) assert.ok(names.includes(required), required);
+    'skills/pdd/references/stories.md', 'skills/pdd/references/verification.md', 'src/autopilot/playbooks/WORKFLOW.md']) assert.ok(names.includes(required), required);
   for (const file of readdirSync(join(root, 'skills'), { recursive: true }))
     if (file.startsWith('pdd/') && statSync(join(root, 'skills', file)).isFile()) assert.ok(names.includes(`skills/${file}`), file);
   // Installed examples require these six runnable scenarios; no native tests, fixtures or other test assets ship.
@@ -87,9 +87,9 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const or
   const skill = run(['--skill']); assert.equal(skill.status, 2); assert.equal(skill.stdout, '');
   for (const shell of ['bash', 'zsh']) {
     const result = run(['completion', shell]); assert.equal(result.status, 0, result.stderr);
-    // Both top-level `pdd doctor` and `pdd autopilot doctor` are supported; excluded commands remain absent.
+    // Top-level `pdd doctor` and `pdd autopilot status`/`tick` are supported; excluded commands remain absent.
     const autopilotChoices = result.stdout.split('\n').filter(line => /^\s*autopilot\) choices=/.test(line));
-    assert.equal(autopilotChoices.length, 1); assert.match(autopilotChoices[0], /\bdoctor\b/);
+    assert.equal(autopilotChoices.length, 1); assert.match(autopilotChoices[0], /\bstatus\b/); assert.match(autopilotChoices[0], /\btick\b/);
     assert.doesNotMatch(result.stdout.split('\n').filter(line => !line.includes('--kind)')).join('\n'), /\b(?:verify|phone|machine)\b|(?<!-)\bruntime\b/);
     const script = join(sandbox, `completion.${shell}`); writeFileSync(script, result.stdout);
     for (const context of ['root', 'autopilot']) {
@@ -98,7 +98,7 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const or
         : 'autoload -Uz compinit; compinit -D -i || exit 1; source "$1"; _describe() { print -rl -- "${choices[@]}"; }; if [[ $2 == root ]]; then words=(pdd ""); CURRENT=2; else words=(pdd autopilot ""); CURRENT=3; fi; _pdd';
       const completed = spawnSync(shell, [...(shell === 'bash' ? ['--noprofile', '--norc'] : ['-f']), '-c', probe, 'test', script, context], {env, encoding:'utf8'});
       assert.equal(completed.status, 0, completed.stderr);
-      assert.equal(completed.stdout.trim().split('\n').includes('doctor'), true);
+      assert.equal(completed.stdout.trim().split('\n').includes(context === 'root' ? 'doctor' : 'tick'), true);
     }
     if (shell === 'bash') {
       const loaded = spawnSync('bash', ['--noprofile', '--norc', '-c', 'source "$1"; COMP_WORDS=(pdd product ""); COMP_CWORD=2; _pdd_complete; printf "%s\\n" "${COMPREPLY[@]}"', 'test', script], { env, encoding: 'utf8' });
@@ -141,14 +141,15 @@ test('Direct Prompt Interpreter and product accept named local launchers; produc
   }
 });
 
-test('3157 autopilot release routes issue reference to runAutopilotLauncher', async () => {
+test('autopilot tick routes issue option to runAutopilotCommand', async () => {
   const stdout = capture(), stderr = capture(); let received;
-  const autopilotLauncher = { runAutopilotLauncher: async input => { received = input; return { exitCode: 0, message: 'Released the Autopilot claim for owner/repo#17.' }; } };
-  assert.equal(await runPdd(['autopilot', 'release', 'owner/repo#17'], { autopilotLauncher, cwd: '/chosen', packageRoot: '/bundle', stdout, stderr }), 0);
-  assert.equal(received.command, 'release');
-  assert.deepEqual(received.issues, ['owner/repo#17']);
-  assert.equal(stdout.text, 'Released the Autopilot claim for owner/repo#17.\n');
-  assert.throws(() => parseArgv(['autopilot', 'release']), CommandInputError);
+  const autopilot = { runAutopilotCommand: async input => { received = input; return { exitCode: 0, stdout: 'Tick completed for issue #17.\n', stderr: '' }; } };
+  assert.equal(await runPdd(['autopilot', 'tick', '--issue', '17', '--dry-run'], { autopilot, cwd: '/chosen', packageRoot: '/bundle', stdout, stderr }), 0);
+  assert.equal(received.subcommand, 'tick');
+  assert.equal(received.flags['--issue'], '17');
+  assert.equal(received.flags['--dry-run'], true);
+  assert.equal(stdout.text, 'Tick completed for issue #17.\n');
+  assert.throws(() => parseArgv(['autopilot', 'tick', '--mode', 'bogus']), CommandInputError);
 });
 
 test('3578 pdd lint --local enforces default-on structural errors without pdd.json and exits 0 once fixed', async t => {
@@ -158,11 +159,11 @@ test('3578 pdd lint --local enforces default-on structural errors without pdd.js
   mkdirSync(join(repo, 'prompts/trust'), { recursive: true });
   writeFileSync(
     join(repo, 'prompts/trust/access.prompt.md'),
-    '# Access\n\nOwn `src/access.mjs`. Use `store.load` and `store.save`.\n\n## Dependencies\n\nNone.\n',
+    '# Access\n\nOwn `src/access.mjs`.\n\n## Dependencies\n\nNone.\n',
   );
   writeFileSync(
     join(repo, 'prompts/trust/service.prompt.md'),
-    '---\nkind: native-only\nreason: Native SQLite adapter.\n---\n\n# Service\n\n## Ports\n\n- `store.load`\n- `access.commit`\n\n## Dependencies\n\n- [access](access.prompt.md)\n',
+    '---\nkind: native-only\nreason: Native SQLite adapter.\n---\n\n# Service\n\n## Dependencies\n\n- [missing](missing.prompt.md)\n',
   );
   execFileSync('git', ['init', '-q'], { cwd: repo });
   execFileSync('git', ['add', '.'], { cwd: repo });
@@ -172,11 +173,11 @@ test('3578 pdd lint --local enforces default-on structural errors without pdd.js
   const errOut = capture(), errErr = capture();
   const failCode = await runPdd(['lint', '--local'], { cwd: repo, env, stdout: errOut, stderr: errErr });
   assert.equal(failCode, 1);
-  assert.match(errErr.text, /Error:.*\[native-only-unknown-port\].*"access\.commit"/);
+  assert.match(errErr.text, /Error:.*\[broken-dependency-link\].*missing\.prompt\.md/);
 
   writeFileSync(
     join(repo, 'prompts/trust/service.prompt.md'),
-    '---\nkind: native-only\nreason: Native SQLite adapter.\n---\n\n# Service\n\n## Ports\n\n- `store.load`\n- `store.save`\n\n## Dependencies\n\n- [access](access.prompt.md)\n',
+    '---\nkind: native-only\nreason: Native SQLite adapter.\n---\n\n# Service\n\n## Dependencies\n\n- [access](access.prompt.md)\n',
   );
   const okOut = capture(), okErr = capture();
   const okCode = await runPdd(['lint', '--local'], { cwd: repo, env, stdout: okOut, stderr: okErr });

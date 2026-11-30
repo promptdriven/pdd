@@ -13,8 +13,6 @@ import {
   verifyFormalMutationControl,
 } from '../../src/core/formal-verify.mjs';
 import { EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED, runProve } from '../../src/core/prove.mjs';
-import { collectLiveEvidenceContract } from '../../src/autopilot/core/live-evidence.mjs';
-import { evaluateEvidenceContract } from '../../src/autopilot/gates/evidence-contract.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const HAS_PYTHON3 = spawnSync('python3', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).status === 0;
@@ -94,7 +92,7 @@ function gitSha(dir, ref = 'HEAD') {
 // ---------------------------------------------------------------------------
 // Test A: Fake standalone Z3/math spec model (zero production imports)
 // ---------------------------------------------------------------------------
-test('Test A: standalone spec model without production imports classifies as proved_spec_model and refuses proved_solver_code in pdd prove AND collectLiveEvidenceContract', async t => {
+test('Test A: standalone spec model without production imports classifies as proved_spec_model and refuses proved_solver_code in pdd prove', async t => {
   const repo = initGitRepo(t, 'pdd-formal-test-a-');
   const nodeBin = JSON.stringify(process.execPath);
   mkdirSync(join(repo, 'src'), { recursive: true });
@@ -153,33 +151,6 @@ test('Test A: standalone spec model without production imports classifies as pro
   assert.equal(refused.ok, false);
   assert.equal(refused.state, 'failed');
   assert.ok(refused.errors.some(e => e.includes('formal-spec-model-refused')));
-
-  // 4. Real `collectLiveEvidenceContract` + `evaluateEvidenceContract` MUST HOLD when proved_solver_code is claimed!
-  const live = await collectLiveEvidenceContract({
-    repo: 'acme/ledger',
-    job: {
-      head: headSha,
-      issue: 42,
-      title: 'Credit invariant',
-      body: 'Clamp negative credits.',
-      evidence: { formal: { state: 'proved_solver_code' } },
-    },
-    headTree: repo,
-    baseTip: baseSha,
-    changedFiles: ['src/ledger.mjs', 'test/ledger.formal.test.mjs'],
-    allTouchedFiles: ['src/ledger.mjs', 'test/ledger.formal.test.mjs'],
-  });
-  assert.equal(live.formalVerification.tier, 'proved_spec_model');
-  assert.equal(live.contractInput.requireCodeBoundFormal, true);
-  const verdict = evaluateEvidenceContract({
-    ...live.contractInput,
-    requireFrozenAcs: false,
-    requireBaseOracle: false,
-    requireGapCheck: false,
-  });
-  assert.equal(verdict.decision, 'HOLD');
-  assert.equal(verdict.checks.formalProofBinding.ok, false);
-  assert.equal(verdict.checks.formalProofBinding.tier, 'proved_spec_model');
 });
 
 // ---------------------------------------------------------------------------
@@ -514,7 +485,7 @@ test('polyglot static code-binding inspection across Go (cross-pkg & same-pkg sy
 
   // 3. Real pdd repo check: ALL existing `test/*.formal.test.mjs` files resolve real production imports!
   const pddFormals = readdirSync(join(REPO_ROOT, 'test')).filter(n => n.endsWith('.formal.test.mjs')).sort();
-  assert.ok(pddFormals.length >= 15, `expected >=15 existing formal tests in pdd repo, found ${pddFormals.length}`);
+  assert.ok(pddFormals.length >= 14, `expected >=14 existing formal tests in pdd repo, found ${pddFormals.length}`);
   for (const name of pddFormals) {
     const b = inspectFormalFileBinding({ root: REPO_ROOT, filePath: `test/${name}` });
     assert.equal(b.codeBound, true, `real pdd formal test test/${name} must resolve production imports`);

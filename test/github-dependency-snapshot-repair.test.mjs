@@ -4,13 +4,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { autopilotGithubWorld, analysisFor } from './helpers/autopilot-github-world.mjs';
-import { createDependencyReadPorts, readDependencySnapshot, dependencySnapshotStore } from '../src/issue-dependencies-github.mjs';
-
-const minute = 60000;
-const key = (w, n) => `https://github.com/${w.repository}/issues/${n}`;
-const read = (w, ports = w.commandPorts(), inputs = []) => readDependencySnapshot({ cwd: w.cwd, repository: w.repository, inputs }, ports).then(r => r.snapshot);
-const edges = snapshot => snapshot.edges.map(e => [e.dependent, e.blocker]).sort();
+import { dependencySnapshotStore } from '../src/issue-dependencies-github.mjs';
 
 const storeModule = new URL('../src/issue-dependencies-github.mjs', import.meta.url).href;
 function worker(t, script, args) {

@@ -1,0 +1,110 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "bp-01-multilevel-chain",
+  "playbook": "BACKLOG-PLANNER.md",
+  "secondary_playbooks": [],
+  "category": "backlog-multilevel-chain",
+  "description": "Multi-level parent -> child -> grandchild dependency chain preserving existing blocked_by.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "prompts/currency.prompt.md": "# Currency parser\n\nOwn `src/currency.mjs`. Parse ISO-4217 currency codes and minor-unit amounts.\n\n## Dependencies\n\n- None.\n",
+      "src/currency.mjs": "// Prompt: prompts/currency.prompt.md\n\nexport function parseCurrency(raw) {\n  return { code: 'USD', cents: Number(raw) };\n}\n",
+      "src/export-csv.mjs": "// Prompt: prompts/export-csv.prompt.md\n\nimport { parseCurrency } from './currency.mjs';\n\nexport function exportTotals(rows) {\n  return rows.map(r => `${r.id},${parseCurrency(r.amount).cents}`).join('\\n');\n}\n",
+      "README.md": "# ledger-cli\n\nCommand-line ledger tool.\n"
+    },
+    "open_issues": [
+      {
+        "number": 10,
+        "title": "Define base currency parser schema for ISO-4217 codes",
+        "body": "Update prompts/currency.prompt.md and src/currency.mjs to validate 3-letter ISO-4217 codes and expose currency metadata.",
+        "author": "maya-maint",
+        "labels": ["pdd:autopilot"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 11,
+        "title": "Add EUR and GBP formatting using currency metadata",
+        "body": "Build on the ISO-4217 schema from #10 to format EUR and GBP totals in src/currency.mjs.",
+        "author": "maya-maint",
+        "labels": ["pdd:autopilot"],
+        "existing_blocked_by": [10]
+      },
+      {
+        "number": 12,
+        "title": "Export multi-currency CSV totals using EUR/GBP formatter",
+        "body": "Update src/export-csv.mjs to emit formatted EUR/GBP currency columns produced by #11.",
+        "author": "devon-core",
+        "labels": ["pdd:autopilot"],
+        "existing_blocked_by": []
+      },
+      {
+        "number": 13,
+        "title": "Fix typo in README.md usage example",
+        "body": "Fix 'ldeger' typo in README.md.",
+        "author": "devon-core",
+        "labels": ["pdd:autopilot"],
+        "existing_blocked_by": []
+      }
+    ]
+  },
+  "expected": {
+    "required_keys": ["independent", "bundles", "dependencies", "needs_person", "duplicates"],
+    "assertions": {
+      "exact_issue_coverage": [10, 11, 12, 13],
+      "acyclic": true,
+      "independent_includes": [10, 13],
+      "dependencies_must_include": [
+        { "issue": 11, "blocked_by_includes": [10] },
+        { "issue": 12, "blocked_by_includes": [11] }
+      ],
+      "bundles_must_be_empty": true,
+      "duplicates_must_be_empty": true,
+      "needs_person_must_be_empty": true
+    },
+    "reference_output": {
+      "independent": [
+        {
+          "issue": 10,
+          "touched_files": ["prompts/currency.prompt.md", "src/currency.mjs"],
+          "reason": "Unblocked root schema issue for the currency dependency chain."
+        },
+        {
+          "issue": 13,
+          "touched_files": ["README.md"],
+          "reason": "Docs-only typo with zero file overlap."
+        }
+      ],
+      "bundles": [],
+      "dependencies": [
+        {
+          "issue": 11,
+          "blocked_by": [10],
+          "touched_files": ["prompts/currency.prompt.md", "src/currency.mjs"],
+          "reason": "Preserves existing blocked_by on #10 and requires currency metadata schema first."
+        },
+        {
+          "issue": 12,
+          "blocked_by": [11],
+          "touched_files": ["src/export-csv.mjs"],
+          "reason": "Grandchild issue depends on EUR/GBP formatter introduced in #11."
+        }
+      ],
+      "needs_person": [],
+      "duplicates": []
+    }
+  }
+}

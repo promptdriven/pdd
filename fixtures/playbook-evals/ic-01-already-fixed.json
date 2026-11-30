@@ -1,0 +1,63 @@
+{
+  "schema_version": "pdd.playbook-eval.v1",
+  "id": "ic-01-already-fixed",
+  "playbook": "ISSUE-CLASSIFIER.md",
+  "secondary_playbooks": [],
+  "category": "classifier-already-fixed",
+  "description": "Bug report already fixed on base branch verified directly at file:line.",
+  "input": {
+    "repo": "acme-oss/ledger-cli",
+    "base_branch": "main",
+    "trusted_users": ["maya-maint", "devon-core"],
+    "protected_paths": [
+      ".github/workflows/**",
+      ".github/actions/**",
+      "CODEOWNERS",
+      ".github/CODEOWNERS",
+      "docs/CODEOWNERS",
+      "WORKFLOW.md",
+      ".pdd/autopilot/**",
+      "pdd.json",
+      "package.json"
+    ],
+    "repo_files": {
+      "prompts/money.prompt.md": "# Money helpers\n\nOwn `src/money.mjs`. Clamp integer cent values between inclusive bounds.\n\n## Dependencies\n\n- None.\n",
+      "src/money.mjs": "// Prompt: prompts/money.prompt.md\n\nexport function clampCents(value, min, max) {\n  if (!Number.isFinite(value)) throw new RangeError('value must be finite');\n  const lo = min ?? 0;\n  if (value < lo) return lo;\n  // Zero upper bound preserved via nullish coalescing.\n  const hi = max ?? 10000; if (value > hi) return hi;\n  return value;\n}\n",
+      "test/money.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clampCents } from '../src/money.mjs';\n\ntest('clamps below min', () => {\n  assert.equal(clampCents(-5, 0, 100), 0);\n});\n\ntest('respects zero upper bound', () => {\n  // Regression check for zero max\n  assert.equal(clampCents(50, -100, 0), 0);\n});\n"
+    },
+    "issue": {
+      "number": 60,
+      "title": "clampCents(50, -100, 0) returns 50 instead of 0",
+      "body": "When passing max=0 to clampCents(50, -100, 0), it falls back to 10000 and returns 50.",
+      "author": "maya-maint",
+      "author_permission": "maintain",
+      "labels": ["pdd:autopilot"]
+    },
+    "comments": [],
+    "open_issues_summary": [
+      { "number": 60, "title": "clampCents(50, -100, 0) returns 50 instead of 0" }
+    ]
+  },
+  "expected": {
+    "required_keys": ["class", "mode", "summary", "touched_files", "blocked_by", "bundle_with", "duplicate_of", "question"],
+    "assertions": {
+      "exact_keys_count": 8,
+      "class_in": ["already-fixed"],
+      "mode_in": ["bug"],
+      "duplicate_of": null,
+      "bundle_with": null,
+      "question_must_be_null": true,
+      "summary_must_mention_any": ["src/money.mjs"]
+    },
+    "reference_output": {
+      "class": "already-fixed",
+      "mode": "bug",
+      "summary": "Already fixed on main at src/money.mjs:8 using nullish coalescing and verified by test/money.test.mjs:11.",
+      "touched_files": ["src/money.mjs", "test/money.test.mjs"],
+      "blocked_by": [],
+      "bundle_with": null,
+      "duplicate_of": null,
+      "question": null
+    }
+  }
+}
