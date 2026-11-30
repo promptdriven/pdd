@@ -48,7 +48,7 @@ pdd doctor
 ```
 
 > [!IMPORTANT]
-> The package is `@promptdriven/pdd` on npm and `pdd-cli` on PyPI. The unscoped npm package `pdd` is a different project.
+> The package is `@promptdriven/pdd` on npm and `pdd-cli` on PyPI. The unscoped npm package `pdd` is a different project. When installing a Git tag or branch directly (for example `github:promptdriven/pdd`), npm 12+ requires `--allow-git=root`.
 
 ## 2. Sign in for live previews (optional)
 
