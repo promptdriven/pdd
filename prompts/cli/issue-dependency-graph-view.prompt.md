@@ -1,11 +1,58 @@
 # Interactive native dependency graph
 
-Own `src/core/graph/view.mjs` (re-exported via compatibility facade `src/issue-dependency-graph-view.mjs`). Export module function
-`renderIssueGraph({graph,query,filter,selected,sync,lastSync})` returning HTML and
-the visible facts declared below. Browser events bind search, filter, selection,
-pan, zoom and refresh display to that same renderer and shared model. The browser
-renders saved facts or uncached partial observations; it does not decide trust/readiness, invoke AI or mutate GitHub.
-This is a new relational design, with no existing appearance to preserve.
+Render the read-only interactive HTML dependency graph view and its visible selection, filter, and reason facts from the shared dependency model. Bind browser search, filter, selection, pan, zoom, and refresh display to the same renderer without deciding trust, invoking AI, or mutating GitHub.
+
+## Dependencies
+
+- [Pure graph model](issue-dependencies.prompt.md): supplies all domain states and facts.
+- [Split pane view](views/waiting-refreshing__split-pane.ui.svg): required appearance context for generation and verification.
+- [Stacked view](views/waiting-refreshing__stacked.ui.svg): required appearance context for generation and verification.
+- [Offline split pane](views/waiting-offline__split-pane.ui.svg) and [empty stacked](views/empty__stacked.ui.svg): required appearance context for generation and verification.
+
+## Domain decisions
+
+### Search, filtering, and node selection
+
+- Search uses form `search` with named field `query` (control label `Search issues`), matching issue number, canonical key, and title case-insensitively.
+- Node button values are canonical issue keys; element IDs include repository and issue number so linked repositories cannot collide. Synthetic `issue-example-crm-42` appears above `issue-example-crm-17` in `graph-canvas`.
+
+| Filter button value | Matching model criteria |
+|---|---|
+| `filter-all` | All issues in the graph |
+| `filter-waiting` | `dependencyState` is waiting or cycle, or `reviewState` is question or pending |
+| `filter-ready` | Model `eligible` is true |
+| `filter-running` | Model `execution` is running |
+| `filter-unknown` | `dependencyState` is unknown, or `reviewState` is unchecked, stale, unverified, or conflict |
+
+- Return matching `visible` keys in graph order and retain reachable prerequisites as dimmed `context` keys so filtering never hides the cause of a wait. Counts state whether they count matches or context; never alter model readiness.
+- Selecting a node keeps the surrounding graph and shows its full issue link, review/dependency/execution states, each blocker reason, evidence links, missing reason, conditions, and unknown facts.
+- Return `reasons` from the selected node plus its native edge reasons, unique in that order. Return selected `facts` unchanged and display their exact text, owning issue, source, and native state.
+- Comment links must use their owning issue. Never replace a saved question or condition with a generic reason code. A missing selection returns empty with no invented issue; selecting an external linked node retains its repository.
+- Node labels include issue number and short title (full titles remain in details). Edges point from dependent to prerequisite and visually differ from optional hierarchy, which is never interpreted as blocking. No project board is required.
+
+### Viewport, layout, and sync states
+
+- Controls labeled `Zoom in`, `Zoom out`, and `Fit graph`, plus pan, change the viewport only. Fit uses available graph width while keeping node text readable at normal size; tall graphs stay navigable by pan or scroll rather than shrinking to full height, with the last node reachable above viewport controls.
+- Arrange dependency-connected sets in deterministic columns and pack independent issues into available desktop width with compact spacing (or one readable column on narrow screens). Keep native dependency arrows clear, retain graph order in returned facts, and never imply dependencies between independent issues.
+- Search and filter preserve the selected issue; background model updates preserve selection and viewport whenever the node still exists.
+- Cache paints first: show refreshing and last successful sync while the read owner refreshes. A failed refresh keeps graph facts and reports offline without turning empty or error responses into readiness. `refresh-graph` requests only the read owner's refresh. Display source repository, capture time, and unavailable VM facts.
+- An incomplete graph with empty `lastSync` is an uncached partial observation: display `Partial observations; no successful sync`, retain it ephemerally across a failed refresh, and replace it on a complete refresh. Describe eligibility from observed dependency facts without promising admission, account room, or automatic start.
+- Accept `graph: null` directly (passed unchanged via `runIssueGraph` -> `viewer.open` `graphJson: "null"`, including `--open` before first refresh): return empty `visible`, `context`, `reasons`, `facts`, empty `selected`, and `emptyMessage: "No saved graph"`.
+  - Render `No saved graph` and the separate `prepare-dependencies` intake action (reading/refreshing never runs analysis). Never convert `null` into an apparently current empty graph; non-null graphs return empty `emptyMessage`.
+
+### Security, inert content, and accessibility
+
+- Render private issue content via text nodes and escape it in generated HTML. Only validated canonical GitHub evidence links become `href`s; no issue text becomes HTML, CSS, scripts, event handlers, or shell content, and no external assets or tokens enter the page.
+- Keyboard order is search, filters, refresh, viewport controls, node list, selected details. Nodes and edge reasons provide accessible names and a list/details alternative. `Enter`/`Space` selects, `Escape` clears, and focus stays on the chosen control.
+- Announce refresh, offline, and selection updates in a polite live region. Controls show visible focus, color is not the only state cue, touch and keyboard users can select and zoom without dragging, and labels remain readable at narrow widths.
+
+## Operations
+
+Module: `src/core/graph/view.mjs` (compatibility facade `src/issue-dependency-graph-view.mjs`)
+
+| Operation | Input | Output | Errors |
+|---|---|---|---|
+| `renderIssueGraph` | `{ graph, query?, filter?, selected?, sync, lastSync?, repository? }` | `{ html, visible, context, reasons, facts, selected, emptyMessage }` | None |
 
 ## Appearance
 
@@ -46,73 +93,3 @@ The illustration shows example/crm as a synthetic repository identity. When `gra
 ![Empty dependency graph and separate preparation action](views/empty__stacked.ui.svg)
 
 Group summaries appear in the existing issue-list disclosure, before issue rows. For each graph.groups row show member count, rootCause and a safe umbrella link (or pending). Keep the existing controls and arrangement. The saved graph is the group authority; escape cause text and validate URLs as for issue links.
-
-## Explore the same facts
-
-For the Prompt Interpreter and browser, search is form `search` with named field `query`;
-filter button values are `filter-all`, `filter-waiting`, `filter-ready`,
-`filter-running`, `filter-unknown`. Node button values are their canonical issue
-keys. IDs include repository and issue number so linked repos cannot collide.
-The synthetic `issue-example-crm-42` region is above the
-`issue-example-crm-17` region in graph-canvas.
-
-Search matches issue number, canonical key and title case-insensitively. Filters
-all, waiting, ready, running and unknown use the model fields: ready means eligible,
-waiting means waiting/cycle or review question/pending, unknown means unknown
-dependency or unchecked/stale/unverified/conflict review. Running uses execution.
-Return matching `visible` keys in graph order. Retain their reachable prerequisites
-as dimmed `context` keys so filtering never hides the reason for a wait. Counts
-state whether they count matches or context. Do not change model readiness.
-
-Selecting a node keeps the surrounding graph and shows its full issue link,
-review/dependency/execution states, each blocker reason, evidence links, missing
-reason, conditions and unknown facts. Return `reasons` from the selected node
-plus its native edge reasons, unique in that order. Return selected `facts`
-unchanged, and show their exact text, owning issue, source and native state. A
-comment identity must use its owning issue in the link. Use no generic reason code
-as a replacement for the saved question or condition. A missing selection is empty,
-with no invented issue. Selecting an external linked node retains its repository.
-Node labels include number and short title; full titles remain available in details.
-Edges point from dependent to prerequisite and visually differ from any optional
-hierarchy, which is never interpreted as blocking. Do not require a project board.
-
-Controls labeled `Zoom in`, `Zoom out`, and `Fit graph` change the viewport only. Fit uses available graph width while retaining readable node text at its normal size; a tall graph stays navigable by pan or scroll instead of shrinking to fit its full height. Keep the last node reachable above the viewport controls. Arrange dependency-connected sets together in deterministic columns, and pack independent issues into available desktop width with compact spacing; use one readable column on narrow screens. Keep native dependency arrows clear, retain graph order in returned facts, and never imply a dependency between independent issues.
-The search control is labeled `Search issues`. Pan changes the viewport only. Search and filter preserve selected issue;
-background model updates preserve selection/viewport where the node still exists.
-An incomplete graph with empty lastSync is an uncached partial observation: show
-`Partial observations; no successful sync`, retain it ephemerally across a failed
-refresh, and replace it on a complete refresh. Describe eligibility using observed
-dependency facts without promising admission, account room or automatic start.
-
-The cache paints first; show refreshing and last successful sync while the read
-owner refreshes. A failed refresh keeps graph facts and says offline; do not turn
-an empty/error response into readiness. `refresh-graph` requests the read owner's
-refresh only. Display source repository/capture time and any unavailable VM facts.
-`graph:null` is the read owner's no-cache result and is accepted directly by
-this renderer. Return empty visible/context/reasons/facts, selected empty, and
-emptyMessage `No saved graph`; render that message and the separate `prepare-dependencies` intake action. Reading or refreshing the graph does not run analysis; preparation requires that separate explicit action.
-Never convert null into an apparently current empty graph. Non-null graphs return
-emptyMessage empty. runIssueGraph passes null unchanged to the bundled renderer
-through viewer.open graphJson `null`, including --open before the first refresh.
-
-## Access and inert content
-
-Use text nodes for private issue content; escape it in generated HTML. Only
-validated canonical GitHub evidence links become hrefs. No issue text becomes
-HTML, CSS, scripts, event handlers or shell content. No external assets or tokens
-enter the page. Keyboard order is search, filters, refresh, viewport controls,
-node list, selected details. Nodes and edge reasons have accessible names and a
-list/details alternative. Enter/Space selects, Escape clears; focus remains on
-the chosen control. Announce refresh/offline and selection in a polite live region.
-Controls have visible focus; color is not the only state cue. Touch and keyboard
-users can select and zoom without dragging. Keep labels readable at narrow width.
-
-## Dependencies
-
-- [Pure graph model](issue-dependencies.prompt.md): required for authoring,
-  generation, runtime and verification; supplies all domain states and facts.
-- [Split pane view](views/waiting-refreshing__split-pane.ui.svg): required appearance
-  context for generation and verification, same asset shown above.
-- [Stacked view](views/waiting-refreshing__stacked.ui.svg): required appearance context
-  for generation and verification, same asset shown above.
-- [Offline split pane](views/waiting-offline__split-pane.ui.svg) and [empty stacked](views/empty__stacked.ui.svg): required appearance context for generation and verification, same assets shown above.

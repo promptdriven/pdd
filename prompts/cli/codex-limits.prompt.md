@@ -1,59 +1,73 @@
 # Read Codex account limits
 
-Own `src/codex-limits.mjs`. Export async `readCodexLimits({command,cwd,env,weeklyStopPercent}, ports={})`
-with `spawn` injectable. Start only command `app-server --listen stdio://` with
-this exact environment. Exchange newline-delimited JSON: initialize id 1 with
-clientInfo name pdd_health, title PDD health, version 1; after its successful
-reply send initialized and account/rateLimits/read id 2. Send no other method,
-including model, thread, turn, auth, logout, credit, purchase or reset methods.
-Discard stderr. Stop this child after a response or failure; bound the exchange to
-10 seconds and 1 MiB output. End its input and send SIGTERM, then wait for the
-child's close before returning the selected result, with at most 1 second for
-cleanup after selecting that result. After 500 milliseconds, send SIGKILL if
-the direct child has not exited. If close still has not arrived after another
-500 milliseconds, destroy this connection's stdin, stdout and stderr, unref the
-child and return the selected result. A descendant holding an inherited pipe
-must not prevent completion. An already closed child or a failed spawn needs no
-stop. This allows ordinary shutdown effects to complete while keeping failed
-health observations finite. Never log or return raw messages, errors, credentials, account
-identity, credit balances or reset-credit metadata. Export `parseCodexLimits(reply, {weeklyStopPercent=97}={})`
-for the same response normalization.
-
-Return exactly `{state, resetAt, usedPercent}`. States are healthy, limited or
-unknown; resetAt is epoch milliseconds or null; usedPercent is a number or null.
-Use the codex bucket in rateLimitsByLimitId when present, else rateLimits.
-A short primary window (such as 300 minutes) blocks at 100% or above. Any
-secondary window, any primary window with `windowDurationMins >= 1440` (such as
-OpenAI Pro accounts reporting their 7-day 10,080-minute weekly window in
-`primary` with `secondary: null`), or a single-window Pro or credit-enabled
-account (`secondary == null` without a shorter `windowDurationMins` when
-`planType === "pro"` or `credits.hasCredits === true`) blocks at
-`weeklyStopPercent` (default 97%, finite in `(0, 100]`) or above so Pro and
-credit-enabled accounts stop before paid extra credits burn. A nonblank
-rateLimitReachedType or `spendControlReached === true` (on the bucket or reply)
-also blocks. Preserve a block with unknown reset time.
-A window is valid only with finite usedPercent >=0; resetsAt may be null or a
-finite nonnegative Unix seconds value within Date range. Missing windows with
-no explicit reached type, malformed windows/bucket, protocol errors, missing
-binary, timeout and early exit are unknown. Maximum used percent is returned.
-Each parsed protocol frame must be a non-null, non-array object. A JSON null,
-array or scalar is a protocol error: return unknown and stop the child without
-throwing from the stream callback.
-For reached windows return the latest reset (both must clear); if any has unknown
-reset return null. A past reset timestamp alone never proves recovery: read the
-account again. Unknown returns null metrics. Ignore all unrelated fields.
-
-Also export `parseCodexUsageWindows(reply, {weeklyStopPercent=100}={})` and async
-`readCodexUsageWindows({command,cwd,env,weeklyStopPercent=100,timeoutMs=10000}, ports={})`
-over the same bounded `app-server --listen stdio://` exchange. They preserve
-`parseCodexLimits` / `readCodexLimits` unchanged and return normalized 5-hour and
-7-day usage window fields `{state, resetAt, usedPercent, five_hour_used_percent,
-five_hour_reset_at, weekly_used_percent, weekly_reset_at, limit_reached}` (ISO-8601
-UTC strings or null for `*_reset_at`) so Cloud account usage reports can record
-window exhaustion without touching reset credits.
+Probes a Codex CLI account's rate-limit status and usage windows over a bounded local App Server exchange without making model calls or touching paid reset credits. Normalizes primary and weekly quota windows so health checks, login pools, and Cloud usage reporters stop safely before exhausting quotas or burning paid credits.
 
 ## Dependencies
 
-Node child_process supplies a bounded subprocess transport. Protocol authority:
-[official App Server reference](https://developers.openai.com/codex/app-server).
-Only the initialization and rate-limit read protocol is required; no model call.
+None (no peer prompts). Node `child_process` supplies a bounded subprocess transport. Protocol authority: [official App Server reference](https://developers.openai.com/codex/app-server) (only initialization and rate-limit read are used; no model call).
+
+## Domain decisions
+
+### Bounded App Server exchange and shutdown
+
+```mermaid
+flowchart TD
+    A["Spawn Codex app-server"] --> B["Send initialize request"]
+    B --> C{"Valid object reply?"}
+    C -->|No| F["Classify as unknown"]
+    C -->|Yes| D["Send initialized and read rate limits"]
+    D --> E{"Valid limits reply within bounds?"}
+    E -->|No| F
+    E -->|Yes| G["Normalize windows and return result"]
+    F --> H["Graceful stop then forced cleanup"]
+    G --> H
+```
+
+- Start only `command` with arguments `app-server --listen stdio://` and the exact caller `env` and `cwd`.
+- Send newline-delimited JSON: `initialize` (id `1`) with `clientInfo` (`name`: `"pdd_health"`, `title`: `"PDD health"`, `version`: `1`).
+- After a successful `initialize` reply, send `initialized` and `account/rateLimits/read` (id `2`).
+- Send no other method, including model, thread, turn, auth, logout, credit, purchase, or reset methods.
+- Discard `stderr`, and bound the exchange to 10 seconds (`timeoutMs` default `10000`) and 1 MiB of output.
+- Each parsed protocol frame must be a non-null, non-array object; JSON `null`, an array, or a scalar is a protocol error that returns `unknown` and stops the child without throwing from the stream callback.
+- Already closed children and failed spawns need no stop. Otherwise end child `stdin`, send `SIGTERM`, and wait up to 1 second total for close before returning the selected result.
+- If the direct child has not exited after 500 ms, send `SIGKILL`. After another 500 ms without close, destroy `stdin`, `stdout`, and `stderr`, unref the child, and return so descendants holding inherited pipes cannot hang completion.
+- Never log or return raw messages, errors, credentials, account identity, credit balances, or reset-credit metadata.
+
+### Window validation and blocking rules
+
+Select the `codex` bucket in `rateLimitsByLimitId` when present, else `rateLimits`, ignoring all unrelated fields. A window is valid only with finite `usedPercent` at least `0`, and `resetsAt` either `null` or a finite non-negative Unix seconds value within `Date` range.
+
+| Condition | Result state | Threshold / metric rule |
+|---|---|---|
+| Short primary window (such as 300 minutes) | `limited` | Blocks at `100%` or above |
+| Secondary window, or primary with `windowDurationMins` at least `1440` (e.g. 7-day 10,080-minute OpenAI Pro window with `secondary` null) | `limited` | Blocks at `weeklyStopPercent` or above (finite in `(0, 100]`) |
+| Single-window Pro or credit-enabled account (`secondary` absent or `null`, no shorter `windowDurationMins`, and `planType` is `"pro"` or `credits.hasCredits` is `true`) | `limited` | Blocks at `weeklyStopPercent` or above so Pro and credit-enabled accounts stop before paid extra credits burn |
+| Nonblank `rateLimitReachedType` or `spendControlReached` is `true` (on bucket or reply) | `limited` | Blocks immediately; preserve a block even when reset time is `null` |
+| Missing windows with no explicit reached type, malformed bucket/window, protocol error, missing binary, timeout, or early exit | `unknown` | All metric fields return `null` |
+| Valid windows below all thresholds | `healthy` | Maximum `usedPercent` returned |
+
+- For reached windows, return the latest reset timestamp across reached windows (all must clear); if any reached window has an unknown reset, return `null`.
+- A past reset timestamp alone never proves recovery; callers must read the account again.
+- `parseCodexUsageWindows` and `readCodexUsageWindows` preserve `parseCodexLimits` / `readCodexLimits` behavior unchanged and add normalized 5-hour and 7-day fields (ISO-8601 UTC strings or `null` for `*_reset_at`) for Cloud usage reports without touching reset credits.
+
+## Operations
+
+Owned module: `src/codex-limits.mjs`.
+
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `readCodexLimits` | `{command, cwd, env, weeklyStopPercent=97}`, `ports={spawn?}` (async) | `{state, resetAt, usedPercent}` | None | None |
+| `parseCodexLimits` | `reply`, `{weeklyStopPercent=97}={}` | `{state, resetAt, usedPercent}` | None | None |
+| `readCodexUsageWindows` | `{command, cwd, env, weeklyStopPercent=100, timeoutMs=10000}`, `ports={spawn?}` (async) | `{state, resetAt, usedPercent, five_hour_used_percent, five_hour_reset_at, weekly_used_percent, weekly_reset_at, limit_reached}` | None | None |
+| `parseCodexUsageWindows` | `reply`, `{weeklyStopPercent=100}={}` | `{state, resetAt, usedPercent, five_hour_used_percent, five_hour_reset_at, weekly_used_percent, weekly_reset_at, limit_reached}` | None | None |
+
+### Output field types
+
+| Field | Type | Notes |
+|---|---|---|
+| `state` | `"healthy"`, `"limited"`, or `"unknown"` | Always present |
+| `resetAt` | epoch ms number or `null` | `null` when unknown or no block reset |
+| `usedPercent` | number or `null` | Maximum valid window `usedPercent`, or `null` when `unknown` |
+| `five_hour_used_percent`, `weekly_used_percent` | number or `null` | Usage window percentages (`*UsageWindows` only) |
+| `five_hour_reset_at`, `weekly_reset_at` | ISO-8601 UTC string or `null` | Usage window reset times (`*UsageWindows` only) |
+| `limit_reached` | boolean | Whether any limit condition triggered (`*UsageWindows` only) |

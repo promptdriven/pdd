@@ -1,240 +1,147 @@
 # GitHub calls: count, budget and conditional reads
 
-Own `src/github-calls.mjs`. Autopilot uses the person's own `gh` sign-in. Its
-REST limit (5,000 calls each hour for a person) is also the limit of the
-person's own work. Several coordinators on one login used the whole limit. This
-module counts each `gh` call that pdd makes, keeps a small local ledger for each
-repository on this machine, tells the tick when to read less, and keeps ETags
-and bodies for conditional reads. It makes no GitHub call itself and adds no
-credentials. It counts only the calls that pdd runs: the `gh` calls that the
-coordinator and worker chats make themselves are not counted.
+Count every `gh` CLI call that `pdd` runs in a per-repository local ledger, compute hourly rate-limit budgets and status summaries, and cache ETags for conditional reads. Keep Autopilot coordinators from exhausting a user's shared 5,000-calls/hour GitHub REST quota while making zero GitHub calls or credential additions directly.
 
-## Exports
+## Dependencies
 
-| Export | Result |
-|---|---|
-| `GITHUB_PURPOSES` | `['dependencies','claims','issues','pulls','writes','setup','other']`, in status order |
-| `GITHUB_SHARE`, `GITHUB_FLOOR` | The defaults `30` (percent) and `1000` (calls) |
-| `githubCall(args)` | `{api, method, endpoint, conditional}` of one gh argument list |
-| `githubPurpose(args)` | The purpose of a call that its caller does not name |
-| `githubRepository(args)` | The lowercase `owner/name` that a call names, or `null` |
-| `githubReply(text)` | `{status, etag, link, rate, body}` of a `gh api --include` reply, or `null` |
-| `githubEntry(args, outcome, purpose, at)` | One ledger entry |
-| `githubStateRoot(env, stateRoot)` | `stateRoot`, else `${PDD_STATE_DIR || join(XDG_STATE_HOME, 'pdd') || join(HOME, '.local', 'state', 'pdd')}/autopilot` |
-| `githubLedger({root, repository, fs})` | `{file, repository, record(entry), read(), compact(now)}` |
-| `githubMachineEntries({root, fs})` | The entries of every ledger under `root` |
-| `countGithubCalls(exec, {ledger, purpose, now})` | A runner like `exec` that records each `gh` call |
-| `nativeGithubCounter(exec, {env, stateRoot, purpose, fs, now})` | A counting runner that finds the ledger from the call |
-| `githubUsage(entries, now)` | The last hour: see [Usage](#usage) |
-| `githubBudgetSettings(value)` | `{share, floor}` from `autopilot.github` in `pdd.json` |
-| `githubBudget({usage, share, floor})` | See [Budget](#budget) |
-| `githubStatusLine({usage, machine, budget})` | The one status line |
-| `githubEtagCache({root, repository, fs, now})` | `{file, get(endpoint), set(endpoint, entry), save()}` |
-| `githubFloorGuard({floor, entries, now})` | `{floor, observe(reply), blocked(resource), stopped}`: see [Floor guard](#floor-guard) |
-| `githubFullLastPage(endpoint, items, next)` | True for a [full last page](#full-last-page): never read it with its ETag |
-| `githubListArgs(pick = '.')` | `['--paginate', '--jq', '.[] \| PICK \| tojson']`: every page of a list endpoint, one item per line, with no `--slurp` (gh before 2.48 has no `--slurp`, and Ubuntu ships gh 2.45) |
-| `githubListItems(stdout)` | The items of such a reply: each nonblank line parsed as JSON; a line that is a whole JSON list gives its items. Invalid JSON throws |
+None. Uses Node built-ins (`node:crypto`, `node:fs`, `node:path`) and injected `fs` (`node:fs`) and `now` (`Date.now`, milliseconds) ports.
 
-`fs` is the injected file port (native `node:fs`). `now` is a clock in
-milliseconds (native `Date.now`).
+## Domain decisions
 
-## One call
+### Call parsing and classification
 
-`githubCall` reads only the argument list. For `gh api`, the endpoint is the
-first word that is not an option and not the value of an option. These options
-take a value: `-X --method -H --header -f --raw-field -F --field --input -q --jq
--t --template --hostname --cache -p --preview`. The method is the `--method`
-value in capitals; without it, it is `POST` when a field or `--input` is given,
-as gh does, else `GET`. `api` is `graphql` for the endpoint `graphql`, else
-`rest`. `conditional` is true when a header `If-None-Match:` is sent. gh's own
-commands (`pr`, `issue`, `repo`, `auth`) use GraphQL: `api` is `graphql`,
-`method` is null and `endpoint` is empty.
-
-`githubPurpose` gives the first match:
+- Count only `gh` calls executed by `pdd`; coordinator and worker chats' own `gh` calls are never counted.
+- `githubCall(args)` inspects only the argument list. For `gh api`, the endpoint is the first token that is neither an option nor the value of a value-taking option (`-X`, `--method`, `-H`, `--header`, `-f`, `--raw-field`, `-F`, `--field`, `--input`, `-q`, `--jq`, `-t`, `--template`, `--hostname`, `--cache`, `-p`, `--preview`).
+- Method is uppercased `--method`; without it, `POST` when any field or `--input` is passed (matching `gh`), else `GET`. `api` is `'graphql'` for endpoint `graphql`, else `'rest'`. `conditional` is `true` when an `If-None-Match:` header is sent.
+- For `gh` built-in subcommands (`pr`, `issue`, `repo`, `auth`), `api` is `'graphql'`, `method` is `null`, and `endpoint` is empty.
+- `githubPurpose(args)` returns the first matching purpose below; a caller-named purpose inside `GITHUB_PURPOSES` (`['dependencies', 'claims', 'issues', 'pulls', 'writes', 'setup', 'other']`, in status order) overrides this table.
 
 | Call | Purpose |
 |---|---|
 | `gh auth …`, `gh repo …` | `setup` |
-| `gh pr view/checks/list/status/diff` | `pulls`; other `gh pr` commands are `writes` |
-| `gh issue view/list/status` | `issues`; other `gh issue` commands are `writes` |
-| Another gh command, or `gh api graphql` | `other` |
-| `gh api` with a method that is not `GET` | `writes` |
-| A path with `/dependencies/`, `/sub_issues` or ending in `/timeline` | `dependencies` |
-| `…/issues/comments/N` | `claims` (the claim comment and its heartbeat) |
+| `gh pr view/checks/list/status/diff` (other `gh pr` commands: `writes`) | `pulls` |
+| `gh issue view/list/status` (other `gh issue` commands: `writes`) | `issues` |
+| Another `gh` command, or `gh api graphql` | `other` |
+| `gh api` with a method other than `GET` | `writes` |
+| Path with `/dependencies/`, `/sub_issues`, or ending in `/timeline` | `dependencies` |
+| `…/issues/comments/N` (claim comment and heartbeat) | `claims` |
 | `…/pulls…`, check runs, check suites, commit status | `pulls` |
 | `…/issues…`, `…/collaborators…` | `issues` |
 | `user`, `rate_limit`, `repos/O/R`, contents, labels, git refs | `setup` |
 | Any other path | `other` |
 
-A caller that knows the purpose names it; a named purpose that is in
-`GITHUB_PURPOSES` wins over this table.
+- `githubRepository(args)` returns the first lowercase `owner/name` found from: `repos/OWNER/NAME` prefix of the endpoint, `--repo`/`-R` value, `https://github.com/OWNER/NAME/pull/N` or `/issues/N` argument, or the argument after `gh repo view`; otherwise `null`.
+- `githubReply(text)` parses a `gh api --include` reply starting with an HTTP status line (case-insensitive header names), returning `null` if none. Because `gh` exits 1 on 304 and prints headers, callers parse failed-command output too.
+  - `rate` is `null` without `x-ratelimit-remaining`, else `{ resource, remaining, limit, resetAt }` (`resource` is `x-ratelimit-resource`, defaulting to `'core'`; `resetAt` is `x-ratelimit-reset` in ms; `limit` and `resetAt` are omitted when absent).
+- `githubListArgs(pick = '.')` returns `['--paginate', '--jq', '.[] | PICK | tojson']` (every page, one item per line, avoiding `--slurp` because `gh` before 2.48 lacks it and Ubuntu ships 2.45). `githubListItems(stdout)` parses each nonblank line as JSON, flattening any line that is a JSON array and throwing on invalid JSON.
 
-`githubRepository` takes the first of: the `repos/OWNER/NAME` start of the
-endpoint, the value of `--repo` or `-R`, a `https://github.com/OWNER/NAME/pull/N`
-or `/issues/N` argument, or the name after `gh repo view`.
+### Ledger
 
-`githubReply` reads a reply that starts with an HTTP status line. Header names
-ignore case. `rate` is null without `x-ratelimit-remaining`; else it is
-`{resource, remaining, limit, resetAt}`: `resource` is `x-ratelimit-resource`
-(`core` when absent), `resetAt` is `x-ratelimit-reset` in milliseconds. `limit`
-and `resetAt` are absent when GitHub does not send them. gh exits with 1 for a
-304 reply and prints the headers: a caller reads the reply from the output of the
-failed command too.
+- Store each repository ledger at `ROOT/github/H.jsonl`, where `H` is the first 20 hex characters of the SHA-256 of lowercase `owner/name` (folder mode `0700`, file mode `0600`).
+- `githubStateRoot(env, stateRoot)` returns `stateRoot` when supplied; otherwise resolves the first defined base from `PDD_STATE_DIR`, `join(XDG_STATE_HOME, 'pdd')`, or `join(HOME, '.local', 'state', 'pdd')`, joined with `autopilot`.
 
-## Ledger
-
-The ledger of a repository is `ROOT/github/H.jsonl`, where `H` is the first 20
-hex characters of the SHA-256 of the lowercase `owner/name`. The folder has mode
-0700, the file 0600. Each line is one JSON entry:
-
-| Field | Meaning |
+| Ledger entry field | Meaning |
 |---|---|
-| `at` | Call end, milliseconds |
+| `at` | Call end time in milliseconds |
 | `repo` | Lowercase `owner/name` |
-| `api` | `rest` or `graphql` |
+| `api` | `'rest'` or `'graphql'` |
 | `purpose` | One of `GITHUB_PURPOSES` |
-| `status` | The HTTP status of the reply; else the `HTTP NNN` in gh's error text; else null |
+| `status` | HTTP status of reply, else `HTTP NNN` from `gh` error text, else `null` |
 | `conditional` | `true` only for a conditional request |
-| `resource`, `remaining`, `limit`, `resetAt` | Present when the reply had rate-limit headers |
+| `resource`, `remaining`, `limit`, `resetAt` | Present when reply carried rate-limit headers |
 
-`record` appends one line. `read` returns the entries of the file; a torn or
-invalid line is skipped. `compact(now)` rewrites the file with only the entries
-of the last 2 hours, through a temporary file and a rename, when an older entry
-exists. Measurement is best effort: a failed write or compact is lost, and it
-never changes or fails the call. A line that another process appends during a
-compact can be lost.
+- `record(entry)` appends one JSON line; `read()` skips torn or invalid lines; `compact(now)` rewrites with only entries from the last 2 hours via temp file and rename whenever an older entry exists. Measurement is best-effort: write/compact errors never alter or fail a call, and concurrent appends during `compact` can be lost.
+- `countGithubCalls(exec, { ledger, purpose, now })` wraps `(file, args, options)`: for `gh`, strips `options.purpose` and `options.repository`, invokes `exec`, records one entry using named purpose (else `purpose`, else `githubPurpose`), and returns or rethrows unchanged.
+  - `ledger` accepts an object, a `(args, repository)` resolver, or `null` (records nothing); non-`gh` programs run unchanged without those two options.
+- `nativeGithubCounter` resolves the ledger from `githubRepository(args)`, else valid `options.repository` (GraphQL omits repo from argv), under `githubStateRoot` so worktrees share it.
+  - Appends only when the ledger file already exists (created by the launcher's first call), so calls without a repo or existing ledger (including fake `gh` in tests) record nothing.
 
-`countGithubCalls` returns `(file, args, options)` that runs `exec`. For `gh`
-it removes `options.purpose` and `options.repository`, runs the call, then
-records one entry with the named purpose (else `purpose`, else `githubPurpose`)
-and returns the value or throws the error of `exec` unchanged. The ledger is an
-object, or a function of the arguments and `options.repository`; null records
-nothing. Other programs run unchanged, also without these two options.
-`nativeGithubCounter` uses the ledger of `githubRepository(args)`, else of a valid
-`options.repository` (a GraphQL call names none in its arguments), under
-`githubStateRoot`, so worktrees and the main checkout share it. It appends only
-to a ledger file that already exists: the launcher makes it with its first call,
-so a pdd command counts its calls for the repositories where Autopilot runs on
-this machine. A call without a repository, or for a repository without a
-ledger, is not recorded; so a test that puts a fake `gh` on PATH adds nothing
-to a real ledger.
+### Usage
 
-## Usage
+- `githubUsage(entries, now)` summarizes entries in `(now - 1 hour, now]` into `{ calls, rest, graphql, counted, conditional, notModified, byPurpose, rate }`.
+- `counted` counts REST calls excluding `304` replies (which do not consume quota). `notModified` counts `304` replies to conditional requests.
+- `rate` keeps, per resource, the newest `{ remaining, limit, resetAt, at }` among all supplied entries whose `resetAt > now`, omitting expired observations.
 
-`githubUsage(entries, now)` returns `{calls, rest, graphql, counted, conditional,
-notModified, byPurpose, rate}` for the entries with `now − 1 hour < at ≤ now`:
-all calls, REST calls, GraphQL calls, REST calls that count against the limit
-(all except 304 replies, because a 304 reply does not count), conditional
-requests, 304 replies of conditional requests, and the calls of each purpose.
-`rate` has, for each resource, the newest `{remaining, limit, resetAt, at}` of
-all given entries whose `resetAt` is later than `now`. An older observation
-is no longer valid after its reset, so it is left out.
+### Budget
 
-## Budget
+```mermaid
+flowchart TD
+  A["Evaluate machine usage and rate limits"] --> B{"Core or GraphQL below floor?"}
+  B -->|Yes| R["Reserve state: safety reads and heartbeats only"]
+  B -->|No| C{"Counted calls reached share limit?"}
+  C -->|Yes| L["Low state: defer non-essential dependency resyncs"]
+  C -->|No| N["Normal state: run all scheduled work"]
+```
 
-The share budget acts on the Autopilot tick. The reserve floor also covers
-native dependency observations for Autopilot repositories:
+- `githubBudgetSettings(value)` parses `autopilot.github` in `pdd.json`: `share` (integer `1..100`, default `GITHUB_SHARE = 30`) and `floor` (integer `>= 0`, default `GITHUB_FLOOR = 1000`); missing or invalid values take defaults.
+- `githubBudget({ usage, share, floor })` operates on machine-wide ledger usage: `allowed = floor(limit * share / 100)` using newest `core` limit else `5000`, and `used = usage.counted`. Returns `{ state, allowed, used, share, floor }`, plus `{ resource, remaining, resetAt }` for `'reserve'`.
 
-- `share` is the percent of the hourly REST limit that the counted calls of this
-  machine can reach before the tick defers its dependency re-sync (`low`). All
-  other reads and writes of the tick go on.
-- `floor` is the number of calls left below which the tick makes no GitHub call
-  until the reset, except the heartbeats of its own live claims (`reserve`). The
-  default is 1,000. Safety reads and other tools can still use this reserve.
-- Below the floor, the [floor guard](#floor-guard) also stops the non-safety reads
-  of the tick and native dependency observations for an Autopilot repository,
-  including `pdd dependencies prepare`, `complete`, direct snapshot reads and
-  automatic start. Safety reads and writes go on. Other `pdd` operations are
-  counted but do not wait for this floor. The coordinator and worker chats never
-  wait for the budget, and their own `gh` calls are not counted.
-
-`githubBudgetSettings(value)` reads `share` (an integer from 1 to
-100) and `floor` (an integer, 0 or more) from the object `autopilot.github` in
-`pdd.json`; a missing or invalid value takes the default.
-
-`githubBudget({usage, share, floor})` uses the entries of all ledgers on this
-machine. `allowed` is `floor(limit × share / 100)`, with the newest `core` limit,
-else 5000. `used` is `usage.counted`. The result is
-`{state, allowed, used, share, floor}`, and for `reserve` also
-`{resource, remaining, resetAt}`:
-
-| State | When | The tick |
+| State | Condition | Tick and CLI effect |
 |---|---|---|
-| `reserve` | The newest `core` or `graphql` remaining is less than `floor` (first `core`) | Makes no GitHub call until `resetAt`, except safety reads and live claim heartbeats |
-| `low` | Otherwise, `used ≥ allowed` | Defers non-essential dependency re-syncs and keeps heartbeats |
+| `reserve` | Newest `core` or `graphql` remaining `< floor` (checking `core` first) | Tick stops all GitHub calls until `resetAt` except safety reads and live claim heartbeats; floor guard also stops non-safety tick reads and Autopilot native dependency reads (`pdd dependencies prepare`, `complete`, direct snapshots, automatic start) |
+| `low` | Otherwise, `used >= allowed` | Tick defers non-essential dependency re-syncs while continuing all other reads, writes, and heartbeats |
 | `normal` | Otherwise | Works as usual |
 
-## Status line
+- Safety reads and writes continue under `reserve`. Other `pdd` commands are counted without waiting for the floor. Coordinator and worker chats never wait for the budget and their own `gh` calls are uncounted.
+- `githubStatusLine({ usage, machine, budget })` (`machine` defaults to `usage`, `budget` optional) returns one line:
+  `GitHub calls in the last hour: N (P1 C1, P2 C2); H of K conditional reads were 304 (X%); REST limit R of L left until HH:MMZ; budget S: Autopilot on this machine used U of A (Y%).`
+- Status line variations:
+  - In `reserve`, `S` is `reserve (M REST calls left, below the floor of F)` (or `GraphQL points` for `graphql`); `U` and `A` are machine counted and allowed calls.
+  - Purposes follow `GITHUB_PURPOSES` order (nonzero only; omit parens when 0 calls); use `no conditional reads` when 0 conditional reads; use `REST limit not seen in the last hour` without valid `core` rate; omit ` of L` without limit; omit budget part without `budget`; round `X`.
 
-`githubStatusLine({usage, machine, budget})` returns one line. `usage` is this
-repository's usage, `machine` the usage of all ledgers on this machine (default
-`usage`), `budget` is optional:
+### ETag cache
 
-`GitHub calls in the last hour: N (P1 C1, P2 C2); H of K conditional reads were 304 (X%); REST limit R of L left until HH:MMZ; budget S: Autopilot on this machine used U of A (Y%).`
+- `githubEtagCache({ root, repository, fs, now })` persists `ROOT/github/H.etags.json` (same `H`), mapping endpoint to `{ etag, body, next, at }` (`at` updated on `get` or `set`). `get` returns a saved entry with string `etag` and `body`, else `undefined`; `set` stores entries with nonempty `etag`.
+- Shared by the tick and `pdd` commands for one repository. `save()` reads the current file, overlays entries touched by this cache, keeps entries used within 24 hours newest-first (capped at 5,000 entries and 32 MiB of bodies), and writes via temp file and rename with mode `0600`.
+- A cache that neither got nor set any entry leaves the file untouched. Read or write errors fall back to an empty cache or lost save, costing only counted reads.
 
-In `reserve`, `S` is `reserve (M REST calls left, below the floor of F)`, with
-the budget's `remaining` and `floor`, and `GraphQL points` for the `graphql`
-resource. `U` and `A` are the budget's `used` and `allowed`: the counted calls
-of this machine, not the calls of the chats.
-
-The purposes come in `GITHUB_PURPOSES` order and only with a count; with no
-call the parenthesis is absent. Without conditional reads the second part is
-`no conditional reads`. Without a valid `core` observation the third part is
-`REST limit not seen in the last hour`. ` of L` is absent without a limit. The
-budget part is absent without `budget`. `X` is the rounded percentage.
-
-## ETag cache
-
-`githubEtagCache` keeps `ROOT/github/H.etags.json` (the same `H`), an object
-from endpoint to `{etag, body, next, at}`: the ETag, the exact body text and the
-next page path of a 200 reply, and the time (`now`) when this cache last got or
-set it. `get` returns a saved entry with a string `etag` and `body`, else
-undefined. `set` keeps an entry with a nonempty `etag`. The tick and the `pdd`
-commands of one repository share this file. So `save` merges: it reads the file
-as it is then, puts the entries that this cache got or set over it, and keeps
-the entries used in the last 24 hours, newest first, at most 5,000 entries and
-32 MiB of bodies. It writes through a temporary file and a rename, mode 0600. A
-cache that got or set no entry (it failed early) keeps the saved file. A read or
-write failure gives an empty cache or a lost save; it only costs counted reads.
-
-<a id="floor-guard"></a>
 ### Floor guard
 
-`githubFloorGuard({floor, entries, now})` starts from the newest valid rate of
-each resource in `entries` (as `githubUsage` gives it) and follows each later
-reply: `observe(reply)` takes the `rate` of a `githubReply` result, and a reply
-without rate headers changes nothing. `blocked(resource)` (default `core`) is
-true while the newest remaining of that resource is less than `floor` and its
-reset is not past; then `stopped` stays true for this guard. A caller asks
-`blocked('core')` before each non-safety REST read, and `blocked('core')` and
-`blocked('graphql')` before a non-safety GraphQL read (a dependency snapshot
-without REST reads is not complete anyway), and stops that read. Safety reads (claim
-checks, heartbeats, trust and permission reads, the reads that a write depends
-on and readbacks after writes) and writes never ask it. A rate-limit reply (403
-or 429 with no calls left) is a reply with remaining 0, so the reads after it
-stop at once instead of failing one by one.
+- `githubFloorGuard({ floor, entries, now })` initializes from the newest valid rate per resource in `entries` (matching `githubUsage`) and updates via `observe(reply)` from `reply.rate` (replies without rate headers change nothing).
+- `blocked(resource)` (default `'core'`) returns `true` while that resource's newest remaining `< floor` and its reset is not past, latching `stopped` to `true`.
+- Callers check `blocked('core')` before non-safety REST reads and both `blocked('core')` and `blocked('graphql')` before non-safety GraphQL reads.
+  - Safety reads (claim checks, heartbeats, trust/permission reads, pre-write reads, post-write readbacks) and writes never query it; rate-limit replies (`403`/`429` with 0 remaining) halt subsequent reads immediately.
 
-<a id="full-last-page"></a>
-### A full last page
+### Full last page
 
-GitHub's ETag covers only the body of a reply, and a 304 reply has no `Link`
-header. So when a list grows past a full page, that page keeps its body and its
-ETag, and a conditional read of it gets a 304 with the saved "no next page". The
-reader then never asks for the new page and reports the read as complete. In a
-list in ascending order (comments, the issue history, reviews) a full page never
-changes again, so the miss would last.
+- GitHub ETags hash only the response body and `304` omits `Link`, so a full ascending list page (comments, history, reviews) that grows past one page would otherwise return `304` with stale "no next page" and silently drop later pages.
+- `githubFullLastPage(endpoint, items, next)` returns `true` when `items` is a list, `next` is empty, and `items` has at least `P` entries (`P` = endpoint query `per_page` capped at `100`, else `30`). Callers omit saved ETags for full last pages; pages with a next link or fewer than `P` items stay conditional.
 
-`githubFullLastPage(endpoint, items, next)` is true when `items` is a list, `next`
-is empty and `items` has at least `P` entries. `P` is the `per_page` value of the
-endpoint's query (at most 100), else GitHub's default 30. A caller never sends the
-saved ETag for such a page: it reads the page in full and follows a new next
-page. A page with a next page, or with fewer than `P` entries, stays conditional:
-a new entry changes its body, or GitHub serves the saved next page.
+### Per-run cost attribution
 
-## Per-run cost attribution
+- `nativeGithubCounter` also accepts `costRun(options)` and `costRecord(runDir, entry)` ports. After each `gh` call, resolve the run from `options` (production: exact run worktree in `options.cwd` via Git common dir).
+- Default lookup memoizes `git rev-parse --path-format=absolute --git-common-dir` per resolved `options.cwd` per counter instance (wrapping `exec` via `Promise.resolve().then(...)` for synchronous test doubles; never caching missing/non-string `cwd`, dirs lacking `.git`, or failed/non-zero/empty `git` replies).
+- Cache resolved `cwd -> runDir`: non-null `runDir` matches stay cached; `null` records the `runs/` stat stamp (plus numeric run subdirs missing `status.json`) and re-scans `runs/` with zero extra `git rev-parse` calls when `runs/` changes or a previously missing `status.json` appears. Injected `costRun` runs directly unchanged.
+- Append the numeric call through `recordCostGithub` even for normal runs without an Autopilot ledger. Preserve original call result or error if attribution fails, and never allocate a repository-wide call to overlapping issues.
 
-`nativeGithubCounter` also accepts `costRun(options)` and `costRecord(runDir, entry)` ports. After each gh call, resolve the run from options (production: the exact run worktree in `options.cwd`, found by its Git common dir). The default lookup memoizes `git rev-parse --path-format=absolute --git-common-dir` per resolved `options.cwd` per counter instance (wrapping `exec` via `Promise.resolve().then(...)` so synchronous test doubles work cleanly, without caching missing/non-string `cwd`, directories lacking `.git`, or failed/non-zero/empty `git` replies) and caches resolved `cwd -> runDir` lookups: non-null `runDir` matches stay cached directly, while `null` results record the `runs/` directory stat stamp (and any numeric run subdirectories missing `status.json`) and re-scan `runs/` with zero extra `git rev-parse` calls whenever `runs/` changes or a previously missing `status.json` appears; an injected `costRun` port runs directly unchanged. Append the numeric call through `recordCostGithub` even for normal runs without an Autopilot ledger. Keep the original result/error if resolution or recording fails. Never allocate a repository-wide call to overlapping issues.
+## Operations
 
-## Dependencies
+Module: `src/github-calls.mjs`
 
-This module uses Node built-ins (`node:crypto`, `node:fs`, `node:path`) and the injected file port and clock. Its consumers, for navigation only: Autopilot (`src/autopilot/`) counts its GitHub calls, and the [dependency GitHub reader](issue-dependencies-github.prompt.md#conditional-reads) uses the ETag cache, the full-last-page rule and the floor guard.
+| Export | Input | Output | Errors |
+|---|---|---|---|
+| `GITHUB_PURPOSES` | Constant | `['dependencies','claims','issues','pulls','writes','setup','other']` | None |
+| `GITHUB_SHARE`, `GITHUB_FLOOR` | Constants | `30`, `1000` | None |
+| `githubCall` | `args` (`string[]`) | `{ api, method, endpoint, conditional }` | None |
+| `githubPurpose` | `args` (`string[]`) | Purpose string | None |
+| `githubRepository` | `args` (`string[]`) | Lowercase `owner/name` or `null` | None |
+| `githubReply` | `text` (string) | `{ status, etag, link, rate, body }` or `null` | None |
+| `githubEntry` | `args`, `outcome`, `purpose`, `at` | Ledger entry object | None |
+| `githubStateRoot` | `env`, `stateRoot?` | Autopilot state root path | None |
+| `githubLedger` | `{ root, repository, fs? }` | `{ file, repository, record(entry), read(), compact(now) }` | None |
+| `githubMachineEntries` | `{ root, fs? }` | Ledger entries across all files under `root` | None |
+| `countGithubCalls` | `exec`, `{ ledger, purpose?, now? }` | Counting `exec` wrapper | Rethrows `exec` error |
+| `nativeGithubCounter` | `exec`, `{ env?, stateRoot?, purpose?, fs?, now?, costRun?, costRecord? }` | Counting `exec` wrapper with optional cost attribution | Rethrows `exec` error |
+| `githubUsage` | `entries`, `now` | `{ calls, rest, graphql, counted, conditional, notModified, byPurpose, rate }` | None |
+| `githubBudgetSettings` | `value` | `{ share, floor }` | None |
+| `githubBudget` | `{ usage, share, floor }` | `{ state, allowed, used, share, floor, resource?, remaining?, resetAt? }` | None |
+| `githubStatusLine` | `{ usage, machine?, budget? }` | Formatted single-line summary | None |
+| `githubEtagCache` | `{ root, repository, fs?, now? }` | `{ file, get(endpoint), set(endpoint, entry), save() }` | None |
+| `githubFloorGuard` | `{ floor, entries, now }` | `{ floor, observe(reply), blocked(resource?), stopped }` | None |
+| `githubFullLastPage` | `endpoint`, `items`, `next` | `boolean` | None |
+| `githubListArgs` | `pick = '.'` | `['--paginate', '--jq', '.[] \| PICK \| tojson']` | None |
+| `githubListItems` | `stdout` (string) | Parsed JSON item array | Throws on invalid JSON |
+
+## Caller navigation
+
+Autopilot (`src/autopilot/`) counts its GitHub calls, and the [dependency GitHub reader](issue-dependencies-github.prompt.md#conditional-reads) uses the ETag cache, the full-last-page rule, and the floor guard.
