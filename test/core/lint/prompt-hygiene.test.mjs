@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { lintRepoProject } from '../../../src/core/lint/project-lint.mjs';
 import { formatDiagnosticLine } from '../../../src/core/lint/diagnostics.mjs';
 import { lintRepoAntiPatterns } from '../../../src/repo-hygiene-lint.mjs';
-import { lintTestFixedSleeps, lintTestUnexcusedSkips } from '../../../src/autopilot/lint-sleep-skip.mjs';
 
 function initGitRepo(t, prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -101,54 +100,6 @@ test('structural Story hard error (story-missing-criteria) fails closed while do
   assert.equal(report.ok, false);
   assert.equal(report.findings.some(f => f.path === 'user_stories/domain-rich.md'), false, `domain-rich Story must produce 0 findings: ${JSON.stringify(report.findings)}`);
   assert.ok(report.errors.some(e => e.includes('pdd/stories/no-criteria.md') && e.includes('[story-missing-criteria]') && e.includes('Fix:')));
-});
-
-test('Layer-2 autopilot/lint-sleep-skip catches unexcused JS/Python skips and Atomics.wait/timers sleeps while honoring tracking refs and polling', () => {
-  const jsSkips = [
-    "test.skip('broken without reason', () => {});",
-    "it('skipped bool', { skip: true }, () => {});",
-    "test('placeholder', { skip: 'todo' }, () => {});",
-    "test('runtime skip', t => { t.skip(); });",
-    "test.skip('tracked by #1234', () => {});",
-    "test('substantive reason', { skip: 'Requires macOS Metal GPU hardware unavailable in CI' }, () => {});",
-    "// pdd-allow-skip: platform guard",
-    "it.skip('annotated skip', () => {});",
-  ].join('\n');
-  const skipWarns = lintTestUnexcusedSkips(jsSkips, { path: 'test/skips.test.mjs' });
-  assert.equal(skipWarns.length, 4, skipWarns.join('\n'));
-  assert.match(skipWarns[0], /:1 \[test-unexcused-skip\]/);
-  assert.match(skipWarns[1], /:2 \[test-unexcused-skip\]/);
-  assert.match(skipWarns[2], /:3 \[test-unexcused-skip\]/);
-  assert.match(skipWarns[3], /:4 \[test-unexcused-skip\]/);
-
-  const pySkips = [
-    'import pytest, unittest',
-    '@pytest.mark.skip',
-    'def test_bare(): pass',
-    '@unittest.skip("todo")',
-    'def test_placeholder(): pass',
-    '@pytest.mark.skip(reason="Tracked in #4021 for upstream fix")',
-    'def test_tracked(): pass',
-    'def test_inline():',
-    '    pytest.skip()',
-  ].join('\n');
-  const pySkipWarns = lintTestUnexcusedSkips(pySkips, { path: 'tests/test_skips.py' });
-  assert.equal(pySkipWarns.length, 3, pySkipWarns.join('\n'));
-
-  const atomicsAndTimers = [
-    "import { setTimeout as delay } from 'node:timers/promises';",
-    "test('sleeps', async () => {",
-    '  const sab = new Int32Array(new SharedArrayBuffer(4));',
-    '  Atomics.wait(sab, 0, 0, 250);',
-    '  await delay(100);',
-    '  // pdd-allow-sleep: intentional TTL expiry',
-    '  await delay(100);',
-    '});',
-  ].join('\n');
-  const sleepWarns = lintTestFixedSleeps(atomicsAndTimers, { path: 'test/timers.test.mjs' });
-  assert.equal(sleepWarns.length, 2, sleepWarns.join('\n'));
-  assert.match(sleepWarns[0], /:4 \[test-fixed-sleep\]/);
-  assert.match(sleepWarns[1], /:5 \[test-fixed-sleep\]/);
 });
 
 test('Astra #13: lintRepoAntiPatterns compat export and 4-part fallback with separate Rerun:', t => {

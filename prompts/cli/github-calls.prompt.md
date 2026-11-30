@@ -160,8 +160,8 @@ else 5000. `used` is `usage.counted`. The result is
 
 | State | When | The tick |
 |---|---|---|
-| `reserve` | The newest `core` or `graphql` remaining is less than `floor` (first `core`) | Makes no GitHub call until `resetAt`, except the heartbeats of its own live claims ([tick](autopilot-launcher.prompt.md#timer-and-tick)) |
-| `low` | Otherwise, `used ≥ allowed` | Defers the dependency re-sync and keeps heartbeats ([tick](autopilot-launcher.prompt.md#timer-and-tick)) |
+| `reserve` | The newest `core` or `graphql` remaining is less than `floor` (first `core`) | Makes no GitHub call until `resetAt`, except safety reads and live claim heartbeats |
+| `low` | Otherwise, `used ≥ allowed` | Defers non-essential dependency re-syncs and keeps heartbeats |
 | `normal` | Otherwise | Works as usual |
 
 ## Status line
@@ -237,11 +237,4 @@ a new entry changes its body, or GitHub serves the saved next page.
 
 ## Dependencies
 
-- [Cost ledger](cost-ledger.prompt.md): required native generation and verification context for per-run call recording through the default costRecord port.
-
-This module also uses the injected file port and clock. Its consumers, for
-navigation only: the [Autopilot launcher](autopilot-launcher.prompt.md#timer-and-tick)
-counts its calls, applies the budget, shows the status line and reads review
-pages with the full-last-page rule; the
-[dependency GitHub reader](issue-dependencies-github.prompt.md#conditional-reads)
-uses the ETag cache, the full-last-page rule and the floor guard.
+This module uses Node built-ins (`node:crypto`, `node:fs`, `node:path`) and the injected file port and clock. Its consumers, for navigation only: Autopilot (`src/autopilot/`) counts its GitHub calls, and the [dependency GitHub reader](issue-dependencies-github.prompt.md#conditional-reads) uses the ETag cache, the full-last-page rule and the floor guard.

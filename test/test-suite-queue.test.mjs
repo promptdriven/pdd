@@ -5,8 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
-import { runPdd } from '../src/pdd-cli.mjs';
+import { spawn, spawnSync } from 'node:child_process';
 
 const capture = () => ({text:'', write(text) { this.text += text; }});
 const until = async (predicate, explanation) => {
@@ -113,15 +112,14 @@ test('dead waiter is removed from position while an orphan with a live child ret
   await until(() => f.started.length === 1, 'dead child can release its slot');
 });
 
-test('CLI rejects absent commands and invalid timeouts before execution', async () => {
-  for (const args of [[], ['--command','x','--timeout','-1'], ['--command','x','--timeout','121'], ['--command','x','--timeout','1.5']]) {
-    const stderr = capture();
-    const code = await runPdd(['autopilot','suite',...args], {stderr, stdout:capture()});
-    assert.equal(code, 2);
+test('direct suite entrypoint rejects absent commands and invalid timeouts before execution', () => {
+  for (const args of [['suite'], ['suite', '--command', 'x', '--timeout', '-1'], ['suite', '--command', 'x', '--timeout', '121'], ['suite', '--command', 'x', '--timeout', '1.5']]) {
+    const res = spawnSync(process.execPath, [resolve('src/test-suite-entry.mjs'), ...args], { encoding: 'utf8' });
+    assert.equal(res.status, 2, `${args.join(' ')}: ${res.stderr}`);
   }
 });
 
-test('--timeout 0 runs a suite with no time limit (a caller that watches it, such as the Autopilot core)', async t => {
+test('--timeout 0 runs a suite with no time limit (a caller that watches it, such as an external supervisor)', async t => {
   const f = fixture(t);
   const run = f.run(1, {timeout:'0'});
   await until(() => f.started.length === 1, 'the suite starts');
@@ -137,7 +135,7 @@ test('native CLI preserves cwd, explicit command variables, closed stdin, stdout
   const program = join(f.root,'fake-suite.cjs'), output = join(f.root,'native.json');
   writeFileSync(program, `const fs=require('node:fs'); fs.writeFileSync(process.env.SUITE_OBSERVATION, JSON.stringify({cwd:process.cwd(),value:process.env.SUITE_VALUE,stdin:fs.readFileSync(0,'utf8')})); console.log('suite-out'); console.error('suite-err'); process.exitCode=7;`);
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-  const child = spawn(process.execPath, [resolve('bin/pdd.mjs'),'autopilot','suite','--command',`SUITE_VALUE=${quote('literal $() value')} SUITE_OBSERVATION=${quote(output)} ${quote(process.execPath)} ${quote(program)}`], {cwd, env:f.env});
+  const child = spawn(process.execPath, [resolve('src/test-suite-entry.mjs'),'suite','--command',`SUITE_VALUE=${quote('literal $() value')} SUITE_OBSERVATION=${quote(output)} ${quote(process.execPath)} ${quote(program)}`], {cwd, env:f.env});
   let stdout = '', stderr = ''; child.stdout.on('data', value => stdout += value); child.stderr.on('data', value => stderr += value);
   const code = await new Promise(done => child.on('close', done));
   assert.equal(code, 7, stderr);
@@ -151,10 +149,10 @@ test('native timeout stops a suite process group before its descendant can act',
   // shortens only the execution clock, so the real signal path runs in milliseconds.
   f.ports.execute = async (command, options) => executeSuite(command, {...options, timeoutMs:1000});
   const program = join(f.root,'slow-suite.cjs');
-  writeFileSync(program, `const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(started)},'started'); setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'escaped'),1500)`)}],{stdio:'ignore'}); setInterval(()=>{},1000);`);
+  writeFileSync(program, "const {spawn}=require('node:child_process'); spawn(process.execPath,['-e','const fs=require(\"node:fs\"); fs.writeFileSync(process.argv[1],\"started\"); setTimeout(()=>fs.writeFileSync(process.argv[2],\"escaped\"),1500)',process.argv[2],process.argv[3]],{stdio:'ignore'}); setInterval(()=>{},1000);");
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   const stdout = capture();
-  const result = await runTestSuite({cwd:f.root, env:f.env, command:`${quote(process.execPath)} ${quote(program)}`}, {...f.ports, say: text => stdout.write(`${text}\n`)});
+  const result = await runTestSuite({cwd:f.root, env:f.env, command:`${quote(process.execPath)} ${quote(program)} ${quote(started)} ${quote(marker)}`}, {...f.ports, say: text => stdout.write(`${text}\n`)});
   assert.equal(result.exitCode, 124); assert.match(result.message, /timeout/);
   assert.equal(existsSync(started), true, 'the descendant reached its action before timeout');
   await new Promise(done => setTimeout(done, 1600));
@@ -182,7 +180,7 @@ test('separate CLI processes and the compatibility script share the same three n
     const cwd=join(root,`repo-${index}`), home=join(root,`profile-${index}`); mkdirSync(cwd); mkdirSync(home);
     const env={...process.env, HOME:home, PDD_SUITE_QUEUE:queue, PDD_VM_SUITE_LOCK:undefined, SUITE:command};
     const child=index===5 ? spawn('/bin/bash',[resolve('scripts/vm-suite-lock.sh')],{cwd,env})
-      : spawn(process.execPath,[resolve('bin/pdd.mjs'),'autopilot','suite','--command',command],{cwd,env});
+      : spawn(process.execPath,[resolve('src/test-suite-entry.mjs'),'suite','--command',command],{cwd,env});
     const item={child,cwd,output:'',ended:false}; child.stdout.on('data',value=>item.output+=value); child.stderr.on('data',value=>item.output+=value);
     item.done=new Promise(done=>child.once('close',code=>{item.ended=true;done(code);})); children.push(item);
     await until(()=>existsSync(queue) && readdirSync(queue).filter(name=>/^ticket-.*\.json$/.test(name)).length===index,'native invocation registers a suite ticket');

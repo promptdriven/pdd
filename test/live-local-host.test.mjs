@@ -16,7 +16,6 @@ import { renderCompletion } from '../src/completion.mjs';
 import { PUBLIC_COMMAND_ROUTES } from '../src/command-catalog.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { compileLocalManifest, validateLocalManifest, validateLocalRequest, executeLocalCommand, check, simulate, runTry, proseSha256 } from '../src/runtime-seam.mjs';
-import { evaluateValidationOutcome } from '../src/autopilot-validator.mjs';
 import { harbor, fakeRuntime, portsFor, TOKEN } from './helpers/runtime-fake.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -835,24 +834,4 @@ test('real CLI subprocess invocation handles validation errors and live-local te
     assert.match(res.stderr, /--live-local applies to Story runs/);
   }
   assert.equal(soloHits, 0);
-});
-
-test('autopilot validator recognizes --live-local execution evidence', () => {
-  const outcome = evaluateValidationOutcome({
-    mode: 'auto',
-    changedFiles: ['src/core/live-local-host.mjs'],
-    nativeOnlyFiles: ['src/core/live-local-host.mjs'],
-    offlinePassed: true,
-    e2eChecks: [{
-      kind: 'real-execution',
-      command: 'pdd test my-story --live-local --command-manifest /tmp/commands.json',
-      executed: true,
-      exitCode: 0,
-      passed: 1,
-      failed: 0,
-      skipped: 0,
-    }],
-  });
-  assert.equal(outcome.eligible, true);
-  assert.equal(outcome.decision, 'allow-merge');
 });

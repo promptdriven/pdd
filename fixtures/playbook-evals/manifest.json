@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.playbook-eval-manifest.v1",
-  "description": "Frozen synthetic replay evaluation fixtures for PDD Autopilot v2 playbooks.",
+  "description": "Frozen synthetic replay evaluation fixtures for PDD Autopilot playbooks.",
   "synthetic_repo": "acme-oss/ledger-cli",
   "fixtures": [
     {

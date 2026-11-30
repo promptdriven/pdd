@@ -6,25 +6,11 @@ import * as nativeFs from 'node:fs';
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import { runAutopilot } from './autopilot.mjs';
 import { githubOriginRepository } from './shared/github-repo.mjs';
 import { gitContext } from './shared/git-context.mjs';
 import { dependencyLinks, projectIssueGraph, validateDependencyChange } from './issue-dependencies.mjs';
 const stateDirFor = (ports = {}) => ports.stateDir ?? ((ports.env ?? process.env).PDD_STATE_DIR || join((ports.env ?? process.env).HOME || homedir(), '.local', 'state', 'pdd'));
 import { githubBudgetSettings, githubEtagCache, githubFloorGuard, githubFullLastPage, githubLedger, githubMachineEntries, githubReply, nativeGithubCounter } from './github-calls.mjs';
-import {
-  CLAIM_EXPIRES_AFTER,
-  claimRecord,
-  editClaimRecord,
-  heartbeatTimeForComment,
-  refreshClaimHeartbeat,
-  setOwnClaimTime,
-  takeoverLimited,
-  winningClaim,
-  withoutClaimHeartbeat,
-} from './autopilot/claims.mjs';
-export { refreshClaimHeartbeat, takeoverLimited, withoutClaimHeartbeat };
 
 const REVIEW = 'pdd-dependency-review:v1', IMPACT = 'pdd-dependency-impact:v1';
 const NATIVE_GITHUB = Symbol('native github'), NATIVE_OWNERS = Symbol('native owners'), LIVE_GITHUB = Symbol('live github');
@@ -733,15 +719,23 @@ function nativeAuthority(cwd, ports) {
     })());
     return scope.authorityData.get(key);
   };
+  const validLogin = name => typeof name === 'string' && name.trim().length > 0 && !/[\s\x00-\x1f\x7f]/.test(name);
   const authority = { read: async ({ repository, author }) => {
     const key = `${repository.toLowerCase()}\n${String(author ?? '').toLowerCase()}`;
     if (!scope.authorityResults.has(key)) scope.authorityResults.set(key, (async () => {
-      const { root, configKnown, raw, lookup } = await dataFor(repository);
-      const result = await runAutopilot({ action: 'isTrusted', author }, { cwd: root ?? cwd,
-        config: { read: async () => ({ raw }), save: async () => { throw Error('Read-only authority'); } },
-        github: { lookup: async () => ({ ...lookup, writers: [...lookup.writers] }) } });
-      if (!lookup.complete || !configKnown || result.exitCode !== 0) return { authority: 'unverified' };
-      return { authority: result.trusted ? 'trusted' : 'outsider' };
+      const { configKnown: initConfigKnown, raw, lookup } = await dataFor(repository);
+      let configKnown = initConfigKnown, extraTrust = [];
+      if (raw !== null) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed?.trust)) extraTrust = parsed.trust.filter(validLogin);
+        } catch { configKnown = false; }
+      }
+      if (!lookup.complete || !configKnown || !validLogin(author)) return { authority: 'unverified' };
+      const trusted = [lookup.owner, ...lookup.writers, ...extraTrust]
+        .filter(validLogin)
+        .some(name => name.toLowerCase() === author.trim().toLowerCase());
+      return { authority: trusted ? 'trusted' : 'outsider' };
     })());
     return scope.authorityResults.get(key);
   } };
@@ -894,71 +888,6 @@ async function launcherState(cwd, repository, ports) {
   return state && sameRepo(state.repo, repository) && state.cwd === root ? state : null;
 }
 
-const time = value => typeof value === 'string' ? Date.parse(value) : NaN;
-const iso = at => new Date(at).toISOString();
-
-// Recover only the still-winning claim era admitted by a local run. The proof in
-// the same edit makes a crash between remote ownership and local custody retryable.
-export async function recoverCoordinatorClaim({ cwd = '', repository, claim, coordinatorId, machine, at }, ports = {}) {
-  const skipped = { state: 'skipped' }, i = info(claim?.issue);
-  if (!repositoryName(repository) || !i || !sameRepo(i.repository, repository)
-    || !coordinatorId || !machine || claim.machine !== machine || !claim.coordinatorId || claim.coordinatorId === coordinatorId
-    || !/^[1-9][0-9]*$/.test(String(claim.commentId ?? '')) || !claim.labelEventId || !Number.isFinite(time(at))) return skipped;
-  const livePorts = createDependencyReadPorts({ cwd }, ports);
-  // No cached snapshot or conditional comment body supplies recovery authority.
-  const freshPorts = { ...livePorts, githubCache: null, dependencyReads: undefined };
-  const github = ports.github?.[LIVE_GITHUB] ?? ports.github ?? rawGithub(cwd, freshPorts), s = service(cwd, freshPorts);
-  const readWinner = () => winningClaim(repository, claim.issue, github, livePorts.authority, time(at), true);
-  const matches = current => current && current.machine === machine && current.commentId === claim.commentId && current.labelEventId === claim.labelEventId;
-  let current = await readWinner();
-  if (!matches(current) || ![claim.coordinatorId, coordinatorId].includes(current.coordinatorId)
-    || time(at) - time(current.stuckSince) >= CLAIM_EXPIRES_AFTER || takeoverLimited(current, { coordinatorId: claim.coordinatorId, machine })) return skipped;
-  const endpoint = `repos/${repository}/issues/comments/${claim.commentId}`;
-  const comment = (await s.api(endpoint, 'GET', undefined, 'claims', repository, true)).value;
-  const record = claimRecord(comment?.body);
-  if (String(comment?.id) !== claim.commentId || !record || !sameRepo(record.value.repository, repository)
-    || record.value.machine !== machine || record.value.labelEventId !== claim.labelEventId || record.value.coordinatorId !== current.coordinatorId) return skipped;
-  let proof = record.value.coordinatorRecovery;
-  const retry = current.coordinatorId === coordinatorId && proof?.from === claim.coordinatorId && proof?.to === coordinatorId
-    && typeof proof.expired === 'boolean' && Number.isFinite(time(proof.at));
-  if (current.coordinatorId === coordinatorId && !retry) return skipped;
-  if (current.expired && (retry || record.value.coordinatorRestartRecoveredAt)) return skipped;
-  if (!retry) {
-    proof = { from: claim.coordinatorId, to: coordinatorId, at: iso(time(at)), expired: current.expired === true,
-      originalCoordinatorId: record.value.coordinatorRecovery?.originalCoordinatorId ?? record.value.coordinatorId,
-      lastSeenBeforeRecovery: current.lastSeen ?? null,
-      heartbeatBeforeRecovery: Object.hasOwn(record.value, 'lastSeen') && Number.isFinite(heartbeatTimeForComment(comment)) };
-    const expected = { ...record.value, coordinatorId, lastSeen: iso(time(at)), coordinatorRecovery: proof,
-      ...(proof.expired ? { coordinatorRestartRecoveredAt: iso(time(at)) } : {}) };
-    // Replacing the one JSON block preserves the readable legacy claim comment.
-    const body = String(comment.body).replace(record.text, () => JSON.stringify(expected));
-    const saved = (await s.api(endpoint, 'PATCH', JSON.stringify({ body }), 'claims', repository)).value;
-    if (String(saved?.id) !== claim.commentId || !isDeepStrictEqual(claimRecord(saved.body)?.value, expected)) throw Error('Claim recovery readback is unresolved');
-  }
-  const recovered = value => matches(value) && value.active === true && value.coordinatorId === coordinatorId;
-  current = await readWinner();
-  if (!recovered(current)) return skipped;
-  if (proof.expired) {
-    const marker = `<!-- pdd:autopilot:coordinator-recovery:${claim.commentId}:${claim.labelEventId} -->`;
-    const comments = await allPages(github, repository, 'comments', i.issue, 'claims', true);
-    let posted = false;
-    for (const row of comments) if (String(row.body ?? '').includes(marker)
-      && (await livePorts.authority.read({ repository, author: row.user?.login })).authority === 'trusted') posted = true;
-    if (!posted) await s.api(`repos/${repository}/issues/${i.issue}/comments`, 'POST', JSON.stringify({ body: `Autopilot recovered this machine's run after a coordinator restart.\n\n${marker}` }), 'claims', repository);
-    current = await readWinner();
-    if (!recovered(current)) return skipped;
-  }
-  return { state: 'recovered', claim: current };
-}
-
-// The 24-hour alert (#3041): after delivering it, the owning coordinator writes the time
-// as the top-level longRunningAlertedAt of its own claim comment, so that no coordinator
-// of the same claim chain sends it again.
-export async function recordLongRunningAlert(args, ports = {}) {
-  const longRunningAlertedAt = await setOwnClaimTime('longRunningAlertedAt', args, ports);
-  return longRunningAlertedAt === null ? { state: 'skipped' } : { state: 'recorded', longRunningAlertedAt };
-}
-
 // One current custody observation for both dependency reconciliation and admission.
 async function readLocalOccupied({ cwd, repository }, ports = {}) {
   const context = await gitContext(cwd, ports);
@@ -1026,39 +955,12 @@ async function readLocalOccupied({ cwd, repository }, ports = {}) {
   return { runs, runsKnown };
 }
 
-// A live label batch avoids one REST call per unclaimed review subject. Only a
-// complete negative is useful; everything else still takes the full winner read.
-async function liveUnclaimed(cwd, repository, issues, ports) {
-  const unclaimed = new Set(), s = service(cwd, ports), [owner, name] = repository.split('/');
-  for (let offset = 0; offset < issues.length; offset += 25) {
-    const batch = issues.slice(offset, offset + 25);
-    const query = `query($owner:String!,$name:String!${batch.map((_, i) => `,$n${i}:Int!`).join('')}) { repository(owner:$owner,name:$name) { ${batch.map((_, i) => `i${i}:issue(number:$n${i}) { url labels(first:100) { nodes { name } pageInfo { hasNextPage } } }`).join(' ')} } }`;
-    try {
-      const reply = (await s.api('graphql', 'POST', JSON.stringify({ query, variables: { owner, name,
-        ...Object.fromEntries(batch.map((key, i) => [`n${i}`, info(key).issue])) } }), 'claims', repository, true)).value;
-      if (reply.errors?.length || !object(reply.data?.repository)) continue;
-      batch.forEach((key, i) => {
-        const row = reply.data.repository[`i${i}`], labels = row?.labels;
-        if (canonical(row?.url) === canonical(key) && Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false
-          && labels.nodes.every(label => object(label) && typeof label.name === 'string' && label.name)
-          && !labels.nodes.some(label => label.name === 'pdd:working')) unclaimed.add(key);
-      });
-    } catch { /* The ordinary live winner read supplies the fallback. */ }
-  }
-  return unclaimed;
-}
-
-// The default owners port is live: each claim check asks GitHub (a 304 is a live answer). Only the claim scan inside one
-// snapshot (live false) reads through that snapshot's reads.
+// The default owners port reports local run occupancy for dependency graph reads.
 function nativeOwners(cwd, ports, { live = true } = {}) {
-  const owner = { read: async ({ repository, issues }) => {
+  const owner = { read: async ({ repository }) => {
     try {
-      const github = live ? ports.github[LIVE_GITHUB] ?? ports.github : ports.github;
-      const state = await launcherState(cwd, repository, ports), claims = [];
-      let now = NaN; try { now = time((await ports.clock.now({})).iso); } catch { /* An unknown clock expires no claim. */ }
-      const unclaimed = live && issues.length > 1 && ports.github[NATIVE_GITHUB] ? await liveUnclaimed(cwd, repository, issues, ports) : new Set();
-      for (const key of issues) { if (unclaimed.has(key)) continue; const claim = await winningClaim(repository, key, github, ports.authority, now, live && !!ports.github[LIVE_GITHUB]); if (claim) claims.push(claim); }
-      return { json: JSON.stringify({ localOwner: state?.coordinatorId ?? '', localMachine: state?.machine ?? '', claims, ...await readLocalOccupied({ cwd, repository }, ports) }) };
+      const state = await launcherState(cwd, repository, ports);
+      return { json: JSON.stringify({ localOwner: state?.coordinatorId ?? '', localMachine: state?.machine ?? '', claims: [], ...await readLocalOccupied({ cwd, repository }, ports) }) };
     } finally { if (live) flushCache(ports); }
   } };
   Object.defineProperty(owner, NATIVE_OWNERS, { value: true });
@@ -1086,10 +988,9 @@ export function createDependencyReadPorts({ cwd = '' } = {}, supplied = {}, scop
   const settings = { read: async ({ cwd: at = cwd, repository }) => {
     const state = await launcherState(at, repository, ports), root = await selectedCheckout(at, repository, ports);
     if (!root) throw Error('Current repository settings unavailable');
-    const result = await runAutopilot({ action: 'setup', interactive: false, inRepo: true }, { cwd: root, execFile: ports.execFile });
-    if (result.exitCode !== 0 || !state || typeof state.enabled !== 'boolean') throw Error('Current activation unavailable');
+    if (!state || typeof state.enabled !== 'boolean') throw Error('Current activation unavailable');
     if (state.checkCapacity !== undefined && (!Number.isSafeInteger(state.checkCapacity?.runs) || state.checkCapacity.runs < 1)) throw Error('Current check capacity unavailable');
-    return { ...(result.parking?.maxParked === undefined ? {} : {maxParked: result.parking.maxParked}), ...(state.parking?.wakePending?.length ? {parkingWakePending: state.parking.wakePending} : {}), ...(state.health?.paused === true ? { healthPaused: true } : {}), ...(state.checkCapacity === undefined ? {} : {capacityRuns:state.checkCapacity.runs}), mode: state.enabled ? result.mode : 'off', activation: state.activatedAt ?? '', ...(state.runs === undefined ? {} : { runs: state.runs }) };
+    return { ...(state.parking?.wakePending?.length ? { parkingWakePending: state.parking.wakePending } : {}), ...(state.health?.paused === true ? { healthPaused: true } : {}), ...(state.checkCapacity === undefined ? {} : { capacityRuns: state.checkCapacity.runs }), mode: state.enabled ? (state.mode ?? 'observe') : 'off', activation: state.activatedAt ?? '', ...(state.runs === undefined ? {} : { runs: state.runs }) };
   } };
   Object.defineProperty(settings, NATIVE_SETTINGS, { value: true });
   ports.settings = supplied.settings?.[NATIVE_SETTINGS] ? settings : supplied.settings ?? settings;
@@ -1256,8 +1157,6 @@ async function observeSnapshot({ cwd = '', repository, inputs = [] }, ports, sco
         const claims = observation.claims.filter(c => canonical(c.issue) === issue.key && c.active);
         const expired = !claims.length && observation.claims.find(c => canonical(c.issue) === issue.key && c.active === false && c.expired === true && c.lastSeen);
         if (expired) issue.holds = [...issue.holds.filter(hold => hold !== 'Claimed'), `Expired claim, last seen ${expired.lastSeen}`];
-        const limited = observation.claims.find(c => canonical(c.issue) === issue.key && takeoverLimited(c, { coordinatorId: observation.localOwner, machine: observation.localMachine }));
-        if (limited) issue.holds.push(`Taken over ${limited.takeovers} times; take the stuck path, not another takeover`);
         const runs = observation.runs.filter(r => canonical(r.issue) === issue.key);
         if (observation.runsKnown) issue.runIds = runs.map(r => r.runId).filter(Boolean);
         if (runs.some(r => r.waiting === 'runtime') && !issue.holds.includes('Waiting for the interpreter')) issue.holds.push('Waiting for the interpreter');
@@ -1417,120 +1316,4 @@ export async function applyDependencyChanges({ cwd = '', repository, issue, revi
   if (ports.admitEffect && !await ports.admitEffect()) return pending('Automatic control changed before confirmation');
   const saved = await saveDependencyReview({ repository, issue: target.key, review: { ...raw, continuation: reviewId, outcome: 'complete', effects: 'confirmed' } }, ports);
   return saved.state === 'saved' ? { state: 'confirmed', added, warnings } : pending('The confirmed continuation is not yet observed');
-}
-
-// One guarded release of a long-parked claim. The marker in the existing claim
-// makes a lost label-removal acknowledgement recoverable without touching a new owner.
-export async function releaseParkedClaim({cwd = '', repository, claim, coordinatorId, machine, runId, branch, reason}, ports = {}) {
-  const skipped = {state: 'skipped'}, i = info(claim?.issue);
-  if (!repositoryName(repository) || !i || !sameRepo(i.repository, repository) || !machine) return skipped;
-  if (ports.githubFloor?.blocked?.('core') || ports.githubFloor?.blocked?.('graphql')) return skipped;
-  const live = createDependencyReadPorts({cwd}, ports);
-  const github = ports.github?.[LIVE_GITHUB] ?? ports.github ?? rawGithub(cwd, live), s = service(cwd, live);
-  const winner = observedIssue => winningClaim(repository, i.key, github, live.authority, (ports.now ?? Date.now)(), true, observedIssue);
-  const removeLabel = async encoded => {
-    try { await s.api(`repos/${repository}/issues/${i.issue}/labels/${encoded}`, 'DELETE', undefined, 'claims', repository); }
-    catch (error) { if (!/\b404\b/.test(String(error?.message ?? ''))) throw error; }
-  };
-  if (['cancel', 'release', 'expired', 'lost'].includes(reason)) {
-    const raw = parse((await github.issue({repository, issue: i.issue, purpose: 'claims', safety: true})).json);
-    if (raw.error) throw Error('Current claim issue unavailable');
-    let labels = raw.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
-    const hasWorking = labels.includes('pdd:working');
-    let current = hasWorking ? await winner(raw) : null;
-    if (hasWorking && !current) return reason === 'release' ? {state: 'refused', machine: 'unknown'} : skipped;
-    const firstClaim = current;
-    const suppliedIdentity = {
-      coordinatorId: claim?.coordinatorId ?? coordinatorId,
-      machine: claim?.machine ?? machine,
-      commentId: claim?.commentId,
-      labelEventId: claim?.labelEventId,
-    };
-    const identityMatches = observed => Object.entries(suppliedIdentity).every(([key,value]) =>
-      value === undefined || value === null || value === '' || String(observed?.[key] ?? '') === String(value));
-    if (reason === 'release' && current?.active === true && (!current.machine || current.machine !== machine))
-      return {state: 'refused', machine: current.machine || 'unknown'};
-    if (reason === 'release' && current && !identityMatches(current)) return skipped;
-    if (reason !== 'release' && current) {
-      const expectedCoordinator = claim?.coordinatorId ?? coordinatorId;
-      if (current.active === true && (!current.machine || current.machine !== machine)) return skipped;
-      if (current.machine && current.machine !== machine || !expectedCoordinator
-        || current.coordinatorId !== String(expectedCoordinator)
-        || !claim?.commentId || !claim?.labelEventId
-        || current.commentId !== String(claim.commentId) || current.labelEventId !== String(claim.labelEventId)) return skipped;
-    }
-    // Clear the old stuck marker while the saved working claim still owns it.
-    if (labels.includes('pdd:stuck')) await removeLabel('pdd%3Astuck');
-    const beforeWorking = parse((await github.issue({repository, issue: i.issue, purpose: 'claims', safety: true})).json);
-    if (beforeWorking.error) throw Error('Current claim issue unavailable');
-    labels = beforeWorking.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
-    current = labels.includes('pdd:working') ? await winner(beforeWorking) : null;
-    if (labels.includes('pdd:working') && !current) return reason === 'release' ? {state: 'refused', machine: 'unknown'} : skipped;
-    if (current) {
-      if (reason === 'release' && current.active === true && (!current.machine || current.machine !== machine))
-        return {state: 'refused', machine: current.machine || 'unknown'};
-      if (reason === 'release' && !identityMatches(current)) return skipped;
-      if (reason === 'release' && (!firstClaim || ['coordinatorId', 'machine', 'commentId', 'labelEventId']
-        .some(key => String(current[key] ?? '') !== String(firstClaim[key] ?? '')))) return skipped;
-      if (reason !== 'release') {
-        const expectedCoordinator = claim?.coordinatorId ?? coordinatorId;
-        if (current.active === true && (!current.machine || current.machine !== machine)) return skipped;
-        if (current.machine && current.machine !== machine || !expectedCoordinator
-          || current.coordinatorId !== String(expectedCoordinator)
-          || !claim?.commentId || !claim?.labelEventId
-          || current.commentId !== String(claim.commentId) || current.labelEventId !== String(claim.labelEventId)) return skipped;
-      }
-    }
-    if (labels.includes('pdd:working')) await removeLabel('pdd%3Aworking');
-    // The working-label deletion is the final label write. A later read confirms
-    // the result but must never delete a label from a replacement claim era.
-    const after = parse((await github.issue({repository, issue: i.issue, purpose: 'claims', safety: true})).json);
-    if (after.error) throw Error('Claim label cleanup is not confirmed');
-    labels = after.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
-    if (labels.includes('pdd:working') || labels.includes('pdd:stuck')) return skipped;
-    return {state: 'released'};
-  }
-  if (!runId || !branch || claim.coordinatorId !== coordinatorId || claim.machine !== machine || !claim.commentId || !claim.labelEventId) return skipped;
-  const endpoint = `repos/${repository}/issues/comments/${claim.commentId}`;
-  const comment = (await s.api(endpoint, 'GET', undefined, 'claims', repository, true)).value, record = claimRecord(comment?.body);
-  if (!record || String(comment.id) !== String(claim.commentId) || record.value.coordinatorId !== coordinatorId
-    || record.value.machine !== machine || record.value.labelEventId !== String(claim.labelEventId)) return skipped;
-  const matches = current => current && current.coordinatorId === coordinatorId && current.machine === machine
-    && current.commentId === String(claim.commentId) && current.labelEventId === String(claim.labelEventId);
-  const readIssue = async () => {
-    const observed = parse((await github.issue({repository, issue: i.issue, purpose: 'claims', safety: true})).json);
-    if (observed.error) throw Error('Claim label cleanup is not confirmed');
-    return observed;
-  };
-  const labelsOf = observed => observed.labels?.map(label => typeof label === 'string' ? label : label.name) ?? [];
-  let observed = await readIssue(), labels = labelsOf(observed);
-  let current = labels.includes('pdd:working') ? await winner(observed) : null;
-  if ((labels.includes('pdd:working') && !current) || (current && !matches(current))) return skipped;
-  if (!current && record.value.parkRelease?.runId !== runId) return skipped;
-  if (record.value.parkRelease?.runId !== runId) {
-    const body = editClaimRecord(comment.body, record, {...record.value, parkRelease: {runId, branch}}, 'parkRelease');
-    if (body === null) return skipped;
-    const saved = (await s.api(endpoint, 'PATCH', JSON.stringify({body}), 'claims', repository)).value;
-    if (claimRecord(saved?.body)?.value.parkRelease?.runId !== runId) return skipped;
-  }
-  observed = await readIssue(); labels = labelsOf(observed);
-  current = labels.includes('pdd:working') ? await winner(observed) : null;
-  if ((labels.includes('pdd:working') && !current) || (current && !matches(current))) return skipped;
-  const parkedStuck = current?.stuckSince !== undefined;
-  // If working was removed by an earlier attempt, the saved marker can identify
-  // its leftover stuck label. Remove stuck before working in every release era.
-  if (labels.includes('pdd:stuck') && (parkedStuck
-    || !current && record.value.parkRelease?.runId === runId)) await removeLabel('pdd%3Astuck');
-  observed = await readIssue(); labels = labelsOf(observed);
-  const beforeWorking = labels.includes('pdd:working') ? await winner(observed) : null;
-  if (labels.includes('pdd:working') && (!beforeWorking || !matches(beforeWorking))) return skipped;
-  if (labels.includes('pdd:working')) await removeLabel('pdd%3Aworking');
-  // After working is released, only read back. Never delete a replacement label.
-  observed = await readIssue(); labels = labelsOf(observed);
-  if (labels.includes('pdd:working') || labels.includes('pdd:stuck')) return skipped;
-  const marker = `<!-- pdd:park-release:${runId} -->`;
-  const comments = await allPages(github, repository, 'comments', i.issue, 'claims', true);
-  if (!comments.some(row => row.body?.includes(marker)))
-    await s.api(`repos/${repository}/issues/${i.issue}/comments`, 'POST', JSON.stringify({body: `Autopilot released this parked run to the queue. Saved work stays on branch ${JSON.stringify(branch)}.\n\n${marker}`}), 'claims', repository);
-  return {state: 'released'};
 }

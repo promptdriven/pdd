@@ -29,7 +29,7 @@
       "title": "Change tax rounding mode",
       "body": "Switch tax rounding to banker's rounding or floor — whichever is better — and decide if already-closed invoices should be recalculated.",
       "author": "maya-maint",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": []
   },

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { proseSha256 } from '../src/runtime-seam.mjs';
-import { runBlindBuild, nativeRunAgent } from '../src/autopilot/blind-build.mjs';
+import { runBlindBuild, nativeRunAgent } from '../src/core/blind-build.mjs';
 
 const bin = join(process.cwd(), 'bin/pdd.mjs');
 const roots = [];
@@ -265,7 +265,7 @@ test('--resume rejects dot path segments and malformed state.json cleanly with e
   for (const badId of ['.', '..']) {
     const res = await blind(root, {resume:badId, words:[]}, {runAgent:agents.runAgent});
     assert.equal(res.code, 2, badId);
-    assert.match(res.err, new RegExp(`Unknown blind build run: ${badId.replace(/\./g, '\\.')}`));
+    assert.ok(res.err.includes(`Unknown blind build run: ${badId}`), res.err);
   }
   const cliDotDot = spawnSync(process.execPath, [bin, 'test', '--blind-build', '--resume', '..'], {cwd:root, encoding:'utf8', env:{...process.env, GH_TOKEN:'', GITHUB_TOKEN:'', PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
   assert.equal(cliDotDot.status, 2, cliDotDot.stderr);

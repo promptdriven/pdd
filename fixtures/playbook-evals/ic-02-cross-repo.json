@@ -30,7 +30,7 @@
       "body": "After updating to iOS 19, LedgerMobileApp/WidgetExtension.swift crashes with nil unwrap on the lock screen balance widget.",
       "author": "maya-maint",
       "author_permission": "maintain",
-      "labels": ["pdd:autopilot-v2"]
+      "labels": ["pdd:autopilot"]
     },
     "comments": [],
     "open_issues_summary": [

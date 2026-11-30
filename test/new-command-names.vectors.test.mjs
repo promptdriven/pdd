@@ -29,7 +29,7 @@ test('replay approved new-command-names Story vectors through runPdd (excluding 
     await t.test(step.step_id, async st => {
       assert.equal(step.operation, 'runPdd', `Not replayed: unmapped operation ${step.operation}`);
       const stdout = capture(), stderr = capture();
-      const exit_code = await runPdd(step.input.argv, { stdout, stderr, workflowRunner: noDispatch, autopilotLauncher: noDispatch });
+      const exit_code = await runPdd(step.input.argv, { stdout, stderr, workflowRunner: noDispatch, autopilot: noDispatch });
       const result = { exit_code, stdout: stdout.text, stderr: stderr.text };
       const checks = step.checks.filter(check => !(step.step_id === 'root-help-shows-new-names' && check.op === 'contains' && check.value === 'pdd workflow run'));
       for (const check of checks) {

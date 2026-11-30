@@ -272,19 +272,19 @@ test('3065 prompts, Stories, docs, and skills select owned dependents, scenario 
     'test/docs-commands.test.mjs': "const doc = new URL('../docs/cli.md', import.meta.url);\n",
     'test/skills.test.mjs': "const skill = 'skills/pdd-bug/SKILL.md';\n",
     'test/skill-frontmatter.test.mjs': 'export const skillFrontmatter = true;\n',
-    'test/autopilot-smoke.test.mjs': 'export const smoke = true;\n',
+    'test/cli-smoke.test.mjs': 'export const smoke = true;\n',
     'test/completely-unrelated.test.mjs': 'export const unrelated = true;\n',
   };
 
   // Prompt change -> owned src reverse-import test + scenario vector test + prompt contract tests + optional smoke
   const vp = virtualPorts(repo, ['prompts/cli/invoice.prompt.md']);
-  const rp = selectAffectedTests({ ...vp.options, smokeTests: ['test/autopilot-smoke.test.mjs'] }, vp.ports);
+  const rp = selectAffectedTests({ ...vp.options, smokeTests: ['test/cli-smoke.test.mjs'] }, vp.ports);
   assert.equal(rp.mode, 'affected');
   assert.ok(rp.selectedTests.includes('test/invoice-engine-unit.test.mjs'));
   assert.ok(rp.selectedTests.includes('test/pay-invoice.vectors.test.mjs'));
   assert.ok(rp.selectedTests.includes('test/plain-prompts-and-frontmatter.test.mjs'));
   assert.ok(rp.selectedTests.includes('test/repo-hygiene-lint.test.mjs'));
-  assert.ok(rp.selectedTests.includes('test/autopilot-smoke.test.mjs'));
+  assert.ok(rp.selectedTests.includes('test/cli-smoke.test.mjs'));
   assert.equal(rp.selectedTests.includes('test/completely-unrelated.test.mjs'), false);
 
   // Story change -> Story vector test + Story contract tests
@@ -398,8 +398,8 @@ test('3065 real repository prompt sync and affected selection remain aligned', (
   const tryDoors = selectAffectedTests({ root: repoRoot, changedFiles: ['src/try-doors.mjs'] });
   assert.ok(tryDoors.selectedTests.includes('test/runtime-seam.test.mjs'));
 
-  const launcher = selectAffectedTests({ root: repoRoot, changedFiles: ['src/autopilot-launcher.mjs'] });
-  assert.ok(launcher.selectedTests.includes('test/autopilot-core-evidence.test.mjs'));
+  const workflowLoader = selectAffectedTests({ root: repoRoot, changedFiles: ['src/autopilot/workflow-loader.mjs'] });
+  assert.ok(workflowLoader.selectedTests.includes('test/autopilot/workflow-and-redaction.test.mjs'));
 
   const compiledTest = selectAffectedTests({ root: repoRoot, changedFiles: ['src/compiled-test.mjs'] });
   assert.ok(compiledTest.selectedCount > 0);
