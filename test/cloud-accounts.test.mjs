@@ -43,6 +43,7 @@ import {
   managedCodexAuthPath,
   managedCodexConfigPath,
   materializeLocalClaudeAuth,
+  readCloudAccountsState,
   materializeLocalCodexAuth,
   pddManagedClaudeHome,
   pddManagedCodexHome,
@@ -248,11 +249,12 @@ async function createMockCloudServer(t, initial = {}) {
       if (body?.preferred_label) {
         const target = accessible.find(a => a.label === body.preferred_label || a.account_id === body.preferred_label);
         if (!target) return send(404, { detail: { error: 'not_found', message: `Account ${body.preferred_label} not found` } });
-        if (isReady(target)) {
+        const explicitCoolingAllowed = body?.allow_cooling === true && target.state === 'cooling';
+        if (isReady(target) || explicitCoolingAllowed) {
           chosen = target;
           switched = body.current_account_id !== target.account_id;
-        } else if (accessible.some(a => isReady(a))) {
-          return send(409, { detail: { error: 'account_not_ready', message: `Account ${target.label} is ${target.state}` } });
+        } else if (accessible.some(a => isReady(a)) || target.state === 'paused' || target.state === 'reauth_required') {
+          return send(409, { detail: { error: 'preferred_account_unavailable', message: `Account ${target.label} is ${target.state}` } });
         }
       } else {
         const current = body?.current_account_id
@@ -356,6 +358,58 @@ async function createMockCloudServer(t, initial = {}) {
         switched,
         account: chosen,
         lease,
+      });
+    }
+
+    const resetMatch = /^\/v1\/accounts\/([^/]+)\/reset$/.exec(url.pathname);
+    if (req.method === 'POST' && resetMatch) {
+      const id = decodeURIComponent(resetMatch[1]);
+      const acc = state.accounts.find(a => a.account_id === id && !a.revoked);
+      if (!acc) return send(404, { detail: { error: 'not_found', message: 'Account not found' } });
+      if (acc.provider !== 'codex') {
+        return send(400, { detail: { error: 'validation_error', message: 'Only Codex accounts support usage-limit resets' } });
+      }
+      if (acc.state === 'paused' || acc.state === 'reauth_required') {
+        return send(409, { detail: { error: 'account_unavailable', message: `Account ${acc.label} is ${acc.state}` } });
+      }
+      const credits = Array.isArray(acc._resetCredits) ? acc._resetCredits : [
+        {
+          id: 'RateLimitResetCredit_mock_1',
+          reset_type: 'codex_rate_limits',
+          status: 'available',
+          is_supported_by_plan: true,
+          expires_at: '2026-12-01T21:21:16Z',
+          title: 'Full reset (Weekly + 5 hr)',
+        },
+      ];
+      const chosenCredit = body?.credit_id
+        ? (credits.find(c => c.id === body.credit_id) ?? { id: body.credit_id })
+        : (credits[0] ?? null);
+      if (body?.dry_run === true) {
+        return send(200, {
+          dry_run: true,
+          account: acc,
+          available_count: credits.length,
+          selected_credit: chosenCredit,
+          credits,
+        });
+      }
+      if (!chosenCredit) {
+        return send(409, { detail: { error: 'no_reset_credits', message: 'No available usage-limit reset credits' } });
+      }
+      acc.five_hour_used_percent = 0;
+      acc.weekly_used_percent = 0;
+      acc.cooling_until = null;
+      acc.state = 'ready';
+      acc._resetCredits = credits.filter(c => c.id !== chosenCredit.id);
+      logAudit(acc.account_id, 'reset_usage_limit', machineId, `credit_id=${chosenCredit.id}`);
+      return send(200, {
+        reset: true,
+        outcome: 'reset',
+        credit_id: chosenCredit.id,
+        windows_reset: 2,
+        remaining_credits: acc._resetCredits.length,
+        account: acc,
       });
     }
 
@@ -734,7 +788,7 @@ test('3252 T2: use, next, shared Claude gateway_grant, share/accept/unshare/leav
   assert.equal(cloud.state.accounts.some(a => a.account_id === 'acc_cx_later'), false);
 });
 
-test('3252 T3 & T4: sync 0ms cache hit, offline 1.2s fail-open, opt-in auto on|off|status idempotence, no reset command, and --pool hidden from help', async t => {
+test('3252 T3 & T4: sync 0ms cache hit, offline 1.2s fail-open, opt-in auto on|off|status idempotence, reset help, and --pool hidden from help', async t => {
   const cloud = await createMockCloudServer(t, {
     accounts: [
       {
@@ -828,7 +882,7 @@ test('3252 T3 & T4: sync 0ms cache hit, offline 1.2s fail-open, opt-in auto on|o
   assert.equal(readFileSync(bashrc, 'utf8'), '');
   assert.doesNotMatch(readFileSync(zshrc, 'utf8'), /pdd accounts auto/);
 
-  // 5. Zero reset-credit commands and --pool hidden from public help.
+  // 5. `pdd accounts reset` requires LABEL, is documented in `pdd accounts --help`, and `--pool` stays hidden from public help.
   const resetAttempt = await invokeCli(['accounts', 'reset'], sb);
   assert.equal(resetAttempt.exit, 2);
   const rootHelp = await invokeCli(['--help'], sb);
@@ -836,7 +890,7 @@ test('3252 T3 & T4: sync 0ms cache hit, offline 1.2s fail-open, opt-in auto on|o
   const accountsHelp = await invokeCli(['accounts', '--help'], sb);
   assert.doesNotMatch(rootHelp.stdout, /--pool/);
   assert.doesNotMatch(autopilotHelp.stdout, /--pool/);
-  assert.doesNotMatch(accountsHelp.stdout, /accounts reset/i);
+  assert.match(accountsHelp.stdout, /accounts reset/i);
 });
 
 test('3252 T5: runStepAgentProcess enforces Stick-Until-100%, burst-429 same-account retry, 5h/7d failover by soonest weekly reset, and disposable 0700 Codex overlay', async t => {
@@ -3873,4 +3927,131 @@ test('SEC-1, SEC-3, SEC-4, SEC-8 & REL-2: shared subshell excludes, no empty-sub
   assert.equal(okRestore.restoredSettings, true, 'valid external dotfile symlink is cleaned safely');
   assert.equal(lstatSync(claudeSettings).isSymbolicLink(), true, 'dotfile symlink itself is preserved');
   assert.deepEqual(JSON.parse(readFileSync(externalDotfile, 'utf8')), { theme: 'dark' });
+});
+
+test('3784: pdd accounts use <cooling_account> pins cooling seats while next skips cooling, and pdd accounts reset enforces local policy', async t => {
+  const cloud = await createMockCloudServer(t, {
+    accounts: [
+      {
+        account_id: 'acc_cool_1',
+        label: 'cx-empty',
+        provider: 'codex',
+        plan: 'plus',
+        owner_login: 'Serhan-Asad',
+        shared: false,
+        state: 'cooling',
+        five_hour_used_percent: 0,
+        five_hour_reset_at: '2026-11-15T02:00:00Z',
+        weekly_used_percent: 100,
+        weekly_reset_at: '2026-11-20T00:00:00Z',
+        cooling_until: '2026-11-20T00:00:00Z',
+        created_at: '2026-11-01T00:00:00Z',
+      },
+      {
+        account_id: 'acc_ready_1',
+        label: 'cx-ready',
+        provider: 'codex',
+        plan: 'plus',
+        owner_login: 'Serhan-Asad',
+        shared: false,
+        state: 'ready',
+        five_hour_used_percent: 10,
+        five_hour_reset_at: '2026-11-15T02:00:00Z',
+        weekly_used_percent: 20,
+        weekly_reset_at: '2026-11-21T00:00:00Z',
+        cooling_until: null,
+        created_at: '2026-11-02T00:00:00Z',
+      },
+      {
+        account_id: 'acc_claude_1',
+        label: 'cl-main',
+        provider: 'claude',
+        plan: 'max',
+        owner_login: 'Serhan-Asad',
+        shared: false,
+        state: 'ready',
+        five_hour_used_percent: 0,
+        weekly_used_percent: 0,
+        cooling_until: null,
+        created_at: '2026-11-03T00:00:00Z',
+      },
+    ],
+  });
+  const sb = makeTempSandbox(t, cloud.serverUrl);
+
+  // 1. Explicit `pdd accounts use cx-empty` leases and pins the cooling seat (allow_cooling: true, auto_rotate: false).
+  const useCooling = await invokeCli(['accounts', 'use', 'cx-empty'], sb, { now: () => cloud.state.nowMs });
+  assert.equal(useCooling.exit, 0, useCooling.stderr);
+  assert.match(useCooling.stdout, /Active codex account set to "cx-empty".*\(pinned while cooling\)/);
+  const leaseReq = cloud.state.requests.filter(r => r.path === '/v1/accounts/lease').at(-1);
+  assert.equal(leaseReq.body.preferred_label, 'cx-empty');
+  assert.equal(leaseReq.body.allow_cooling, true);
+  assert.equal(leaseReq.body.auto_rotate, false);
+  const stateAfterUse = readCloudAccountsState({ env: sb.env });
+  assert.equal(stateAfterUse.active.codex.label, 'cx-empty');
+  assert.equal(stateAfterUse.active.codex.state, 'cooling');
+  assert.equal(stateAfterUse.active.codex.auto_rotate, false);
+
+  // 2. `pdd accounts next` still skips cooling accounts (never sends allow_cooling) and moves to cx-ready.
+  const nextRes = await invokeCli(['accounts', 'next', '--provider', 'codex'], sb, { now: () => cloud.state.nowMs });
+  assert.equal(nextRes.exit, 0, nextRes.stderr);
+  assert.match(nextRes.stdout, /Switched codex account to "cx-ready"/);
+  const nextLeaseReq = cloud.state.requests.filter(r => r.path === '/v1/accounts/lease').at(-1);
+  assert.equal(nextLeaseReq.body.allow_cooling, undefined);
+
+  // Re-pin cx-empty so we also verify `pdd accounts reset` un-cools local active state.
+  assert.equal((await invokeCli(['accounts', 'use', 'cx-empty'], sb, { now: () => cloud.state.nowMs })).exit, 0);
+
+  // 3. `pdd accounts reset cl-main` refuses non-Codex accounts with exit 2.
+  const claudeReset = await invokeCli(['accounts', 'reset', 'cl-main', '--yes'], sb);
+  assert.equal(claudeReset.exit, 2);
+  assert.match(claudeReset.stderr, /only supported for Codex/);
+
+  // 4. `--dry-run` works read-only even inside Autopilot without spending any credit!
+  const autopilotEnv = { ...sb.env, PDD_AUTOPILOT_RUN: '1' };
+  const dryRun = await invokeCli(['accounts', 'reset', 'cx-empty', '--dry-run'], { ...sb, env: autopilotEnv });
+  assert.equal(dryRun.exit, 0, dryRun.stderr);
+  assert.match(dryRun.stdout, /has 1 reset credit available.*RateLimitResetCredit_mock_1/);
+  assert.equal(cloud.state.accounts[0].state, 'cooling', 'dry-run must never mutate server cooling state');
+
+  // 5. Real reset inside Autopilot is blocked by default local policy (`reset: "never"`).
+  const blockedAuto = await invokeCli(['accounts', 'reset', 'cx-empty', '--yes'], { ...sb, env: autopilotEnv });
+  assert.equal(blockedAuto.exit, 1);
+  assert.match(blockedAuto.stderr, /local Autopilot policy/i);
+  assert.equal(cloud.state.accounts[0].state, 'cooling');
+
+  // 6. Non-interactive real reset without `--yes` fails with exit 2.
+  const nonTtyNoYes = await invokeCli(['accounts', 'reset', 'cx-empty'], sb);
+  assert.equal(nonTtyNoYes.exit, 2);
+  assert.match(nonTtyNoYes.stderr, /Confirmation required/);
+
+  // 7. Interactive prompt declining ("n") cancels cleanly without spending.
+  const declined = await invokeCli(['accounts', 'reset', 'cx-empty'], sb, { prompt: async () => 'n' });
+  assert.equal(declined.exit, 0);
+  assert.match(declined.stdout, /Cancelled usage limit reset/);
+  assert.equal(cloud.state.accounts[0].state, 'cooling');
+
+  // 8. Real reset with local Autopilot override (`PDD_ACCOUNTS_ALLOW_RESET=1` + `--yes`) succeeds and un-cools local active state!
+  const allowedAuto = await invokeCli(
+    ['accounts', 'reset', 'cx-empty', '--yes'],
+    { ...sb, env: { ...autopilotEnv, PDD_ACCOUNTS_ALLOW_RESET: '1' } },
+  );
+  assert.equal(allowedAuto.exit, 0, allowedAuto.stderr);
+  assert.match(allowedAuto.stdout, /Reset usage limits for "cx-empty".*5h: 100% left.*7d: 100% left.*0 reset credits remaining/);
+  const stateAfterReset = readCloudAccountsState({ env: sb.env });
+  assert.equal(stateAfterReset.active.codex.state, 'ready');
+  assert.equal(stateAfterReset.active.codex.weekly_used_percent, 0);
+  assert.equal(cloud.state.accounts[0].state, 'ready');
+
+  // 9. Local `pool.json` with `reset: "allow"` also permits Autopilot resets when explicitly opted in locally.
+  cloud.state.accounts[0]._resetCredits = [
+    { id: 'RateLimitResetCredit_pool_1', status: 'available', is_supported_by_plan: true, expires_at: '2026-12-05T00:00:00Z', title: 'Full reset' },
+  ];
+  mkdirSync(join(sb.home, '.config', 'pdd'), { recursive: true });
+  writeFileSync(join(sb.home, '.config', 'pdd', 'pool.json'), JSON.stringify({ reset: 'allow', logins: [{ kind: 'codex' }] }));
+  const allowedPool = await invokeCli(['accounts', 'reset', 'cx-empty', '--yes', '--json'], { ...sb, env: autopilotEnv });
+  assert.equal(allowedPool.exit, 0, allowedPool.stderr);
+  const allowedPoolJson = JSON.parse(allowedPool.stdout);
+  assert.equal(allowedPoolJson.reset, true);
+  assert.equal(allowedPoolJson.credit_id, 'RateLimitResetCredit_pool_1');
 });

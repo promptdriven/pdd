@@ -10,6 +10,7 @@ import {
   leaseCloudAccount,
   markLocalAccountReauthRequired,
   readCloudAccountsState,
+  resetCloudAccountUsage,
   restoreLocalClaudeGatewayConfig,
   restoreLocalCodexGatewayConfig,
   writeCloudAccountsState,
@@ -32,8 +33,9 @@ import {
   syncStateAfterAccountRemoval,
 } from './cli-status-sync.mjs';
 import { enrollOrImportAccount } from './enroll-iteration.mjs';
-import { applyMaterializedLease, hasLocalMaterializedFile } from './enroll-login.mjs';
+import { applyMaterializedLease, askPromptRaw, hasLocalMaterializedFile } from './enroll-login.mjs';
 import { runInteractiveCodexWithAutoRotate } from './legacy-pty-rotate.mjs';
+import { loadLoginPool } from './local-pool.mjs';
 import {
   applySharePayloadsToAccounts,
   buildUnsharePayloads,
@@ -53,7 +55,13 @@ async function handleUse(operands, options, { cwd, env }, ports) {
   let reply;
   try {
     reply = await leaseCloudAccount({
-      provider: account.provider, preferredLabel: account.label, currentAccountId: account.account_id, holderId: 'local-cli', updateState: false,
+      provider: account.provider,
+      preferredLabel: account.label,
+      currentAccountId: account.account_id,
+      holderId: 'local-cli',
+      updateState: false,
+      autoRotate: false,
+      allowCooling: true,
     }, { cwd, env }, ports);
   } catch (err) {
     const attributedId = err?.payload?.account_id ?? err?.payload?.detail?.account_id ?? err?.payload?.account?.account_id ?? null;
@@ -67,11 +75,117 @@ async function handleUse(operands, options, { cwd, env }, ports) {
     markLocalAccountReauthRequired(account.account_id, { env }, ports);
     return { exitCode: 1, message: reauthMsg };
   }
-  applyMaterializedLease(reply, { env }, ports);
+  const normalizedReply = reply?.lease && typeof reply.lease === 'object'
+    ? { ...reply, lease: { ...reply.lease, auto_rotate: reply.lease.auto_rotate ?? false } }
+    : reply;
+  applyMaterializedLease(normalizedReply, { env }, ports);
   const synced = readCloudAccountsState({ env }, ports);
   const allProviders = [...new Set(accounts.filter(a => !a.revoked).map(a => a.provider).filter(Boolean))];
   writeCloudAccountsState({ ...synced, enrolled: allProviders.length > 0, providers: allProviders }, { env }, ports);
-  return { exitCode: 0, message: `Active ${account.provider} account set to "${reply.account?.label ?? account.label}"${formatAccountQuotaSummary(reply.account ?? account)}.` };
+  const effectiveAccount = reply?.account ?? account;
+  const coolingNote = effectiveAccount?.state === 'cooling' ? ' (pinned while cooling)' : '';
+  return { exitCode: 0, message: `Active ${account.provider} account set to "${effectiveAccount?.label ?? account.label}"${formatAccountQuotaSummary(effectiveAccount)}${coolingNote}.` };
+}
+
+function isAutopilotResetBlocked({ cwd, env }, ports) {
+  if (env?.PDD_AUTOPILOT_RUN !== '1' && env?.PDD_AUTOPILOT_WORKER !== '1') return false;
+  if (env?.PDD_ACCOUNTS_ALLOW_RESET === '1') return false;
+  try {
+    const pool = loadLoginPool({ cwd, env }, ports);
+    if (pool?.reset === 'allow') return false;
+  } catch {}
+  return true;
+}
+
+async function handleReset(operands, options, { cwd, env, stdin, stdout }, ports) {
+  const { account } = await resolveAccount(operands[0], { cwd, env, provider: options['--provider'] || null }, ports);
+  if (account.provider !== 'codex') {
+    return { exitCode: 2, message: `Usage limit resets are only supported for Codex accounts ("${account.label}" is ${account.provider}).` };
+  }
+  if (isReauthRequiredAccount(account)) {
+    markLocalAccountReauthRequired(account.account_id, { env }, ports);
+    return { exitCode: 1, message: `Account "${account.label}" requires re-authentication (state: reauth_required). Run pdd accounts add --provider codex --label ${account.label}.` };
+  }
+  if (account.state === 'paused') {
+    return { exitCode: 1, message: `Account "${account.label}" is paused. Run pdd accounts unpause ${account.label} first.` };
+  }
+  const dryRun = options['--dry-run'] === true;
+  const creditId = typeof options['--credit-id'] === 'string' && options['--credit-id'].trim() ? options['--credit-id'].trim() : null;
+  const wantJson = options['--json'] === true;
+
+  if (!dryRun) {
+    if (isAutopilotResetBlocked({ cwd, env }, ports)) {
+      return {
+        exitCode: 1,
+        message: 'Usage limit reset blocked by local Autopilot policy (reset: "never"). Set reset: "allow" in pool.json or PDD_ACCOUNTS_ALLOW_RESET=1 to override locally.',
+      };
+    }
+    if (options['--yes'] !== true) {
+      const hasInjectedPrompt = typeof ports.prompt === 'function' || typeof ports.confirm === 'function';
+      if (!hasInjectedPrompt && !(stdin?.isTTY && stdout?.isTTY)) {
+        return {
+          exitCode: 2,
+          message: `Confirmation required to spend a reset credit on "${account.label}". Re-run interactively, pass --yes, or pass --dry-run to inspect available resets.`,
+        };
+      }
+      const answer = await askPromptRaw(`Spend 1 usage-limit reset credit on "${account.label}"? [y/N] `, { stdin, stdout }, ports);
+      const normalized = typeof answer === 'boolean' ? (answer ? 'y' : 'n') : String(answer ?? '').trim().toLowerCase();
+      if (normalized !== 'y' && normalized !== 'yes') {
+        return { exitCode: 0, message: `Cancelled usage limit reset for "${account.label}".` };
+      }
+    }
+  }
+
+  const reply = await (ports.resetCloudAccountUsage ?? resetCloudAccountUsage)(
+    account.account_id,
+    { creditId, dryRun },
+    { cwd, env },
+    ports,
+  );
+
+  if (dryRun) {
+    if (wantJson) return { exitCode: 0, message: redactSecrets(JSON.stringify(reply, null, 2)) };
+    const count = Number.isInteger(reply?.available_count) ? reply.available_count : (Array.isArray(reply?.credits) ? reply.credits.length : 0);
+    if (count <= 0) return { exitCode: 0, message: `Account "${account.label}" has 0 available usage-limit reset credits.` };
+    const sel = reply?.selected_credit ?? reply?.credits?.[0] ?? null;
+    const expPart = sel?.expires_at ? `, earliest expires ${sel.expires_at}` : '';
+    const idPart = sel?.id ? ` (${sel.id})` : '';
+    return {
+      exitCode: 0,
+      message: redactSecrets(`Account "${account.label}" has ${count} reset credit${count === 1 ? '' : 's'} available${expPart}; next selected: ${sel?.title ?? 'usage limit reset'}${idPart}.`),
+    };
+  }
+
+  const updatedAccount = reply?.account ?? null;
+  if (updatedAccount?.account_id) {
+    const saved = readCloudAccountsState({ env }, ports);
+    if (saved.active?.codex?.account_id === updatedAccount.account_id) {
+      const nextCooling = { ...(saved.cooling ?? {}) };
+      delete nextCooling.codex;
+      writeCloudAccountsState({
+        ...saved,
+        cooling: nextCooling,
+        active: {
+          ...saved.active,
+          codex: {
+            ...saved.active.codex,
+            state: updatedAccount.state ?? 'ready',
+            five_hour_used_percent: typeof updatedAccount.five_hour_used_percent === 'number' ? updatedAccount.five_hour_used_percent : 0,
+            five_hour_reset_at: updatedAccount.five_hour_reset_at ?? null,
+            weekly_used_percent: typeof updatedAccount.weekly_used_percent === 'number' ? updatedAccount.weekly_used_percent : 0,
+            weekly_reset_at: updatedAccount.weekly_reset_at ?? null,
+          },
+        },
+      }, { env }, ports);
+    }
+  }
+
+  if (wantJson) return { exitCode: 0, message: redactSecrets(JSON.stringify(reply, null, 2)) };
+  const rem = Number.isInteger(reply?.remaining_credits) ? ` (${reply.remaining_credits} reset credit${reply.remaining_credits === 1 ? '' : 's'} remaining)` : '';
+  return {
+    exitCode: 0,
+    message: redactSecrets(`Reset usage limits for "${updatedAccount?.label ?? account.label}"${formatAccountQuotaSummary(updatedAccount ?? { five_hour_used_percent: 0, weekly_used_percent: 0 })}${rem}.`),
+  };
 }
 
 async function handleNext(options, { cwd, env }, ports) {
@@ -200,6 +314,7 @@ export async function runAccountsCli({
   cwd = process.cwd(),
   env = process.env,
   stdin = process.stdin,
+  stdout = process.stdout,
 } = {}, ports = {}) {
   const sub = commandId === 'accounts' ? 'list' : commandId.slice('accounts.'.length);
   if (AUTO_REFRESH_SUBCOMMANDS.has(sub)) refreshInstalledAutoSwitchBlocks({ env }, ports);
@@ -234,6 +349,8 @@ export async function runAccountsCli({
         return await handleUse(operands, options, { cwd, env }, ports);
       case 'next':
         return await handleNext(options, { cwd, env }, ports);
+      case 'reset':
+        return await handleReset(operands, options, { cwd, env, stdin, stdout }, ports);
       case 'codex':
         return await runInteractiveCodexWithAutoRotate({ args: operands, cwd, env, stdin }, ports);
       case 'sync':

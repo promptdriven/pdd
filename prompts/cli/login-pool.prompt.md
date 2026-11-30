@@ -48,6 +48,7 @@ internal multi-harness fallback helpers:
 `classifyRateLimitFailure(text, usageWindows)`,
 `extractRateLimitReport(text, accountOrWindows)`,
 `reportCloudAccountUsage(accountId, report, {cwd, env, timeoutMs}, ports)`,
+`resetCloudAccountUsage(accountId, options, {cwd, env, timeoutMs}, ports)`,
 `leaseCloudAccount(request, {cwd, env, timeoutMs, maxRetries}, ports)`,
 `isCreditOrResetAccount(entry)`,
 `selectCloudPoolLogin(options, ports)`,
@@ -77,7 +78,12 @@ Cloud Accounts uses `PDD_ACCOUNTS_URL || PDD_CLOUD_URL ||
 string `detail`, and validation-error arrays) alongside top-level `error`/`message`.
 Every credential read or leased (including `codex_gateway_token` and `gateway_bearer_token`)
 is registered with `rememberSecrets` from `src/secret-redaction.mjs` and is never printed or
-logged. Zero usage-reset credit fields, endpoints or calls exist.
+logged. `leaseCloudAccount` accepts optional `allowCooling` (forwarded as `allow_cooling: true`
+only when `preferredLabel` is explicitly supplied, never during automatic pool rotation).
+`resetCloudAccountUsage` calls `POST /v1/accounts/{account_id}/reset` with optional `credit_id`,
+`idempotency_key`, and read-only `dry_run` (`maxRetries: 0` so credit consumption is never
+retried blindly). Automated Autopilot pool selection still defaults to `reset: "never"` and
+`allowCredits: false`.
 
 - Local cache (`${PDD_STATE_DIR || join(XDG_STATE_HOME, "pdd") || ~/.local/state/pdd}/accounts-state.json`,
   mode `0600`, atomic rename) stores only non-secret active lease metadata
@@ -252,8 +258,9 @@ logged. Zero usage-reset credit fields, endpoints or calls exist.
 ## Internal local-folder pool fallback
 
 For internal test fixtures and explicit local `pool.json` configurations, preserve
-`resolvePoolPath`, `loadLoginPool` (`reset: "never"`, `weeklyStopPercent` default `97`,
-optional boolean `credits`, `allowReset` / `allow_reset`),
+`resolvePoolPath`, `loadLoginPool` (`reset` local policy defaulting to `"never"` and
+accepting `"never"`, `"manual"`, or `"allow"` while rejecting `"auto"` and unknown values;
+`weeklyStopPercent` default `97`; optional boolean `credits`, `allowReset` / `allow_reset`),
 `loginEnvironment`, `isAuthFailureMessage` (matching `401`, `OAuth access token is invalid`,
 `Failed to authenticate`, `Failed to refresh token`, `authentication_error`, `invalid_api_key`,
 and signed-out prompts while ignoring test assertion diagnostics), `readPoolCooldowns`,

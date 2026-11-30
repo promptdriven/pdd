@@ -309,3 +309,22 @@ export async function heartbeatCloudLease(leaseId, { cwd = process.cwd(), env = 
   if (typeof leaseId !== 'string' || !leaseId.trim()) return null;
   return cloudAccountsRequest('POST', `/v1/accounts/leases/${encodeURIComponent(leaseId.trim())}/heartbeat`, { cwd, env, timeoutMs, maxRetries: 0 }, ports);
 }
+
+export async function resetCloudAccountUsage(
+  accountId,
+  { creditId = null, idempotencyKey = null, dryRun = false } = {},
+  { cwd = process.cwd(), env = process.env, timeoutMs = 20_000 } = {},
+  ports = {},
+) {
+  if (typeof accountId !== 'string' || !accountId.trim()) {
+    throw new CloudAccountsError('Account ID is required to reset usage limits.', { code: 'invalid_argument' });
+  }
+  const body = {
+    dry_run: dryRun === true,
+    ...(typeof creditId === 'string' && creditId.trim() ? { credit_id: creditId.trim() } : {}),
+    ...(typeof idempotencyKey === 'string' && idempotencyKey.trim() ? { idempotency_key: idempotencyKey.trim() } : {}),
+  };
+  return cloudAccountsRequest('POST', `/v1/accounts/${encodeURIComponent(accountId.trim())}/reset`, {
+    body, cwd, env, timeoutMs, maxRetries: 0,
+  }, ports);
+}

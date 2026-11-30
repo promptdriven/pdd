@@ -29,6 +29,7 @@ export {
   normalizeUsagePercentInt,
   releaseCloudLease,
   reportCloudAccountUsage,
+  resetCloudAccountUsage,
   resolveCloudAccountsEndpoint,
   resolveCloudAccountsToken,
 } from './accounts/cloud-client.mjs';
