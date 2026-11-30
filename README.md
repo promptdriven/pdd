@@ -79,12 +79,12 @@
 
 ## Docs
 
-- [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — Full walkthrough from install to pull request.
-- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — Every command, flag, and option.
-- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/skills/pdd/references/prompting.md) — How to write prompts and user stories that produce clean code.
-- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md#23-start-autopilot-on-your-repository) — Run GitHub issues automatically on your own repository.
-- [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md#13-troubleshooting) — Fixes for common setup and interpreter errors.
-- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Develop locally, run tests, and open a pull request.
+- [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — From install to pull request in five steps.
+- [**Prompting guide**](https://github.com/promptdriven/pdd/blob/main/docs/PROMPTING.md) — Real examples of prompts and Stories, and how to review them.
+- [**CLI reference**](https://github.com/promptdriven/pdd/blob/main/docs/cli.md) — A 7-command cheat sheet, then every command.
+- [**Autopilot**](https://github.com/promptdriven/pdd/blob/main/docs/AUTOPILOT.md) — Let PDD work on your GitHub issues automatically.
+- [**Troubleshooting**](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md) — Run `pdd doctor`, then find your fix.
+- [**Contributing**](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) — Set up in 2 minutes, run the tests, and open a pull request.
 
 [Discord](https://discord.gg/Yp4RTh8bG7) · [Releases](https://github.com/promptdriven/pdd/releases) · [promptdriven.ai](https://promptdriven.ai) · [MIT license](https://github.com/promptdriven/pdd/blob/main/LICENSE)
 
