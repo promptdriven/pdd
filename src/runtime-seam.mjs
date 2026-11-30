@@ -2731,6 +2731,79 @@ function isPathInside(child, parent) {
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep) && rel !== '..');
 }
 
+function readRepoLastBatch(stateDir, root) {
+  if (!stateDir || !root) return null;
+  let realRoot;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return null;
+  }
+  const key = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+  const repoPath = join(stateDir, 'repos', `${key}.json`);
+  if (!isSafeRegularJsonFile(repoPath, 4 * 1024 * 1024)) return null;
+  try {
+    const record = JSON.parse(initialReadFileSync(repoPath, 'utf8'));
+    if (!isPlainObject(record) || typeof record.last_batch !== 'string' || !BATCH_RE.test(record.last_batch)) {
+      return null;
+    }
+    return record.last_batch;
+  } catch {
+    return null;
+  }
+}
+
+function hasSavedSummaryError(stateDir, batchId) {
+  if (!stateDir || typeof batchId !== 'string' || !BATCH_RE.test(batchId)) return false;
+  const sumPath = join(stateDir, 'batches', batchId, 'summary.json');
+  if (!isSafeRegularJsonFile(sumPath, 16 * 1024 * 1024)) return false;
+  try {
+    const savedSummary = JSON.parse(initialReadFileSync(sumPath, 'utf8'));
+    return isPlainObject(savedSummary) && typeof savedSummary.message === 'string';
+  } catch {
+    return false;
+  }
+}
+
+// #3738: prompt clauses no step cited in a saved batch, or null (wrong repo, no clause table, or no complete citations).
+async function uncitedClausesForBatch(stateDir, batchId, root) {
+  if (!stateDir || !root || typeof batchId !== 'string' || !BATCH_RE.test(batchId)) return null;
+  const folder = join(stateDir, 'batches', batchId);
+  try {
+    const folderStat = initialLstatSync(folder);
+    if (folderStat.isSymbolicLink() || !folderStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const batchPath = join(folder, 'batch.json');
+  if (!isSafeRegularJsonFile(batchPath, 16 * 1024 * 1024)) return null;
+  try {
+    const batch = JSON.parse(initialReadFileSync(batchPath, 'utf8'));
+    if (
+      !isPlainObject(batch) ||
+      typeof batch.root !== 'string' ||
+      realishPath(batch.root) !== realishPath(root) ||
+      (batch.intent !== 'check' && !(batch.version === 1 && batch.intent === undefined))
+    ) {
+      return null;
+    }
+    const { uncitedClauses } = await import('./core/uncited-clauses.mjs');
+    return uncitedClauses(batch, id => {
+      if (!UUID_RE.test(id)) return null;
+      const answerPath = join(folder, `${id}.json`);
+      if (!isSafeRegularJsonFile(answerPath, 16 * 1024 * 1024)) return null;
+      try {
+        const answer = JSON.parse(initialReadFileSync(answerPath, 'utf8'));
+        return answer?.requestId === id ? answer : null;
+      } catch {
+        return null;
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
 function resolveRuntimeStateDir(env, root) {
   const dir = resolve(env?.PDD_STATE_DIR || join(env?.HOME || homedir(), '.pdd', 'runtime'));
   if (root && isPathInside(realishPath(dir), realishPath(root))) {
@@ -3682,10 +3755,12 @@ export async function runCheck(input = {}, ports = {}) {
     const eligibleTargetedSlices = computeEligibleTargetedSlices(cwd, words, rawOptions, forwardPorts, ergonomicsMod);
     const realStdout = forwardPorts.stdout ?? process.stdout;
     const realStderr = forwardPorts.stderr ?? process.stderr;
-    const capturedStdout = eligibleTargetedSlices.size > 0 ? captureStreamSink() : null;
+    const isJson = rawOptions['--json'] === true;
+    // #3738: JSON output is held so uncited prompt clauses can join it; text output streams as before.
+    const capturedStdout = eligibleTargetedSlices.size > 0 || isJson ? captureStreamSink() : null;
     let observedBatchId = null;
     const observedStderr =
-      eligibleTargetedSlices.size > 0
+      eligibleTargetedSlices.size > 0 || !isJson
         ? Object.assign(Object.create(realStderr), {
             ...(realStderr.isTTY !== undefined ? { isTTY: realStderr.isTTY } : {}),
             write(chunk, ...rest) {
@@ -3729,7 +3804,41 @@ export async function runCheck(input = {}, ports = {}) {
       }),
       { cwd },
     );
+    const summaryLabel = checkPorts.promptTestsLabel ?? PROMPT_TESTS_LABEL;
+    const lineIsBatchSummary = lineText =>
+      lineText.startsWith(`${summaryLabel}:`) || lineText.startsWith(`${summaryLabel} (`);
+    const hasBatchSummaryLine = text =>
+      typeof text === 'string' && text.split('\n').some(lineIsBatchSummary);
+    let stdoutRenderedBatch = false;
+    let stdoutLineTail = '';
+    const observedStdout = !capturedStdout
+      ? Object.assign(Object.create(realStdout), {
+          ...(realStdout.isTTY !== undefined ? { isTTY: realStdout.isTTY } : {}),
+          write(chunk, ...rest) {
+            if (!stdoutRenderedBatch && chunk !== undefined && chunk !== null) {
+              const text =
+                typeof chunk === 'string'
+                  ? chunk
+                  : Buffer.isBuffer(chunk) || chunk instanceof Uint8Array
+                    ? Buffer.from(chunk).toString('utf8')
+                    : String(chunk);
+              if (text.length > 0) {
+                const combined = stdoutLineTail + text;
+                const parts = combined.split('\n');
+                stdoutLineTail = parts.pop() ?? '';
+                if (stdoutLineTail.length > 256) stdoutLineTail = stdoutLineTail.slice(0, 256);
+                if (parts.some(lineIsBatchSummary) || lineIsBatchSummary(stdoutLineTail)) {
+                  stdoutRenderedBatch = true;
+                  stdoutLineTail = '';
+                }
+              }
+            }
+            return realStdout.write(chunk, ...rest);
+          },
+        })
+      : null;
     if (capturedStdout) checkPorts.stdout = capturedStdout;
+    else if (observedStdout) checkPorts.stdout = observedStdout;
     if (observedStderr) checkPorts.stderr = observedStderr;
     if (freshRequested) {
       // Bypass local pass cache reuse across all modes (including --lf --fresh, --affected --fresh,
@@ -3741,11 +3850,60 @@ export async function runCheck(input = {}, ports = {}) {
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
     const code = await runtimeRunCheck(effectiveInput, checkPorts);
-    if (!capturedStdout) return code;
-
-    const isJson = rawOptions['--json'] === true;
+    const isNonBatchMode =
+      rawOptions['--local'] !== undefined ||
+      rawOptions['--files'] !== undefined ||
+      rawOptions['--explain-bindings'] !== undefined ||
+      rawOptions['--request'] !== undefined ||
+      rawOptions['--lint'] !== undefined ||
+      rawOptions['--screen'] !== undefined ||
+      rawOptions['--reconcile'] !== undefined ||
+      rawOptions['--reconcile-stale'] !== undefined;
+    if (!capturedStdout && (code === 2 || code === 5 || !stdoutRenderedBatch || isNonBatchMode)) {
+      return code;
+    }
     const root = repoTopRoot(cwd);
     const state = root ? resolveRuntimeStateDir(env, root) : { dir: null, error: null };
+    const resolveTextBatchId = () => {
+      if (isNonBatchMode) return null;
+      if (rawOptions['--read'] !== undefined) {
+        if (words.length === 0) return readRepoLastBatch(state.dir, root);
+        if (words.length === 1 && BATCH_RE.test(String(words[0]))) return String(words[0]);
+        return null;
+      }
+      if (rawOptions['--retry'] !== undefined) {
+        const retryTarget = rawOptions['--retry'];
+        if (typeof retryTarget === 'string' && BATCH_RE.test(retryTarget)) return retryTarget;
+        return null;
+      }
+      return observedBatchId;
+    };
+    const details = rawOptions['--details'] === true;
+    const writeUncitedText = async (batchId, rendered) => {
+      if (code === 2 || code === 5 || !rendered || hasSavedSummaryError(state.dir, batchId)) return;
+      const result = await uncitedClausesForBatch(state.dir, batchId, root);
+      if (!result) return;
+      const { uncitedClauseLines } = await import('./core/uncited-clauses.mjs');
+      for (const lineText of uncitedClauseLines(result, { details })) realStdout.write(`${lineText}\n`);
+    };
+    const withUncitedJson = async summaryObject => {
+      if (code === 2 || code === 5) return summaryObject;
+      if (
+        !isPlainObject(summaryObject) ||
+        !Array.isArray(summaryObject.rows) ||
+        summaryObject.rows.length === 0 ||
+        typeof summaryObject.batch !== 'string' ||
+        typeof summaryObject.message === 'string'
+      ) return summaryObject;
+      const result = await uncitedClausesForBatch(state.dir, summaryObject.batch, root);
+      if (!result) return summaryObject;
+      return { ...summaryObject, uncited_clauses: result.uncited, clause_citations: { total: result.total, cited: result.cited, not_counted: result.not_counted } };
+    };
+    if (!capturedStdout) {
+      await writeUncitedText(resolveTextBatchId(), stdoutRenderedBatch);
+      return code;
+    }
+
     let summary = null;
     if (isJson && capturedStdout.text.trim()) {
       try {
@@ -3766,7 +3924,13 @@ export async function runCheck(input = {}, ports = {}) {
 
     const promotedRes = promoteTargetedSliceSummary(summary, eligibleTargetedSlices, checkPorts);
     if (promotedRes.promoted.length === 0) {
-      if (capturedStdout.text) realStdout.write(capturedStdout.text);
+      if (isJson && isPlainObject(summary)) {
+        const joined = await withUncitedJson(summary);
+        realStdout.write(joined === summary ? capturedStdout.text : `${JSON.stringify(joined)}\n`);
+      } else {
+        if (capturedStdout.text) realStdout.write(capturedStdout.text);
+        if (!isJson) await writeUncitedText(resolveTextBatchId(), hasBatchSummaryLine(capturedStdout.text));
+      }
       return code;
     }
 
@@ -3832,7 +3996,7 @@ export async function runCheck(input = {}, ports = {}) {
     }
 
     if (isJson) {
-      realStdout.write(`${JSON.stringify(promotedRes.summary)}\n`);
+      realStdout.write(`${JSON.stringify(await withUncitedJson(promotedRes.summary))}\n`);
     } else {
       const rendered = renderText(
         {
@@ -3854,6 +4018,7 @@ export async function runCheck(input = {}, ports = {}) {
           realStdout.write(`${lineText}\n`);
         }
       }
+      await writeUncitedText(batchForSave, true);
     }
     realStderr.write(
       `Note: targeted scenario${promotedRes.promoted.length === 1 ? '' : 's'} ${promotedRes.promoted.join(', ')} passed own checks (remaining Story criteria are covered by sibling scenarios; run the full Story for a complete Story pass).\n`,
