@@ -1,23 +1,6 @@
 # Compiled Story checks
 
-Own `src/compiled-test.mjs`. Export async `runCompiledTest({root, words, json, ports}, {stdout, stderr, spawn})`, async `executeCodeTestReport({root, words, implementationRoot, dry, ports}, {spawn})`, synchronous `codeTestReport({root, words, implementationRoot, dry, ports}, {spawn})`, `runCliStep`, and `writeLocalReport`. `root` is the invocation working directory, `words` selects Stories, `json` selects JSON output, and `ports` is `'sim'` (default) or `'real'` (opt-in real-port mode). `stdout` and `stderr` are writable streams; `spawn` is an injected synchronous process runner, defaulting to Node's `spawnSync`. Exit code is `0` only when the commit is known and every selected Story passes, `1` for failure or not run, and `2` when selection is empty or contains unknown or untested Stories. No AI or interpreter call is made.
-
-## Domain decisions
-
-- **Discovery and preflight admission.** Discover scenarios using the project workspace and Git-visible source rules. Batch local preflight admission into one `preflight({ root, found, selected, allowMissingInterfaces: true })` pass covering selected scenarios (and same-Story siblings needed for targeted slice reconciliation) and memoize per-candidate sibling criterion checks by scenario path so multi-scenario Stories scale linearly (`O(K)`) rather than quadratically (`O(K^2)`). Apply ordinary local preflight admission to each scenario, including Story identity, partial scenarios, prompt status and prose hash, schema validity, actual criterion texts and coverage, and input schemas; a malformed, incomplete, stale, or inaccessible scenario is `not run`. Reconcile sibling scenario criterion coverage via [Test ergonomics](test-ergonomics.prompt.md) `classifyTargetedScenarioCriteria` when targeting split scenarios. Admit missing interfaces for plain-Markdown prompts (`allowMissingInterfaces: true`). Native-only interfaces stay `not run` with their declared reason. Resolve path selections from `root` before applying selection at the Git root; directory selections include untested Stories beneath that directory once as `not run`; explicitly named untested Stories exit `2`. Never follow source or output symlinks outside the workspace.
-- **Unified language-agnostic bindings (`cli`, `http`, `mcp`, `door`).** Resolve bindings via [Code target binding resolver](code-binding.prompt.md): root `pdd.json` `code.targets` (canonical), `code.entries` (alias), `code.commands` (CLI shorthand alias for plain-Markdown prompts), and embedded `entry.implementation` (preserving embedded interface authority over `code.commands` and rejecting kind mismatches against `cli` convention interfaces). All commands execute with `shell: false`. Recognized `kind: "door"` bindings report honest `not run` (`Door target execution requires a scenario kernel door runtime.`) until a door kernel runtime is attached.
-- **Transports and step execution.** Execute `cli`, `http` (managed server with `{port}` / `PORT` + `ready` probe and guaranteed shutdown in `finally`, or pre-running `url`), and `mcp` (stdio JSON-RPC 2.0 `initialize` + `tools/call`) via [Language-agnostic code transports](code-transports.prompt.md). Resolve nested `$step_result` references in `step.input` from prior completed non-error step results within the same scenario. Manage `http` and `mcp` server sessions once per `(binding, cwd)` per scenario and always close them in `finally`.
-- **Check grading and exact `BigInt`.** Grade all 16 official check operators (`equals`, `not_equals`, `one_of`, `all_in`, `contains`, `not_contains`, `equals_ignore_case`, `exists`, `count`, `at_least`, `at_most`, `lt`, `lte`, `gt`, `gte`, `integer_relation`), `json_path`, and `ref_target`/`ref_path` via [Local code check evaluator](code-checks.prompt.md) with exact `BigInt` preservation and real measured `actual` values. For plain-Markdown steps without an explicit `http` or `mcp` binding, validate CLI input shape and CLI result pointers (`/stdout`, `/stderr`, `/exit_code`, or `""`) before reporting a missing `pdd.json` command. `expected_error` steps remain `not run` on `cli` targets and are graded against structured `error` responses on `http` and `mcp` targets. HTML DOM checks and unknown operators stay fail-closed `not run`.
-- **Port modes (`--ports sim` vs `--ports real`).** Effective port mode is CLI `ports` if given, else `binding.ports`, else `'sim'`.
-  - In `sim` mode (default), fail-closed honestly (`not run`) on non-empty or malformed `initial_world`, `simulation`, `simulation_overrides`, declared interface `resources`/`calls`, or `world`/`calls` checks.
-  - In `real` mode (`--ports real`, opt-in), allow `cli`, `http`, and `mcp` targets to execute directly against real databases or services and grade `result`, `error`, and `input` checks normally, while reporting every `world` or `calls` check as honest `status: "not run"` with an explicit reason when no world snapshot bridge or calls observer is present (never faking a pass). A step with any failed check is `failed`; otherwise a step with any `not run` check is `not run` (retaining its full `checks` list so passed and `not run` checks are both visible); otherwise `passed`.
-- **Report format and persistence.** The JSON report and `.pdd/code-test/latest.json` have `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports` (`"real"` when real-port mode is active), and `stories` in selection order. Each Story has `story`, `status` (`passed`, `failed`, or `not run`), and `steps`. Each step has `step_id`, `scenario` (omitted for untested Stories), `status`, optional `reason`, and optional `checks`. Serialize with `stringifyScenarioJson` to preserve exact `BigInt` values. Guard `.pdd`, `.pdd/.gitignore`, `.pdd/code-test`, and `.pdd/code-test/latest.json` against symlinks and seed `.pdd/.gitignore` with `*\n` when absent.
-
-## Reuse by target-both and blind-build
-
-- `executeCodeTestReport({root, words, implementationRoot, dry, ports}, {spawn})` (async) returns `{exit, report, runs, error, root, groups, found, selected}` in memory without printing or writing `.pdd/code-test/latest.json`, preserving exact `BigInt` values in `report`. `runs` lists runnable `cli` and `http` steps as `{story, scenario, step_id, entry_path, operation, kind, binding, words, input, input_schema}`.
-- `codeTestReport({root, words, implementationRoot, dry, ports}, {spawn})` remains synchronous for dry selection and CLI-only callers, returning the same result shape.
-- `runCliStep` is re-exported from [Language-agnostic code transports](code-transports.prompt.md). `writeLocalReport(root, parts, text, stderr)` checks symlinks and writes `.pdd/PARTS...`.
+Runs approved Story scenarios directly against compiled project code over `cli`, `http`, and `mcp` transports with zero AI or interpreter calls. Validates local preflight admission, enforces simulated versus real port boundaries, grades all 16 official check operators with exact `BigInt` precision, and persists local code-test reports.
 
 ## Dependencies
 
@@ -27,3 +10,67 @@ Own `src/compiled-test.mjs`. Export async `runCompiledTest({root, words, json, p
 - [Code target binding resolver](code-binding.prompt.md) resolves unified `pdd.json` and interface bindings.
 - [Local code check evaluator](code-checks.prompt.md) grades checks and resolves `$step_result` references.
 - [Language-agnostic code transports](code-transports.prompt.md) executes `cli`, `http`, and `mcp` steps.
+
+## Domain decisions
+
+### Discovery, preflight, and bindings
+
+```mermaid
+flowchart TD
+  D["Discover and select Stories"] --> P["Batched local preflight"]
+  P --> B["Resolve unified binding"]
+  B --> M{"Port mode?"}
+  M -- "sim" --> G["Guard world, sim, calls"]
+  M -- "real" --> X["Run CLI, HTTP, or MCP"]
+  G --> X
+  X --> C["Grade checks with BigInt"]
+  C --> R["Persist report and exit"]
+```
+
+- Discover scenarios via workspace and Git-visible source rules, resolving path selections from `root` before selecting at the Git root; never follow source or output symlinks outside the workspace.
+- Batch local preflight into one `preflight({ root, found, selected, allowMissingInterfaces: true })` pass covering selected scenarios and same-Story siblings, memoizing sibling criterion checks by scenario path so multi-scenario Stories scale linearly (`O(K)`) rather than `O(K^2)`.
+- Apply ordinary local preflight per scenario (Story identity, partial scenarios, prompt status/prose hash, schema validity, actual criterion texts/coverage, input schemas); malformed, incomplete, stale, or inaccessible scenarios are `not run`. Reconcile split scenarios via `classifyTargetedScenarioCriteria`.
+- Admit missing interfaces for plain-Markdown prompts (`allowMissingInterfaces: true`); native-only interfaces stay `not run` with their declared reason. Directory selections include untested Stories beneath that directory once as `not run`; explicitly named untested Stories exit `2`.
+- Resolve unified bindings (`code.targets`, `code.entries`, CLI shorthand `code.commands` for plain-Markdown prompts, and embedded `entry.implementation` preserving embedded authority over `code.commands` and rejecting kind mismatches against `cli` convention interfaces).
+- Execute every command with `shell: false`. Recognized `kind: "door"` bindings report honest `not run` (`Door target execution requires a scenario kernel door runtime.`) until a door kernel runtime is attached.
+
+### Transports, grading, and port modes
+
+- Execute `cli`, `http` (managed `{port}`/`PORT` server with `ready` probe and `finally` shutdown, or pre-running `url`), and `mcp` (stdio JSON-RPC 2.0 `initialize` + `tools/call`) steps; manage `http` and `mcp` sessions once per `(binding, cwd)` per scenario and close them in `finally`.
+- Resolve nested `$step_result` references in `step.input` from prior completed non-error step results within the same scenario.
+- Grade all 16 official operators (`equals`, `not_equals`, `one_of`, `all_in`, `contains`, `not_contains`, `equals_ignore_case`, `exists`, `count`, `at_least`, `at_most`, `lt`, `lte`, `gt`, `gte`, `integer_relation`), `json_path`, and `ref_target`/`ref_path` with exact `BigInt` precision and real measured `actual` values.
+- For plain-Markdown steps without an explicit `http` or `mcp` binding, validate CLI input shape and CLI result pointers (`/stdout`, `/stderr`, `/exit_code`, or `""`) before reporting a missing `pdd.json` command.
+- `expected_error` steps stay `not run` on `cli` targets and grade against structured `error` responses on `http`/`mcp` targets; HTML DOM checks and unknown operators stay fail-closed `not run`.
+- Effective port mode is CLI `ports` if given, else `binding.ports`, else `'sim'`:
+
+| Port mode | Policy |
+|---|---|
+| `'sim'` (default) | Fail closed (`not run`) on non-empty or malformed `initial_world`, `simulation`, `simulation_overrides`, declared interface `resources`/`calls`, or `world`/`calls` checks |
+| `'real'` (`--ports real`, opt-in) | Execute against real services; grade `result`, `error`, `input` normally; report `world` or `calls` checks as honest `status: "not run"` with reason when no bridge/observer is present (never faking a pass) |
+
+- Step status: any failed check yields `failed`; else any `not run` check yields `not run` (retaining full `checks` so passed and `not run` checks stay visible); else `passed`.
+
+### Reports, reuse, and exit codes
+
+| Condition | Exit code |
+|---|---|
+| Known commit and every selected Story passed | `0` |
+| Any failure, `not run`, or unknown commit | `1` |
+| Empty selection or unknown or explicitly named untested Stories | `2` |
+
+- JSON report and `.pdd/code-test/latest.json` carry `target: "code"`, `commit`, `dirty`, `ai_calls: 0`, optional `ports` (`"real"` when active), and `stories` in selection order (`{ story, status ("passed"|"failed"|"not run"), steps }`, each step `{ step_id, scenario?, status, reason?, checks? }`, omitting `scenario` for untested Stories).
+- Serialize with `stringifyScenarioJson` (preserving `BigInt`). Guard `.pdd`, `.pdd/.gitignore`, `.pdd/code-test`, and `.pdd/code-test/latest.json` against symlinks and seed `.pdd/.gitignore` with `*\n` when absent.
+- `executeCodeTestReport` returns `{ exit, report, runs, error, root, groups, found, selected }` in memory without printing or writing `.pdd/code-test/latest.json`, preserving exact `BigInt` values. `codeTestReport` stays synchronous with the same shape.
+- `runs` lists runnable `cli` and `http` steps as `{ story, scenario, step_id, entry_path, operation, kind, binding, words, input, input_schema }`.
+
+## Operations
+
+Owned module: `src/compiled-test.mjs`. Inputs: `root` (working directory), `words` (Story selectors), `json` (JSON output), `ports` (`'sim'` default or `'real'`), writable `stdout`/`stderr`, and `spawn` (default `spawnSync`).
+
+| Operation | Input | Output | Calls | Errors |
+|---|---|---|---|---|
+| `runCompiledTest` | `{ root, words, json, ports }`, `{ stdout, stderr, spawn }` (async) | Exit code (`0`, `1`, or `2`) | `executeCodeTestReport`, `writeLocalReport`, `stringifyScenarioJson` | None |
+| `executeCodeTestReport` | `{ root, words, implementationRoot, dry, ports }`, `{ spawn }` (async) | `{ exit, report, runs, error, root, groups, found, selected }` | `preflight`, `classifyTargetedScenarioCriteria`, `loadCodeConfig`, `resolveCodeBinding`, `resolveStepInputRefs`, `runCliStep`, `createHttpSession`, `createMcpSession`, `evaluateCodeCheck` | None |
+| `codeTestReport` | `{ root, words, implementationRoot, dry, ports }`, `{ spawn }` (sync) | `{ exit, report, runs, error, root, groups, found, selected }` | `preflight`, `classifyTargetedScenarioCriteria`, `loadCodeConfig`, `resolveCodeBinding`, `resolveStepInputRefs`, `runCliStep`, `evaluateCodeCheck` | None |
+| `runCliStep` | Re-exported from `code-transports.prompt.md` | Same as `code-transports` | `runCliStep` | None |
+| `writeLocalReport` | `root`, `parts`, `text`, `stderr` | Writes `.pdd/PARTS...` | None | Symlink or write error |

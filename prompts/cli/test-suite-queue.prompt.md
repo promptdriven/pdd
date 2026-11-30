@@ -1,392 +1,159 @@
 # Shared full-suite queue
 
-Own `src/test-suite-queue.mjs`, `src/shared/suite-executor.mjs`, the compatibility entrypoint
-`scripts/vm-suite-lock.sh`, `src/test-suite-entry.mjs` and the detached native
-recorder `src/test-suite-recorder.mjs`, full-suite execution and validation
-state selection in `scripts/vm-suite.sh`, and evidence adapter
-`src/validation-evidence.mjs`. This queue bounds full-suite resource use for all
-repositories and parallel workflow runs on one machine. It runs only an explicit
-operator or worker command; it does not schedule tests or approve publication.
-
-## Queue and execution
-
-Export `suiteQueueRoot(env = process.env)`, returning the shared absolute queue
-path selected below, or throwing for a relative path. Export
-`suiteStatusWords(suite)`, returning one status line for the public status shape:
-waiting with position, running, failure with reason, successful completion, or
-queue unavailable with its cause.
-
-Export native port adapter `executeSuite(command, {cwd, env, timeoutMs, onChild, onOutput, startGate = false, cpuIds, taskset}, ports = {})`,
-which resolves `{exitCode, reason, signal, ownershipConfirmed}` after child cleanup.
-`ownershipConfirmed` is Boolean: false if a bounded cleanup cannot establish that
-all owned group members have stopped. Such a receipt retains state running,
-outcome unknown, null exit/counts and its environment; it keeps its reservation.
-Native cleanup probes its own process group for up to two seconds after SIGKILL.
-Linux zombie members are stopped; unreadable observations are uncertain. Inject
-`groupAlive(pgid)` (Boolean or null for uncertain), `kill(pid, signal)`
-(negative owned process group), and `sleep(ms)` for this check. `signal` is null
-or the termination signal on a closed child, and absent on a spawn error.
-Optional `onOutput(stream, bytes)` receives raw stdout/stderr buffers; without it,
-output inherits the caller streams. `startGate` blocks command execution until
-`onChild(pid)` succeeds, then supplies EOF on command stdin.
-
-Export `runTestSuite({cwd, command, timeout = 30, env}, ports = {})`, returning
-`{exitCode, signal, message}` (`signal` omitted unless terminated by a signal),
-`reconcileSuiteQueue({cwd = null, env = process.env, signal = null} = {}, ports = {})`,
-which acquires the admission lock and persists terminal reconciled receipts for
-dead waiting or unstarted runners (returning the reconciled ticket count), and
-synchronous `readSuiteProgress({cwd, since = 0, env},
-ports = {})`. The latter returns null without records, else `{ticket, state, position,
-queuedAt, startedAt, finishedAt, reason, pausedMs}`. `ticket` is the positive submission sequence number. Times are epoch milliseconds;
-absent start/end times are null, position is a positive integer only while
-waiting (otherwise null), reason is null unless a failed or interrupted suite.
-`pausedMs` is the union of suite intervals after `since` and before now.
-If queue selection, directory reading or any ownership record cannot be read,
-return `{state: "unavailable", reason, pausedMs: 0}` instead of throwing or
-returning null. `reason` retains the secret-safe, byte-bounded read error message. This state means unknown
-queue activity, never a failed suite or evidence of inactivity. Do not mutate
-records during observation; retry on the next read. Admission still fails closed.
-
-Use one shared local queue independent of repository, worktree, HOME and agent
-profile. Default to `/tmp/pdd-full-suite-UID`, with the operating system user ID.
-An explicit absolute `PDD_SUITE_QUEUE` selects a shared directory; the compatibility
-`PDD_VM_SUITE_LOCK` selects `VALUE.queue` when the first variable is absent.
-Reject relative paths, blank commands and invalid timeouts before execution.
-Timeout is an integer of 1 to 120 minutes, default 30, measured only after admission.
-A timeout of 0 means no time limit (`timeoutMs` 0: `executeSuite` starts no timer), for a
-caller that watches the run itself.
-The compatibility script accepts `--check` without executing, uses `SUITE` when
-nonblank, otherwise `POCKET_BROWSER_BIN=/usr/bin/google-chrome npm test`, and
-returns the child's status. `src/test-suite-entry.mjs` also accepts direct CLI
-arguments `[suite] --command COMMAND [--timeout MIN]` (running `runTestSuite`
-directly with default timeout 30, or 0 for no time limit, returning exit code 2
-with an actionable diagnostic when `--command` or `--timeout` is invalid), so
-callers execute queued suites directly. Preserve the compatibility queued/started/finished
-log lines and history file at `PDD_VM_SUITE_LOCK.history`, else
-`HOME/.local/state/pdd/vm-suite/fullsuite.lock.history`. An explicit legacy lock
-path still needs an existing writable parent; the default log parent is created. No GitHub writes, private paths or live agent calls.
-
-`scripts/vm-suite.sh` runs `node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test`
-with TAP reporting and concurrency 4 across the test files discovered recursively
-by `scripts/list-tests.mjs` in its isolated checkout so offline unit tests run
-with isolated test homes and fail fast on accidental non-loopback network calls.
-
-Both VM scripts preserve a nonempty caller `PDD_STATE_DIR`. Otherwise they set
-it to `PDD_SUITE_QUEUE.state` when a nonempty queue selector is supplied, or
-`LOCK.queue.state` beside the resolved compatibility lock (including its default).
-This is the caller state for durable validation logs, separate from the temporary
-child state below. Retain these logs after suite cleanup, including nonzero exits.
-Without a caller state override, an external lock and queue keep both scripts
-from writing into the caller HOME; legacy history remains beside the selected lock. `--check` creates no validation
-logs. Factory and test callers must keep their state inside their disposable
-fixture; tests of the HOME state fallback may use their private HOME explicitly.
-
-## Clean suite environment
-
-Admission uses the caller's queue selectors and machine ports. Execution must
-not inherit the agent session or its configuration. After admission, allocate
-one private temporary directory under the queue root, with separate empty
-`home`, `state`, `config` and `tmp` directories. Set `HOME` and `USERPROFILE` to
-home, `PDD_STATE_DIR` to state, `XDG_CONFIG_HOME` to config and `TMPDIR`, `TMP`
-and `TEMP` to tmp. Remove this directory after execution settles, including a
-nonzero exit, timeout or execution error. Native execution settles only after
-its child group is stopped. Never remove the caller's folders.
-
-If setup fails before calling the execution port, no child can own the admitted
-slot. Mark that ticket finished with `finishedAt` and a failure `reason`, return
-exit code 1, release its capacity and remove any allocated private directories.
-This includes failure to create the temporary root or any private subdirectory.
-Once execution has been called, a rejection releases the slot only when a
-reported child group is confirmed dead. A missing child PID after that call is
-uncertain ownership and must retain the reservation.
-
-Build the child environment from an allowlist: caller `PATH` (fallback
-`/usr/bin:/bin`), `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`, `CI`, `SystemRoot`,
-`WINDIR`, language toolchain roots (`GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`,
-`VIRTUAL_ENV`), and explicit test sandbox variables (`PDD_TEST_ENV_*`) when
-supplied. Set `POCKET_BROWSER_BIN` to the caller's value or
-`/usr/bin/google-chrome`, as for the VM suite. Include the assigned
-`PDD_CHECK_CPUS`. All other inherited variables are absent, including
-`CODEX_HOME`, `PDD_AUTOPILOT_CONTEXT`, `HERDR_*`, agent credentials, session and
-config variables, `NODE_OPTIONS`, `BASH_ENV` and
-npm configuration. A command can explicitly set its own needed variables.
-Execute the supplied command unchanged. Preserve cwd, status, timeout and CPU affinity;
-saved and forwarded evidence follows Durable validation evidence below.
-Do not change the parent environment.
-
-Store `environmentPolicy: "clean-v1"` on each new ticket, including its finished
-receipt. This identifies this rule without recording environment values, private
-directory names or secrets. Older tickets without the field remain readable.
-The compatibility entrypoint uses the same policy, so the same synthetic suite
-has the same result from a clean caller and an agent caller. Offline proof uses
-real CLI children, a controlled suite and fake machine capacity; no live agents.
-
-## Durable validation evidence
-
-Before native validation starts, save `command`, `commandFingerprint`, `cwd`, `source`,
-`logPath`, `receiptPath` and recorder ownership on the ticket. `source` has
-`head` (Git commit or null), `fingerprint` (SHA-256 of Git-visible tracked changes and
-untracked file contents across the whole checkout, even from a nested cwd, or null), `runId` (matching workflow run identity or
-null), `issue` (matching issue number or null), and `error` (unavailable source
-reason or null). Source identity describes the start; it does not authorize a
-merge or prove the checkout stayed unchanged. Keep each attempt separately.
-Store receipts with mode 0600 in the private queue directory. Store bounded logs
-with mode 0600 under the caller's user state folder (PDD_STATE_DIR, otherwise
-HOME/.local/state/pdd), in a validation subfolder unique to the queue.
-Each log name combines the queue-path hash, ticket and a random attempt ID.
-Keep exclusive creation and retry with a fresh attempt ID if a file exists.
-Queue resets and reboots must not reuse or overwrite retained logs or block a
-new attempt on an existing file.
-Commands can contain unrecognizable positional secrets. Save `command` as
-`[redacted]` and `commandFingerprint` as the SHA-256 hex digest of the original
-UTF-8 command; execute the original only in memory. The fingerprint identifies
-an attempt without storing command values. Use the one-shot SHA-256 content
-digest API for this command fingerprint; it is an attempt identifier, not a
-password verifier or a password storage scheme. Preserve its lowercase hex
-representation and original UTF-8 input bytes. Do not reconstruct the command.
-
-Before any durable write, redact every receipt string and stdout/stderr using
-[shared secret redaction](secret-redaction.prompt.md). Its exact-value guarantee
-covers the child-visible credentials defined by that shared threat model.
-Transfer the known inventory to the detached recorder only in memory over IPC;
-do not pass it into the clean suite environment. Apply exact-value stream
-redaction before line handling, pattern matching or clipping. Use separate
-bounded overlap windows for stdout and stderr, including values containing LF
-and values spanning transport, line and overflow boundaries.
-
-Pattern-based redaction is a best-effort extra layer. It cannot guarantee removal
-of unknown formats, encodings or positional secrets. Buffer sanitized streams
-until a complete line or EOF. `MAX_EVIDENCE_LINE_BYTES = 262144` bounds each
-pending line. Suppress an oversized line in full, including its continuation,
-and emit a marker with its exact raw byte count at its newline or EOF. Scan raw
-bytes too: discarding them must not discard bounded pattern recognition state.
-Keep pending assignment fields and Basic/Bearer schemes across whitespace,
-including LF and omitted lines. Suppress their following value before storage
-or forwarding. While a quoted secret or private key remains open, suppress
-continuation lines through the closing delimiter (or EOF). Escaped quotes do
-not close a value. Continue recognizing later openers after a delimiter,
-including on discarded lines. Resume ordinary output on the next safe line.
-Neither a long line nor pattern value may require unbounded retained raw text.
-The exact-value overlap bound depends on the longest known secret. Forward
-only sanitized output, after saving it. Redact setup, source, custody and
-output-save errors too. Preserve raw byte counts independently of redaction.
-
-`MAX_VALIDATION_LOG_BYTES = 1048576` bounds each saved log, including markers.
-Keep full sanitized output within that limit. On overflow retain the first and
-last `(MAX_VALIDATION_LOG_BYTES - 128) / 2` bytes of sanitized output and a clear
-`N bytes omitted` marker. Never append beyond the budget, even temporarily.
-To avoid rewriting 1 MiB synchronously on every post-overflow chunk, write once
-on initial overflow, buffer subsequent tail chunks in bounded memory with
-periodic checkpoints (every `flushBytes`, default `(MAX_VALIDATION_LOG_BYTES - 128) / 2`),
-and expose `flush()` called by the recorder before saving the terminal receipt,
-keeping `evidence.logBytes` equal to the bytes written on disk.
-The receipt's `evidence` is `{outputBytes, logBytes, omittedBytes, truncated}`:
-`outputBytes` counts all raw stdout/stderr bytes; `logBytes` is the saved file
-size; `omittedBytes` counts bytes removed by oversized-line suppression plus
-sanitized bytes removed by log overflow (ordinary secret replacement is not
-counted); `truncated` is true if either omission occurred. Byte slicing may use
-UTF-8 replacement characters only if the final encoded log still fits its bound.
-Parse counts from the original complete stream independently of retention.
-
-`MAX_VALIDATION_RECEIPT_BYTES = 65536` bounds every serialized ticket, including
-intermediate and temporary writes. `MAX_RECEIPT_TEXT_BYTES = 4096` bounds each
-free-text `reason` and source `error`, `runId` and string `issue`, with an explicit
-omission marker. Preserve fixed source hashes, ownership, paths, counts and
-result fields. If required metadata alone cannot fit, fail closed before a
-command starts; never truncate ownership or source hashes or delete earlier
-attempts to make room. After admission, an evidence-save failure retains the
-last saved custody and reports failure or unknown, never a fabricated success.
-Keep earlier tickets and their individually bounded logs. This is a per-attempt
-budget, not an aggregate history-retention quota.
-
-The detached recorder is the execution custodian. Save `recorderPid` and
-`recorderIdentity` (Linux process start ticks, or null when unavailable) before
-it receives permission to start. The recorder saves `childPid` before releasing
-the child command's start gate. No validation command may run if this save fails.
-Save bounded, sanitized stdout/stderr evidence at `logPath` before forwarding it to the caller, and flush any buffered post-overflow tail (`log.flush()`) in a `finally` path as well as on completion so errors or termination signals never drop newest log tail bytes (while still surfacing flush failures on the normal completion path as an evidence-save failure rather than fabricated success).
-A closed caller must not stop recording or cause a resend. On completion, stop
-owned descendants, drain output, remove the owned temporary environment, and
-atomically save the terminal receipt before returning or forwarding completion.
-
-Receipts and `readSuiteProgress` expose the added fields above plus `exitCode`
-(integer or null), `signal` (termination signal or null), `signalDiagnostics`
-(null unless interrupted or terminated by a signal, else `{signal, exitCode,
-phase, source, pid, ppid, parentCommand, cgroup, elapsedMs, waitedMs, at}`
-with secret-safe bounded strings — reading `/proc/<pid>/cgroup` and `/proc/<ppid>/comm`
-only live for the current running process inside a signal handler (`source === "process-signal"`,
-`phase !== "reconciled"`, `pid === process.pid`), never for a dead or recycled PID during
-reconciliation or after child exit; when `announceReceipt !== false`,
-`runTestSuite` also emits one secret-safe `Signal diagnostic:` line), `outcome`
-(`running`, `completed`, `interrupted`, or `unknown`), and `counts` (null without a complete TAP summary,
-else `{tests, suites, pass, fail, cancelled, skipped, todo}`, each a nonnegative
-integer). Parse only a complete final top-level stdout TAP summary after a TAP 13 header
-and a top-level plan. Later non-summary output or an unfinished final line
-invalidates that count receipt; a duration line and blank lines may follow. Missing or
-incomplete counts stay null; exit zero alone is not a test-count receipt.
-Preserve nonzero status and the same bounded evidence policy for nonzero output too. The native CLI announces receipt/log locations after registration and before
-completion, so terminal truncation cannot hide them. The compatibility entrypoint
-sets the `announceReceipt: false` port to preserve its lifecycle-only stdout; its
-receipts and logs remain available through the queue. Default this port to true.
-Older records without evidence fields remain readable and provide null values.
-
-A later process observes the same ticket and recorder through the shared queue.
-Canonicalize `cwd` with `fs.realpathSync(resolve(cwd))` (falling back to
-`resolve(cwd)` when unavailable or missing) across `runTestSuite`,
-`readSuiteProgress`, and `reconcileSuiteQueue` so symlinked worktrees or platform
-temp paths (`/var/folders` vs `/private/var/folders`) match identically between
-parent and child processes.
-Each new ticket saves `pidIdentity` (`processIdentity(pid)`, or null when
-unavailable) and `executionStarted: false`, flipping `executionStarted` to `true`
-immediately before invoking `execute`. Register `SIGINT` and `SIGTERM` listeners
-(`ports.signals ?? process`) immediately after creating the waiting ticket, with
-a cancellable wait sleep: if signaled while waiting in the queue or after
-admission before `executionStarted` becomes `true`, save the terminal receipt
-under the admission lock (`state: "finished"`, `finishedAt: now()`,
-`outcome: "interrupted"`, `exitCode: null`, `signal`, `counts: null`, and a
-`reason` naming the signal and stating that no tests ran), remove any allocated
-private environment directory, announce receipt locations when enabled, detach
-the signal listeners, and return `{exitCode: signal === "SIGINT" ? 130 : 143,
-signal, message: reason}`.
-A live recorder keeps custody even after its original caller dies. An identity
-mismatch proves that a recycled PID is no longer the original owner or recorder.
-When checking owner liveness during observation or reconciliation, require both
-`alive(pid)` and, when `pidIdentity` is saved, `processIdentity(pid) === pidIdentity`.
-If neither recorder nor owner is live and `state === "waiting"` or
-(`executionStarted === false` with no `recorderPid` and no `childPid`), report
-`state: "finished"`, `outcome: "interrupted"`, `exitCode: null`, `counts: null`
-and a reason stating that the runner ended while waiting or before starting tests
-(`reconcileSuiteQueue` persists that terminal receipt to disk under the admission
-lock, recording `signal` when supplied). Otherwise, if neither recorder
-nor suite group is live, report `outcome: unknown`, `exitCode: null` and unknown
-counts unless a terminal receipt exists. Do not invent an exit, infer failure
-causes from output tails, repeat an uncertain command, or signal a recovered PID.
-Live or uncertain descendants retain their slot. Status remains read-only.
-Native timeout and explicit caller SIGINT/SIGTERM cancel through the recorder;
-unexpected caller loss leaves the recorder working to its original timeout.
-All process and source observations have injectable ports. Native process-group
-signaling applies only to a child started by that executor.
-
-## Machine capacity
-
-Own the capacity rule for full suites and full builds. Preserve queue ordering,
-ownership, cleanup and paused intervals. Inject `cores()` (ordered usable CPU ID
-array), `memory()` (free bytes), `load()` (one-minute load), `platform` (OS name),
-`battery()` and `virtualized()` (Booleans), and `taskset()` (absolute executable path or null).
-Native Linux cores come from the current affinity list, with available parallelism
-as fallback. Native battery detection reads power-supply types; taskset discovery
-searches PATH for an executable. Native Linux virtualization detection runs
-`systemd-detect-virt --quiet` with a one-second timeout through an injectable
-`spawnSync` port. Only exit zero establishes a VM or container. Missing detection,
-timeout or any other result conservatively reserves personal-machine capacity.
-These adapters make no AI calls.
-
-`calculateCheckCapacity({checks, runs}, ports)` returns `{cores, usableCores,
-cpuIds, freeMemory, load, personal, affinity, taskset, calculatedChecks, checks,
-calculatedRuns, runs, coresPerCheck, busy}`. Counts are positive integers; memory
-is bytes, load is a nonnegative number, CPU IDs are unique nonnegative integers,
-personal/affinity/busy are Booleans, taskset is a path or null. Invalid observations
-fail closed before admission. Overrides are positive safe integers when supplied.
-
-Personal means macOS, or Linux with a battery or without established virtualization.
-This includes Linux desktops without batteries; detected Linux VMs and containers
-without batteries retain the full machine budget. Use the first max(1, floor(cores/2))
-CPU IDs on a personal machine, else all IDs. Let U be this usable count and M be
-free bytes. Calculated slots are max(1, min(floor(U/12), floor(M/4294967296))).
-Without Linux taskset, cap calculated slots at one, since an env hint cannot
-constrain tools which ignore it. Explicit checks replaces calculated slots.
-Calculated open runs are twice the chosen slots, capped at the largest safe integer; explicit runs replaces this.
-Each check gets max(1, floor(U/chosen slots)) CPUs. Busy means load > U; equality
-admits. A busy machine admits no new heavy work. Running checks are not killed
-when capacity falls. The next tick refreshes observations and shared capacity.
-
-`configureCheckCapacity({env, checks, runs, owner}, ports)` computes and atomically saves
-this snapshot as `capacity.json` under the shared queue admission lock and returns
-it with `owner` (the launcher state-file identity, or null), `observedAt` and
-`expiresAt` (epoch milliseconds). Snapshots expire 31 minutes after observation,
-so a stopped or lost timer cannot hold busy state or an override forever.
-Admission ignores an expired snapshot and probes the machine with default limits.
-`releaseCheckCapacity({env, owner}, ports)` removes only the matching owner's
-snapshot under the admission lock and returns whether it removed one. Missing
-snapshots are harmless; another active repository's snapshot remains. Running
-tickets are never removed. `readCheckStatus({env, checks, runs}, ports)` reads the
-same capacity used by admission without writing and adds machine-wide
-`busyChecks` and `waitingChecks` ticket counts. The optional checks/runs arguments
-are accepted for compatibility but do not override the active shared limits.
-A valid unexpired snapshot wins even after a resize or from a different repository;
-absent or expired snapshots use current machine observations with default limits.
-Status retains the snapshot's original core count and personal classification.
-An unavailable observation or record read throws for the caller to report.
-Queue admission uses the saved snapshot when present, otherwise computes from
-ports. A malformed snapshot fails closed. This machine-wide snapshot is shared
-across repositories; the most recent active tick supplies its selected override.
-
-On Linux with taskset, allocate a free, disjoint list from the current usable CPU
-IDs for each slot; store it as `cpuIds` on the running ticket. Existing tickets
-without this field keep their slot; new affinity admissions wait until those
-unknown CPU allocations finish. Capacity shrink waits for disjoint IDs without
-changing existing checks. If an override exceeds usable cores, extra slots wait
-for CPUs rather than share a CPU list. Always replace child `PDD_CHECK_CPUS` with
-the share. Native execution uses taskset `--cpu-list LIST /bin/bash -c COMMAND`
-when available, else bash with the hint only. Inject the process `spawn` port into
-native execution; the timeout and signal cleanup still own its process group.
-Offline regressions provide every machine port and inject the native execution
-spawner. They must verify the reserved CPU share, taskset arguments, child
-environment and finished ticket without reading host CPU IDs, discovering native
-tools or skipping for host capacity. A separate boundary check refuses native
-machine observations while executing the public affinity regression.
-
-Serialize ticket creation and admission with
-the existing PID/token lock semantics. Preserve submission order among waiting
-tickets, including equal clock times; every waiter ahead contributes to position.
-Do not hold admission ownership during a suite or a wait. All test commands,
-including custom full suites, run in the supplied cwd with closed stdin and the
-clean environment below. Preserve child stdout/stderr under the evidence policy and preserve nonzero status. A running suite
-has a bounded timeout; terminate its process group before releasing its slot.
-Timeout returns 124 with a suite-specific reason. On SIGINT/SIGTERM, terminate
-running descendants and release only after termination. Dead waiters do not block
-the queue. A dead runner with a live or uncertain suite keeps its slot and reports the
-interrupted runner with uncertain descendant ownership as its reason. Never kill
-an unrelated process or reclaim a live or uncertain owner. Unknown or unreadable
-queue ownership fails closed; it cannot admit extra suites.
-
-Persist waiting, running and completed records atomically outside the checkout.
-Retain the evidence fields owned by Durable validation evidence and the lifecycle
-fields: ticket, owner PID, child PID when known, cwd, state, timestamps,
-failure reason, assigned CPU IDs (`cpuIds`), share (`coresPerCheck`), taskset path and `environmentPolicy`. Never record inherited environment values. Report changed queue
-positions as `waiting for a check slot (position N)`, including full builds
-and waits on a busy machine. Callers report the shared
-work as check slots. `suiteStatusWords(suite)` checks `suite.outcome ===
-"interrupted"` before generic `suite.reason` so interrupted runs render `"full
-test suite interrupted: <reason>"` instead of `"full test suite failed: ..."`.
-Retain completed intervals
-so the stuck clock excludes queue wait and suite execution after restart. Status
-is read-only and must not mutate workflow state or touch a live chat. A successful
-suite resumes the prior stuck clock, rather than consuming it. A suite failure,
-timeout or interrupted runner has its own reason; it is not a stuck issue.
-
-`configureCheckCapacity` accepts optional input `resources`, the current shared
-machine observation. Use its load and available memory with its check profile
-for capacity; do not read the host again. Legacy observations without check metadata
-retain injected check adapters for affinity. Native synchronous fallback adapters
-come from the machine resource owner.
+Coordinate one machine-wide full-suite execution queue with isolated clean environments, durable redacted validation evidence, detached recorder custody, and machine-capacity CPU affinity across all repositories and parallel workflow runs. Run only explicit operator or worker commands without scheduling tests, writing to GitHub, approving publication, touching private paths, or making live agent calls.
 
 ## Dependencies
 
-- [Secret redaction](secret-redaction.prompt.md): required shared rules for every
-  persisted receipt string and captured output, also used by agent guide.
+- [Secret redaction](secret-redaction.prompt.md): required shared rules for every persisted receipt string and captured output, also used by agent guide.
+- [Machine observations](machine-resources.prompt.md): required shared native readers and tick observation shape for machine-sized checks.
+- Self-contained PID/token admission lock (`acquireSuiteLock`) inside `src/test-suite-queue.mjs` using atomic `wx` + `.claim` stale-PID recovery (`code: "run_busy"`), with zero runtime dependency on `workflow-runner.mjs`.
+- Native Node filesystem, OS, child process, and clock facilities implement default ports; injectable ports are listed under `## Operations`.
 
-- [Machine observations](machine-resources.prompt.md): required shared native readers
-  and tick observation shape for machine-sized checks.
+## Domain decisions
 
-- Self-contained PID/token admission lock (`acquireSuiteLock`) inside
-  `src/test-suite-queue.mjs` using atomic `wx` + `.claim` stale-PID recovery
-  (`code: "run_busy"`), with zero runtime dependency on `workflow-runner.mjs`.
-- Native Node filesystem, OS, child process and clock facilities implement ports.
-- Inject `fs`, `now`, `sleep`, `alive(pid)`, `acquireLock(directory)`,
-  `execute(command, {cwd, env, timeoutMs, onChild})`, `pid`, `uuid()` (temporary-file identity), `queueRoot`, and
-  `say(text)`, `source(cwd)` (the source shape above), `git(args, cwd)` (a
-spawnSync-shaped local Git result), `processIdentity(pid)` (start ticks or null),
-and `stdout`/`stderr` write ports to fake outside effects. Execute resolves `{exitCode, reason}` and
-  calls `onChild(pid)` before awaiting the suite. Native defaults handle signals
-  and process-group termination. Status uses the same filesystem, clock and PID
-  liveness ports; an unavailable queue read is explicit, never idle evidence.
+### Queue selection, CLI entrypoints, and VM scripts
+
+- **Shared queue root (`suiteQueueRoot`):** One shared local queue independent of repository, worktree, `HOME`, and agent profile. Select explicit absolute `PDD_SUITE_QUEUE`, else compatibility `PDD_VM_SUITE_LOCK` as `VALUE.queue`, else `/tmp/pdd-full-suite-UID` (OS user ID).
+  - Throw on relative paths; reject blank commands and invalid timeouts before execution.
+- **Timeout rules:** Integer `1..120` minutes (default `30`), measured only after admission. Timeout `0` means no time limit (`timeoutMs` `0`: `executeSuite` starts no timer) for self-watching callers. Timeout returns exit code `124` with a suite-specific reason.
+- **Direct CLI (`src/test-suite-entry.mjs`):** Accepts `[suite] --command COMMAND [--timeout MIN]` (default `30`, or `0` for no time limit), running `runTestSuite` directly and returning exit code `2` with an actionable diagnostic when `--command` or `--timeout` is invalid.
+- **Compatibility lock script (`scripts/vm-suite-lock.sh`):** Accepts `--check` without executing (creates zero validation logs); runs nonblank `SUITE`, else `POCKET_BROWSER_BIN=/usr/bin/google-chrome npm test`, returning child status. Sets `announceReceipt: false` to keep lifecycle-only stdout while receipts/logs stay in the queue.
+  - Preserves queued/started/finished log lines and history at `PDD_VM_SUITE_LOCK.history`, else `HOME/.local/state/pdd/vm-suite/fullsuite.lock.history`. Explicit legacy lock paths require an existing writable parent; default log parent is created.
+- **VM suite runner (`scripts/vm-suite.sh`):** Runs `node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test` with TAP reporting and concurrency `4` across test files from `scripts/list-tests.mjs` in its isolated checkout so offline tests use isolated homes and fail fast on non-loopback calls.
+- **Caller state directory (`PDD_STATE_DIR`):** Both VM scripts preserve nonempty caller `PDD_STATE_DIR`; else set `PDD_SUITE_QUEUE.state` when a nonempty queue selector exists, or `LOCK.queue.state` beside the resolved compatibility lock (including its default).
+  - Retain durable validation logs after suite cleanup, including nonzero exits. External lock/queue prevents writing into caller `HOME` (legacy history stays beside lock); factory/test callers keep state in disposable fixtures, while `HOME` fallback tests use a private `HOME`.
+- **Canonical `cwd`:** Canonicalize `cwd` via `fs.realpathSync(resolve(cwd))` (falling back to `resolve(cwd)` when unavailable/missing) across `runTestSuite`, `readSuiteProgress`, and `reconcileSuiteQueue` so symlinked worktrees and platform temp paths (`/var/folders` vs `/private/var/folders`) match identically.
+
+### Ticket lifecycle, process custody, signals, and progress
+
+```mermaid
+stateDiagram-v2
+  [*] --> waiting: Ticket created under admission lock
+  waiting --> running: Slot and CPUs admitted
+  waiting --> finished: Signaled or dead runner reconciled
+  running --> finished: Suite exited or timed out cleanly
+  running --> running: Uncertain descendant ownership retained
+```
+
+- **Admission serialization:** Serialize ticket creation and admission via `acquireSuiteLock` (`wx` + `.claim`, `code: "run_busy"`); never hold admission ownership during a suite or wait. Preserve submission order among waiters even with equal clock times; every waiter ahead contributes to `position`.
+- **Persisted ticket records:** Write waiting, running, and completed records atomically outside the checkout (`0600` in private queue dir) without ever recording inherited env values; older tickets without newer fields remain readable with `null` values.
+  - Lifecycle fields: `ticket` (positive submission sequence), owner PID, `pidIdentity` (`processIdentity(pid)` or `null`), `executionStarted` (`false` initially, flipped to `true` right before `execute`), `childPid` when known, `cwd`, `state`, epoch-ms `queuedAt`/`startedAt`/`finishedAt` (`null` when absent).
+  - Scheduling and evidence fields: `reason`, `cpuIds`, `coresPerCheck`, `taskset` path, `environmentPolicy: "clean-v1"`, plus all durable validation evidence fields.
+- **Pre-start signal handling:** Immediately after creating the waiting ticket, attach `SIGINT` and `SIGTERM` listeners on `ports.signals` (default `process`) with a cancellable wait sleep.
+  - If signaled while waiting or after admission before `executionStarted` becomes `true`, save terminal receipt under the admission lock (`state: "finished"`, `finishedAt: now()`, `outcome: "interrupted"`, `exitCode: null`, `signal`, `counts: null`, and a `reason` naming the signal and stating no tests ran).
+  - Then remove allocated private temp dirs, announce receipts if enabled, detach listeners, and return `{ exitCode, signal, message }` with `exitCode` `130` for `SIGINT` or `143` for `SIGTERM`.
+- **Native execution (`executeSuite`):** Runs command in supplied `cwd` with closed stdin (`startGate: true` blocks execution until `onChild(pid)` succeeds, then supplies EOF).
+  - Optional `onOutput(stream, bytes)` receives raw stdout/stderr buffers; otherwise output inherits caller streams. `signal` is `null` or termination signal on a closed child, and absent on spawn error.
+- **Cleanup and ownership confirmation:** Terminate the owned process group on timeout or `SIGINT`/`SIGTERM` before releasing capacity; native cleanup probes its own process group up to `2` seconds after `SIGKILL`.
+  - Linux zombies count as stopped; unreadable observations are uncertain (injectable `groupAlive(pgid)` Boolean/`null`, `kill(pid, signal)` negative owned pgid, `sleep(ms)`).
+  - If bounded cleanup cannot confirm all owned group members stopped, set `ownershipConfirmed: false`: retain `state: "running"`, `outcome: "unknown"`, `null` exit/counts, temp environment, and slot reservation. Never signal an unrelated or recovered PID; process-group signaling applies only to children started by that executor.
+- **Setup vs. post-execution errors:** If setup (including private temp dir/subdir creation) fails before calling the execution port, mark ticket finished with `finishedAt` and failure `reason`, return exit `1`, release capacity, and remove allocated temp dirs.
+  - After execution is invoked, a rejection releases the slot only when a reported child group is confirmed dead; a missing `childPid` is uncertain ownership and retains the reservation.
+- **Liveness and reconciliation (`reconcileSuiteQueue`):** Owner liveness requires both `alive(pid)` and (when `pidIdentity` is saved) matching `processIdentity(pid)`; mismatch proves PID recycling. A live detached recorder keeps custody even after original caller dies. Dead waiters never block the queue.
+  - When neither recorder nor owner is live and `state` is `"waiting"` (or `executionStarted` is `false` with no `recorderPid` and no `childPid`), report `state: "finished"`, `outcome: "interrupted"`, `exitCode: null`, `counts: null`, and a reason stating the runner ended while waiting or before starting tests.
+  - `reconcileSuiteQueue` persists that terminal receipt under the admission lock (recording `signal` when supplied) and returns the reconciled count.
+  - Otherwise, if neither recorder nor suite group is live and no terminal receipt exists, report `outcome: "unknown"`, `exitCode: null`, and `counts: null`—never inventing an exit, inferring failure from output tails, or repeating an uncertain command.
+  - Live or uncertain descendants retain their slot with a reason describing an interrupted runner with uncertain descendant ownership.
+- **Read-only progress (`readSuiteProgress`) and status (`suiteStatusWords`):** Return `null` without records; if queue selection, directory reading, or any ownership record cannot be read, return `{ state: "unavailable", reason, pausedMs: 0 }` (secret-safe, byte-bounded read error) without throwing or mutating records.
+  - Unavailable means unknown activity, never a failed suite or idle evidence; admission still fails closed. Status is read-only and never mutates workflow state or touches live chat.
+  - `position` is a positive integer only while waiting (else `null`); `reason` is `null` unless failed or interrupted; `pausedMs` is the union of suite intervals after `since` and before now.
+  - Retain completed intervals so the stuck clock excludes queue wait and execution after restart; a successful suite resumes the prior stuck clock, while failure, timeout, or interruption carries its own reason.
+  - Announce changed queue positions as `waiting for a check slot (position N)` (including full builds and busy-machine waits); callers report shared work as check slots.
+  - `suiteStatusWords(suite)` checks `outcome` `"interrupted"` before generic `suite.reason` so interrupted runs render `"full test suite interrupted: <reason>"` instead of `"full test suite failed: ..."`, and covers waiting with position, running, failure with reason, successful completion, and unavailable queue with cause.
+
+### Clean suite environment (`environmentPolicy: "clean-v1"`)
+
+- Admission uses caller queue selectors and machine ports; execution must not inherit agent sessions or config.
+- After admission, create one private temp directory under queue root with empty `home`, `state`, `config`, and `tmp` subdirectories: set `HOME`/`USERPROFILE` -> `home`, `PDD_STATE_DIR` -> `state`, `XDG_CONFIG_HOME` -> `config`, and `TMPDIR`/`TMP`/`TEMP` -> `tmp`.
+  - Remove this private directory after execution settles (including nonzero exit, timeout, or error, and only once child group stops); never remove caller folders.
+- **Child environment allowlist:** Caller `PATH` (fallback `/usr/bin:/bin`), `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`, `CI`, `SystemRoot`, `WINDIR`, toolchain roots (`GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `VIRTUAL_ENV`), explicit `PDD_TEST_ENV_*`, `POCKET_BROWSER_BIN` (caller value or `/usr/bin/google-chrome`), and assigned `PDD_CHECK_CPUS`.
+- Omit all other inherited variables (`CODEX_HOME`, `PDD_AUTOPILOT_CONTEXT`, `HERDR_*`, agent credentials/session/config, `NODE_OPTIONS`, `BASH_ENV`, npm config). Execute the command unchanged (commands may set their own variables), preserving `cwd`, status, timeout, and CPU affinity without modifying parent env.
+- Store `environmentPolicy: "clean-v1"` on every new ticket and receipt (never env values, temp directory names, or secrets); the compatibility entrypoint uses the same policy so clean and agent callers match. Offline proofs use real CLI children, a controlled suite, and fake capacity with no live agents.
+
+### Durable validation evidence and detached recorder custody
+
+- **Pre-start metadata:** Save `command: "[redacted]"`, `commandFingerprint` (lowercase hex one-shot SHA-256 of original UTF-8 command bytes—an attempt ID, never password storage; run original only in memory and never reconstruct), `cwd`, `source`, `logPath`, `receiptPath`, and recorder ownership before starting. Keep every attempt separate.
+  - `source`: `{ head, fingerprint, runId, issue, error }` (`head`: Git commit or `null`; `fingerprint`: SHA-256 of Git-visible tracked changes and untracked file contents across the whole checkout even from nested `cwd`, or `null`; `runId`/`issue`/`error`: workflow match or `null`).
+  - `source` describes start state only; it neither authorizes a merge nor proves the checkout stayed unchanged.
+- **Log file isolation:** Store bounded logs mode `0600` under caller state (`PDD_STATE_DIR`, else `HOME/.local/state/pdd`) in a queue-unique validation subfolder. Combine queue-path hash, ticket, and random attempt ID with exclusive creation, retrying with a fresh attempt ID on collision so resets/reboots never overwrite retained logs.
+- **Redaction and bounded stream scanning:** Redact every receipt string, error (setup, source, custody, save), and stdout/stderr via [Secret redaction](secret-redaction.prompt.md). Transfer known secret inventory to the detached recorder in memory over IPC only (never into clean env).
+  - Apply exact-value stream redaction before line handling, pattern matching, or clipping using separate bounded overlap windows for stdout and stderr (sized by longest known secret; covers values with LF or spanning transport/line/overflow boundaries).
+  - Buffer sanitized streams per line up to `MAX_EVIDENCE_LINE_BYTES` (`262144`). Suppress oversized lines in full (including continuations), emitting a marker with exact raw byte count at newline or EOF. Scan raw bytes too so discarding never resets bounded pattern state.
+  - Best-effort pattern redaction tracks pending assignment fields and Basic/Bearer schemes across whitespace/LF/omitted lines and suppresses their following values.
+  - While a quoted secret or private key stays open, suppress continuations through closing delimiter or EOF (escaped quotes do not close; detect later openers even on discarded lines; resume normal output on next safe line). Never require unbounded raw text; forward only sanitized output after saving; track raw byte counts independently.
+
+Per-attempt byte budgets (not an aggregate history quota; earlier tickets and logs remain intact):
+
+| Constant | Limit (bytes) | Enforcement rule |
+|---|---|---|
+| `MAX_EVIDENCE_LINE_BYTES` | `262144` | Bounds each pending sanitized line before full-line suppression with raw byte-count marker. |
+| `MAX_VALIDATION_LOG_BYTES` | `1048576` | Bounds saved log including markers; never append past limit even temporarily. On overflow retain first and last `(MAX_VALIDATION_LOG_BYTES - 128) / 2` sanitized bytes + `N bytes omitted` marker. Write once on initial overflow, buffer later tail chunks in bounded memory with checkpoints every `flushBytes` (default `(MAX_VALIDATION_LOG_BYTES - 128) / 2`), and call `flush()` in `finally` and on completion so `evidence.logBytes` matches disk bytes (completion flush failures surface as evidence-save failures, never fabricated success; UTF-8 replacement chars allowed only if final log fits). |
+| `MAX_VALIDATION_RECEIPT_BYTES` | `65536` | Bounds every serialized ticket including temp writes. Fail closed before command starts if required metadata alone cannot fit; never truncate ownership/source hashes or delete prior attempts. Post-admission save failures retain last saved custody and report failure or `unknown`. |
+| `MAX_RECEIPT_TEXT_BYTES` | `4096` | Bounds free-text `reason`, source `error`, `runId`, and string `issue` with an explicit omission marker. |
+
+- **Evidence, TAP counts, and signal diagnostics on receipts and progress:**
+  - `evidence`: `{ outputBytes, logBytes, omittedBytes, truncated }` (`outputBytes`: all raw stdout/stderr bytes; `logBytes`: saved file size; `omittedBytes`: oversized-line suppressed bytes plus overflow-removed sanitized bytes, excluding ordinary secret replacement; `truncated`: `true` if either omission occurred).
+  - `outcome`: `"running"`, `"completed"`, `"interrupted"`, or `"unknown"`; `exitCode` (integer or `null`); `signal` (termination signal or `null`).
+  - `counts`: `null` without a complete final top-level stdout TAP summary after a TAP 13 header and top-level plan, else `{ tests, suites, pass, fail, cancelled, skipped, todo }` (nonnegative integers).
+  - Parse TAP counts from the original complete stream independently of retention; later non-summary output or an unfinished final line invalidates counts (duration and blank lines may follow); exit `0` alone is not a count receipt. Preserve nonzero status and bounds on nonzero output.
+  - `signalDiagnostics`: `null` unless interrupted or signal-terminated, else `{ signal, exitCode, phase, source, pid, ppid, parentCommand, cgroup, elapsedMs, waitedMs, at }` with secret-safe bounded strings.
+  - Read `/proc/<pid>/cgroup` and `/proc/<ppid>/comm` ONLY live inside a signal handler for the current running process (`source` `"process-signal"`, `phase` not `"reconciled"`, `pid` equal to `process.pid`), never for a dead/recycled PID during reconciliation or post-exit.
+  - When `announceReceipt` is not `false` (default `true`), native CLI announces receipt/log locations after registration before completion (preventing terminal truncation from hiding them) and emits one secret-safe `Signal diagnostic:` line on signal.
+- **Detached recorder (`src/test-suite-recorder.mjs`):** Save `recorderPid` and `recorderIdentity` (Linux start ticks or `null`) before permitting start; recorder saves `childPid` before releasing child `startGate` (no command runs if save fails).
+  - Save bounded sanitized output at `logPath` before forwarding; flush buffered tail in `finally` and on completion. Closed callers never stop recording or trigger resend; native timeout and explicit caller `SIGINT`/`SIGTERM` cancel via recorder while unexpected caller loss lets recorder finish to original timeout.
+  - On completion, stop descendants, drain output, remove private temp env, and atomically write terminal receipt before returning or forwarding completion.
+
+### Machine capacity and CPU affinity
+
+```mermaid
+flowchart TD
+  Probe["Read unexpired snapshot or machine ports"] --> Valid{"Valid observations?"}
+  Valid -- "No" --> Fail["Fail closed before admission"]
+  Valid -- "Yes" --> Busy{"Load exceeds usable cores?"}
+  Busy -- "Yes" --> Wait["Hold admission without killing running checks"]
+  Busy -- "No" --> Alloc{"Disjoint CPUs available?"}
+  Alloc -- "No" --> Wait
+  Alloc -- "Yes" --> Run["Assign CPUs and launch with taskset or bash"]
+```
+
+- **Host probes:** Native Linux reads usable `cores()` from current affinity list (fallback: available parallelism), `battery()` from power-supply types, `taskset()` by searching `PATH`, and `virtualized()` via `systemd-detect-virt --quiet` (1-second timeout via injectable `spawnSync`).
+  - Only exit `0` from `systemd-detect-virt` proves a VM or container; missing, timeout, or other results conservatively reserve personal-machine capacity. Zero AI calls; invalid observations fail closed before admission; `checks`/`runs` overrides must be positive safe integers when supplied.
+- **Personal vs. server budget (`calculateCheckCapacity`):** `personal` is `true` on macOS, or Linux with a battery or without established virtualization (including Linux desktops without batteries; detected Linux VMs/containers without batteries keep full budget).
+  - Usable CPU IDs: first `max(1, floor(cores / 2))` IDs on personal machines, else all IDs. Let `U` be `usableCores` and `M` be `freeMemory` bytes.
+  - `calculatedChecks` = `max(1, min(floor(U / 12), floor(M / 4294967296)))`, capped at `1` without Linux `taskset`. Explicit `checks` overrides `calculatedChecks`.
+  - `calculatedRuns` = `min(2 * chosenSlots, MAX_SAFE_INTEGER)`; explicit `runs` overrides `calculatedRuns`. `coresPerCheck` = `max(1, floor(U / chosenSlots))`.
+  - `busy` is `true` when `load > U` (equality admits). Busy machines admit no new heavy work; running checks are not killed when capacity falls; next tick refreshes observations and shared capacity.
+- **Shared snapshot (`capacity.json`):** `configureCheckCapacity` computes and atomically writes `capacity.json` under the admission lock with `owner` (launcher state-file identity or `null`), `observedAt`, and `expiresAt` (epoch ms; expires `31` minutes after observation so lost timers never hold overrides or busy state forever).
+  - When optional `resources` (current shared machine observation) is passed to `configureCheckCapacity`, use its load, available memory, and check profile without re-reading host; legacy observations without check metadata keep injected check adapters for affinity, with native sync fallbacks from [Machine observations](machine-resources.prompt.md).
+  - `releaseCheckCapacity` removes only the matching `owner`'s snapshot under the admission lock and returns Boolean removed (missing snapshots are harmless; another repo's snapshot and running tickets remain).
+  - `readCheckStatus` reads active admission capacity without writing and adds machine-wide `busyChecks` and `waitingChecks` ticket counts (optional `checks`/`runs` accepted for compatibility without overriding shared limits).
+  - Valid unexpired snapshots win across repos and resizes (retaining original `cores` and `personal`); absent or expired snapshots probe the host with default limits; malformed snapshots fail closed; unavailable observations or reads throw.
+- **Disjoint CPU affinity and offline regressions:** On Linux with `taskset`, allocate a free disjoint slice from current usable `cpuIds` per slot and save `cpuIds` on the running ticket.
+  - Legacy tickets without `cpuIds` keep their slot while new affinity admissions wait until unknown allocations finish; capacity shrink waits for disjoint IDs without changing running checks; overrides exceeding usable cores wait rather than share a CPU list.
+  - Always set child `PDD_CHECK_CPUS` to assigned share. Native execution runs `taskset --cpu-list LIST /bin/bash -c COMMAND` when available, else bash with env hint only (injectable `spawn` port; timeout and signal cleanup still own process group).
+  - Offline regressions inject every machine port and `spawn` to verify reserved CPU share, `taskset` args, child env, and finished ticket without reading host CPU IDs, discovering native tools, or skipping for host capacity; a separate boundary check refuses native host observations during the public affinity regression.
+
+## Operations
+
+Owned modules: `src/test-suite-queue.mjs`, `src/shared/suite-executor.mjs`, `scripts/vm-suite-lock.sh`, `src/test-suite-entry.mjs`, `src/test-suite-recorder.mjs`, `scripts/vm-suite.sh`, `src/validation-evidence.mjs`
+
+| Operation | Input | Output | Errors |
+|---|---|---|---|
+| `suiteQueueRoot` | `env = process.env` | Shared absolute queue directory path | `Error` |
+| `suiteStatusWords` | `suite` (progress record) | One human-readable status line | None |
+| `executeSuite` (async) | `command`, `{ cwd, env, timeoutMs, onChild, onOutput, startGate = false, cpuIds, taskset }`, `ports = {}` | `{ exitCode, reason, signal, ownershipConfirmed }` | None |
+| `runTestSuite` (async) | `{ cwd, command, timeout = 30, env }`, `ports = {}` | `{ exitCode, signal, message }` (`signal` omitted unless signal-terminated) | `Error` |
+| `reconcileSuiteQueue` (async) | `{ cwd = null, env = process.env, signal = null } = {}`, `ports = {}` | Reconciled ticket count (integer) | `Error` |
+| `readSuiteProgress` | `{ cwd, since = 0, env }`, `ports = {}` | `null`, `{ state: "unavailable", reason, pausedMs: 0 }`, or `{ ticket, state, position, queuedAt, startedAt, finishedAt, reason, pausedMs, ...evidence/outcome/counts/signalDiagnostics }` | None |
+| `calculateCheckCapacity` | `{ checks, runs }`, `ports` | `{ cores, usableCores, cpuIds, freeMemory, load, personal, affinity, taskset, calculatedChecks, checks, calculatedRuns, runs, coresPerCheck, busy }` | `Error` |
+| `configureCheckCapacity` | `{ env, checks, runs, owner, resources }`, `ports` | Capacity snapshot with `owner`, `observedAt`, `expiresAt` | `Error` |
+| `releaseCheckCapacity` | `{ env, owner }`, `ports` | Boolean (whether matching snapshot was removed) | None |
+| `readCheckStatus` | `{ env, checks, runs }`, `ports` | Active capacity snapshot plus `busyChecks`, `waitingChecks` | `Error` |
+
+Injectable ports (all optional with native defaults):
+
+| Group | Ports |
+|---|---|
+| Queue & lifecycle | `fs`, `now`, `sleep(ms)`, `alive(pid)`, `acquireLock(directory)`, `execute(command, { cwd, env, timeoutMs, onChild })`, `pid`, `uuid()`, `queueRoot`, `say(text)`, `source(cwd)`, `git(args, cwd)`, `processIdentity(pid)`, `stdout`, `stderr`, `signals`, `announceReceipt` |
+| Executor & cleanup | `spawn`, `groupAlive(pgid)`, `kill(pid, signal)`, `sleep(ms)` |
+| Machine capacity | `cores()`, `memory()`, `load()`, `platform`, `battery()`, `virtualized()`, `taskset()`, `spawnSync` |
