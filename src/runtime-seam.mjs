@@ -2151,8 +2151,8 @@ function runtimeClientSupportsVerbose() {
   if (cachedRuntimeClientSupportsVerbose !== null) return cachedRuntimeClientSupportsVerbose;
   try {
     const req = createRequire(import.meta.url);
-    const pkgDir = dirname(req.resolve('@promptdriven/runtime-client/package.json'));
-    const src = fs.readFileSync(join(pkgDir, 'src', 'runtime', 'runtime-client.mjs'), 'utf8');
+    const entryDir = dirname(req.resolve('@promptdriven/runtime-client'));
+    const src = fs.readFileSync(join(entryDir, 'runtime', 'runtime-client.mjs'), 'utf8');
     cachedRuntimeClientSupportsVerbose = src.includes("'--verbose'");
   } catch {
     cachedRuntimeClientSupportsVerbose = false;

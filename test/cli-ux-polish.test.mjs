@@ -51,9 +51,10 @@ test('shared cli-format helpers handle plurals, unified non-Git errors, and home
 test('pdd setup distinguishes gh missing vs signed out, isolates pre-write symlink failures, and prints 4-agent closing', async t => {
   const sandbox = tempDir(t, 'pdd-ux-setup-');
   const home = join(sandbox, 'home');
+  const binNoGh = join(sandbox, 'bin-no-gh');
   const binWithGh = join(sandbox, 'bin-gh');
   const cwd = join(sandbox, 'repo');
-  for (const d of [home, binWithGh, cwd]) mkdirSync(d, { recursive: true });
+  for (const d of [home, binNoGh, binWithGh, cwd]) mkdirSync(d, { recursive: true });
   writeFileSync(join(binWithGh, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 
   // 1. gh not installed vs gh installed & not signed in
@@ -61,7 +62,7 @@ test('pdd setup distinguishes gh missing vs signed out, isolates pre-write symli
   const code1 = await runPdd(['setup'], {
     cwd,
     packageRoot: REPO_ROOT,
-    env: { HOME: home, PATH: '/usr/bin:/bin' },
+    env: { HOME: home, PATH: binNoGh },
     stdout: outMissing,
     stderr: errMissing,
     setupSkills: () => [],

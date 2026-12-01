@@ -100,11 +100,16 @@ test('3595/3596 CLI catalog & parser accept PROMPT.md targets, --stop PROMPT.md,
   assert.ok(PUBLIC_COMMAND_MANIFEST.some(({ form }) => form === 'pdd test --read [BATCH|CALL_ID] [--json] [--details] [--timeout MIN]'));
 
   const directHelp = renderHelp(['.']);
-  assert.match(directHelp, /<PROMPT\.md\|app-map\.json>/);
-  assert.match(directHelp, /--stop \[STORY\|PROMPT\.md\]/);
+  assert.match(directHelp, /<PROMPT\.md\|STORY\|\.>/);
   assert.match(directHelp, /--fresh/);
+  assert.match(directHelp, /--stop/);
   assert.doesNotMatch(directHelp, /\b(?:sim|simulate|simulator)\b/i);
-  assert.match(renderHelp(['test']), /--details/);
+  const fullDirectHelp = renderHelp(['.'], undefined, { all: true });
+  assert.match(fullDirectHelp, /<PROMPT\.md\|app-map\.json>/);
+  assert.match(fullDirectHelp, /--stop \[STORY\|PROMPT\.md\]/);
+  assert.match(fullDirectHelp, /--fresh/);
+  assert.doesNotMatch(fullDirectHelp, /\b(?:sim|simulate|simulator)\b/i);
+  assert.match(renderHelp(['test'], undefined, { all: true }), /--details/);
 });
 
 test('3596 CLI & runtime-seam forward prompts/app.prompt.md, --stop prompts/app.prompt.md, and --fresh intact', async t => {

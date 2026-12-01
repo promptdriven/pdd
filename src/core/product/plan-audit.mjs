@@ -448,6 +448,18 @@ export function auditProductPlan({ mapText = '', planText = '', promptFiles = []
   }
 
   const unparseableBoundaries = [];
+  for (const tbl of boundariesInfo.unparseableTables ?? []) {
+    unparseableBoundaries.push({
+      filePath: 'product/plan.md',
+      line: tbl.line,
+      order: 24,
+      code: 'product-boundaries-unparseable',
+      category: 'product plan',
+      relatedPrompts: [],
+      detail: `Table in product/plan.md ## Boundaries has unrecognized headers (${tbl.headers.join(' | ')}); use canonical columns "From | To | What crosses | Contract" (or Consumer/Provider + Interface/Boundary/Operations).`,
+      statusWarning: `Warning: Unparseable boundaries table: product/plan.md:${tbl.line} ## Boundaries headers (${tbl.headers.join(' | ')}) do not match recognized boundary columns.`,
+    });
+  }
 
   const unwiredBoundaries = [];
   if (boundariesInfo.hasSection && boundariesInfo.operations.length > 0) {
@@ -499,6 +511,6 @@ export function auditProductPlan({ mapText = '', planText = '', promptFiles = []
       }
     }
   }
-  const findings = [...drift, ...unwiredBoundaries];
+  const findings = [...drift, ...unparseableBoundaries, ...unwiredBoundaries];
   return { drift, unwiredBoundaries, unparseableBoundaries, findings, warnings: findings.map(f => f.statusWarning) };
 }
