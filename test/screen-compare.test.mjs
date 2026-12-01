@@ -276,8 +276,8 @@ test('public CLI requires effective text paint and literal displayed control lab
   });
 });
 
-test('formatter keeps plain punctuation readable while neutralizing pipes, newlines, HTML, and ANSI controls', () => {
-  const literal = 'a|b <img src=x onerror=alert(1)> \x1b[31m#score-box\x1b[0m';
+test('formatter keeps plain punctuation readable while neutralizing backslashes, pipes, newlines, HTML, and ANSI controls', () => {
+  const literal = 'a|b c\\d e\\|f <img src=x onerror=alert(1)> &lt;tag&gt; \x1b[31m#score-box\x1b[0m';
   const output = formatScreenComparison({
     drawing: 'prompts/app.ui.svg',
     viewport: { width: 400, height: 400 },
@@ -291,7 +291,9 @@ test('formatter keeps plain punctuation readable while neutralizing pipes, newli
   assert.ok(output.includes('| #score-box | id | visible at (80, 133) | absent | missing |'), output);
   assert.doesNotMatch(output, /\\#score\\-box/, output);
   assert.ok(output.includes(String.raw`a\|b`), output);
-  assert.ok(output.includes('&lt;img src=x onerror=alert(1)&gt;'), output);
+  assert.ok(output.includes(String.raw`c\\d`), output);
+  assert.ok(output.includes(String.raw`e\\\|f`), output);
+  assert.ok(output.includes('&lt;img src=x onerror=alert(1)&gt; &amp;lt;tag&amp;gt;'), output);
   assert.ok(!output.includes('<img'));
   assert.ok(!output.includes('\x1b'));
   assert.equal(output.split('\n').filter(line => line.startsWith('| ')).length, 4);

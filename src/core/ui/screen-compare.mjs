@@ -323,6 +323,7 @@ export function formatScreenComparison(report, { cwd = process.cwd() } = {}) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|');
   const hasLook = report.look === true || report.rows.some(row => row.kind === 'look');
   const note = hasLook
