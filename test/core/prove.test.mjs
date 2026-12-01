@@ -946,8 +946,14 @@ test('#3633 honest proof-tier labels: pdd prove surfaces simulated, real-host ru
   writeFileSync(join(repo, 'test/app.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { greet } from "../src/app.mjs"; test("greet", () => assert.equal(greet("a"), "hello a"));\n');
   commitAll(repo, 'update greeting');
 
+  const defaultOut = makeSink();
+  const resDefault = await runProve({ cwd: repo, json: false }, { stdout: defaultOut, stderr: makeSink() });
+  assert.equal(resDefault.exitCode, 0, defaultOut.text);
+  assert.doesNotMatch(defaultOut.text, /Proof tiers:/);
+  assert.match(defaultOut.text, /^Proved\.$/m);
+
   const textOut = makeSink();
-  const resText = await runProve({ cwd: repo, json: false }, { stdout: textOut, stderr: makeSink() });
+  const resText = await runProve({ cwd: repo, json: false, verbose: true }, { stdout: textOut, stderr: makeSink() });
   assert.equal(resText.exitCode, 0, textOut.text);
   assert.match(textOut.text, /Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved/);
   assert.equal(resText.receipt.proofTiers.simulated.status, 'Proved');
@@ -1001,7 +1007,7 @@ test('#3633 honest proof-tier labels: pdd prove surfaces simulated, real-host ru
   commitAll(repoFail, 'touch app');
 
   const failErr = makeSink();
-  const resFail = await runProve({ cwd: repoFail, json: false }, { stdout: makeSink(), stderr: failErr });
+  const resFail = await runProve({ cwd: repoFail, json: false, verbose: true }, { stdout: makeSink(), stderr: failErr });
   assert.equal(resFail.exitCode, 1);
   assert.equal(resFail.receipt.proofTiers.simulated.status, 'Proved');
   assert.equal(resFail.receipt.proofTiers.realHost.status, 'Not proved');

@@ -424,13 +424,11 @@ rejected. CLI targets supply string `argv` and optional UTF-8 `stdin`; HTTP targ
 either start a managed server with `PORT` / `{port}` plus a `ready` probe (stopped
 cleanly when done) or call a pre-running `url`; MCP targets speak JSON-RPC 2.0
 (`initialize` and `tools/call`) over stdio. All 16 check operators, `json_path`,
-`$step_result` references, and exact `BigInt` values are graded locally. With
-`--ports real`, `result`, `error`, and `input` checks run directly against real
-databases or services while unbridged `world` and `calls` checks report `not run`
-honestly without faking a pass. Without `--ports real`, stateful world or port
-simulation steps stay `not run`. Results are saved in `.pdd/code-test/latest.json`
-with the commit and worktree dirty state; a failed or unrun Story makes the command
-nonzero.
+`$step_result` references, and exact `BigInt` values are graded locally. Stateful
+world or port simulation steps report `not run` honestly without faking a pass.
+Results are saved in `.pdd/code-test/latest.json` with the commit and worktree
+dirty state; failing Stories exit `1` and runs where no Story can execute on code
+exit `5`.
 
 `--target both` runs the code target first in memory (preserving exact `BigInt`
 values); a selection error stops before any interpreter call. It then runs the same

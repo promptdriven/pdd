@@ -9,6 +9,7 @@ import {
   checkInput, createStrictSourceAccess, preflight, parseScenarioJson, stringifyScenarioJson,
 } from './runtime-seam.mjs';
 import { compileScenarioText } from './scenario-compile.mjs';
+import { formatGitRequiredError, plural } from './shared/cli-format.mjs';
 import { classifyTargetedScenarioCriteria } from './core/test-ergonomics.mjs';
 import { loadCodeConfig, resolveCodeBinding } from './core/code-binding.mjs';
 import { checkSupportError, evaluateCodeCheck, resolveStepInputRefs } from './core/code-checks.mjs';
@@ -240,7 +241,7 @@ function prepareSelection({ root, words, implementationRoot = null }, { spawn = 
   const cwd = root;
   const fail = error => ({ error, exit: 2, report: null, runs: [] });
   const top = spawn('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' });
-  if (top.status !== 0 || !top.stdout?.trim()) return fail('No Git project root is available.');
+  if (top.status !== 0 || !top.stdout?.trim()) return fail(formatGitRequiredError('pdd test --target code'));
   root = top.stdout.trim();
   const found = findTests({ root, excludeFixtureProjects: words.length === 0 });
   const directories = new Set();
@@ -483,8 +484,14 @@ function finalizeReport(prep, groups, runs, portsMode) {
     ...(portsMode === 'real' ? { ports: 'real' } : {}),
     stories,
   };
+  const allPassed = stories.length > 0 && stories.every(row => row.status === 'passed');
+  const noneRan = stories.length > 0 && stories.every(row =>
+    row.steps.length > 0 && row.steps.every(step =>
+      step.status === 'not run' && !(step.checks?.some(check => check.status === 'passed' || check.status === 'failed')),
+    ),
+  );
   return {
-    exit: prep.commit && stories.every(row => row.status === 'passed') ? 0 : 1,
+    exit: allPassed ? 0 : (noneRan ? 5 : 1),
     report,
     runs,
     error: null,
@@ -751,7 +758,7 @@ export function writeLocalReport(root, parts, text, stderr) {
   return true;
 }
 
-export async function runCompiledTest({ root, words, json, ports = null }, { stdout, stderr, spawn = spawnSync } = {}) {
+export async function runCompiledTest({ root, words, json, verbose = false, ports = null }, { stdout, stderr, spawn = spawnSync } = {}) {
   const result = await executeCodeTestReport({ root, words, ports }, { spawn });
   if (result.error) {
     stderr.write(`${result.error}\n`);
@@ -764,19 +771,45 @@ export async function runCompiledTest({ root, words, json, ports = null }, { std
   if (json) {
     stdout.write(stringifyScenarioJson(report) + '\n');
   } else {
+    const commitLabel = commit ? (verbose ? commit : commit.slice(0, 7)) : 'no commits';
+    let anyNotRun = false;
     for (const row of stories) {
-      stdout.write(`${row.status.toUpperCase()}  ${row.story}  ${commit ?? 'commit unknown'}  ${dirty === null ? 'dirty unknown' : dirty ? 'dirty' : 'clean'}\n`);
-      for (const { scenario, step } of groups.get(row.story) ?? []) {
-        if (step.reason && !step.checks?.length) stdout.write(`  ${step.step_id}: not run: ${step.reason}\n`);
+      stdout.write(`${row.status.toUpperCase()}  ${row.story}  ${commitLabel}  ${dirty === null ? 'dirty unknown' : dirty ? 'dirty' : 'clean'}\n`);
+      const entries = groups.get(row.story) ?? [];
+      const skippedByReason = new Map();
+      const checkDetails = [];
+      for (const { scenario, step } of entries) {
+        if (step.status === 'not run') anyNotRun = true;
+        if (step.reason && !step.checks?.length) {
+          if (verbose) {
+            checkDetails.push(`  ${step.step_id}: not run: ${step.reason}\n`);
+          } else {
+            if (!skippedByReason.has(step.reason)) skippedByReason.set(step.reason, []);
+            skippedByReason.get(step.reason).push(step.step_id);
+          }
+          continue;
+        }
         for (const check of step.checks ?? []) {
           const targetPrefix = check.target && check.target !== 'result' ? `${check.target}:` : '';
           if (check.status === 'failed') {
-            stdout.write(`  ${scenario} · step ${step.step_id} · ${check.criterion_id} ${targetPrefix}${check.path}: expected ${stringifyScenarioJson(check.expected)}, actual ${stringifyScenarioJson(check.actual)}\n`);
+            checkDetails.push(`  ${scenario} · step ${step.step_id} · ${check.criterion_id} ${targetPrefix}${check.path}: expected ${stringifyScenarioJson(check.expected)}, actual ${stringifyScenarioJson(check.actual)}\n`);
           } else if (check.status === 'not run') {
-            stdout.write(`  ${scenario} · step ${step.step_id} · ${check.criterion_id} ${targetPrefix}${check.path}: not run: ${check.reason}\n`);
+            anyNotRun = true;
+            checkDetails.push(`  ${scenario} · step ${step.step_id} · ${check.criterion_id} ${targetPrefix}${check.path}: not run: ${check.reason}\n`);
           }
         }
       }
+      for (const [reason, stepIds] of skippedByReason) {
+        if (stepIds.length === 1) stdout.write(`  ${stepIds[0]}: not run: ${reason}\n`);
+        else stdout.write(`  ${plural(stepIds.length, 'step')} not run: ${reason}\n`);
+      }
+      for (const line of checkDetails) stdout.write(line);
+    }
+    if (anyNotRun) {
+      stdout.write('Hint: --target code is for stateless CLI prompts; use pdd prove or pdd test for UI/stateful Stories.\n');
+    }
+    if (!commit && result.exit === 0 && stderr) {
+      stderr.write('Note: this repository has no commits yet; commit hash is omitted from the report.\n');
     }
   }
   return result.exit;

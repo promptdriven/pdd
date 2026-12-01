@@ -4325,14 +4325,17 @@ test('SEAM26 (#3444): every CLI option accepted by @promptdriven/runtime-client 
   const lintCatalogSet = new Set(lintRoute.options.map(option => option.name));
   const tryCatalogSet = new Set(tryRoute.options.map(option => option.name));
 
-  // Audited @promptdriven/runtime-client options that are intentionally NOT on the public pdd CLI:
+  // Audited @promptdriven/runtime-client options that are intentionally NOT on the public `pdd test` route:
   // - exclusion-list-only legacy flags (only referenced in --step / --samples incompatibility arrays)
   // - internal/unexposed probe/step and sampling flags
+  // - lint-only flags routed through `pdd lint` (verified against `lintCatalogSet` below)
   const EXCLUSION_LIST_STEP_CHECK_OPTIONS = ['--full', '--journey', '--parts'];
   const EXCLUSION_LIST_SAMPLE_CHECK_OPTIONS = ['--live', '--resource-mode'];
+  const LINT_ONLY_RUNTIME_CHECK_OPTIONS = ['--lint', '--local', '--write'];
   const NON_PUBLIC_RUNTIME_CHECK_OPTIONS = new Set([
     ...EXCLUSION_LIST_STEP_CHECK_OPTIONS,
     ...EXCLUSION_LIST_SAMPLE_CHECK_OPTIONS,
+    ...LINT_ONLY_RUNTIME_CHECK_OPTIONS,
     '--samples', '--step',
   ]);
   const NON_PUBLIC_RUNTIME_TRY_OPTIONS = new Set([]);

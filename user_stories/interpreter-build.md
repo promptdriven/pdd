@@ -5,7 +5,7 @@ As a PDD user, I want a detailed version command, so that I can report which loc
 ## Acceptance criteria
 
 1. `pdd -V` behaves exactly like `pdd --version`: stdout contains only the installed package version and a newline; existing local diagnostics stay unchanged, with no interpreter or token read.
-2. `pdd -VV` prints the installed package version, the interpreter's full reported build identifier and its exact supported interface, test and app-map format IDs, then exits with code 0.
+2. `pdd -VV` prints the installed package version, the interpreter's reported build identifier (shortened to 8 hex characters by default, or full 40 hex characters with `--verbose`/`--json`) and its exact supported interface, test and app-map format IDs, then exits with code 0.
 3. When existing GitHub sign-in, interpreter access or usable build metadata is unavailable, `pdd -VV` prints the local version and "PDD interpreter: unknown", then exits with code 0 without asking for sign-in.
 4. `pdd -VV` uses at most one metadata GET with a ten-second limit, sends no source, starts no model or prompt job and prints no credential, raw server message or control character.
 5. Invalid version syntax exits with code 2 before token reads, network access or other command effects.

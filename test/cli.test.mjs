@@ -226,15 +226,14 @@ test('3537 CLI: pdd --help omits approve, pdd approve exits 2 cleanly, and lefto
 
   const proveRes = spawnSync(process.execPath, [bin, 'prove', '--base', 'main'], { cwd: repo, env, encoding: 'utf8', timeout: 20000 });
   assert.equal(proveRes.status, 0, `prove stderr: ${proveRes.stderr}\nstdout: ${proveRes.stdout}`);
-  assert.match(proveRes.stdout, /^Proved:/);
+  assert.match(proveRes.stdout, /^Proved\.$/m);
 });
 
-test('3751 CLI: rejects --model without --ai (on pdd lint and pdd test) matching --provider', async () => {
+test('3751 CLI: rejects --model without --ai on pdd lint and rejects unknown --model on pdd test', async () => {
   for (const argv of [
     ['lint', '--model', 'gpt-5'],
     ['lint', '--local', '--model', 'gpt-5'],
     ['lint', '--codex', '--model', 'gpt-5'],
-    ['test', '--model', 'gpt-5'],
   ]) {
     const out = capture(), err = capture();
     const code = await runPdd(argv, { stdout: out, stderr: err });
@@ -242,4 +241,8 @@ test('3751 CLI: rejects --model without --ai (on pdd lint and pdd test) matching
     assert.equal(out.text, '');
     assert.match(err.text, /--ai/);
   }
+  const out = capture(), err = capture();
+  assert.equal(await runPdd(['test', '--model', 'gpt-5'], { stdout: out, stderr: err }), 2);
+  assert.equal(out.text, '');
+  assert.match(err.text, /unknown option "--model"/);
 });

@@ -349,7 +349,11 @@ test('Test C: docs/UI PR with no invariants passes pdd prove cleanly with Formal
   assert.equal(res.receipt.formal.applicable, false);
   assert.equal(res.receipt.formal.state, 'not-applicable');
   assert.equal(res.receipt.formal.summary, 'Formal: not-applicable');
-  assert.match(out.text, /Formal: not-applicable/);
+  assert.doesNotMatch(out.text, /Formal: not-applicable/);
+  const verboseOut = makeSink();
+  const verboseRes = await runProve({ cwd: repo, base: 'main', json: false, verbose: true }, { stdout: verboseOut, stderr: makeSink() });
+  assert.equal(verboseRes.exitCode, EXIT_PROVED);
+  assert.match(verboseOut.text, /Formal: not-applicable/);
 
   // Story with explicit `## Rules to check` and 0 formal files surfaces honest non-blocking advisory without failing exit 0!
   writeFileSync(join(repo, 'user_stories', 'ledger.md'), '# Ledger\n\n## Rules to check\n- Balance never drops below zero.\n\n## Acceptance criteria\n1. Reject negative balance.\n');

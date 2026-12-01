@@ -390,7 +390,7 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
   writeFileSync(join(fx.repo, 'tests/fixtures/sample.json'), '{"ok":true}\n');
   const subStoryHelp = runBin(['user_stories/my-story.md', '--help'], { cwd: join(fx.repo, 'sub'), home: fx.home, state: fx.state });
   assert.equal(subStoryHelp.status, 0, subStoryHelp.stderr);
-  assert.match(subStoryHelp.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
+  assert.match(subStoryHelp.stdout, /Usage: pdd \[options\] <PROMPT\.md\|STORY\|\.> \[args\.\.\.\]/);
   const fixtureRefused = runBin(['tests/fixtures/sample.json'], { cwd: fx.repo, home: fx.home, state: fx.state });
   assert.equal(fixtureRefused.status, 2);
   assert.match(fixtureRefused.stderr, /Unknown command "tests\/fixtures\/sample\.json"/);

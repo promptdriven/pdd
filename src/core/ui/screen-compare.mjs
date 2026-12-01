@@ -1,10 +1,11 @@
 // Generated from prompts/cli/screen-compare.prompt.md.
 // Headless Chrome CDP runner, reference preparation, part comparator, and report formatter.
 import { spawn } from 'node:child_process';
-import { accessSync, constants, lstatSync, mkdtempSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { shortenHomePath } from '../../shared/cli-format.mjs';
 import { evaluateScreenLook } from './screen-design-check.mjs';
 import { snapshot } from './screen-snapshot.mjs';
 
@@ -292,13 +293,43 @@ export async function compareScreen({ url, drawingPath, cwd = process.cwd(), chr
   return { drawing, url: target.href, viewport: rendered.viewport, look: true, rows, passed: rows.every(row => row.status === 'pass') };
 }
 
-export function formatScreenComparison(report) {
-  const escape = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/[\\`*_{}[\]()#+.!|~-]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+function displayDrawingPath(drawingPath, cwd = process.cwd()) {
+  if (typeof drawingPath !== 'string' || !drawingPath) return '';
+  if (isAbsolute(drawingPath)) {
+    let dir = dirname(drawingPath);
+    while (dir) {
+      if (existsSync(join(dir, '.git'))) {
+        const rel = relative(dir, drawingPath).split(sep).join('/');
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
+        break;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (cwd) {
+      const relCwd = relative(cwd, drawingPath).split(sep).join('/');
+      if (relCwd && !relCwd.startsWith('..') && !isAbsolute(relCwd)) return relCwd;
+    }
+  }
+  return shortenHomePath(drawingPath);
+}
+
+export function formatScreenComparison(report, { cwd = process.cwd() } = {}) {
+  const sanitize = value => String(value ?? '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\|/g, '\\|');
   const hasLook = report.look === true || report.rows.some(row => row.kind === 'look');
   const note = hasLook
     ? 'Parts, text, regions, order and look within tolerance; pixel equivalence is not required.'
-    : 'Parts, text, regions and order; colors, typography and pixel equivalence require their separate comparator.';
-  return [`Screen vs drawing (${escape(report.drawing)}, ${report.viewport.width} × ${report.viewport.height})`, '', '| Part | Kind | Expected | Actual | Status |', '| --- | --- | --- | --- | --- |',
-    ...report.rows.map(row => `| ${[row.part, row.kind, row.expected, row.actual, row.status].map(escape).join(' | ')} |`), '',
+    : 'Parts, text, regions and order only; pass --look to also check main colors, painted boxes and spacing.';
+  const shownDrawing = displayDrawingPath(report.drawing, cwd);
+  return [`Screen vs drawing (${sanitize(shownDrawing)}, ${report.viewport.width} × ${report.viewport.height})`, '', '| Part | Kind | Expected | Actual | Status |', '| --- | --- | --- | --- | --- |',
+    ...report.rows.map(row => `| ${[row.part, row.kind, row.expected, row.actual, row.status].map(sanitize).join(' | ')} |`), '',
     `Screen vs drawing: ${report.passed ? 'PASS' : 'FAIL'} (${report.rows.filter(row => row.status === 'pass').length} of ${report.rows.length} parts pass). ${note}`].join('\n');
 }

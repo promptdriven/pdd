@@ -428,7 +428,7 @@ test('3499 pdd lint --codex runs read-only Codex Prompt and Story readability/qu
 
   const badTestFlagErr = sink();
   assert.equal(await runPdd(['test', '--codex'], { cwd: repo, env, stdout: sink(), stderr: badTestFlagErr }), 2);
-  assert.match(badTestFlagErr.text, /Use pdd lint --codex/);
+  assert.match(badTestFlagErr.text, /unknown option "--codex" for pdd test/i);
 
   const badComboErr = sink();
   assert.equal(await runPdd(['lint', '--codex', '--local'], { cwd: repo, env, stdout: sink(), stderr: badComboErr }), 2);
