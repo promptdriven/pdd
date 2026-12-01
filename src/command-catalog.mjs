@@ -11,28 +11,23 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
   usageLine: "Usage: pdd <PROMPT.md|STORY|.> [args...]  |  pdd <command> [options]",
   quickStartLines: Object.freeze([
     "  1. pdd setup                   Install /pdd skill & MCP tools (once).",
-    "  2. pdd init                    Add the 4-line PDD block to this repo.",
-    "  3. /pdd <task>                 Ask Claude Code (/pdd) or Codex ($pdd).",
-    "  4. pdd prove                   Verify lint, tests, and real user paths.",
+    "  2. pdd doctor                  Check Node, PATH, skills, MCP & gh health.",
+    "  3. pdd init                    Add 4-line PDD block to repo (optional).",
+    "  4. /pdd <task>                 Use Claude, Codex ($pdd), Gemini, Antigravity.",
   ]),
   groups: Object.freeze([
     group("Core PDD workflow", [
-      "  pdd <PROMPT.md|STORY|.>        Run prompts on the Prompt Interpreter.",
-      "  pdd status [--files|--changed] Offline prompts, Stories & verify paths.",
-      `  pdd ${lint} [TARGET...] [--diff]  Offline structural, SVG & diff lint.`,
-      `  pdd ${lint} --ai [TARGET] [--diff] Recommended advisory AI prompt lint.`,
-      "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-      "  pdd prove [--base REF]         Run lint, tests & verify.paths recipes.",
-      `  pdd ${test} [STORY...]            Run Story tests on the PDD interpreter.`,
+      "  pdd status [--files|--changed] See prompts, Stories, tests & changed files.",
       "  pdd owner <file...>            Show which prompt owns each file.",
-      "  pdd jobs                       List active local interpreter jobs.",
-      "  pdd mcp                        Serve repository Prompt Interpreter MCP.",
+      `  pdd ${lint} [TARGET...] [--diff]  Check prompts, Stories, SVG & diff offline.`,
+      `  pdd ${lint} --ai [--diff]         AI prompt & Story review (recommended).`,
+      `  pdd ${test} [STORY...]            Run Story tests on the PDD interpreter.`,
+      "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
+      "  pdd prove [--base REF]         Run lint, tests & verify paths before a PR.",
       "  pdd upgrade [--main]           Update global pdd & installed /pdd skill.",
-      "  pdd doctor [--json]            Check CLI, PATH, skills, MCP & gh health.",
     ]),
     group("Product (pdd product --help)", [
-      "  pdd product status|next        Inspect multi-part plan & ready waves.",
-      "  pdd product start RUN          Prepare scoped run issue & /pdd handoff.",
+      "  pdd product status|next|start  Plan and track multi-part products.",
     ]),
     group("Autopilot (pdd autopilot --help)", [
       "  pdd autopilot start|stop       Start or stop Autopilot for this repo.",
@@ -49,11 +44,18 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd accounts use|next|sync     Switch or refresh active managed login.",
       "  pdd accounts share|auto        Share logins or toggle auto-switch.",
     ]),
-    group("Shell & help", [
-      "  pdd completion bash|zsh        Print shell tab-completion script.",
-      "  pdd help prompting             Show the 6-step PDD authoring guide.",
+    group("Help", [
       "  pdd --version                  Show CLI version.",
+      "  pdd help prompting             Show the 6-step PDD authoring guide & paths.",
+      "  pdd help all                   Show all commands, including advanced tools.",
     ]),
+  ]),
+  advancedGroup: group("Advanced & plumbing", [
+    "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
+    "  pdd mcp                        Serve repository Prompt Interpreter MCP.",
+    "  pdd jobs                       List active local interpreter jobs.",
+    "  pdd completion bash|zsh        Print shell tab-completion script.",
+    "  pdd -VV [--verbose] [--json]   Show CLI & interpreter build version.",
   ]),
   focusedCommandHelp: Object.freeze({
     setup: [
@@ -100,7 +102,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
     prove: [
       "Usage: pdd prove [options]",
       "",
-      "Verify lint, diff hygiene, matched Feature Map user paths, and tests",
+      "Verify lint, diff hygiene, matched verify.paths user paths, and tests",
       "against your base branch (offline, 0 AI calls).",
       "",
       "Common options:",
@@ -178,14 +180,9 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
     ].join('\n'),
   }),
   focusedHelpLines: Object.freeze([
-    `Run pdd <command> --help for full options (for example, pdd ${test} --help,`,
-    "pdd prove --help, pdd . --help, or pdd autopilot --help).",
+    `Run pdd <command> --help for options (e.g., pdd ${test} --help, pdd ${lint} --help).`,
   ]),
-  closingLines: Object.freeze([
-    "Open Codex ($pdd) or Claude Code (/pdd) to plan products, build features,",
-    "fix bugs, or make small changes. pdd has no merge command; Autopilot auto",
-    "mode merges only after CI, review, tests, and evidence checks pass.",
-  ]),
+  closingLines: Object.freeze([]),
   learnLines: Object.freeze([
     "Learn PDD: run pdd help prompting, or read the skill and prompting guide.",
     "Skill: PACKAGE_ROOT/skills/pdd/SKILL.md",
@@ -261,6 +258,7 @@ const routes = [
       { name: '--json', kind: 'flag' },
       { name: '--local', kind: 'flag', hidden: true },
       { name: '--remote', kind: 'flag', hidden: true },
+      { name: '--verbose', kind: 'flag', hidden: true },
       { name: '--diff', kind: 'optional-text' },
       { name: '--base', kind: 'text', hidden: true },
       { name: '--timeout', kind: 'integer', min: 1, max: 120 },
@@ -312,7 +310,7 @@ const routes = [
       { name: '--trust-proxy', kind: 'flag' }, { name: '--serve-token', kind: 'text' }, { name: '--serve-header', kind: 'text' },
       { name: '--max-calls', kind: 'integer', min: 1, max: 1000 },
       { name: '--no-open', kind: 'flag' }, { name: '--stop', kind: 'flag' }, { name: '--app-map', kind: 'text' }, { name: '--no-wait', kind: 'flag' },
-      { name: '--data', kind: 'text' }, { name: '--show-data', kind: 'flag' }, { name: '--quiet', kind: 'flag' }, { name: '-q', kind: 'flag' }],
+      { name: '--data', kind: 'text' }, { name: '--show-data', kind: 'flag' }, { name: '--verbose', kind: 'flag' }, { name: '--quiet', kind: 'flag' }, { name: '-q', kind: 'flag' }],
     forms: [
       form('pdd [OPTIONS] <PROMPT.md|app-map.json> [ARGS...]', 'Run a prompt program directly on the PDD interpreter (Python-style: options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Prefix options include --fresh, --new, --data FILE, --show-data, -q/--quiet, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop.'),
       form('pdd <PROMPT.md|STORY|.> [--max-calls N] [--tab call|screen|terminal|world] [--app-map PATH] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]', 'Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens (including single-file plain-prose UI prompts without app-map.json or Runtime interface) open the Prompt Interpreter Screen page, and typed operations open its Form tab. Make a session on the PDD interpreter with your gh login; it ends in 24 hours. A new session defaults to 400 calls; --max-calls accepts 1 to 1000. --fresh requests fresh uncached interpreter execution (fresh: true; also accepted with --page, --cli and --serve). With terminal stdout or explicit --agent, it stays running to connect your own agent; otherwise it reads saved cases once and returns. --agent selects a configured name or a default Codex, Claude or Gemini; --no-wait skips the bridge. In a terminal it adds each saved test case to the Story\'s test file.'),
@@ -429,7 +427,8 @@ const routes = [
   { id: 'help', prefix: ['help'], local: 'help', operands: [], options: [], topics: ['prompting'], forms: [
     form('pdd', 'Show local commands.'), form('pdd --help', 'Show local commands.'),
     form('pdd -h', 'Show local commands.'), form('pdd help', 'Show local commands.'),
-    form('pdd help prompting', 'Show how to write prompts, Stories and tests, and where the guide is.') ] },
+    form('pdd help prompting', 'Show how to write prompts, Stories and tests, and where the guide is.'),
+    form('pdd help all', 'Show all commands, including advanced tools and compatibility options.') ] },
   { id: 'version', prefix: ['--version'], quiet: ['-V'], local: 'version', operands: [], options: [],
     forms: [form('pdd --version', 'Show CLI version.')] },
   { id: 'version.detailed', prefix: ['-VV'], local: 'version-detailed', operands: [], options: [{ name: '--verbose', kind: 'flag' }, { name: '--json', kind: 'flag' }],

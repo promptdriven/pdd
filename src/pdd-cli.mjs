@@ -189,15 +189,17 @@ export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT, { all = fals
         ...wrapHelpDescription(description, 76, '    '),
       ])
     : [];
+  const rootGroups = full && PUBLIC_HELP_TEXT.advancedGroup
+    ? [...PUBLIC_HELP_TEXT.groups, PUBLIC_HELP_TEXT.advancedGroup]
+    : PUBLIC_HELP_TEXT.groups;
   return [
     PUBLIC_HELP_TEXT.heading, '',
     PUBLIC_HELP_TEXT.usageLine, '',
     'Quick start:', ...PUBLIC_HELP_TEXT.quickStartLines, '',
-    ...PUBLIC_HELP_TEXT.groups.flatMap((group, index) => [...(index ? [''] : []), `${group.title}:`, ...group.lines]),
-    ...(hiddenBlocks.length ? ['', 'Compatibility commands (--all):', ...hiddenBlocks] : []), '',
+    ...rootGroups.flatMap((group, index) => [...(index ? [''] : []), `${group.title}:`, ...group.lines]),
+    ...(hiddenBlocks.length ? ['', 'Compatibility options (--all):', ...hiddenBlocks] : []), '',
     ...PUBLIC_HELP_TEXT.focusedHelpLines,
-    ...packageLines(packageRoot), '',
-    ...PUBLIC_HELP_TEXT.closingLines,
+    ...(PUBLIC_HELP_TEXT.closingLines.length ? ['', ...PUBLIC_HELP_TEXT.closingLines] : []),
   ].join('\n');
 }
 const LINT_FORBIDDEN_TEST_FLAGS = [
@@ -516,6 +518,11 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     }
     case 'mcp': {
       try {
+        if (!mcpServer && stdin?.isTTY && stdout?.isTTY) {
+          line(stderr, 'pdd mcp speaks JSON-RPC over stdio for coding agents (Claude Code, Codex, Gemini, Antigravity).');
+          line(stderr, 'Run `pdd setup` to register it automatically. (Not meant for interactive terminals.)');
+          return 2;
+        }
         if (mcpServer) return await (mcpServer.mcp ?? mcpServer.runMcp).call(mcpServer, { cwd, env }, { stdin, stdout, stderr });
         const { mcp } = await import('./runtime-seam.mjs');
         return await mcp({ cwd, env }, { stdin, stdout, stderr });
@@ -996,10 +1003,6 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         }
         const runtime = await import('./runtime-seam.mjs');
         const forwardOptions = { ...plan.options };
-        if (plan.local === 'runtime-check' && forwardOptions['--verbose'] === true) {
-          delete forwardOptions['--verbose'];
-          forwardOptions['--details'] = true;
-        }
         const action = plan.local === 'runtime-try' ? 'runTry' : 'check';
         return await runtime[action]({ words: [...plan.operands], options: forwardOptions, cwd }, { stdout, stderr, env });
       } catch (error) {

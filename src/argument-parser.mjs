@@ -297,6 +297,9 @@ function parseWords(argv, { resolveTarget } = {}) {
   if (argv[0] === 'help') {
     if (TOPICS.includes(argv[1])) return topicHelp(argv.slice(1));
     const tail = argv.slice(1);
+    if (tail.length === 1 && HELP_WORDS.includes(tail[0])) return help([]);
+    if (tail.length === 1 && tail[0] === 'all') return help([], true);
+    if (tail.length > 1 && tail[0] === 'all') fail();
     if (tail.at(-1) === '--all') return helpFor(tail.slice(0, -1), { showAll: true });
     return helpFor(tail);
   }

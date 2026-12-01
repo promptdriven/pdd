@@ -77,14 +77,16 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const or
     const answer = run(argv); assert.equal(answer.status, 0, answer.stderr); assert.equal(answer.stderr, '');
     assert.ok(answer.stdout.includes('pdd')); assert.doesNotMatch(answer.stdout, /pdd (?:run|verify|runtime|phone)\b/);
   }
-  // help-teaches-pdd: root help and the prompting topic name the skill and guide files of the installed package, not of the cwd.
-  for (const argv of [['help'], ['help', 'prompting']]) {
-    const answer = run(argv); assert.equal(answer.status, 0, answer.stderr); assert.equal(answer.stderr, '');
-    for (const file of ['skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md']) {
-      const path = answer.stdout.split('\n').find(line => line.endsWith(`/${file}`))?.replace(/^[^/]*/, '');
-      assert.equal(path, join(realpathSync(packed), file)); assert.ok(existsSync(path), file);
-    }
+  // help-teaches-pdd: `pdd help prompting` names the skill and guide files of the installed package, not of the cwd.
+  const promptingHelp = run(['help', 'prompting']);
+  assert.equal(promptingHelp.status, 0, promptingHelp.stderr); assert.equal(promptingHelp.stderr, '');
+  for (const file of ['skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md']) {
+    const path = promptingHelp.stdout.split('\n').find(line => line.endsWith(`/${file}`))?.replace(/^[^/]*/, '');
+    assert.equal(path, join(realpathSync(packed), file)); assert.ok(existsSync(path), file);
   }
+  const rootHelpAll = run(['help', 'all']);
+  assert.equal(rootHelpAll.status, 0, rootHelpAll.stderr); assert.equal(rootHelpAll.stderr, '');
+  assert.ok(rootHelpAll.stdout.includes('pdd mcp'));
   const version = run(['--version']); assert.equal(version.status, 0); assert.equal(version.stdout, `${metadata.version}\n`);
   const skill = run(['--skill']); assert.equal(skill.status, 2); assert.equal(skill.stdout, '');
   for (const shell of ['bash', 'zsh']) {

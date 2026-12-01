@@ -44,31 +44,32 @@ function assertPackagePaths(text, packageRoot) {
   assert.ok(JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).bin.pdd, 'the folder is a pdd package');
 }
 
-test('root help and pdd help prompting name the guide and RUNBOOK of this package as absolute paths that exist', async () => {
-  for (const argv of [...ROOT_HELP, TOPIC]) {
+test('root help names pdd help prompting/all cleanly and pdd help prompting names the guide and skill of this package as absolute paths that exist', async () => {
+  for (const argv of ROOT_HELP) {
     const result = await pdd(argv);
     assert.equal(result.exit, 0, argv.join(' ')); assert.equal(result.stderr, '', argv.join(' '));
-    assertPackagePaths(result.stdout, root);
+    assert.ok(result.stdout.includes('pdd help prompting'), argv.join(' '));
+    assert.ok(result.stdout.includes('pdd help all'), argv.join(' '));
+    assert.doesNotMatch(result.stdout, /skills\/pdd\/SKILL\.md/, argv.join(' '));
   }
+  const topicRes = await pdd(TOPIC);
+  assert.equal(topicRes.exit, 0); assert.equal(topicRes.stderr, '');
+  assertPackagePaths(topicRes.stdout, root);
 });
 
-test('the paths come from the module location, never from the cwd', async t => {
+test('the paths in pdd help prompting come from the module location, never from the cwd', async t => {
   const elsewhere = temp(t);
-  for (const argv of [['help'], TOPIC]) {
-    assertPackagePaths((await pdd(argv, { cwd: elsewhere })).stdout, root);
-    const injected = (await pdd(argv, { packageRoot: join(elsewhere, 'pkg') })).stdout;
-    assert.deepEqual(namedPaths(injected), { skill: join(elsewhere, 'pkg', FILES.skill), guide: join(elsewhere, 'pkg', FILES.guide) });
-  }
+  assertPackagePaths((await pdd(TOPIC, { cwd: elsewhere })).stdout, root);
+  const injected = (await pdd(TOPIC, { packageRoot: join(elsewhere, 'pkg') })).stdout;
+  assert.deepEqual(namedPaths(injected), { skill: join(elsewhere, 'pkg', FILES.skill), guide: join(elsewhere, 'pkg', FILES.guide) });
   // A copy of the package, run from another folder, names its own files.
   const copy = join(elsewhere, 'copy'), cwd = join(elsewhere, 'work');
   for (const part of ['bin', 'src', 'skills', 'package.json']) cpSync(join(root, part), join(copy, part), { recursive: true });
   symlinkSync(join(root, 'node_modules'), join(copy, 'node_modules'), 'dir');
   mkdirSync(cwd);
-  for (const argv of [['help'], TOPIC]) {
-    const result = spawnSync(process.execPath, [join(copy, 'bin', 'pdd.mjs'), ...argv], { cwd, encoding: 'utf8', timeout: 5000 });
-    assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, '');
-    assertPackagePaths(result.stdout, copy);
-  }
+  const result = spawnSync(process.execPath, [join(copy, 'bin', 'pdd.mjs'), ...TOPIC], { cwd, encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, '');
+  assertPackagePaths(result.stdout, copy);
   assert.deepEqual(readdirSync(cwd), []);
 });
 
@@ -89,7 +90,8 @@ syncBuiltinESMExports();`);
   for (const argv of [...ROOT_HELP, TOPIC]) {
     const result = spawnSync(process.execPath, ['--import', guard, join(root, 'bin', 'pdd.mjs'), ...argv], { cwd, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 0, `${argv.join(' ')}: ${result.stderr}`); assert.equal(result.stderr, '', argv.join(' '));
-    assertPackagePaths(result.stdout, root);
+    if (argv === TOPIC) assertPackagePaths(result.stdout, root);
+    else assert.ok(result.stdout.includes('pdd help prompting'), argv.join(' '));
   }
   assert.equal(existsSync(log), false, existsSync(log) ? readFileSync(log, 'utf8') : '');
   assert.deepEqual(readdirSync(home), []); assert.deepEqual(readdirSync(cwd), []);
@@ -135,20 +137,16 @@ test('root help keeps its first line, grouped commands, learn paths and closing 
   ];
   assert.ok(expectedBody.some(line => line.startsWith('  pdd help prompting ')));
   assert.equal(rootHelp[0], scoped[0]); assert.ok(rootHelp[0].startsWith('PDD'));
-  assert.equal(rootHelp[1], ''); assert.deepEqual(rootHelp.slice(2, 2 + expectedBody.length), expectedBody);
-  const rest = rootHelp.slice(2 + expectedBody.length);
-  assert.equal(rest[3], ''); assert.deepEqual(rest.slice(4), closing);
-  assert.ok(rest[0].includes('pdd help prompting'), rest[0]);
-  assert.ok(rest[1].endsWith(`/${FILES.skill}`) && rest[2].endsWith(`/${FILES.guide}`), rest.join('\n'));
+  assert.equal(rootHelp[1], ''); assert.deepEqual(rootHelp.slice(2), expectedBody);
   // The topic: the same first line, the steps, then only the two path lines; no closing lines.
   const topic = lines((await pdd(TOPIC)).stdout);
   assert.equal(topic[0], rootHelp[0]); assert.equal(topic[1], ''); assert.equal(topic.at(-3), '');
-  assert.deepEqual(topic.slice(-2), rest.slice(1, 3));
+  assert.ok(topic.at(-2).endsWith(`/${FILES.skill}`) && topic.at(-1).endsWith(`/${FILES.guide}`), topic.join('\n'));
   for (const line of closing) assert.ok(!topic.includes(line), line);
   const text = topic.join('\n');
   for (const name of ['prompts/NAME.prompt.md', '## Dependencies', 'user_stories/STORY.md', 'Acceptance criteria',
     'tests/STORY.json', 'pdd test', 'pdd lint', 'pdd prove']) assert.ok(text.includes(name), name);
   for (const pattern of [/\bpdd check\b/, /\bpdd try\b/, /\bpdd approve\b/, /\bworkflow start\b/, /simulat/i]) {
-    assert.doesNotMatch(text, pattern); assert.doesNotMatch(rest.join('\n'), pattern);
+    assert.doesNotMatch(text, pattern); assert.doesNotMatch(rootHelp.join('\n'), pattern);
   }
 });

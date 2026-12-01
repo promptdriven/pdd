@@ -161,7 +161,8 @@ test('shell completion offers only the main names', t => {
     const testOptions = choices(shell, [TEST]);
     assert.ok(testOptions.includes('--read') && testOptions.includes('--files'));
     for (const hidden of ['--lint', '--local', '--request', '--fill-hash', '--compact']) assert.ok(!testOptions.includes(hidden), `${shell} ${TEST} ${hidden}`);
-    assert.ok(choices(shell, [LINT]).includes('--local'));
+    const lintOptions = choices(shell, [LINT]);
+    assert.ok(lintOptions.includes('--ai') && lintOptions.includes('--diff') && lintOptions.includes('--json'));
     assert.deepEqual(choices(shell, ['prompts/app.prompt.md', '--tab']).sort(), ['call', 'screen', 'terminal', 'world']);
     assert.deepEqual(choices(shell, ['.', '--tab']).sort(), ['call', 'screen', 'terminal', 'world']);
     assert.deepEqual(choices(shell, ['product', 'start', 'r1', '--agent']).sort(), ['agy', 'claude', 'codex', 'gemini']);

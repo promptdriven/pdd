@@ -172,6 +172,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | `pdd -h` | Show local commands. |
 | `pdd help` | Show local commands. |
 | `pdd help prompting` | Show how to write prompts, Stories and tests, and where the guide is. |
+| `pdd help all` | Show all commands, including advanced tools and compatibility options. |
 | `pdd --version` | Show CLI version. |
 | `pdd -VV [--verbose] [--json]` | Show CLI version, interpreter build SHA (8 chars by default, full 40 chars with --verbose or --json), and supported formats; unknown when unavailable. Uses existing gh sign-in, with no AI call. |
 <!-- END GENERATED: cli-commands:other -->

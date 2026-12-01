@@ -95,13 +95,10 @@ test('SETUP3: pdd init refuses unmatched markers, symlinks, and extra arguments 
   assert.equal(run('setup', 'now').status, 2);
 });
 
-test('SETUP4: pdd help says how to call the single /pdd skill in Codex and in Claude Code', () => {
+test('SETUP4: pdd help says how to call the single /pdd skill in Claude, Codex, Gemini, and Antigravity', () => {
   const help = spawnSync(process.execPath, [join(root, 'bin/pdd.mjs'), '--help'], { encoding: 'utf8' });
   assert.equal(help.status, 0, help.stderr);
-  assert.ok(
-    help.stdout.includes('Open Codex ($pdd) or Claude Code (/pdd) to plan products, build features,\nfix bugs, or make small changes.'),
-    help.stdout,
-  );
+  assert.match(help.stdout, /\/pdd <task>.*Claude.*Codex \(\$pdd\).*Gemini.*Antigravity/);
 });
 
 test('SETUP5: pdd setup --yes is laptop-only, never false-detects Antigravity on a clean machine, and installs Antigravity when present', t => {
