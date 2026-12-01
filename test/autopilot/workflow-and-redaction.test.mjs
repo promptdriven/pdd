@@ -1631,3 +1631,45 @@ test('REG-001 regression: loadWorkflow and loadPlaybook auto-detect non-main ori
     err => err instanceof WorkflowValidationError && err.code === 'invalid_base_ref',
   );
 });
+
+test('validateWorkflowConfig supports optional resources mapping and rejects invalid resource constraints fail-closed', () => {
+  const valid = validateWorkflowConfig(validRawConfig({
+    resources: {
+      profile: 'vm',
+      max_parallel: 4,
+      min_free_ram_gb: 6,
+      min_free_disk_gb: 15,
+      max_cpu_load: 6.5,
+      quota_backoff_ms: 45_000,
+    },
+  }));
+  assert.deepEqual(valid.resources, {
+    profile: 'vm',
+    max_parallel: 4,
+    min_free_ram_gb: 6,
+    min_free_disk_gb: 15,
+    max_cpu_load: 6.5,
+    quota_backoff_ms: 45_000,
+  });
+  assert.equal(Object.isFrozen(valid.resources), true);
+
+  const nullCpu = validateWorkflowConfig(validRawConfig({ resources: { max_cpu_load: null } }));
+  assert.equal(nullCpu.resources.max_cpu_load, null);
+
+  for (const badResources of [
+    'vm',
+    { unknown_key: 1 },
+    { profile: 'turbo' },
+    { max_parallel: 0 },
+    { max_parallel: 17 },
+    { min_free_ram_gb: 0.1 },
+    { min_free_disk_gb: 0.1 },
+    { max_cpu_load: 0 },
+    { quota_backoff_ms: -1 },
+  ]) {
+    assert.throws(
+      () => validateWorkflowConfig(validRawConfig({ resources: badResources })),
+      WorkflowValidationError,
+    );
+  }
+});

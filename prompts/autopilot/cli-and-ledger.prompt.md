@@ -34,8 +34,12 @@ fail-closed safety enforcement and zero English-judgment regexes.
   trusted `origin/<base>` with bundled fallback. Enforces mode precedence: non-dry-run
   `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe
   --dry-run` enforces `observe` without mutating disk; an active breaker forces `observe`;
-  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`,
-  `breaker`, `runner`, and `recentLedger`; `--mode auto` fails closed (exit `2`) when trusted
+  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`, `breaker`, `runner`,
+  `capacity` (live machine headroom & throttle reasons via `parallel-scheduler.mjs`), and `recentLedger`; `start` persists
+  resolved resource limits (`--profile`, `--concurrency`, `--min-free-ram-gb`, `--min-free-disk-gb`, `--max-cpu-load`);
+  untargeted `tick` honors machine-constraint flags and, when effective `maxParallel > 1` with multiple eligible disjoint
+  issues, schedules them concurrently via `runParallelPool` with live RAM/disk/CPU/quota guards, file/area conflict
+  avoidance, per-issue worktrees, and active-worker registry cleanup; `--mode auto` fails closed (exit `2`) when trusted
   `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via `filterTrustedComments` before
   prompt assembly on primary issues and bundled children. Default claim `machine` is
   `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments;
@@ -113,3 +117,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot external verification gate](./verify-gate.prompt.md)
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
+- [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)

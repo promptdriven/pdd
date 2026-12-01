@@ -140,10 +140,10 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration; pass --once to run a single tick immediately. |
+| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately. |
 | `pdd autopilot stop [--clear-breaker] [--json]` | Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker. |
-| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, circuit breaker status, and recent ledger entries for this repository. |
-| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks and WORKFLOW.md; defaults to observe mode without merging. |
+| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, machine resource capacity, circuit breaker status, and recent ledger entries for this repository. |
+| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging. |
 | `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
 | `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
 | `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |

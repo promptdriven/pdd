@@ -37,13 +37,15 @@ for Autopilot with zero external npm dependencies.
 - **Strict workflow schema validation.** Accepts only plain objects whose
   prototype is `Object.prototype` or `null` (rejecting custom prototypes,
   `Date`, `Map`, and `RegExp`) and reads all config, `hooks`, and `providers`
-  fields exclusively via own properties (`Object.hasOwn`). Accepts only 16
+  fields exclusively via own properties (`Object.hasOwn`). Accepts only 17
   top-level keys: `mode`, `allow_same_family_in_observe`, `base`, `label`,
   `max_concurrent`, `max_turns`, `timeout_minutes`, `max_cost_usd`,
   `max_repair_rounds`, `verify_command`, `merge_strategy`, `trusted_users`,
-  `protected_paths`, `hooks`, `metrics`, and `providers`. Rejects unknown keys
+  `protected_paths`, `hooks`, `metrics`, `resources`, and `providers`. Rejects unknown keys
   at top level, in `hooks` (`after_create`, `before_remove`), in optional
-  `metrics` (`timezone`, `day_start`, `window`), and in provider entries
+  `metrics` (`timezone`, `day_start`, `window`), in optional `resources`
+  (`profile`, `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`,
+  `max_cpu_load`, `quota_backoff_ms`), and in provider entries
   (`family`, `cmd`, `read_only_cmd`, `prompt_via`, `model`, `account_pool`).
   When `metrics` is omitted, defaults to `{ timezone: '', day_start: '', window: '' }`;
   when present, validates non-empty `timezone` via `Intl.DateTimeFormat`,
@@ -102,7 +104,7 @@ for Autopilot with zero external npm dependencies.
 | Operation | Trusted source / guard | On invalid input or violation |
 |---|---|---|
 | `parseYamlFrontmatter` | Strict line-1 `---` YAML mapping | Throws `WorkflowValidationError` (`code: 'yaml_syntax'`) |
-| `validateWorkflowConfig` | Exact 16-key allowlist + `agy` guard + deep freeze | Throws `WorkflowValidationError` with `code` and `field` |
+| `validateWorkflowConfig` | Exact 17-key allowlist + `agy` guard + deep freeze | Throws `WorkflowValidationError` with `code` and `field` |
 | `loadWorkflow` | `origin/<base>:WORKFLOW.md` (`ls-tree` + OID) then bundled | Corrupt/symlink `origin/<base>` fails closed; ignores working tree |
 | `loadPlaybook` | Allowlisted `origin/<base>:.pdd/autopilot/<NAME>` (`ls-tree` + OID) | Rejects unknown names/traversal (`invalid_playbook_name`) & git symlinks (`symlink_rejected`) |
 | `ejectPlaybook` | `realpathSync(cwd)` + `lstatSync` + `O_NOFOLLOW` | Rejects symlinks (`symlink_rejected`) and overwrites (`file_exists`) |
