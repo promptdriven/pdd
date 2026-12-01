@@ -8,7 +8,7 @@ Check every target prompt and Story for internal soundness and clear, testable r
 2. **Prose vs. table or schema mismatch:** A table, JSON schema, or example uses a different field name, type, unit, required flag, or value range than the surrounding rules.
 3. **Rollback vs. durable side effects:** An operation rolls back a transaction while also claiming an audit entry, counter, or event survives (or vice versa) without stating a separate durability boundary.
 4. **Missing boundary, null, or error outcomes:** An external port call, authorization check, write failure, or boundary input (`null`, missing, empty, `0`, negative, oversized) has no stated refusal code, output shape, or surviving state.
-5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
+5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"` / `dict` / `any`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
 6. **Leaked code or private internals:** A prompt pastes imperative implementation code or mandates private helper names or internal-only flags. A Story leaks internal file paths, SQL tables, private struct fields, or vague criteria ("works cleanly", "handles errors properly").
 
 ## Reporting rules

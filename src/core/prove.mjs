@@ -14,7 +14,8 @@ import { COLOCATED_TEST_PATH_RE, TEST_SCENARIO_JSON_RE, TEST_TARGET_FILE_RE, det
 import { canonicalRepoPath, formatTeachingDetail, readSafeUtf8, resolveDefaultBaseRef, scrubChildEnv } from './lint/diagnostics.mjs';
 import { lintRepoProject } from './lint/project-lint.mjs';
 import { compileGlobMatcher } from '../shared/glob-match.mjs';
-import { detectShadowBinaries, formatShadowBinaryError, runDiffSpotlight } from './lint/test-inventory.mjs';
+import { detectShadowBinaries, formatShadowBinaryError } from './gate/prove-guards.mjs';
+import { runDiffSpotlight } from './lint/test-inventory.mjs';
 import { runFormalVerification } from './formal-verify.mjs';
 import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
 
@@ -1095,7 +1096,7 @@ export async function runProve(
 
   const lint = lintRepoProject({ root, enforceBaseTrust: true, trustBaseRef: baseSha || baseRef || undefined, requireFullStoryCriteria: true });
   completedPhases.push({ phase: 'lint', status: lint.ok ? 'ok' : 'failed' });
-  const diff = runDiffSpotlight({ cwd: root, baseRef: baseSha || baseRef || undefined });
+  const diff = runDiffSpotlight({ cwd: root, baseRef: baseSha || baseRef || undefined, strictBase: true });
   completedPhases.push({ phase: 'diff', status: diff.ok ? 'ok' : 'failed' });
   const notProvedReasons = [];
 
@@ -1341,7 +1342,7 @@ export async function runProve(
 
   const touchedSet = new Set(diff.touchedFiles);
   for (const finding of lint.findings) {
-    if (finding.code === 'product-boundary-unwired' || finding.code === 'product-boundaries-unparseable') {
+    if (finding.code === 'product-boundary-unwired') {
       notProvedReasons.push(`${finding.path}:${finding.line} [${finding.code}] ${finding.message}`);
     } else if (finding.code === 'story-unbound-criteria') {
       const slug = finding.path.split('/').at(-1).replace(/\.md$/i, '');
@@ -1350,16 +1351,16 @@ export async function runProve(
       if (touched) notProvedReasons.push(`${finding.path}:${finding.line} [story-unbound-criteria] ${finding.message}`);
     }
   }
-  if (diff.newSkips.length > 0) {
+  if (diff.newSkips?.length > 0) {
     notProvedReasons.push(`[diff-new-skips] Diff introduces ${plural(diff.newSkips.length, 'new skipped test')} (${diff.newSkips.slice(0, 6).map(s => `${s.path}:${s.line} ${s.name}`).join(', ')}); human review required.`);
   }
-  if (diff.assertionDrops.length > 0) {
+  if (diff.assertionDrops?.length > 0) {
     notProvedReasons.push(`[diff-assertion-drops] Diff reduces assertion count in ${plural(diff.assertionDrops.length, 'kept test')} (${diff.assertionDrops.slice(0, 6).map(a => `${a.path}::${a.name} ${a.before}->${a.after}`).join(', ')}); human review required.`);
   }
-  if (diff.removedTests.length > 0) {
+  if (diff.removedTests?.length > 0) {
     notProvedReasons.push(`[diff-removed-tests] Diff removes ${plural(diff.removedTests.length, 'test')} (${diff.removedTests.slice(0, 6).map(r => `${r.path}::${r.name}`).join(', ')}); human review required.`);
   }
-  if (diff.tableDrops.length > 0) {
+  if (diff.tableDrops?.length > 0) {
     notProvedReasons.push(`[diff-table-drops] Diff reduces table-driven test case count in ${diff.tableDrops.map(t => `${t.path} (${t.before}->${t.after})`).join(', ')}; human review required.`);
   }
   if (diff.mockOnlyBoundaryTests?.length > 0) {

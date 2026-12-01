@@ -11,18 +11,12 @@ import {
   READONLY_PROVIDERS,
   buildReadonlyAgentArgs,
   extractJsonObject,
+  lastCauseText,
   redactReadonlyOutput,
   runReadonlyAgent,
   scrubReadonlyEnv,
   validateJsonAgainstSchema,
 } from '../src/shared/readonly-agent.mjs';
-import { buildAiLintPrompt, groupAiLintBatches, runAiLint } from '../src/cli/ai-lint.mjs';
-import { buildCodexLintPrompt, groupCodexLintBatches, runCodexLint } from '../src/codex-lint.mjs';
-
-const sink = () => {
-  let text = '';
-  return { write(chunk) { text += String(chunk); return true; }, get text() { return text; } };
-};
 
 test('readonly-agent builds OS read-only sandbox flags for codex/claude/gemini (dropping standalone agy), zero hardcoded models, configurable Gemini sandbox (#13), and strict provider/model validation (#12)', async () => {
   assert.deepEqual(READONLY_PROVIDERS, ['codex', 'claude', 'gemini']);
@@ -164,116 +158,62 @@ test('readonly-agent scrubs env (#6/#13), preserves raw parsed JSON before redac
   assert.equal(existsSync(escaped), false);
 });
 
-test('ai-lint.mjs has ZERO runtime-seam imports, enforces disableTools/deny-all sandbox (#7), preserves raw verdicts/paths under MY_TOKEN=fail & TOKENIZERS_PARALLELISM=false (#8), full rubric (#10), dynamic rerun hint (#22), and codex-lint facade', async t => {
+test('readonly-agent retains chosen personal tool API keys while scrubbing cross-provider & cloud secrets, stays Layer-0, and reports lastCauseText on failure', async () => {
   const root = new URL('..', import.meta.url);
   const readonlySrc = readFileSync(new URL('src/shared/readonly-agent.mjs', root), 'utf8');
-  const aiLintSrc = readFileSync(new URL('src/cli/ai-lint.mjs', root), 'utf8');
-  const facadeSrc = readFileSync(new URL('src/codex-lint.mjs', root), 'utf8');
   const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-
   assert.doesNotMatch(stripComments(readonlySrc), /runtime-seam|autopilot\/|core\/|accounts\/|workflow-/);
-  assert.doesNotMatch(stripComments(aiLintSrc), /runtime-seam/);
-  assert.doesNotMatch(stripComments(facadeSrc), /runtime-seam/);
-  assert.match(facadeSrc, /(?:Generated from|Prompt:) prompts\/cli\/codex-lint\.prompt\.md/);
-  assert.ok(facadeSrc.split('\n').length <= 40);
-  assert.equal(buildCodexLintPrompt, buildAiLintPrompt);
-  assert.equal(groupCodexLintBatches, groupAiLintBatches);
 
-  // #10: Verify full grading rubric phrases are intact in buildAiLintPrompt
-  const fullRubric = buildAiLintPrompt(
-    [{ path: 'prompts/a.prompt.md', kind: 'prompt', text: '# A' }, { path: 'user_stories/a.md', kind: 'story', text: '# A' }],
-    { pairs: [{ story: 'user_stories/a.md', prompts: ['prompts/a.prompt.md'] }] },
-  );
-  assert.match(fullRubric, /## Domain decisions/);
-  assert.match(fullRubric, /conflicting defaults or error behavior/);
-  assert.match(fullRubric, /silent scope drift/);
-  assert.match(fullRubric, /works cleanly/);
-
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-ai-lint-multi-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-  const repo = join(scratch, 'repo');
-  mkdirSync(join(repo, 'prompts'), { recursive: true });
-  mkdirSync(join(repo, 'user_stories'), { recursive: true });
-  writeFileSync(join(repo, 'prompts/false-positive.prompt.md'), '# False Positive\n\nHandle edge cases.\n\n## Dependencies\n\nNone.\n');
-  writeFileSync(join(repo, 'user_stories/calc.md'), '# Calc\n\nAs a shopper, I want totals added, so that I see my bill.\n\n## Acceptance criteria\n\n1. 2 + 3 returns 5.\n');
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['add', '.'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
-
-  // #8: Ambient MY_TOKEN=fail and TOKENIZERS_PARALLELISM=false MUST NOT turn fail -> pass or corrupt path containing "false"!
-  const env = { HOME: scratch, PATH: process.env.PATH, GH_TOKEN: 'ghs_must_scrub', MY_TOKEN: 'fail', TOKENIZERS_PARALLELISM: 'false', REAL_SECRET_KEY: 'super_secret_val_999' };
-  const failingPayload = {
-    files: [
-      { path: 'prompts/false-positive.prompt.md', verdict: 'fail', summary: 'Needs clearer contract (saw super_secret_val_999).', issues: [{ line: 3, rule: 'prompt-readability', message: 'Avoid super_secret_val_999.' }] },
-      { path: 'user_stories/calc.md', verdict: 'pass', summary: 'Clear Story.', issues: [] },
-    ],
+  const envWithKeys = {
+    PATH: process.env.PATH,
+    HOME: '/tmp/home',
+    OPENAI_API_KEY: 'sk-openai-personal-secret',
+    CODEX_API_KEY: 'codex-personal-secret',
+    ANTHROPIC_API_KEY: 'sk-ant-personal-secret',
+    ANTHROPIC_AUTH_TOKEN: 'anth-auth-secret',
+    CLAUDE_CODE_USE_BEDROCK: '1',
+    AWS_ACCESS_KEY_ID: 'AKIA123456',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret-123',
+    GEMINI_API_KEY: 'gem-personal-secret',
+    GOOGLE_API_KEY: 'goog-personal-secret',
+    GH_TOKEN: 'ghs_must_scrub',
+    NPM_TOKEN: 'npm_must_scrub',
   };
 
-  for (const provider of READONLY_PROVIDERS) {
-    let seenCmd = null, seenArgs = null, seenCwd = null, policyContents = null;
-    const out = sink(), err = sink();
-    const code = await runAiLint(
-      { cwd: repo, words: [], provider, json: true, env },
-      {
-        stdout: out, stderr: err,
-        runAgentProcess: async (cmd, args, opts) => {
-          seenCmd = cmd; seenArgs = args; seenCwd = opts.cwd;
-          assert.equal(opts.env.GH_TOKEN, undefined);
-          if (provider === 'gemini') {
-            const pFile = args[args.indexOf('--admin-policy') + 1];
-            policyContents = readFileSync(pFile, 'utf8');
-          }
-          if (provider === 'codex') {
-            writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify(failingPayload));
-            return { code: 0, stdout: '', stderr: '' };
-          }
-          return { code: 0, stdout: JSON.stringify({ result: JSON.stringify(failingPayload) }), stderr: '' };
-        },
-      },
-    );
-    assert.equal(code, 1, `${provider}: failing verdict must STAY exit 1 under MY_TOKEN=fail (#8): ${err.text}`);
-    assert.equal(seenCmd, provider);
-    // #7: Isolated empty cwd + provider tool lockouts
-    assert.notEqual(seenCwd, repo, `${provider}: must run in isolated empty temp cwd, not repo root (#7)`);
-    if (provider === 'claude') assert.equal(seenArgs[seenArgs.indexOf('--tools') + 1], '', 'Claude ai-lint must disable tools (#7)');
-    if (provider === 'gemini') assert.match(policyContents ?? '', /decision = "deny"/, 'Gemini ai-lint must attach deny-all admin policy (#7)');
-    const json = JSON.parse(out.text);
-    assert.equal(json.schema_version, 'pdd.codex-lint.v1');
-    assert.equal(json.provider, provider);
-    assert.equal(json.failed, 1);
-    assert.equal(json.files[0].path, 'prompts/false-positive.prompt.md');
-    assert.equal(json.files[0].status, 'fail');
-    assert.ok(!out.text.includes('super_secret_val_999'), 'prose summary/message must still redact real secrets');
-  }
+  // Personal mode retains ONLY the selected provider's auth keys and scrubs all others.
+  const personalCodex = scrubReadonlyEnv(envWithKeys, { provider: 'codex', cloudMode: false });
+  assert.equal(personalCodex.OPENAI_API_KEY, 'sk-openai-personal-secret');
+  assert.equal(personalCodex.CODEX_API_KEY, 'codex-personal-secret');
+  assert.equal(personalCodex.ANTHROPIC_API_KEY, undefined);
+  assert.equal(personalCodex.GEMINI_API_KEY, undefined);
+  assert.equal(personalCodex.GH_TOKEN, undefined);
 
-  // #22: Unreadable response for non-codex provider shows dynamic provider hint (not pdd lint --codex)
-  const badReplyErr = sink();
-  const badReplyCode = await runAiLint(
-    { cwd: repo, words: [], provider: 'claude', env },
-    { stdout: sink(), stderr: badReplyErr, runAgentProcess: async () => ({ code: 0, stdout: 'not json', stderr: '' }) },
-  );
-  assert.equal(badReplyCode, 1);
-  assert.match(badReplyErr.text, /Claude lint.*--provider claude/);
-  assert.doesNotMatch(badReplyErr.text, /pdd lint --codex/);
+  const personalClaude = scrubReadonlyEnv(envWithKeys, { provider: 'claude', cloudMode: false });
+  assert.equal(personalClaude.ANTHROPIC_API_KEY, 'sk-ant-personal-secret');
+  assert.equal(personalClaude.ANTHROPIC_AUTH_TOKEN, 'anth-auth-secret');
+  assert.equal(personalClaude.CLAUDE_CODE_USE_BEDROCK, '1');
+  assert.equal(personalClaude.AWS_ACCESS_KEY_ID, 'AKIA123456');
+  assert.equal(personalClaude.OPENAI_API_KEY, undefined);
+  assert.equal(personalClaude.GH_TOKEN, undefined);
 
-  // Facade runCodexLint still works cleanly
-  const facOut = sink(), facErr = sink();
-  const facCode = await runCodexLint(
-    { cwd: repo, words: [], json: true, env: { HOME: scratch, PATH: process.env.PATH } },
-    {
-      stdout: facOut, stderr: facErr,
-      runAgentProcess: async (cmd, args) => {
-        assert.equal(cmd, 'codex');
-        writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify({
-          files: [
-            { path: 'prompts/false-positive.prompt.md', verdict: 'pass', summary: 'Ok.', issues: [] },
-            { path: 'user_stories/calc.md', verdict: 'pass', summary: 'Ok.', issues: [] },
-          ],
-        }));
-        return { code: 0, stdout: '', stderr: '' };
-      },
-    },
-  );
-  assert.equal(facCode, 0, facErr.text);
-  assert.equal(JSON.parse(facOut.text).schema_version, 'pdd.codex-lint.v1');
+  // Cloud mode strips ALL provider API keys so leased Cloud credentials are never overridden.
+  const cloudCodex = scrubReadonlyEnv(envWithKeys, { provider: 'codex', cloudMode: true });
+  assert.equal(cloudCodex.OPENAI_API_KEY, undefined);
+  assert.equal(cloudCodex.CODEX_API_KEY, undefined);
+  assert.equal(cloudCodex.ANTHROPIC_API_KEY, undefined);
+  assert.equal(cloudCodex.GH_TOKEN, undefined);
+
+  // lastCauseText reports the final actionable error line rather than CLI version banners.
+  assert.equal(lastCauseText('OpenAI Codex v0.117.0\nConnecting...\nError: 401 invalid API key\n'), 'Error: 401 invalid API key');
+  const failRun = await runReadonlyAgent({
+    provider: 'codex',
+    prompt: 'check',
+    env: envWithKeys,
+  }, {
+    run: async () => ({ code: 1, stdout: '', stderr: 'OpenAI Codex v0.117.0\nError: quota exhausted sk-openai-personal-secret\n' }),
+  });
+  assert.equal(failRun.ok, false);
+  assert.match(failRun.error, /quota exhausted/);
+  assert.doesNotMatch(failRun.error, /OpenAI Codex v0\.117/);
+  assert.doesNotMatch(failRun.error, /sk-openai-personal-secret/);
 });

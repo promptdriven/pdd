@@ -19,8 +19,8 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
     group("Core PDD workflow", [
       "  pdd <PROMPT.md|STORY|.>        Run prompts on the Prompt Interpreter.",
       "  pdd status [--files|--changed] Offline prompts, Stories & verify paths.",
-      `  pdd ${lint} [STORY] [--diff]      Offline structural, SVG & diff lint.`,
-      `  pdd ${lint} --ai [STORY] [--diff] Advisory read-only AI prompt lint.`,
+      `  pdd ${lint} [TARGET...] [--diff]  Offline structural, SVG & diff lint.`,
+      `  pdd ${lint} --ai [TARGET] [--diff] Recommended advisory AI prompt lint.`,
       "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
       "  pdd prove [--base REF]         Run lint, tests & verify.paths recipes.",
       `  pdd ${test} [STORY...]            Run Story tests on the PDD interpreter.`,
@@ -197,7 +197,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
     "2. Prompt: prompts/NAME.prompt.md — plain English rules + ## Dependencies.",
     "3. Story & Test: user_stories/STORY.md (## Acceptance criteria) +",
     "   tests/STORY.json (or tests/runtime/ when native tests live in tests/).",
-    `4. Check: run pdd ${lint} first (offline, 0 AI), then pdd ${test} STORY.`,
+    `4. Check: run pdd ${lint}, pdd ${lint} --ai (recommended), then pdd ${test}.`,
     "5. Review: review each changed prompt in chat or GitHub PR review.",
     "6. Build & Prove: code from approved prompts, then run pdd prove.",
   ]),
@@ -227,7 +227,7 @@ const routes = [
   { id: 'check', prefix: [test], local: 'runtime-check', removed: ['check'], operands: [{ name: 'story', type: 'text', optional: true, repeat: true }],
     options: [{ name: '--target', kind: 'value', choices: ['code', 'both'] }, { name: '--ports', kind: 'value', choices: ['sim', 'simulated', 'real'], hidden: true }, { name: '--blind-build', kind: 'flag' }, { name: '--builds', kind: 'integer', min: 1, max: 2 }, { name: '--agent', kind: 'text' }, { name: '--resume', kind: 'text' }, {name:'--affected',kind:'flag'}, {name:'--journeys',kind:'flag'}, { name: '--lf', kind: 'flag' }, { name: '--cache-clear', kind: 'flag' }, { name: '--fresh', kind: 'flag' }, { name: '--json', kind: 'flag' }, { name: '--verbose', kind: 'flag' }, { name: '--details', kind: 'flag' }, { name: '--timeout', kind: 'integer', min: 1, max: 120 }, { name: '--batch-timeout', kind: 'integer', min: 1, max: 1440 },
       { name: '--max-calls', kind: 'integer', min: 1, max: 1000 }, { name: '--max-total-calls', kind: 'integer', min: 1, max: 999999 }, { name: '--no-restart-replacement', kind: 'flag' }, { name: '--live-local', kind: 'flag' }, { name: '--command-manifest', kind: 'text' }, { name: '--allow-live-writes', kind: 'flag' }, { name: '--read', kind: 'flag' }, { name: '--retry', kind: 'text' }, { name: '--retry-unresolved', kind: 'text' }, { name: '--reconcile', kind: 'uuid-or-batch' }, { name: '--reconcile-stale', kind: 'flag' },
-      { name: '--explain-bindings', kind: 'flag' }, { name: '--files', kind: 'flag' }, { name: '--app-map', kind: 'text' }, { name: '--screen', kind: 'text' }, { name: '--drawing', kind: 'text' }, { name: '--look', kind: 'flag' }, { name: '--request', kind: 'uuid', hidden: true }],
+      { name: '--explain-bindings', kind: 'flag' }, { name: '--files', kind: 'flag' }, { name: '--app-map', kind: 'text' }, { name: '--bind-criteria', kind: 'flag', hidden: true }, { name: '--screen', kind: 'text' }, { name: '--drawing', kind: 'text' }, { name: '--look', kind: 'flag' }, { name: '--request', kind: 'uuid', hidden: true }],
     forms: [
       form(`pdd ${test} [PATH|STORY...] [--lf] [--cache-clear] [--fresh] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N]`, 'Check stories or individual scenario JSON files (tests/<file>.json) on the PDD interpreter with your gh login: automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears the cache and sends the selected Stories again (the interpreter may reuse saved answers), --fresh bypasses local cache reuse and server-side saved answers (fresh: true; also accepted with --affected and --journeys); sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait and --batch-timeout MIN caps the whole batch wait) with a progress line every 30 s, then prints one table with report links. Defaults to 12 calls per step, at least 18 and at most 1000; --max-calls accepts 1 to 1000.'),
       form(`pdd ${test} --target code [PATH|STORY...] [--verbose] [--json]`, 'Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls.'),
@@ -246,18 +246,42 @@ const routes = [
       form(`pdd ${test} --reconcile-stale [--json]`, 'Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks.'),
       form(`pdd ${test} --explain-bindings [STORY...] [--json]`, 'Explain local resource edges, fixture selection and repairs before any paid call.'),
       form(`pdd ${test} --files [PATH|STORY...] [--app-map PATH] [--json]`, 'List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network. --app-map selects the Prompt Interpreter\'s app map.'),
-      form(`pdd ${test} --screen URL --drawing PATH [--look] [--json]`, 'Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance); no AI or interpreter calls.'),
+      form(`pdd ${test} --screen URL --drawing PATH [--look] [--json]`, 'Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance); no AI or interpreter calls.')],
+    hiddenForms: [form(`pdd ${test} --bind-criteria [STORY...] [--json]`, 'Bind matching Story acceptance criteria in selected test files to current content-hash IDs on disk; 0 AI/network calls.')] },
+  // Offline-first PDD structural, SVG, scenario and diff lint (0 AI, 0 network, read-only); --ai adds recommended advisory AI review; --remote is hidden compatibility.
+  { id: 'lint', prefix: [lint], local: 'lint', removed: ['check', '--lint'], implies: ['--lint'], operands: [{ name: 'target', type: 'text', optional: true, repeat: true }],
+    options: [
+      { name: '--ai', kind: 'flag' },
+      { name: '--provider', kind: 'text', choices: ['auto', 'codex', 'claude', 'gemini', 'pdd-codex', 'pdd-claude'] },
+      { name: '--agent', kind: 'text', hidden: true },
+      { name: '--model', kind: 'text', hidden: true },
+      { name: '--ai-emit-pack', kind: 'flag', hidden: true },
+      { name: '--ai-emit-verify', kind: 'text', hidden: true },
+      { name: '--ai-apply', kind: 'text', hidden: true },
+      { name: '--json', kind: 'flag' },
+      { name: '--local', kind: 'flag', hidden: true },
+      { name: '--remote', kind: 'flag', hidden: true },
+      { name: '--diff', kind: 'optional-text' },
+      { name: '--base', kind: 'text', hidden: true },
+      { name: '--timeout', kind: 'integer', min: 1, max: 120 },
+      { name: '--max-calls', kind: 'integer', min: 1, max: 1000, hidden: true },
+    ],
+    forms: [
+      form(
+        `pdd ${lint} [TARGET...] [--diff [BASE]] [--json]`,
+        'Run offline structural, SVG, scenario, and diff checks (0 AI, 0 network, read-only). Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref.',
+      ),
+      form(
+        `pdd ${lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN]`,
+        'Recommended read-only AI prompt and Story review after offline checks: runs adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier. --provider accepts auto (default), codex, claude, gemini, pdd-codex, pdd-claude, or an entry in ~/.config/pdd/agents.json (alias: --agent). Advisory: exits 0 on AI warnings or when no AI provider is available, 1 only on offline errors, 2 on invalid arguments.',
+      ),
+    ],
+    hiddenForms: [
+      form(
+        `pdd ${lint} --remote [TARGET...] [--json] [--timeout MIN] [--max-calls N]`,
+        'Run hosted PDD interpreter cross-prompt lint (0 AI calls) on selected Stories and dependencies; incompatible with --diff.',
+      ),
     ] },
-  // Offline-first PDD structural, SVG and diff lint (0 AI, 0 network, 0 batch-state writes); --remote runs hosted interpreter lint.
-  { id: 'lint', prefix: [lint], local: 'lint', removed: ['check', '--lint'], implies: ['--lint'], operands: [{ name: 'story', type: 'text', optional: true, repeat: true }],
-    options: [{ name: '--ai', kind: 'flag' }, { name: '--provider', kind: 'value', choices: ['codex', 'claude', 'gemini'] }, { name: '--model', kind: 'text', hidden: true }, { name: '--ai-emit-pack', kind: 'flag', hidden: true }, { name: '--ai-emit-verify', kind: 'text', hidden: true }, { name: '--ai-apply', kind: 'text', hidden: true }, { name: '--json', kind: 'flag' }, { name: '--local', kind: 'flag' }, { name: '--remote', kind: 'flag' }, { name: '--diff', kind: 'optional-text' }, { name: '--base', kind: 'text' }, { name: '--timeout', kind: 'integer', min: 1, max: 120 }, { name: '--max-calls', kind: 'integer', min: 1, max: 1000 }, { name: '--codex', kind: 'flag' }, { name: '--issue', kind: 'text' }, { name: '--emit-v1', kind: 'flag' }, { name: '--write', kind: 'flag' }, { name: '--bind-criteria', kind: 'flag' }],
-    forms: [form(`pdd ${lint} [STORY...] [--diff [BASE]] [--json]`, 'Run fast offline structural, SVG layout, and optional diff checks (0 AI, 0 network).'),
-      form(`pdd ${lint} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN]`, 'Run advisory read-only AI prompt and Story lint with adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier (exit 0 on AI warnings).'),
-      form(`pdd ${lint} --local [STORY...] [--json]`, 'Run offline local structural, compact scenario JSON, criterion-binding, and native-evidence checks (0 AI, 0 network).'),
-      form(`pdd ${lint} --remote [STORY...] [--json] [--timeout MIN] [--max-calls N]`, 'Run hosted PDD interpreter cross-prompt lint (0 AI calls) on selected Stories and dependencies; --max-calls (1..1000) previews call budgets.'),
-      form(`pdd ${lint} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN]`, 'Run local deterministic lint plus read-only Codex readability, Story-vs-Prompt alignment, and optional issue-coverage checks.'),
-      form(`pdd ${lint} --emit-v1 [STORY...] [--write] [--json]`, 'Expand compact scenario JSON files to full scenario JSON offline (--write updates each selected test file on disk).'),
-      form(`pdd ${lint} --bind-criteria [STORY...] [--json]`, 'Bind matching Story acceptance criteria in selected test files to current content-hash IDs on disk; 0 AI/network calls.')] },
   { id: 'vector.export', prefix: ['vector', 'export'], local: 'vector-export', operands: [{ name: 'input', type: 'text', optional: true }],
     options: [
       { name: '--out', kind: 'text' },
@@ -434,6 +458,7 @@ export const PUBLIC_COMMAND_ROUTES = Object.freeze(routes.map(route => Object.fr
   ...(route.implies ? { implies: Object.freeze(route.implies) } : {}),
   ...(route.passthrough ? { passthrough: true } : {}),
   ...(route.topics ? { topics: Object.freeze(route.topics) } : {}), operands: Object.freeze(route.operands.map(Object.freeze)),
-  options: Object.freeze(route.options.map(Object.freeze)), forms: Object.freeze(route.forms) })));
+  options: Object.freeze(route.options.map(Object.freeze)), forms: Object.freeze(route.forms),
+  ...(route.hiddenForms ? { hiddenForms: Object.freeze(route.hiddenForms) } : {}) })));
 export const PUBLIC_COMMAND_IDS = Object.freeze(PUBLIC_COMMAND_ROUTES.map(route => route.id));
 export const PUBLIC_COMMAND_MANIFEST = Object.freeze(PUBLIC_COMMAND_ROUTES.flatMap(route => route.forms));

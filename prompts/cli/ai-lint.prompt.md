@@ -1,72 +1,86 @@
 # Adaptive AI prompt and Story lint engine
 
-Own `src/cli/ai-lint-engine.mjs`. Export `AI_LINT_MODES`, `REVIEW_CHECKLISTS`, `MAX_AI_LINT_FINDINGS`, `loadBaseTrustedReviewScope`, `collectLinkedManifest`, `selectReviewChecklists`, `normalizeQuoteText`, `verifyQuoteOnDisk`, `verifyCandidateFindings`, `buildAdaptiveLintPrompt`, `buildVerifierPrompt`, `applyVerifierDecisions`, `rankAndCapFindings`, `computeAiLintCacheKey`, and `runAdaptiveAiLint(options, ports)`.
+Own `src/cli/ai-lint-engine.mjs` and `src/shared/provider-resolve.mjs`. Export `AI_LINT_MODES`, `REVIEW_CHECKLISTS`, `MAX_AI_LINT_FINDINGS`, `loadBaseTrustedReviewScope`, `collectLinkedManifest`, `selectReviewChecklists`, `normalizeQuoteText`, `verifyQuoteOnDisk`, `verifyCandidateFindings`, `shouldRunSecondEyesVerifier`, `buildAdaptiveLintPrompt`, `buildVerifierPrompt`, `applyVerifierDecisions`, `rankAndCapFindings`, `resolveAiLintCacheDir`, `computeAiLintCacheKey`, and `runAdaptiveAiLint(options, ports)`.
 
-Run adaptive, advisory-only AI prompt and Story lint for `pdd lint --ai` and its hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) with zero `runtime-seam` imports.
+Run **recommended**, adaptive, advisory-only AI prompt and Story lint for `pdd lint --ai` and its hidden host-plumbing modes (`--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) with zero `runtime-seam` imports and zero writes inside user repositories.
 
 ## Domain decisions
 
-### Modes and providers
+### Modes, provider resolution, and advisory exit contract
 
-- Read `mode` from `options.mode` or `env.PDD_AI_LINT_MODE` (default `"adaptive"`). Valid values: `"adaptive"`, `"single"`, `"single-verify"`. Any other non-empty value refuses immediately with exit `2`.
-- Read `provider` from `options.provider` or `env.PDD_AI_LINT_PROVIDER` (default `"codex"`). Valid values are strictly `READONLY_PROVIDERS` (`codex`, `claude`, `gemini`). Unsupported values (including `agy`) refuse with exit `2`.
-- Read `model` from `options.model` or `env.PDD_AI_LINT_MODEL` (optional).
-- Advisory-only exit policy: AI warnings never cause a non-zero exit code. Exit `1` occurs only when offline deterministic Tier-0 structural lint reports errors on the target scope. Usage, non-Git, unmatched target, invalid mode/provider, or unreadable plumbing input errors exit `2`.
+- `pdd lint --ai` is **recommended** for stronger prompts and Stories while staying strictly advisory: AI findings and unavailable/incomplete AI reviews NEVER cause a non-zero exit code when offline structural checks pass (exit `0`; exit `1` ONLY on offline structural errors; exit `2` on invalid usage, invalid mode/provider, non-Git repo, bad explicit `--diff REF`, unmatched target, or unreadable plumbing input).
+- Read `mode` from `options.mode` or `env.PDD_AI_LINT_MODE` (default `"adaptive"`). Valid values: `"adaptive"`, `"single"`, `"single-verify"`. Any other non-empty value refuses with exit `2`.
+- **Unified provider/account resolution (`src/shared/provider-resolve.mjs`):**
+  - Accept `--provider` (and `--agent` alias) with values:
+    - `auto` *(default when omitted)*: deterministic auto-detection (0 network calls, < 5ms).
+    - `codex`, `claude`, `gemini`: **personal** CLI login (`mode: "personal"`, sets `PDD_CLOUD_STEP_ISOLATED=1` so PDD Cloud accounts NEVER hijack personal logins).
+    - `pdd-codex`, `pdd-claude`: **PDD Cloud pool** (`mode: "cloud"`, routes through `step-runner.mjs` Cloud lease; requires an enrolled PDD Cloud account for that provider and fails visibly as `unavailable` if none is enrolled, never silently burning personal quota).
+    - `<ENTRY>`: any named custom agent entry from `~/.config/pdd/agents.json` (`loadAgentDefinitions`), running in `personal` mode with its configured `{ kind, command, env }`.
+  - **Auto-detect precedence** when explicit `--provider`/`--agent` is unset or `auto`:
+    1. Explicit `--provider` / `--agent` flag (if not `auto`).
+    2. Environment default `PDD_AI_LINT_PROVIDER` or `PDD_LINT_AGENT` (if set and not `auto`).
+    3. Active host session affinity (when base CLI binary is on `PATH`):
+       - Inside Claude Code (`CLAUDECODE` / `CLAUDE_CODE_*`): `pdd-claude` if enrolled in PDD Cloud, else `claude`.
+       - Inside Codex (`CODEX_THREAD_ID` / `CODEX_SANDBOX*`): `pdd-codex` if enrolled in PDD Cloud, else `codex`.
+       - Inside Gemini CLI (`GEMINI_CLI_SESSION*`): `gemini`.
+    4. Enrolled PDD Cloud pool (when base binary is on `PATH`): `pdd-codex` -> `pdd-claude`.
+    5. First installed personal CLI on `PATH`: `codex` -> `claude` -> `gemini`.
+    6. None installed: never crash with `spawn codex ENOENT`. Emit a clear friendly `unavailable` warning (`ai_status: "unavailable"`) while keeping exit `0` when offline checks pass.
+- **Env scrubbing and lease-vs-child split (`src/shared/readonly-agent.mjs` & `src/accounts/step-runner.mjs`):**
+  - Personal mode (`cloudMode: false`) retains ONLY the chosen personal tool's own API/auth env vars (`OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL` for `codex`; `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_*`, `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS` for `claude`; `GEMINI_API_KEY`, `GOOGLE_API_KEY` for `gemini`) while stripping cross-vendor keys, `GH_*`, and session markers (`CLAUDECODE`, `CLAUDE_PID`, `CODEX_THREAD_ID`, etc.) and redacting all secret values in output.
+  - PDD Cloud mode (`cloudMode: true`) passes full raw `env` (including `GH_TOKEN`/`GH_CONFIG_DIR`) ONLY to the Node-side PDD Cloud lease call (`leaseEnv`) while passing strictly scrubbed child env (zero `GH_*`, zero personal API keys) to the spawned child process.
+- **Transparent summary & last-line stderr reporting:** Print the resolved provider and billing mode (`personal` vs `cloud`) in the summary line (e.g., `AI lint (adaptive, claude [personal]): ...` or `AI lint (adaptive, pdd-codex [cloud]): ...`). On provider failure, report the **last** non-empty sanitized stderr line (not CLI version banners like `OpenAI Codex v0.159.1`).
 
-### Target selection and merge-base `review.scope`
+### Unified offline core, scoping, auto-scoping, and batching
 
-- Require a Git repository root (`git rev-parse --show-toplevel`, exit `2` otherwise). Enforce `workspace.policy({root})`, canonical in-repo paths, `!isSecretPath`, and safe regular non-symlink UTF-8 reads.
-- Validate explicit `--diff REF` / `--base REF` fail-closed: reject leading `-` or control characters and resolve via `git rev-parse --verify --end-of-options <ref>^{commit}` (exit `2` if unresolvable; never fall back to working-tree `pdd.json` or `HEAD`). Pass `enforceBaseTrust: isDiff` and `trustBaseRef` into offline Tier-0 `lintRepoProject` so feature-branch `pdd.json` edits cannot silence Tier-0 errors under `--diff`.
-- Load optional `review.scope` from merge-base `pdd.json` (`git show <merge-base>:pdd.json`, falling back to working-tree `pdd.json` only when no base ref exists). Accept either an array of include globs or `{include?: string[], exclude?: string[]}`. Working-tree edits on a feature branch never override merge-base `review.scope`.
-- Target modes:
-  - Explicit `words`: accept ANY existing regular non-symlink, non-secret repo-relative or `cwd`-relative file (prompts, Stories, scenario `.json`, `app-map.json` / `app/maps/*.json`, `.ui.svg` drawings, `product/*.md`, `contracts/*.md`, owned code files via `// Prompt:` header or `pdd-bindings.json`, or any other existing repo file), plus directories and Story stems. Keep every targeted file in `targets` with its content in the pack; refuse with exit `2` only when a requested path does not exist on disk (`ENOENT`) or violates workspace/symlink/secret safety.
-  - `--diff [BASE]` / `--base REF`: select changed and untracked PDD targets (prompts, Stories, contracts, product docs, scenarios, app-maps, `.ui.svg`, and owned code) against merge-base, recording other changed supporting files (such as native tests) and marking added/untracked prompts as `isNew: true`.
-  - Default repo-wide: select all non-fixture Git-visible `.prompt.md` and lintable Story files matching `review.scope`, marking prompts absent from merge-base (or untracked) as `isNew: true`.
+- Call `runOfflineLintCore()` from `src/core/lint/run-local-lint.mjs` so `pdd lint --ai` and `pdd lint --ai --diff` run the EXACT same offline checks (including coded `.ui.svg`, `compact-scenario-compile`, `invalid-json`, `file-not-utf8`, `conflict-marker`, and `--diff` `-z` diff / `diff-focus-only` checks) and share `resolveLintScope` — fixing non-ASCII filenames like `prompts/café.prompt.md` under `--diff`.
+- When bare `pdd lint --ai` (no explicit targets, no `--diff`) resolves more than `12` primary targets, auto-scope to `--diff` (with a clear 1-line note explaining `pdd lint --ai .` reviews all targets in batches). When explicit `.` (or a folder) resolves more than `6` targets, process targets in deterministic batches of `6` (grouping paired Stories with their prompts) and merge findings through the shared Step 4/5/6 pipeline.
+- Validate explicit `--diff REF` / `--base REF` fail-closed (exit `2` on unresolvable explicit ref or invalid leading `-`/control chars). Load optional `review.scope` from `pdd.json` (merge-base when available, else working tree).
 
 ### Unbounded linked-file manifest and compact graph facts
 
-For the selected target set, scan all allowed repo files with **no neighbor cap** and build:
-
-- `outgoing_links`: every canonical relative Markdown link from any target file.
-- `incoming_links`: every repo file linking to any target file (reverse links).
-- `contracts`: linked shared contract files (`contracts/**` or contract docs).
-- `paired_stories`, `paired_scenarios`, `paired_tests`: all Stories, scenario JSONs, and matching native test files paired with targets or owned code.
-- `svg_drawings`: all `.ui.svg` drawings linked by any target.
-- `owned_code`: all code files owned by target prompts (`// Prompt:` header or `pdd-bindings.json`).
-- Bidirectional discovery for non-prompt targets: scenario `.json` targets link their paired Story and referenced prompts; `.ui.svg` targets link their referencing prompts, app-maps, and paired Stories/scenarios; `app-map.json` / `app/maps/*.json` targets link their referenced prompts, `.ui.svg` drawings, and Stories; owned code targets link their owning prompt(s) (via `// Prompt:` header or `pdd-bindings.json`) and those prompts' paired Stories/scenarios/tests; `product/map.md` and `product/plan.md` link both Markdown links and backticked/in-repo PDD paths.
-- `all_linked`: sorted deduplicated union of every linked path above (never truncated to 4 or any fixed cap).
-- Compact `graph_facts`: target `kind` (`native-only` vs `checkable` vs `story`), `declared_links` (`## Dependencies`), directed `cycles`, `layering_violations` (`checkable -> native-only`), and `native_only_targets`.
+- Build an unbounded linked-file manifest (`outgoing_links`, `incoming_links`, `contracts`, `paired_stories`, `paired_scenarios`, `paired_tests`, `svg_drawings`, `owned_code`, `all_linked`) and compact `graph_facts` (`declared_links`, `cycles`, `layering_violations`, `native_only_targets`).
+- **Polyglot classification:** Remove narrow `CODE_EXT_RE` and hardcoded top-level folder regexes. Classify owned code via `promptsByCode` (`Prompt:` headers / `pdd-bindings.json`), extract mentioned repo paths against `allowedSet` directly (working for monorepos like `packages/`, `crates/`, `services/`, `cmd/`), and discover paired tests without a narrow language extension list.
 
 ### Adaptive checklist routing (`skills/pdd/references/review/*.md`)
 
-| Checklist | `single` / `single-verify` | `adaptive` auto-selection rule |
-|---|---|---|
-| `contract` | Always | Always |
-| `interfaces` | Off | Any target is a contract, `.ui.svg`, app-map, or code file, OR has outgoing links, incoming links, linked contracts, or `kind: native-only` target/neighbor |
-| `trace` | Off | Any target is a Story, scenario `.json`, `product/map.md`/`product/plan.md`, or test file, OR Stories/scenarios/product docs/tests are changed or paired with targets |
-| `abuse` | Off | Any target is `kind: native-only` or touches auth/trust/identity/role/tenant/permission, money/pricing/billing/payment/ledger/balance, or security/crypto/secret/sandbox/injection/path-traversal (never triggered solely by generic ports) |
-| `design` | Off | Only when at least one target `.prompt.md` is brand-new (`isNew`) or huge (`> 350` lines); never on ordinary edits |
+- `contract`: always active.
+- `interfaces`: active when any target is a contract, `.ui.svg`, app-map, or owned code file, or has outgoing/incoming links, contracts, or `kind: native-only` target/neighbor.
+- `trace`: active when any target is a Story, scenario, product doc, or test, or paired/changed Stories/scenarios/tests/product docs exist (`skills/pdd/references/review/trace.md` instructs reviewers to inspect inline tests such as Rust `#[cfg(test)]`, Zig `test`, and doctests inside owned code before reporting a missing test).
+- `abuse`: active when any target is `kind: native-only` or touches auth/trust/money/pricing/security.
+- `design`: active when at least one target `.prompt.md` is brand-new (`isNew`) or huge (`> 350` lines).
 
-Record `checklist_reasons` mapping each selected checklist to the triggering rule(s).
+### Step 4 deterministic verification, Step 5 Adaptive Gate, Step 6 tiered cap & out-of-repo cache
 
-### Anti-noise funnel, read-only execution, cache, and fail-visible behavior
-
-1. **Read-only repo access & active tool-read directives:** Standalone runs invoke `runReadonlyAgent` via `runStepAgentProcess` with `disableTools: false`, `cwd: realRoot`, and `tools: "Read,Glob,Grep"` so the reviewer can read or search any repo file in OS/plan read-only mode without editing files. When `interfaces` is active, `buildAdaptiveLintPrompt` includes an explicit `REQUIRED TOOL STEP (interfaces)` directing the reviewer to read linked neighbor prompts/contracts from `LINKED-FILE MANIFEST` on disk before emitting JSON; when `trace` is active, it includes an explicit `REQUIRED TOOL STEP (trace)` directing the reviewer to read paired Stories and scenario/test JSON files on disk before emitting JSON.
-2. **Normalized verbatim quote verifier:** Normalize smart quotes (`“”‘’`) to ASCII quotes and collapse whitespace. Search `±10` lines around the reported `line` first, then fall back to full-file search, rewriting `line` to the exact verified disk line. For `interfaces` findings or any finding supplying `cross_file` / `cross_file_quote`, require two distinct valid files (`cross_file !== file` across all checklists) and verify BOTH quotes on disk. Drop any unverified candidate, never display it, record `quote_dropped` in JSON, and print `<N> findings dropped (unverified quote)` whenever `quote_dropped > 0`.
-3. **Single-finding-per-defect Finder rule & fresh second-eyes verifier:** The Finder prompt instructs the model to emit at most one finding per root defect using the single strongest checklist tag (`interfaces` > `abuse` > `trace` > `contract` > `design`). The fresh second-eyes verifier is skipped in `single` mode and invoked in `single-verify` and `adaptive` modes when `quote_verified >= verifyMin` (default `2`, or `parsePositiveInt(env.PDD_AI_LINT_VERIFY_MIN, 2)`). It tries to disprove weak, stylistic, duplicate, or out-of-scope warnings (dropping `abuse` findings lacking a concrete `test_idea`), while explicitly keeping `trace` findings when a concrete prompt rule, Story acceptance criterion, or `product/map.md` rule genuinely lacks a covering test/scenario step or contradicts its paired Story/test.
-4. **Ranking, 7-cap, and funnel metrics:** Deduplicate, sort by severity (`high` > `medium` > `low`) then checklist priority (`abuse`, `contract`, `interfaces`, `trace`, `design`) then original order, and cap at `7` findings (`cap7_dropped`). Always emit exact funnel counts in `--json` (`schema_version: "pdd.ai-lint.v2"`): `raw_candidates`, `quote_verified`, `quote_dropped`, `verifier_ran`, `verifier_kept`, `verifier_dropped`, `cap7_dropped`, `final_count`.
-5. **SHA-256 input-hash cache:** Hash mode, provider, model, `verifyMin`, `review.scope`, active checklist contents, target contents and `isNew` flags, every file in `manifest.all_linked`, and `graph_facts` into `.pdd/cache/lint/<sha256>.json` using atomic writes and symlink checks, seeding `.pdd/.gitignore` (`*\n`, `flag: "wx"`, symlink-checked) before writing cache files so clean Git working trees stay clean. Bypass read/write when `PDD_AI_LINT_NO_CACHE=1`. Never cache incomplete, failed, or unverified-when-verifier-required runs.
-6. **Fail-visible incomplete runs:** If Pass 1 or Pass 2 fails, times out, or returns unparseable JSON, set `ai_status: "incomplete"` or `"unavailable"`, emit a clear `AI lint incomplete/unavailable (<provider>): <reason>` warning, never print a green `0 advisory findings` summary, and do not cache the run.
+1. **Step 4 (`verifyQuoteOnDisk` & `verifyCandidateFindings`):**
+   - Normalize quotes and disk lines with `.normalize('NFC')`, smart-quote folding, zero-width stripping, and whitespace collapsing.
+   - Strip accidental copied `^\d+:\s` line-number prefixes when retrying a quote match.
+   - Require `normQuote.length >= 8` for substring matching; quotes shorter than `8` characters must match a full normalized line (`normLine === normQuote`).
+   - Support ellipsis splits (`…` or `...`): when split parts each have `>= 12` characters and appear in order within the search window/file, accept the match.
+   - Enforce `interfaces` / cross-file distinct-file dual-quote verification (`cross_file !== file`) AND enforce `abuse` `test_idea` deterministically in Step 4 (drop any `abuse` finding lacking a non-empty `test_idea` before Step 5).
+2. **Step 5 (Adaptive Second-Eyes Gate, slim verifier prompt, 5-min budget):**
+   - Default to the **Adaptive Gate** (`shouldRunSecondEyesVerifier`):
+     - `0` verified findings -> skip Pass 2.
+     - `>= 2` verified findings -> run Pass 2.
+     - `1` verified finding -> skip Pass 2 ONLY if `severity === 'high'` AND `checklist !== 'design'`; run Pass 2 for any single `medium`, `low`, or `design` finding.
+     - Honor explicit numeric `PDD_AI_LINT_VERIFY_MIN=N` override when set (`verified.length >= N`).
+   - Slim Pass-2 prompt (`buildVerifierPrompt`): include the verified candidate findings and the target + linked file path list only — do NOT dump full target file contents into Pass 2 (the verifier reads files on disk via `Read`, `Glob`, `Grep`).
+   - Default total timeout is `5` minutes (`300_000` ms) with `40%` reserved for Pass 2 (Pass 1 receives `60%` of the budget so Pass 2 is not starved).
+3. **Step 6 (Severity-tiered cap & external cache outside user repos):**
+   - Keep default terminal cap `7` (`MAX_AI_LINT_FINDINGS = 7`, overridable via `PDD_AI_LINT_MAX_FINDINGS`), **never hiding `high` findings**: terminal output displays all `high` findings (up to `15`), filling remaining slots up to `7` with `medium`/`low`. `--json` includes ALL verified findings (`findings`), recording `cap7_dropped` for terminal truncation metadata.
+   - **Cache strictly outside user repositories** (ZERO writes inside user repos; delete `seedPddGitignore`):
+     - Directory precedence (`resolveAiLintCacheDir(env)`): `env.PDD_CACHE_DIR/lint` > `env.XDG_CACHE_HOME/pdd/lint` > explicit `env.PDD_STATE_DIR/cache/lint` > `~/.cache/pdd/lint`.
+     - Create directories with mode `0700` and cache files with mode `0600` (atomic temp+rename). On write, prune entries older than `30` days and keep at most `500` newest files.
+     - Hash the rendered Pass-1 prompt text alongside provider, mode, model, verify gate config, and linked-file hashes inside `computeAiLintCacheKey` so PDD prompt/instruction upgrades automatically invalidate stale caches.
 
 ### Hidden host-plumbing modes
 
-- `--ai-emit-pack`: Emit `pdd.ai-lint-pack.v1` JSON (metadata, cache status, manifest, graph facts, prompt, JSON schema) with `0` AI calls.
-- `--ai-emit-verify PATH`: Read raw Pass 1 JSON from `PATH` (or `-` for stdin), run deterministic quote verification, and emit `pdd.ai-lint-verify-pack.v1` JSON (`needs_verify`, `candidates`, `quote_dropped`, `funnel`, `verify_prompt`, `json_schema`).
-- `--ai-apply PATH`: Read raw Pass 1 JSON or `{candidates, verifier}` / `{verify_pack, verifier}` bundle from `PATH` (or `-` for stdin), reject stale `verify_pack.cache_key !== cacheKey` with exit `2`, preserve existing candidate IDs when re-verifying quotes so verdicts never shift across findings, mark malformed explicitly supplied verifier payloads `ai_status: "incomplete"` without caching, skip cache writes when second-eyes verification is required (`mode !== "single"` and `quote_verified >= verifyMin`) but omitted, apply verifier decisions and 7-cap, merge offline Tier-0 errors, and render standard text or `pdd.ai-lint.v2` JSON output.
+- `--ai-emit-pack`, `--ai-emit-verify PATH`, and `--ai-apply PATH` remain supported for `/pdd` native subagents, sharing the same Step 4/5/6 verification, adaptive gate, tiered cap, and external cache.
 
 ## Dependencies
 
-- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `lintRepoProject`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`, `resolveDefaultBaseRef`.
-- [Story quality lint](story-lint.prompt.md): `isLintableStoryPath`.
+- [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): `runOfflineLintCore`, `resolveLintScope`, `extractDependencyLinkTargets`, `isNativeOnlyPrompt`, `countFileLines`, `scanMarkdownLinesAndFences`, `compileGlobMatcher`, `scenarioPromptRefs`, `isContractDocPath`, `isCustomRuleTestFile`.
+- [Story structural lint](story-lint.prompt.md): `isLintableStoryPath`.
 - [Agent adapters](agent-adapters.prompt.md): `runStepAgentProcess`.
+- [Agent config](agent-config.prompt.md): `loadAgentDefinitions`.
 - [Secret redaction](secret-redaction.prompt.md): `knownSecretValues`, `redactSecrets`.

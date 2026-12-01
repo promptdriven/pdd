@@ -27,7 +27,12 @@ const DIRECT_TRAILING_OPTIONS = new Set([
 const DIRECT_SESSION_CONTROL_OPTIONS = ['--stop', '--save-last', '--product'];
 const matches = (route, words) => route.prefix.every((token, index) => words[index] === token);
 const findRoute = words => explicitRoutes.find(route => matches(route, words));
-const help = (prefix, all = false) => Object.freeze({ commandId: 'help', local: 'help', helpPrefix: Object.freeze([...prefix]), ...(all ? { all: true } : {}) });
+const help = (prefix, showAll = false) => Object.freeze({
+  commandId: 'help',
+  local: 'help',
+  helpPrefix: Object.freeze([...prefix]),
+  ...(showAll ? { all: true, showAll: true } : {}),
+});
 // A help topic (`help prompting`) is exactly two words; any word after the topic, also a help flag, refuses.
 const TOPICS = PUBLIC_COMMAND_ROUTES.find(route => route.id === 'help')?.topics ?? [];
 const topicHelp = words => words.length === 1 ? Object.freeze({ ...help([]), topic: words[0] }) : fail();
@@ -42,12 +47,12 @@ function refuseRemoved(input) {
   const retired = REMOVED_COMMANDS.find(item => item.words.every((word, index) => input[at + index] === word));
   if (retired) throw new CommandInputError(retired.message);
 }
-function helpFor(words, all = false) {
-  if (!words.length) return help([], all);
-  if (words.length === 1 && words[0] === '.') return help(['.'], all);
+function helpFor(words, { showAll = false } = {}) {
+  if (!words.length) return help([], showAll);
+  if (words.length === 1 && words[0] === '.') return help(['.'], showAll);
   const route = findRoute(words);
-  if (route && route.prefix.length === words.length) return help(words, all);
-  if (words.length === 1 && explicitRoutes.some(route => route.prefix[0] === words[0])) return help(words, all);
+  if (route && route.prefix.length === words.length) return help(words, showAll);
+  if (words.length === 1 && explicitRoutes.some(route => route.prefix[0] === words[0])) return help(words, showAll);
   fail();
 }
 const UUID_OPTION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -241,7 +246,7 @@ function parseDirectLeadingOptions(argv, { resolveTarget } = {}) {
   return parseDirectTail(argv.slice(index), prefixOptions, { maxOperands: 1 });
 }
 
-function parseRoute(route, words, allowHelp = false) {
+function parseRoute(route, words, allowHelp = false, { showAll = false } = {}) {
   if (route.passthrough) {
     const forwarded = words[0] === '--' ? words.slice(1) : words;
     return Object.freeze({ commandId: route.id, local: route.local,
@@ -267,7 +272,7 @@ function parseRoute(route, words, allowHelp = false) {
       || type.startsWith('choice:') && type.slice(7).split(',').includes(word);
     if (!valid) fail();
   }
-  if (helpRequested) return help(route.prefix);
+  if (helpRequested) return help(route.prefix, showAll);
   const implied = Object.fromEntries((route.implies ?? []).map(flag => [flag, true]));
   return Object.freeze({ commandId: route.id, local: route.local,
     operands: Object.freeze(operands), options: Object.freeze({ ...implied, ...options }) });
@@ -286,10 +291,14 @@ export function parseArgv(input, { resolveTarget } = {}) {
 }
 function parseWords(argv, { resolveTarget } = {}) {
   if (!argv.length || argv.length === 1 && HELP_WORDS.includes(argv[0])) return help([]);
+  if (argv.length === 2 && ((HELP_WORDS.includes(argv[0]) && argv[1] === '--all') || (argv[0] === '--all' && HELP_WORDS.includes(argv[1])))) {
+    return help([], true);
+  }
   if (argv[0] === 'help') {
     if (TOPICS.includes(argv[1])) return topicHelp(argv.slice(1));
-    if (argv.length >= 3 && argv.at(-1) === '--all') return helpFor(argv.slice(1, -1), true);
-    return helpFor(argv.slice(1));
+    const tail = argv.slice(1);
+    if (tail.at(-1) === '--all') return helpFor(tail.slice(0, -1), { showAll: true });
+    return helpFor(tail);
   }
   const matchedRoute = findRoute(argv);
   if (matchedRoute?.passthrough) {
@@ -301,14 +310,19 @@ function parseWords(argv, { resolveTarget } = {}) {
     return parseRoute(matchedRoute, argv.slice(matchedRoute.prefix.length), false);
   }
   if (matchedRoute || explicitRoutes.some(candidate => candidate.prefix[0] === argv[0])) {
-    const literalAfterDashDash = matchedRoute?.operands.at(-1)?.type === 'text' && argv.includes('--');
-    if (!literalAfterDashDash && argv.length >= 3
-      && ((HELP_WORDS.includes(argv.at(-2)) && argv.at(-1) === '--all') || (argv.at(-2) === '--all' && HELP_WORDS.includes(argv.at(-1))))) {
+    const hasLiteralSep = matchedRoute?.operands.at(-1)?.type === 'text' && argv.includes('--');
+    if (!hasLiteralSep && argv.length >= 2 && argv.at(-1) === '--all' && HELP_WORDS.includes(argv.at(-2))) {
       const words = argv.slice(0, -2), route = findRoute(words);
-      if (!route || route.prefix.length === words.length) return helpFor(words, true);
-      fail();
+      if (!route || route.prefix.length === words.length) return helpFor(words, { showAll: true });
+      return parseRoute(route, [...argv.slice(route.prefix.length, -2), argv.at(-2)], true, { showAll: true });
     }
-    if (!literalAfterDashDash && HELP_WORDS.includes(argv.at(-1))) {
+    if (!hasLiteralSep && HELP_WORDS.includes(argv.at(-1))) {
+      if (argv.length >= 2 && argv.at(-2) === '--all') {
+        const wordsWithoutAll = argv.slice(0, -2), routeWithoutAll = findRoute(wordsWithoutAll);
+        if (!routeWithoutAll || routeWithoutAll.prefix.length === wordsWithoutAll.length) {
+          return helpFor(wordsWithoutAll, { showAll: true });
+        }
+      }
       const words = argv.slice(0, -1), route = findRoute(words);
       if (!route || route.prefix.length === words.length) return helpFor(words);
       return parseRoute(route, argv.slice(route.prefix.length), true);

@@ -13,7 +13,6 @@ import {
   parseVerifyConfig,
 } from '../../src/core/verify-paths.mjs';
 import { resolveDefaultBaseRef } from '../../src/core/lint/diagnostics.mjs';
-import { loadBaseTrustedLintCommands } from '../../src/core/lint/project-config.mjs';
 import {
   EXIT_FAILED,
   EXIT_NOT_PROVED,
@@ -585,31 +584,27 @@ test('Astra R2 #1-#6 regressions: no HEAD default base, merge-base required on o
   assert.equal(isProductionSurfaceFile('README.md'), false);
   assert.equal(isProductionSurfaceFile('LICENSE'), false);
 
-  // R2 #1: Repo without main/master/origin/* -> resolveDefaultBaseRef returns null; prove returns Not proved; loadBaseTrustedLintCommands refuses working-tree commands!
+  // R2 #1: Repo without main/master/origin/* -> resolveDefaultBaseRef returns null; prove returns Not proved!
   const noMainRepo = mkdtempSync(join(tmpdir(), 'pdd-prove-nomain-'));
   t.after(() => rmSync(noMainRepo, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', '-b', 'custom-dev'], { cwd: noMainRepo });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: noMainRepo });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: noMainRepo });
-  writeFileSync(join(noMainRepo, 'pdd.json'), JSON.stringify({ lint: { commands: ['echo untrusted'] }, verify: { test: `${nodeBin} -e "process.exit(0)"` } }) + '\n');
+  writeFileSync(join(noMainRepo, 'pdd.json'), JSON.stringify({ verify: { test: `${nodeBin} -e "process.exit(0)"` } }) + '\n');
   commitAll(noMainRepo, 'only custom-dev');
   assert.equal(resolveDefaultBaseRef(noMainRepo), null);
   assert.equal((await runProve({ cwd: noMainRepo, json: true }, { stdout: makeSink(), stderr: makeSink() })).exitCode, EXIT_NOT_PROVED);
-  const untrustedNoBase = loadBaseTrustedLintCommands(noMainRepo);
-  assert.deepEqual(untrustedNoBase.commands, []);
-  assert.equal(untrustedNoBase.skippedUntrusted, true);
 
-  // R2 #1b: Unrelated orphan branch -> merge-base fails -> prove & loadBaseTrustedLintCommands both fail closed!
+  // R2 #1b: Unrelated orphan branch -> merge-base fails -> prove fails closed!
   const orphanRepo = initGitRepo(t, 'pdd-prove-orphan-');
   writeFileSync(join(orphanRepo, 'a.mjs'), 'export const a = 1;\n');
   commitAll(orphanRepo, 'main commit');
   execFileSync('git', ['checkout', '-q', '--orphan', 'unrelated-base'], { cwd: orphanRepo });
   execFileSync('git', ['rm', '-rf', '-q', '.'], { cwd: orphanRepo });
-  writeFileSync(join(orphanRepo, 'pdd.json'), JSON.stringify({ lint: { commands: ['echo unrelated'] } }) + '\n');
+  writeFileSync(join(orphanRepo, 'pdd.json'), JSON.stringify({}) + '\n');
   commitAll(orphanRepo, 'unrelated root');
   execFileSync('git', ['checkout', '-q', 'main'], { cwd: orphanRepo });
   assert.equal((await runProve({ cwd: orphanRepo, base: 'unrelated-base', json: true }, { stdout: makeSink(), stderr: makeSink() })).exitCode, EXIT_NOT_PROVED);
-  assert.deepEqual(loadBaseTrustedLintCommands(orphanRepo, { baseRef: 'unrelated-base' }).commands, []);
 
   // R2 #3: Renamed test file uses --no-renames (old path deleted from baseWorktree!) + executable script preserves +x mode bits + R2 #5 extra env scrubs!
   const renameRepo = initGitRepo(t, 'pdd-prove-rename-exec-');

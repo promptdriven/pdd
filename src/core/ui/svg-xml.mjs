@@ -10,14 +10,26 @@ const MAX_VIEWBOX_ASPECT_RATIO = 50;
 const MAX_VIEWBOX_COORD = 1_000_000;
 const MIN_VIEWBOX_DIM = 1e-3;
 const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const INERT_SVG_DOCTYPE_RE = /^<!DOCTYPE\s+svg(?:\s+(?:PUBLIC\s+(?:"[^"[\]]*"|'[^'[\]]*')\s+(?:"[^"[\]]*"|'[^'[\]]*')|SYSTEM\s+(?:"[^"[\]]*"|'[^'[\]]*')))?\s*>$/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_URL_REF_RE = /url\(\s*(['"]?)(?:#[^)'"\s]+|data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+)\1\s*\)/gi;
+
+function svgError(message, code, part = 'drawing') {
+  const err = new Error(message);
+  err.code = code;
+  err.part = part;
+  return err;
+}
 
 export function decodeXml(text) {
-  if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/i.test(text)) throw Error('invalid XML entity');
+  if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/i.test(text)) throw svgError('invalid XML entity', 'svg-invalid-xml');
   return text.replace(/&([^;\s]+);/g, (_, value) => {
     const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
     if (value in named) return named[value];
     const number = /^#x[\da-f]+$/i.test(value) ? parseInt(value.slice(2), 16) : /^#\d+$/.test(value) ? Number(value.slice(1)) : NaN;
-    if (!Number.isInteger(number) || number <= 0 || number > 0x10ffff || (number >= 0xd800 && number <= 0xdfff)) throw Error('invalid XML entity');
+    if (!Number.isInteger(number) || number <= 0 || number > 0x10ffff || (number >= 0xd800 && number <= 0xdfff)) {
+      throw svgError('invalid XML entity', 'svg-invalid-xml');
+    }
     return String.fromCodePoint(number);
   });
 }
@@ -26,13 +38,13 @@ function hasExactCaseSegment(dirPath, segment, dirCache) {
   let entries = dirCache?.get(dirPath);
   if (!entries) {
     try {
-      entries = new Set(readdirSync(dirPath));
+      entries = new Set(readdirSync(dirPath).map(name => name.normalize('NFC')));
     } catch {
       return false;
     }
     if (dirCache) dirCache.set(dirPath, entries);
   }
-  return entries.has(segment);
+  return entries.has(segment.normalize('NFC'));
 }
 
 export function safeRead(root, path, policy = null, dirCache = null) {
@@ -67,7 +79,7 @@ export function markupTokens(source) {
   const tokens = source.match(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?\]\]>|<[^>]*>|[^<]+|</g) || [];
   for (const token of tokens) {
     if (token.startsWith('<!--') && (!token.endsWith('-->') || token.slice(4, -3).includes('--') || token.slice(4, -3).endsWith('-'))) {
-      throw Error('malformed or nested markup comment');
+      throw svgError('malformed or nested markup comment', 'svg-invalid-xml');
     }
   }
   return tokens;
@@ -110,13 +122,17 @@ export function validateSvgViewBox(rawViewBox) {
   return null;
 }
 
-// An inert XML validator: no document type, entity expansion, execution or external resource loading.
+// Inert XML validator: allows entity-free <!DOCTYPE svg> and safe data:image/*;base64, URIs;
+// forbids DTD entities, scripts, event handlers, active elements, and external resource loading.
 export function validateSvgXml(source) {
   const tokens = markupTokens(source);
   const active = tokens.filter(token => !token.startsWith('<!--') && !token.startsWith('<![CDATA[')).join('\n');
+  if (/<!ENTITY\b/i.test(active)) {
+    throw svgError('unsafe SVG entity declaration', 'svg-unsafe-content');
+  }
   for (const match of active.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
-    if (/@import|url\s*\(/i.test(match[1].replace(/url\(\s*(['"]?)#[^)'"\s]+\1\s*\)/gi, ''))) {
-      throw Error('external SVG stylesheet resources are not allowed');
+    if (/@import|url\s*\(/i.test(match[1].replace(SAFE_URL_REF_RE, ''))) {
+      throw svgError('external SVG stylesheet resources are not allowed', 'svg-unsafe-content');
     }
   }
   const stack = [];
@@ -125,52 +141,56 @@ export function validateSvgXml(source) {
   for (const token of tokens) {
     if (token.startsWith('<!--')) continue;
     if (token.startsWith('<?')) {
-      if (!/^<\?xml\s[\s\S]*\?>$/.test(token)) throw Error('unsafe SVG processing instruction');
+      if (!/^<\?xml\s[\s\S]*\?>$/.test(token)) throw svgError('unsafe SVG processing instruction', 'svg-unsafe-content');
+      continue;
+    }
+    if (/^<!DOCTYPE\b/i.test(token)) {
+      if (stack.length || roots > 0 || !INERT_SVG_DOCTYPE_RE.test(token)) {
+        throw svgError('unsafe SVG DOCTYPE declaration', 'svg-unsafe-content');
+      }
       continue;
     }
     if (token.startsWith('</')) {
       const close = /^<\/([\w:-]+)\s*>$/.exec(token);
-      if (!close || stack.pop()?.tag !== close[1]) throw Error('malformed XML closing tag');
+      if (!close || stack.pop()?.tag !== close[1]) throw svgError('malformed XML closing tag', 'svg-invalid-xml');
     } else if (token.startsWith('<') && !token.startsWith('<![CDATA[')) {
       const match = /^<([\w:-]+)((?:\s+[\s\S]*?)?)\s*(\/?)>$/.exec(token);
-      if (!match) throw Error('malformed XML element');
+      if (!match) throw svgError('malformed XML element', 'svg-invalid-xml');
       const [, tag, raw, self] = match;
       const attrs = {};
       if (['script', 'foreignobject', 'iframe', 'object', 'embed'].includes(tag.split(':').at(-1).toLowerCase())) {
-        throw Error('unsafe SVG content');
+        throw svgError('unsafe SVG content', 'svg-unsafe-content');
       }
       let remainder = raw.trim();
       while (remainder) {
         const attr = /^([\w:-]+)\s*=\s*("[^"]*"|'[^']*')\s*/.exec(remainder);
-        if (!attr || attr[1] in attrs) throw Error('malformed XML attributes');
+        if (!attr || attr[1] in attrs) throw svgError('malformed XML attributes', 'svg-invalid-xml');
         attrs[attr[1]] = decodeXml(attr[2].slice(1, -1));
         remainder = remainder.slice(attr[0].length);
       }
-      if (Object.keys(attrs).some(name => /^on/i.test(name))) throw Error('unsafe SVG content');
+      if (Object.keys(attrs).some(name => /^on/i.test(name))) throw svgError('unsafe SVG content', 'svg-unsafe-content');
       if (!stack.length) {
-        if (tag !== 'svg' || roots++) throw Error('expected one SVG root');
+        if (tag !== 'svg' || roots++) throw svgError('expected one SVG root', 'svg-invalid-xml');
         if (Object.hasOwn(attrs, 'viewBox')) rootViewBox = attrs.viewBox;
       }
-      const resourceValues = Object.values(attrs).join(' ').replace(/url\(\s*(['"]?)#[^)'"\s]+\1\s*\)/gi, '');
+      const resourceValues = Object.values(attrs).join(' ').replace(SAFE_URL_REF_RE, '');
       if (
-        Object.entries(attrs).some(([name, value]) => /^(?:href|xlink:href|src)$/i.test(name) && !value.startsWith('#'))
+        Object.entries(attrs).some(([name, value]) => /^(?:href|xlink:href|src)$/i.test(name) && !value.startsWith('#') && !SAFE_DATA_IMAGE_RE.test(value.trim()))
         || /(?:@import|url\s*\()/i.test(resourceValues)
       ) {
-        throw Error('external SVG resources are not allowed');
+        throw svgError('external SVG resources are not allowed', 'svg-unsafe-content');
       }
       if (!self) stack.push({ tag });
     } else {
       const text = token.startsWith('<![CDATA[') ? token.slice(9, -3) : decodeXml(token);
-      if (!stack.length && text.trim()) throw Error('text outside SVG root');
+      if (!stack.length && text.trim()) throw svgError('text outside SVG root', 'svg-invalid-xml');
     }
   }
-  if (stack.length || roots !== 1 || tokens.join('') !== source) throw Error('malformed SVG');
+  if (stack.length || roots !== 1 || tokens.join('') !== source) throw svgError('malformed SVG', 'svg-invalid-xml');
   if (rootViewBox !== undefined) {
     const vbErr = validateSvgViewBox(rootViewBox);
     if (vbErr) {
-      const err = Error(vbErr);
-      err.part = 'viewBox';
-      throw err;
+      throw svgError(vbErr, 'svg-invalid-viewbox', 'viewBox');
     }
   }
   return { ok: true, viewBox: rootViewBox ?? null };

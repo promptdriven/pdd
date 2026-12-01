@@ -235,7 +235,7 @@ test('3751 CLI: rejects --model without --ai on pdd lint and rejects unknown --m
   for (const argv of [
     ['lint', '--model', 'gpt-5'],
     ['lint', '--local', '--model', 'gpt-5'],
-    ['lint', '--codex', '--model', 'gpt-5'],
+    ['lint', '--remote', '--model', 'gpt-5'],
   ]) {
     const out = capture(), err = capture();
     const code = await runPdd(argv, { stdout: out, stderr: err });
