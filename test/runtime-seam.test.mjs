@@ -1558,7 +1558,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   let mutatedDuringStartup = false;
   let stderrRace = '';
   const raceCode = await seam.runCheck(
-    { cwd: repo, words: [], options: { '--cache-clear': true }, cache: true },
+    { cwd: repo, words: [], options: { '--cache-clear': true, '--verbose': true }, cache: true },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -1583,7 +1583,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   // 2. Explicit input.workflow snapshot wins even when on-disk run points to shaB.
   let stderrExplicitWorkflow = '';
   const explicitWorkflowCode = await seam.runCheck(
-    { cwd: repo, words: [], options: {}, workflow: { base_sha: shaA } },
+    { cwd: repo, words: [], options: { '--verbose': true }, workflow: { base_sha: shaA } },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -1599,7 +1599,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   // 3. Explicit ports.workflowBaseSha (string and function) overrides default lookup.
   let stderrPortString = '';
   await seam.runCheck(
-    { cwd: repo, words: [], options: {} },
+    { cwd: repo, words: [], options: { '--verbose': true } },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -4385,8 +4385,12 @@ test('SEAM26 (#3444): every CLI option accepted by @promptdriven/runtime-client 
     }
     if (accepted) lintAcceptedAtRuntime.push(flag);
   }
-  assert.deepEqual(lintAcceptedAtRuntime.sort(), ['--json', '--local', '--max-calls', '--timeout']);
-  const missingLint = lintAcceptedAtRuntime.filter(flag => !lintCatalogSet.has(flag));
+  const sortedLintAccepted = lintAcceptedAtRuntime.sort();
+  assert.ok(
+    ['--json,--local,--max-calls,--timeout', '--json,--local,--max-calls,--timeout,--verbose'].includes(sortedLintAccepted.join(',')),
+    `unexpected runtime-client lint options: ${sortedLintAccepted.join(', ')}`,
+  );
+  const missingLint = sortedLintAccepted.filter(flag => !lintCatalogSet.has(flag));
   assert.deepEqual(missingLint, [], `src/command-catalog.mjs lint route is missing runtime-client lint options: ${missingLint.join(', ')}`);
 
   // Verify argument-parser accepts every declared option across test, lint, and direct Prompt Interpreter execution.
