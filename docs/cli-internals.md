@@ -46,7 +46,7 @@ Setup also reports PATH conflicts, competing `pdd` installs across version manag
 
 Each copy that pdd writes carries a marker file, `.pdd-skill.json`. `pdd setup` upgrades any PDD-managed user copy (`.pdd-skill.json`-marked or `SKILL.md` with `pdd-skills:` frontmatter) when its version is older, when the same version has different files, or when its marker is invalid, and keeps a copy with a newer version. It removes PDD-managed user copies of retired skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) and unlinks retired symlinks that are dangling or target another PDD-managed agent skill folder, including when Claude Code has the PDD plugin installed. It never touches unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, or symlinks pointing into a local git checkout.
 
-`npx skills add promptdriven/pdd --skill pdd` installs the skill directly. `npx skills list` shows what you have. The `pdd-skills:` line at the top of `SKILL.md` shows the version of that skill, for example `pdd-skills: 0.1.56`.
+`npx skills add promptdriven/pdd --skill pdd` installs the skill directly. `npx skills list` shows what you have. The `pdd-skills:` line at the top of `SKILL.md` shows the version of that skill, for example `pdd-skills: 0.1.57`.
 
 Do not edit the installed skill folders: an update replaces your edits. The skill works in any Codex, Claude Code, Gemini CLI, or Antigravity chat.
 
