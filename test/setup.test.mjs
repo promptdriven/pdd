@@ -47,14 +47,16 @@ test('SETUP1: pdd init creates AGENTS.md with the 4-line PDD block, detects stac
   assert.equal(statSync(join(project, 'AGENTS.md')).mtimeMs, before);
 });
 
-test('SETUP2: pdd init prefers CLAUDE.md over AGENTS.md, replaces an old block in place, preserves CRLF, and keeps user text', t => {
+test('SETUP2: pdd init updates both AGENTS.md and CLAUDE.md when CLAUDE.md exists, replaces an old block in place, preserves CRLF, and keeps user text', t => {
   const { project, run } = fixture(t);
   writeFileSync(join(project, 'AGENTS.md'), '# Agents\n');
   writeFileSync(join(project, 'CLAUDE.md'), `# Team rules\r\n\r\nUse tabs.\r\n\r\n${START}\r\nold PDD text\r\n${END}\r\n\r\n## More\r\nKeep me.\r\n`);
   const result = run('init');
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /CLAUDE\.md/);
-  assert.equal(readFileSync(join(project, 'AGENTS.md'), 'utf8'), '# Agents\n');
+  assert.match(result.stdout, /AGENTS\.md, CLAUDE\.md/);
+  assert.equal(result.stdout.includes(project), false, 'init prints relative filenames, not full temp paths');
+  assert.match(result.stdout, /not a Git repository/i);
+  assert.equal(readFileSync(join(project, 'AGENTS.md'), 'utf8'), `# Agents\n\n${PDD_BLOCK}\n`);
   const crlfBlock = PDD_BLOCK.replaceAll('\n', '\r\n');
   assert.equal(readFileSync(join(project, 'CLAUDE.md'), 'utf8'), `# Team rules\r\n\r\nUse tabs.\r\n\r\n${crlfBlock}\r\n\r\n## More\r\nKeep me.\r\n`);
   // Second CRLF run must be a no-op (never duplicate block).

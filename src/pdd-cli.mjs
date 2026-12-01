@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CommandInputError, parseArgv } from './argument-parser.mjs';
 import { NAMES, PUBLIC_COMMAND_MANIFEST, PUBLIC_COMMAND_ROUTES, PUBLIC_HELP_TEXT } from './command-catalog.mjs';
+import { shortenHomePath } from './shared/cli-format.mjs';
 import { gitContext as defaultGitContext, gitFiles } from './shared/git-context.mjs';
 import { PACKAGE_ROOT } from './shared/package-root.mjs';
 import { causeText } from './shared/safe-read.mjs';
@@ -42,17 +43,17 @@ function hasGhHostsConfig(env) {
 }
 
 function checkPddAccountNonBlocking(env) {
-  if (!hasExecutableOnPath('gh', env)) return { checked: false, connected: false };
   if ((env?.GH_TOKEN && env.GH_TOKEN.trim()) || (env?.GITHUB_TOKEN && env.GITHUB_TOKEN.trim())) {
-    return { checked: true, connected: true };
+    return { installed: true, checked: true, connected: true };
   }
+  if (!hasExecutableOnPath('gh', env)) return { installed: false, checked: false, connected: false };
   // Avoid spawning `gh` when unconfigured, because `gh` creates `$HOME/.local/state/gh` on startup.
-  if (!hasGhHostsConfig(env)) return { checked: false, connected: false };
+  if (!hasGhHostsConfig(env)) return { installed: true, checked: false, connected: false };
   try {
     const res = spawnSync('gh', ['auth', 'token'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500 });
-    return { checked: true, connected: !res.error && res.status === 0 && Boolean(res.stdout?.trim()) };
+    return { installed: true, checked: true, connected: !res.error && res.status === 0 && Boolean(res.stdout?.trim()) };
   } catch {
-    return { checked: true, connected: false };
+    return { installed: true, checked: true, connected: false };
   }
 }
 const defaultReadPackageVersion = ({ packageRoot }) => {
@@ -124,17 +125,7 @@ const formatRetiredNames = folders => {
   if (names.length <= 3) return names.join(', ');
   return `${names.slice(0, 2).join(', ')}, +${names.length - 2} more (${names.length} total)`;
 };
-const displayPath = (filePath, home) => {
-  if (!home || !filePath) return filePath;
-  const normHome = resolve(home).replace(/[\\/]+$/, '');
-  if (!normHome) return filePath;
-  const normFile = resolve(filePath);
-  if (normFile === normHome) return '~';
-  if (normFile.startsWith(`${normHome}/`) || normFile.startsWith(`${normHome}\\`)) {
-    return `~${normFile.slice(normHome.length)}`;
-  }
-  return filePath;
-};
+const displayPath = (filePath, home) => shortenHomePath(filePath, home);
 const canonicalFolder = folder => { try { return realpathSync(folder); } catch { return folder; } };
 const isProjectFolder = (folder, scope, cwd, home) => {
   if (scope === 'project') return true;
@@ -226,8 +217,11 @@ function wrapHelpDescription(text, width = 76, indent = '    ') {
   }
   return out;
 }
-export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT) {
+export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT, { all = false } = {}) {
   if (prefix.length > 0) {
+    const focusedKey = prefix.join(' ');
+    const focusedTemplate = !all ? PUBLIC_HELP_TEXT.focusedCommandHelp?.[focusedKey] : null;
+    if (typeof focusedTemplate === 'string') return focusedTemplate;
     const rows = prefix.length === 1 && prefix[0] === '.'
       ? (PUBLIC_COMMAND_ROUTES.find(route => route.id === 'try')?.forms ?? [])
       : PUBLIC_COMMAND_MANIFEST.filter(({ form }) =>
@@ -256,10 +250,10 @@ const LINT_FORBIDDEN_TEST_FLAGS = [
   '--target', '--ports', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
-  '--lint', '--codex', '--local', '--remote', '--target', '--ports',
+  '--target', '--ports',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
-  '--screen', '--drawing', '--look', '--emit-v1', '--write', '--bind-criteria',
-  '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request', '--blind-build', '--builds', '--agent', '--resume',
+  '--screen', '--drawing', '--look',
+  '--affected', '--journeys', '--lf', '--cache-clear', '--request', '--blind-build', '--builds', '--agent', '--resume',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
   '--product', '--parts', '--journey', '--stop', '--save-last', '--no-wait', '--agent',
@@ -487,6 +481,38 @@ function resolveLocalDirectTarget(word, cwd) {
   return null;
 }
 
+async function acquireBlindBuildAgentSeat({ agent, cwd, env }) {
+  const provider = agent?.kind;
+  if (provider !== 'codex' && provider !== 'claude') return null;
+  try {
+    const pool = await import('./login-pool.mjs');
+    if (!pool.isCloudAccountsActive({ env, provider })) return null;
+    const reply = await pool.leaseCloudAccount(
+      { provider, holderId: `blind-build-${process.pid}`, updateState: false },
+      { cwd, env },
+    );
+    if (!reply?.account || !reply?.lease) return null;
+    if (pool.isCreditOrResetAccount?.(reply.account) || pool.isReauthRequiredAccount?.(reply.account)) {
+      if (reply.lease.lease_id) {
+        try { await pool.releaseCloudLease(reply.lease.lease_id, { cwd, env }); } catch {}
+      }
+      return null;
+    }
+    const step = pool.prepareCloudStepExecution({ account: reply.account, lease: reply.lease }, env);
+    return {
+      env: step?.env ?? {},
+      async release() {
+        try { step?.cleanup?.(); } catch {}
+        if (reply.lease?.lease_id) {
+          try { await pool.releaseCloudLease(reply.lease.lease_id, { cwd, env }); } catch {}
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function runPdd(argv, { stdout = process.stdout, stderr = process.stderr,
   cwd = process.cwd(), packageRoot = PACKAGE_ROOT, env = process.env,
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, product, productPorts, gitContext,
@@ -499,7 +525,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     line(stderr, error instanceof CommandInputError ? error.message : 'The command could not be parsed. Run pdd --help.');
     return 2;
   }
-  if ((plan.local === 'version') || (plan.local === 'setup' && plan.options['--upgrade'] !== true)) {
+  if (plan.local === 'version') {
     try {
       const diagFn = pathDiagnostic ?? (await import('./path-diagnostic.mjs')).pathDiagnostic;
       for (const message of diagFn({ packageRoot, cwd, env, mode: plan.local })) line(stderr, message);
@@ -548,17 +574,28 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return result.exitCode;
       } catch (error) { line(stderr, `The accounts command failed.${reason(error)}`); return 1; }
     }
-    case 'help': line(stdout, plan.topic ? renderTopic(plan.topic, packageRoot) : renderHelp(plan.helpPrefix, packageRoot));return 0;
+    case 'help': line(stdout, plan.topic ? renderTopic(plan.topic, packageRoot) : renderHelp(plan.helpPrefix, packageRoot, { all: plan.all === true }));return 0;
     case 'version': case 'version-detailed': {
       let metadata;
       try { metadata = await readPackageVersion({ packageRoot });
         if (!metadata?.ok || typeof metadata.version !== 'string' || !metadata.version) throw Error('version');
       } catch { line(stderr, 'This PDD package has no readable version metadata.');return 1; }
       if (plan.local === 'version-detailed') {
+        const verbose = plan.options['--verbose'] === true;
+        const json = plan.options['--json'] === true;
         let result;
         try { const module = interpreterVersion ?? await import('./interpreter-version.mjs');
-          result = await module.runDetailedVersion({ version: metadata.version, env }, interpreterVersionPorts);
-        } catch { result = { exit_code: 0, stdout: `PDD CLI: ${metadata.version}\nPDD interpreter: unknown\n`, stderr: '' }; }
+          result = await module.runDetailedVersion({
+            version: metadata.version,
+            env,
+            ...(verbose ? { verbose: true } : {}),
+            ...(json ? { json: true } : {}),
+          }, interpreterVersionPorts);
+        } catch {
+          result = json
+            ? { exit_code: 0, stdout: `${JSON.stringify({ cli_version: metadata.version, interpreter_sha: null }, null, 2)}\n`, stderr: '' }
+            : { exit_code: 0, stdout: `PDD CLI: ${metadata.version}\nPDD interpreter: unknown\n`, stderr: '' };
+        }
         stdout.write(result.stdout); stderr.write(result.stderr); return result.exit_code;
       }
       line(stdout, metadata.version);
@@ -610,7 +647,8 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       if (!upgrade) {
         const account = checkPddAccountNonBlocking(env);
         if (account.connected) line(stdout, 'GitHub CLI (gh) sign-in detected (for promptdriven.ai).');
-        else line(stdout, 'GitHub CLI (gh) is not signed in — run `gh auth login` or visit https://promptdriven.ai/login (continuing setup).');
+        else if (!account.installed) line(stdout, 'GitHub CLI (gh) is not installed — install it from https://cli.github.com and run `gh auth login` (needed for live previews; continuing setup).');
+        else line(stdout, 'GitHub CLI (gh) is not signed in — run `gh auth login` (needed for live previews; continuing setup).');
       }
       const setupHome = env.HOME || homedir();
       const reportedStaleRoots = new Set();
@@ -631,7 +669,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           if (result.removed?.length) line(stdout, `Removed retired PDD skills from ${showPath(result.root)}: ${formatRetiredNames(result.removed)}`);
           if (result.pluginManaged) {
             if (!upgrade) line(stdout, `PDD skills for ${result.agent} are managed by an installed plugin (${showPath(result.found)}). Skipping duplicate copy.`);
-            if (result.error) { line(stderr, `pdd setup: the PDD skills could not be cleaned in ${result.root} (${result.error.code ?? result.error.message}).`); code = 1; }
+            if (result.error) { line(stderr, `pdd setup: the PDD skills could not be cleaned in ${showPath(result.root)} (${result.error.code ?? result.error.message}).`); code = 1; }
             continue;
           }
           if (result.updated.length) line(stdout, `Updated ${skillCount(result.updated)} in ${showPath(result.root)}: ${skillNames(result.updated)}`);
@@ -641,7 +679,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
             line(stdout, staleLine(result, version, cwd, setupHome));
           } else if (result.found && !upgrade) line(stdout, `PDD skills found in ${showPath(result.found)}`);
           else if (result.installed.length) line(stdout, `Installed ${skillCount(result.installed)} to ${showPath(result.root)}: ${skillNames(result.installed)}`);
-          if (result.error) { line(stderr, `pdd setup: the PDD skills could not be installed in ${result.root} (${result.error.code ?? result.error.message}).`); code = 1; }
+          if (result.error) { line(stderr, `pdd setup: the PDD skills could not be installed in ${showPath(result.root)} (${result.error.code ?? result.error.message}).`); code = 1; }
         }
         if (upgrade && !setupSkills && plan.options['--skills-dir'] === undefined) {
           const findFn = findSkills ?? skillsMod?.findSkills;
@@ -670,13 +708,23 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         const action = setupAgentMcp ?? (await import('./agent-mcp-setup.mjs')).setupAgentMcp;
         if (await action({ env, packageRoot }, { stdin, stdout, stderr, confirm: interactive ? confirm : undefined, interactive, yes, upgradeOnly: upgrade })) code = 1;
       } catch (error) { line(stderr, `pdd setup: MCP registration failed.${reason(error)}`); code = 1; }
-      if (!upgrade && (!pathDiagnostic || hostInstallWarnings)) {
+      if (!upgrade) {
         try {
-          const warnFn = hostInstallWarnings ?? (await import('./path-diagnostic.mjs')).formatHostInstallWarnings;
-          for (const warning of warnFn({ packageRoot, cwd, env })) line(stderr, warning);
+          if (pathDiagnostic && !hostInstallWarnings) {
+            for (const message of pathDiagnostic({ packageRoot, cwd, env, mode: 'setup' })) line(stderr, message);
+          } else {
+            const diagMod = (hostInstallWarnings && pathDiagnostic) ? null : await import('./path-diagnostic.mjs');
+            const warnFn = hostInstallWarnings ?? diagMod.formatHostInstallWarnings;
+            const hostWarnings = warnFn({ packageRoot, cwd, env, home: setupHome }) ?? [];
+            for (const warning of hostWarnings) line(stderr, warning);
+            if (hostWarnings.length === 0) {
+              const diagFn = pathDiagnostic ?? diagMod.pathDiagnostic;
+              for (const message of diagFn({ packageRoot, cwd, env, mode: 'setup' })) line(stderr, message);
+            }
+          }
         } catch { /* Advisory install warning never fails setup. */ }
       }
-      if (code === 0 && !upgrade) line(stdout, 'Done! Use /pdd in Claude Code or $pdd in Codex. Run `pdd init` inside a repo to add the 4-line PDD block.');
+      if (code === 0 && !upgrade) line(stdout, 'Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex).');
       return code;
     }
     case 'doctor': {
@@ -688,19 +736,35 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     }
     case 'init': {
       try {
+        const formatRel = (filePath, baseDir) => {
+          const rel = relative(baseDir, filePath).split(sep).join('/');
+          return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : shortenHomePath(filePath, env.HOME);
+        };
         if (setupProject && !initProject) {
-          const { file, changed } = setupProject({ cwd, packageRoot });
-          line(stdout, changed ? `Wrote the PDD block in ${file}.` : `${file} already has this PDD block. No change.`);
+          const res = setupProject({ cwd, packageRoot, env });
+          const files = Array.isArray(res.files) && res.files.length ? res.files : [res.file];
+          const updated = Array.isArray(res.updatedFiles) && res.updatedFiles.length ? res.updatedFiles : files;
+          const targetList = res.changed ? updated : files;
+          const shown = targetList.map(f => formatRel(f, cwd)).join(', ');
+          line(stdout, res.changed ? `Wrote the PDD block in ${shown}.` : `${shown} already ${targetList.length === 1 ? 'has' : 'have'} this PDD block. No change.`);
           return 0;
         }
         const runInit = initProject ?? (await import('./project-setup.mjs')).initProject;
-        const result = await runInit({ cwd, packageRoot });
-        line(stdout, result.changed ? `Wrote the PDD block in ${result.file}.` : `${result.file} already has this PDD block. No change.`);
+        const result = await runInit({ cwd, packageRoot, env });
+        const baseDir = result.root ?? cwd;
+        const files = Array.isArray(result.files) && result.files.length ? result.files : [result.file];
+        const updated = Array.isArray(result.updatedFiles) && result.updatedFiles.length ? result.updatedFiles : files;
+        const targetList = result.changed ? updated : files;
+        const shown = targetList.map(f => formatRel(f, baseDir)).join(', ');
+        line(stdout, result.changed ? `Wrote the PDD block in ${shown}.` : `${shown} already ${targetList.length === 1 ? 'has' : 'have'} this PDD block. No change.`);
+        if (result.inGit === false) {
+          line(stdout, 'Note: this folder is not a Git repository. Run `git init` before using other pdd commands.');
+        }
         if (result.language || result.testCommand) {
           const details = [result.language, result.testCommand ? `test: ${result.testCommand}` : null].filter(Boolean).join(' · ');
           line(stdout, `Detected project: ${details}.`);
         }
-        line(stdout, 'Next: invoke /pdd (or $pdd) in your coding agent, or run `pdd status`.');
+        line(stdout, 'Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`.');
         return 0;
       } catch (error) {
         line(stderr, `pdd init: ${error.message}`);
@@ -948,6 +1012,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           ...(plan.options['--setup'] !== undefined ? { setup: plan.options['--setup'] } : {}),
           ...(plan.options['--timeout'] !== undefined ? { timeoutMinutes: Number(plan.options['--timeout']) } : {}),
           focused: plan.options['--focused'] === true,
+          verbose: plan.options['--verbose'] === true,
           json: plan.options['--json'] === true,
           env,
         }, { stdout, stderr, ...proveRunnerPorts });
@@ -991,14 +1056,6 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           line(stderr, '--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.');
           return 2;
         }
-      }
-      if (plan.local === 'runtime-check' && (plan.options['--ai'] === true || plan.options['--provider'] !== undefined || plan.options['--model'] !== undefined || plan.options['--ai-emit-pack'] === true || plan.options['--ai-emit-verify'] !== undefined || plan.options['--ai-apply'] !== undefined)) {
-        line(stderr, `Use pdd ${NAMES.lint} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].`);
-        return 2;
-      }
-      if (plan.local === 'runtime-check' && (plan.options['--issue'] !== undefined || plan.options['--codex'] === true)) {
-        line(stderr, `Use pdd ${NAMES.lint} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].`);
-        return 2;
       }
       if (plan.local === 'runtime-check' && !plan.options['--blind-build'] && (plan.options['--builds'] !== undefined || plan.options['--agent'] !== undefined || plan.options['--resume'] !== undefined)) {
         line(stderr, `Use pdd ${NAMES.test} --blind-build with --builds, --agent or --resume.`);
@@ -1068,29 +1125,37 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           if (Object.keys(plan.options).some(key => !['--blind-build', '--builds', '--agent', '--timeout', '--resume', '--json', '--target'].includes(key)) || (plan.options['--target'] !== undefined && plan.options['--target'] !== 'code')) { line(stderr, 'pdd test --blind-build accepts only --builds, --agent, --timeout, --resume, --json, --target code and Story selections.'); return 2; }
           if (plan.options['--resume'] !== undefined && (plan.operands.length || plan.options['--builds'] !== undefined || plan.options['--agent'] !== undefined)) { line(stderr, 'pdd test --blind-build --resume ID takes no Stories, --builds or --agent.'); return 2; }
           const { runBlindBuild } = await import('./core/blind-build.mjs');
-          return await runBlindBuild({ root: cwd, words: [...plan.operands], builds: Number(plan.options['--builds'] ?? 1), agent: plan.options['--agent'] ?? null, timeout: Number(plan.options['--timeout'] ?? 30), resume: plan.options['--resume'] ?? null, json: !!plan.options['--json'] }, { stdout, stderr, env });
+          return await runBlindBuild(
+            { root: cwd, words: [...plan.operands], builds: Number(plan.options['--builds'] ?? 1), agent: plan.options['--agent'] ?? null, timeout: Number(plan.options['--timeout'] ?? 30), resume: plan.options['--resume'] ?? null, json: !!plan.options['--json'] },
+            { stdout, stderr, env, acquireAgentSeat: acquireBlindBuildAgentSeat },
+          );
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'code') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json, --ports and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--verbose', '--ports'].includes(key))) { line(stderr, 'pdd test --target code accepts only --json, --verbose and Story selections.'); return 2; }
           const { runCompiledTest } = await import('./compiled-test.mjs');
-          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'], ports: plan.options['--ports'] ?? null }, { stdout, stderr });
+          return await runCompiledTest({ root: cwd, words: [...plan.operands], json: !!plan.options['--json'], verbose: plan.options['--verbose'] === true, ports: plan.options['--ports'] ?? null }, { stdout, stderr });
         }
         if (plan.local === 'runtime-check' && plan.options['--target'] === 'both') {
-          if (Object.keys(plan.options).some(key => !['--target', '--json', '--ports', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --ports and Story selections.'); return 2; }
+          if (Object.keys(plan.options).some(key => !['--target', '--json', '--verbose', '--ports', '--fresh', '--max-calls', '--timeout'].includes(key))) { line(stderr, 'pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --verbose and Story selections.'); return 2; }
           const { runTargetBoth } = await import('./core/target-both.mjs');
-          return await runTargetBoth({ root: cwd, words: [...plan.operands], options: { ...plan.options }, json: !!plan.options['--json'] }, { stdout, stderr, env });
+          return await runTargetBoth({ root: cwd, words: [...plan.operands], options: { ...plan.options }, json: !!plan.options['--json'], verbose: plan.options['--verbose'] === true }, { stdout, stderr, env });
         }
         if (plan.local === 'runtime-check' && plan.options['--ports'] !== undefined) {
           line(stderr, '--ports requires --target code or --target both.');
           return 2;
         }
         const runtime = await import('./runtime-seam.mjs');
+        const forwardOptions = { ...plan.options };
+        if (plan.local === 'runtime-check' && forwardOptions['--verbose'] === true) {
+          delete forwardOptions['--verbose'];
+          forwardOptions['--details'] = true;
+        }
         if (plan.local === 'runtime-check') {
-          const inverted = findInvertedNativeOnlyStory(runtime, cwd, [...plan.operands], { ...plan.options });
+          const inverted = findInvertedNativeOnlyStory(runtime, cwd, [...plan.operands], forwardOptions);
           if (inverted) line(stderr, `Advisory [inverted-native-only-dependency]: Story test ${inverted.test} enters checkable prompt ${inverted.entry_path}, which links kind: native-only prompt ${inverted.native_only_path} under ## Dependencies. Invert the dependency so ${inverted.native_only_path} depends on ${inverted.entry_path} and inject a <port>.<op> port.`);
         }
         const action = plan.local === 'runtime-try' ? 'runTry' : 'check';
-        return await runtime[action]({ words: [...plan.operands], options: { ...plan.options }, cwd }, { stdout, stderr, env });
+        return await runtime[action]({ words: [...plan.operands], options: forwardOptions, cwd }, { stdout, stderr, env });
       } catch (error) {
         line(stderr, `pdd stopped with an internal error. If it sent checks, read them with pdd test --read. Do not send them again.${reason(error)}`);
         return 3;

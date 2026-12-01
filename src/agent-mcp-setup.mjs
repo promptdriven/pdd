@@ -5,22 +5,13 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { writeAtomicPrivate } from './shared/atomic-fs.mjs';
+import { shortenHomePath } from './shared/cli-format.mjs';
 import { parse } from './shared/toml/parse.js';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (actual, wanted) => object(actual) && Object.entries(wanted).every(([key, value]) => JSON.stringify(actual[key]) === JSON.stringify(value));
 
-function displayPath(filePath, home) {
-  if (!home || !filePath) return filePath;
-  const normHome = resolve(home).replace(/[\\/]+$/, '');
-  if (!normHome) return filePath;
-  const normFile = resolve(filePath);
-  if (normFile === normHome) return '~';
-  if (normFile.startsWith(`${normHome}/`) || normFile.startsWith(`${normHome}\\`)) {
-    return `~${normFile.slice(normHome.length)}`;
-  }
-  return filePath;
-}
+const displayPath = (filePath, home) => shortenHomePath(filePath, home);
 
 // Recognize a previously registered PDD MCP server (e.g. pointing to an older Node or package path)
 // so setup updates stale entries cleanly instead of failing on upgrades.
@@ -34,7 +25,7 @@ function isStalePddEntry(entry) {
 
 // Scope symlink checks strictly to the target config file and its agent config directory
 // (stopping before $HOME / OS mount ancestors like macOS /var).
-function safePath(file, boundaryDir) {
+function safePath(file, boundaryDir, home) {
   const target = resolve(file);
   const stopAt = resolve(boundaryDir);
   let current = target;
@@ -43,7 +34,7 @@ function safePath(file, boundaryDir) {
       const stat = lstatSync(current);
       if (stat.isSymbolicLink()) {
         throw Object.assign(
-          new Error(`${current} is a symlink; register PDD manually or use a regular config path.`),
+          new Error(`${displayPath(current, home)} is a symlink; register PDD manually or use a regular config path.`),
           { code: 'PDD_MCP_SYMLINK' },
         );
       }
@@ -106,14 +97,14 @@ function replaceTomlPddSection(before, wantedBlock) {
   return merged.endsWith('\n') ? merged : `${merged}\n`;
 }
 
-function planConfig({ name, file, boundary, wanted, toml, upgradeOnly = false }) {
+function planConfig({ name, file, boundary, wanted, toml, home, upgradeOnly = false }) {
   if (upgradeOnly) {
     let st;
     try { st = lstatSync(file); }
     catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
     if (st.isSymbolicLink() || !st.isFile()) return null;
   }
-  safePath(file, boundary);
+  safePath(file, boundary, home);
   const before = read(file);
   let data;
   const jsonText = before ? before.replace(/^\uFEFF/, '') : '';
@@ -236,7 +227,7 @@ export async function setupAgentMcp(
   let hadError = false;
   for (const candidate of candidates) {
     try {
-      const planned = planConfig({ ...candidate, upgradeOnly });
+      const planned = planConfig({ ...candidate, home, upgradeOnly });
       if (planned) changes.push(planned);
     } catch (error) {
       const warning = error.code === 'PDD_MCP_SYMLINK';
@@ -339,23 +330,24 @@ export async function setupAgentMcp(
     }
   }
 
+  const verified = [];
   for (const change of changes) {
     try {
-      safePath(change.file, change.boundary);
+      safePath(change.file, change.boundary, home);
       if (read(change.file) !== change.before) {
         throw new Error(`${change.file} changed after the preview; run pdd setup again. No config changes applied.`);
       }
+      verified.push(change);
     } catch (error) {
       const warning = error.code === 'PDD_MCP_SYMLINK';
       stderr.write(`pdd setup: ${warning ? 'warning: ' : ''}${String(error.message).split(/[\r\n]/)[0]}\n`);
       if (!warning) return 1;
-      return hadError ? 1 : 0;
     }
   }
 
-  for (const change of changes) {
+  for (const change of verified) {
     try {
-      safePath(change.file, change.boundary);
+      safePath(change.file, change.boundary, home);
       const mode = change.before === null ? 0o600 : existingMode(change.file);
       writeAtomicPrivate(null, change.file, change.after, 0o700, mode);
       say(`${change.updating ? 'Updated' : 'Registered'} PDD MCP tools for ${change.name} in ${displayPath(change.file, home)}.`);

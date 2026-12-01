@@ -968,17 +968,30 @@ test('every public command renders focused --help via real bin/pdd.mjs subproces
   const helpTargets = PUBLIC_COMMAND_ROUTES.filter(
     route => !['help', 'version', 'version.detailed'].includes(route.id),
   );
+  const compactOnlyRoutes = new Set(['setup', 'init', 'doctor', 'prove', 'upgrade']);
+  const expandAllRoutes = new Set(['check', 'try']);
   const results = await runPool(helpTargets, 8, async route => {
-    const res = await fx.cli([...(route.prefix.length ? route.prefix : ['.']), '--help']);
-    return { route, res };
+    const prefix = route.prefix.length ? route.prefix : ['.'];
+    const res = await fx.cli([...prefix, '--help']);
+    const allRes = expandAllRoutes.has(route.id) ? await fx.cli([...prefix, '--help', '--all']) : null;
+    return { route, res, allRes };
   });
-  for (const { route, res } of results) {
+  for (const { route, res, allRes } of results) {
     assert.equal(res.code, 0, `${route.id} (--help) exited ${res.code}: ${res.stderr}`);
-    const unwrappedHelp = res.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
+    if (compactOnlyRoutes.has(route.id)) {
+      assert.match(res.stdout, /^Usage: pdd /m, `${route.id} --help missing Usage line:\n${res.stdout}`);
+      continue;
+    }
+    const targetHelp = allRes ?? res;
+    if (allRes) {
+      assert.equal(allRes.code, 0, `${route.id} (--help --all) exited ${allRes.code}: ${allRes.stderr}`);
+      assert.match(res.stdout, /^Usage: pdd /m, `${route.id} --help missing Usage line:\n${res.stdout}`);
+    }
+    const unwrappedHelp = targetHelp.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
     for (const entry of route.forms) {
       assert.ok(
         unwrappedHelp.includes(entry.form),
-        `${route.id} --help missing documented form: ${entry.form}\nActual stdout:\n${res.stdout}`,
+        `${route.id} --help missing documented form: ${entry.form}\nActual stdout:\n${targetHelp.stdout}`,
       );
     }
   }
@@ -1022,9 +1035,15 @@ test('discovery, help, version, and shell completion commands work end-to-end', 
   });
   assert.equal(onlineVV.code, 0, onlineVV.stderr);
   assert.ok(onlineVV.stdout.includes(`PDD CLI: ${PKG_VERSION}\n`), onlineVV.stdout);
-  assert.match(onlineVV.stdout, /PDD interpreter: 0123456789abcdef0123456789abcdef01234567/);
-  assert.match(onlineVV.stdout, /PDD service: fedcba9876543210fedcba9876543210fedcba98/);
+  assert.match(onlineVV.stdout, /PDD interpreter: 01234567\b/);
+  assert.match(onlineVV.stdout, /PDD service: fedcba98\b/);
   assert.match(onlineVV.stdout, /Interface formats: prompt-runtime\.interface\.v1/);
+  const verboseVV = await fx.cli(['-VV', '--verbose'], {
+    extraEnv: { PDD_RUNTIME_URL: stub.baseUrl, PDD_E2E_FAKE_GH: 'ok' },
+  });
+  assert.equal(verboseVV.code, 0, verboseVV.stderr);
+  assert.match(verboseVV.stdout, /PDD interpreter: 0123456789abcdef0123456789abcdef01234567/);
+  assert.match(verboseVV.stdout, /PDD service: fedcba9876543210fedcba9876543210fedcba98/);
   markExecuted('version.detailed');
 
   // completion: bash & zsh
@@ -1063,7 +1082,7 @@ test('core local authoring commands: setup, init, status, files, owner, jobs, mc
   assert.match(agentsMd, /<!-- pdd:start -->[\s\S]*<!-- pdd:end -->/);
   const init2 = await fx.cli(['init']);
   assert.equal(init2.code, 0, init2.stderr);
-  assert.match(init2.stdout, /already has this PDD block\. No change\./);
+  assert.match(init2.stdout, /already (?:has|have) this PDD block\. No change\./);
   markExecuted('init');
 
   // status, status --files, and status --changed [--check] (offline repo overview + pdd.json verify.paths)
@@ -1700,8 +1719,11 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
   // Direct Prompt Interpreter help (`pdd . --help`, `pdd --stop --help`) exits 0 cleanly
   const dotHelp = await fx.cli(['.', '--help']);
   assert.equal(dotHelp.code, 0, dotHelp.stderr);
-  assert.match(dotHelp.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
+  assert.match(dotHelp.stdout, /Usage: pdd \[options\] <PROMPT\.md\|STORY\|\.> \[args\.\.\.\]/);
   assert.doesNotMatch(dotHelp.stdout, /\b(?:sim|simulate|simulator)\b/i);
+  const dotHelpAll = await fx.cli(['.', '--help', '--all']);
+  assert.equal(dotHelpAll.code, 0, dotHelpAll.stderr);
+  assert.match(dotHelpAll.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
 
   const stopHelp = await fx.cli(['--stop', '--help']);
   assert.equal(stopHelp.code, 0, stopHelp.stderr);

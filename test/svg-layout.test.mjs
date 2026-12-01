@@ -8,7 +8,7 @@ import { discoverTestAndAppMaps } from '../src/core/ui/app-map-lint.mjs';
 import { workspace } from '../src/shared/workspace-policy.mjs';
 import { format, proseSha256, runCheck } from '../src/runtime-seam.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
-import { parseArgv } from '../src/argument-parser.mjs';
+import { CommandInputError, parseArgv } from '../src/argument-parser.mjs';
 import { fakeRuntime, harbor, portsFor, sink, temp, PLACE } from './helpers/runtime-fake.mjs';
 
 const fixtures = join(import.meta.dirname, 'fixtures/svg-layout');
@@ -122,7 +122,10 @@ test('hosted lint merges advisory warnings before authentication and preserves o
 
 test('CLI rejects local/screen combinations before auth, browser and runtime effects', async t => {
   const cwd = temp(t);
-  for (const argv of [ ['test','--local'], ['test','--lint','--local','--details'], ['test','--drawing','a.ui.svg'], ['test','--screen','http://example.test'], ['test','--look'], ['test','--journeys','--look'], ['test','--screen','http://example.test','--look'], ['test','--drawing','a.ui.svg','--look'], ['test','--screen','http://example.test','--drawing','a.ui.svg','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--lint'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','--lint'] ]) {
+  for (const argv of [ ['test','--local'], ['test','--lint','--local','--details'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--lint'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','--lint'] ]) {
+    assert.throws(() => parseArgv(argv), CommandInputError, JSON.stringify(argv));
+  }
+  for (const argv of [ ['test','--drawing','a.ui.svg'], ['test','--screen','http://example.test'], ['test','--look'], ['test','--journeys','--look'], ['test','--screen','http://example.test','--look'], ['test','--drawing','a.ui.svg','--look'], ['test','--screen','http://example.test','--drawing','a.ui.svg','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','story'] ]) {
     const plan = parseArgv(argv), p = portsFor({ PDD_RUNTIME_URL: 'invalid' }, { gh: () => assert.fail('No auth'), fetch: () => assert.fail('No network'), screenBrowser: () => assert.fail('No browser') }).ports;
     assert.equal(await runCheck({ cwd, words: [...plan.operands], options: { ...plan.options } }, p), 2, JSON.stringify(argv));
     assert.equal(p.stdout.text, '');

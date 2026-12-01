@@ -3,7 +3,7 @@
   "story_path": "user_stories/new-command-names.md",
   "criteria": [
     {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, and `pdd lint`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0."},
-    {"id": "AC2", "text": "`pdd test --help` lists the `pdd test` forms with `--read`, `--retry`, `--files`, and `--screen`, prints nothing to stderr, and exits with code 0."},
+    {"id": "AC2", "text": "`pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC3", "text": "`pdd lint --help` lists the `pdd lint` forms including `pdd lint --local`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC4", "text": "`pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects."},
     {"id": "AC5", "text": "`pdd test --bogus` prints a usage error to stderr with no \"Unknown command\" and no \"was removed\", prints nothing to stdout, and exits with code 2."},
@@ -37,10 +37,12 @@
       "operation": "runPdd",
       "input": {"argv": ["test", "--help"]},
       "checks": [
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test [STORY...]"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --target code"},
         {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --read"},
-        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --retry"},
         {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --files"},
         {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --screen"},
+        {"criterion_id": "AC2", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test --help --all"},
         {"criterion_id": "AC2", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC2", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
@@ -130,7 +132,8 @@
       "operation": "runPdd",
       "input": {"argv": [".", "--help"]},
       "checks": [
-        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd [OPTIONS] <PROMPT.md|app-map.json> [ARGS...]"},
+        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd [options] <PROMPT.md|STORY|.> [args...]"},
+        {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd . --help --all"},
         {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd sim"},
         {"criterion_id": "AC6", "target": "result", "path": "/stdout", "op": "not_contains", "value": "Simulator"},
         {"criterion_id": "AC6", "target": "result", "path": "/stderr", "op": "equals", "value": ""},

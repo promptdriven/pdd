@@ -276,16 +276,27 @@ test('public CLI requires effective text paint and literal displayed control lab
   });
 });
 
-test('formatter preserves adversarial content as literal table text', () => {
-  const literal = 'a\\|b <img src=x onerror=alert(1)> &lt;tag&gt; [link](javascript:alert(1)) `*em*';
-  const output = formatScreenComparison({ drawing: literal, viewport: { width: 400, height: 400 }, passed: false, rows: [{ part: literal, kind: 'id', expected: 'a\nb', actual: literal, status: 'missing' }] });
-  assert.ok(output.includes(String.raw`a\\\|b`), output);
-  assert.ok(output.includes(String.raw`&lt;img src=x onerror=alert\(1\)&gt; &amp;lt;tag&amp;gt;`), output);
-  assert.ok(output.includes(String.raw`\[link\]\(javascript:alert\(1\)\)`), output);
-  assert.ok(output.includes('\\`' + String.raw`\*em\*`), output);
+test('formatter keeps plain punctuation readable while neutralizing pipes, newlines, HTML, and ANSI controls', () => {
+  const literal = 'a|b <img src=x onerror=alert(1)> \x1b[31m#score-box\x1b[0m';
+  const output = formatScreenComparison({
+    drawing: 'prompts/app.ui.svg',
+    viewport: { width: 400, height: 400 },
+    passed: false,
+    rows: [
+      { part: '#score-box', kind: 'id', expected: 'visible at (80, 133)', actual: 'absent', status: 'missing' },
+      { part: literal, kind: 'text', expected: 'a\nb', actual: literal, status: 'missing' },
+    ],
+  });
+  assert.ok(output.includes('prompts/app.ui.svg'), output);
+  assert.ok(output.includes('| #score-box | id | visible at (80, 133) | absent | missing |'), output);
+  assert.doesNotMatch(output, /\\#score\\-box/, output);
+  assert.ok(output.includes(String.raw`a\|b`), output);
+  assert.ok(output.includes('&lt;img src=x onerror=alert(1)&gt;'), output);
   assert.ok(!output.includes('<img'));
-  assert.equal(output.split('\n').filter(line => line.startsWith('| ')).length, 3);
+  assert.ok(!output.includes('\x1b'));
+  assert.equal(output.split('\n').filter(line => line.startsWith('| ')).length, 4);
   assert.ok(output.includes('a b'));
+  assert.match(output, /--look/);
 });
 
 test('public CLI refuses unestablished SVG geometry and keeps all rendered SVG ids required', { skip: !chrome, timeout: 180000 }, async t => {

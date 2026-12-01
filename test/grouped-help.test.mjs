@@ -58,7 +58,7 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
   const statusIdx = baseline.indexOf('  pdd status [--files|--changed]', coreIdx);
   assert.ok(statusIdx > coreIdx && statusIdx < productIdx);
   assert.ok(baseline.indexOf('  pdd autopilot status') > autopilotIdx);
-  assert.ok(baseline.includes('  pdd --version, pdd -V, pdd -VV Show CLI version & interpreter build.'));
+  assert.ok(baseline.includes('  pdd --version                  Show CLI version.'));
   assert.doesNotMatch(baseline, /Feature Map/);
 
   // No removed approve command or duplicate approval heredoc blocks on root help
@@ -82,26 +82,42 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
   assert.match(baseline, /Prompting guide: \/opt\/pdd\/skills\/pdd\/references\/prompting\.md/);
 });
 
-test('3496: focused family and command help exposes complete options, defaults, and constraints within 80 columns', async () => {
-  const families = ['status', 'owner', 'test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot', 'metrics'];
+test('3496: focused family and command help exposes clean everyday help and complete --help --all options within 80 columns', async () => {
+  const conciseFamilies = new Set(['test', 'prove', '.', 'setup', 'init', 'doctor', 'upgrade']);
+  const families = ['status', 'owner', 'test', 'lint', 'prove', '.', 'setup', 'init', 'doctor', 'upgrade', 'accounts', 'product', 'autopilot', 'metrics'];
   for (const family of families) {
     const res = await runHelp([family, '--help']);
     assert.equal(res.exit, 0, `${family} --help`);
     assert.equal(res.stderr, '', `${family} --help`);
     assert.doesNotMatch(res.stdout, /\b(?:sim|simulate|simulator)\b/i, `${family} --help has zero sim/simulate/Simulator wording`);
-    const unwrapped = res.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
+    for (const renderedLine of res.stdout.split('\n')) {
+      assert.ok(renderedLine.length <= 80, `${family} --help line exceeds 80 columns (${renderedLine.length}): "${renderedLine}"`);
+    }
+
+    const fullRes = conciseFamilies.has(family) ? await runHelp([family, '--help', '--all']) : res;
+    assert.equal(fullRes.exit, 0, `${family} --help --all`);
+    assert.equal(fullRes.stderr, '', `${family} --help --all`);
+    const unwrapped = fullRes.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
     const expectedForms = family === '.'
       ? PUBLIC_COMMAND_ROUTES.find(r => r.id === 'try').forms
       : PUBLIC_COMMAND_MANIFEST.filter(({ form }) => form.slice(4).split(/\s+/)[0] === family);
     assert.ok(expectedForms.length > 0, `manifest has forms for ${family}`);
     for (const entry of expectedForms) {
-      assert.ok(unwrapped.includes(`  ${entry.form}\n`), `${family} --help includes ${entry.form}`);
+      assert.ok(unwrapped.includes(`  ${entry.form}\n`), `${family} --help --all includes ${entry.form}`);
     }
-    // Every rendered line (both wrapped usage forms and wrapped descriptions) fits in <= 80 columns
-    for (const renderedLine of res.stdout.split('\n')) {
-      assert.ok(renderedLine.length <= 80, `${family} --help line exceeds 80 columns (${renderedLine.length}): "${renderedLine}"`);
+    for (const renderedLine of fullRes.stdout.split('\n')) {
+      assert.ok(renderedLine.length <= 80, `${family} --help --all line exceeds 80 columns (${renderedLine.length}): "${renderedLine}"`);
     }
   }
+
+  // Everyday `pdd test --help` stays within 30 lines and 79 cols; `pdd . --help` stays concise
+  const testHelpLines = (await runHelp(['test', '--help'])).stdout.replace(/\n$/, '').split('\n');
+  assert.ok(testHelpLines.length <= 30, `expected <= 30 lines in pdd test --help, got ${testHelpLines.length}`);
+  for (const line of testHelpLines) assert.ok(line.length <= 79, `test --help exceeds 79 cols (${line.length}): ${line}`);
+  const dotHelpLines = (await runHelp(['.', '--help'])).stdout.replace(/\n$/, '').split('\n');
+  assert.ok(dotHelpLines.length <= 22, `expected <= 22 lines in pdd . --help, got ${dotHelpLines.length}`);
+  const setupHelp = (await runHelp(['setup', '--help'])).stdout;
+  assert.doesNotMatch(setupHelp, /--upgrade/);
 
   // Autopilot start focused help exposes clean options
   const startHelp = renderHelp(['autopilot', 'start']);
@@ -117,9 +133,9 @@ test('3496: focused family and command help exposes complete options, defaults, 
   assert.equal(bareProduct.stderr, '');
   assert.equal(bareProduct.stdout, productHelp.stdout);
 
-  // Every top-level command family in PUBLIC_COMMAND_ROUTES is discoverable from root --help
+  // Every advertised top-level command family in PUBLIC_COMMAND_ROUTES is discoverable from root --help
   const rootText = renderHelp([], '/opt/pdd');
-  const topWords = new Set(PUBLIC_COMMAND_ROUTES.map(r => r.prefix[0]).filter(w => w && w !== 'help'));
+  const topWords = new Set(PUBLIC_COMMAND_ROUTES.map(r => r.prefix[0]).filter(w => w && w !== 'help' && w !== '-VV'));
   for (const word of topWords) {
     assert.ok(word.startsWith('-') ? rootText.includes(word) : rootText.includes(`pdd ${word}`), `root help mentions top-level command "${word}"`);
   }

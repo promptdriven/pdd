@@ -409,17 +409,17 @@ test('3571 runCodexLint catches story-prompt-mismatch, supports --issue number/f
   }
   assert.equal(unexpectedCodexCalls, 0, 'invalid --issue values must fail before invoking Codex');
 
-  // 4. CLI dispatch refuses --issue without --codex with exit 2 and advertises --issue in help.
-  for (const argv of [
-    ['lint', '--issue', '42'],
-    ['lint', '--local', '--issue', '42'],
-    ['test', '--issue', '42'],
-    ['test', '--codex', '--issue', '42'],
+  // 4. CLI dispatch refuses --issue without --codex (and legacy lint flags on pdd test) with exit 2 and advertises --issue in help.
+  for (const [argv, pattern] of [
+    [['lint', '--issue', '42'], /pdd lint --codex/],
+    [['lint', '--local', '--issue', '42'], /pdd lint --codex/],
+    [['test', '--issue', '42'], /unknown option "--issue" for pdd test/i],
+    [['test', '--codex', '--issue', '42'], /unknown option "--codex" for pdd test/i],
   ]) {
     const err = sink();
     const code = await runPdd(argv, { cwd: repo, env, stdout: sink(), stderr: err });
     assert.equal(code, 2, `expected exit 2 for pdd ${argv.join(' ')}`);
-    assert.match(err.text, /pdd lint --codex/);
+    assert.match(err.text, pattern);
   }
   assert.match(renderHelp(['lint']), /--issue N\|FILE/);
 });
