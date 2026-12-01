@@ -59,7 +59,15 @@ test('#3252 pool validation refuses reset credits, inline secrets, provider-home
 
   assert.throws(
     () => loadLoginPool({ cwd, env, poolPath: writePool('reset.json', { reset: 'auto', logins: [{ kind: 'codex' }] }) }),
-    /reset must be "never"/,
+    /reset must be "never", "manual", or "allow"/,
+  );
+  assert.equal(
+    loadLoginPool({ cwd, env, poolPath: writePool('reset-manual.json', { reset: 'manual', logins: [{ kind: 'codex' }] }) }).reset,
+    'manual',
+  );
+  assert.equal(
+    loadLoginPool({ cwd, env, poolPath: writePool('reset-allow.json', { reset: 'allow', logins: [{ kind: 'codex' }] }) }).reset,
+    'allow',
   );
   for (const badEnv of [
     { OPENAI_API_KEY: 'sk-synthetic' },

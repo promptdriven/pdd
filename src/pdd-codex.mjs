@@ -550,6 +550,7 @@ export async function acquirePinnedRuntimeSession(preferredLabel, { cwd = proces
       holderId: 'pdd-codex-pin',
       updateState: false,
       autoRotate: false,
+      allowCooling: true,
     }, { cwd, env, timeoutMs: ports.leaseTimeoutMs ?? 15_000, now: nowFn }, ports);
 
     if (leaseReply?.state === 'all_cooling') {
@@ -952,8 +953,25 @@ export async function runPddCodexCli(
 
   try {
     try {
-      session = parsed.preferredAccount
-        ? await acquirePinnedRuntimeSession(parsed.preferredAccount, { cwd, env }, { ...ports, codexBin })
+      const pinnedCoolingLabel = !parsed.preferredAccount
+        ? (() => {
+            try {
+              const activeCodex = readCloudAccountsState({ env }, { fs })?.active?.codex;
+              if (
+                activeCodex?.state === 'cooling'
+                && activeCodex?.auto_rotate === false
+                && typeof activeCodex?.label === 'string'
+                && activeCodex.label.trim()
+              ) {
+                return activeCodex.label.trim();
+              }
+            } catch {}
+            return null;
+          })()
+        : null;
+      const effectivePinnedLabel = parsed.preferredAccount || pinnedCoolingLabel;
+      session = effectivePinnedLabel
+        ? await acquirePinnedRuntimeSession(effectivePinnedLabel, { cwd, env }, { ...ports, codexBin })
         : await acquireSharedRuntimeSession({ cwd, env }, { ...ports, codexBin });
     } catch (err) {
       if (receivedSignal) return { exitCode: signalToExitCode(receivedSignal) };

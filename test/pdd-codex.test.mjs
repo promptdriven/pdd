@@ -1446,6 +1446,81 @@ test('PDD_CODEX_AUTO_FAIL_OPEN=1 matches pdd-claude fail-open contract, strips P
   assert.equal(unreg.status, 0, `expected toml_parser_unregistered throw, got status=${unreg.status} stderr=${unreg.stderr}`);
 });
 
+test('3784: pdd-codex --account <cooling> passes allowCooling:true and plain pdd-codex honors pinned cooling active seat', async t => {
+  const sb = makeSandbox(t);
+  const leaseCalls = [];
+  const spawnCalls = [];
+  const quietStreams = { stdin: { isTTY: false }, stdout: { write() {} }, stderr: { write() {} } };
+
+  // 1. Explicit `pdd-codex --account cx-cool` passes allowCooling: true & autoRotate: false.
+  const rExplicit = await runPddCodexCli(['--account', 'cx-cool', 'exec', 'hello'], { cwd: sb.root, env: sb.env, ...quietStreams }, {
+    tmpRoot: sb.tmpRoot,
+    uid: 794,
+    pid: 46101,
+    heartbeatIntervalMs: 0,
+    spawnSync: () => ({ status: 0 }),
+    spawnCodex: async (bin, args, opts) => { spawnCalls.push({ bin, args, env: opts.env }); return { exitCode: 0 }; },
+    leaseCloudAccount: async req => {
+      leaseCalls.push(req);
+      return makeLeaseReply({
+        leaseId: 'lse_pin_cool_1',
+        accountId: 'acc_cx_cool',
+        label: 'cx-cool',
+        autoRotate: false,
+      });
+    },
+    releaseCloudLease: async () => ({ revoked: true }),
+  });
+  assert.equal(rExplicit.exitCode, 0);
+  assert.equal(leaseCalls.at(-1).preferredLabel, 'cx-cool');
+  assert.equal(leaseCalls.at(-1).allowCooling, true);
+  assert.equal(leaseCalls.at(-1).autoRotate, false);
+  assert.match(spawnCalls.at(-1).env.CODEX_HOME, /pdd-codex-pin-/);
+
+  // 2. When `pdd accounts use cx-cool` saved an explicitly pinned cooling seat in accounts-state.json,
+  //    plain `pdd-codex` (without `--account`) launches an isolated pinned session on `cx-cool`
+  //    with allowCooling: true instead of reusing a shared ready lease or auto-rotating away!
+  writeCloudAccountsState({
+    enrolled: true,
+    providers: ['codex'],
+    active: {
+      codex: {
+        account_id: 'acc_cx_cool',
+        label: 'cx-cool',
+        provider: 'codex',
+        state: 'cooling',
+        auto_rotate: false,
+        five_hour_used_percent: 0,
+        weekly_used_percent: 100,
+      },
+    },
+  }, { env: sb.env });
+
+  const rImplicit = await runPddCodexCli(['exec', 'check-reset'], { cwd: sb.root, env: sb.env, ...quietStreams }, {
+    tmpRoot: sb.tmpRoot,
+    uid: 794,
+    pid: 46102,
+    heartbeatIntervalMs: 0,
+    spawnSync: () => ({ status: 0 }),
+    spawnCodex: async (bin, args, opts) => { spawnCalls.push({ bin, args, env: opts.env }); return { exitCode: 0 }; },
+    leaseCloudAccount: async req => {
+      leaseCalls.push(req);
+      return makeLeaseReply({
+        leaseId: 'lse_pin_cool_2',
+        accountId: 'acc_cx_cool',
+        label: 'cx-cool',
+        autoRotate: false,
+      });
+    },
+    releaseCloudLease: async () => ({ revoked: true }),
+  });
+  assert.equal(rImplicit.exitCode, 0);
+  assert.equal(leaseCalls.at(-1).preferredLabel, 'cx-cool');
+  assert.equal(leaseCalls.at(-1).allowCooling, true);
+  assert.equal(leaseCalls.at(-1).autoRotate, false);
+  assert.match(spawnCalls.at(-1).env.CODEX_HOME, /pdd-codex-pin-/);
+});
+
 
 
 

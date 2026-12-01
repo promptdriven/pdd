@@ -825,7 +825,7 @@ async function startLoopbackStubServer() {
         });
       }
 
-      const acctAction = /^\/v1\/accounts\/([^/]+)\/(pause|unpause|share|unshare|leave|log|usage-report)$/.exec(url.pathname);
+      const acctAction = /^\/v1\/accounts\/([^/]+)\/(pause|unpause|share|unshare|leave|log|usage-report|reset)$/.exec(url.pathname);
       if (acctAction) {
         const [, rawId, action] = acctAction;
         const id = decodeURIComponent(rawId);
@@ -838,6 +838,31 @@ async function startLoopbackStubServer() {
         if (action === 'leave') { target.revoked = true; return send(200, { ok: true }); }
         if (action === 'log') return send(200, { account_id: target.account_id, label: target.label, entries: state.auditEvents });
         if (action === 'usage-report') return send(200, { ok: true });
+        if (action === 'reset') {
+          if (body.dry_run) {
+            return send(200, {
+              ok: true,
+              dry_run: true,
+              account_id: target.account_id,
+              label: target.label,
+              available_count: 1,
+              selected_credit_id: body.credit_id || 'rc_e2e_1',
+              reset_credits: [{ id: 'rc_e2e_1', reset_type: 'weekly', status: 'available' }],
+            });
+          }
+          target.state = 'ready';
+          target.five_hour_used_pct = 0;
+          target.weekly_used_pct = 0;
+          return send(200, {
+            ok: true,
+            dry_run: false,
+            outcome: 'reset',
+            code: 'reset',
+            credit_id: body.credit_id || 'rc_e2e_1',
+            windows_reset: 1,
+            account: target,
+          });
+        }
       }
 
       const inviteAccept = /^\/v1\/accounts\/invites\/([^/]+)\/accept$/.exec(url.pathname);
@@ -916,7 +941,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor',
   // Cloud accounts
   'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
-  'accounts.next', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
+  'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
   'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log',
   // Product
   'product.status', 'product.next', 'product.start', 'product.contracts',
@@ -1396,6 +1421,23 @@ test('all 18 cloud accounts commands work end-to-end (offline guards + loopback 
   assert.equal(nextRes.code, 0, nextRes.stderr);
   assert.match(nextRes.stdout, /e2e-backup|Switched|Active/i);
   markExecuted('accounts.next');
+
+  // accounts reset (--dry-run --json and --yes)
+  const resetDry = await fx.cli(
+    ['accounts', 'reset', 'e2e-primary', '--provider', 'codex', '--dry-run', '--json'],
+    { extraEnv: cloudEnv },
+  );
+  assert.equal(resetDry.code, 0, resetDry.stderr);
+  const resetDryJson = JSON.parse(resetDry.stdout);
+  assert.equal(resetDryJson.dry_run, true);
+  assert.equal(resetDryJson.selected_credit_id, 'rc_e2e_1');
+  const resetRun = await fx.cli(
+    ['accounts', 'reset', 'e2e-primary', '--provider', 'codex', '--yes'],
+    { extraEnv: cloudEnv },
+  );
+  assert.equal(resetRun.code, 0, resetRun.stderr);
+  assert.match(resetRun.stdout, /Reset usage limits for "e2e-primary"/i);
+  markExecuted('accounts.reset');
 
   // accounts sync online
   const syncOnline = await fx.cli(['accounts', 'sync', '--provider', 'codex', '--timeout-ms', '5000'], {

@@ -39,6 +39,7 @@ export async function leaseCloudAccount({
   holderId = 'pdd-step',
   updateState = true,
   autoRotate = undefined,
+  allowCooling = false,
 } = {}, { cwd = process.cwd(), env = process.env, timeoutMs = 15_000, maxRetries, now } = {}, ports = {}) {
   const nowFn = now ?? ports.now ?? Date.now;
   const effectivePorts = ports.now ? ports : { ...ports, now: nowFn };
@@ -73,6 +74,7 @@ export async function leaseCloudAccount({
           machine_label: machineLabel,
           holder_id: holderId,
           ...(typeof autoRotate === 'boolean' ? { auto_rotate: autoRotate } : {}),
+          ...(allowCooling === true && preferredLabel ? { allow_cooling: true } : {}),
         },
         cwd, env, timeoutMs: remainingMs, deadlineMs, maxRetries,
       }, effectivePorts);

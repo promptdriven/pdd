@@ -128,8 +128,13 @@ export function loadLoginPool({ cwd = process.cwd(), env = process.env, poolPath
   if (!object(config) || Object.keys(config).some(k => !TOP_KEYS.has(k))) {
     bad('expected an object with logins, optional weeklyStopPercent and optional reset.');
   }
-  if ('reset' in config && config.reset !== 'never') {
-    bad('reset must be "never"; Autopilot never spends reset credits.');
+  const allowedResetPolicies = new Set(['never', 'manual', 'allow']);
+  let resetPolicy = 'never';
+  if ('reset' in config) {
+    if (typeof config.reset !== 'string' || !allowedResetPolicies.has(config.reset)) {
+      bad('reset must be "never", "manual", or "allow"; Autopilot never auto-spends reset credits.');
+    }
+    resetPolicy = config.reset;
   }
   let weeklyStopPercent = 97;
   if ('weeklyStopPercent' in config) {
@@ -208,7 +213,7 @@ export function loadLoginPool({ cwd = process.cwd(), env = process.env, poolPath
       env: childEnv,
     };
   });
-  return { configured: true, poolPath: resolved, reset: 'never', weeklyStopPercent, logins };
+  return { configured: true, poolPath: resolved, reset: resetPolicy, weeklyStopPercent, logins };
 }
 
 const poolStatePath = stateRoot => join(stateRoot, 'login-pool.json');

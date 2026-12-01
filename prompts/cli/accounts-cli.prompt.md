@@ -11,8 +11,11 @@ Own `src/accounts-cli.mjs` and its modular helpers under `src/accounts/`
 `detectImportProvider(fs, env, options)`, and shell-wrapper helpers
 `renderAutoSwitchBlock(shell)`, `applyAutoSwitchBlock(text, shell)`,
 `removeAutoSwitchBlock(text)` and `refreshInstalledAutoSwitchBlocks({env}, ports)`
-for the `pdd accounts` command family. Zero usage-reset credit commands, options
-or calls exist.
+for the `pdd accounts` command family. Usage-limit resets are governed by local
+policy (`reset: "never"` by default for automated Autopilot runs, overridable
+locally via `pool.json` `reset: "allow"` or `PDD_ACCOUNTS_ALLOW_RESET=1`, while
+interactive users and explicit `pdd accounts reset LABEL` can inspect or consume
+reset credits cleanly).
 
 ## Domain decisions
 
@@ -65,7 +68,11 @@ or calls exist.
   validate all four Codex OAuth token fields before network mutations, upload to `POST /v1/accounts` (supporting `--replace` and interactive `409` label conflict recovery with backup recovery notes on re-upload failure, and noting on in-place `already_enrolled` refresh that existing shares remain active), probe local Codex usage
   fail-open inside a disposable `0700` probe directory with `refresh_token` cleared if server windows are unpopulated, materialize the leased pass into `pddManagedCodexHome(env)`, atomically scrub `tokens.refresh_token` (`""`, mode `0600`) in the imported local Codex source file (preserving dotfiles symlinks by writing through the resolved target file) only when lease materialization succeeded so local `codex` cannot trigger `refresh_token_invalidated`, and apply any non-duplicate `--with` shares.
 - `pdd accounts use LABEL [--provider codex|claude]`: Resolve `LABEL` (scoped to `--provider` when passed, or exiting `2` when `LABEL` is ambiguous across providers), refuse `reauth_required` accounts with a clear re-authentication command, pin and materialize
-  `LABEL` in `pddManagedCodexHome(env)` or `pddManagedClaudeHome(env)` via `POST /v1/accounts/lease`, and show the remaining `5h`/`7d` `XX% left` summary.
+  `LABEL` in `pddManagedCodexHome(env)` or `pddManagedClaudeHome(env)` via `POST /v1/accounts/lease` with `allow_cooling: true` and `auto_rotate: false` so users can explicitly select even an empty/`cooling` account (while still refusing `paused` and `reauth_required` seats), persist the pinned seat state (`auto_rotate: false`) in `accounts-state.json`, and show the remaining `5h`/`7d` `XX% left` summary (noting `(pinned while cooling)` when `state === "cooling"`).
+- `pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--dry-run] [--yes] [--json]`:
+  Resolve `LABEL` via `resolveAccount`, require a `codex` account (`exitCode: 2` otherwise), refuse `reauth_required` and `paused` accounts with actionable messages, and allow `cooling` and `ready` Codex accounts.
+  - With `--dry-run`: call `resetCloudAccountUsage(account_id, { creditId, dryRun: true })` (strictly read-only, zero spend, allowed under default `reset: "never"` policy without prompting) and print available reset credits, earliest expiry, and selected credit (or structured JSON with `--json`).
+  - Without `--dry-run`: when running inside an Autopilot or automated agent step (`env.PDD_AUTOPILOT_RUN === "1"`, `env.PDD_AUTOPILOT_WORKER === "1"`, `env.PDD_CLOUD_STEP_ISOLATED === "1"`, or non-empty `env.PDD_AUTOPILOT_CONTEXT` / `env.PDD_AGENT_SESSION`), enforce local reset policy (`reset: "never"` default unless `env.PDD_ACCOUNTS_ALLOW_RESET === "1"` or `loadLoginPool({ cwd, env }, ports).reset === "allow"`, returning `exitCode: 1` when disallowed). Unless `--yes` is passed, require interactive TTY confirmation (`Spend 1 usage-limit reset credit on "<label>"? [y/N] `, failing with `exitCode: 2` in non-interactive shells without `--yes` or cancelling cleanly with `exitCode: 0` unless answered `y`/`yes`). Call `resetCloudAccountUsage(account_id, { creditId, dryRun: false })`, update local `accounts-state.json` when the reset account is active (clearing `cooling` and setting `state: "ready"`, `five_hour_used_percent: 0`, `weekly_used_percent: 0` from the reply), and print the reset summary (or structured JSON with `--json`).
 - `pdd accounts next [--provider codex|claude]`: Skip the current active account,
   switch `pddManagedCodexHome(env)` or `pddManagedClaudeHome(env)` to the next ready account
   (sorted by soonest `weekly_reset_at`) via `POST /v1/accounts/lease`, and show the remaining `5h`/`7d` `XX% left` summary.
