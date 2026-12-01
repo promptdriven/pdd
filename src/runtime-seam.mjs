@@ -2959,90 +2959,6 @@ function safeRequestIdDisplay(value) {
   }
 }
 
-function findExistingTryForFresh(cwd, words, rawOptions = {}, env = process.env, ports = {}) {
-  try {
-    const root = repoTopRoot(cwd);
-    if (!root) return null;
-    const realRoot = realpathSync(root);
-    const home = env?.HOME || process.env.HOME || homedir();
-    const stateRoot = resolve(env?.PDD_STATE_DIR || join(home, '.pdd', 'runtime'));
-    const repoKey = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
-    const repoStatePath = join(stateRoot, 'repos', `${repoKey}.json`);
-    if (!isSafeRegularJsonFile(repoStatePath, 4 * 1024 * 1024)) return null;
-    const repoState = JSON.parse(initialReadFileSync(repoStatePath, 'utf8'));
-    const tries = repoState?.tries;
-    if (!isPlainObject(tries) || Object.keys(tries).length === 0) return null;
-    const found = findTests({ root: realRoot }, ports);
-    if (rawOptions?.['--product'] === true) {
-      const journey = rawOptions['--journey'];
-      let target = null;
-      if (journey === undefined && words.length === 1) {
-        const normalized = normalizeSelectionWords(words, cwd, realRoot, found);
-        const selection = selectTests(found, normalized);
-        if (selection?.selected?.length === 1) target = selection.selected[0];
-      } else {
-        let journeyPaths = [];
-        try {
-          journeyPaths = selectJourneys(
-            (found.tests ?? []).map(test => ({ testPath: test.path, storyPath: test.storyPath })),
-            journey,
-            ports,
-          );
-        } catch {
-          journeyPaths = [];
-        }
-        if (!journeyPaths.length && journey === undefined) {
-          if (found.tests?.length === 1) {
-            target = found.tests[0];
-          }
-        } else {
-          const requested =
-            words.length > 0
-              ? new Set(selectTests(found, normalizeSelectionWords(words, cwd, realRoot, found))?.selected?.map(t => t.path) ?? [])
-              : null;
-          const matched = (found.tests ?? []).filter(
-            test => journeyPaths.includes(test.path) && (!requested || requested.has(test.path)),
-          );
-          if (matched.length === 1) target = matched[0];
-        }
-      }
-      if (target) {
-        return isPlainObject(tries[target.path])
-          ? { story: words.length === 1 ? words[0] : null, product: true, title: target.title || target.story || 'this product' }
-          : null;
-      }
-      if (journey === undefined && words.length === 0) {
-        const productEntries = Object.entries(tries).filter(([, value]) => isPlainObject(value?.product_setup));
-        if (productEntries.length === 1) {
-          return { story: null, product: true, title: 'this product' };
-        }
-      }
-      return null;
-    }
-    if (words.length === 1) {
-      const normalized = normalizeSelectionWords(words, cwd, realRoot, found);
-      const selection = selectTests(found, normalized);
-      const target = selection?.selected?.length === 1 ? selection.selected[0] : null;
-      if (!target) return null;
-      const existing = tries[target.path];
-      if (!isPlainObject(existing)) return null;
-      return { story: target.story, title: target.title || target.story };
-    }
-    if (words.length === 0) {
-      const wholeEntry = Object.entries(tries).find(([, value]) => isPlainObject(value?.simulation_scope));
-      if (wholeEntry) return { story: null, title: 'this project' };
-      const sorted = [...(found.tests ?? [])].sort((a, b) => a.path.localeCompare(b.path));
-      const first = sorted[0];
-      if (first && isPlainObject(tries[first.path])) {
-        return { story: first.story, title: first.title || first.story };
-      }
-    }
-  } catch {
-    /* Let runtimeRunTry report selection or repository errors. */
-  }
-  return null;
-}
-
 async function runCheckReconcileCommand(input = {}, ports = {}) {
   const stdout = ports.stdout ?? process.stdout;
   const stderr = ports.stderr ?? process.stderr;
@@ -4868,8 +4784,8 @@ export async function runTry(input = {}, ports = {}) {
   const cwd = input?.cwd ?? process.cwd();
   const validatedLiveLocal = validateLiveLocalOptions(input?.options ?? {}, 'try', cwd, rawForwardPorts.stderr ?? process.stderr);
   if (validatedLiveLocal.errorCode !== undefined) return validatedLiveLocal.errorCode;
-  const opts = validatedLiveLocal.options;
-  const normalizedInput = opts === (input?.options ?? {}) ? input : { ...input, options: opts };
+  let opts = validatedLiveLocal.options;
+  let normalizedInput = opts === (input?.options ?? {}) ? input : { ...input, options: opts };
   const freshRequested = opts['--fresh'] !== undefined;
   const words = commandWords(normalizedInput);
   if (opts['--live-local'] === true && words.some(isStandaloneProgramTarget)) {
@@ -4926,21 +4842,8 @@ export async function runTry(input = {}, ports = {}) {
       return 2;
     }
     if (!opts['--new'] && !isDirectProgramTarget) {
-      const existing = findExistingTryForFresh(cwd, words, opts, forwardPorts.env ?? process.env, forwardPorts);
-      if (existing) {
-        const productArgs = [
-          '--product',
-          ...(existing.story ? [existing.story] : []),
-          ...(typeof opts['--journey'] === 'string' && opts['--journey'] ? ['--journey', opts['--journey']] : []),
-        ].join(' ');
-        const targetCmd = existing.product
-          ? `pdd ${productArgs} --fresh --new`
-          : `pdd ${existing.story || '.'} --fresh --new`;
-        stderr.write(
-          `A Try for "${existing.title}" is already open. --fresh applies only to a new Try: run ${targetCmd} (it stops the open Try first).\n`,
-        );
-        return 2;
-      }
+      opts = { ...opts, '--new': true };
+      normalizedInput = { ...normalizedInput, options: opts };
     }
   }
   let runInput = normalizedInput;

@@ -1062,16 +1062,20 @@ test('#3594 R1 regressions: simulate --fresh --shell 0o600 single-session patch,
   assert.equal(modeInsideShell, 0o600, '.door.json must keep 0o600 permissions');
   assert.equal(JSON.parse(readFileSync(unrelatedDoorPath, 'utf8')).fresh, undefined, 'unrelated session door must remain untouched');
 
-  // Finding #4 (P1): simulate [STORY] --fresh without --new fails closed (exit 2) when a Try is already open!
+  // #3755: simulate [STORY] --fresh without --new implies --new and replaces the open Try cleanly.
   const postsBeforeReuse = fake.posts.length;
-  const reusePorts = portsFor({ HOME: setup.home, PDD_RUNTIME_URL: fake.origin, PDD_STATE_DIR: setup.state }, { openUrl: async () => true });
+  const reusePorts = portsFor(
+    { HOME: setup.home, PDD_RUNTIME_URL: fake.origin, PDD_STATE_DIR: setup.state },
+    { stdin: Readable.from([]), openUrl: async () => false, shell: async () => 0 },
+  );
   assert.equal(
     await seam.simulate({ words: ['place-order'], fresh: true, options: { '--no-wait': true }, cwd: setup.repo }, reusePorts.ports),
-    2,
-    'simulate --fresh without --new must fail closed when a Try is already open',
+    0,
+    `simulate --fresh without --new must imply --new and replace an open Try: ${reusePorts.ports.stderr.text}`,
   );
-  assert.match(reusePorts.ports.stderr.text, /--new/);
-  assert.equal(fake.posts.length, postsBeforeReuse, 'refused --fresh without --new must not silently reuse or post');
+  assert.doesNotMatch(reusePorts.ports.stderr.text, /applies only to a new Try/);
+  assert.ok(fake.posts.length > postsBeforeReuse, '--fresh without --new must dispatch a replacement Try');
+  assert.equal(fake.posts.filter(p => p.command === 'try').at(-1)?.request?.fresh, true);
 
   // Passing --new alongside --fresh replaces the open Try cleanly.
   const replacePorts = portsFor(
@@ -1194,34 +1198,34 @@ test('#3594 R2/R3 regression: pdd --product --fresh handles open, sibling, journ
     }, null, 2)}\n`,
   );
 
-  // 1. Explicit Story target `--product place-order --fresh` fails closed via resolved target branch and names the Story.
-  let invokedTry = false;
+  // 1. Explicit Story target `--product place-order --fresh` implies --new and proceeds cleanly.
+  let targetInput = null;
   const targetPorts = portsFor(
     { HOME: setup.home, PDD_STATE_DIR: setup.state },
-    { runTry: async () => { invokedTry = true; return 0; } },
+    { runTry: async input => { targetInput = input; return 0; } },
   );
   assert.equal(
     await seam.simulate({ words: ['place-order'], fresh: true, options: { '--product': true, '--no-wait': true }, cwd: setup.repo }, targetPorts.ports),
-    2,
-    '--product place-order --fresh without --new must fail closed when place-order has an open Try',
+    0,
+    targetPorts.ports.stderr.text,
   );
-  assert.match(targetPorts.ports.stderr.text, /pdd --product place-order --fresh --new/);
-  assert.equal(invokedTry, false);
+  assert.equal(targetInput?.options?.['--fresh'], true);
+  assert.equal(targetInput?.options?.['--new'], true);
 
-  // 2. Sibling Story target `--product unknown-item --fresh` (while place-order has an open product Try) MUST proceed cleanly!
-  let siblingInvoked = false;
+  // 2. Sibling Story target `--product unknown-item --fresh` proceeds cleanly with implied --new.
+  let siblingInput = null;
   const siblingPorts = portsFor(
     { HOME: setup.home, PDD_STATE_DIR: setup.state },
-    { runTry: async () => { siblingInvoked = true; return 0; } },
+    { runTry: async input => { siblingInput = input; return 0; } },
   );
   assert.equal(
     await seam.simulate({ words: ['unknown-item'], fresh: true, options: { '--product': true, '--no-wait': true }, cwd: setup.repo }, siblingPorts.ports),
     0,
     siblingPorts.ports.stderr.text,
   );
-  assert.equal(siblingInvoked, true, '--product unknown-item --fresh must NOT be falsely refused by place-order open Try');
+  assert.equal(siblingInput?.options?.['--new'], true, '--product unknown-item --fresh implies --new');
 
-  // 3. Explicit `--product --journey checkout --fresh` fails closed when checkout journey Try is open (and names --journey).
+  // 3. Explicit `--product --journey checkout --fresh` implies --new and proceeds cleanly.
   writeFileSync(
     repoStatePath,
     `${JSON.stringify({
@@ -1237,31 +1241,32 @@ test('#3594 R2/R3 regression: pdd --product --fresh handles open, sibling, journ
       },
     }, null, 2)}\n`,
   );
-  let journeyInvoked = false;
+  let journeyInput = null;
   const journeyPorts = portsFor(
     { HOME: setup.home, PDD_STATE_DIR: setup.state },
-    { runTry: async () => { journeyInvoked = true; return 0; } },
+    { runTry: async input => { journeyInput = input; return 0; } },
   );
   assert.equal(
     await seam.simulate({ words: [], fresh: true, options: { '--product': true, '--journey': 'checkout', '--no-wait': true }, cwd: setup.repo }, journeyPorts.ports),
-    2,
-    '--product --journey checkout --fresh without --new must fail closed when checkout journey Try is open',
+    0,
+    journeyPorts.ports.stderr.text,
   );
-  assert.match(journeyPorts.ports.stderr.text, /pdd --product --journey checkout --fresh --new/);
-  assert.equal(journeyInvoked, false);
+  assert.equal(journeyInput?.options?.['--fresh'], true);
+  assert.equal(journeyInput?.options?.['--new'], true);
 
-  // 4. Bare `--product --fresh` without --new fails closed when the unique open product Try matches, and `--new` proceeds.
-  let bareInvoked = false;
+  // 4. Bare `--product --fresh` without --new implies --new, and explicit `--new` also proceeds cleanly.
+  let bareInput = null;
   const prodPorts = portsFor(
     { HOME: setup.home, PDD_STATE_DIR: setup.state },
-    { runTry: async () => { bareInvoked = true; return 0; } },
+    { runTry: async input => { bareInput = input; return 0; } },
   );
   assert.equal(
     await seam.simulate({ words: [], fresh: true, options: { '--product': true, '--no-wait': true }, cwd: setup.repo }, prodPorts.ports),
-    2,
+    0,
+    prodPorts.ports.stderr.text,
   );
-  assert.match(prodPorts.ports.stderr.text, /pdd --product --fresh --new/);
-  assert.equal(bareInvoked, false);
+  assert.equal(bareInput?.options?.['--fresh'], true);
+  assert.equal(bareInput?.options?.['--new'], true);
 
   let newInvoked = false;
   const newProdPorts = portsFor(
