@@ -518,7 +518,7 @@ if (process.argv[2] === '--fail') {
   );
 
   // Second prompt with a linked SVG drawing + inline schema copy matching contracts/item.md#item_record
-  // so `pdd contracts`, `pdd contracts sync`, and `pdd lint --local` all exercise real data.
+  // so `pdd lint --local` exercises real contract data.
   const linkedIface = {
     status: 'draft',
     prose_sha256: 'HASH',
@@ -938,15 +938,13 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Discovery, help, version, completion
   'help', 'version', 'version.detailed', 'completion',
   // Core PDD workflow
-  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor',
+  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'jobs', 'mcp', 'upgrade', 'doctor',
   // Cloud accounts
   'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
   'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log',
   // Product
-  'product.status', 'product.next', 'product.start', 'product.contracts',
-  // Graph
-  'graph',
+  'product.status', 'product.next', 'product.start',
   // Autopilot
   'autopilot.start', 'autopilot.stop', 'autopilot.status',
   'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject',
@@ -1040,7 +1038,7 @@ test('discovery, help, version, and shell completion commands work end-to-end', 
   markExecuted('completion');
 });
 
-test('core local authoring commands: setup, init, status, files, owner, contracts, jobs, mcp, upgrade', async () => {
+test('core local authoring commands: setup, init, status, files, owner, jobs, mcp, upgrade', async () => {
   const fx = makeIsolatedFixture('core-local');
 
   // setup --yes: laptop-only — installs global skills to temp HOME without touching repo files
@@ -1129,24 +1127,6 @@ test('core local authoring commands: setup, init, status, files, owner, contract
   assert.equal(updateWrite.code, 2, updateWrite.stderr);
   assert.match(updateWrite.stderr, /read-only|Invariant:/i);
   markExecuted('update');
-
-  // contracts & contracts sync [--write]
-  const contractsRes = await fx.cli(['contracts']);
-  assert.equal(contractsRes.code, 0, contractsRes.stderr);
-  assert.match(contractsRes.stdout, /contracts\/item\.md#item_record/);
-  markExecuted('contracts');
-
-  const syncPreview = await fx.cli(['contracts', 'sync']);
-  assert.equal(syncPreview.code, 0, syncPreview.stderr);
-  assert.match(syncPreview.stdout, /prompts\/linked\.prompt\.md .* -> contracts\/item\.md#item_record/);
-  assert.match(syncPreview.stdout, /Preview: 1 files\. Use --write to apply\./);
-  const syncWrite = await fx.cli(['contracts', 'sync', '--write']);
-  assert.equal(syncWrite.code, 0, syncWrite.stderr);
-  assert.match(readFileSync(join(fx.repo, 'prompts', 'linked.prompt.md'), 'utf8'), /"\$contract":\s*"contracts\/item\.md#item_record"/);
-  const syncAfter = await fx.cli(['contracts', 'sync']);
-  assert.equal(syncAfter.code, 0, syncAfter.stderr);
-  assert.match(syncAfter.stdout, /Preview: 0 files\./);
-  markExecuted('contracts.sync');
 
   // jobs: clean empty state
   const jobsRes = await fx.cli(['jobs']);
@@ -1298,11 +1278,6 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.ok([0, 1, 3].includes(proveLocal.code), `unexpected pdd prove exit ${proveLocal.code}: ${proveLocal.stderr}`);
   assert.equal(JSON.parse(proveLocal.stdout).schema_version, 'pdd.prove.v1');
   markExecuted('prove');
-
-  // pdd product contracts (alias for pdd contracts)
-  const prodContracts = await fx.cli(['product', 'contracts']);
-  assert.equal(prodContracts.code, 0, prodContracts.stderr);
-  markExecuted('product.contracts');
 
   // Direct Prompt Interpreter execution: offline --stop, --save-last, Story, prompt file, and `.`
   const directStop = await fx.cli(['--stop', 'demo']);
@@ -1585,50 +1560,11 @@ test('all 3 product commands work end-to-end on real coffee-pickup product fixtu
   const directProduct = await fx.cli(['--product', '--no-open', '--no-wait']);
   assert.doesNotMatch(directProduct.stderr, /Unsupported command or options|ReferenceError|TypeError|SyntaxError/);
   assert.match(directProduct.stderr, /No tests found/);
-});
 
-test('graph and dependencies commands execute end-to-end safely offline', async () => {
-  const fx = makeIsolatedFixture('graph-deps');
-
-  // pdd graph offline (no saved graph -> clean summary, exit 0; never opens a browser)
-  const graphEmpty = await fx.cli(['graph', '--repo', 'example/cli-fixture']);
-  assert.equal(graphEmpty.code, 0, graphEmpty.stderr);
-  assert.match(graphEmpty.stdout, /Repository: example\/cli-fixture/);
-  assert.match(graphEmpty.stdout, /offline/);
-  assert.match(graphEmpty.stdout, /Review: 0 current/);
-
-  // Seed a cached graph in temp HOME and query a specific --issue
-  const cachedGraphPath = join(fx.home, '.cache', 'pdd', 'graph', 'example', 'cli-fixture.json');
-  mkdirSync(dirname(cachedGraphPath), { recursive: true });
-  writeFileSync(
-    cachedGraphPath,
-    JSON.stringify({
-      lastSync: '2026-11-18T12:00:00Z',
-      graph: {
-        repository: 'example/cli-fixture',
-        capturedAt: '2026-11-18T12:00:00Z',
-        nodes: [
-          {
-            key: 'https://github.com/example/cli-fixture/issues/1',
-            title: 'Root E2E issue',
-            dependencyState: 'ready',
-            reviewState: 'current',
-            executionState: 'idle',
-            eligible: true,
-            reasons: [],
-            blockers: [],
-            facts: [],
-          },
-        ],
-        edges: [],
-      },
-    }),
-  );
-  const graphSeeded = await fx.cli(['graph', '--repo', 'example/cli-fixture', '--issue', '1']);
-  assert.equal(graphSeeded.code, 0, graphSeeded.stderr);
-  assert.match(graphSeeded.stdout, /Root E2E issue/);
-  assert.match(graphSeeded.stdout, /no recorded open blocker/);
-  markExecuted('graph');
+  // Bare `pdd product` prints product help cleanly (exit 0)
+  const bareProduct = await fx.cli(['product']);
+  assert.equal(bareProduct.code, 0, bareProduct.stderr);
+  assert.match(bareProduct.stdout, /pdd product status/);
 });
 
 test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
@@ -1724,6 +1660,11 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['help', 'check'], match: /was removed.*Use pdd test/ },
     { args: ['help', 'sim'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
     { args: ['help', 'simulate'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
+    { args: ['graph'], match: /pdd graph was removed/ },
+    { args: ['autopilot', 'graph'], match: /pdd autopilot graph was removed/ },
+    { args: ['contracts'], match: /pdd contracts was removed/ },
+    { args: ['contracts', 'sync'], match: /pdd contracts was removed/ },
+    { args: ['product', 'contracts'], match: /pdd product contracts was removed/ },
     // Unknown commands & unknown/duplicate flags
     { args: ['not-a-real-command'], match: /Unknown command "not-a-real-command"/ },
     { args: ['--no-such-flag'], match: /Unsupported command or options/ },

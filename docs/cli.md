@@ -29,7 +29,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
-| [Advanced](#advanced) | `pdd accounts`, `pdd contracts`, `pdd product`, `pdd graph` |
+| [Advanced](#advanced) | `pdd accounts`, `pdd product` |
 
 ## Set up your machine and repo
 
@@ -233,24 +233,7 @@ More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and acc
 </details>
 
 <details>
-<summary><b>Shared records:</b> <code>pdd contracts</code></summary>
-
-A shared record is one schema that several prompts use. It lives in `contracts/`.
-
-<!-- BEGIN GENERATED: cli-commands:contracts -->
-| Command | What it does |
-|---|---|
-| `pdd contracts` | List shared records, their users and Stories stale since their last check; local working files only. |
-| `pdd contracts sync [--write]` | Show proposed changes for moving schema copies to references; apply only with --write. No interpreter calls. |
-| `pdd product contracts` | List shared product records, their users and Stories stale since their last check (alias: pdd contracts); local working files only. |
-<!-- END GENERATED: cli-commands:contracts -->
-
-More detail: [Shared records](cli-internals.md#shared-records).
-
-</details>
-
-<details>
-<summary><b>Product plans and the issue graph:</b> <code>pdd product</code>, <code>pdd graph</code>, <code>pdd --product</code></summary>
+<summary><b>Product plans:</b> <code>pdd product</code>, <code>pdd --product</code></summary>
 
 Use these commands for a product with several parts. See [Build a whole product](build-a-whole-product.md).
 
@@ -260,13 +243,9 @@ Use these commands for a product with several parts. See [Build a whole product]
 | `pdd product status [--json] [--through prompt-pr\|code]` | Count Stories by part and slice from the product plan; --through prompt-pr\|code selects the completion target; no interpreter calls. |
 | `pdd product next [--through prompt-pr\|code]` | Show ready planned runs and their start commands; --through prompt-pr\|code selects the completion target; no interpreter calls. |
 | `pdd product start RUN [--no-run] [--agent codex\|claude\|gemini\|agy\|ENTRY] [--through prompt-pr\|code] [--base BRANCH]` | Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr\|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls. |
-| `pdd graph` | Read native dependencies and saved reviews without AI. |
-| `pdd graph --open` | Open the local viewer. |
-| `pdd graph --issue N` | Select a root issue. |
-| `pdd graph --open --issue N --repo OWNER/REPO` | Open a selected issue in an explicit repository, including outside a checkout. |
 <!-- END GENERATED: cli-commands:product -->
 
-More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [GitHub API budget](cli-internals.md#github-api-budget).
+More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [Shared records](cli-internals.md#shared-records).
 
 </details>
 

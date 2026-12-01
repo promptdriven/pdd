@@ -38,16 +38,20 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
   assert.ok(baseline.includes('  pdd <PROMPT.md|STORY|.>'), 'Core workflow leads with direct prompt execution');
   assert.doesNotMatch(baseline, /\b(?:sim|simulate|simulator)\b/i, 'root help has zero sim/simulate/Simulator wording');
 
-  // Human-first group ordering: Core PDD workflow before Product & graph, Autopilot, Cloud accounts, Shell & help
+  // Human-first group ordering: Core PDD workflow before Product, Autopilot, Cloud accounts, Shell & help
   const coreIdx = baseline.indexOf('Core PDD workflow:');
-  const productIdx = baseline.indexOf('Product & graph (pdd product --help):');
+  const productIdx = baseline.indexOf('Product (pdd product --help):');
   const autopilotIdx = baseline.indexOf('Autopilot (pdd autopilot --help):');
   const accountsIdx = baseline.indexOf('Cloud accounts (pdd accounts --help):');
   const shellIdx = baseline.indexOf('Shell & help:');
-  assert.ok(coreIdx > 0 && coreIdx < productIdx, 'Core PDD workflow comes before Product & graph');
-  assert.ok(productIdx < autopilotIdx, 'Product & graph comes before Autopilot');
+  assert.ok(coreIdx > 0 && coreIdx < productIdx, 'Core PDD workflow comes before Product');
+  assert.ok(productIdx < autopilotIdx, 'Product comes before Autopilot');
   assert.ok(autopilotIdx < accountsIdx, 'Autopilot comes before Cloud accounts');
   assert.ok(accountsIdx < shellIdx, 'Cloud accounts comes before Shell & help');
+
+  // Removed commands do not appear in root help
+  assert.doesNotMatch(baseline, /\bpdd (?:graph|contracts)\b/);
+  assert.doesNotMatch(baseline, /\bpdd product contracts\b/);
 
   // Core commands come right at the top, not buried behind shell/help
   assert.ok(baseline.indexOf('  1. pdd setup') < baseline.indexOf('  pdd completion bash|zsh'));
@@ -104,6 +108,13 @@ test('3496: focused family and command help exposes complete options, defaults, 
   assert.match(startHelp, /--provider NAME/);
   assert.match(startHelp, /--once/);
   assert.doesNotMatch(startHelp, /--engine/);
+
+  // Bare `pdd product` prints `pdd product --help` cleanly (exit 0, empty stderr)
+  const bareProduct = await runHelp(['product']);
+  const productHelp = await runHelp(['product', '--help']);
+  assert.equal(bareProduct.exit, 0);
+  assert.equal(bareProduct.stderr, '');
+  assert.equal(bareProduct.stdout, productHelp.stdout);
 
   // Every top-level command family in PUBLIC_COMMAND_ROUTES is discoverable from root --help
   const rootText = renderHelp([], '/opt/pdd');

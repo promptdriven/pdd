@@ -117,7 +117,6 @@ import {
   roundedNumberTokens,
   resultOverall,
   runCheck as runtimeRunCheck,
-  runContracts as runtimeRunContracts,
   runDoorCall as runtimeRunDoorCall,
   runJobs as runtimeRunJobs,
   runMcp as runtimeRunMcp,
@@ -2382,15 +2381,6 @@ export function readContractHistory(input, ports = {}) {
   return withScenarioOverlay(
     { cwd, ports, interceptFd: true },
     () => runtimeReadContractHistory(input, seamSelectionPorts(withEligibilityDefault(ports, lazyEvidenceEligibility))),
-  );
-}
-
-export function runContracts(input, ports = {}) {
-  runtimeClientSlice();
-  const cwd = input?.cwd ?? process.cwd();
-  return withScenarioOverlay(
-    { cwd, ports, interceptFd: true },
-    () => runtimeRunContracts(input, seamSelectionPorts(withEligibilityDefault(ports, lazyEvidenceEligibility))),
   );
 }
 
@@ -5635,21 +5625,6 @@ export async function mcp(input = {}, ports = {}) {
     },
     ports,
   );
-}
-
-export function contracts(input = {}, ports = {}) {
-  const cwd = input?.cwd ?? input?.root;
-  const words = Array.isArray(input?.words) ? [...input.words] : input?.sync ? ['sync'] : [];
-  const options =
-    input?.options !== undefined
-      ? {
-          ...input.options,
-          ...(input?.write !== undefined && input.options['--write'] === undefined ? { '--write': input.write } : {}),
-        }
-      : input?.write !== undefined
-        ? { '--write': input.write }
-        : {};
-  return runContracts({ ...(cwd !== undefined ? { cwd } : {}), words, options }, ports);
 }
 
 export const source = Object.freeze({

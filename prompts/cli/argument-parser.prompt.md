@@ -2,7 +2,7 @@
 
 Own `src/argument-parser.mjs`; export `CommandInputError` (exitCode 2) and `parseArgv(argv, { resolveTarget } = {})`. Use only `PUBLIC_COMMAND_ROUTES` and `REMOVED_COMMANDS` from the [Command catalog](command-catalog.prompt.md) to resolve exact prefixes, direct Prompt Interpreter invocations, and declared operand/flag types with zero filesystem I/O inside this module. Return a fresh immutable local plan `{commandId, local, operands, options}` (or help plan). Do not emit service-adapter arguments or dispositions, private validators, or an execution-service enum.
 
-Empty argv, root `--help`/`-h`/`-help`/`help`, a [help topic](#help-topics), known exact command/group help, and direct interpreter help (`pdd . --help`, `pdd help .`, or valid leading direct interpreter options followed by a help flag) succeed; `-help` is accepted wherever `--help` is. Unknown command plus `--help`/`-h` still refuses with exit 2. A first word that is no known command, no removed command, no direct prompt/`.` target, no matched local Story/prompt stem from optional `resolveTarget`, and no option refuses with exactly `Unknown command "WORD". Run pdd --help to see the commands.`, with control characters in `WORD` shown as spaces. The catalog's version routes accept no unrelated arguments. `completion` requires exactly `bash` or `zsh`. Only a catalog route explicitly marked `passthrough: true` (`accounts.codex`) or direct prompt file execution collects trailing arguments verbatim into `operands`; no other route forwards native flags. Unknown/duplicate options, NUL/nonstrings, missing/extra operands, and excluded commands refuse clearly without printing raw invalid input. Never mutate the caller's array. A help flag cannot hide invalid trailing arguments.
+Empty argv, root `--help`/`-h`/`-help`/`help`, a [help topic](#help-topics), known exact command/group help, bare `pdd product` (returning focused product help `helpPrefix: ['product']`), and direct interpreter help (`pdd . --help`, `pdd help .`, or valid leading direct interpreter options followed by a help flag) succeed; `-help` is accepted wherever `--help` is. Unknown command plus `--help`/`-h` still refuses with exit 2. A first word that is no known command, no removed command, no direct prompt/`.` target, no matched local Story/prompt stem from optional `resolveTarget`, and no option refuses with exactly `Unknown command "WORD". Run pdd --help to see the commands.`, with control characters in `WORD` shown as spaces. The catalog's version routes accept no unrelated arguments. `completion` requires exactly `bash` or `zsh`. Only a catalog route explicitly marked `passthrough: true` (`accounts.codex`) or direct prompt file execution collects trailing arguments verbatim into `operands`; no other route forwards native flags. Unknown/duplicate options, NUL/nonstrings, missing/extra operands, and excluded commands refuse clearly without printing raw invalid input. Never mutate the caller's array. A help flag cannot hide invalid trailing arguments.
 
 ## Authoring
 
@@ -19,7 +19,7 @@ Check for removed commands first, before any other rule, also right after `help`
 | `check`, and `--lint` is one of the words after it | `pdd check --lint was removed. Use pdd lint.` |
 | `check`, any other words | `pdd check was removed. Use pdd test.` |
 
-2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command word is `simulate`, `sim`, `try`, `workflow`, or `approve` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
+2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, or `product contracts` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
 
 | Input | Line |
 |---|---|
@@ -28,6 +28,8 @@ Check for removed commands first, before any other rule, also right after `help`
 | `try`, any words | `pdd try was removed. Run pdd <PROMPT.md|STORY> instead.` |
 | `workflow`, any words | Actionable pointer to `/pdd` (or `$pdd`), `pdd prove`, and `pdd autopilot`. |
 | `approve`, any words | Actionable pointer to review and approve prompt changes directly in chat or GitHub PR review. |
+| `graph` or `autopilot graph`, any words | Actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies. |
+| `contracts` or `product contracts`, any words | Actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`. |
 
 ## Help topics
 

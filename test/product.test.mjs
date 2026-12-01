@@ -489,3 +489,55 @@ test('#3572: pdd product start forwards --through and --base through catalog, CL
     assert.equal(f2.state.starts.length, 0, JSON.stringify(bad));
   }
 });
+
+test('missing product/map.md returns friendly single-app guidance; bare pdd product prints help; status aligns columns and hides Stale legend when stale is 0', async t => {
+  // 1. Single-app repo without product/map.md
+  const emptyRepo = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-single-app-')));
+  t.after(() => rmSync(emptyRepo, { recursive: true, force: true }));
+  await assert.rejects(
+    readProduct({ cwd: emptyRepo }),
+    error => error.code === 'invalid-product' && error.message.includes('product/map.md'),
+  );
+  const expectedMissing = [
+    'This repository has no multi-part product plan (product/map.md).',
+    'Single-app repositories do not need pdd product. Use pdd status instead.',
+  ].join('\n');
+  for (const input of [
+    { command: 'status', cwd: emptyRepo },
+    { command: 'next', cwd: emptyRepo },
+    { command: 'start', run: 'app-1', cwd: emptyRepo },
+  ]) {
+    const res = await runProduct(input);
+    assert.equal(res.exitCode, 1, input.command);
+    assert.equal(res.message, expectedMissing, input.command);
+  }
+
+  // 2. Bare `pdd product` prints `pdd product --help` cleanly (exit 0, empty stderr)
+  assert.deepEqual(parseArgv(['product']), { commandId: 'help', local: 'help', helpPrefix: ['product'] });
+  const bareOut = stream(), bareErr = stream(), helpOut = stream(), helpErr = stream();
+  assert.equal(await runPdd(['product'], { stdout: bareOut, stderr: bareErr }), 0);
+  assert.equal(await runPdd(['product', '--help'], { stdout: helpOut, stderr: helpErr }), 0);
+  assert.equal(bareErr.text, '');
+  assert.equal(bareOut.text, helpOut.text);
+
+  // 3. `pdd product status` aligns table columns and omits Stale legend when stale count is 0, showing it only when stale > 0
+  const f = fixture(t);
+  const cleanRes = await runProduct({ command: 'status', cwd: f.cwd }, f.ports);
+  assert.equal(cleanRes.exitCode, 0);
+  assert.equal(cleanRes.message.includes('Stale = passed on older files'), false, 'omit Stale legend when stale === 0');
+  const cleanLines = cleanRes.message.split('\n');
+  const headerIdx = cleanLines.findIndex(line => line.startsWith('Part') && line.includes('Stories pass'));
+  assert.ok(headerIdx >= 0, cleanRes.message);
+  const headerLine = cleanLines[headerIdx];
+  const phoneLine = cleanLines[headerIdx + 1];
+  const journeysLine = cleanLines[headerIdx + 4];
+  assert.equal(phoneLine.indexOf('0 of 4'), headerLine.indexOf('Stories pass'));
+  assert.equal(journeysLine.indexOf('0 of 1'), headerLine.indexOf('Stories pass'));
+
+  // With one stale Story, the Stale legend appears
+  f.state.issues = [issue('phone-1')];
+  f.state.runs = [{ number: 81, state: 'running', rows: [{ story: 'P02-order', pass: true, current: false }] }];
+  const staleRes = await runProduct({ command: 'status', cwd: f.cwd }, f.ports);
+  assert.equal(staleRes.exitCode, 0);
+  assert.equal(staleRes.message.includes('Stale = passed on older files; a contract or prompt changed since.'), true);
+});
