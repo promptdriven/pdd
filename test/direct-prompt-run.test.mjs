@@ -402,7 +402,7 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
     [['--stop', 'todo'], /No open Try for "todo"/],
     [['--save-last', 'prompts/todo.prompt.md'], /--save-last takes an optional STORY/],
     [['--product', 'prompts/todo.prompt.md'], /--product composes the repository product maps/],
-    [['prompts/todo.prompt.md', '--cli'], /Run pdd prompts\/todo\.prompt\.md \[args\.\.\.\] directly/],
+    [['app-map.json', '--cli'], /Use --cli or --shell with a CLI prompt \(\.prompt\.md\) or Story, not app-map\.json/],
   ]) {
     const res = runBin(args, { cwd: fx.repo, home: fx.home, state: fx.state });
     assert.equal(res.status, 2, `${args.join(' ')} expected exit 2, got ${res.status}: stdout=${res.stdout}\nstderr=${res.stderr}`);

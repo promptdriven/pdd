@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs, { realpathSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -833,6 +833,444 @@ function rewriteLegacyCriterionMismatchPayload(payload, lookup) {
   return mutated;
 }
 
+const AFFECTED_DISCLAIMER = 'Affected checks only; this is not a full workflow pass. Required full-pass gates still apply.';
+const SANDBOX_FS_ERROR_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR']);
+const REFUSAL_HTTP_STATUSES = new Set([400, 413, 415, 422]);
+const DIRECT_CLI_ALLOWED_OPTION_KEYS = new Set(['--data', '--fresh', '--show-data', '-q', '--quiet']);
+const UUID_VALUE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class SeamAuthStop extends Error {
+  constructor(exitCode, message) {
+    super(message);
+    this.name = 'SeamAuthStop';
+    this.exitCode = exitCode;
+  }
+}
+
+function resolveGhExecutable(env, preferred) {
+  const pathEnv = env?.PATH ?? process.env.PATH ?? '';
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+  const candidates = [
+    ...(preferred ? [preferred] : []),
+    ...pathEnv.split(pathSep).filter(Boolean).map(folder => join(folder, 'gh')),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const stat = initialLstatSync(candidate);
+      if (!stat.isFile() && !stat.isSymbolicLink()) continue;
+      if (initialReadFileSync(candidate).subarray(0, 64).toString().includes('PDD Try launcher v1')) continue;
+      return realpathSync(candidate);
+    } catch { /* try next PATH entry */ }
+  }
+  return null;
+}
+
+function repoHasPlainMarkdownPrompt(cwd) {
+  const root = repoTopRoot(cwd);
+  if (!root) return false;
+  let visible;
+  try {
+    visible = gitFiles(root);
+  } catch {
+    return false;
+  }
+  for (const rel of visible) {
+    if (typeof rel !== 'string' || !rel.endsWith('.prompt.md')) continue;
+    try {
+      const text = initialReadFileSync(join(root, rel), 'utf8');
+      if (interfaceBlocks(text).length === 0) return true;
+    } catch { /* ignore unreadable file */ }
+  }
+  return false;
+}
+
+function wrapGhForLazyAuthStop(ports, { cwd, env, doorMode = false } = {}) {
+  const effectiveEnv = env ?? ports?.env ?? process.env;
+  const baseGh = typeof ports?.gh === 'function'
+    ? ports.gh
+    : (args => {
+        const executable = resolveGhExecutable(effectiveEnv, ports?.ghPath);
+        return executable
+          ? spawnSync(executable, args, { encoding: 'utf8', env: effectiveEnv, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 })
+          : { status: null, error: { code: 'ENOENT' } };
+      });
+  let plainCache = null;
+  return args => {
+    const result = baseGh(args);
+    if (Array.isArray(args) && args[0] === 'auth' && args[1] === 'token') {
+      const missingCli = result?.error?.code === 'ENOENT';
+      const signedOut = !missingCli && (result?.status !== 0 || !String(result?.stdout ?? '').trim());
+      if (missingCli || signedOut) {
+        if (plainCache === null) plainCache = repoHasPlainMarkdownPrompt(cwd);
+        if (plainCache) {
+          throw new SeamAuthStop(
+            doorMode ? 125 : 5,
+            missingCli ? 'Install the GitHub CLI, then run gh auth login' : 'Run gh auth login',
+          );
+        }
+      }
+    }
+    return result;
+  };
+}
+
+function nearestExistingDir(targetPath) {
+  let current = resolve(targetPath);
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      initialLstatSync(current);
+      return current;
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return current;
+      const parent = dirname(current);
+      if (parent === current) return current;
+      current = parent;
+    }
+  }
+  return current;
+}
+
+function probeRuntimeStateDirWritable(dirPath, { create = false } = {}) {
+  try {
+    const stat = initialStatSync(dirPath);
+    if (!stat.isDirectory()) {
+      return { ok: false, error: Object.assign(new Error('not a directory'), { code: 'ENOTDIR' }) };
+    }
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return { ok: true, error: null };
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return { ok: false, error: err };
+  }
+  if (!create) {
+    const ancestor = nearestExistingDir(dirPath);
+    try {
+      const st = initialStatSync(ancestor);
+      if (!st.isDirectory()) {
+        return { ok: false, error: Object.assign(new Error('not a directory'), { code: 'ENOTDIR' }) };
+      }
+      fs.accessSync(ancestor, fs.constants.W_OK | fs.constants.X_OK);
+      return { ok: true, error: null };
+    } catch (err) {
+      return { ok: false, error: err };
+    }
+  }
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return { ok: true, error: null };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function isSafeOwnedFallbackDir(dirPath, realRoot) {
+  try {
+    if (realRoot && isPathInside(realishPath(dirPath), realRoot)) return false;
+    const st = initialLstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function allocateSandboxFallbackStateDir(baseEnv, realRoot, { create = true } = {}) {
+  const tmpBase = resolve(
+    typeof baseEnv?.TMPDIR === 'string' && baseEnv.TMPDIR.trim() ? baseEnv.TMPDIR.trim() : tmpdir(),
+  );
+  if (realRoot && isPathInside(realishPath(tmpBase), realRoot)) return null;
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const deterministic = join(tmpBase, `pdd-runtime-${uidTag}`);
+
+  if (!create) {
+    return isSafeOwnedFallbackDir(deterministic, realRoot) ? deterministic : null;
+  }
+
+  let deterministicExists = false;
+  try {
+    initialLstatSync(deterministic);
+    deterministicExists = true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+
+  if (!deterministicExists) {
+    try {
+      fs.mkdirSync(deterministic, { mode: 0o700 });
+      fs.chmodSync(deterministic, 0o700);
+      if (isSafeOwnedFallbackDir(deterministic, realRoot)) return deterministic;
+    } catch { /* fall through to private mkdtemp */ }
+  } else if (isSafeOwnedFallbackDir(deterministic, realRoot)) {
+    try { fs.chmodSync(deterministic, 0o700); } catch { /* keep writable owned dir */ }
+    return deterministic;
+  }
+
+  try {
+    const privateDir = fs.mkdtempSync(join(tmpBase, 'pdd-runtime-'));
+    fs.chmodSync(privateDir, 0o700);
+    return isSafeOwnedFallbackDir(privateDir, realRoot) ? privateDir : null;
+  } catch {
+    return null;
+  }
+}
+
+function prepareRuntimeStateEnv({
+  env = process.env,
+  cwd = process.cwd(),
+  needsWrite = true,
+  forceFallback = false,
+  stderr = null,
+  quiet = false,
+} = {}) {
+  const baseEnv = env ?? process.env;
+  const root = repoTopRoot(cwd);
+  const realRoot = root ? realishPath(root) : null;
+  const explicitRaw = typeof baseEnv?.PDD_STATE_DIR === 'string' ? baseEnv.PDD_STATE_DIR.trim() : '';
+
+  if (explicitRaw) {
+    const explicitDir = resolve(explicitRaw);
+    if (realRoot && isPathInside(realishPath(explicitDir), realRoot)) {
+      return { env: baseEnv, stateDir: explicitDir, defaultDir: explicitDir, explicit: true, fellBack: false, error: null };
+    }
+    if (!needsWrite) {
+      return { env: baseEnv, stateDir: explicitDir, defaultDir: explicitDir, explicit: true, fellBack: false, error: null };
+    }
+    const check = probeRuntimeStateDirWritable(explicitDir, { create: false });
+    if (check.ok && !forceFallback) {
+      return { env: baseEnv, stateDir: explicitDir, defaultDir: explicitDir, explicit: true, fellBack: false, error: null };
+    }
+    if (check.error && SANDBOX_FS_ERROR_CODES.has(check.error.code)) {
+      return {
+        env: baseEnv,
+        stateDir: null,
+        defaultDir: explicitDir,
+        explicit: true,
+        fellBack: false,
+        error: {
+          exitCode: 2,
+          message: `Cannot write PDD_STATE_DIR "${explicitDir}" (${check.error.code}). Point PDD_STATE_DIR to a writable folder outside this repository and rerun.`,
+        },
+      };
+    }
+    return { env: baseEnv, stateDir: explicitDir, defaultDir: explicitDir, explicit: true, fellBack: false, error: null };
+  }
+
+  const home = typeof baseEnv?.HOME === 'string' && baseEnv.HOME.trim() ? baseEnv.HOME.trim() : homedir();
+  const defaultDir = resolve(join(home, '.pdd', 'runtime'));
+  if (realRoot && isPathInside(realishPath(defaultDir), realRoot)) {
+    return { env: baseEnv, stateDir: defaultDir, defaultDir, explicit: false, fellBack: false, error: null };
+  }
+
+  const probe = forceFallback
+    ? { ok: false, error: Object.assign(new Error('not writable'), { code: 'EACCES' }) }
+    : probeRuntimeStateDirWritable(defaultDir, { create: false });
+  if (probe.ok) {
+    return { env: baseEnv, stateDir: defaultDir, defaultDir, explicit: false, fellBack: false, error: null };
+  }
+  if (!probe.error || !SANDBOX_FS_ERROR_CODES.has(probe.error.code)) {
+    return { env: baseEnv, stateDir: defaultDir, defaultDir, explicit: false, fellBack: false, error: null };
+  }
+
+  const fallbackDir = allocateSandboxFallbackStateDir(baseEnv, realRoot, { create: needsWrite });
+  if (fallbackDir) {
+    if (needsWrite && !quiet && stderr && typeof stderr.write === 'function') {
+      stderr.write(`Note: ${defaultDir} is not writable (${probe.error.code}); using ${fallbackDir} for PDD runtime state (override with PDD_STATE_DIR).\n`);
+    }
+    return {
+      env: { ...baseEnv, PDD_STATE_DIR: fallbackDir },
+      stateDir: fallbackDir,
+      defaultDir,
+      explicit: false,
+      fellBack: true,
+      error: null,
+    };
+  }
+
+  if (!needsWrite) {
+    return { env: baseEnv, stateDir: defaultDir, defaultDir, explicit: false, fellBack: false, error: null };
+  }
+  return {
+    env: baseEnv,
+    stateDir: null,
+    defaultDir,
+    explicit: false,
+    fellBack: false,
+    error: {
+      exitCode: 2,
+      message: `Cannot write PDD runtime state directory "${defaultDir}" (${probe.error.code}), and temporary fallback is unavailable. Set PDD_STATE_DIR to a writable folder outside this repository and rerun.`,
+    },
+  };
+}
+
+function isRuntimeStateMkdirError(error, stateDir) {
+  if (!error || !SANDBOX_FS_ERROR_CODES.has(error.code)) return false;
+  if (error.syscall === 'mkdir') return true;
+  const msg = String(error.message ?? '');
+  return msg.includes('mkdir') && (!stateDir || msg.includes(stateDir) || msg.includes('.pdd/runtime'));
+}
+
+function extractValidationFieldSummary(errorObj, details) {
+  const fields = [];
+  const push = value => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !fields.includes(trimmed)) fields.push(trimmed);
+  };
+  const pushItem = item => {
+    if (typeof item === 'string') { push(item); return; }
+    if (!isPlainObject(item)) return;
+    push(item.field);
+    push(item.path);
+    push(item.name);
+    push(item.parameter);
+    push(item.param);
+    if (Array.isArray(item.loc) && item.loc.length > 0) {
+      push(item.loc.map(part => String(part ?? '')).filter(Boolean).join('.'));
+    } else {
+      push(item.loc);
+    }
+  };
+
+  push(errorObj?.field);
+  if (isPlainObject(details)) {
+    push(details.field);
+    push(details.path);
+    push(details.parameter);
+    push(details.param);
+    if (Array.isArray(details.fields)) {
+      for (const item of details.fields) pushItem(item);
+    } else if (isPlainObject(details.fields)) {
+      for (const key of Object.keys(details.fields)) push(key);
+    }
+    if (Array.isArray(details.errors)) {
+      for (const item of details.errors) pushItem(item);
+    }
+    if (Array.isArray(details.issues)) {
+      for (const item of details.issues) pushItem(item);
+    }
+  } else if (Array.isArray(details)) {
+    for (const item of details) pushItem(item);
+  }
+
+  if (!fields.length) return '';
+  const joined = fields.join(', ');
+  return joined.length > 240 ? `${joined.slice(0, 237)}...` : joined;
+}
+
+function rewriteNestedErrorDetailsPayload(parsed, status) {
+  if (!REFUSAL_HTTP_STATUSES.has(status) || !isPlainObject(parsed) || !isPlainObject(parsed.error)) return false;
+  if (typeof parsed.error.code !== 'string' || !parsed.error.code.trim()) return false;
+  const nestedDetails =
+    parsed.error.details !== undefined && parsed.error.details !== null
+      ? parsed.error.details
+      : parsed.error.fields !== undefined && parsed.error.fields !== null
+        ? { fields: parsed.error.fields }
+        : null;
+  let mutated = false;
+  if (parsed.details === undefined && nestedDetails !== null) {
+    parsed.details = nestedDetails;
+    mutated = true;
+  }
+  if (!(typeof parsed.error.section === 'string' && parsed.error.section.trim())) {
+    const fieldSummary = extractValidationFieldSummary(parsed.error, nestedDetails);
+    if (fieldSummary) {
+      parsed.error.section = fieldSummary;
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
+function buildAdmittedUnavailableFix({ cwd, promptArg, ports }) {
+  const root = repoTopRoot(cwd);
+  let promptRel = String(promptArg ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+  let setupId = null;
+  let storySlug = null;
+
+  if (root) {
+    try {
+      const realRoot = realpathSync(root);
+      const absPrompt = resolve(cwd, promptArg);
+      const rel = relative(realRoot, realishPath(absPrompt)).split(sep).join('/');
+      if (rel && !rel.startsWith('../') && rel !== '..') promptRel = rel;
+
+      const candidateNames = [];
+      try {
+        const promptText = initialReadFileSync(join(realRoot, promptRel), 'utf8');
+        const heading = promptText.match(/^#\s+(.+?)\s*$/m)?.[1]?.replace(/^`([^`]+)`$/, '$1');
+        if (heading && /^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(heading)) candidateNames.push(heading);
+      } catch { /* ignore */ }
+      const runBase = join(realRoot, '.pdd', 'run');
+      if (candidateNames.length === 0) {
+        try {
+          for (const entry of fs.readdirSync(runBase)) candidateNames.push(entry);
+        } catch { /* ignore */ }
+      }
+      for (const name of candidateNames) {
+        try {
+          const folder = join(runBase, name);
+          const sessionPath = join(folder, 'session.json');
+          const lastPath = join(folder, 'last.json');
+          const lastStat = initialLstatSync(lastPath);
+          if (lastStat.isSymbolicLink() || !lastStat.isFile()) continue;
+          if (initialLstatSync(sessionPath).isFile()) {
+            const session = JSON.parse(initialReadFileSync(sessionPath, 'utf8'));
+            if (session?.prompt && session.prompt !== promptRel) continue;
+          }
+          const last = JSON.parse(initialReadFileSync(lastPath, 'utf8'));
+          if (typeof last?.setupId === 'string' && UUID_VALUE_RE.test(last.setupId)) {
+            setupId = last.setupId;
+            break;
+          }
+        } catch { /* try next */ }
+      }
+
+      try {
+        const found = findTests({ root: realRoot }, ports);
+        const matches = [...new Set(
+          (found?.tests ?? [])
+            .filter(item => Array.isArray(item?.doc?.steps) && item.doc.steps.some(step => step?.entry_path === promptRel))
+            .map(item => item.story)
+            .filter(Boolean),
+        )].sort();
+        if (matches.length >= 1) storySlug = matches[0];
+      } catch { /* keep generic <STORY> fallback */ }
+    } catch { /* keep generic fallback */ }
+  }
+
+  const storyTarget = storySlug ?? '<STORY>';
+  const readHint = setupId ? ` Read the setup result with: pdd test --read ${setupId}.` : '';
+  return `Fix: Run pdd ${storyTarget} --cli (or pdd ${promptArg} --cli) for this prompt.${readHint}`;
+}
+
+function wrapDirectProgramAdmittedFallbackStream(baseStderr, { cwd, promptArg, ports }) {
+  if (!baseStderr || typeof baseStderr.write !== 'function') return baseStderr;
+  let sawAdmittedUnavailable = false;
+  return Object.assign(Object.create(baseStderr), {
+    ...(baseStderr.isTTY !== undefined ? { isTTY: baseStderr.isTTY } : {}),
+    write(chunk, ...rest) {
+      const text =
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.isBuffer(chunk) || chunk instanceof Uint8Array
+            ? Buffer.from(chunk).toString('utf8')
+            : String(chunk);
+      if (text.includes('admitted-interface-unavailable')) sawAdmittedUnavailable = true;
+      if (sawAdmittedUnavailable && text.includes('Fix: Read the saved setup result')) {
+        const replacement = buildAdmittedUnavailableFix({ cwd, promptArg, ports });
+        const rewritten = text.replace(
+          /Fix: Read the saved setup result[^\n]*/,
+          replacement,
+        );
+        return baseStderr.write(rewritten, ...rest);
+      }
+      return baseStderr.write(chunk, ...rest);
+    },
+  });
+}
+
 function wrapFetchForLegacyCriteriaDiagnostic(baseFetch, cwd, ports) {
   if (typeof baseFetch !== 'function' || baseFetch.__pddLegacyCriteriaWrapped) return baseFetch;
   const wrapped = async (url, init) => {
@@ -840,24 +1278,35 @@ function wrapFetchForLegacyCriteriaDiagnostic(baseFetch, cwd, ports) {
     if (!res || typeof res.clone !== 'function') return res;
     const contentType = String(res.headers?.get?.('content-type') ?? '');
     if (contentType && !contentType.includes('json')) return res;
+    const isRefusalStatus = REFUSAL_HTTP_STATUSES.has(res.status);
     let bodyText;
     try {
       bodyText = await res.clone().text();
     } catch {
       return res;
     }
-    if (!bodyText || !bodyText.includes('story-criterion-mismatch')) return res;
+    if (!bodyText) return res;
+    const hasLegacyMismatch = bodyText.includes('story-criterion-mismatch');
+    if (!hasLegacyMismatch && !isRefusalStatus) return res;
     let parsed;
     try {
       parsed = JSON.parse(bodyText);
     } catch {
       return res;
     }
-    const activeCwd = cwd ?? scenarioOverlayStorage.getStore()?.cwd ?? process.cwd();
-    const root = repoTopRoot(activeCwd);
-    if (!root) return res;
-    const lookup = buildLegacyCriterionBindingLookup(root, ports);
-    if (!rewriteLegacyCriterionMismatchPayload(parsed, lookup)) return res;
+    let mutated = false;
+    if (isRefusalStatus) {
+      mutated = rewriteNestedErrorDetailsPayload(parsed, res.status) || mutated;
+    }
+    if (hasLegacyMismatch) {
+      const activeCwd = cwd ?? scenarioOverlayStorage.getStore()?.cwd ?? process.cwd();
+      const root = repoTopRoot(activeCwd);
+      if (root) {
+        const lookup = buildLegacyCriterionBindingLookup(root, ports);
+        mutated = rewriteLegacyCriterionMismatchPayload(parsed, lookup) || mutated;
+      }
+    }
+    if (!mutated) return res;
     const headers = new Headers(res.headers);
     headers.delete('content-length');
     headers.delete('content-encoding');
@@ -2398,7 +2847,17 @@ export async function runJobs(input = {}, ports = {}) {
   const { NAMES } = await import('./shared/command-names.mjs');
   const commands = input?.client?.commands ?? [NAMES.test, NAMES.lint, NAMES.run];
   const client = { ...(input?.client ?? {}), commands };
-  return runtimeRunJobs({ ...input, client }, ports);
+  const baseEnv = input?.env ?? ports?.env ?? process.env;
+  const statePrep = prepareRuntimeStateEnv({
+    env: baseEnv,
+    cwd: input?.cwd ?? process.cwd(),
+    needsWrite: false,
+    stderr: ports?.stderr ?? process.stderr,
+    quiet: true,
+  });
+  const effectiveInput = statePrep.fellBack ? { ...input, env: statePrep.env, client } : { ...input, client };
+  const effectivePorts = statePrep.fellBack ? { ...ports, env: statePrep.env } : ports;
+  return runtimeRunJobs(effectiveInput, effectivePorts);
 }
 
 export async function checkRuntimeHealth(input, ports = {}) {
@@ -3613,25 +4072,46 @@ export async function runCheck(input = {}, ports = {}) {
   if (rawOptions['--bind-criteria']) {
     return runBindCriteria(normalizedInput, ports);
   }
+  const needsRuntimeStateWrite = !(
+    rawOptions['--files'] === true ||
+    rawOptions['--explain-bindings'] === true ||
+    rawOptions['--screen'] !== undefined ||
+    rawOptions['--read'] !== undefined ||
+    rawOptions['--reconcile'] !== undefined ||
+    rawOptions['--reconcile-stale'] !== undefined
+  );
+  const statePrep = prepareRuntimeStateEnv({
+    env: ports.env ?? process.env,
+    cwd: initialCwd,
+    needsWrite: needsRuntimeStateWrite,
+    stderr: ports.stderr ?? process.stderr,
+    quiet: rawOptions['--json'] === true,
+  });
+  if (statePrep.error) {
+    (ports.stderr ?? process.stderr).write(`${statePrep.error.message}\n`);
+    return statePrep.error.exitCode;
+  }
+  const statePorts = statePrep.fellBack ? { ...ports, env: statePrep.env } : ports;
+
   if (rawOptions['--reconcile'] !== undefined) {
-    return runCheckReconcileCommand(normalizedInput, ports);
+    return runCheckReconcileCommand(normalizedInput, statePorts);
   }
   if (rawOptions['--reconcile-stale'] !== undefined) {
-    return runCheckReconcileStaleCommand(normalizedInput, ports);
+    return runCheckReconcileStaleCommand(normalizedInput, statePorts);
   }
   const words = commandWords(input);
   const ergonomicsMod = await import('./core/test-ergonomics.mjs');
   const ergoPlan = ergonomicsMod.planTestErgonomicsOptions({ words, options: rawOptions });
   if (ergoPlan.mode === 'invalid') {
-    const stderr = ports.stderr ?? process.stderr;
+    const stderr = statePorts.stderr ?? process.stderr;
     stderr.write(`${ergoPlan.error}\n`);
     return 2;
   }
   if (ergoPlan.mode === 'affected-files') {
-    return runAffectedFilesDryRun(input, ports);
+    return runAffectedFilesDryRun(input, statePorts);
   }
   if (ergoPlan.mode === 'retry-unresolved') {
-    return runRetryUnresolvedCommand(input, ergoPlan, ports, ergonomicsMod);
+    return runRetryUnresolvedCommand(input, ergoPlan, statePorts, ergonomicsMod);
   }
   if (
     rawOptions['--affected'] !== undefined &&
@@ -3663,7 +4143,7 @@ export async function runCheck(input = {}, ports = {}) {
   await autoReconcileStaleIfNeeded({
     cwd: cwdForPre,
     options: rawOptions,
-    ports,
+    ports: statePorts,
     ergonomicsMod,
   });
   const screenRequested = rawOptions['--screen'] !== undefined;
@@ -3689,7 +4169,7 @@ export async function runCheck(input = {}, ports = {}) {
       : Promise.all([import('./svg-layout.mjs'), import('./repo-hygiene-lint.mjs')]),
     screenRequested ? import('./screen-compare.mjs') : Promise.resolve(null),
   ]);
-  const env = ports.env ?? process.env;
+  let env = statePorts.env ?? process.env;
   const client = input?.client
     ? { ...input.client, version: input.client.version ?? clientVersion() }
     : { version: clientVersion() };
@@ -3703,9 +4183,9 @@ export async function runCheck(input = {}, ports = {}) {
     client,
   };
   const cwd = effectiveInput?.cwd ?? process.cwd();
-  const lazyOverlay = { cwd, ports, map: undefined };
+  const lazyOverlay = { cwd, ports: statePorts, map: undefined };
 
-  const { onProjectLintResult, __skipAutoReconcile: _ignoreSkipAutoReconcile, autoReconcileTimeoutMs: _ignoreTimeout, ...rawForwardPorts } = ports;
+  const { onProjectLintResult, __skipAutoReconcile: _ignoreSkipAutoReconcile, autoReconcileTimeoutMs: _ignoreTimeout, ...rawForwardPorts } = statePorts;
   const forwardPorts = await withLiveLocalPorts(effectiveInput, rawForwardPorts);
   const defaultLintSvgLayouts = lintMods
     ? arg => {
@@ -3849,7 +4329,85 @@ export async function runCheck(input = {}, ports = {}) {
       }
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
-    const code = await runtimeRunCheck(effectiveInput, checkPorts);
+    const usesRemoteLazyProbe = !(
+      rawOptions['--local'] === true ||
+      rawOptions['--files'] === true ||
+      rawOptions['--explain-bindings'] === true ||
+      rawOptions['--screen'] !== undefined ||
+      rawOptions['--read'] !== undefined ||
+      rawOptions['--request'] !== undefined ||
+      rawOptions['--retry'] !== undefined ||
+      rawOptions['--reconcile'] !== undefined ||
+      rawOptions['--reconcile-stale'] !== undefined
+    );
+    if (usesRemoteLazyProbe) {
+      checkPorts.gh = wrapGhForLazyAuthStop(forwardPorts, { cwd, env: checkPorts.env ?? env, doorMode: false });
+    }
+    let code;
+    try {
+      code = await runtimeRunCheck(effectiveInput, checkPorts);
+    } catch (error) {
+      if (error instanceof SeamAuthStop) {
+        realStderr.write(`${error.message}\n`);
+        if (rawOptions['--affected'] === true) realStderr.write(`${AFFECTED_DISCLAIMER}\n`);
+        if (isJson) {
+          realStdout.write(`${JSON.stringify({
+            batch: null,
+            exit_code: error.exitCode,
+            lint_state: 'not run',
+            overall: 'not_run',
+            message: error.message,
+            rows: [],
+            problems: [],
+            warnings: [],
+          })}\n`);
+        }
+        return error.exitCode;
+      }
+      if (!statePrep.fellBack && isRuntimeStateMkdirError(error, statePrep.defaultDir)) {
+        const retryPrep = prepareRuntimeStateEnv({
+          env: statePorts.env ?? process.env,
+          cwd,
+          needsWrite: true,
+          forceFallback: true,
+          stderr: realStderr,
+          quiet: isJson,
+        });
+        if (retryPrep.error) {
+          realStderr.write(`${retryPrep.error.message}\n`);
+          return retryPrep.error.exitCode;
+        }
+        env = retryPrep.env;
+        checkPorts.env = freshRequested ? { ...retryPrep.env, CI: '1' } : retryPrep.env;
+        if (usesRemoteLazyProbe) {
+          checkPorts.gh = wrapGhForLazyAuthStop(forwardPorts, { cwd, env: checkPorts.env, doorMode: false });
+        }
+        try {
+          code = await runtimeRunCheck(effectiveInput, checkPorts);
+        } catch (retryError) {
+          if (retryError instanceof SeamAuthStop) {
+            realStderr.write(`${retryError.message}\n`);
+            if (rawOptions['--affected'] === true) realStderr.write(`${AFFECTED_DISCLAIMER}\n`);
+            if (isJson) {
+              realStdout.write(`${JSON.stringify({
+                batch: null,
+                exit_code: retryError.exitCode,
+                lint_state: 'not run',
+                overall: 'not_run',
+                message: retryError.message,
+                rows: [],
+                problems: [],
+                warnings: [],
+              })}\n`);
+            }
+            return retryError.exitCode;
+          }
+          throw retryError;
+        }
+      } else {
+        throw error;
+      }
+    }
     const isNonBatchMode =
       rawOptions['--local'] !== undefined ||
       rawOptions['--files'] !== undefined ||
@@ -3922,10 +4480,37 @@ export async function runCheck(input = {}, ports = {}) {
       }
     }
 
+    const fillMissingRefusalFields = doc => {
+      if (!isPlainObject(doc) || !Array.isArray(doc.rows)) return doc;
+      let changed = false;
+      const rows = doc.rows.map(row => {
+        if (!isPlainObject(row) || !Array.isArray(row.refusals)) return row;
+        let rowChanged = false;
+        const refusals = row.refusals.map(item => {
+          if (
+            isPlainObject(item) &&
+            (item.field === null || item.field === undefined) &&
+            typeof item.section === 'string' &&
+            item.section.trim() &&
+            (item.code === 'invalid-request' || (typeof item.engine_message === 'string' && item.engine_message.trim()))
+          ) {
+            rowChanged = true;
+            return { ...item, field: item.section };
+          }
+          return item;
+        });
+        if (!rowChanged) return row;
+        changed = true;
+        return { ...row, refusals };
+      });
+      return changed ? { ...doc, rows } : doc;
+    };
+
     const promotedRes = promoteTargetedSliceSummary(summary, eligibleTargetedSlices, checkPorts);
     if (promotedRes.promoted.length === 0) {
       if (isJson && isPlainObject(summary)) {
-        const joined = await withUncitedJson(summary);
+        const normalized = fillMissingRefusalFields(summary);
+        const joined = await withUncitedJson(normalized);
         realStdout.write(joined === summary ? capturedStdout.text : `${JSON.stringify(joined)}\n`);
       } else {
         if (capturedStdout.text) realStdout.write(capturedStdout.text);
@@ -4324,7 +4909,20 @@ export async function runTry(input = {}, ports = {}) {
       } catch {}
     }
   }
-  const forwardPorts = await withLiveLocalPorts(normalizedInput, rawForwardPorts);
+  const tryQuiet = opts['--quiet'] === true || opts['-q'] === true;
+  const tryStatePrep = prepareRuntimeStateEnv({
+    env: rawForwardPorts.env ?? process.env,
+    cwd,
+    needsWrite: !(opts['--show-data'] === true),
+    stderr: rawForwardPorts.stderr ?? process.stderr,
+    quiet: tryQuiet,
+  });
+  if (tryStatePrep.error) {
+    (rawForwardPorts.stderr ?? process.stderr).write(`${tryStatePrep.error.message}\n`);
+    return tryStatePrep.error.exitCode;
+  }
+  const stateForwardPorts = tryStatePrep.fellBack ? { ...rawForwardPorts, env: tryStatePrep.env } : rawForwardPorts;
+  const forwardPorts = await withLiveLocalPorts(normalizedInput, stateForwardPorts);
   const isDirectProgramTarget =
     words.length >= 1 &&
     typeof words[0] === 'string' &&
@@ -4443,9 +5041,28 @@ export async function runTry(input = {}, ports = {}) {
     } else if (opts['--product']) {
       stderr.write('pdd --product composes the repository product maps; omit standalone prompt files. Run pdd --product --help.\n');
       return 2;
-    } else if (opts['--cli'] || opts['--shell']) {
-      stderr.write(`Run pdd ${words[0]} [args...] directly for CLI prompts, or use pdd <STORY> --cli for a Story shell.\n`);
+    } else if ((opts['--cli'] || opts['--shell']) && basename(words[0]) === 'app-map.json') {
+      stderr.write('Use --cli or --shell with a CLI prompt (.prompt.md) or Story, not app-map.json.\n');
       return 2;
+    } else if (
+      words[0].endsWith('.prompt.md') &&
+      (words.length > 1 || ['--show-data', '-q', '--quiet'].some(key => opts[key] !== undefined))
+    ) {
+      const nextOpts = { ...opts };
+      if (nextOpts['--no-open'] === true) delete nextOpts['--no-open'];
+      for (const [key, value] of Object.entries(nextOpts)) {
+        const valid = key === '--data'
+          ? typeof value === 'string' && value.trim().length > 0
+          : DIRECT_CLI_ALLOWED_OPTION_KEYS.has(key) && typeof value === 'boolean';
+        if (!valid) {
+          stderr.write(`pdd: Invalid direct program option: ${key}. Direct CLI runs accept --data FILE, --fresh, --show-data, -q/--quiet, and --no-open.\n`);
+          stderr.write(`Fix: Remove ${key} when passing program arguments, or omit program arguments to open an interactive session with ${key}.\n`);
+          return 2;
+        }
+      }
+      if (nextOpts['--no-open'] !== opts['--no-open']) {
+        runInput = { ...normalizedInput, options: nextOpts };
+      }
     }
   }
   const [
@@ -4489,10 +5106,17 @@ export async function runTry(input = {}, ports = {}) {
     });
   const invokeRunTry = typeof rawTryOverride === 'function' ? rawTryOverride : runtimeRunTry;
   const lazyOverlay = { cwd, ports: forwardPorts, map: undefined };
+  const isDirectPromptRun = typeof rawTryOverride !== 'function' && words.length >= 1 && typeof words[0] === 'string' && words[0].endsWith('.prompt.md');
+  const tryDoorMode = Boolean(opts['--cli'] || opts['--shell'] || opts['--serve'] !== undefined);
+  const usesTryAuthProbe = typeof rawTryOverride !== 'function' && !opts['--stop'] && !opts['--save-last'] && !opts['--show-data'];
   const invoke = (tryInput, tryPorts) =>
-    withScenarioOverlay(lazyOverlay, () => {
+    withScenarioOverlay(lazyOverlay, async () => {
+      const rawStderr = tryPorts.stderr ?? process.stderr;
+      const tryStderr = isDirectPromptRun
+        ? wrapDirectProgramAdmittedFallbackStream(rawStderr, { cwd, promptArg: words[0], ports: tryPorts })
+        : rawStderr;
       const boundPorts = seamRuntimePorts(
-        withPortDefaults(withEligibilityDefault(tryPorts, lazyEvidenceEligibility), {
+        withPortDefaults(withEligibilityDefault({ ...tryPorts, stderr: tryStderr }, lazyEvidenceEligibility), {
           tryLauncherUrl: TRY_LAUNCHER_URL,
           agentBridge: defaultAgentBridge,
           loadAgentDefinitions: tryPorts.loadAgentDefinitions ?? tryPorts.agents?.loadDefinitions ?? loadAgentDefinitions,
@@ -4508,7 +5132,45 @@ export async function runTry(input = {}, ports = {}) {
         }),
         { cwd },
       );
-      return invokeRunTry(tryInput, boundPorts);
+      if (usesTryAuthProbe) {
+        boundPorts.gh = wrapGhForLazyAuthStop(tryPorts, { cwd, env: boundPorts.env ?? tryPorts.env ?? process.env, doorMode: tryDoorMode });
+      }
+      try {
+        return await invokeRunTry(tryInput, boundPorts);
+      } catch (error) {
+        if (error instanceof SeamAuthStop) {
+          rawStderr.write(`${error.message}\n`);
+          return error.exitCode;
+        }
+        if (!tryStatePrep.fellBack && isRuntimeStateMkdirError(error, tryStatePrep.defaultDir)) {
+          const retryPrep = prepareRuntimeStateEnv({
+            env: tryPorts.env ?? process.env,
+            cwd,
+            needsWrite: true,
+            forceFallback: true,
+            stderr: rawStderr,
+            quiet: tryQuiet,
+          });
+          if (retryPrep.error) {
+            rawStderr.write(`${retryPrep.error.message}\n`);
+            return retryPrep.error.exitCode;
+          }
+          boundPorts.env = retryPrep.env;
+          if (usesTryAuthProbe) {
+            boundPorts.gh = wrapGhForLazyAuthStop(tryPorts, { cwd, env: retryPrep.env, doorMode: tryDoorMode });
+          }
+          try {
+            return await invokeRunTry(tryInput, boundPorts);
+          } catch (retryError) {
+            if (retryError instanceof SeamAuthStop) {
+              rawStderr.write(`${retryError.message}\n`);
+              return retryError.exitCode;
+            }
+            throw retryError;
+          }
+        }
+        throw error;
+      }
     });
 
   const skipSeamAutoScreenTab = typeof rawTryOverride !== 'function' && runtimeClientSupportsPlainProseUi();
@@ -4738,13 +5400,25 @@ export async function runProgram(input = {}, ports = {}) {
     import('./shared/line-reader.mjs'),
   ]);
   const cwd = input?.cwd ?? process.cwd();
+  const statePrep = prepareRuntimeStateEnv({
+    env: ports.env ?? process.env,
+    cwd,
+    needsWrite: true,
+    stderr: ports.stderr ?? process.stderr,
+    quiet: Boolean(input?.options?.['--quiet'] || input?.options?.['-q']),
+  });
+  if (statePrep.error) {
+    (ports.stderr ?? process.stderr).write(`${statePrep.error.message}\n`);
+    return statePrep.error.exitCode;
+  }
+  const effectivePorts = statePrep.fellBack ? { ...ports, env: statePrep.env } : ports;
   return runtimeRunProgram(
     input,
     seamRuntimePorts(
-      withPortDefaults(ports, {
+      withPortDefaults(effectivePorts, {
         lineReader,
-        redaction: seamRedaction(ports),
-        files: wrapCaseFilesForShortJson(ports.files, ports),
+        redaction: seamRedaction(effectivePorts),
+        files: wrapCaseFilesForShortJson(effectivePorts.files, effectivePorts),
       }),
       { cwd },
     ),
@@ -4782,18 +5456,30 @@ export async function runMcp(input, ports = {}) {
     import('./product-documents.mjs'),
   ]);
   const cwd = input?.cwd ?? process.cwd();
+  const statePrep = prepareRuntimeStateEnv({
+    env: ports.env ?? process.env,
+    cwd,
+    needsWrite: true,
+    stderr: ports.stderr ?? process.stderr,
+    quiet: false,
+  });
+  if (statePrep.error) {
+    (ports.stderr ?? process.stderr).write(`${statePrep.error.message}\n`);
+    return statePrep.error.exitCode;
+  }
+  const effectivePorts = statePrep.fellBack ? { ...ports, env: statePrep.env } : ports;
   return runtimeRunMcp(
     input,
     seamRuntimePorts(
-      withPortDefaults(withEligibilityDefault(ports, lazyEvidenceEligibility), {
+      withPortDefaults(withEligibilityDefault(effectivePorts, lazyEvidenceEligibility), {
         clientVersion: clientVersion(),
         tryLauncherUrl: TRY_LAUNCHER_URL,
         parseProductDocuments,
         parseProductWorldWriters,
         saveDoorCase,
         applyPendingCaseWithHandoff,
-        files: wrapCaseFilesForShortJson(ports.files, ports),
-        redaction: seamRedaction(ports),
+        files: wrapCaseFilesForShortJson(effectivePorts.files, effectivePorts),
+        redaction: seamRedaction(effectivePorts),
       }),
       { cwd, wrapStdout: false },
     ),
