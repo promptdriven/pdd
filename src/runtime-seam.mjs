@@ -56,18 +56,15 @@ import {
   executableInterfaceText,
   executeLocalCommand,
   extractPromptClauses,
-  fillHashes as rawFillHashes,
   findTests as rawFindTests,
   failedCheckCount,
   format,
   formatSize,
-  formatWarningLines,
   gitFiles,
   hasProgress,
   hasPromptInterface,
   indexClauseTable,
   interfaceBlocks,
-  interfaceFormatWarnings,
   interfaceKindProblems,
   interfaceSchemaProblems,
   isSecretPath,
@@ -75,7 +72,6 @@ import {
   jsonSafe,
   loadRuntimeClient as runtimeLoadClient,
   loadRuntimeWorkspace,
-  migrateRuntimeWorkspace as runtimeMigrateWorkspace,
   numberWarnings,
   observeTryCall as runtimeObserveTryCall,
   openCli as runtimeOpenCli,
@@ -87,10 +83,7 @@ import {
   outcomeText,
   parsePromptFrontmatter,
   parseScenarioJson,
-  planProgramCase,
-  planProgramSession,
   preflight as rawPreflight,
-  prepareProgramInvocation,
   providerText,
   productTapCallBound,
   progressText,
@@ -121,7 +114,6 @@ import {
   runDoorCall as runtimeRunDoorCall,
   runJobs as runtimeRunJobs,
   runMcp as runtimeRunMcp,
-  runProgram as runtimeRunProgram,
   runShim as runtimeRunShim,
   runTry as runtimeRunTry,
   runtimeAgentPacketSlice,
@@ -133,13 +125,11 @@ import {
   runtimePreflightSlice as rawRuntimePreflightSlice,
   runtimePromptClausesSlice,
   runtimeScenarioJsonSlice,
-  runtimeWorkspaceMigrationStore as rawRuntimeWorkspaceMigrationStore,
   runtimeWorkspaceSlice,
   saveDoorCaseResult as rawSaveDoorCaseResult,
   saveLast as runtimeSaveLast,
   savedStoryEvidence as rawSavedStoryEvidence,
   scenarioShapeRefusal,
-  schemaKeywordWarningLines,
   selectCheckTests,
   selectJourneys as rawSelectJourneys,
   sha256,
@@ -1869,10 +1859,6 @@ export function captureSource(root, options, ports = {}) {
 }
 captureSource.isDefaultCapture = true;
 
-export function fillHashes(input, ports = {}) {
-  return rawFillHashes(input, seamSelectionPorts(ports));
-}
-
 export function createStrictSourceAccess(root, workspace, ports = {}) {
   const selPorts = seamSelectionPorts(ports);
   const rawAccess = rawCreateStrictSourceAccess(root, workspace, selPorts);
@@ -2646,7 +2632,6 @@ export function runtimePreflightSlice() {
     captureSource,
     createStrictSourceAccess,
     expectedTestPath,
-    fillHashes,
     findTests,
     hasAcceptance,
     isStoryPath,
@@ -2719,7 +2704,6 @@ export function runtimeClientSlice() {
     reconcileCheckReceipt,
     reconcileStaleReservations,
     runtimeOrigin,
-    runtimeWorkspaceMigrationStore,
     resendableStoryChecks,
     saveDoorCase,
     saveDoorCaseResult,
@@ -5394,41 +5378,6 @@ export async function reconcileStaleReservations(input = {}, ports = {}) {
   );
 }
 
-export async function runProgram(input = {}, ports = {}) {
-  const [, { lineReader }] = await Promise.all([
-    import('./secret-redaction.mjs'),
-    import('./shared/line-reader.mjs'),
-  ]);
-  const cwd = input?.cwd ?? process.cwd();
-  const statePrep = prepareRuntimeStateEnv({
-    env: ports.env ?? process.env,
-    cwd,
-    needsWrite: true,
-    stderr: ports.stderr ?? process.stderr,
-    quiet: Boolean(input?.options?.['--quiet'] || input?.options?.['-q']),
-  });
-  if (statePrep.error) {
-    (ports.stderr ?? process.stderr).write(`${statePrep.error.message}\n`);
-    return statePrep.error.exitCode;
-  }
-  const effectivePorts = statePrep.fellBack ? { ...ports, env: statePrep.env } : ports;
-  return runtimeRunProgram(
-    input,
-    seamRuntimePorts(
-      withPortDefaults(effectivePorts, {
-        lineReader,
-        redaction: seamRedaction(effectivePorts),
-        files: wrapCaseFilesForShortJson(effectivePorts.files, effectivePorts),
-      }),
-      { cwd },
-    ),
-  );
-}
-
-export async function run(input = {}, ports = {}) {
-  return runProgram(input, ports);
-}
-
 export function createTryTools(input, ports = {}) {
   const lazyParseProductDocuments = (...args) => hostProductDocuments().parseProductDocuments(...args);
   const lazyParseProductWorldWriters = (...args) => hostProductDocuments().parseProductWorldWriters(...args);
@@ -5615,14 +5564,6 @@ function seamCasePorts(ports = {}) {
     ...base,
     files: wrapCaseFilesForShortJson(ports.files, ports),
   };
-}
-
-export async function migrateRuntimeWorkspace(input, ports = {}) {
-  return runtimeMigrateWorkspace(input, seamCasePorts(withEligibilityDefault(ports, lazyEvidenceEligibility)));
-}
-
-export function runtimeWorkspaceMigrationStore(input, given = {}) {
-  return rawRuntimeWorkspaceMigrationStore(input, seamCasePorts(given));
 }
 
 function normalizeSavedCaseCriteria(root, saved, options, ports) {
@@ -6409,13 +6350,11 @@ export {
   failedCheckCount,
   format,
   formatSize,
-  formatWarningLines,
   gitFiles,
   hasProgress,
   hasPromptInterface,
   indexClauseTable,
   interfaceBlocks,
-  interfaceFormatWarnings,
   interfaceKindProblems,
   interfaceSchemaProblems,
   isSecretPath,
@@ -6430,9 +6369,6 @@ export {
   outcomeText,
   parsePromptFrontmatter,
   parseScenarioJson,
-  planProgramCase,
-  planProgramSession,
-  prepareProgramInvocation,
   providerText,
   productTapCallBound,
   progressText,
@@ -6455,7 +6391,6 @@ export {
   runtimeScenarioJsonSlice,
   runtimeWorkspaceSlice,
   scenarioShapeRefusal,
-  schemaKeywordWarningLines,
   selectCheckTests,
   sha256,
   sinceText,

@@ -628,17 +628,34 @@ test('SEAM2: src/runtime-seam.mjs imports only @promptdriven/runtime-client root
     'projectCheckReconciliation',
     'reconcileCheckReceipt',
   ];
+  const seamRetiredRuntimeExports = new Set([
+    'fillHashes',
+    'formatWarningLines',
+    'interfaceFormatWarnings',
+    'migrateRuntimeWorkspace',
+    'planProgramCase',
+    'planProgramSession',
+    'prepareProgramInvocation',
+    'run',
+    'runProgram',
+    'runtimeWorkspaceMigrationStore',
+    'schemaKeywordWarningLines',
+  ]);
+  const activeEntryKeys = Object.keys(entry).filter(key => !seamRetiredRuntimeExports.has(key));
   assert.deepEqual(
     Object.keys(seam).sort(),
-    [...new Set([...Object.keys(entry), ...seamOnlyHostExports, ...seamForwardCompatExports])].sort(),
+    [...new Set([...activeEntryKeys, ...seamOnlyHostExports, ...seamForwardCompatExports])].sort(),
   );
   for (const key of seamOnlyHostExports) {
     assert.equal(Object.hasOwn(entry, key), false, `cut host symbol ${key} must not remain on @promptdriven/runtime-client`);
   }
+  for (const key of seamRetiredRuntimeExports) {
+    assert.equal(Object.hasOwn(seam, key), false, `retired runtime symbol ${key} must not remain on src/runtime-seam.mjs`);
+  }
   for (const key of seamForwardCompatExports) {
     assert.equal(typeof seam[key], 'function', `forward-compatible seam export ${key} must be a function`);
   }
-  for (const key of Object.keys(entry)) {
+  for (const key of activeEntryKeys) {
     assert.equal(typeof seam[key], typeof entry[key], `seam export ${key} must match typeof @promptdriven/runtime-client`);
   }
 });
@@ -1221,76 +1238,57 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
   const tmp = mkdtempSync(join(tmpdir(), 'pdd-r2-2-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-  // 1. Legacy readEvidenceEligibility override wins on migrateRuntimeWorkspace.
-  const projRoot = join(tmp, 'proj');
+  // 1. Legacy readEvidenceEligibility override wins on buildProjectCard.
   const dstRoot = join(tmp, 'dst');
-  for (const dir of [projRoot, dstRoot]) {
-    mkdirSync(join(dir, 'prompts'), { recursive: true });
-    mkdirSync(join(dir, 'user_stories'), { recursive: true });
-    mkdirSync(join(dir, 'tests'), { recursive: true });
-    execFileSync('git', ['init', '-q'], { cwd: dir });
-    const iface = {
-      status: 'draft',
-      prose_sha256: '',
-      entries: [{
-        operation: 'main',
-        input_schema: { type: 'object', properties: { argv: { type: 'array', items: { type: 'string' } } }, required: ['argv'], additionalProperties: false },
-        result_schema: { type: 'object', properties: { stdout: { type: 'string' } }, required: ['stdout'], additionalProperties: false },
-        errors: [],
-      }],
-      calls: [],
-      resources: [],
-      limits: { max_steps: 1, max_model_calls: 1 },
-    };
-    const promptBody = () => `# Tool\n\nEcho.\n\n## Dependencies\n\nNone.\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${JSON.stringify(iface)}\n\`\`\`\n</details>\n`;
-    iface.prose_sha256 = seam.proseSha256(promptBody());
-    writeFileSync(join(dir, 'prompts/tool.prompt.md'), promptBody());
-    writeFileSync(join(dir, 'user_stories/tool.md'), '# Tool\n\nI can echo.\n\n## Acceptance criteria\n\n1. Echo works.\n');
-    writeFileSync(
-      join(dir, 'tests/tool.json'),
-      JSON.stringify({
-        schema_version: 'prompt-runtime.program-scenario.v1',
-        story_path: 'user_stories/tool.md',
-        criteria: [{ id: 'AC1', text: 'Echo works.' }],
-        initial_world: {},
-        steps: [{ step_id: 's1', entry_path: 'prompts/tool.prompt.md', operation: 'main', input: { argv: [] }, checks: [{ criterion_id: 'AC1', target: 'result', path: '/stdout', op: 'equals', value: 'ok' }] }],
-      }, null, 2) + '\n',
-    );
-    execFileSync('git', ['add', '.'], { cwd: dir });
-  }
-  const captured = seam.captureSource(realpathSync(projRoot), { tests: ['tests/tool.json'], appMap: null });
-  let legacyEligibilityCalls = 0;
-  const migrationPreview = await seam.migrateRuntimeWorkspace(
-    {
-      root: dstRoot,
-      projectionRoot: projRoot,
-      mappings: [
-        { from: 'prompts/tool.prompt.md', to: 'prompts/tool.prompt.md' },
-        { from: 'user_stories/tool.md', to: 'user_stories/tool.md' },
-        { from: 'tests/tool.json', to: 'tests/tool.json' },
-      ],
-      write: false,
-    },
-    {
-      evidenceEligibility: undefined,
-      readEvidenceEligibility: () => {
-        legacyEligibilityCalls += 1;
-        return { state: 'eligible', reason: null };
-      },
-      store: {
-        inventory: async () => [{
-          id: 'batch-1',
-          kind: 'batch',
-          raw: '{}',
-          record: { batch: 'batch-1', rows: [{ test: 'tests/tool.json' }], source_sha256: captured.sha256 },
-        }],
-      },
-    },
+  mkdirSync(join(dstRoot, 'prompts'), { recursive: true });
+  mkdirSync(join(dstRoot, 'user_stories'), { recursive: true });
+  mkdirSync(join(dstRoot, 'tests'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dstRoot });
+  const iface = {
+    status: 'draft',
+    prose_sha256: '',
+    entries: [{
+      operation: 'main',
+      input_schema: { type: 'object', properties: { argv: { type: 'array', items: { type: 'string' } } }, required: ['argv'], additionalProperties: false },
+      result_schema: { type: 'object', properties: { stdout: { type: 'string' } }, required: ['stdout'], additionalProperties: false },
+      errors: [],
+    }],
+    calls: [],
+    resources: [],
+    limits: { max_steps: 1, max_model_calls: 1 },
+  };
+  const promptBody = () => `# Tool\n\nEcho.\n\n## Dependencies\n\nNone.\n\n<details><summary>Runtime interface</summary>\n\n\`\`\`json\n${JSON.stringify(iface)}\n\`\`\`\n</details>\n`;
+  iface.prose_sha256 = seam.proseSha256(promptBody());
+  writeFileSync(join(dstRoot, 'prompts/tool.prompt.md'), promptBody());
+  writeFileSync(join(dstRoot, 'user_stories/tool.md'), '# Tool\n\nI can echo.\n\n## Acceptance criteria\n\n1. Echo works.\n');
+  writeFileSync(
+    join(dstRoot, 'tests/tool.json'),
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/tool.md',
+      criteria: [{ id: 'AC1', text: 'Echo works.' }],
+      initial_world: {},
+      steps: [{ step_id: 's1', entry_path: 'prompts/tool.prompt.md', operation: 'main', input: { argv: [] }, checks: [{ criterion_id: 'AC1', target: 'result', path: '/stdout', op: 'equals', value: 'ok' }] }],
+    }, null, 2) + '\n',
   );
+  execFileSync('git', ['add', '.'], { cwd: dstRoot });
+  const stateDir = join(tmp, 'state');
+  const batchDir = join(stateDir, 'batches', '20261201-080000-abcd');
+  mkdirSync(batchDir, { recursive: true });
+  writeFileSync(join(batchDir, 'summary.json'), JSON.stringify({ repo: realpathSync(dstRoot), summary_line: '1 passed', rows: [{ story: 'user_stories/tool.md', state: 'passed' }] }));
+  writeFileSync(join(batchDir, 'batch.json'), JSON.stringify({ rows: [{ test: 'tests/tool.json' }], source_sha256: 'a'.repeat(64), created_at: new Date().toISOString() }));
+  let legacyEligibilityCalls = 0;
+  const card = seam.buildProjectCard({
+    root: dstRoot,
+    env: { PDD_STATE_DIR: stateDir },
+    evidenceEligibility: undefined,
+    readEvidenceEligibility: () => {
+      legacyEligibilityCalls += 1;
+      return { state: 'eligible', reason: null };
+    },
+  });
   assert.equal(legacyEligibilityCalls, 1);
-  assert.equal(migrationPreview.state, 'preview');
-  assert.deepEqual(migrationPreview.unresolved, []);
-  assert.equal(migrationPreview.items[0]?.state, 'ready');
+  assert.equal(typeof card.text, 'string');
 
   // 2. Legacy readEvidenceEligibility & redactSecrets overrides win on createTryGuide; synchronous runContracts works.
   let guideLegacyCalls = 0;
