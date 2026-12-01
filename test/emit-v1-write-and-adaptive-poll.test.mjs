@@ -221,8 +221,13 @@ test('runCheck adaptive polling uses 250ms initial poll, preserves 429/Retry-Aft
   // 4. Interrupt signal (AbortSignal) wakes adaptive sleep immediately without hanging.
   globalThis.setTimeout = realSetTimeout;
   let stallForever = true;
+  let interruptHandler = null;
+  let interruptTimer = null;
+  let abortStart = Date.now();
   const fakeStall = await fakeRuntime(t, (entry, f) => {
     if (entry.method === 'POST' && entry.command === 'lint') {
+      abortStart = Date.now();
+      interruptTimer = realSetTimeout(() => interruptHandler?.(), 30);
       return { status: 202, json: f.job(entry.request.requestId, 'lint', 'queued', null, 0) };
     }
     const id = entry.url.split('/').at(-1);
@@ -230,15 +235,14 @@ test('runCheck adaptive polling uses 250ms initial poll, preserves 429/Retry-Aft
   });
   fakeStall.capacity = () => ({ status: 200, json: { maintenance: false, available: true, remaining: 10, features: ['lint-tests', 'lazy-interfaces'] } });
   const ioAbort = captureStreams();
-  const abortStart = Date.now();
   const codeAbort = await seam.lint(
     { cwd: root, words: ['greet-user'], options: { '--json': true } },
     {
       env: { ...process.env, PDD_RUNTIME_URL: fakeStall.origin },
       gh: fakeGh,
       onInterrupt: handler => {
-        const timer = realSetTimeout(() => handler(), 30);
-        return () => clearTimeout(timer);
+        interruptHandler = handler;
+        return () => { interruptHandler = null; if (interruptTimer) clearTimeout(interruptTimer); };
       },
       ...ioAbort,
     },
