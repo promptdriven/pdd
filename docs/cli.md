@@ -24,7 +24,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 | Group | Commands |
 |---|---|
-| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd files`, `pdd owner`, `pdd update`, `pdd upgrade`, `pdd doctor` |
+| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd upgrade`, `pdd doctor` |
 | [Check, try and prove prompts](#check-try-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
@@ -38,17 +38,17 @@ The command tables on this page come from the command catalog of pdd. To refresh
 |---|---|
 | `pdd setup [--yes] [--skills-dir PATH] [--upgrade]` | Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting, or --upgrade to sync skills and refresh only already-registered stale MCP entries silently. |
 | `pdd init` | Add or refresh the 4-line PDD block in this repository's CLAUDE.md (else AGENTS.md) and report detected language and test command; never edits root .gitignore. |
-| `pdd status [PATH...] [--changed] [--json]` | Show a compact offline overview of prompts, Stories, tests, file ownership and the pdd.json Feature Map; --changed inspects branch-diff and working-tree changes. No network or AI calls. |
-| `pdd files [--json]` | List prompts, Stories, tests and refusal reasons; no network calls. |
-| `pdd owner PATH... [--json]` | Show which prompt owns each file, from pdd-bindings.json and top-of-file Prompt / Generated from headers; reads local files only. |
-| `pdd update [FILE...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). Use --branch to diff from merge-base(defaultBranch, HEAD), --all for all mapped files, and --check to fail on drift. |
+| `pdd status [PATH...] [--json]` | Show a compact offline overview of prompts, Stories, tests, file ownership and pdd.json verify paths. No network or AI calls. |
+| `pdd status --files [--all] [--json]` | List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls). |
+| `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
+| `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
 | `pdd upgrade [--main]` | Upgrade a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills. |
 | `pdd doctor [--json]` | Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 <!-- END GENERATED: cli-commands:setup -->
 
 `pdd setup` changes only your user folders and your agent settings. It asks before it writes agent settings. `pdd init` is optional: it adds a 4-line note to a repository so that teammates and agents know that the repo uses PDD.
 
-`pdd status`, `pdd files`, `pdd owner`, `pdd update` and `pdd doctor` only read. They make no network call and no AI call.
+`pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 

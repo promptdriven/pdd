@@ -122,7 +122,7 @@ export function runLocalLint(
   });
 
   if (scope.unmatched.length > 0) {
-    const problems = scope.unmatched.map(w => `No prompt, Story, or test matched "${w}". Run \`pdd files\` to list available Stories and prompts.`);
+    const problems = scope.unmatched.map(w => `No prompt, Story, or test matched "${w}". Run \`pdd status --files\` to list available Stories and prompts.`);
     const summaryLine = `Lint FAILED: ${problems.length} unmatched target${problems.length === 1 ? '' : 's'} validated offline (0 AI calls, 0 network calls)`;
     if (json) stdout.write(`${JSON.stringify({ schema_version: 'pdd.local-lint.v1', ok: false, exit_code: 2, local_only: true, summary_line: summaryLine, problems, unmatched: scope.unmatched, warnings: [], findings: [] }, null, 2)}\n`);
     else { for (const p of problems) stderr.write(`${p}\n`); }

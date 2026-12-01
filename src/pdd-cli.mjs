@@ -273,7 +273,7 @@ const SKIP_SKILL_SYNC_ROUTES = new Set([
   'autopilot-start', 'autopilot-stop', 'autopilot-status',
   'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
   'metrics',
-  'project-files', 'file-owner', 'status', 'init', 'lint', 'prove', 'update-sync', 'vector-export',
+  'file-owner', 'status', 'init', 'lint', 'prove', 'vector-export',
   'mcp', 'setup', 'doctor', 'upgrade',
 ]);
 
@@ -713,7 +713,12 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return await mod.runStatus({
           cwd,
           paths: [...plan.operands],
+          files: plan.options['--files'] === true,
           changed: plan.options['--changed'] === true,
+          ...(plan.options['--from'] !== undefined ? { from: plan.options['--from'] } : {}),
+          branch: plan.options['--branch'] === true,
+          all: plan.options['--all'] === true,
+          check: plan.options['--check'] === true,
           json: plan.options['--json'] === true,
         }, { stdout, stderr });
       } catch (error) { line(stderr, `pdd status failed.${reason(error)}`); return 1; }
@@ -1091,29 +1096,9 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return 3;
       }
     }
-    case 'project-files': {
-      const { runProjectFiles } = await import('./project-files.mjs');
-      return runProjectFiles({ cwd, json: !!plan.options['--json'] }, { stdout, stderr });
-    }
     case 'file-owner': {
       const { runOwner } = await import('./file-owner.mjs');
       return runOwner({ cwd, paths: [...plan.operands], json: !!plan.options['--json'] }, { stdout, stderr });
-    }
-    case 'update-sync': {
-      try {
-        const mod = await import('./update-sync.mjs');
-        const runUpdate = mod.runUpdateSync ?? mod.runUpdate;
-        return runUpdate({
-          cwd,
-          files: [...plan.operands],
-          ...(plan.options['--from'] !== undefined ? { from: plan.options['--from'] } : {}),
-          branch: plan.options['--branch'] === true,
-          all: plan.options['--all'] === true,
-          check: plan.options['--check'] === true,
-          write: plan.options['--write'] === true,
-          json: plan.options['--json'] === true,
-        }, { stdout, stderr });
-      } catch (error) { line(stderr, `pdd update failed.${reason(error)}`); return 1; }
     }
     case 'completion': {
       const { renderCompletion } = await import('./completion.mjs');
@@ -1150,7 +1135,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       }
     } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'update-sync', 'project-files', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {

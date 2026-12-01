@@ -16,7 +16,7 @@ Each section gives the exact rules of one area: limits, file formats, exit codes
 
 ## Setup, skills and health checks
 
-`pdd setup` copies the bundled `/pdd` skill to `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills` when it is an absolute path, cleaning retired PDD skills and symlinks and skipping duplicate `/pdd` copies when Claude Code already has the PDD plugin installed in `installed_plugins.json`), and `~/.gemini/config/skills` when Antigravity (`agy` on PATH, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in `~/.gemini/config/skills`) is present. Pass `--skills-dir PATH` to target a custom skill folder instead of the default roots. Setup also updates existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`. After an update of the pdd command, `pdd setup`, `pdd upgrade`, and the once-per-version automatic sync on normal `pdd` commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`), and unlinking retired symlinks that are dangling or point into another user agent skill directory. Do not hand-edit PDD-managed folders because updates replace managed copies; folders lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter, symlinks into developer git checkouts, and unrelated custom skills are never modified. When `pdd --version` or `pdd setup` reports older or retired skills, it names each affected skill and advises `pdd setup` for user folders (or `npx skills add` for project folders). Discovery commands (`pdd files`, `pdd status`, `pdd owner`, default `pdd lint`) make no network calls and write nothing to the repository (`pdd lint --local` may still save local assessment state under `$PDD_STATE_DIR` when assessing scenario JSONs).
+`pdd setup` copies the bundled `/pdd` skill to `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills` when it is an absolute path, cleaning retired PDD skills and symlinks and skipping duplicate `/pdd` copies when Claude Code already has the PDD plugin installed in `installed_plugins.json`), and `~/.gemini/config/skills` when Antigravity (`agy` on PATH, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in `~/.gemini/config/skills`) is present. Pass `--skills-dir PATH` to target a custom skill folder instead of the default roots. Setup also updates existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`. After an update of the pdd command, `pdd setup`, `pdd upgrade`, and the once-per-version automatic sync on normal `pdd` commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`), and unlinking retired symlinks that are dangling or point into another user agent skill directory. Do not hand-edit PDD-managed folders because updates replace managed copies; folders lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter, symlinks into developer git checkouts, and unrelated custom skills are never modified. When `pdd --version` or `pdd setup` reports older or retired skills, it names each affected skill and advises `pdd setup` for user folders (or `npx skills add` for project folders). Discovery commands (`pdd status`, `pdd owner`, default `pdd lint`) make no network calls and write nothing to the repository (`pdd lint --local` may still save local assessment state under `$PDD_STATE_DIR` when assessing scenario JSONs).
 
 Setup shows a compact per-agent summary of planned PDD MCP configuration changes for the Codex, Claude Code, Gemini CLI and Antigravity (`agy`) agents it finds, then asks once (`[y/N/d]`, where `d` prints the exact raw TOML/JSON preview before confirming). Passing `--yes` applies the planned MCP configuration without asking; passing `--upgrade` refreshes only already-registered stale PDD entries silently and skips unregistered agents; without `--yes` in a non-interactive terminal, MCP registration is skipped safely. Existing empty or whitespace-only JSON agent config files are initialized cleanly as `{}` while preserving file permissions. Registrations pin this running pdd executable, so another installation earlier on PATH cannot receive its tools, and stale PDD entries are updated in place while preserving custom keys, unrelated servers and formatting. Codex uses `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) and `mcp_servers.pdd` with `default_tools_approval_mode = "approve"`. Claude Code uses `mcpServers.pdd` in its configuration; Gemini CLI uses `mcpServers.pdd` in `~/.gemini/settings.json` with server trust (detected via `settings.json` or `gemini` on PATH); Antigravity uses `mcpServers.pdd` in `~/.gemini/config/mcp_config.json` (detected via `mcp_config.json`, `~/.gemini/antigravity-cli`, or `agy` on PATH). Each entry runs `pdd mcp`. A symlinked agent config is skipped with a warning and exit 0, and a failure in one agent does not block registering healthy agents.
 
@@ -90,32 +90,22 @@ If setup added MCP registration, remove only its `pdd` entry from `$CODEX_HOME/c
 
 ## Inspect authored files
 
-`pdd files [--json]` lists prompts, Stories, tests and refusal
-reasons. It reads working files only. It does not sign in, call the interpreter,
-or edit files. It works from any folder in a Git repository.
+`pdd status --files [--all] [--json]` lists discovered prompts, Stories, tests,
+and orphans (when present) using repository discovery only — with zero
+preflight, sign-in, interpreter, or file-write calls. It works from any folder
+in a Git repository.
 
-The reader expands `$contract` references and preserves numeric JSON tokens for
-lint and test.
-
-The JSON result has `schema_version: "pdd.files.v1"` and arrays `prompts`,
-`stories`, `tests`, `orphans`, `refusals` and `warnings`. Paths are relative to the
-repository root. Prompt rows include `has_interface`, resolved `references`,
-paired `stories` and `tests`, and `refusals`. `has_interface` is null when a
-source/reference failure prevents reading the interface. Story rows list their tests. Test
-rows list every conflict member in `files`, their name-matched `stories`, reached
-`prompts` and preflight `refusals`. Each refusal gives `path`, `code`, `section`
-and `message`, plus a fix `hint` when available. No interface kind is inferred.
-
-The list uses the same workspace limits, fixture exclusions and Story/test name
-rule as an all-Story check. Missing tests and orphan JSON files are visible.
-Inspection returns exit 0 when it can produce the list, including when files
-have refusals. Exit 0 is not a lint or test pass. Root/configuration failures
-return an error. `pdd test --files` remains the exact upload-file preview for a
+In text mode, sections with 20 or fewer items list every repository-relative
+path; sections with more than 20 items group by folder with counts (for example
+`prompts/cli/ (58)`) and print a one-line hint to pass `--all` or `--json` for
+all paths. `--json` emits `schema_version: "pdd.status.v1"` with full sorted
+`prompts`, `stories`, `tests`, and `orphans` arrays plus counts and `verify`
+metadata. `pdd test --files` remains the exact upload-file preview for a
 selected check.
 
 ## Find the prompt that owns a file
 
-`pdd owner PATH... [--json]` shows which prompt owns each file. It reads local
+`pdd owner <file...> [--json]` shows which prompt owns each file. It reads local
 working files only. It does not sign in, call the interpreter or change a file.
 PATH is relative to the current folder and must be inside the repository. The
 file does not need to exist: a prompt is written before its code.
@@ -172,15 +162,16 @@ only.
 
 ## Inspect changed code files against owning prompts
 
-`pdd update [FILE...] [--from RANGE] [--branch] [--all] [--check] [--json]`
+`pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]`
 inspects changed code files against their owning `.prompt.md` contracts using
 local Git metadata and working-tree files only, with zero AI subprocesses, zero
-network or interpreter calls, and zero file writes.
+network or interpreter calls, and zero file writes. Passing `--from`,
+`--branch`, or `--check` implies `--changed`.
 
 Choose one scope:
 
-- Pass explicit repository-relative `FILE...` paths to scope strictly to those
-  files.
+- Pass explicit repository-relative `PATH...` arguments to scope strictly to
+  those files.
 - Pass `--from RANGE` (`<base>..<head>` or `<base>`, meaning `<base>..HEAD`) to
   scope strictly to files touched in that Git diff range.
 - Pass `--branch` to diff from `merge-base(defaultBranch, HEAD)` against the
@@ -191,8 +182,9 @@ Choose one scope:
   clean committed feature branches, or to `--all` during `--check` whenever no
   owned modules or prompts are in scope).
 
-`pdd update` is strictly read-only and writes zero sidecar files or prompt
-edits. It maps each touched file through `pdd owner` (`pdd-bindings.json` and
+`pdd status --changed` is strictly read-only and writes zero sidecar files or
+prompt edits. It skips `fixtures/` and `examples/` on non-explicit repository
+scans, maps each touched file through `pdd owner` (`pdd-bindings.json` and
 `Prompt:` / `Generated from` headers), groups owned modules by owning
 `.prompt.md` with `+added/-removed` diff stats and changed exported/top-level
 symbols, and lists genuine unowned product source files separately (excluding
@@ -201,20 +193,22 @@ manifests, lockfiles, and configured workspace ignores) without fabricating
 ownership.
 
 - Default: print each affected prompt's status (`current`, `reconciled`,
-  `changed`, `prompt-changed`, `prompt-stale`, or `deleted`), diff stats,
-  changed symbols, and advisory reminders for code-only (`changed`) or
-  prompt-only (`prompt-changed`) edits without writing files; exits 0. Use
-  `pdd status --changed` for the same overview alongside the Feature Map.
+  `changed`, `prompt-changed`, `prompt-missing`, `prompt-stale`, or `deleted`),
+  diff stats, changed symbols, and advisory reminders for code-only (`changed`)
+  or prompt-only (`prompt-changed`) edits alongside the repository status
+  overview; exits 0.
 - `--check`: read-only structural check that exits 1 only on broken ownership
-  links (a missing or unreadable owning prompt, invalid prompt path, misplaced
-  test prompt, dangling deleted binding, or a legacy `(sha256: ...)` header
-  whose hash disagrees with its prompt). Path-only `Prompt:` headers,
-  `pdd-bindings.json` bindings, co-changed code and prompt pairs (`reconciled`),
-  code-only edits (`changed`, printed with an advisory reminder to verify the
-  owning prompt), and prompt-only edits (`prompt-changed`, printed with an
-  advisory reminder to regenerate or verify the owned module) exit 0.
-- `--json`: emit machine-readable `pdd.update-sync.v1` JSON (`scope`,
-  `prompts`, `modules`, `unowned`, `drifted`, `reminders`, `updated`, `ok`).
+  links (a missing or unreadable owning prompt reported as `prompt-missing`,
+  invalid prompt path, misplaced test prompt, dangling deleted binding, or a
+  legacy `(sha256: ...)` header whose hash disagrees with its prompt).
+  Path-only `Prompt:` headers, `pdd-bindings.json` bindings, co-changed code
+  and prompt pairs (`reconciled`), code-only edits (`changed`, printed with an
+  advisory reminder to verify the owning prompt), and prompt-only edits
+  (`prompt-changed`, printed with an advisory reminder to regenerate or verify
+  the owned module) exit 0.
+- `--json`: emit `pdd.status.v1` JSON with `changed`, `changed_map` (`scope`,
+  `prompts`, `modules`, `unowned`, `drifted`, `reminders`, `ok`), and (when
+  `--check` is passed) `check` (`ok`, `exit_code`, `drifted`, `reminders`).
 
 Path traversal (`..`), leading-`-` options/ranges, symlinks, secret-looking
 paths (`.env`, credentials), malformed `pdd-bindings.json`, and binary owned or
@@ -483,7 +477,7 @@ locally offline (`pdd.local-lint.v1`) with zero network calls and no report URL.
 - Lint and check results use `waiting`, `sent`, `passed`, `failed`, `refused`, `partial` or `not run`. Every result except `passed` includes a reason code in text, JSON, saved batches and PR evidence. Only `passed` is a full pass.
 - Default `pdd lint` runs fast offline structural, SVG, scenario, and optional `--diff` checks with 0 AI calls, 0 network calls, and 0 batch-state writes. `pdd lint --local` runs the offline local assessment path (including local scenario/criterion checks) and reports `partial` with code `local-only` when run through runtime assessment; it cannot substitute for hosted `pdd test`. Use `pdd lint --remote` for hosted interpreter cross-prompt lint (0 AI calls).
 - For a new check, `--timeout MIN` starts after the free lint. Preliminary lint has a separate wait of MIN minutes, capped at 90 seconds in an agent shell. This bound includes maintenance, local slots and capacity waits. A timeout reports `timeout-flag` and names `--timeout`. Standalone `pdd lint --remote --timeout MIN` bounds remote lint itself, including admission and capacity waits before sending. A caller stop cause takes precedence over `server-busy`; raw capacity receipts keep their server codes. A default remote lint wait reports `deadline`.
-- Offline-only work uses `pdd lint --local`, local authoring review, `pdd files` and `pdd test --files`. It is not a server lint pass. Factories can bind through opaque handles and collections (or explicit interface v2 instances); ports and SQL, blob and compute resources cover declared simulation. Native effects stay unbound; see [Interpreter boundaries](runtime-boundaries.md).
+- Offline-only work uses `pdd lint --local`, local authoring review, `pdd status --files` and `pdd test --files`. It is not a server lint pass. Factories can bind through opaque handles and collections (or explicit interface v2 instances); ports and SQL, blob and compute resources cover declared simulation. Native effects stay unbound; see [Interpreter boundaries](runtime-boundaries.md).
 - Running `pdd STORY` for a paused Prompt Interpreter session explicitly reopens the same session before showing its link. Its original expiry and remaining call allowance stay in force; an unconfirmed reopen is nonzero.
 - A `draft` prompt can be checked, and its result is marked DRAFT. A DRAFT pass is not an approval.
 - With no test file, `pdd test` says `No tests found` and lists why, for example a Story with no `tests/<story>.json`, a `.json` file in a test folder that matches no Story, or a prompt that ends in `.prompt` instead of `.prompt.md`.

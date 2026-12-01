@@ -17,7 +17,7 @@ export const CLI_DOC_GROUPS = Object.freeze([
   'product',
 ]);
 
-const SETUP_IDS = new Set(['setup', 'init', 'status', 'files', 'owner', 'update', 'upgrade', 'doctor']);
+const SETUP_IDS = new Set(['setup', 'init', 'status', 'owner', 'upgrade', 'doctor']);
 const INTERPRETER_IDS = new Set(['check', 'lint', 'prove', 'try']);
 const PRODUCT_IDS = new Set(['product.status', 'product.next', 'product.start']);
 
