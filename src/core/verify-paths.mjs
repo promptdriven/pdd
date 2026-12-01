@@ -12,16 +12,191 @@ import { compileGlobMatcher } from '../shared/glob-match.mjs';
 import { SHARED_SURFACE_COLS, clean, csv, findSectionLines, isSeparatorRow, tableCells } from './product/markdown-utils.mjs';
 
 const MAX_VERIFY_PATHS = 100;
+const MAX_EVIDENCE_SUITES = 20;
 const PROOF_TIERS = new Set(['simulated', 'real-host', 'adversarial']);
+const EVIDENCE_JUDGES = new Set(['expect', 'same', 'flip', 'upgrade']);
+const EVIDENCE_CONTROL_MUST = new Set(['red', 'same']);
 const PATH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const CAPABILITY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github\/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
+
+const isSafeEvidenceRelPath = p => typeof p === 'string' && (p.trim() === '.' || canonicalRepoPath(p.trim()));
+
+function parseEvidenceSuite(item, idx, { sourcePath, seenIds, isSingle }) {
+  const errors = [];
+  const prefix = isSingle ? `${sourcePath}: verify.evidence` : `${sourcePath}: verify.evidence[${idx}]`;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return { suite: null, errors: [`${prefix} must be an object.`] };
+  }
+  const rawId = item.id === undefined && isSingle ? 'evidence' : (typeof item.id === 'string' ? item.id.trim() : '');
+  if (!PATH_ID_RE.test(rawId)) {
+    errors.push(`${prefix}.id must be a valid identifier.`);
+  } else if (seenIds.has(rawId)) {
+    errors.push(`${sourcePath}: duplicate verify.evidence id "${rawId}".`);
+  } else {
+    seenIds.add(rawId);
+  }
+  const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : (rawId || 'evidence');
+  let tier = 'real-host';
+  if (item.tier !== undefined) {
+    const normTier = typeof item.tier === 'string' ? item.tier.trim().toLowerCase() : '';
+    if (!PROOF_TIERS.has(normTier)) errors.push(`${prefix}.tier must be one of "simulated", "real-host", or "adversarial".`);
+    else tier = normTier;
+  }
+  let when = null;
+  let matchers = null;
+  if (item.when !== undefined) {
+    const rawWhen = typeof item.when === 'string' ? [item.when] : item.when;
+    if (!Array.isArray(rawWhen) || !rawWhen.length || rawWhen.some(g => typeof g !== 'string')) {
+      errors.push(`${prefix}.when must be a non-empty glob or array of globs.`);
+    } else {
+      const compiled = rawWhen.map(compileGlobMatcher);
+      if (compiled.some(m => m === null)) errors.push(`${prefix}.when contains an invalid or oversized glob.`);
+      else { when = rawWhen; matchers = compiled; }
+    }
+  }
+  let needs = [];
+  if (item.needs !== undefined) {
+    const rawNeeds = typeof item.needs === 'string' ? [item.needs] : item.needs;
+    if (!Array.isArray(rawNeeds) || rawNeeds.some(c => typeof c !== 'string' || !CAPABILITY_RE.test(c.trim()))) {
+      errors.push(`${prefix}.needs must be an array of capability identifiers.`);
+    } else {
+      needs = [...new Set(rawNeeds.map(c => c.trim()))];
+    }
+  }
+  let cand = null;
+  if (item.cand !== undefined) {
+    if (typeof item.cand !== 'string' || !item.cand.trim()) errors.push(`${prefix}.cand must be a nonblank string.`);
+    else cand = item.cand.trim();
+  }
+  let base = null;
+  if (item.base !== undefined) {
+    if (typeof item.base !== 'string' || !item.base.trim()) errors.push(`${prefix}.base must be a nonblank string.`);
+    else base = item.base.trim();
+  }
+  let env = null;
+  if (item.env !== undefined) {
+    if (!item.env || typeof item.env !== 'object' || Array.isArray(item.env)
+      || Object.values(item.env).some(v => v !== null && typeof v !== 'string')) {
+      errors.push(`${prefix}.env must be an object mapping variable names to strings or null.`);
+    } else {
+      env = { ...item.env };
+    }
+  }
+  const targets = [];
+  if (!Array.isArray(item.targets) || item.targets.length === 0) {
+    errors.push(`${prefix}.targets must be a non-empty array of target objects.`);
+  } else {
+    const tIds = new Set();
+    for (let i = 0; i < item.targets.length; i++) {
+      const t = item.targets[i];
+      if (!t || typeof t !== 'object' || Array.isArray(t)) { errors.push(`${prefix}.targets[${i}] must be an object.`); continue; }
+      const tid = typeof t.id === 'string' ? t.id.trim() : '';
+      if (!PATH_ID_RE.test(tid)) { errors.push(`${prefix}.targets[${i}].id must be a valid identifier.`); continue; }
+      if (tIds.has(tid)) { errors.push(`${prefix}: duplicate target id "${tid}".`); continue; }
+      tIds.add(tid);
+      if (!isSafeEvidenceRelPath(t.from)) { errors.push(`${prefix}.targets["${tid}"].from must be a safe repository-relative path.`); continue; }
+      if (t.home !== undefined && !isSafeEvidenceRelPath(t.home)) { errors.push(`${prefix}.targets["${tid}"].home must be a safe repository-relative path.`); continue; }
+      targets.push({
+        id: tid,
+        from: t.from.trim(),
+        ...(t.home !== undefined ? { home: t.home.trim() } : {}),
+        ...(typeof t.ref === 'string' && t.ref.trim() ? { ref: t.ref.trim() } : {}),
+        ...(t.gitInit === true ? { gitInit: true } : {}),
+      });
+    }
+  }
+  const probes = [];
+  if (!Array.isArray(item.probes) || item.probes.length === 0) {
+    errors.push(`${prefix}.probes must be a non-empty array of probe objects.`);
+  } else {
+    const pIds = new Set();
+    for (let i = 0; i < item.probes.length; i++) {
+      const p = item.probes[i];
+      if (!p || typeof p !== 'object' || Array.isArray(p)) { errors.push(`${prefix}.probes[${i}] must be an object.`); continue; }
+      const pid = typeof p.id === 'string' ? p.id.trim() : '';
+      if (!PATH_ID_RE.test(pid)) { errors.push(`${prefix}.probes[${i}].id must be a valid identifier.`); continue; }
+      if (pIds.has(pid)) { errors.push(`${prefix}: duplicate probe id "${pid}".`); continue; }
+      pIds.add(pid);
+      if (!Array.isArray(p.run) || p.run.length === 0 || p.run.some(tok => typeof tok !== 'string' || !tok.length)) {
+        errors.push(`${prefix}.probes["${pid}"].run must be a non-empty array of strings.`);
+        continue;
+      }
+      const judge = typeof p.judge === 'string' ? p.judge.trim() : '';
+      if (!EVIDENCE_JUDGES.has(judge)) {
+        errors.push(`${prefix}.probes["${pid}"].judge must be one of "expect", "same", "flip", or "upgrade".`);
+        continue;
+      }
+      const probe = { id: pid, run: [...p.run], judge };
+      if (p.on !== undefined) probe.on = Array.isArray(p.on) ? p.on.map(String) : [String(p.on)];
+      if (p.expect && typeof p.expect === 'object' && !Array.isArray(p.expect)) probe.expect = { ...p.expect };
+      if (typeof p.symptom === 'string') probe.symptom = p.symptom;
+      if (Array.isArray(p.seed) && p.seed.every(tok => typeof tok === 'string')) probe.seed = [...p.seed];
+      if (Array.isArray(p.handoff) && p.handoff.every(tok => typeof tok === 'string')) probe.handoff = [...p.handoff];
+      if (p.env && typeof p.env === 'object' && !Array.isArray(p.env)) probe.env = { ...p.env };
+      if (Number.isInteger(p.timeout) && p.timeout > 0) probe.timeout = p.timeout;
+      probes.push(probe);
+    }
+  }
+  const controls = [];
+  if (item.controls !== undefined) {
+    if (!Array.isArray(item.controls)) {
+      errors.push(`${prefix}.controls must be an array of control objects.`);
+    } else {
+      for (let i = 0; i < item.controls.length; i++) {
+        const c = item.controls[i];
+        if (!c || typeof c !== 'object' || Array.isArray(c)) { errors.push(`${prefix}.controls[${i}] must be an object.`); continue; }
+        const cid = typeof c.id === 'string' ? c.id.trim() : '';
+        if (!PATH_ID_RE.test(cid)) { errors.push(`${prefix}.controls[${i}].id must be a valid identifier.`); continue; }
+        if (typeof c.patch !== 'string' || !canonicalRepoPath(c.patch.trim())) {
+          errors.push(`${prefix}.controls["${cid}"].patch must be a safe repository-relative file path.`);
+          continue;
+        }
+        const probeId = typeof c.probe === 'string' ? c.probe.trim() : '';
+        if (!PATH_ID_RE.test(probeId)) { errors.push(`${prefix}.controls["${cid}"].probe must name a valid probe id.`); continue; }
+        const must = typeof c.must === 'string' ? c.must.trim() : '';
+        if (!EVIDENCE_CONTROL_MUST.has(must)) {
+          errors.push(`${prefix}.controls["${cid}"].must must be "red" or "same".`);
+          continue;
+        }
+        controls.push({
+          id: cid,
+          patch: c.patch.trim(),
+          probe: probeId,
+          ...(typeof c.on === 'string' && c.on.trim() ? { on: c.on.trim() } : {}),
+          must,
+        });
+      }
+    }
+  }
+  const masks = Array.isArray(item.masks) ? item.masks.filter(m => m && typeof m === 'object' && !Array.isArray(m)).map(m => ({ ...m })) : [];
+  const requireRedControl = typeof item.requireRedControl === 'boolean' ? item.requireRedControl : undefined;
+  if (errors.length > 0) return { suite: null, errors };
+  return {
+    suite: {
+      id: rawId,
+      name,
+      tier,
+      ...(when ? { when, matchers } : {}),
+      needs,
+      ...(cand ? { cand } : {}),
+      ...(base ? { base } : {}),
+      ...(env ? { env } : {}),
+      targets,
+      probes,
+      controls,
+      masks,
+      ...(requireRedControl !== undefined ? { requireRedControl } : {}),
+    },
+    errors: [],
+  };
+}
 
 export const isProductionSurfaceFile = filePath =>
   canonicalRepoPath(filePath) && !isTestOwnedPath(filePath) && !NON_SURFACE_PATH_RE.test(filePath);
 
 export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
-  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], errors: [] };
+  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, requiredTiers: [], evidence: [], paths: [], errors: [] };
   if (raw === undefined || raw === null) return empty;
   const section = raw && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'verify') ? raw.verify : raw;
   if (section === undefined || section === null) return empty;
@@ -49,6 +224,41 @@ export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
   if (section.mutation_command !== undefined) {
     if (typeof section.mutation_command !== 'string' || !section.mutation_command.trim()) errors.push(`${sourcePath}: "verify.mutation_command" must be a nonblank command string.`);
     else mutationCommand = section.mutation_command.trim();
+  }
+  const requiredTiers = [];
+  if (section.required_tiers !== undefined) {
+    const rawTiers = typeof section.required_tiers === 'string' ? [section.required_tiers] : section.required_tiers;
+    if (!Array.isArray(rawTiers)) {
+      errors.push(`${sourcePath}: "verify.required_tiers" must be an array of proof tier names ("simulated", "real-host", "adversarial").`);
+    } else {
+      const seenTiers = new Set();
+      for (const entry of rawTiers) {
+        const norm = typeof entry === 'string' ? entry.trim().toLowerCase() : '';
+        if (!PROOF_TIERS.has(norm)) {
+          errors.push(`${sourcePath}: "verify.required_tiers" entry "${String(entry)}" must be one of "simulated", "real-host", or "adversarial".`);
+        } else if (!seenTiers.has(norm)) {
+          seenTiers.add(norm);
+          requiredTiers.push(norm);
+        }
+      }
+    }
+  }
+  const evidence = [];
+  if (section.evidence !== undefined) {
+    const isSingle = Boolean(section.evidence && typeof section.evidence === 'object' && !Array.isArray(section.evidence));
+    const rawSuites = isSingle ? [section.evidence] : section.evidence;
+    if (!Array.isArray(rawSuites)) {
+      errors.push(`${sourcePath}: "verify.evidence" must be an evidence suite object or array of suite objects.`);
+    } else if (rawSuites.length > MAX_EVIDENCE_SUITES) {
+      errors.push(`${sourcePath}: "verify.evidence" exceeds the maximum of ${MAX_EVIDENCE_SUITES} suites.`);
+    } else {
+      const seenEvIds = new Set();
+      for (let i = 0; i < rawSuites.length; i++) {
+        const parsed = parseEvidenceSuite(rawSuites[i], i, { sourcePath, seenIds: seenEvIds, isSingle });
+        errors.push(...parsed.errors);
+        if (parsed.suite) evidence.push(parsed.suite);
+      }
+    }
   }
 
   const paths = [];
@@ -106,7 +316,18 @@ export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
       }
     }
   }
-  return { configured: Boolean(test || report || formalCommand || mutationCommand || paths.length || errors.length), source: sourcePath, test, report, formalCommand, mutationCommand, paths, errors };
+  return {
+    configured: Boolean(test || report || formalCommand || mutationCommand || requiredTiers.length || evidence.length || paths.length || errors.length),
+    source: sourcePath,
+    test,
+    report,
+    formalCommand,
+    mutationCommand,
+    requiredTiers,
+    evidence,
+    paths,
+    errors,
+  };
 }
 
 export function loadVerifyConfig(rootOrObject, { gitRef } = {}) {
@@ -149,8 +370,22 @@ export function loadVerifyConfig(rootOrObject, { gitRef } = {}) {
     const parsed = parseVerifyConfig(JSON.parse(rawText), { sourcePath });
     return { ...parsed, loadStatus: parsed.errors.length > 0 ? 'invalid' : (parsed.configured ? 'ok' : 'absent') };
   } catch {
-    return { configured: true, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], errors: [`${sourcePath}: invalid JSON.`], loadStatus: 'invalid' };
+    return { configured: true, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, requiredTiers: [], evidence: [], paths: [], errors: [`${sourcePath}: invalid JSON.`], loadStatus: 'invalid' };
   }
+}
+
+export function matchVerifyEvidence(verifyConfig, touchedFiles = []) {
+  const cleanFiles = [...new Set((touchedFiles ?? []).filter(f => typeof f === 'string' && f.trim()).map(f => f.replace(/^\.\//, '')))].sort();
+  const matched = [];
+  for (const suite of verifyConfig?.evidence ?? []) {
+    if (!Array.isArray(suite.matchers) || suite.matchers.length === 0) {
+      matched.push({ ...suite, matchedFiles: [] });
+      continue;
+    }
+    const matchedFiles = cleanFiles.filter(f => suite.matchers.some(m => m.test(f)));
+    if (matchedFiles.length > 0) matched.push({ ...suite, matchedFiles });
+  }
+  return matched;
 }
 
 export function matchVerifyPaths(verifyConfig, touchedFiles = [], { root = null, baseSha = null, baseRoot = null, testpaths = null } = {}) {
@@ -162,6 +397,13 @@ export function matchVerifyPaths(verifyConfig, touchedFiles = [], { root = null,
     if (matchedFiles.length > 0) {
       matched.push({ ...recipe, matchedFiles });
       for (const f of matchedFiles) coveredFiles.add(f);
+    }
+  }
+  for (const suite of verifyConfig?.evidence ?? []) {
+    if (Array.isArray(suite.matchers) && suite.matchers.length > 0) {
+      for (const f of cleanFiles) {
+        if (suite.matchers.some(m => m.test(f))) coveredFiles.add(f);
+      }
     }
   }
   const extraTestDirs = Array.isArray(testpaths)
@@ -513,8 +755,11 @@ function summarizeTierGroup(label, { testResult = null, paths = [] } = {}) {
   return { label, status, runs };
 }
 
-export function summarizeProofTiers({ testResult = null, pathResults = [] } = {}) {
-  const list = Array.isArray(pathResults) ? pathResults : [];
+export function summarizeProofTiers({ testResult = null, pathResults = [], evidenceResults = [] } = {}) {
+  const list = [
+    ...(Array.isArray(pathResults) ? pathResults : []),
+    ...(Array.isArray(evidenceResults) ? evidenceResults : []),
+  ];
   const simulatedPaths = [];
   const realHostPaths = [];
   const adversarialPaths = [];

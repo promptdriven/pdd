@@ -15,7 +15,8 @@ import { lintRepoProject } from './lint/project-lint.mjs';
 import { compileGlobMatcher } from '../shared/glob-match.mjs';
 import { detectShadowBinaries, formatShadowBinaryError, runDiffSpotlight } from './lint/test-inventory.mjs';
 import { runFormalVerification } from './formal-verify.mjs';
-import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
+import { runEvidenceSuite } from './evidence-run.mjs';
+import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyEvidence, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
 
 export const OUTCOME_PROVED = 'Proved';
 export const OUTCOME_FAILED = 'Failed';
@@ -852,6 +853,35 @@ function detectUntrustedReferencedScriptEdits(root, baseSha, commands, touchedFi
   return [...changed].sort();
 }
 
+function detectUntrustedEvidenceAssetEdits(root, baseSha, evidenceSuites = [], touchedFiles = []) {
+  const refs = new Set();
+  for (const suite of evidenceSuites ?? []) {
+    for (const ctrl of suite?.controls ?? []) {
+      if (typeof ctrl?.patch === 'string' && ctrl.patch.trim()) refs.add(ctrl.patch.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''));
+    }
+    for (const probe of suite?.probes ?? []) {
+      for (const argv of [probe?.run, probe?.seed, probe?.handoff]) {
+        if (!Array.isArray(argv)) continue;
+        for (const raw of argv) {
+          const tok = String(raw ?? '').replace(/^\{(?:root|suiteDir)\}\//, '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+          if (/^(?:scripts|tools)\//.test(tok) && canonicalRepoPath(tok)) refs.add(tok);
+        }
+      }
+    }
+  }
+  if (!refs.size) return [];
+  const touchedSet = new Set((Array.isArray(touchedFiles) ? touchedFiles : []).map(f => String(f).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')));
+  const changed = new Set();
+  for (const ref of refs) {
+    if (touchedSet.has(ref)) { changed.add(ref); continue; }
+    const diffRes = gitExec(root, ['diff', '--name-only', '-z', baseSha, '--', ref]);
+    if (diffRes.status === 0 && diffRes.stdout && diffRes.stdout.split('\0').some(Boolean)) { changed.add(ref); continue; }
+    const untracked = gitExec(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', ref]);
+    if (untracked.status === 0 && untracked.stdout && untracked.stdout.split('\0').some(Boolean)) changed.add(ref);
+  }
+  return [...changed].sort();
+}
+
 function detectUntrustedPackageTestScriptEdits(root, baseSha, commands) {
   const baseRes = gitExec(root, ['show', `${baseSha}:package.json`]);
   const baseRaw = baseRes.status === 0 && typeof baseRes.stdout === 'string' ? baseRes.stdout : null;
@@ -1138,6 +1168,10 @@ export async function runProve(
   if (changedReferencedScripts.length > 0) {
     notProvedReasons.push(`Working-tree/branch edits to verify-referenced script(s) (${changedReferencedScripts.join(', ')}) are not yet trusted on merge base; human review required.`);
   }
+  const changedEvidenceAssets = detectUntrustedEvidenceAssetEdits(root, baseSha, baseVerify.evidence, diff.touchedFiles);
+  if (changedEvidenceAssets.length > 0) {
+    notProvedReasons.push(`Working-tree/branch edits to verify.evidence asset(s) (${changedEvidenceAssets.join(', ')}) are not yet trusted on merge base; human review required.`);
+  }
   const usesPytest = allVerifyCommands.some(c => typeof c === 'string' && /\bpytest\b/i.test(c));
   const changedPytestConfigs = usesPytest ? detectPytestConfigEdits(root, baseSha, diff.touchedFiles) : [];
   if (changedPytestConfigs.length > 0) {
@@ -1171,7 +1205,9 @@ export async function runProve(
   let formalResult = null;
   let abortedPhase = null;
   const { matched, changedSurfaces, unmappedSurfaces } = matchVerifyPaths(baseVerify, diff.touchedFiles, { root, baseSha });
+  const matchedEvidence = matchVerifyEvidence(baseVerify, diff.touchedFiles);
   const pathResults = [];
+  const evidenceResults = [];
   const scrubbedBaseEnv = scrubChildEnv(env);
   const resolveStepEnv = (phase, recipeId, command) => (
     typeof ports.envForStep === 'function'
@@ -1179,9 +1215,12 @@ export async function runProve(
       : scrubbedBaseEnv
   );
 
-  if (shadowBins.length === 0 && changedPkgScripts.length === 0 && changedReferencedScripts.length === 0 && changedPytestConfigs.length === 0) {
-    // 1. Run fast targeted checks first: matched verify.paths recipes, then formal verification, BEFORE the full test suite.
-    const capState = detectHostCapabilities(matched.flatMap(r => r.needs), { env, capabilities, probe: ports.probeCapability, isTTY: ports.isTTY });
+  if (shadowBins.length === 0 && changedPkgScripts.length === 0 && changedReferencedScripts.length === 0 && changedEvidenceAssets.length === 0 && changedPytestConfigs.length === 0) {
+    // 1. Run fast targeted checks first: matched verify.paths recipes, verify.evidence suites, then formal verification, BEFORE the full test suite.
+    const capState = detectHostCapabilities(
+      [...matched.flatMap(r => r.needs), ...matchedEvidence.flatMap(s => s.needs)],
+      { env, capabilities, probe: ports.probeCapability, isTTY: ports.isTTY },
+    );
     for (const recipe of matched) {
       const { satisfied, missing } = matchCapabilities(recipe.needs, capState);
       const tier = classifyVerifyPathTier(recipe);
@@ -1253,6 +1292,52 @@ export async function runProve(
       });
     }
 
+    for (const suite of matchedEvidence) {
+      const { satisfied, missing } = matchCapabilities(suite.needs, capState);
+      const tier = classifyVerifyPathTier(suite);
+      if (!satisfied) {
+        evidenceResults.push({
+          id: suite.id, name: suite.name, tier, matchedFiles: suite.matchedFiles, needs: suite.needs,
+          status: 'not-proved', missingCapabilities: missing, ok: false, verdict: 'not-proved (missing capability)', exitCode: EXIT_NOT_PROVED,
+          counts: { pass: 0, fail: 0, 'not-proved': 0 }, rows: [],
+        });
+        notProvedReasons.push(`Evidence suite "${suite.id}" (${suite.name}) skipped: missing required capability [${missing.join(', ')}].`);
+        continue;
+      }
+      const evEnv = resolveStepEnv('evidence', suite.id, suite.id);
+      let report;
+      try {
+        report = runEvidenceSuite(suite, { baseDir: root, suiteDir: root, root, suiteLabel: suite.id, baseEnv: evEnv });
+      } catch (err) {
+        evidenceResults.push({
+          id: suite.id, name: suite.name, tier, matchedFiles: suite.matchedFiles, needs: suite.needs,
+          status: 'not-proved', ok: false, verdict: `error: ${causeText(err)}`, exitCode: EXIT_NOT_PROVED,
+          counts: { pass: 0, fail: 0, 'not-proved': 0 }, rows: [],
+        });
+        notProvedReasons.push(`Evidence suite "${suite.id}" could not execute: ${causeText(err)}`);
+        continue;
+      }
+      const status = report.exitCode === 0 ? 'proved' : (report.exitCode === 1 ? 'failed' : 'not-proved');
+      evidenceResults.push({
+        id: suite.id, name: suite.name, tier, matchedFiles: suite.matchedFiles, needs: suite.needs,
+        status, ok: status === 'proved', verdict: report.verdict, exitCode: report.exitCode,
+        counts: report.counts, rows: report.rows,
+      });
+      if (status === 'not-proved') {
+        const npRows = report.rows.filter(r => r.status === 'not-proved').slice(0, 3).map(r => `${r.id}: ${r.reason}`).join('; ');
+        notProvedReasons.push(`Evidence suite "${suite.id}" not proved (${report.verdict}${npRows ? `: ${npRows}` : ''}).`);
+      }
+    }
+    if (matchedEvidence.length > 0) {
+      const okCount = evidenceResults.filter(e => e.status === 'proved').length;
+      const failCount = evidenceResults.filter(e => e.status === 'failed').length;
+      const npCount = evidenceResults.filter(e => e.status === 'not-proved').length;
+      completedPhases.push({
+        phase: 'evidence',
+        status: failCount > 0 ? `${okCount}/${matchedEvidence.length} ok, ${failCount} failed` : (npCount > 0 ? `${okCount}/${matchedEvidence.length} ok, ${npCount} not-proved` : `${okCount}/${matchedEvidence.length} ok`),
+      });
+    }
+
     const formalEnv = resolveStepEnv('formal', null, baseVerify.formalCommand || '');
     formalResult = runFormalVerification(
       {
@@ -1270,7 +1355,7 @@ export async function runProve(
     }
 
     // 2. Run the full repository test suite after fast checks complete (unless --focused covers all changed surfaces).
-    const skipFullTest = focused === true && unmappedSurfaces.length === 0 && (matched.length > 0 || changedSurfaces.length === 0);
+    const skipFullTest = focused === true && unmappedSurfaces.length === 0 && (matched.length > 0 || matchedEvidence.length > 0 || changedSurfaces.length === 0);
     if (!skipFullTest) {
       if (testCommand) {
         const testEnv = resolveStepEnv('test', null, testCommand);
@@ -1366,6 +1451,21 @@ export async function runProve(
     }
   }
 
+  const proofTiers = summarizeProofTiers({ testResult, pathResults, evidenceResults });
+  const proofTiersLine = formatProofTiersLine(proofTiers);
+  const tierByKey = { simulated: proofTiers.simulated, 'real-host': proofTiers.realHost, adversarial: proofTiers.adversarial };
+  for (const reqTier of baseVerify.requiredTiers ?? []) {
+    const info = tierByKey[reqTier];
+    if (info && info.status === 'Not proved') {
+      const detail = formatTeachingDetail({
+        invariant: `Required proof tier "${reqTier}" (${info.label}) is Not proved in this run`,
+        fix: `Add or trigger a passing tier: "${reqTier}" verify.paths recipe or verify.evidence suite in merge-base pdd.json`,
+        rerun: 'pdd prove',
+      });
+      notProvedReasons.push(`pdd.json:1 [required-tier-not-proved] ${detail}`);
+    }
+  }
+
   const failedErrors = [
     ...baseVerify.errors.map(e => formatTeachingDetail({ invariant: e, fix: 'Fix the invalid "verify" block in pdd.json', rerun: 'pdd prove' })),
     ...lint.errors,
@@ -1373,13 +1473,15 @@ export async function runProve(
     ...extraShadowErrors,
     ...(testResult && !testResult.ok && !testResult.notProved ? [`Test suite failed (\`${testResult.command}\`, exit ${testResult.exitCode}): ${testResult.summary}`] : []),
     ...pathResults.filter(p => p.status === 'failed').map(p => `Verify path "${p.id}" failed (\`${p.run}\`, exit ${p.exitCode}): ${p.summary}`),
+    ...evidenceResults.filter(e => e.status === 'failed').map(e => {
+      const failedRows = e.rows.filter(r => r.status === 'fail').slice(0, 3).map(r => `${r.id}: ${r.reason}`).join('; ');
+      return `Evidence suite "${e.id}" failed (${e.verdict}${failedRows ? `: ${failedRows}` : ''})`;
+    }),
     ...(formalResult?.errors ?? []),
   ];
 
   const outcome = failedErrors.length > 0 ? OUTCOME_FAILED : (notProvedReasons.length > 0 ? OUTCOME_NOT_PROVED : OUTCOME_PROVED);
   const exitCode = outcome === OUTCOME_FAILED ? EXIT_FAILED : (outcome === OUTCOME_NOT_PROVED ? EXIT_NOT_PROVED : EXIT_PROVED);
-  const proofTiers = summarizeProofTiers({ testResult, pathResults });
-  const proofTiersLine = formatProofTiersLine(proofTiers);
   const receipt = {
     schema_version: 'pdd.prove.v1', mode: 'verify', outcome, exit_code: exitCode, baseRef, baseSha, headSha,
     dirty, proofScope, ...(dirtyFiles.length ? { dirtyFiles: dirtyFiles.slice(0, 12) } : {}),
@@ -1388,15 +1490,16 @@ export async function runProve(
     ...(abortedPhase ? { abortedPhase } : {}),
     lint: { ok: lint.ok, errors: lint.errors, warnings: lint.warnings },
     diff: { ok: diff.ok && extraShadowErrors.length === 0, errors: [...diff.errors.map(e => e.formatted), ...extraShadowErrors], advisories: diff.advisories },
-    test: testResult, formal: formalResult, paths: pathResults, proofTiers, notProvedReasons,
+    test: testResult, formal: formalResult, paths: pathResults, evidence: evidenceResults, proofTiers, notProvedReasons,
   };
 
   const scopeSuffix = statusFailed
     ? ' (unknown checkout cleanliness)'
     : (dirty ? ` (working tree, uncommitted changes: ${dirtyFiles.slice(0, 4).join(', ')})` : '');
   const formalLine = formalResult?.summary || 'Formal: not-applicable';
+  const evidenceNote = evidenceResults.length > 0 ? `, ${evidenceResults.length} evidence suite(s) green` : '';
   if (json) stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
-  else if (outcome === OUTCOME_PROVED) stdout.write(`Proved${scopeSuffix}: lint clean, tests passed, ${pathResults.length} verify path(s) green. ${formalLine}.\n${proofTiersLine}\n`);
+  else if (outcome === OUTCOME_PROVED) stdout.write(`Proved${scopeSuffix}: lint clean, tests passed, ${pathResults.length} verify path(s) green${evidenceNote}. ${formalLine}.\n${proofTiersLine}\n`);
   else if (outcome === OUTCOME_NOT_PROVED) stdout.write(`Not proved${scopeSuffix} (${formalLine}):\n${notProvedReasons.map(r => `  - ${r}`).join('\n')}\n${proofTiersLine}\n`);
   else { for (const err of failedErrors) stderr.write(`${err}\n`); stderr.write(`Failed${scopeSuffix} (${formalLine}): ${failedErrors.length} check(s) failed.\n${proofTiersLine}\n`); }
   return { exitCode, outcome, receipt };

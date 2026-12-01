@@ -328,6 +328,49 @@ jobs:
           echo "$NEEDS" | jq -e --argjson ok "$MAY_SKIP" \
             'to_entries | all(.value.result == "success" or (.value.result == "skipped" and $ok[.key] == true))'
 
+  # Non-blocking real-repo `pdd prove` signal measurement on pull requests (#3711).
+  prove-signal:
+    name: prove-signal
+    if: github.event_name == 'pull_request'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Run focused pdd prove and summarize signal
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set +e
+          node bin/pdd.mjs prove --base "origin/${BASE_REF}" --focused --json > "$RUNNER_TEMP/prove-signal.json"
+          code=$?
+          node --input-type=module - "$RUNNER_TEMP/prove-signal.json" "$code" >> "$GITHUB_STEP_SUMMARY" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const [path, rawCode] = process.argv.slice(2);
+          console.log('### pdd prove signal (non-blocking)');
+          try {
+            const r = JSON.parse(readFileSync(path, 'utf8'));
+            const tiers = r.proofTiers
+              ? `simulated=${r.proofTiers.simulated?.status}, real-host=${r.proofTiers.realHost?.status}, adversarial=${r.proofTiers.adversarial?.status}`
+              : 'n/a';
+            console.log(`- Outcome: **${r.outcome}** (exit \`${rawCode}\`)`);
+            console.log(`- Proof tiers: ${tiers}`);
+            console.log(`- Matched paths: ${(r.paths ?? []).length}, Evidence suites: ${(r.evidence ?? []).length}`);
+            if (r.notProvedReasons?.length) console.log(`- Not proved reasons: ${r.notProvedReasons.length}`);
+          } catch {
+            console.log(`- Could not parse JSON receipt (exit \`${rawCode}\`).`);
+          }
+          NODE
+          exit "$code"
+
   # Thin alias keeping branch protection green during changeover to `main-gate`.
   tests:
     name: tests
