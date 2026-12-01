@@ -468,8 +468,8 @@ test('ai-lint-engine: standalone run uses read-only repo access (disableTools: f
   assert.equal(code2, 0);
   assert.equal(calls.length, 2, 'identical inputs must hit cache with 0 AI calls');
   assert.match(out2.text, /2 findings dropped \(unverified quote\)/);
-  assert.match(out2.text, /1 findings dropped \(second-eyes verifier\)/);
-  assert.match(out2.text, /1 lower-priority finding\(s\) omitted \(cap 7/);
+  assert.match(out2.text, /1 finding dropped \(second-eyes verifier\)/);
+  assert.match(out2.text, /1 lower-priority finding omitted \(cap 7/);
   assert.match(out2.text, /cached/);
 
   // Run 3: edit linked neighbor tax.prompt.md -> cache invalidates automatically!

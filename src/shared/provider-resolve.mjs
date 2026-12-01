@@ -265,6 +265,20 @@ export function resolveAiProvider({ requested = null, env = process.env, cwd = p
   // 4. Custom entry from ~/.config/pdd/agents.json
   const custom = lookupCustomAgent(chosenRaw, { cwd, env, ports });
   if (custom) {
+    if (!PERSONAL_PROVIDERS.includes(custom.kind)) {
+      return {
+        ok: true,
+        available: false,
+        reason: 'unsupported_provider',
+        label: custom.name,
+        provider: null,
+        command: custom.command ?? null,
+        mode: 'personal',
+        useCloud: false,
+        definition: custom,
+        error: `Configured agent "${custom.name}" uses kind "${custom.kind}", which is not supported for read-only AI lint (supported: ${PERSONAL_PROVIDERS.join(', ')}).`,
+      };
+    }
     if (!hasBin(custom.command)) {
       return {
         ok: true,

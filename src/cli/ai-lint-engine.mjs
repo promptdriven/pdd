@@ -3,7 +3,7 @@
 // Recommended, adaptive, advisory-only AI prompt & Story lint engine (Layer-3 CLI: zero runtime-seam imports, zero repo writes).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +35,8 @@ import {
   scanMarkdownLinesAndFences,
 } from '../core/lint/prompt-metadata.mjs';
 import { runOfflineLintCore } from '../core/lint/run-local-lint.mjs';
-import { resolveDiffBase } from '../core/lint/test-inventory.mjs';
+import { resolveDiffBase, runDiffSpotlight } from '../core/lint/test-inventory.mjs';
+import { plural } from '../shared/cli-format.mjs';
 import { compileGlobMatcher } from '../shared/glob-match.mjs';
 import { runStepAgentProcess } from '../accounts/step-runner.mjs';
 
@@ -1196,18 +1197,23 @@ export function rankAndCapFindings(findings = [], maxFindings = MAX_AI_LINT_FIND
  * Resolve AI lint cache directory strictly OUTSIDE user repositories:
  * `PDD_CACHE_DIR/lint` > `XDG_CACHE_HOME/pdd/lint` > explicit `PDD_STATE_DIR/cache/lint` > `~/.cache/pdd/lint`.
  */
-export function resolveAiLintCacheDir(env = process.env) {
+function resolveAiLintCacheParts(env = process.env) {
   if (typeof env?.PDD_CACHE_DIR === 'string' && env.PDD_CACHE_DIR.trim()) {
-    return join(env.PDD_CACHE_DIR.trim(), 'lint');
+    return { base: resolve(env.PDD_CACHE_DIR.trim()), checkBase: true, segments: ['lint'] };
   }
   if (typeof env?.XDG_CACHE_HOME === 'string' && env.XDG_CACHE_HOME.trim()) {
-    return join(env.XDG_CACHE_HOME.trim(), 'pdd', 'lint');
+    return { base: resolve(env.XDG_CACHE_HOME.trim()), checkBase: true, segments: ['pdd', 'lint'] };
   }
   if (typeof env?.PDD_STATE_DIR === 'string' && env.PDD_STATE_DIR.trim()) {
-    return join(env.PDD_STATE_DIR.trim(), 'cache', 'lint');
+    return { base: resolve(env.PDD_STATE_DIR.trim()), checkBase: true, segments: ['cache', 'lint'] };
   }
   const home = typeof env?.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : homedir();
-  return join(home, '.cache', 'pdd', 'lint');
+  return { base: resolve(home), checkBase: false, segments: ['.cache', 'pdd', 'lint'] };
+}
+
+export function resolveAiLintCacheDir(env = process.env) {
+  const { base, segments } = resolveAiLintCacheParts(env);
+  return join(base, ...segments);
 }
 
 export function computeAiLintCacheKey({
@@ -1251,20 +1257,42 @@ export function computeAiLintCacheKey({
   }));
 }
 
-function safeExternalCachePath(env, cacheKey) {
-  if (!/^[a-f0-9]{64}$/.test(cacheKey)) return null;
-  const dir = resolveAiLintCacheDir(env);
-  try {
-    const st = lstatSync(dir);
-    if (st.isSymbolicLink() || !st.isDirectory()) return null;
-  } catch (err) {
-    if (err?.code !== 'ENOENT') return null;
+function validateCacheDirChain(env, { create = false } = {}) {
+  const { base, checkBase, segments } = resolveAiLintCacheParts(env);
+  const checkNode = (dirPath, allowCreate) => {
+    try {
+      const st = lstatSync(dirPath);
+      return !st.isSymbolicLink() && st.isDirectory();
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+      if (!allowCreate) return true;
+      try {
+        mkdirSync(dirPath, { mode: 0o700 });
+        const st = lstatSync(dirPath);
+        return !st.isSymbolicLink() && st.isDirectory();
+      } catch {
+        return false;
+      }
+    }
+  };
+  if (checkBase && !checkNode(base, create)) return null;
+  let cur = base;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    if (!checkNode(cur, create)) return null;
   }
+  return cur;
+}
+
+function safeExternalCachePath(env, cacheKey, { create = false } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(cacheKey)) return null;
+  const dir = validateCacheDirChain(env, { create });
+  if (!dir) return null;
   return { dir, file: join(dir, `${cacheKey}.json`) };
 }
 
 function readAiLintCache(env, cacheKey, nowMs = Date.now()) {
-  const loc = safeExternalCachePath(env, cacheKey);
+  const loc = safeExternalCachePath(env, cacheKey, { create: false });
   if (!loc) return null;
   try {
     const st = lstatSync(loc.file);
@@ -1285,7 +1313,8 @@ function pruneExternalCacheDir(dir, nowMs = Date.now()) {
       .map(name => {
         const full = join(dir, name);
         try {
-          const st = statSync(full);
+          const st = lstatSync(full);
+          if (st.isSymbolicLink() || !st.isFile()) return null;
           return { full, mtimeMs: st.mtimeMs };
         } catch {
           return null;
@@ -1313,10 +1342,9 @@ function pruneExternalCacheDir(dir, nowMs = Date.now()) {
 }
 
 function writeAiLintCache(env, cacheKey, record, nowMs = Date.now()) {
-  const loc = safeExternalCachePath(env, cacheKey);
+  const loc = safeExternalCachePath(env, cacheKey, { create: true });
   if (!loc) return false;
   try {
-    mkdirSync(loc.dir, { recursive: true, mode: 0o700 });
     const dirSt = lstatSync(loc.dir);
     if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return false;
     const tmp = join(loc.dir, `.${cacheKey}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
@@ -1566,7 +1594,7 @@ function renderAdaptiveResult({
   } else if (cleanDisplayFindings.length === 0) {
     summaryLine = `AI lint (${mode}, ${provTag}${cached ? ', cached' : ''}): 0 advisory findings (0/${maxFindings}).`;
   } else {
-    summaryLine = `AI lint (${mode}, ${provTag}${cached ? ', cached' : ''}): ${cleanDisplayFindings.length} advisory finding(s) (${cleanDisplayFindings.length}/${maxFindings}, advisory only).`;
+    summaryLine = `AI lint (${mode}, ${provTag}${cached ? ', cached' : ''}): ${plural(cleanDisplayFindings.length, 'advisory finding')} (${cleanDisplayFindings.length}/${maxFindings}, advisory only).`;
   }
 
   if (json) {
@@ -1609,10 +1637,10 @@ function renderAdaptiveResult({
     stdout.write(`  Suggestion: ${f.suggestion}\n`);
     if (f.test_idea) stdout.write(`  Test idea: ${f.test_idea}\n`);
   }
-  if (funnel.quote_dropped > 0) stdout.write(`${funnel.quote_dropped} findings dropped (unverified quote)\n`);
-  if (funnel.verifier_dropped > 0) stdout.write(`${funnel.verifier_dropped} findings dropped (second-eyes verifier)\n`);
+  if (funnel.quote_dropped > 0) stdout.write(`${plural(funnel.quote_dropped, 'finding')} dropped (unverified quote)\n`);
+  if (funnel.verifier_dropped > 0) stdout.write(`${plural(funnel.verifier_dropped, 'finding')} dropped (second-eyes verifier)\n`);
   if (funnel.cap7_dropped > 0) {
-    stdout.write(`${funnel.cap7_dropped} lower-priority finding(s) omitted (cap ${maxFindings}; pass --json or set PDD_AI_LINT_MAX_FINDINGS to show more)\n`);
+    stdout.write(`${plural(funnel.cap7_dropped, 'lower-priority finding')} omitted (cap ${maxFindings}; pass --json or set PDD_AI_LINT_MAX_FINDINGS to show more)\n`);
   }
   if (!cleanAiWarning) stdout.write(`${summaryLine}\n`);
   return exitCode;
@@ -1716,23 +1744,16 @@ export async function runAdaptiveAiLint(
     }
   }
 
-  // Run unified offline lint core (same offline checks as `pdd lint`, including coded `.ui.svg`, compact-scenario-compile, and `-z` diff!).
-  const offlineCore = runOfflineLintCore(
-    {
-      cwd,
-      words: [],
-      diff: needOfflineDiff ? (resolvedBaseRef ?? true) : false,
-      baseRef: resolvedBaseRef,
-      enforceBaseTrust: false,
-    },
-    Array.isArray(ports.files) ? { files: ports.files } : {},
-  );
-  if (offlineCore.exitCode === 2) {
-    writeErr(offlineCore.usageError || offlineCore.problems[0] || 'Invalid lint options.');
+  // Resolve diff spotlight once (only when needed for --diff or >12-target auto-scoping) before target resolution.
+  const preDiffResult = needOfflineDiff
+    ? runDiffSpotlight({ cwd: realRoot, baseRef: resolvedBaseRef, strictBase: Boolean(resolvedBaseRef) })
+    : null;
+  if (preDiffResult?.invalidBase) {
+    writeErr(preDiffResult.reason || `Base ref "${resolvedBaseRef}" could not be resolved.`);
     return 2;
   }
 
-  const baseSha = offlineCore.diff?.baseSha ?? resolveDiffBase(realRoot, resolvedBaseRef).baseSha ?? null;
+  const baseSha = preDiffResult?.baseSha ?? resolveDiffBase(realRoot, resolvedBaseRef).baseSha ?? null;
   const reviewScope = loadBaseTrustedReviewScope(realRoot, { baseRef: resolvedBaseRef, baseSha });
 
   const resolved = resolveAdaptiveTargets({
@@ -1741,7 +1762,7 @@ export async function runAdaptiveAiLint(
     allowedFiles,
     words,
     isDiff,
-    diffResult: offlineCore.diff,
+    diffResult: preDiffResult,
     baseSha,
     reviewScope,
     policy,
@@ -1750,19 +1771,21 @@ export async function runAdaptiveAiLint(
   const { targets, changedSupportFiles, extraAllowed, autoScopedToDiff } = resolved;
   const effectiveAllowedFiles = extraAllowed?.length ? [...new Set([...allowedFiles, ...extraAllowed])].sort() : allowedFiles;
 
-  // Scoped Tier-0 errors/warnings through the EXACT same unified offline core!
-  const scopedOffline = (words.length > 0 || isDiff || autoScopedToDiff)
-    ? runOfflineLintCore(
-        {
-          cwd,
-          words: words.length > 0 ? words : [],
-          diff: (isDiff || autoScopedToDiff) ? (resolvedBaseRef ?? true) : false,
-          baseRef: resolvedBaseRef,
-          enforceBaseTrust: false,
-        },
-        Array.isArray(ports.files) ? { files: effectiveAllowedFiles } : {},
-      )
-    : offlineCore;
+  // Run unified offline lint core ONCE scoped to the resolved targets & diff.
+  const scopedOffline = runOfflineLintCore(
+    {
+      cwd,
+      words: words.length > 0 ? words : [],
+      diff: (isDiff || autoScopedToDiff) ? (resolvedBaseRef ?? true) : false,
+      baseRef: resolvedBaseRef,
+      enforceBaseTrust: false,
+    },
+    (Array.isArray(ports.files) || extraAllowed?.length) ? { files: effectiveAllowedFiles } : {},
+  );
+  if (scopedOffline.exitCode === 2) {
+    writeErr(scopedOffline.usageError || scopedOffline.problems[0] || 'Invalid lint options.');
+    return 2;
+  }
   const tier0Errors = scopedOffline.problems ?? [];
   const tier0Warnings = scopedOffline.warnings ?? [];
   const notes = [
@@ -1973,13 +1996,22 @@ export async function runAdaptiveAiLint(
   }
 
   if (cachedRecord) {
+    const cachedAll = Array.isArray(cachedRecord.all_findings)
+      ? cachedRecord.all_findings
+      : (Array.isArray(cachedRecord.findings) ? cachedRecord.findings : []);
+    const recapped = rankAndCapFindings(cachedAll, maxFindings);
+    const cachedFunnel = {
+      ...(cachedRecord.funnel ?? {}),
+      cap7_dropped: recapped.cap7_dropped,
+      final_count: recapped.findings.length,
+    };
     return renderAdaptiveResult({
       stdout, stderr, json, mode: resolvedMode, provider: resolvedProviderLabel, providerMode: resolvedProviderMode, model: resolvedModel,
       cached: true, cacheKey, aiStatus: 'cached', aiWarning: null,
       checklists, checklistReasons, targets, manifest, graphFacts,
-      funnel: cachedRecord.funnel,
-      findings: cachedRecord.findings ?? [],
-      allFindings: cachedRecord.all_findings ?? cachedRecord.findings ?? [],
+      funnel: cachedFunnel,
+      findings: recapped.findings,
+      allFindings: recapped.all_findings,
       tier0Errors, warnings: tier0Warnings, notes, maxFindings, redact,
     });
   }

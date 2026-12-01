@@ -164,7 +164,7 @@ export function collectSvgLayoutFindings({
         validateSvgXml(raw);
         drawingCheckCache.set(drawing, { ok: true });
       } catch (error) {
-        const isMissing = error?.code === 'ENOENT' || /case mismatch|escapes repository|symlink|not a regular file/i.test(String(error?.message ?? ''));
+        const isMissing = error?.code === 'ENOENT' || /case mismatch/i.test(String(error?.message ?? ''));
         const code = error?.code && String(error.code).startsWith('svg-')
           ? error.code
           : (error?.part === 'viewBox' ? 'svg-invalid-viewbox' : 'svg-invalid-xml');

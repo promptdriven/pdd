@@ -32,7 +32,6 @@
           "src/core/polyglot-runners.mjs",
           "src/core/blind-build.mjs",
           "src/cli/ai-lint*.mjs",
-          "src/codex-lint.mjs",
           "src/repo-hygiene-lint.mjs",
           "src/story-lint.mjs"
         ],

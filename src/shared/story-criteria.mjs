@@ -23,8 +23,7 @@ function pySplitLines(text) {
   return lines;
 }
 
-const AC_HEADING = /(?<![^\n])#{2,3}[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*:?[ \t]*(?![^\n])/i;
-const NEXT_HEADING = /(?<![^\n])##[ \t]+/;
+const AC_HEADING = /(?<![^\n])(#{2,3})[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*:?[ \t]*(?![^\n])/i;
 const NUMBERED_ITEM = /^([1-9][0-9]*)[.)][ \t]+(.+)$/;
 const BULLET_ITEM = /(?<![^\n])[ \t]*[-*][ \t]+([\s\S]+?)(?=\n[ \t]*[-*][ \t]+|(?![\s\S]))/g;
 
@@ -78,7 +77,9 @@ export function extractStoryCriteria(source) {
   const heading = AC_HEADING.exec(normalized);
   if (!heading) return result;
   const body = normalized.slice(heading.index + heading[0].length);
-  const next = NEXT_HEADING.exec(body);
+  const level = heading[1].length;
+  const nextHeadingRe = new RegExp(`(?<![^\\n])#{1,${level}}[ \\t]+`);
+  const next = nextHeadingRe.exec(body);
   const section = next ? body.slice(0, next.index) : body;
   return [...section.matchAll(BULLET_ITEM)].map(match => pyWords(match[1]));
 }

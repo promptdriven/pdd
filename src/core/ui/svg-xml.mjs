@@ -76,10 +76,13 @@ export function safeRead(root, path, policy = null, dirCache = null) {
 }
 
 export function markupTokens(source) {
-  const tokens = source.match(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?\]\]>|<[^>]*>|[^<]+|</g) || [];
+  const tokens = source.match(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<[^>]*>|[^<]+|</g) || [];
   for (const token of tokens) {
     if (token.startsWith('<!--') && (!token.endsWith('-->') || token.slice(4, -3).includes('--') || token.slice(4, -3).endsWith('-'))) {
       throw svgError('malformed or nested markup comment', 'svg-invalid-xml');
+    }
+    if (token.startsWith('<![CDATA[') && !token.endsWith(']]>')) {
+      throw svgError('unterminated CDATA section', 'svg-invalid-xml');
     }
   }
   return tokens;
@@ -126,7 +129,10 @@ export function validateSvgViewBox(rawViewBox) {
 // forbids DTD entities, scripts, event handlers, active elements, and external resource loading.
 export function validateSvgXml(source) {
   const tokens = markupTokens(source);
-  const active = tokens.filter(token => !token.startsWith('<!--') && !token.startsWith('<![CDATA[')).join('\n');
+  const active = tokens
+    .filter(token => !token.startsWith('<!--'))
+    .map(token => (token.startsWith('<![CDATA[') ? token.slice(9, -3) : token))
+    .join('\n');
   if (/<!ENTITY\b/i.test(active)) {
     throw svgError('unsafe SVG entity declaration', 'svg-unsafe-content');
   }

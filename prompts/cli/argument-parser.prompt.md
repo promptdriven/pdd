@@ -19,7 +19,7 @@ Check for removed commands first, before any other rule, also right after `help`
 | `check`, and `--lint` is one of the words after it | `pdd check --lint was removed. Use pdd lint.` |
 | `check`, any other words | `pdd check was removed. Use pdd test.` |
 
-2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, or `product contracts` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
+2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`, or `update` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
 
 | Input | Line |
 |---|---|
@@ -30,6 +30,8 @@ Check for removed commands first, before any other rule, also right after `help`
 | `approve`, any words | Actionable pointer to review and approve prompt changes directly in chat or GitHub PR review. |
 | `graph` or `autopilot graph`, any words | Actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies. |
 | `contracts` or `product contracts`, any words | Actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`. |
+| `files`, any words | `pdd files was removed. Run pdd status --files instead.` |
+| `update`, any words | `pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).` |
 
 ## Help topics
 

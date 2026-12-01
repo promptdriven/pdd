@@ -28,6 +28,7 @@ function hasBalancedPddBlock(text) {
 
 function readInstructionBlockState(root) {
   const realRoot = (() => { try { return realpathSync(root); } catch { return resolve(root); } })();
+  let fallback = null;
   for (const name of ['CLAUDE.md', 'AGENTS.md']) {
     const full = join(root, name);
     let st;
@@ -37,16 +38,25 @@ function readInstructionBlockState(root) {
       try {
         const resolved = realpathSync(full);
         const rel = relative(realRoot, resolved);
-        if (!rel || rel.startsWith('..') || isAbsolute(rel) || !statSync(resolved).isFile()) return { instruction_file: name, has_pdd_block: false };
+        if (!rel || rel.startsWith('..') || isAbsolute(rel) || !statSync(resolved).isFile()) {
+          if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+          continue;
+        }
         target = resolved;
-      } catch { return { instruction_file: name, has_pdd_block: false }; }
+      } catch {
+        if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+        continue;
+      }
     }
     try {
       const content = readBoundedUtf8(target, { maxBytes: 256 * 1024, noFollow: true });
-      return { instruction_file: name, has_pdd_block: hasBalancedPddBlock(content) };
-    } catch { return { instruction_file: name, has_pdd_block: false }; }
+      if (hasBalancedPddBlock(content)) return { instruction_file: name, has_pdd_block: true };
+      if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+    } catch {
+      if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+    }
   }
-  return { instruction_file: null, has_pdd_block: false };
+  return fallback ?? { instruction_file: null, has_pdd_block: false };
 }
 
 function stopError(exitCode, message) {

@@ -2143,9 +2143,39 @@ const FRESH_INCOMPATIBLE_CHECK_FLAGS = [
   '--bind-criteria',
 ];
 const AFFECTED_ALLOWED_EXEC_FLAGS = new Set([
-  '--affected', '--json', '--details', '--timeout', '--batch-timeout',
+  '--affected', '--json', '--details', '--verbose', '--timeout', '--batch-timeout',
   '--max-calls', '--max-total-calls', '--no-restart-replacement', '--cache-clear', '--fresh',
 ]);
+let cachedRuntimeClientSupportsVerbose = null;
+function runtimeClientSupportsVerbose() {
+  if (cachedRuntimeClientSupportsVerbose !== null) return cachedRuntimeClientSupportsVerbose;
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgDir = dirname(req.resolve('@promptdriven/runtime-client/package.json'));
+    const src = fs.readFileSync(join(pkgDir, 'src', 'runtime', 'runtime-client.mjs'), 'utf8');
+    cachedRuntimeClientSupportsVerbose = src.includes("'--verbose'");
+  } catch {
+    cachedRuntimeClientSupportsVerbose = false;
+  }
+  return cachedRuntimeClientSupportsVerbose;
+}
+function adaptVerboseOptionsForRuntime(options, mode) {
+  if (!options || options['--verbose'] !== true || runtimeClientSupportsVerbose()) return options;
+  const next = { ...options };
+  delete next['--verbose'];
+  if (
+    mode === 'check'
+    && next['--lint'] === undefined
+    && next['--files'] === undefined
+    && next['--explain-bindings'] === undefined
+    && next['--reconcile'] === undefined
+    && next['--reconcile-stale'] === undefined
+    && next['--request'] === undefined
+  ) {
+    next['--details'] = true;
+  }
+  return next;
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BATCH_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
 
@@ -3344,7 +3374,7 @@ export async function runCheck(input = {}, ports = {}) {
   ) {
     const stderr = ports.stderr ?? process.stderr;
     stderr.write(
-      '--affected accepts no Stories and only --files, --app-map, --cache-clear, --fresh, --json, --details, --timeout, --batch-timeout, --max-calls, --max-total-calls and --no-restart-replacement.\n',
+      '--affected accepts no Stories and only --files, --app-map, --cache-clear, --fresh, --json, --details, --verbose, --timeout, --batch-timeout, --max-calls, --max-total-calls and --no-restart-replacement.\n',
     );
     return 2;
   }
@@ -3541,7 +3571,11 @@ export async function runCheck(input = {}, ports = {}) {
       }
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
-    const code = await runtimeRunCheck(effectiveInput, checkPorts);
+    const adaptedCheckOpts = adaptVerboseOptionsForRuntime(effectiveInput.options, 'check');
+    const dispatchInput = adaptedCheckOpts === effectiveInput.options
+      ? effectiveInput
+      : { ...effectiveInput, options: adaptedCheckOpts };
+    const code = await runtimeRunCheck(dispatchInput, checkPorts);
     const isNonBatchMode =
       rawOptions['--local'] !== undefined ||
       rawOptions['--files'] !== undefined ||
@@ -3570,7 +3604,7 @@ export async function runCheck(input = {}, ports = {}) {
       }
       return observedBatchId;
     };
-    const details = rawOptions['--details'] === true;
+    const details = rawOptions['--details'] === true || rawOptions['--verbose'] === true;
     const writeUncitedText = async (batchId, rendered) => {
       if (code === 2 || code === 5 || !rendered || hasSavedSummaryError(state.dir, batchId)) return;
       const result = await uncitedClausesForBatch(state.dir, batchId, root);
@@ -3696,7 +3730,7 @@ export async function runCheck(input = {}, ports = {}) {
           rows: promotedRes.summary.rows,
           coverage: promotedRes.summary.coverage,
           warnings: Array.isArray(promotedRes.summary.warnings) ? promotedRes.summary.warnings : [],
-          details: rawOptions['--details'] === true,
+          details: rawOptions['--details'] === true || rawOptions['--verbose'] === true,
           timeoutMin: rawOptions['--timeout'] ?? null,
           batchTimeoutMin: rawOptions['--batch-timeout'] ?? null,
           exitCode: promotedRes.exitCode,
@@ -4212,12 +4246,16 @@ export async function runTry(input = {}, ports = {}) {
     const reopenStderr = wrapFilteredStream(baseStderr, text => text.includes(FORM_TAB_NOTICE));
     return invoke(runInput, { ...forwardPorts, stderr: reopenStderr });
   }
-  const effectiveInput =
+  const rawEffectiveTryInput =
     screenTabMode === 'inject'
       ? { ...runInput, options: { ...opts, '--tab': 'screen' } }
       : screenTabMode === 'inject-call'
         ? { ...runInput, options: { ...opts, '--tab': 'call' } }
         : runInput;
+  const adaptedTryOpts = adaptVerboseOptionsForRuntime(rawEffectiveTryInput.options, 'try');
+  const effectiveInput = adaptedTryOpts === rawEffectiveTryInput.options
+    ? rawEffectiveTryInput
+    : { ...rawEffectiveTryInput, options: adaptedTryOpts };
   if ((screenTabMode === 'inject' || screenTabMode === 'inject-call') && !opts['--new']) {
     let reopenAutoTabConflict = false;
     let startupSucceeded = false;

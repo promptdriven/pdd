@@ -297,4 +297,17 @@ test('realistic .ui.svg mockups and 35-line CSS design-token fences pass offline
   const badViewBoxWarnings = lintSvgLayouts({ root, files: pairedFiles });
   assert.equal(badViewBoxWarnings.length, 1);
   assert.match(badViewBoxWarnings[0], /viewBox:.*positive/i);
+
+  // CDATA inside <style> must not bypass @import / external url() checks; unclosed CDATA must fail closed.
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540"><style><![CDATA[@import url("https://evil.example/x.css");]]></style><rect width="10" height="10"/></svg>\n',
+  );
+  assert.match(lintSvgLayouts({ root, files: pairedFiles }).join('\n'), /external SVG stylesheet resources/i);
+
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540"><![CDATA[unterminated>text</svg>\n',
+  );
+  assert.match(lintSvgLayouts({ root, files: pairedFiles }).join('\n'), /unterminated CDATA/i);
 });

@@ -262,7 +262,8 @@ function prepareSelection({ root, words, implementationRoot = null }, { spawn = 
     !directories.has(word) || !missing.some(item => word === '.' || item.storyPath.startsWith(word.replace(/\/$/, '') + '/')),
   );
   if (selection.unknown.length || selection.untested.length || (!selection.selected.length && !missing.length)) {
-    return fail(`No selected Story tests: ${[...selection.unknown, ...selection.untested].join(', ')}`);
+    const missingNames = [...selection.unknown, ...selection.untested].join(', ');
+    return fail(missingNames ? `No selected Story tests: ${missingNames}` : 'No Story tests found in this repository.');
   }
 
   const git = spawn('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });

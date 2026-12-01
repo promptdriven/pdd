@@ -171,19 +171,27 @@ test('readonly-agent retains chosen personal tool API keys while scrubbing cross
     CODEX_API_KEY: 'codex-personal-secret',
     ANTHROPIC_API_KEY: 'sk-ant-personal-secret',
     ANTHROPIC_AUTH_TOKEN: 'anth-auth-secret',
+    CLAUDE_CODE_OAUTH_TOKEN: 'claude-oauth-personal-secret',
     CLAUDE_CODE_USE_BEDROCK: '1',
     AWS_ACCESS_KEY_ID: 'AKIA123456',
     AWS_SECRET_ACCESS_KEY: 'aws-secret-123',
     GEMINI_API_KEY: 'gem-personal-secret',
     GOOGLE_API_KEY: 'goog-personal-secret',
+    PDD_CODEX_GATEWAY_GRANT: 'pddg_gateway_grant_secret',
+    CODEX_ACCESS_TOKEN: 'codex_access_secret',
+    PDD_STATE_DIR: '/tmp/pdd-state',
+    CODEX_HOME: '/tmp/pdd-state/codex-overlay',
     GH_TOKEN: 'ghs_must_scrub',
     NPM_TOKEN: 'npm_must_scrub',
   };
 
-  // Personal mode retains ONLY the selected provider's auth keys and scrubs all others.
+  // Personal mode retains ONLY the selected provider's auth keys and scrubs all others (including PDD-managed CODEX_HOME & gateway grants).
   const personalCodex = scrubReadonlyEnv(envWithKeys, { provider: 'codex', cloudMode: false });
   assert.equal(personalCodex.OPENAI_API_KEY, 'sk-openai-personal-secret');
   assert.equal(personalCodex.CODEX_API_KEY, 'codex-personal-secret');
+  assert.equal(personalCodex.PDD_CODEX_GATEWAY_GRANT, undefined);
+  assert.equal(personalCodex.CODEX_ACCESS_TOKEN, undefined);
+  assert.equal(personalCodex.CODEX_HOME, undefined);
   assert.equal(personalCodex.ANTHROPIC_API_KEY, undefined);
   assert.equal(personalCodex.GEMINI_API_KEY, undefined);
   assert.equal(personalCodex.GH_TOKEN, undefined);
@@ -191,9 +199,11 @@ test('readonly-agent retains chosen personal tool API keys while scrubbing cross
   const personalClaude = scrubReadonlyEnv(envWithKeys, { provider: 'claude', cloudMode: false });
   assert.equal(personalClaude.ANTHROPIC_API_KEY, 'sk-ant-personal-secret');
   assert.equal(personalClaude.ANTHROPIC_AUTH_TOKEN, 'anth-auth-secret');
+  assert.equal(personalClaude.CLAUDE_CODE_OAUTH_TOKEN, 'claude-oauth-personal-secret');
   assert.equal(personalClaude.CLAUDE_CODE_USE_BEDROCK, '1');
   assert.equal(personalClaude.AWS_ACCESS_KEY_ID, 'AKIA123456');
   assert.equal(personalClaude.OPENAI_API_KEY, undefined);
+  assert.equal(personalClaude.PDD_CODEX_GATEWAY_GRANT, undefined);
   assert.equal(personalClaude.GH_TOKEN, undefined);
 
   // Cloud mode strips ALL provider API keys so leased Cloud credentials are never overridden.

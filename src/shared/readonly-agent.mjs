@@ -2,9 +2,10 @@
 // bounded timeout/process-group cleanup, JSON-schema extraction/validation, and output redaction.
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { runAgentProcess } from './agent-process.mjs';
 import { causeText, readBoundedUtf8 } from './safe-read.mjs';
+import { resolvePddStateBase } from './state-dir.mjs';
 
 export const READONLY_PROVIDERS = Object.freeze(['codex', 'claude', 'gemini']);
 export const CODEX_DISABLED_FEATURES = Object.freeze([
@@ -15,14 +16,14 @@ export const CODEX_TOOL_LOCKOUT_FEATURES = Object.freeze(['shell_tool', 'unified
 export const GEMINI_DENY_ALL_POLICY = '[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 900\n';
 
 const MAX_TIMER_MS = 2_147_483_647, DEFAULT_TIMEOUT_MS = 120_000, DEFAULT_MAX_BYTES = 262_144;
-const STRIPPED_ENV_RE = /^(?:GH_.*|GITHUB_(?:.*TOKEN.*|PAT|APP_.*)|PDD_.*TOKEN.*|NPM_TOKEN|NODE_AUTH_TOKEN|HF_TOKEN|SLACK_.*TOKEN.*|AWS_SECRET.*|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|OPENAI_API_KEY|AZURE_OPENAI_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|DATABASE_PASSWORD|PDD_AUTOPILOT_CONTEXT|PDD_AGENT_SESSION|HERDR_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CODEX_THREAD_ID|CODEX_SANDBOX.*|GEMINI_CLI_SESSION.*|AGY_SESSION.*|BASH_ENV)$/i;
+const STRIPPED_ENV_RE = /^(?:GH_.*|GITHUB_(?:.*TOKEN.*|PAT|APP_.*)|PDD_.*(?:TOKEN|GRANT).*|NPM_TOKEN|NODE_AUTH_TOKEN|HF_TOKEN|SLACK_.*TOKEN.*|AWS_SECRET.*|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|OPENAI_API_KEY|OPENAI_BASE_URL|AZURE_OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|CODEX_CONNECTORS_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|DATABASE_PASSWORD|PDD_AUTOPILOT_CONTEXT|PDD_AGENT_SESSION|HERDR_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CODEX_THREAD_ID|CODEX_SANDBOX.*|GEMINI_CLI_SESSION.*|AGY_SESSION.*|BASH_ENV)$/i;
 const GEMINI_KEY_RE = /^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$/i;
 const PERSONAL_KEEP_BY_PROVIDER = Object.freeze({
   codex: /^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL)$/i,
-  claude: /^(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_USE_.*|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|AWS_DEFAULT_REGION|AWS_PROFILE|GOOGLE_APPLICATION_CREDENTIALS)$/i,
+  claude: /^(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_.*|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|AWS_DEFAULT_REGION|AWS_PROFILE|GOOGLE_APPLICATION_CREDENTIALS)$/i,
   gemini: GEMINI_KEY_RE,
 });
-const SECRET_ENV_NAME_RE = /(?:^|_)(?:token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|key)$/i;
+const SECRET_ENV_NAME_RE = /(?:^|_)(?:token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|key|grant)$/i;
 const URL_SECRET_PARAM_RE = /token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature)$/i;
 
 export function lastCauseText(value) {
@@ -49,6 +50,17 @@ function validateModel(model) {
   return model;
 }
 
+function isInsidePddStateDir(candidate, env) {
+  if (typeof candidate !== 'string' || !candidate.trim()) return false;
+  try {
+    const stateBase = resolve(resolvePddStateBase(env));
+    const rel = relative(stateBase, resolve(candidate.trim()));
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
 export function scrubReadonlyEnv(env = {}, { provider = null, keepKeys = [], extraStrip = [], cloudMode = false } = {}) {
   const keepSet = new Set(keepKeys);
   const provKey = String(provider ?? '').trim().toLowerCase();
@@ -59,6 +71,9 @@ export function scrubReadonlyEnv(env = {}, { provider = null, keepKeys = [], ext
   const out = {};
   for (const [key, value] of Object.entries(env ?? {})) {
     if (value === undefined) continue;
+    if (!cloudMode && !keepSet.has(key) && (key === 'CODEX_HOME' || key === 'CLAUDE_CONFIG_DIR') && isInsidePddStateDir(value, env)) {
+      continue;
+    }
     const explicitlyKept = keepSet.has(key) || (personalKeepRe !== null && personalKeepRe.test(key));
     if (
       !explicitlyKept

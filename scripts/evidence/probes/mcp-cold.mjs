@@ -58,5 +58,5 @@ console.log(JSON.stringify({
   serverName: byId[1].result.serverInfo.name,
   toolsCount: tools.length,
   tryOpenResponded: true,
-  compiledSchema: compiled.schema_version,
+  compiledSchema: lintPayload.schema_version,
 }));
