@@ -215,7 +215,7 @@ test('ai-lint-engine: adaptive checklist router picks exact checklists (design O
     graphFacts: {},
   });
   assert.match(crossFinderPrompt, /REQUIRED TOOL STEP \(interfaces\): Before emitting JSON, actually read the linked neighbor prompts\/contracts/);
-  assert.match(crossFinderPrompt, /REQUIRED TOOL STEP \(trace\): Before emitting JSON, actually read the paired Stories and scenario\/test JSON files/);
+  assert.match(crossFinderPrompt, /REQUIRED TOOL STEP \(trace\): Before emitting JSON, actually read the paired Stories, scenario\/test files, and owned code/);
 
   const verifyPrompt = buildVerifierPrompt({
     candidates: [{ id: 'C1', checklist: 'trace', file: 'prompts/a.prompt.md', line: 1, quote: 'q', message: 'm' }],
@@ -453,10 +453,11 @@ test('ai-lint-engine: standalone run uses read-only repo access (disableTools: f
     cap7_dropped: 1,
     final_count: MAX_AI_LINT_FINDINGS,
   });
-  assert.equal(json1.findings.length, 7);
+  assert.equal(json1.findings.length, 8, 'JSON output includes all verified findings without truncating');
   assert.equal(json1.findings[0].checklist, 'abuse');
   assert.match(json1.findings[0].test_idea, /negative amount -100/);
-  assert.equal(existsSync(join(repo, '.pdd/cache/lint', `${json1.cache_key}.json`)), true);
+  assert.equal(existsSync(join(repo, '.pdd')), false, 'pdd lint --ai must never create .pdd/ inside user repo');
+  assert.equal(existsSync(join(env.HOME, '.cache', 'pdd', 'lint', `${json1.cache_key}.json`)), true, 'cache lives outside user repo');
 
   // Run 2 (text output, same inputs): hits SHA-256 cache (0 new AI calls!) and prints visible drop counts!
   const out2 = sink(), err2 = sink();
@@ -468,7 +469,7 @@ test('ai-lint-engine: standalone run uses read-only repo access (disableTools: f
   assert.equal(calls.length, 2, 'identical inputs must hit cache with 0 AI calls');
   assert.match(out2.text, /2 findings dropped \(unverified quote\)/);
   assert.match(out2.text, /1 findings dropped \(second-eyes verifier\)/);
-  assert.match(out2.text, /1 findings dropped \(cap 7\)/);
+  assert.match(out2.text, /1 lower-priority finding\(s\) omitted \(cap 7/);
   assert.match(out2.text, /cached/);
 
   // Run 3: edit linked neighbor tax.prompt.md -> cache invalidates automatically!
@@ -542,20 +543,36 @@ test('ai-lint-engine: PDD_AI_LINT_MODE arms (single vs single-verify vs adaptive
   assert.equal(singleCalls, 1, 'Arm A (single) never invokes verifier');
   assert.equal(JSON.parse(outA.text).funnel.verifier_ran, false);
 
-  // Arm B (single-verify): default verifyMin=2 skips verifier on 1 verified finding; PDD_AI_LINT_VERIFY_MIN=1 invokes verifier on 1 finding!
-  let armBDefaultCalls = 0;
+  // Arm B (single-verify): Adaptive Gate runs Pass 2 on 1 medium finding, skips Pass 2 on 1 high non-design finding; explicit PDD_AI_LINT_VERIFY_MIN=1 forces Pass 2 even on 1 high finding!
+  const singleHighFinding = [{ ...singleFinding[0], severity: 'high' }];
+  let armBHighSkipCalls = 0;
   await runAdaptiveAiLint(
     { cwd: repo, provider: 'claude', json: true, env: { ...env, PDD_AI_LINT_MODE: 'single-verify', PDD_AI_LINT_NO_CACHE: '1' } },
     {
       stdout: sink(),
       stderr: sink(),
       runAgentProcess: async () => {
-        armBDefaultCalls += 1;
-        return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: singleFinding }) }), stderr: '' };
+        armBHighSkipCalls += 1;
+        return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: singleHighFinding }) }), stderr: '' };
       },
     },
   );
-  assert.equal(armBDefaultCalls, 1, 'verifyMin default 2 skips verifier when only 1 verified finding');
+  assert.equal(armBHighSkipCalls, 1, 'Adaptive Gate skips Pass 2 on a single Step-4-verified high non-design finding');
+
+  let armBMediumVerifyCalls = 0;
+  await runAdaptiveAiLint(
+    { cwd: repo, provider: 'claude', json: true, env: { ...env, PDD_AI_LINT_MODE: 'single-verify', PDD_AI_LINT_NO_CACHE: '1' } },
+    {
+      stdout: sink(),
+      stderr: sink(),
+      runAgentProcess: async () => {
+        armBMediumVerifyCalls += 1;
+        if (armBMediumVerifyCalls === 1) return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: singleFinding }) }), stderr: '' };
+        return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ decisions: [{ id: 'C1', verdict: 'keep', reason: 'Valid.' }] }) }), stderr: '' };
+      },
+    },
+  );
+  assert.equal(armBMediumVerifyCalls, 2, 'Adaptive Gate verifies a single medium finding');
 
   let armBMin1Calls = 0;
   const outBMin1 = sink();
@@ -566,12 +583,12 @@ test('ai-lint-engine: PDD_AI_LINT_MODE arms (single vs single-verify vs adaptive
       stderr: sink(),
       runAgentProcess: async () => {
         armBMin1Calls += 1;
-        if (armBMin1Calls === 1) return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: singleFinding }) }), stderr: '' };
+        if (armBMin1Calls === 1) return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: singleHighFinding }) }), stderr: '' };
         return { code: 0, stdout: JSON.stringify({ result: JSON.stringify({ decisions: [{ id: 'C1', verdict: 'drop', reason: 'Not a real bug.' }] }) }), stderr: '' };
       },
     },
   );
-  assert.equal(armBMin1Calls, 2, 'PDD_AI_LINT_VERIFY_MIN=1 triggers fresh verifier on 1 verified finding');
+  assert.equal(armBMin1Calls, 2, 'PDD_AI_LINT_VERIFY_MIN=1 forces fresh verifier even on 1 high finding');
   const parsedB = JSON.parse(outBMin1.text);
   assert.equal(parsedB.funnel.verifier_ran, true);
   assert.equal(parsedB.funnel.verifier_dropped, 1);
@@ -597,16 +614,16 @@ test('ai-lint-engine: fail-visible incomplete/unavailable runs never print green
     { stdout: outBad, stderr: errBad, runAgentProcess: async () => ({ code: 0, stdout: 'garbage not json', stderr: '' }) },
   );
   assert.equal(codeBad, 0, 'provider outage stays advisory exit 0 when Tier-0 is clean');
-  assert.match(errBad.text, /AI lint incomplete\/unavailable \(claude\)/);
+  assert.match(errBad.text, /AI lint incomplete\/unavailable \(claude \[personal\]\)/);
   assert.doesNotMatch(outBad.text, /0 advisory findings|PASS/);
-  const cacheDir = join(repo, '.pdd/cache/lint');
+  const cacheDir = join(env.HOME, '.cache', 'pdd', 'lint');
   assert.equal(existsSync(cacheDir) ? readdirSync(cacheDir).length : 0, 0, 'failed runs must NEVER be cached');
 
-  // 2. Offline Tier-0 structural error (Story missing ## Acceptance criteria) causes exit 1 even when AI has 0 warnings!
-  writeRepoFile(repo, 'user_stories/bad-story.md', '# Bad story\n\nAs a shopper, I forgot the criteria heading.\n');
+  // 2. Offline Tier-0 structural error (broken dependency link) causes exit 1 even when AI has 0 warnings!
+  writeRepoFile(repo, 'prompts/broken-dep.prompt.md', '# Broken\n\n## Dependencies\n- [Ghost](ghost.prompt.md)\n');
   const outT0 = sink(), errT0 = sink();
   const codeT0 = await runAdaptiveAiLint(
-    { cwd: repo, words: ['user_stories/bad-story.md'], provider: 'claude', json: true, env: { ...env, PDD_AI_LINT_NO_CACHE: '1' } },
+    { cwd: repo, words: ['prompts/broken-dep.prompt.md'], provider: 'claude', json: true, env: { ...env, PDD_AI_LINT_NO_CACHE: '1' } },
     { stdout: outT0, stderr: errT0, runAgentProcess: async () => ({ code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: [] }) }), stderr: '' }) },
   );
   assert.equal(codeT0, 1, 'offline Tier-0 structural errors must still exit 1');
@@ -644,13 +661,18 @@ test('ai-lint-engine: CLI strict 2-command UX, hidden plumbing round-trip (--ai-
   const lintHelp = renderHelp(['lint']);
   assert.match(rootHelp, /pdd lint --ai/);
   assert.match(lintHelp, /pdd lint --ai/);
-  for (const forbidden of ['pdd review', '--deep', '--upstream', '--dismiss', '--ai-emit-pack', '--ai-emit-verify', '--ai-apply']) {
+  for (const forbidden of ['pdd review', '--deep', '--upstream', '--dismiss', '--codex', '--emit-v1', '--ai-emit-pack', '--ai-emit-verify', '--ai-apply']) {
     assert.equal(rootHelp.includes(forbidden), false, `root help must not expose ${forbidden}`);
     assert.equal(lintHelp.includes(forbidden), false, `lint help must not expose ${forbidden}`);
   }
   assert.throws(() => parseArgv(['review']), CommandInputError);
   assert.throws(() => parseArgv(['lint', '--ai', '--deep']), CommandInputError);
-  assert.throws(() => parseArgv(['lint', '--ai', '--provider', 'agy']), CommandInputError);
+  assert.throws(() => parseArgv(['lint', '--codex']), CommandInputError);
+  assert.throws(() => parseArgv(['lint', '--emit-v1']), CommandInputError);
+  // --provider accepts named agents.json entries at parse time; unknown ones fail cleanly at resolution time with exit 2.
+  const unknownProvErr = sink();
+  assert.equal(await runPdd(['lint', '--ai', '--provider', 'agy', 'prompts/app.prompt.md'], { cwd: repo, env, stdout: sink(), stderr: unknownProvErr }), 2);
+  assert.match(unknownProvErr.text, /Unsupported --provider/i);
 
   // 2. Hidden plumbing round-trip via runPdd (0 nested CLI calls!)
   const packOut = sink(), packErr = sink();
@@ -739,18 +761,19 @@ test('ai-lint-engine: CLI strict 2-command UX, hidden plumbing round-trip (--ai-
 
   // 3. Conflicting flags fail cleanly with exit 2
   const conflictErr = sink();
-  assert.equal(await runPdd(['lint', '--ai', '--codex'], { cwd: repo, env, stdout: sink(), stderr: conflictErr }), 2);
+  assert.equal(await runPdd(['lint', '--ai', '--remote'], { cwd: repo, env, stdout: sink(), stderr: conflictErr }), 2);
+  assert.equal(await runPdd(['lint', '--ai', '--provider', 'claude', '--agent', 'codex'], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
   assert.equal(await runPdd(['lint', '--provider', 'claude'], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
   assert.equal(await runPdd(['lint', '--ai-emit-pack', '--ai-apply', applyBundleFile], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
 
-  // 4. Legacy --codex still routes to codexLint cleanly
-  let legacyCalled = false;
-  const legacyCode = await runPdd(
-    ['lint', '--codex', '--json', 'prompts/app.prompt.md'],
-    { cwd: repo, env, stdout: sink(), stderr: sink(), codexLint: { runCodexLint: async () => { legacyCalled = true; return 0; } } },
+  // 4. --agent alias routes identically to --provider under pdd lint --ai
+  let seenProvider = null;
+  const aliasCode = await runPdd(
+    ['lint', '--ai', '--agent', 'claude', '--json', 'prompts/app.prompt.md'],
+    { cwd: repo, env, stdout: sink(), stderr: sink(), aiLint: { runAdaptiveAiLint: async input => { seenProvider = input.provider; return 0; } } },
   );
-  assert.equal(legacyCode, 0);
-  assert.equal(legacyCalled, true);
+  assert.equal(aliasCode, 0);
+  assert.equal(seenProvider, 'claude');
 
   // Direct unit check on applyVerifierDecisions + rankAndCapFindings helpers
   const dec = applyVerifierDecisions([{ id: 'C1', file: 'a', line: 1, checklist: 'contract', quote: 'q', message: 'm' }], [{ id: 'C1', verdict: 'drop', reason: 'weak' }]);
@@ -858,14 +881,15 @@ test('ai-lint-engine: accepts scenario .json, .ui.svg, app-map.json, app/maps/*.
   assert.match(missingRes.err, /Target path not found/);
 });
 
-test('ai-lint-engine: blind-review #1 — writeAiLintCache seeds .pdd/.gitignore (*\\n) so clean git repos stay clean and refuses symlinked .pdd/.gitignore', async t => {
-  const { repo, scratch, env } = makeTempRepo(t, 'pdd-ai-gitignore-');
+test('ai-lint-engine: cache lives OUTSIDE user repos (PDD_CACHE_DIR > XDG_CACHE_HOME > PDD_STATE_DIR) with zero repo writes and refuses symlinked cache dir', async t => {
+  const { repo, scratch, env } = makeTempRepo(t, 'pdd-ai-cache-ext-');
   writeRepoFile(repo, 'prompts/clean.prompt.md', '# Clean\n\nReturn ok.\n\n## Dependencies\n\nNone.\n');
   initGitRepo(repo);
 
+  const customCache = join(scratch, 'custom-pdd-cache');
   const out = sink(), err = sink();
   const code = await runAdaptiveAiLint(
-    { cwd: repo, words: ['prompts/clean.prompt.md'], provider: 'claude', json: true, env },
+    { cwd: repo, words: ['prompts/clean.prompt.md'], provider: 'claude', json: true, env: { ...env, PDD_CACHE_DIR: customCache } },
     {
       stdout: out,
       stderr: err,
@@ -874,26 +898,22 @@ test('ai-lint-engine: blind-review #1 — writeAiLintCache seeds .pdd/.gitignore
   );
   assert.equal(code, 0, err.text);
   const parsed = JSON.parse(out.text);
-  assert.equal(existsSync(join(repo, '.pdd', '.gitignore')), true);
-  assert.equal(readFileSync(join(repo, '.pdd', '.gitignore'), 'utf8'), '*\n');
-  assert.equal(existsSync(join(repo, '.pdd', 'cache', 'lint', `${parsed.cache_key}.json`)), true);
-  // Clean repo MUST have zero untracked files after read-only pdd lint --ai!
-  const gitStatus = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim();
-  assert.equal(gitStatus, '', `pdd lint --ai must not dirty clean git repo, got: ${gitStatus}`);
+  assert.equal(existsSync(join(repo, '.pdd')), false, 'pdd lint --ai must never create .pdd/ inside user repo');
+  assert.equal(existsSync(join(customCache, 'lint', `${parsed.cache_key}.json`)), true, 'cache written under PDD_CACHE_DIR/lint');
+  const gitStatus = execFileSync('git', ['status', '--porcelain', '--ignored'], { cwd: repo, encoding: 'utf8' }).trim();
+  assert.equal(gitStatus, '', `pdd lint --ai must leave user repo 100% untouched, got: ${gitStatus}`);
 
-  // Symlinked .pdd/.gitignore is refused without following the symlink or writing cache
-  const { repo: symRepo, env: symEnv } = makeTempRepo(t, 'pdd-ai-gitignore-sym-');
-  writeRepoFile(symRepo, 'prompts/clean.prompt.md', '# Clean\n\nReturn ok.\n\n## Dependencies\n\nNone.\n');
-  initGitRepo(symRepo);
-  const targetOutside = join(scratch, 'outside-gitignore');
-  writeFileSync(targetOutside, 'original\n');
-  mkdirSync(join(symRepo, '.pdd'), { recursive: true });
+  // Symlinked external cache dir is refused without following the symlink
+  const targetOutside = join(scratch, 'outside-dir');
+  mkdirSync(targetOutside, { recursive: true });
+  const symCacheParent = join(scratch, 'sym-cache');
+  mkdirSync(symCacheParent, { recursive: true });
   const { symlinkSync } = await import('node:fs');
-  symlinkSync(targetOutside, join(symRepo, '.pdd', '.gitignore'));
+  symlinkSync(targetOutside, join(symCacheParent, 'lint'));
 
   const symOut = sink();
   const symCode = await runAdaptiveAiLint(
-    { cwd: symRepo, words: ['prompts/clean.prompt.md'], provider: 'claude', json: true, env: symEnv },
+    { cwd: repo, words: ['prompts/clean.prompt.md'], provider: 'claude', json: true, env: { ...env, PDD_CACHE_DIR: symCacheParent } },
     {
       stdout: symOut,
       stderr: sink(),
@@ -902,11 +922,10 @@ test('ai-lint-engine: blind-review #1 — writeAiLintCache seeds .pdd/.gitignore
   );
   assert.equal(symCode, 0);
   const symParsed = JSON.parse(symOut.text);
-  assert.equal(readFileSync(targetOutside, 'utf8'), 'original\n');
-  assert.equal(existsSync(join(symRepo, '.pdd', 'cache', 'lint', `${symParsed.cache_key}.json`)), false, 'symlinked .pdd/.gitignore must refuse cache write');
+  assert.equal(existsSync(join(targetOutside, `${symParsed.cache_key}.json`)), false, 'symlinked cache dir must refuse write');
 });
 
-test('ai-lint-engine: blind-review #2 — fails closed on leading-dash or unresolvable --diff/--base REF and enforces base trust on pdd.json under --diff', async t => {
+test('ai-lint-engine: blind-review #2 — fails closed with exit 2 on leading-dash or unresolvable --diff/--base REF and surfaces Tier-0 errors under --diff', async t => {
   const { repo, env } = makeTempRepo(t, 'pdd-ai-base-trust-');
   writeRepoFile(repo, 'pdd.json', JSON.stringify({ review: { scope: ['prompts/**', 'user_stories/**'] } }, null, 2));
   writeRepoFile(repo, 'prompts/app.prompt.md', '# App\n\nReturn ok.\n\n## Dependencies\n\nNone.\n');
@@ -922,14 +941,13 @@ test('ai-lint-engine: blind-review #2 — fails closed on leading-dash or unreso
     const err = sink();
     const code = await runAdaptiveAiLint({ cwd: repo, emitPack: true, env, ...opts }, { stdout: sink(), stderr: err });
     assert.equal(code, 2, `${JSON.stringify(opts)} must fail closed with exit 2`);
-    assert.match(err.text, /Invalid base ref|could not be resolved/i);
+    assert.match(err.text, /Invalid base ref|could not be resolved|not a valid branch, tag, or commit/i);
   }
   assert.equal(loadBaseTrustedReviewScope(repo, { baseRef: 'nonexistent-branch-ref' }), null, 'unresolvable explicit baseRef must not fall back to working-tree pdd.json');
 
-  // Feature branch tries to silence Tier-0 story-missing-criteria via working-tree pdd.json -> enforceBaseTrust blocks it under --diff!
-  execFileSync('git', ['checkout', '-q', '-b', 'feat/disable-tier0'], { cwd: repo, env: gitEnv });
-  writeRepoFile(repo, 'pdd.json', JSON.stringify({ lint: { disable: ['story-missing-criteria'], rules: { 'story-missing-criteria': 'off' } } }, null, 2));
-  writeRepoFile(repo, 'user_stories/broken.md', '# Broken\n\nAs a shopper, I forgot acceptance criteria.\n');
+  // Feature branch with a real Tier-0 error (broken dependency link) exits 1 under --diff
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/broken-tier0'], { cwd: repo, env: gitEnv });
+  writeRepoFile(repo, 'prompts/broken.prompt.md', '# Broken\n\n## Dependencies\n- [Ghost](ghost.prompt.md)\n');
 
   const diffOut = sink(), diffErr = sink();
   const diffCode = await runAdaptiveAiLint(
@@ -940,10 +958,10 @@ test('ai-lint-engine: blind-review #2 — fails closed on leading-dash or unreso
       runAgentProcess: async () => ({ code: 0, stdout: JSON.stringify({ result: JSON.stringify({ findings: [] }) }), stderr: '' }),
     },
   );
-  assert.equal(diffCode, 1, 'enforceBaseTrust under --diff must prevent feature-branch pdd.json from silencing Tier-0 errors');
+  assert.equal(diffCode, 1);
   const parsedDiff = JSON.parse(diffOut.text);
   assert.equal(parsedDiff.ok, false);
-  assert.ok(parsedDiff.tier0_errors.some(e => e.includes('story-missing-criteria') || e.includes('lint-config-untrusted')));
+  assert.ok(parsedDiff.tier0_errors.some(e => e.includes('broken-dependency-link')));
 });
 
 test('ai-lint-engine: blind-review #3 — --diff selects changed owned code files (// Prompt: header and pdd-bindings.json) while ignoring unowned code files', async t => {

@@ -13,7 +13,6 @@ import {
   NON_SCENARIO_JSON_NAME_RE,
   NON_SCENARIO_TEST_DIRS,
   isCandidateScenarioJsonPath,
-  isPddScenarioJsonFile,
 } from './shared/test-paths.mjs';
 
 async function maybeCheckReleaseNotice(releaseNotice, input, ports) {
@@ -60,60 +59,6 @@ const defaultReadPackageVersion = ({ packageRoot }) => {
     return typeof version === 'string' && !!version ? { ok: true, version } : { ok: false, version: '' }; }
   catch { return { ok: false, version: '' }; }
 };
-function findInvertedNativeOnlyStory(runtime, cwd, words, options) {
-  if (['--local', '--files', '--explain-bindings', '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--request', '--screen', '--emit-v1', '--write', '--bind-criteria'].some(flag => options[flag])) return null;
-  try {
-    const root = resolveLintRoot(cwd);
-    const found = runtime.findTests({ root });
-    let realRoot = root;
-    let realCwd = cwd;
-    try { realRoot = realpathSync(root); realCwd = realpathSync(cwd); } catch {}
-    const normalized = words.map(word => {
-      if (typeof word !== 'string' || !word) return word;
-      const abs = resolve(realCwd, word);
-      const rel = relative(realRoot, abs).split(sep).join('/');
-      const inside = rel !== '..' && !rel.startsWith('../');
-      let isDir = false;
-      try { isDir = inside && statSync(abs).isDirectory(); } catch {}
-      return inside && (found.visible?.has(rel) || isDir) ? (rel || '.') : word;
-    });
-    const { selected, unknown } = runtime.selectTests(found, normalized, options);
-    if (unknown?.length || !selected?.length) return null;
-    const { rows } = runtime.preflight({ root, found, selected, allowMissingInterfaces: true });
-    for (const row of rows) {
-      if (row.native_only?.length) {
-        const nativePaths = new Set(row.native_only.map(item => item.path));
-        const entryPath = (row.steps ?? []).map(s => s?.entry_path).find(e => typeof e === 'string' && !nativePaths.has(e));
-        if (entryPath) return { test: row.test, story: row.story, entry_path: entryPath, native_only_path: row.native_only[0].path };
-      }
-      const isNative = p => p?.interface?.kind === 'native-only' || (p?.frontmatter ?? (typeof p?.text === 'string' ? runtime.parsePromptFrontmatter?.(p.text)?.frontmatter : null))?.kind === 'native-only';
-      const entryPaths = [...new Set((row.steps ?? []).map(s => s?.entry_path).filter(p => typeof p === 'string' && p.endsWith('.prompt.md')))];
-      for (const entryPath of entryPaths) {
-        if (!found.visible?.has(entryPath)) continue;
-        let entryPrompt;
-        try { entryPrompt = runtime.readPrompt(root, found.visible, entryPath, found.workspace); } catch { continue; }
-        if (isNative(entryPrompt)) continue;
-        const visited = new Set([entryPath]), queue = [];
-        const enqueue = (p, from) => {
-          for (const c of Array.isArray(p?.interface?.calls) ? p.interface.calls : []) if (typeof c?.target === 'string' && !visited.has(c.target)) queue.push(c.target);
-          if (typeof p?.text === 'string' && typeof runtime.promptMarkdownTargets === 'function')
-            for (const t of runtime.promptMarkdownTargets(p.text, from, found.visible)) if (typeof t === 'string' && !visited.has(t)) queue.push(t);
-        };
-        enqueue(entryPrompt, entryPath);
-        while (queue.length > 0 && visited.size < 64) {
-          const depPath = queue.shift();
-          if (visited.has(depPath) || !found.visible?.has(depPath)) continue;
-          visited.add(depPath);
-          let depPrompt;
-          try { depPrompt = runtime.readPrompt(root, found.visible, depPath, found.workspace); } catch { continue; }
-          if (isNative(depPrompt)) return { test: row.test, story: row.story, entry_path: entryPath, native_only_path: depPath };
-          enqueue(depPrompt, depPath);
-        }
-      }
-    }
-  } catch {}
-  return null;
-}
 const line = (stream, text) => stream.write(`${text}\n`);
 // The real reason of an unexpected error, after the fixed safe line.
 const reason = error => { const text = causeText(error?.message ?? error); return text ? ` Reason: ${text}` : ''; };
@@ -226,11 +171,14 @@ function wrapHelpDescription(text, width = 76, indent = '    ') {
   }
   return out;
 }
-export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT) {
+export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT, { showAll = false } = {}) {
   if (prefix.length > 0) {
+    const manifestRows = showAll
+      ? PUBLIC_COMMAND_ROUTES.flatMap(route => [...route.forms, ...(route.hiddenForms ?? [])])
+      : PUBLIC_COMMAND_MANIFEST;
     const rows = prefix.length === 1 && prefix[0] === '.'
       ? (PUBLIC_COMMAND_ROUTES.find(route => route.id === 'try')?.forms ?? [])
-      : PUBLIC_COMMAND_MANIFEST.filter(({ form }) =>
+      : manifestRows.filter(({ form }) =>
           prefix.every((word, index) => form.slice(4).split(/\s+/)[index] === word));
     const blocks = rows.flatMap(({ form, description }, index) => [
       ...(index ? [''] : []),
@@ -239,11 +187,19 @@ export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT) {
     ]);
     return [PUBLIC_HELP_TEXT.heading, '', ...blocks].join('\n');
   }
+  const hiddenBlocks = showAll
+    ? PUBLIC_COMMAND_ROUTES.flatMap(route => route.hiddenForms ?? []).flatMap(({ form, description }, index) => [
+        ...(index ? [''] : []),
+        ...wrapHelpForm(form, 80),
+        ...wrapHelpDescription(description, 76, '    '),
+      ])
+    : [];
   return [
     PUBLIC_HELP_TEXT.heading, '',
     PUBLIC_HELP_TEXT.usageLine, '',
     'Quick start:', ...PUBLIC_HELP_TEXT.quickStartLines, '',
-    ...PUBLIC_HELP_TEXT.groups.flatMap((group, index) => [...(index ? [''] : []), `${group.title}:`, ...group.lines]), '',
+    ...PUBLIC_HELP_TEXT.groups.flatMap((group, index) => [...(index ? [''] : []), `${group.title}:`, ...group.lines]),
+    ...(hiddenBlocks.length ? ['', 'Compatibility commands (--all):', ...hiddenBlocks] : []), '',
     ...PUBLIC_HELP_TEXT.focusedHelpLines,
     ...packageLines(packageRoot), '',
     ...PUBLIC_HELP_TEXT.closingLines,
@@ -253,13 +209,13 @@ const LINT_FORBIDDEN_TEST_FLAGS = [
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--affected', '--journeys', '--lf', '--cache-clear', '--fresh', '--read', '--retry', '--retry-unresolved',
   '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look',
-  '--target', '--ports', '--blind-build', '--builds', '--agent', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request',
+  '--target', '--ports', '--blind-build', '--builds', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request', '--bind-criteria',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
-  '--lint', '--codex', '--local', '--remote', '--target', '--ports',
+  '--lint', '--local', '--remote', '--target', '--ports',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
-  '--screen', '--drawing', '--look', '--emit-v1', '--write', '--bind-criteria',
-  '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--issue', '--request', '--blind-build', '--builds', '--agent', '--resume',
+  '--screen', '--drawing', '--look', '--bind-criteria',
+  '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--request', '--blind-build', '--builds', '--agent', '--resume',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
   '--product', '--parts', '--journey', '--stop', '--save-last', '--no-wait', '--agent',
@@ -267,7 +223,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
 ];
 const isStandaloneProgramTarget = word =>
   typeof word === 'string' && (/\.prompt\.md$/i.test(word) || basename(word).toLowerCase() === 'app-map.json');
-const NATIVE_STORY_MARKER_RE = /^(?:##\s+Native\s+validation\b|kind:\s*native\b)/im;
 const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
   'autopilot-start', 'autopilot-stop', 'autopilot-status',
@@ -318,78 +273,6 @@ async function collectProjectLintErrors(runtime, root, cwd, words, options) {
     }
     return lintRepoProject({ root, promptPaths: [...promptSet], tests: selected }).errors;
   } catch { return []; }
-}
-
-function matchesStoryStem(relPath, storyStems) {
-  if (!storyStems.size) return false;
-  const base = basename(relPath, '.json');
-  if (storyStems.has(base)) return true;
-  for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
-    if (storyStems.has(base.slice(0, at))) return true;
-  }
-  return false;
-}
-
-function inspectLocalLintRepoFeatures(cwd) {
-  let hasNativeStory = false;
-  let hasScenarioJson = false;
-  const root = resolveLintRoot(cwd);
-  let files = [];
-  try { files = gitFiles(root); } catch { files = []; }
-  const storyStems = new Set();
-  for (const rel of files) {
-    if (rel.endsWith('.md') && rel.split('/').slice(0, -1).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(rel))) {
-      storyStems.add(basename(rel, '.md'));
-    }
-  }
-  for (const rel of files) {
-    if (!hasScenarioJson && isCandidateScenarioJsonPath(rel) && (matchesStoryStem(rel, storyStems) || isPddScenarioJsonFile(root, rel))) {
-      hasScenarioJson = true;
-    }
-    if (!hasNativeStory && /^(?:user_stories|stories)\/.*\.md$/i.test(rel)) {
-      try {
-        const text = readFileSync(join(root, rel), 'utf8');
-        if (NATIVE_STORY_MARKER_RE.test(text)) hasNativeStory = true;
-      } catch {}
-    }
-    if (hasNativeStory && hasScenarioJson) break;
-  }
-  return { hasNativeStory, hasScenarioJson, root, files };
-}
-
-async function shouldUseRuntimeLocalLint(repoFeatures, cwd, operands) {
-  if (!repoFeatures.hasScenarioJson) return false;
-  if (!operands.length) return true;
-  const hasEmptyOrDirOperand = operands.some(raw => {
-    const t = String(raw ?? '').trim();
-    if (!t) return true;
-    if (t === '.' || t === './' || t.endsWith('/')) return true;
-    try { return statSync(resolve(cwd, t)).isDirectory(); } catch { return false; }
-  });
-  if (hasEmptyOrDirOperand) return false;
-  try {
-    let realRoot = repoFeatures.root;
-    let realCwd = cwd;
-    try { realRoot = realpathSync(repoFeatures.root); } catch {}
-    try { realCwd = realpathSync(cwd); } catch {}
-    const visibleSet = new Set(repoFeatures.files);
-    const normalized = operands.map(raw => {
-      const word = String(raw ?? '').trim();
-      const cand = relative(realRoot, resolve(realCwd, word)).split(sep).join('/');
-      return visibleSet.has(cand) ? cand : word;
-    });
-    if (normalized.every(word => word.endsWith('.prompt.md') && visibleSet.has(word))) {
-      return true;
-    }
-    const runtime = await import('./runtime-seam.mjs');
-    const found = runtime.findTests({ root: repoFeatures.root, files: repoFeatures.files, excludeFixtureProjects: false });
-    const selection = runtime.selectTests(found, normalized, { native: true });
-    return !selection?.unknown?.length
-      && !selection?.untested?.length
-      && ((selection?.selected?.length ?? 0) > 0 || (selection?.nativeSelections?.length ?? 0) > 0);
-  } catch {
-    return false;
-  }
 }
 
 const SKIP_DIRECT_WALK_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.cache', 'vendor', '.pdd']);
@@ -492,7 +375,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, contracts, product, productPorts, gitContext,
   issueGraph, issueGraphPorts = {}, setupSkills,
   setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
-  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, codexLint, codexLintPorts = {}, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
+  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
   try { plan = parseArgv(argv, { resolveTarget: word => resolveLocalDirectTarget(word, cwd) }); }
   catch (error) {
@@ -554,7 +437,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return result.exitCode;
       } catch (error) { line(stderr, `The accounts command failed.${reason(error)}`); return 1; }
     }
-    case 'help': line(stdout, plan.topic ? renderTopic(plan.topic, packageRoot) : renderHelp(plan.helpPrefix, packageRoot));return 0;
+    case 'help': line(stdout, plan.topic ? renderTopic(plan.topic, packageRoot) : renderHelp(plan.helpPrefix, packageRoot, { showAll: plan.showAll === true }));return 0;
     case 'version': case 'version-detailed': {
       let metadata;
       try { metadata = await readPackageVersion({ packageRoot });
@@ -769,19 +652,24 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         line(stderr, `Use only one of --ai-emit-pack, --ai-emit-verify, or --ai-apply at a time.`);
         return 2;
       }
+      if (plan.options['--provider'] !== undefined && plan.options['--agent'] !== undefined) {
+        line(stderr, `Use either --provider or --agent with pdd ${NAMES.lint} --ai, not both.`);
+        return 2;
+      }
+      const providerOpt = plan.options['--provider'] ?? plan.options['--agent'];
       const isAdaptiveAi = plan.options['--ai'] === true || plumbingCount > 0;
-      if (plan.options['--provider'] !== undefined && !isAdaptiveAi) {
-        line(stderr, `Use --provider only with pdd ${NAMES.lint} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].`);
+      if (providerOpt !== undefined && !isAdaptiveAi) {
+        line(stderr, `Use --provider (or --agent) only with pdd ${NAMES.lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN].`);
         return 2;
       }
       if (plan.options['--model'] !== undefined && !isAdaptiveAi) {
-        line(stderr, `Use --model only with pdd ${NAMES.lint} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].`);
+        line(stderr, `Use --model only with pdd ${NAMES.lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN].`);
         return 2;
       }
       if (isAdaptiveAi) {
-        const allowedAiKeys = new Set(['--lint', '--ai', '--provider', '--model', '--ai-emit-pack', '--ai-emit-verify', '--ai-apply', '--diff', '--base', '--json', '--timeout']);
+        const allowedAiKeys = new Set(['--lint', '--ai', '--provider', '--agent', '--model', '--ai-emit-pack', '--ai-emit-verify', '--ai-apply', '--diff', '--base', '--json', '--timeout']);
         if (Object.keys(plan.options).some(key => !allowedAiKeys.has(key))) {
-          line(stderr, `pdd ${NAMES.lint} --ai accepts Story or prompt paths, --diff [BASE], --base REF, --provider codex|claude|gemini, --json, and --timeout MIN.`);
+          line(stderr, `pdd ${NAMES.lint} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --json, and --timeout MIN.`);
           return 2;
         }
         try {
@@ -792,7 +680,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
             words: [...plan.operands],
             ...(diffOpt !== undefined ? { diff: diffOpt } : {}),
             ...(plan.options['--base'] !== undefined ? { baseRef: plan.options['--base'] } : {}),
-            ...(plan.options['--provider'] !== undefined ? { provider: plan.options['--provider'] } : {}),
+            ...(providerOpt !== undefined ? { provider: providerOpt } : {}),
             ...(plan.options['--model'] !== undefined ? { model: plan.options['--model'] } : {}),
             ...(plan.options['--timeout'] !== undefined ? { timeoutMinutes: Number(plan.options['--timeout']) } : {}),
             json: plan.options['--json'] === true,
@@ -806,96 +694,56 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           return 1;
         }
       }
-      if (plan.options['--issue'] !== undefined && plan.options['--codex'] !== true) {
-        line(stderr, `Use --issue only with pdd ${NAMES.lint} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].`);
-        return 2;
-      }
-      if (plan.options['--codex'] === true) {
-        if (Object.keys(plan.options).some(key => !['--lint', '--codex', '--issue', '--json', '--timeout'].includes(key))) {
-          line(stderr, `pdd ${NAMES.lint} --codex accepts only Story or prompt paths, --json, and --timeout MIN, plus optional --issue N|FILE.`); return 2;
-        }
-        try {
-          const module = codexLint ?? await import('./codex-lint.mjs');
-          return await module.runCodexLint({
-            cwd,
-            words: [...plan.operands],
-            ...(plan.options['--issue'] !== undefined ? { issue: plan.options['--issue'] } : {}),
-            ...(plan.options['--timeout'] !== undefined ? { timeoutMinutes: Number(plan.options['--timeout']) } : {}),
-            json: plan.options['--json'] === true,
-            env,
-          }, { stdout, stderr, ...codexLintPorts });
-        } catch (error) {
-          line(stderr, `Codex lint failed before completing.${reason(error)}`);
-          return 1;
-        }
-      }
       if (plan.options['--remote'] === true && plan.options['--local'] === true) {
         line(stderr, `Use either --local or --remote with pdd ${NAMES.lint}, not both.`);
+        return 2;
+      }
+      if (plan.options['--remote'] === true && (plan.options['--diff'] !== undefined || plan.options['--base'] !== undefined)) {
+        line(stderr, `pdd ${NAMES.lint} --remote does not support --diff or --base. Run pdd ${NAMES.lint} --diff offline instead.`);
         return 2;
       }
       if (plan.options['--max-calls'] !== undefined && plan.options['--remote'] !== true) {
         line(stderr, `Use --max-calls only with pdd ${NAMES.lint} --remote (default pdd ${NAMES.lint} runs offline with 0 AI calls).`);
         return 2;
       }
-      if (plan.options['--timeout'] !== undefined && plan.options['--remote'] !== true && plan.options['--codex'] !== true) {
-        line(stderr, `Use --timeout only with pdd ${NAMES.lint} --remote or pdd ${NAMES.lint} --codex.`);
+      if (plan.options['--timeout'] !== undefined && plan.options['--remote'] !== true) {
+        line(stderr, `Use --timeout only with pdd ${NAMES.lint} --ai or pdd ${NAMES.lint} --remote.`);
         return 2;
       }
-      const needsRemoteOrCompiler = Boolean(
-        plan.options['--remote'] === true
-        || plan.options['--emit-v1'] === true
-        || plan.options['--write'] === true
-        || plan.options['--bind-criteria'] === true,
-      );
-      const repoFeatures = (plan.options['--local'] === true && !needsRemoteOrCompiler && !localLint && plan.options['--diff'] === undefined && plan.options['--base'] === undefined)
-        ? inspectLocalLintRepoFeatures(cwd)
-        : { hasNativeStory: false, hasScenarioJson: false, root: cwd, files: [] };
-      const needsRuntimeLocalAssessment = plan.options['--local'] === true
-        && await shouldUseRuntimeLocalLint(repoFeatures, cwd, [...plan.operands]);
-      if (needsRemoteOrCompiler || needsRuntimeLocalAssessment) {
+      if (plan.options['--remote'] === true) {
         try {
           const runtime = await import('./runtime-seam.mjs');
-          const { '--remote': _remote, '--diff': _diff, '--base': _base, ...forwardOptions } = plan.options;
+          const { '--remote': _remote, ...forwardOptions } = plan.options;
           const opts = { ...forwardOptions, '--lint': true };
-          const inverted = findInvertedNativeOnlyStory(runtime, cwd, [...plan.operands], opts);
-          if (inverted) line(stderr, `Advisory [inverted-native-only-dependency]: Story test ${inverted.test} enters checkable prompt ${inverted.entry_path}, which links kind: native-only prompt ${inverted.native_only_path} under ## Dependencies. Invert the dependency so ${inverted.native_only_path} depends on ${inverted.entry_path} and inject a <port>.<op> port.`);
-          const isLintCheckMode = !['--emit-v1', '--write', '--bind-criteria'].some(flag => opts[flag]);
-          const lintRoot = isLintCheckMode ? resolveLintRoot(cwd) : null;
+          const lintRoot = resolveLintRoot(cwd);
           let seamProjectErrors = null;
-          const onProjectLintResult = lintRoot && opts['--local'] === true
-            ? result => {
-                if (!result || !Array.isArray(result.errors)) return;
-                if (!seamProjectErrors) seamProjectErrors = [];
-                for (const err of result.errors) if (!seamProjectErrors.includes(err)) seamProjectErrors.push(err);
-              }
-            : undefined;
-          if (lintRoot && opts['--json'] === true) {
+          const onProjectLintResult = result => {
+            if (!result || !Array.isArray(result.errors)) return;
+            if (!seamProjectErrors) seamProjectErrors = [];
+            for (const err of result.errors) if (!seamProjectErrors.includes(err)) seamProjectErrors.push(err);
+          };
+          if (opts['--json'] === true) {
             let captured = '';
             const bufferedStdout = { write: chunk => { captured += String(chunk); return true; } };
-            const runtimeCode = await runtime.lint({ words: [...plan.operands], options: opts, cwd }, { stdout: bufferedStdout, stderr, env, ...(onProjectLintResult ? { onProjectLintResult } : {}) });
+            const runtimeCode = await runtime.lint({ words: [...plan.operands], options: opts, cwd }, { stdout: bufferedStdout, stderr, env, onProjectLintResult });
             if (runtimeCode === 0 || runtimeCode === 1) {
               const projectErrors = seamProjectErrors ?? await collectProjectLintErrors(runtime, lintRoot, cwd, [...plan.operands], opts);
-              if (projectErrors.length > 0 || opts['--local'] === true) {
+              if (projectErrors.length > 0) {
                 try {
                   const parsed = JSON.parse(captured.trim());
-                  if (opts['--local'] === true && !parsed.schema_version) parsed.schema_version = 'pdd.local-lint.v1';
-                  if (projectErrors.length > 0) {
-                    parsed.problems = [...(Array.isArray(parsed.problems) ? parsed.problems : []), ...projectErrors];
-                    parsed.ok = false;
-                    parsed.exit_code = 1;
-                    stdout.write(`${JSON.stringify(parsed)}\n`);
-                    return 1;
-                  }
+                  parsed.problems = [...(Array.isArray(parsed.problems) ? parsed.problems : []), ...projectErrors];
+                  parsed.ok = false;
+                  parsed.exit_code = 1;
                   stdout.write(`${JSON.stringify(parsed)}\n`);
-                  return runtimeCode;
+                  return 1;
                 } catch {}
               }
             }
             if (captured) stdout.write(captured);
             return runtimeCode;
           }
-          const runtimeCode = await runtime.lint({ words: [...plan.operands], options: opts, cwd }, { stdout, stderr, env, ...(onProjectLintResult ? { onProjectLintResult } : {}) });
-          if (lintRoot && (runtimeCode === 0 || runtimeCode === 1)) {
+          const runtimeCode = await runtime.lint({ words: [...plan.operands], options: opts, cwd }, { stdout, stderr, env, onProjectLintResult });
+          if (runtimeCode === 0 || runtimeCode === 1) {
             const projectErrors = seamProjectErrors ?? await collectProjectLintErrors(runtime, lintRoot, cwd, [...plan.operands], opts);
             if (projectErrors.length > 0) {
               for (const errLine of projectErrors) line(stderr, errLine);
@@ -908,6 +756,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           return 3;
         }
       }
+      // Plain `pdd lint` and its 1-release silent alias `pdd lint --local` both run the unified offline core.
       try {
         const mod = localLint ?? await import('./core/lint/run-local-lint.mjs');
         const diffOpt = plan.options['--diff'];
@@ -1002,11 +851,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         }
       }
       if (plan.local === 'runtime-check' && (plan.options['--ai'] === true || plan.options['--provider'] !== undefined || plan.options['--model'] !== undefined || plan.options['--ai-emit-pack'] === true || plan.options['--ai-emit-verify'] !== undefined || plan.options['--ai-apply'] !== undefined)) {
-        line(stderr, `Use pdd ${NAMES.lint} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].`);
-        return 2;
-      }
-      if (plan.local === 'runtime-check' && (plan.options['--issue'] !== undefined || plan.options['--codex'] === true)) {
-        line(stderr, `Use pdd ${NAMES.lint} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].`);
+        line(stderr, `Use pdd ${NAMES.lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN].`);
         return 2;
       }
       if (plan.local === 'runtime-check' && !plan.options['--blind-build'] && (plan.options['--builds'] !== undefined || plan.options['--agent'] !== undefined || plan.options['--resume'] !== undefined)) {
@@ -1094,10 +939,6 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           return 2;
         }
         const runtime = await import('./runtime-seam.mjs');
-        if (plan.local === 'runtime-check') {
-          const inverted = findInvertedNativeOnlyStory(runtime, cwd, [...plan.operands], { ...plan.options });
-          if (inverted) line(stderr, `Advisory [inverted-native-only-dependency]: Story test ${inverted.test} enters checkable prompt ${inverted.entry_path}, which links kind: native-only prompt ${inverted.native_only_path} under ## Dependencies. Invert the dependency so ${inverted.native_only_path} depends on ${inverted.entry_path} and inject a <port>.<op> port.`);
-        }
         const action = plan.local === 'runtime-try' ? 'runTry' : 'check';
         return await runtime[action]({ words: [...plan.operands], options: { ...plan.options }, cwd }, { stdout, stderr, env });
       } catch (error) {

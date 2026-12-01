@@ -1,23 +1,23 @@
 #!/usr/bin/env node
 // Cold stdio JSON-RPC probe for `pdd mcp`: initialize -> tools/list -> try_open on a Short JSON Story,
-// plus `pdd lint --emit-v1` Short JSON compilation check (#3660).
+// plus offline `pdd lint --json` Short JSON compilation check.
 import { spawnSync } from 'node:child_process';
 
 const [cmd, story = 'greet-user'] = process.argv.slice(2);
 if (!cmd) { console.error('Usage: mcp-cold.mjs <pdd-cmd> [story]'); process.exit(2); }
 
-const emit = spawnSync(cmd, ['lint', '--emit-v1', `tests/${story}.json`], { encoding: 'utf8', timeout: 30_000 });
-if (emit.status !== 0) {
-  console.error(`lint --emit-v1 failed (exit ${emit.status}): ${(emit.stderr || emit.stdout || '').trim()}`);
+const lintRes = spawnSync(cmd, ['lint', '--json', `tests/${story}.json`], { encoding: 'utf8', timeout: 30_000 });
+if (lintRes.status !== 0) {
+  console.error(`lint --json failed (exit ${lintRes.status}): ${(lintRes.stderr || lintRes.stdout || '').trim()}`);
   process.exit(1);
 }
-let compiled;
-try { compiled = JSON.parse(emit.stdout); } catch (err) {
-  console.error(`lint --emit-v1 returned invalid JSON: ${err.message}`);
+let lintPayload;
+try { lintPayload = JSON.parse(lintRes.stdout); } catch (err) {
+  console.error(`lint --json returned invalid JSON: ${err.message}`);
   process.exit(1);
 }
-if (compiled.schema_version !== 'prompt-runtime.program-scenario.v1' || !Array.isArray(compiled.steps) || compiled.steps.length < 1) {
-  console.error(`lint --emit-v1 returned unexpected schema: ${emit.stdout.slice(0, 200)}`);
+if (lintPayload.ok !== true || lintPayload.schema_version !== 'pdd.local-lint.v1') {
+  console.error(`lint --json returned unexpected payload: ${lintRes.stdout.slice(0, 200)}`);
   process.exit(1);
 }
 

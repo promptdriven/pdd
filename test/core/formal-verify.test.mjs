@@ -498,7 +498,7 @@ test('polyglot static code-binding inspection across Go (cross-pkg & same-pkg sy
 // ---------------------------------------------------------------------------
 test('Adversarial P0-1/P0-3/P0-4/P0-5/P1-2/P1-7: blocks tracked .venv RCE, tampered verify scripts, arg injection, string/lifetime/import-type spoofs, and import-error mutations', async t => {
   const { buildRunnerInvocation, resolvePytestBinary, parsePytestVerboseReport, parseVitestVerboseReport } = await import('../../src/core/polyglot-runners.mjs');
-  const { detectShadowBinaries } = await import('../../src/core/lint/test-inventory.mjs');
+  const { detectShadowBinaries } = await import('../../src/core/gate/prove-guards.mjs');
 
   // P0-1: Git-tracked `.venv/bin/pytest` in an untrusted PR MUST be refused by resolvePytestBinary,
   // flagged by detectShadowBinaries, and NEVER executed by pdd prove!

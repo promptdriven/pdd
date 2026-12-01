@@ -1,10 +1,10 @@
 # Offline review and interpreter boundaries
 
-`pdd lint` runs deterministic offline structural, SVG, and diff checks with zero AI and zero network calls. `pdd lint --remote` uploads the selected files to the PDD interpreter with your gh login; it uses zero AI calls, but needs a network connection and server capacity. A task that permits only offline work uses `pdd lint` or `pdd lint --local` rather than `--remote`.
+`pdd lint` runs deterministic offline structural, SVG, scenario, and diff checks with zero AI and zero network calls. `pdd lint --ai` adds recommended advisory read-only AI prompt and Story review (exit 0 on AI warnings). `pdd lint --remote` uploads the selected files to the PDD interpreter with your gh login; it uses zero AI calls, but needs a network connection and server capacity. A task that permits only offline work uses `pdd lint` rather than `--remote`.
 
 | Offline work | What it establishes |
 |---|---|
-| `pdd lint` / `pdd lint --local` | Deterministic offline structural, SVG, Short JSON, criterion-binding, and diff lint; no network or AI calls. |
+| `pdd lint` | Deterministic offline structural, SVG, compact scenario, and diff lint; no network or AI calls. |
 | `pdd status [--changed]` | Offline overview of prompts, Stories, ownership, and `pdd.json` Feature Map; no network or AI calls. |
 | `pdd files [--json]` | Discovered prompts, Stories, tests and local refusals; nothing is sent. |
 | `pdd test --files [STORY...]` | The selected upload paths, byte sizes and capture safety checks; nothing is sent. |

@@ -1259,7 +1259,14 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.doesNotMatch(screenRes.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('check');
 
-  // pdd lint --local [--json] (0 network, checks SVG layout)
+  // pdd lint [--json] and compatibility alias --local [--json] (0 network, checks SVG layout & compact scenarios)
+  const lintDefault = await fx.cli(['lint', '--json']);
+  assert.equal(lintDefault.code, 0, lintDefault.stderr);
+  const lintDefaultData = JSON.parse(lintDefault.stdout);
+  assert.equal(lintDefaultData.exit_code, 0);
+  assert.equal(lintDefaultData.local_only, true);
+  assert.deepEqual(lintDefaultData.problems, []);
+
   const lintLocal = await fx.cli(['lint', '--local', '--json']);
   assert.equal(lintLocal.code, 0, lintLocal.stderr);
   const lintLocalData = JSON.parse(lintLocal.stdout);
@@ -1267,30 +1274,22 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.equal(lintLocalData.local_only, true);
   assert.deepEqual(lintLocalData.problems, []);
 
-  // pdd lint --emit-v1 (0 network, expands Short JSON to program-scenario.v1)
-  const emitV1 = await fx.cli(['lint', '--emit-v1', 'short-demo']);
-  assert.equal(emitV1.code, 0, emitV1.stderr);
-  assert.match(emitV1.stdout, /"schema_version":\s*"prompt-runtime\.program-scenario\.v1"/);
-  assert.match(emitV1.stdout, /"step_id":\s*"echo-hi"/);
-  assert.match(emitV1.stdout, /"criterion_id":\s*"AC1"/);
+  // pdd lint --help --all reveals hidden --remote compatibility form; --remote --diff fails with exit 2
+  const lintHelpAll = await fx.cli(['lint', '--help', '--all']);
+  assert.equal(lintHelpAll.code, 0, lintHelpAll.stderr);
+  assert.match(lintHelpAll.stdout, /pdd lint --remote/);
+  const remoteDiffErr = await fx.cli(['lint', '--remote', '--diff']);
+  assert.equal(remoteDiffErr.code, 2);
 
-  // pdd lint --bind-criteria [--json] (0 network, binds AC1 -> ac-sha256-... on disk)
-  const bindRes = await fx.cli(['lint', '--bind-criteria', 'short-demo', '--json']);
+  // pdd test --bind-criteria [--json] (0 network, binds AC1 -> ac-sha256-... on disk)
+  const bindRes = await fx.cli(['test', '--bind-criteria', 'short-demo', '--json']);
   assert.equal(bindRes.code, 0, bindRes.stderr);
   assert.match(readFileSync(join(fx.repo, 'tests', 'short-demo.json'), 'utf8'), /ac-sha256-/);
 
-  // pdd lint --emit-v1 --write [--json] (0 network, writes expanded v1 JSON to disk)
-  const emitWriteRes = await fx.cli(['lint', '--emit-v1', '--write', 'short-demo', '--json']);
-  assert.equal(emitWriteRes.code, 0, emitWriteRes.stderr);
-  assert.match(
-    readFileSync(join(fx.repo, 'tests', 'short-demo.json'), 'utf8'),
-    /"schema_version":\s*"prompt-runtime\.program-scenario\.v1"/,
-  );
-
-  // pdd lint --codex --json --timeout 1 (runs through codex-lint with safe codex shim)
-  const codexLint = await fx.cli(['lint', '--codex', 'demo', '--json', '--timeout', '1']);
-  assert.notEqual(codexLint.code, 2, `valid lint --codex flags failed parser: ${codexLint.stderr}`);
-  assert.doesNotMatch(codexLint.stderr, /ReferenceError|TypeError|SyntaxError/);
+  // pdd lint --ai --ai-emit-pack (offline pack emission)
+  const aiPack = await fx.cli(['lint', '--ai', '--ai-emit-pack', 'demo']);
+  assert.equal(aiPack.code, 0, aiPack.stderr);
+  assert.equal(JSON.parse(aiPack.stdout).schema_version, 'pdd.ai-lint-pack.v1');
   markExecuted('lint');
 
   // pdd prove --json (stateless offline proof against base ref)

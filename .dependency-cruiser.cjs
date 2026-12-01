@@ -8,7 +8,7 @@
 //   shared -> {shared}
 
 const CLI =
-  '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors|codex-lint)\\.mjs$)';
+  '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors)\\.mjs$)';
 const SETUP =
   '(?:^src/setup/|^src/(?:skills-install|agent-mcp-setup|project-setup|setup-interaction|cli-upgrade)\\.mjs$)';
 const CORE =

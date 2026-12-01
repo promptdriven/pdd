@@ -456,74 +456,25 @@ test('CLI subprocesses: pdd lint --local and pdd lint --emit-v1 surface patch-nu
     rmSync(homeDir, { recursive: true, force: true });
   });
 
-  // 1. pdd lint --local (plain text) reports P21 patch-null warnings and zero warnings for P22.
+  // 1. pdd lint (and compat --local) reports P21 patch-null warnings with [patch-null-deletes-key] and zero warnings for P22.
   const localText = runPddSubprocess(['lint', '--local'], repo, stateDir, homeDir);
   assert.equal(localText.status, 0, localText.stderr);
-  assert.match(localText.stdout, /Warning: tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegation_id" to null/);
+  assert.match(localText.stdout, /\[patch-null-deletes-key\].*tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegation_id" to null/);
   assert.match(localText.stdout, /Use "set": \{ "\/actor\/delegation_id": null \}/);
-  assert.match(localText.stdout, /Warning: tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegator_id" to null/);
-  assert.match(localText.stdout, /Warning: tests\/P21-employee-self-service\.json initial_world: "patch" sets "session\.token" to null/);
+  assert.match(localText.stdout, /tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegator_id" to null/);
+  assert.match(localText.stdout, /tests\/P21-employee-self-service\.json initial_world: "patch" sets "session\.token" to null/);
   assert.doesNotMatch(localText.stdout, /P22-clean-set/);
 
-  // 2. pdd lint --local --json includes the warnings in JSON warnings array.
-  const localJson = runPddSubprocess(['lint', '--local', '--json'], repo, stateDir, homeDir);
+  // 2. pdd lint --json includes the warnings in JSON warnings array.
+  const localJson = runPddSubprocess(['lint', '--json'], repo, stateDir, homeDir);
   assert.equal(localJson.status, 0, localJson.stderr);
   const localParsed = JSON.parse(localJson.stdout);
   const patchWarnings = localParsed.warnings.filter(w => w.includes('RFC 7396 Merge Patch'));
   assert.equal(patchWarnings.length, 3, JSON.stringify(localParsed.warnings, null, 2));
 
-  // 3. pdd lint --local P22-clean-set (Story-scoped) reports zero patch-null warnings.
-  const localClean = runPddSubprocess(['lint', '--local', '--json', 'P22-clean-set'], repo, stateDir, homeDir);
+  // 3. pdd lint P22-clean-set (Story-scoped) reports zero patch-null warnings.
+  const localClean = runPddSubprocess(['lint', '--json', 'P22-clean-set'], repo, stateDir, homeDir);
   assert.equal(localClean.status, 0, localClean.stderr);
   const cleanParsed = JSON.parse(localClean.stdout);
   assert.deepEqual(cleanParsed.warnings.filter(w => w.includes('RFC 7396')), []);
-
-  // 4. pdd lint --emit-v1 P21-employee-self-service prints pure valid V1 JSON on stdout and warnings on stderr.
-  const emitPlain = runPddSubprocess(['lint', '--emit-v1', 'P21-employee-self-service'], repo, stateDir, homeDir);
-  assert.equal(emitPlain.status, 0, emitPlain.stderr);
-  const emittedScenario = JSON.parse(emitPlain.stdout);
-  assert.equal(emittedScenario.schema_version, V1_SCENARIO_SCHEMA);
-  assert.equal(Object.hasOwn(emittedScenario.steps[0].input.actor, 'delegation_id'), false);
-  assert.match(emitPlain.stderr, /Warning: tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegation_id" to null/);
-  assert.match(emitPlain.stderr, /Use "set": \{ "\/actor\/delegation_id": null \}/);
-  assert.match(emitPlain.stderr, /Warning: tests\/P21-employee-self-service\.json initial_world: "patch" sets "session\.token" to null/);
-
-  // 5. pdd lint --emit-v1 P21-employee-self-service --json surfaces warnings in JSON and keeps stderr empty.
-  const emitJson = runPddSubprocess(['lint', '--emit-v1', '--json', 'P21-employee-self-service'], repo, stateDir, homeDir);
-  assert.equal(emitJson.status, 0, emitJson.stderr);
-  assert.equal(emitJson.stderr, '');
-  const emitJsonParsed = JSON.parse(emitJson.stdout);
-  assert.equal(emitJsonParsed.ok, true);
-  assert.equal(emitJsonParsed.warnings.length, 3);
-  assert.equal(emitJsonParsed.scenarios[0].changed, true);
-  assert.deepEqual(emitJsonParsed.scenarios[0].warnings, emitJsonParsed.warnings);
-
-  // 6. pdd lint --emit-v1 P22-clean-set has zero stderr warnings and preserves null keys in stdout JSON.
-  const emitClean = runPddSubprocess(['lint', '--emit-v1', 'P22-clean-set'], repo, stateDir, homeDir);
-  assert.equal(emitClean.status, 0, emitClean.stderr);
-  assert.equal(emitClean.stderr, '');
-  const cleanEmitted = JSON.parse(emitClean.stdout);
-  assert.equal(Object.hasOwn(cleanEmitted.steps[0].input.actor, 'delegation_id'), true);
-  assert.equal(cleanEmitted.steps[0].input.actor.delegation_id, null);
-  assert.equal(Object.hasOwn(cleanEmitted.steps[0].input.actor, 'delegator_id'), true);
-  assert.equal(cleanEmitted.steps[0].input.actor.delegator_id, null);
-
-  // 7. pdd lint --emit-v1 --write P21-employee-self-service emits warnings on stderr and writes canonical v1 cleanly.
-  const emitWrite = runPddSubprocess(['lint', '--emit-v1', '--write', 'P21-employee-self-service'], repo, stateDir, homeDir);
-  assert.equal(emitWrite.status, 0, emitWrite.stderr);
-  assert.match(emitWrite.stdout, /Wrote tests\/P21-employee-self-service\.json \(prompt-runtime\.program-scenario\.v1\)\./);
-  assert.match(emitWrite.stderr, /Warning: tests\/P21-employee-self-service\.json step "finance-reads-grant": "patch" sets "actor\.delegation_id" to null/);
-  const writtenDisk = JSON.parse(readFileSync(join(repo, 'tests/P21-employee-self-service.json'), 'utf8'));
-  assert.equal(writtenDisk.schema_version, V1_SCENARIO_SCHEMA);
-
-  // 8. pdd lint --emit-v1 --write --json on a fresh repo puts warnings in JSON and keeps stderr empty.
-  const repo2 = makeTempRepo(t, files);
-  const emitWriteJson = runPddSubprocess(['lint', '--emit-v1', '--write', '--json', 'P21-employee-self-service'], repo2, stateDir, homeDir);
-  assert.equal(emitWriteJson.status, 0, emitWriteJson.stderr);
-  assert.equal(emitWriteJson.stderr, '');
-  const writeJsonParsed = JSON.parse(emitWriteJson.stdout);
-  assert.equal(writeJsonParsed.ok, true);
-  assert.equal(writeJsonParsed.wrote, true);
-  assert.equal(writeJsonParsed.warnings.length, 3);
-  assert.deepEqual(writeJsonParsed.files[0].warnings, writeJsonParsed.warnings);
 });

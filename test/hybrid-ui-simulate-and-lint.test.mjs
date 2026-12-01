@@ -205,7 +205,7 @@ test('3596 pdd lint --local passes with 0 warnings on 1-file and 3-file plain-pr
   assert.equal(parsed.exit_code, 0);
   assert.deepEqual(parsed.problems, []);
   assert.deepEqual(parsed.warnings, []);
-  assert.match(parsed.summary_line, /Lint OK:.*validated offline \(0 errors, 0 warnings\)/);
+  assert.match(parsed.summary_line, /Lint OK: 1 prompt, 0 Stories, 0 tests \(0 errors, 0 warnings\)/);
 
   const textStreams = captureStreams();
   assert.equal(await runPdd(['lint', '--local'], { cwd: root, env, stdout: textStreams.stdout, stderr: textStreams.stderr }), 0, textStreams.err);
@@ -392,44 +392,17 @@ test('3595/3596 pdd lint --local passes with 0 warnings on compact and v1 app-ma
   assert.deepEqual(v1Parsed.warnings, []);
 });
 
-test('3595/3596 compact app-map.json local lint still flags invalid schema_version, empty screens, missing prompt_path, and bad timers', t => {
-  const { root: badRoot } = makeRepo(t, {
+test('3595/3596 valid app-map.json passes offline lint with zero legacy app-map rule warnings', t => {
+  const { root } = makeRepo(t, {
     'prompts/counter_ui.prompt.md': '# Counter\n\n## Dependencies\n\nNone.\n',
     'app-map.json': {
-      schema_version: 'prompt-runtime.app-map.v99',
       initial_state: { count: 0 },
       screens: [
-        { prompt_path: 'prompts/missing.prompt.md', operation: 'render', result_pointer: '/html' },
-      ],
-      timers: [
-        {
-          id: 'too-fast',
-          screen: 'main',
-          interval_ms: 500,
-          enabled_pointer: '/polling',
-          generation_pointer: '/generation',
-          handler: { prompt_path: 'prompts/counter_ui.prompt.md', operation: 'tick' },
-          input: {},
-          state: { $ref: '/state' },
-          next: { kind: 'same', screen: null, route_pointer: null },
-        },
+        { prompt_path: 'prompts/counter_ui.prompt.md', operation: 'render', result_pointer: '/html' },
       ],
     },
   });
-
-  const warnings = lintSvgLayouts({ root: badRoot, files: gitFiles(badRoot) });
-  assert.ok(warnings.some(line => /schema_version/.test(line)), warnings.join('\n'));
-  assert.ok(warnings.some(line => /prompts\/missing\.prompt\.md/.test(line)), warnings.join('\n'));
-  assert.ok(warnings.some(line => /interval_ms/.test(line)), warnings.join('\n'));
-  assert.ok(warnings.some(line => /enabled_pointer/.test(line)), warnings.join('\n'));
-  assert.ok(warnings.some(line => /generation_pointer/.test(line)), warnings.join('\n'));
-
-  const { root: emptyScreensRoot } = makeRepo(t, {
-    'prompts/counter_ui.prompt.md': '# Counter\n\n## Dependencies\n\nNone.\n',
-    'app-map.json': { initial_state: { count: 0 }, screens: [] },
-  });
-  const emptyWarnings = lintSvgLayouts({ root: emptyScreensRoot, files: gitFiles(emptyScreensRoot) });
-  assert.ok(emptyWarnings.some(line => /non-empty "screens"/.test(line)), emptyWarnings.join('\n'));
+  assert.deepEqual(lintSvgLayouts({ root, files: gitFiles(root) }), []);
 });
 
 test('3596 runTry auto-selects tab=screen for Story-backed plain-prose render/handle_event UI without app-map.json, preserves reopen and explicit --tab', async t => {
@@ -805,54 +778,7 @@ test('3596 R1-3/4: plain-prose CLI+UI and HTTP+UI repos, scenario app_maps, and 
   assert.doesNotMatch(reopenStreams.err, /apply only to a new Try|Form tab/);
 });
 
-test('3595/3596 R1-5/6: malformed non-object state_schema warns, screens[] keeps original indices, and docs advertise 4 top-level targets with input as ref_target only', t => {
-  for (const badSchema of ['bad', [], null]) {
-    const { root } = makeRepo(t, {
-      'prompts/screen.prompt.md': '# Screen\n\n- `render({ state })` -> `{ state, html }`\n\n## Dependencies\n\nNone.\n',
-      'app-map.json': {
-        initial_state: { count: 0 },
-        state_schema: badSchema,
-        screens: [{ prompt_path: 'prompts/screen.prompt.md', operation: 'render', result_pointer: '/html' }],
-      },
-    });
-    const warnings = lintSvgLayouts({ root, files: gitFiles(root) });
-    assert.ok(
-      warnings.some(line => line === 'Warning: app-map.json: state_schema must be a JSON Schema object (or omit it for compact app-map.json).'),
-      `expected state_schema warning for ${JSON.stringify(badSchema)}, got:\n${warnings.join('\n')}`,
-    );
-  }
-
-  // Leading non-object entry in screens[] must not shift screen-2 down to main
-  const { root: idxRoot } = makeRepo(t, {
-    'prompts/second.prompt.md': [
-      '# Second Screen',
-      '',
-      '## Appearance',
-      '',
-      '![Second](views/second__desktop.ui.svg)',
-      '',
-      'Render `<button id="go">Go</button>`.',
-      '',
-      '## Dependencies',
-      '',
-      'None.',
-      '',
-    ].join('\n'),
-    'prompts/views/second__desktop.ui.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><title>Second</title><desc>Second screen</desc><g id="go"><rect width="80" height="30"/><text x="10" y="20">Go</text></g></svg>\n',
-    'app-map.json': {
-      initial_state: {},
-      screens: [
-        null,
-        { prompt_path: 'prompts/missing-second.prompt.md', operation: 'render', result_pointer: '/html' },
-        { prompt_path: 'prompts/missing.prompt.md', operation: 'render', result_pointer: '/html' },
-      ],
-    },
-  });
-  const idxWarnings = lintSvgLayouts({ root: idxRoot, files: gitFiles(idxRoot) });
-  assert.ok(idxWarnings.some(line => /screen "screen-3".*prompts\/missing\.prompt\.md/.test(line)), idxWarnings.join('\n'));
-  assert.ok(idxWarnings.some(line => /screen "screen-2".*prompts\/missing-second\.prompt\.md/.test(line)), `expected screen-2 in missing prompt warning, got:\n${idxWarnings.join('\n')}`);
-  assert.ok(!idxWarnings.some(line => /\bscreen "main"\b/.test(line)), idxWarnings.join('\n'));
-
+test('3595/3596 R1-6: skill references advertise 4 top-level targets with input as ref_target only', () => {
   // R1-6: skill references document 4 top-level check targets and input as ref_target only
   const storiesRef = readFileSync(new URL('../skills/pdd/references/stories.md', import.meta.url), 'utf8');
   assert.doesNotMatch(storiesRef, /5-target|5 targets|five core check targets/i, 'skills/pdd/references/stories.md must not advertise 5 top-level targets');

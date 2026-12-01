@@ -233,7 +233,7 @@ test('3751 CLI: rejects --model without --ai (on pdd lint and pdd test) matching
   for (const argv of [
     ['lint', '--model', 'gpt-5'],
     ['lint', '--local', '--model', 'gpt-5'],
-    ['lint', '--codex', '--model', 'gpt-5'],
+    ['lint', '--remote', '--model', 'gpt-5'],
     ['test', '--model', 'gpt-5'],
   ]) {
     const out = capture(), err = capture();

@@ -17,8 +17,21 @@ export const GEMINI_DENY_ALL_POLICY = '[[rule]]\ntoolName = "*"\ndecision = "den
 const MAX_TIMER_MS = 2_147_483_647, DEFAULT_TIMEOUT_MS = 120_000, DEFAULT_MAX_BYTES = 262_144;
 const STRIPPED_ENV_RE = /^(?:GH_.*|GITHUB_(?:.*TOKEN.*|PAT|APP_.*)|PDD_.*TOKEN.*|NPM_TOKEN|NODE_AUTH_TOKEN|HF_TOKEN|SLACK_.*TOKEN.*|AWS_SECRET.*|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|OPENAI_API_KEY|AZURE_OPENAI_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|DATABASE_PASSWORD|PDD_AUTOPILOT_CONTEXT|PDD_AGENT_SESSION|HERDR_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CODEX_THREAD_ID|CODEX_SANDBOX.*|GEMINI_CLI_SESSION.*|AGY_SESSION.*|BASH_ENV)$/i;
 const GEMINI_KEY_RE = /^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$/i;
+const PERSONAL_KEEP_BY_PROVIDER = Object.freeze({
+  codex: /^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL)$/i,
+  claude: /^(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_USE_.*|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|AWS_DEFAULT_REGION|AWS_PROFILE|GOOGLE_APPLICATION_CREDENTIALS)$/i,
+  gemini: GEMINI_KEY_RE,
+});
 const SECRET_ENV_NAME_RE = /(?:^|_)(?:token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|key)$/i;
 const URL_SECRET_PARAM_RE = /token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature)$/i;
+
+export function lastCauseText(value) {
+  const lines = String(value ?? '')
+    .split(/\r?\n/)
+    .map(part => causeText(part))
+    .filter(Boolean);
+  return lines.length ? lines[lines.length - 1] : '';
+}
 
 export function normalizeReadonlyProvider(provider, { fallback = 'codex', strict = false } = {}) {
   if (provider === undefined || provider === null || provider === '') return fallback;
@@ -36,12 +49,25 @@ function validateModel(model) {
   return model;
 }
 
-export function scrubReadonlyEnv(env = {}, { provider = null, keepKeys = [], extraStrip = [] } = {}) {
-  const keepSet = new Set(keepKeys), keepGeminiKeys = String(provider ?? '').trim().toLowerCase() === 'gemini', out = {};
+export function scrubReadonlyEnv(env = {}, { provider = null, keepKeys = [], extraStrip = [], cloudMode = false } = {}) {
+  const keepSet = new Set(keepKeys);
+  const provKey = String(provider ?? '').trim().toLowerCase();
+  const personalKeepRe = !cloudMode && Object.hasOwn(PERSONAL_KEEP_BY_PROVIDER, provKey)
+    ? PERSONAL_KEEP_BY_PROVIDER[provKey]
+    : null;
+  const keepGeminiKeys = !cloudMode && provKey === 'gemini';
+  const out = {};
   for (const [key, value] of Object.entries(env ?? {})) {
     if (value === undefined) continue;
-    if (!keepSet.has(key) && (STRIPPED_ENV_RE.test(key) || (!keepGeminiKeys && GEMINI_KEY_RE.test(key))
-      || extraStrip.some(r => (r instanceof RegExp ? r.test(key) : r === key)))) continue;
+    const explicitlyKept = keepSet.has(key) || (personalKeepRe !== null && personalKeepRe.test(key));
+    if (
+      !explicitlyKept
+      && (STRIPPED_ENV_RE.test(key)
+        || (!keepGeminiKeys && GEMINI_KEY_RE.test(key))
+        || extraStrip.some(r => (r instanceof RegExp ? r.test(key) : r === key)))
+    ) {
+      continue;
+    }
     out[key] = value;
   }
   return out;
@@ -254,11 +280,13 @@ export function validateJsonAgainstSchema(value, schema, path = '$') {
 
 export async function runReadonlyAgent({
   provider = 'codex', command = null, model = null, prompt = '', cwd = process.cwd(), env = process.env,
+  extraEnv = null, cloudMode = false,
   timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, signal, jsonSchema = null,
   parseJson = Boolean(jsonSchema), acceptJson = null, tools = 'Read,Glob,Grep', disableTools = false,
   ignoreRules = true, outputFormat = 'json', includeDirs = [], adminPolicy = null, sandbox = true, secrets = [],
 } = {}, ports = {}) {
-  const redact = text => redactReadonlyOutput(text, { env, secrets });
+  const allSecretsEnv = extraEnv ? { ...env, ...extraEnv } : env;
+  const redact = text => redactReadonlyOutput(text, { env: allSecretsEnv, secrets });
   const reply = (fields, inv = { provider: String(provider ?? ''), command: null, args: [] }) => ({
     provider: inv.provider, command: inv.command, args: inv.args, ok: false, code: null,
     rawText: '', parsed: null, schemaErrors: [], stdout: '', stderr: '', error: null, ...fields,
@@ -270,7 +298,10 @@ export async function runReadonlyAgent({
 
   const boundedTimeout = Math.min(MAX_TIMER_MS, Math.max(1, Number.isFinite(timeoutMs) ? Math.round(timeoutMs) : DEFAULT_TIMEOUT_MS));
   const boundedBytes = Math.max(1024, Number.isInteger(maxBytes) ? maxBytes : DEFAULT_MAX_BYTES);
-  const childEnv = scrubReadonlyEnv(env, { provider: kind });
+  const childEnv = {
+    ...scrubReadonlyEnv(env, { provider: kind, cloudMode }),
+    ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}),
+  };
   const run = typeof ports.run === 'function' ? ports.run : runAgentProcess;
 
   const needTemp = kind === 'codex' || disableTools;
@@ -293,7 +324,8 @@ export async function runReadonlyAgent({
     try {
       result = await run(inv.command, inv.args, { cwd: childCwd, env: childEnv, input: String(prompt ?? ''), signal, timeoutMs: boundedTimeout, maxBytes: boundedBytes });
     } catch (error) {
-      return reply({ stdout: redact(error?.stdout ?? ''), stderr: redact(error?.stderr ?? ''), error: redact(causeText(error?.message ?? error)) || 'read-only agent process failed' }, inv);
+      const errDetail = lastCauseText(error?.stderr) || causeText(error?.message ?? error);
+      return reply({ stdout: redact(error?.stdout ?? ''), stderr: redact(error?.stderr ?? ''), error: redact(errDetail) || 'read-only agent process failed' }, inv);
     }
 
     let fileReply = '';
@@ -303,7 +335,8 @@ export async function runReadonlyAgent({
     const code = Number.isInteger(result?.code) ? result.code : 1;
 
     if (code !== 0 && !fileReply.trim()) {
-      return reply({ code, rawText, stdout, stderr, error: redact(causeText(rawStderr || rawStdout || `exit code ${code}`)) }, inv);
+      const lastErr = lastCauseText(rawStderr) || lastCauseText(rawStdout) || `exit code ${code}`;
+      return reply({ code, rawText, stdout, stderr, error: redact(lastErr) }, inv);
     }
 
     let parsed = null;
