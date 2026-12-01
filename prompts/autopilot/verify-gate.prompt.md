@@ -71,17 +71,35 @@ against an expected commit SHA.
   `repo-tests` from explicit `config.verify_command` or (when no explicit
   `verify_command` is set and `pdd-prove` did not already run on a real git
   repo with trusted `verify` config) `detectRepoTestCommand(worktreePath, { env: childEnv })` via
-  `shell: false` and allowlisted `buildChildEnv`. Rejects unquoted shell
-  metacharacters, backticks, `$(`/`${`, unclosed quotes, control bytes, or
-  disallowed inline `KEY=VAL` prefixes (allowing only safe test-runner env keys
-  such as `PYTHONPATH`, `NODE_ENV`, `CI`, `TZ`, `LANG`, `GOFLAGS`,
-  `RUST_BACKTRACE`, `CARGO_TERM_COLOR`) without executing. Never coerces `null`
-  exit codes, timeouts, signals, or errors to `0`. Re-verifies `git rev-parse
-  --verify HEAD` after all checks to catch HEAD drift, redacts all check
-  summaries via `redactOutbound` (`summarizeOutput` keeps the last redacted
-  non-empty line capped at 500 chars on passing checks, and up to the last 12
-  redacted non-empty lines from stdout/stderr capped at 1,500 chars on failed
-  checks so repair rounds see which test failed), and deeply freezes receipts.
+  `shell: false` and allowlisted `buildChildEnv`. When merge-base trusted
+  `pdd.json` (or injected plain-object `opts.verifyConfig`, never a disk path
+  string) is `invalid` or `unreadable`, fails closed with a `verify-config`
+  check. When it defines `verify.external[]` or `verify.perf[]`, matches recipes
+  against `changedFiles` via `matchExternalChecks`/`matchPerfChecks`, probes
+  required `needs[]` host capabilities fail-closed via `detectHostCapabilities`
+  (passing host `env` and optional `opts.capabilities` while keeping `childEnv`
+  strictly for spawned subprocesses) and `matchCapabilities`, and parses every
+  `run` command through `parseSafeCommand`: each matched `verify.external[]`
+  runs under `shell: false` and `childEnv` as `external:<id>`; matched
+  `verify.perf[]` runs `samples` iterations on BOTH a disposable detached base
+  worktree at `baseSha` (created under `tmpdir()`, optionally symlinking
+  unchanged `node_modules` only when neither manifests/lockfiles nor
+  `node_modules/**` changed, verifying symlink before unlink and pruning stale
+  worktree metadata unconditionally in `finally`; injectable via validated
+  `opts.baseWorktreePath` that fails closed when invalid) and the HEAD worktree,
+  extracting each metric via `extractPerfMetric` and enforcing
+  `evaluatePerfBudget` as `perf:<id>` (preserving sample exit codes and catching
+  latency/size regressions before merge). Rejects unquoted shell metacharacters, backticks, `$(`/`${`, unclosed
+  quotes, control bytes, or disallowed inline `KEY=VAL` prefixes (allowing only
+  safe test-runner env keys such as `PYTHONPATH`, `NODE_ENV`, `CI`, `TZ`,
+  `LANG`, `GOFLAGS`, `RUST_BACKTRACE`, `CARGO_TERM_COLOR`) without executing.
+  Never coerces `null` exit codes, timeouts, signals, or errors to `0`.
+  Re-verifies `git rev-parse --verify HEAD` after all checks to catch HEAD
+  drift, redacts all check summaries via `redactOutbound` (`summarizeOutput`
+  keeps the last redacted non-empty line capped at 500 chars on passing checks,
+  and up to the last 12 redacted non-empty lines from stdout/stderr capped at
+  1,500 chars on failed checks so repair rounds see which test failed), and
+  deeply freezes receipts.
 - **Exact-SHA receipt verification (`verifyReceiptMatchesHead`).** Uses
   `Object.hasOwn` checks throughout. Requires a 40-hex `headSha`, plain-object
   `receipt`, own 40-hex `receipt.headSha`, `passed === true`, matching
@@ -108,7 +126,7 @@ against an expected commit SHA.
 - Check entry (`VerifyCheck`): `{ name: string, command: string, exitCode: number|null, durationMs: number, passed: boolean, summary: string }`.
 - Receipt (`VerifyReceipt`): deeply frozen `{ headSha: string|null, baseSha: string|null, checkedAt: string, passed: boolean, reviewBeforeExecRequired: boolean, untrustedScriptEdits: string[], checks: VerifyCheck[] }`.
 - `detectBuildScriptEdits(changedFiles) -> { hasUntrustedScriptEdits: boolean, matchedFiles: string[] }`
-- `runVerifyGate({ worktreePath, baseRef?, expectedHeadSha, config?, pddBinPath?, reviewBeforeExecApproved?, execFn?, gitExec?, env?, now?, timeoutMs?, runPddTest?, runPddProve? }) -> Promise<VerifyReceipt>`
+- `runVerifyGate({ worktreePath, baseRef?, expectedHeadSha, config?, pddBinPath?, reviewBeforeExecApproved?, execFn?, gitExec?, env?, now?, timeoutMs?, runPddTest?, runPddProve?, verifyConfig?, capabilities?, baseWorktreePath? }) -> Promise<VerifyReceipt>`
 - `verifyReceiptMatchesHead(receipt, headSha) -> { valid: boolean, reason: string }`
 
 ## Dependencies

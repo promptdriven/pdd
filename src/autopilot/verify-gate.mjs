@@ -1,11 +1,12 @@
 // Prompt: prompts/autopilot/verify-gate.prompt.md
 
 import { execFile } from 'node:child_process';
-import { lstatSync } from 'node:fs';
+import { lstatSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectRepoTestCommand } from '../core/prove.mjs';
-import { loadVerifyConfig } from '../core/verify-paths.mjs';
+import { detectHostCapabilities, evaluatePerfBudget, extractPerfMetric, loadVerifyConfig, matchCapabilities, matchExternalChecks, matchPerfChecks } from '../core/verify-paths.mjs';
 import { isCandidateScenarioJsonPath, isPddScenarioJsonFile } from '../shared/test-paths.mjs';
 import { isLintableStoryPath } from '../story-lint.mjs';
 import { FAIL_CLOSED_REDACTED, redactOutbound, registerEnvSecrets } from './secret-redaction.mjs';
@@ -201,7 +202,7 @@ export async function runVerifyGate(rawOpts = {}) {
   if (gitDot instanceof Error || gitDot?.isSymbolicLink()) return failEarly('preflight-worktree', gitDot instanceof Error ? `Unable to inspect worktree .git: ${gitDot.message}` : 'worktree .git must not be a symlink');
   const hasRealGit = Boolean(gitDot && (gitDot.isDirectory() || gitDot.isFile()));
   const execImpl = opts.execFn ?? defaultExecFn, gitImpl = opts.gitExec ?? (hasRealGit ? defaultExecFn : execImpl), childEnv = buildChildEnv({ baseEnv: env }), gitEnv = { ...childEnv, GIT_TERMINAL_PROMPT: '0' }, checks = [];
-  const step = (n, b, a, e = childEnv) => runStep(execImpl, n, b, a, { cwd: worktreePath, env: e, timeoutMs });
+  const step = (n, b, a, e = childEnv, o = {}) => runStep(execImpl, n, b, a, { cwd: o.cwd ?? worktreePath, env: e, timeoutMs: o.timeoutMs ?? timeoutMs });
   const gitStep = (n, a) => runStep(gitImpl, n, 'git', a, { cwd: worktreePath, env: gitEnv, timeoutMs });
   const stStep = await gitStep('git-status', ['status', '--porcelain']), dirty = stStep.stdout.split(/\r?\n/).filter(l => l.trim().length > 0);
   if (!stStep.passed || dirty.length > 0) {
@@ -241,6 +242,59 @@ export async function runVerifyGate(rawOpts = {}) {
   if (resolvedVerify !== null) {
     const cmd = parseSafeCommand(resolvedVerify);
     checks.push(cmd.ok ? (await step('repo-tests', cmd.bin, cmd.args, { ...childEnv, ...cmd.envOverrides })).check : { name: 'repo-tests', command: redactOutbound(String(resolvedVerify)), exitCode: null, durationMs: 0, passed: false, summary: redactOutbound(cmd.reason) });
+  }
+  const pushFail = (name, cmd, summary, exitCode = null, durationMs = 0) => checks.push({ name, command: redactOutbound(cmd), exitCode, durationMs, passed: false, summary: redactOutbound(summary) });
+  const hasOptVerify = opts.verifyConfig !== undefined && opts.verifyConfig !== null;
+  const hookVerifyCfg = hasOptVerify ? (isPlainObj(opts.verifyConfig) ? loadVerifyConfig(opts.verifyConfig) : { loadStatus: 'invalid', errors: ['verifyConfig must be a plain object'] }) : baseVerifyCfg;
+  if (hookVerifyCfg?.loadStatus === 'invalid' || hookVerifyCfg?.loadStatus === 'unreadable') pushFail('verify-config', 'pdd.json', hookVerifyCfg.errors?.join('; ') || `verify config ${hookVerifyCfg.loadStatus}`);
+  else if (hookVerifyCfg?.loadStatus === 'ok') {
+    const extMatches = matchExternalChecks(hookVerifyCfg, changedFiles), perfMatches = matchPerfChecks(hookVerifyCfg, changedFiles);
+    const allNeeds = [...extMatches, ...perfMatches].flatMap(r => r.needs ?? []), capState = allNeeds.length ? detectHostCapabilities(allNeeds, { env, capabilities: opts.capabilities }) : { available: new Set(), checked: {} };
+    const checkHook = (pfx, r) => {
+      const mc = matchCapabilities(r.needs, capState), cmd = parseSafeCommand(r.run);
+      if (!mc.satisfied) { pushFail(`${pfx}:${r.id}`, r.run, `missing host capability: ${mc.missing.join(', ')}`); return null; }
+      if (!cmd.ok) { pushFail(`${pfx}:${r.id}`, r.run, cmd.reason); return null; }
+      return cmd;
+    };
+    for (const r of extMatches) { const cmd = checkHook('external', r); if (cmd) checks.push((await step(`external:${r.id}`, cmd.bin, cmd.args, { ...childEnv, ...cmd.envOverrides }, { timeoutMs: Math.min(timeoutMs, r.timeoutMs ?? timeoutMs) })).check); }
+    const runnablePerf = perfMatches.map(r => ({ r, cmd: checkHook('perf', r) })).filter(x => x.cmd);
+    if (runnablePerf.length > 0) {
+      let baseWt = null, tmpParent = null, linkedNm = null, baseErr = null;
+      if (opts.baseWorktreePath !== undefined && opts.baseWorktreePath !== null) {
+        const bSt = typeof opts.baseWorktreePath === 'string' && opts.baseWorktreePath.trim() && !hasCtrl(opts.baseWorktreePath) ? statSafe(resolve(opts.baseWorktreePath)) : null;
+        if (bSt && !(bSt instanceof Error) && !bSt.isSymbolicLink() && bSt.isDirectory()) baseWt = resolve(opts.baseWorktreePath); else baseErr = 'invalid baseWorktreePath';
+      } else if (hasRealGit) {
+        try { tmpParent = mkdtempSync(join(tmpdir(), 'pdd-verify-perf-')); } catch (e) { baseErr = `unable to create temp dir: ${e?.message || e}`; }
+        if (tmpParent) {
+          const wtDst = join(tmpParent, 'base'), addRes = await gitStep('git-perf-base-add', ['worktree', 'add', '--detach', wtDst, baseSha]);
+          if (addRes.passed) {
+            baseWt = wtDst; const nmSrc = join(resolve(worktreePath), 'node_modules'), nmDst = join(wtDst, 'node_modules'), nmSt = statSafe(nmSrc);
+            const nmTouched = changedFiles.some(f => /(?:^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)(?:$|\/)|(?:^|\/)node_modules(?:\/|$)/i.test(f));
+            if (nmSt && !(nmSt instanceof Error) && !nmSt.isSymbolicLink() && nmSt.isDirectory() && !statSafe(nmDst) && !nmTouched) { try { symlinkSync(nmSrc, nmDst, 'dir'); linkedNm = nmDst; } catch {} }
+          } else { try { rmSync(tmpParent, { recursive: true, force: true }); } catch {} try { await gitStep('git-perf-base-prune', ['worktree', 'prune']); } catch {} tmpParent = null; baseErr = `unable to create base worktree: ${addRes.check.summary}`; }
+        }
+      } else baseErr = 'base worktree unavailable for perf comparison';
+      try {
+        for (const { r, cmd } of runnablePerf) {
+          if (baseErr || !baseWt) { pushFail(`perf:${r.id}`, r.run, baseErr || 'base worktree unavailable'); continue; }
+          const pEnv = { ...childEnv, ...cmd.envOverrides }, pTimeout = Math.min(timeoutMs, r.timeoutMs ?? timeoutMs), baseVals = [], headVals = []; let totalDur = 0, sampleFail = null, sampleCode = 1;
+          for (let i = 0; i < r.samples && !sampleFail; i += 1) {
+            for (const [side, dir, dest] of [['base', baseWt, baseVals], ['head', worktreePath, headVals]]) {
+              const sRun = await step(`perf:${r.id}:${side}`, cmd.bin, cmd.args, pEnv, { cwd: dir, timeoutMs: pTimeout }); totalDur += sRun.check.durationMs;
+              const m = sRun.passed ? extractPerfMetric(r.metric, { durationMs: sRun.check.durationMs, stdout: sRun.stdout }) : null;
+              if (!sRun.passed || !m?.ok) { sampleFail = `${side} sample ${i + 1}: ${sRun.passed ? m.reason : sRun.check.summary}`; sampleCode = sRun.passed ? 1 : sRun.check.exitCode; break; }
+              dest.push(m.value);
+            }
+          }
+          if (sampleFail) { pushFail(`perf:${r.id}`, r.run, sampleFail, sampleCode, totalDur); continue; }
+          const ev = evaluatePerfBudget({ baseSamples: baseVals, headSamples: headVals, maxRegressionPct: r.maxRegressionPct, maxAbsoluteMs: r.maxAbsoluteMs, minDeltaMs: r.minDeltaMs, metric: r.metric });
+          checks.push({ name: `perf:${r.id}`, command: redactOutbound(r.run), exitCode: ev.passed ? 0 : 1, durationMs: totalDur, passed: ev.passed, summary: redactOutbound(ev.summary) });
+        }
+      } finally {
+        if (linkedNm) { try { if (statSafe(linkedNm)?.isSymbolicLink()) unlinkSync(linkedNm); } catch {} }
+        if (tmpParent) { let rmOk = false; if (baseWt) { try { rmOk = (await gitStep('git-perf-base-rm', ['worktree', 'remove', '--force', baseWt])).passed; } catch {} } try { rmSync(tmpParent, { recursive: true, force: true }); } catch {} if (!rmOk) { try { await gitStep('git-perf-base-prune', ['worktree', 'prune']); } catch {} } }
+      }
+    }
   }
   const postHd = await gitStep('git-head-post', ['rev-parse', '--verify', 'HEAD']), postSha = isSha40(postHd.stdout.trim()) ? postHd.stdout.trim().toLowerCase() : null;
   checks.push(!postHd.passed || postSha !== actualHeadSha ? { ...postHd.check, passed: false, summary: `HEAD SHA drifted during verification: expected ${actualHeadSha}, got ${postSha ?? 'invalid'}` } : postHd.check);

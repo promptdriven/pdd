@@ -7,8 +7,12 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
   detectHostCapabilities,
+  evaluatePerfBudget,
+  extractPerfMetric,
   isProductionSurfaceFile,
   matchCapabilities,
+  matchExternalChecks,
+  matchPerfChecks,
   matchVerifyPaths,
   parseVerifyConfig,
 } from '../../src/core/verify-paths.mjs';
@@ -1709,4 +1713,122 @@ test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ pre
   assert.deepEqual(trackedFixed.receipt.changedSurfaces, []);
   assert.deepEqual(trackedFixed.receipt.notProvedReasons, []);
   assert.equal(existsSync(trackedMarker), true, 'untracked and gitignored .venv/bin/pytest should run cleanly');
+});
+
+test('verify.external and verify.perf schema parsing, matching, metric extraction, and base-vs-HEAD budget evaluation', () => {
+  const parsed = parseVerifyConfig({
+    verify: {
+      external: [
+        { id: 'cli-smoke', name: 'CLI E2E', kind: 'cli', run: 'node scripts/cli-smoke.mjs', timeout_ms: 15000 },
+        { id: 'web-e2e', kind: 'playwright', when: ['ui/**'], run: 'npx playwright test', needs: ['browser'] },
+      ],
+      perf: [
+        { id: 'snake-author', when: ['skills/**', 'src/**'], run: 'node scripts/bench.mjs', metric: 'json:timing.author_ms', max_regression_pct: 15, max_absolute_ms: 2000, min_delta_ms: 10, samples: 3 },
+        { id: 'cli-wall', run: 'node bin/pdd.mjs --version' },
+      ],
+    },
+  });
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.configured, true);
+  assert.equal(parsed.external.length, 2);
+  assert.equal(parsed.external[0].kind, 'cli');
+  assert.equal(parsed.external[0].timeoutMs, 15000);
+  assert.deepEqual(parsed.external[1].needs, ['browser']);
+  assert.equal(parsed.perf.length, 2);
+  assert.equal(parsed.perf[0].metric, 'json:timing.author_ms');
+  assert.equal(parsed.perf[0].maxRegressionPct, 15);
+  assert.equal(parsed.perf[0].maxAbsoluteMs, 2000);
+  assert.equal(parsed.perf[0].minDeltaMs, 10);
+  assert.equal(parsed.perf[0].samples, 3);
+  assert.equal(parsed.perf[1].metric, 'duration_ms');
+  assert.equal(parsed.perf[1].maxRegressionPct, 20);
+  assert.equal(parsed.perf[1].minDeltaMs, 50);
+  assert.equal(parsed.perf[1].samples, 1);
+
+  // Matching: omitted `when` always matches; scoped `when` filters accurately
+  assert.deepEqual(matchExternalChecks(parsed, ['src/a.mjs']).map(x => x.id), ['cli-smoke']);
+  assert.deepEqual(matchExternalChecks(parsed, ['ui/app.tsx']).map(x => x.id), ['cli-smoke', 'web-e2e']);
+  assert.deepEqual(matchPerfChecks(parsed, ['README.md']).map(x => x.id), ['cli-wall']);
+  assert.deepEqual(matchPerfChecks(parsed, ['skills/pdd/references/design-craft.md']).map(x => x.id), ['snake-author', 'cli-wall']);
+
+  // Invalid external/perf entries fail closed
+  const bad = parseVerifyConfig({
+    verify: {
+      external: [
+        { id: 'dup', kind: 'cli', run: 'node a.mjs' },
+        { id: 'dup', kind: 'cli', run: 'node b.mjs' },
+        { id: 'bad-kind', kind: 'ftp', run: 'node a.mjs' },
+        { id: 'bad-when', when: new Array(1), run: 'node a.mjs' },
+        { id: 'bad-needs', needs: new Array(1), run: 'node a.mjs' },
+        { id: 'bad-timeout', timeout_ms: 50, run: 'node a.mjs' },
+      ],
+      perf: [
+        { id: 'bad-metric', run: 'node a.mjs', metric: 'json:__proto__.x' },
+        { id: 'bad-pct', run: 'node a.mjs', max_regression_pct: 600 },
+        { id: 'bad-abs', run: 'node a.mjs', max_absolute_ms: 0 },
+        { id: 'bad-samples', run: 'node a.mjs', samples: 11 },
+      ],
+    },
+  });
+  assert.ok(bad.errors.length >= 9, JSON.stringify(bad.errors));
+
+  // Metric extraction: duration_ms, nested JSON, noisy stdout, and prototype rejection
+  assert.deepEqual(extractPerfMetric('duration_ms', { durationMs: 123 }), { ok: true, value: 123, reason: 'ok' });
+  assert.equal(extractPerfMetric('duration_ms', { durationMs: -1 }).ok, false);
+  assert.deepEqual(
+    extractPerfMetric('json:timing.author_ms', { stdout: 'warmup log\n{"timing":{"author_ms":141.5}}\n' }),
+    { ok: true, value: 141.5, reason: 'ok' },
+  );
+  assert.equal(extractPerfMetric('json:timing.missing', { stdout: '{"timing":{"author_ms":10}}' }).ok, false);
+  assert.equal(extractPerfMetric('json:toString', { stdout: '{"a":1}' }).ok, false);
+  assert.equal(extractPerfMetric('json:__proto__.polluted', { stdout: '{"a":1}' }).ok, false);
+
+  // Median-of-N budget evaluation: noise floor, regression catch, and absolute ceiling
+  const passWithinPct = evaluatePerfBudget({ baseSamples: [100, 110, 120], headSamples: [115, 120, 130], maxRegressionPct: 20, minDeltaMs: 5 });
+  assert.equal(passWithinPct.passed, true);
+  assert.equal(passWithinPct.baseMedian, 110);
+  assert.equal(passWithinPct.headMedian, 120);
+
+  const passUnderNoise = evaluatePerfBudget({ baseSamples: [10, 10], headSamples: [30, 30], maxRegressionPct: 20, minDeltaMs: 50 });
+  assert.equal(passUnderNoise.passed, true, 'delta 20ms <= minDeltaMs 50ms must not false-fail');
+
+  const failRegression = evaluatePerfBudget({ baseSamples: [135, 139, 145], headSamples: [170, 177.5, 180], maxRegressionPct: 20, minDeltaMs: 10 });
+  assert.equal(failRegression.passed, false);
+  assert.equal(failRegression.reason, 'exceeded_regression_budget');
+  assert.match(failRegression.summary, /REGRESSION/);
+
+  const failAbsolute = evaluatePerfBudget({ baseSamples: [1900], headSamples: [2050], maxRegressionPct: 20, maxAbsoluteMs: 2000, minDeltaMs: 10 });
+  assert.equal(failAbsolute.passed, false);
+  assert.equal(failAbsolute.reason, 'exceeded_absolute_budget');
+
+  // Hardening edge cases: json:* default min_delta_ms === 0, strict last-JSON-object extraction, array traversal refusal, baseMedian === 0, sparse/NaN samples, NaN/invalid budget params
+  const jsonDefault = parseVerifyConfig({ verify: { perf: [{ id: 'j', run: 'node a.mjs', metric: 'json:bytes', min_delta_ms: undefined }] } });
+  assert.deepEqual(jsonDefault.errors, []);
+  assert.equal(jsonDefault.perf[0].minDeltaMs, 0);
+  const badNullAbs = parseVerifyConfig({ verify: { perf: [{ id: 'n', run: 'node a.mjs', max_absolute_ms: null }] } });
+  assert.ok(badNullAbs.errors.length >= 1);
+
+  assert.equal(extractPerfMetric('json:a..b', { stdout: '{"a":{"b":1}}' }).ok, false);
+  assert.equal(extractPerfMetric('json:items.0', { stdout: '{"items":[10]}' }).ok, false);
+  assert.equal(extractPerfMetric('json:items.length', { stdout: '{"items":[10]}' }).ok, false);
+  assert.equal(
+    extractPerfMetric('json:ms', { stdout: '{"ms":50}\n{"ms":-5}\n' }).ok,
+    false,
+    'must inspect strictly the last JSON object line rather than falling back to earlier line',
+  );
+  assert.equal(evaluatePerfBudget(null).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0, 0], headSamples: [0, 0], minDeltaMs: 5 }).passed, true);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0], headSamples: [4], minDeltaMs: 5 }).passed, true);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0], headSamples: [6], minDeltaMs: 5 }).passed, false);
+  // Sparse arrays & NaN/negative samples must fail closed
+  const sparse = new Array(2);
+  sparse[0] = 100;
+  assert.equal(evaluatePerfBudget({ baseSamples: sparse, headSamples: [100] }).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [Number.NaN] }).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [-1], headSamples: [10] }).passed, false);
+  // Invalid budget params must fail closed (never fail open via NaN comparisons)
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxRegressionPct: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], minDeltaMs: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxAbsoluteMs: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxAbsoluteMs: '2000' }).reason, 'invalid_budget');
 });

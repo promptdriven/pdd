@@ -12,7 +12,11 @@ import { compileGlobMatcher } from '../shared/glob-match.mjs';
 import { SHARED_SURFACE_COLS, clean, csv, findSectionLines, isSeparatorRow, tableCells } from './product/markdown-utils.mjs';
 
 const MAX_VERIFY_PATHS = 100;
+const MAX_VERIFY_HOOKS = 25;
 const PROOF_TIERS = new Set(['simulated', 'real-host', 'adversarial']);
+const EXTERNAL_KINDS = new Set(['cli', 'web', 'playwright', 'command']);
+const PERF_METRIC_RE = /^(?:duration_ms|json:[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)$/;
+const FORBIDDEN_METRIC_SEGS = new Set(['__proto__', 'constructor', 'prototype']);
 const PATH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const CAPABILITY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github\/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
@@ -21,7 +25,7 @@ export const isProductionSurfaceFile = filePath =>
   canonicalRepoPath(filePath) && !isTestOwnedPath(filePath) && !NON_SURFACE_PATH_RE.test(filePath);
 
 export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
-  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], errors: [] };
+  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], external: [], perf: [], errors: [] };
   if (raw === undefined || raw === null) return empty;
   const section = raw && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'verify') ? raw.verify : raw;
   if (section === undefined || section === null) return empty;
@@ -106,7 +110,123 @@ export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
       }
     }
   }
-  return { configured: Boolean(test || report || formalCommand || mutationCommand || paths.length || errors.length), source: sourcePath, test, report, formalCommand, mutationCommand, paths, errors };
+  const parseHookEntries = (rawList, keyName, extraParse) => {
+    const out = [], seen = new Set();
+    if (rawList === undefined) return out;
+    if (!Array.isArray(rawList)) { errors.push(`${sourcePath}: "verify.${keyName}" must be an array.`); return out; }
+    if (rawList.length > MAX_VERIFY_HOOKS) { errors.push(`${sourcePath}: "verify.${keyName}" exceeds the maximum of ${MAX_VERIFY_HOOKS} entries.`); return out; }
+    for (let i = 0; i < rawList.length; i++) {
+      const item = Object.hasOwn(rawList, i) ? rawList[i] : undefined;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) { errors.push(`${sourcePath}: verify.${keyName}[${i}] must be an object.`); continue; }
+      const id = Object.hasOwn(item, 'id') && typeof item.id === 'string' ? item.id.trim() : '';
+      if (!PATH_ID_RE.test(id)) { errors.push(`${sourcePath}: verify.${keyName}[${i}].id must be a valid identifier.`); continue; }
+      if (seen.has(id)) { errors.push(`${sourcePath}: duplicate verify.${keyName} id "${id}".`); continue; }
+      seen.add(id);
+      const name = Object.hasOwn(item, 'name') && typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+      const run = Object.hasOwn(item, 'run') && typeof item.run === 'string' ? item.run.trim() : '';
+      if (!run) { errors.push(`${sourcePath}: verify.${keyName}["${id}"].run must be a nonblank command string.`); continue; }
+      let when = [], matchers = [];
+      if (Object.hasOwn(item, 'when') && item.when !== undefined) {
+        const rawWhen = typeof item.when === 'string' ? [item.when] : item.when;
+        if (!Array.isArray(rawWhen) || !rawWhen.length) {
+          errors.push(`${sourcePath}: verify.${keyName}["${id}"].when must be a non-empty glob or array of globs.`);
+          continue;
+        }
+        const denseWhen = [];
+        let badWhen = false;
+        for (let j = 0; j < rawWhen.length; j += 1) {
+          const g = Object.hasOwn(rawWhen, j) ? rawWhen[j] : undefined;
+          if (typeof g !== 'string') { badWhen = true; break; }
+          denseWhen.push(g);
+        }
+        if (badWhen) {
+          errors.push(`${sourcePath}: verify.${keyName}["${id}"].when must be a non-empty glob or array of globs.`);
+          continue;
+        }
+        matchers = denseWhen.map(compileGlobMatcher);
+        if (matchers.some(m => m === null)) { errors.push(`${sourcePath}: verify.${keyName}["${id}"].when contains an invalid or oversized glob.`); continue; }
+        when = denseWhen;
+      }
+      let needs = [];
+      if (Object.hasOwn(item, 'needs') && item.needs !== undefined) {
+        const rawNeeds = typeof item.needs === 'string' ? [item.needs] : item.needs;
+        if (!Array.isArray(rawNeeds)) {
+          errors.push(`${sourcePath}: verify.${keyName}["${id}"].needs must be an array of capability identifiers.`);
+          continue;
+        }
+        const denseNeeds = [];
+        let badNeed = false;
+        for (let j = 0; j < rawNeeds.length; j += 1) {
+          const c = Object.hasOwn(rawNeeds, j) ? rawNeeds[j] : undefined;
+          if (typeof c !== 'string' || !CAPABILITY_RE.test(c.trim())) { badNeed = true; break; }
+          denseNeeds.push(c.trim());
+        }
+        if (badNeed) {
+          errors.push(`${sourcePath}: verify.${keyName}["${id}"].needs must be an array of capability identifiers.`);
+          continue;
+        }
+        needs = [...new Set(denseNeeds)];
+      }
+      let timeoutMs = null;
+      if (Object.hasOwn(item, 'timeout_ms') && item.timeout_ms !== undefined) {
+        if (!Number.isInteger(item.timeout_ms) || item.timeout_ms < 100 || item.timeout_ms > 1_800_000) {
+          errors.push(`${sourcePath}: verify.${keyName}["${id}"].timeout_ms must be an integer in 100..1800000.`);
+          continue;
+        }
+        timeoutMs = item.timeout_ms;
+      }
+      const extra = extraParse(item, id);
+      if (extra === null) continue;
+      out.push({ id, name, when, matchers, run, needs, timeoutMs, ...extra });
+    }
+    return out;
+  };
+
+  const external = parseHookEntries(Object.hasOwn(section, 'external') ? section.external : undefined, 'external', (item, id) => {
+    let kind = 'command';
+    if (Object.hasOwn(item, 'kind') && item.kind !== undefined) {
+      const k = typeof item.kind === 'string' ? item.kind.trim().toLowerCase() : '';
+      if (!EXTERNAL_KINDS.has(k)) { errors.push(`${sourcePath}: verify.external["${id}"].kind must be one of "cli", "web", "playwright", or "command".`); return null; }
+      kind = k;
+    }
+    return { kind };
+  });
+
+  const perf = parseHookEntries(Object.hasOwn(section, 'perf') ? section.perf : undefined, 'perf', (item, id) => {
+    const rawMetric = Object.hasOwn(item, 'metric') && item.metric !== undefined ? item.metric : 'duration_ms';
+    if (typeof rawMetric !== 'string' || !PERF_METRIC_RE.test(rawMetric.trim()) || rawMetric.trim().split(/[:.]/).some(seg => FORBIDDEN_METRIC_SEGS.has(seg))) {
+      errors.push(`${sourcePath}: verify.perf["${id}"].metric must be "duration_ms" or "json:<field>".`);
+      return null;
+    }
+    const metric = rawMetric.trim();
+    const rawMaxPct = Object.hasOwn(item, 'max_regression_pct') && item.max_regression_pct !== undefined ? item.max_regression_pct : 20;
+    if (typeof rawMaxPct !== 'number' || !Number.isFinite(rawMaxPct) || rawMaxPct < 0 || rawMaxPct > 500) {
+      errors.push(`${sourcePath}: verify.perf["${id}"].max_regression_pct must be a number in 0..500.`);
+      return null;
+    }
+    let maxAbsoluteMs = null;
+    if (Object.hasOwn(item, 'max_absolute_ms') && item.max_absolute_ms !== undefined) {
+      if (typeof item.max_absolute_ms !== 'number' || !Number.isFinite(item.max_absolute_ms) || item.max_absolute_ms <= 0) {
+        errors.push(`${sourcePath}: verify.perf["${id}"].max_absolute_ms must be a positive number.`);
+        return null;
+      }
+      maxAbsoluteMs = item.max_absolute_ms;
+    }
+    const defaultMinDelta = metric === 'duration_ms' ? 50 : 0;
+    const rawMinDelta = Object.hasOwn(item, 'min_delta_ms') && item.min_delta_ms !== undefined ? item.min_delta_ms : defaultMinDelta;
+    if (typeof rawMinDelta !== 'number' || !Number.isFinite(rawMinDelta) || rawMinDelta < 0) {
+      errors.push(`${sourcePath}: verify.perf["${id}"].min_delta_ms must be a non-negative number.`);
+      return null;
+    }
+    const rawSamples = Object.hasOwn(item, 'samples') && item.samples !== undefined ? item.samples : 1;
+    if (!Number.isInteger(rawSamples) || rawSamples < 1 || rawSamples > 10) {
+      errors.push(`${sourcePath}: verify.perf["${id}"].samples must be an integer in 1..10.`);
+      return null;
+    }
+    return { metric, maxRegressionPct: rawMaxPct, maxAbsoluteMs, minDeltaMs: rawMinDelta, samples: rawSamples };
+  });
+
+  return { configured: Boolean(test || report || formalCommand || mutationCommand || paths.length || external.length || perf.length || errors.length), source: sourcePath, test, report, formalCommand, mutationCommand, paths, external, perf, errors };
 }
 
 export function loadVerifyConfig(rootOrObject, { gitRef } = {}) {
@@ -149,8 +269,124 @@ export function loadVerifyConfig(rootOrObject, { gitRef } = {}) {
     const parsed = parseVerifyConfig(JSON.parse(rawText), { sourcePath });
     return { ...parsed, loadStatus: parsed.errors.length > 0 ? 'invalid' : (parsed.configured ? 'ok' : 'absent') };
   } catch {
-    return { configured: true, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], errors: [`${sourcePath}: invalid JSON.`], loadStatus: 'invalid' };
+    return { configured: true, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], external: [], perf: [], errors: [`${sourcePath}: invalid JSON.`], loadStatus: 'invalid' };
   }
+}
+
+function matchHookList(recipes = [], touchedFiles = []) {
+  const fileSet = new Set();
+  if (Array.isArray(touchedFiles)) {
+    for (let i = 0; i < touchedFiles.length; i += 1) {
+      if (!Object.hasOwn(touchedFiles, i)) continue;
+      const f = touchedFiles[i];
+      if (typeof f === 'string' && f.trim()) fileSet.add(f.replace(/^\.\//, ''));
+    }
+  }
+  const cleanFiles = [...fileSet].sort();
+  const matched = [];
+  if (!Array.isArray(recipes)) return matched;
+  for (let i = 0; i < recipes.length; i += 1) {
+    if (!Object.hasOwn(recipes, i)) continue;
+    const recipe = recipes[i];
+    if (!recipe || typeof recipe !== 'object') continue;
+    if (!Array.isArray(recipe.matchers) || recipe.matchers.length === 0) {
+      matched.push({ ...recipe, matchedFiles: [] });
+      continue;
+    }
+    const matchedFiles = cleanFiles.filter(f => recipe.matchers.some(m => m.test(f)));
+    if (matchedFiles.length > 0) matched.push({ ...recipe, matchedFiles });
+  }
+  return matched;
+}
+
+export function matchExternalChecks(verifyConfig, touchedFiles = []) {
+  const list = verifyConfig && typeof verifyConfig === 'object' && Object.hasOwn(verifyConfig, 'external') ? verifyConfig.external : [];
+  return matchHookList(list, touchedFiles);
+}
+
+export function matchPerfChecks(verifyConfig, touchedFiles = []) {
+  const list = verifyConfig && typeof verifyConfig === 'object' && Object.hasOwn(verifyConfig, 'perf') ? verifyConfig.perf : [];
+  return matchHookList(list, touchedFiles);
+}
+
+export function extractPerfMetric(metric = 'duration_ms', rawOpts = {}) {
+  const opts = rawOpts && typeof rawOpts === 'object' ? rawOpts : {};
+  const durationMs = Object.hasOwn(opts, 'durationMs') ? opts.durationMs : undefined;
+  const stdout = Object.hasOwn(opts, 'stdout') ? opts.stdout : '';
+  if (metric === 'duration_ms') {
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return { ok: false, value: null, reason: 'invalid durationMs' };
+    return { ok: true, value: durationMs, reason: 'ok' };
+  }
+  if (typeof metric !== 'string' || !PERF_METRIC_RE.test(metric) || !metric.startsWith('json:')) {
+    return { ok: false, value: null, reason: `invalid metric "${String(metric)}"` };
+  }
+  const segs = metric.slice(5).split('.');
+  if (segs.length === 0 || segs.some(s => !s || FORBIDDEN_METRIC_SEGS.has(s))) return { ok: false, value: null, reason: `invalid metric field "${metric}"` };
+  const lines = String(stdout ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean).reverse();
+  let lastObj = null;
+  for (const line of lines) {
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { lastObj = parsed; break; }
+  }
+  if (!lastObj) return { ok: false, value: null, reason: `missing JSON object line for "${metric}" in stdout` };
+  let cur = lastObj;
+  for (const seg of segs) {
+    if (cur !== null && typeof cur === 'object' && !Array.isArray(cur) && Object.hasOwn(cur, seg)) cur = cur[seg];
+    else return { ok: false, value: null, reason: `missing field "${metric}" in last stdout JSON object` };
+  }
+  if (typeof cur === 'number' && Number.isFinite(cur) && cur >= 0) return { ok: true, value: cur, reason: 'ok' };
+  return { ok: false, value: null, reason: `non-numeric or negative "${metric}" in last stdout JSON object` };
+}
+
+function medianOf(nums) {
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function evaluatePerfBudget(rawOpts = {}) {
+  const opts = rawOpts && typeof rawOpts === 'object' ? rawOpts : {};
+  const baseSamples = Object.hasOwn(opts, 'baseSamples') ? opts.baseSamples : undefined;
+  const headSamples = Object.hasOwn(opts, 'headSamples') ? opts.headSamples : undefined;
+  const maxRegressionPct = Object.hasOwn(opts, 'maxRegressionPct') && opts.maxRegressionPct !== undefined ? opts.maxRegressionPct : 20;
+  const maxAbsoluteMs = Object.hasOwn(opts, 'maxAbsoluteMs') && opts.maxAbsoluteMs !== undefined ? opts.maxAbsoluteMs : null;
+  const minDeltaMs = Object.hasOwn(opts, 'minDeltaMs') && opts.minDeltaMs !== undefined ? opts.minDeltaMs : 50;
+  const metric = Object.hasOwn(opts, 'metric') && opts.metric !== undefined ? opts.metric : 'duration_ms';
+
+  if (typeof maxRegressionPct !== 'number' || !Number.isFinite(maxRegressionPct) || maxRegressionPct < 0 || maxRegressionPct > 500
+    || typeof minDeltaMs !== 'number' || !Number.isFinite(minDeltaMs) || minDeltaMs < 0
+    || (maxAbsoluteMs !== null && (typeof maxAbsoluteMs !== 'number' || !Number.isFinite(maxAbsoluteMs) || maxAbsoluteMs <= 0))) {
+    return { passed: false, baseMedian: null, headMedian: null, delta: null, pctChange: null, reason: 'invalid_budget', summary: 'perf budget parameters invalid' };
+  }
+  const validArr = arr => {
+    if (!Array.isArray(arr) || arr.length === 0) return false;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (!Object.hasOwn(arr, i)) return false;
+      const v = arr[i];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return false;
+    }
+    return true;
+  };
+  if (!validArr(baseSamples) || !validArr(headSamples)) {
+    return { passed: false, baseMedian: null, headMedian: null, delta: null, pctChange: null, reason: 'invalid_samples', summary: 'perf samples missing or non-numeric' };
+  }
+  const baseMedian = medianOf(baseSamples), headMedian = medianOf(headSamples);
+  const delta = headMedian - baseMedian;
+  const pctChange = baseMedian > 0 ? (delta / baseMedian) * 100 : (delta > 0 ? Infinity : 0);
+  const unit = metric === 'duration_ms' ? 'ms' : '';
+  const fmt = v => (Number.isInteger(v) ? `${v}${unit}` : `${v.toFixed(1)}${unit}`);
+  const pctText = Number.isFinite(pctChange) ? `${pctChange >= 0 ? '+' : ''}${pctChange.toFixed(1)}%` : '+inf%';
+  if (maxAbsoluteMs !== null && headMedian > maxAbsoluteMs) {
+    return { passed: false, baseMedian, headMedian, delta, pctChange, reason: 'exceeded_absolute_budget', summary: `base=${fmt(baseMedian)} head=${fmt(headMedian)} (${pctText}, max=${fmt(maxAbsoluteMs)}): REGRESSION (exceeded absolute budget)` };
+  }
+  const overNoise = delta > minDeltaMs;
+  const overPct = baseMedian > 0 ? pctChange > maxRegressionPct : overNoise;
+  if (overNoise && overPct) {
+    return { passed: false, baseMedian, headMedian, delta, pctChange, reason: 'exceeded_regression_budget', summary: `base=${fmt(baseMedian)} head=${fmt(headMedian)} (${pctText}, budget <= +${maxRegressionPct}% & delta > ${fmt(minDeltaMs)}): REGRESSION` };
+  }
+  return { passed: true, baseMedian, headMedian, delta, pctChange, reason: 'ok', summary: `base=${fmt(baseMedian)} head=${fmt(headMedian)} (${pctText}, budget <= +${maxRegressionPct}%): PASS` };
 }
 
 export function matchVerifyPaths(verifyConfig, touchedFiles = [], { root = null, baseSha = null, baseRoot = null, testpaths = null } = {}) {
