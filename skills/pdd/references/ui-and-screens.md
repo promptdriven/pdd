@@ -7,10 +7,32 @@ Write every interactive UI screen as plain-prose Markdown paired with realistic 
 Write plain-Markdown UI prompts covering either a single screen or a multi-view app (using stateful tabs/routes inside one prompt, multiple `.ui.svg` views, or optional `app-map.json` when separate prompts own distinct screens):
 
 - **`render({ state }) -> { state, html }`**: initializes realistic default domain state when `state` is missing, `null`, or `{}` (the Prompt Interpreter opens with `{"state": {}}`). Returns well-structured semantic HTML (`<button id="..." value="...">`, `<a>`, `<form>`, `data-event-kind="key"`, optional `data-pdd-op="<op>"`) with HTML-escaped dynamic text and inline sanitizer-safe `<style>` applying the palette, typography, CSS tokens, and state styling from [design-craft.md](design-craft.md).
-- **`handle_event({ state, event }) -> { state, html }`**: handles navigation, clicks, form submits, keyboard shortcuts, and declarative `data-pdd-op` actions in one call. For large screens, may return an HTML delta patch `{ state, mode: "patch", base_sha256, edits }`. Keep dense grid markup compact (avoid verbose per-cell attributes).
+- **`handle_event({ state, event }) -> { state, html }`**: handles navigation, clicks, form submits, and keyboard shortcuts in one call (see [Browser event payload shapes](#browser-event-payload-shapes); declarative `data-pdd-op="<op>"` routes directly to `<op>` instead of `handle_event`). For large screens, may return an HTML delta patch `{ state, mode: "patch", base_sha256, edits }`. Keep dense grid markup compact (avoid verbose per-cell attributes).
 - **Optional `apply({ state, event }) -> { state }`**: pure JSON state-transition op for fast logic-only checks in `pdd test` without HTML tokens.
 
 A person can try a UI prompt right away with `pdd prompts/<app>.prompt.md` (no Story or test file required); it opens on the **Screen** tab. Run `pdd <story> --new` (or `pdd prompts/<app>.prompt.md --new`) after changing prompts so the Prompt Interpreter uploads the new version. Before handing a preview to the person during the pre-code check, agents may run a bounded preview self-check — using `pdd mcp` (`try_open`, `try_run`, `try_state`, `try_observe`) or `pdd prompts/<app>.prompt.md --no-open --no-wait` (with `--new` after prompt edits) plus live render/interaction inspection and optional `pdd test --screen URL --drawing PATH [--look]` — to catch broken renders, unstyled fallback, or unwired clicks.
+
+### Browser event payload shapes
+
+Every browser preview event uses `event.kind` (not `event.type`) and `event.target` (the control's unique HTML `id`, or a generated `target-<path>` when `id` is omitted or duplicated):
+
+| Control | HTML pattern | `event` passed to `handle_event({ state, event })` |
+|---|---|---|
+| Button click | `<button type="button" id="cell-4" value="4">` | `{"kind": "button", "target": "cell-4", "value": "4"}` (`value` is `null` if omitted) |
+| Form submit | `<form id="order-form">` with named `<input>` / `<select>` / `<textarea>` controls and `<button type="submit">` | `{"kind": "submit", "target": "order-form", "fields": {"ticker": "AAPL", "qty": "5"}}` (field map key is `fields`, not `values`; hidden, file, button, submit, reset, and image inputs are excluded) |
+| Link click | `<a id="nav-history" href="/history">` | `{"kind": "link", "target": "nav-history", "href": "/history"}` |
+| Key action | `<button type="button" id="key-up" data-event-kind="key" value="ArrowUp">` | `{"kind": "key", "target": "key-up", "value": "ArrowUp"}` (`data-event-kind="key"` on a `<button>` overrides `kind` from `"button"` to `"key"`) |
+
+Example — clicking `<button type="button" id="cell-4" value="4">` calls `handle_event` with:
+
+```json
+{"state": {"board": ["", "", "", "", "", "", "", "", ""], "turn": "X"}, "event": {"kind": "button", "target": "cell-4", "value": "4"}}
+```
+
+- **Native interactive elements only:** The browser preview dispatches events only from `<button type="button">` (or `<input type="button">`), `<a href="...">`, and `<form>` submitted by `<button type="submit">` or `<input type="submit">` inside the form. `<input type="reset">` and `<button type="reset">` inside a `<form>` perform native form reset without dispatching an event, and `<input type="reset">` or `<input type="submit">` outside a `<form>` never dispatches. Generic elements (`<div>`, `<span>`, `<td>`) never dispatch clicks, even with `data-pdd-op` or `data-event-kind`, and `on*=` attributes are stripped.
+- **Declarative `data-pdd-op="<op>"`:** Routes directly to `<op>({ state, event })` (bypassing `handle_event`) with the exact same `event` shape (`button`/`key`/`command` include `value`; `submit` includes `fields`; `link` includes `href`) — only when `<op>` is registered via a scenario JSON step or `Runtime interface`. Direct plain-prose previews (`pdd prompts/<app>.prompt.md`) auto-register `render` and `handle_event`, so prefer `handle_event` with unique `id` and `value` on buttons for direct single-file UI prompts.
+- **`<select>` controls:** Plain-prose `handle_event` synthesizes handlers for `button`, `key`, `submit`, and `link` (not `changed`). Place `<select name="...">` inside a `<form>` and read its chosen value on form submit (`kind: "submit"` with `fields`), or use `<button type="button">` controls for immediate single-click selection.
+- **Predictable targets and values:** Always give interactive controls a unique `id` (plus `value` on buttons and `name` on form fields) so `event.target`, `event.value`, and `event.fields` stay predictable in both browser previews and scenario JSON tests.
 
 ### HTML sanitizer & CSS rules
 
