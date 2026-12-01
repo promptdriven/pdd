@@ -345,11 +345,7 @@ Standalone gateway launchers:
 
 ## GitHub API budget
 
-`pdd autopilot` and `pdd graph` use your own `gh` sign-in, so their GitHub calls use your hourly GitHub API limit (5,000 REST calls for a person). Conditional reads send the ETag of the last reply; a `304` reply means nothing changed and does not count against the limit.
-
-For `pdd graph`, pdd keeps one saved native dependency snapshot per repository under `~/.local/state/pdd/autopilot/github/` (`H.snapshot.json`, private to you). Incremental reads ask GitHub for issues updated since the last snapshot, compare native link identities in batches (falling back to full REST link pages when a batch connection is incomplete), and rebuild the open index once a day so deleted or moved issues drop out. Safety reads (claim checks, heartbeats, trust lookups, and write readbacks) always query GitHub directly.
-
-The dependency snapshot's temporary lock is `github/H.snapshot.json.lock` beside `github/H.snapshot.json`. If a writer exits while holding this lock, later saves refuse to overwrite the snapshot. To recover, stop local PDD operations for that repository, confirm that no snapshot writer is still running, and remove only that empty lock directory while keeping the snapshot file.
+`pdd autopilot` uses your own `gh` sign-in, so its GitHub calls use your hourly GitHub API limit (5,000 REST calls for a person). Conditional reads send the ETag of the last reply; a `304` reply means nothing changed and does not count against the limit.
 
 ## What a check sends
 
@@ -683,19 +679,11 @@ key; their parents must exist. Expected values and literal inputs stay literal.
 missing target stops before upload. Real schema `$ref` remains refused. Explicit
 `pdd lint` skips inline schemas with fewer than three fields. It advises
 about a differing copy only when the shared record has at least four fields and
-the copy has the same fields or one extra/missing field. Equal three-field copies
-can still move to references. Required-field lists and enum alternatives compare
+the copy has the same fields or one extra/missing field. Required-field lists and enum alternatives compare
 without order; arrays inside literal values keep their order. Advice does not
 fail a check. Expanded uploads keep the original JSON layout and key order.
-Sync changes only selected schema values and an approved-to-draft status, using
-an atomic file replacement that refuses concurrent edits and unsafe paths. Listing uses actual Check
-history, never lint as a check; no baseline is shown as not checked/unavailable.
-Only Stories using a changed record become stale because of that record. A
-Story stays current when you check one of its tests or include it in a larger
-batch without changing its files.
 
-Editing a contract never approves a prompt; review the sync preview and diff as
-usual.
+Editing a contract never approves a prompt; review the diff as usual.
 
 ## Prompt review and approvals
 

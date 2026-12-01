@@ -628,17 +628,22 @@ test('SEAM2: src/runtime-seam.mjs imports only @promptdriven/runtime-client root
     'projectCheckReconciliation',
     'reconcileCheckReceipt',
   ];
+  const retiredRuntimeClientExports = new Set(['contracts', 'runContracts']);
+  const expectedEntryExports = Object.keys(entry).filter(key => !retiredRuntimeClientExports.has(key));
   assert.deepEqual(
     Object.keys(seam).sort(),
-    [...new Set([...Object.keys(entry), ...seamOnlyHostExports, ...seamForwardCompatExports])].sort(),
+    [...new Set([...expectedEntryExports, ...seamOnlyHostExports, ...seamForwardCompatExports])].sort(),
   );
+  for (const key of retiredRuntimeClientExports) {
+    assert.equal(Object.hasOwn(seam, key), false, `retired CLI export ${key} must not remain on src/runtime-seam.mjs`);
+  }
   for (const key of seamOnlyHostExports) {
     assert.equal(Object.hasOwn(entry, key), false, `cut host symbol ${key} must not remain on @promptdriven/runtime-client`);
   }
   for (const key of seamForwardCompatExports) {
     assert.equal(typeof seam[key], 'function', `forward-compatible seam export ${key} must be a function`);
   }
-  for (const key of Object.keys(entry)) {
+  for (const key of expectedEntryExports) {
     assert.equal(typeof seam[key], typeof entry[key], `seam export ${key} must match typeof @promptdriven/runtime-client`);
   }
 });
@@ -862,7 +867,7 @@ registerHooks({
   }
 
   const ASYNC_SEAM_BRIDGE_PROBES = new Set([
-    'cli:test', 'cli:lint', 'cli:direct-try', 'cli:contracts', 'cli:contracts-sync',
+    'cli:test', 'cli:lint', 'cli:direct-try',
     'cli:jobs', 'cli:mcp', 'child:try-doors-launcher',
   ]);
 
@@ -932,8 +937,7 @@ registerHooks({
   // Every route local in PUBLIC_COMMAND_ROUTES must map to a probed switch arm.
   const coveredLocals = new Set([
     'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'project-files', 'file-owner', 'update-sync',
-    'runtime-check', 'runtime-try', 'contracts', 'contracts-sync', 'runtime-jobs', 'mcp',
-    'issue-dependency-graph',
+    'runtime-check', 'runtime-try', 'runtime-jobs', 'mcp',
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
     'metrics',
@@ -962,11 +966,8 @@ registerHooks({
     ['cli:vector-export', [bin, 'vector', 'export', '--json'], repo],
     ['cli:prove', [bin, 'prove', '--json'], repo],
     ['cli:direct-try', [bin, '--stop', 'a'], repo],
-    ['cli:contracts', [bin, 'contracts'], repo],
-    ['cli:contracts-sync', [bin, 'contracts', 'sync'], repo],
     ['cli:jobs', [bin, 'jobs'], repo],
     ['cli:mcp', [bin, 'mcp'], repo],
-    ['cli:graph', [bin, 'graph', '--issue', '1'], nonGit],
     ['cli:product-status', [bin, 'product', 'status'], repo],
     ['cli:product-next', [bin, 'product', 'next'], repo],
     ['cli:product-start', [bin, 'product', 'start', 'r1', '--no-run'], repo],
@@ -995,7 +996,7 @@ registerHooks({
   const LIGHT_ENTRIES = new Set([
     'cli:--help', 'cli:help-topic', 'cli:--version', 'cli:completion', 'cli:doctor',
     'cli:files', 'cli:owner', 'cli:update', 'cli:vector-export',
-    'cli:jobs', 'cli:contracts', 'cli:contracts-sync', 'cli:direct-try', 'cli:mcp',
+    'cli:jobs', 'cli:direct-try', 'cli:mcp',
     'child:try-doors-launcher',
     'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
   ]);
@@ -1072,11 +1073,6 @@ registerHooks({
   const jobsFail = runWithRejectedModule('/runtime-slots.mjs', [bin, 'jobs']);
   assert.equal(jobsFail.status, 5);
   assert.equal(jobsFail.stderr.trim(), 'Local interpreter jobs could not be read. Reason: REVIEW_LOAD_FAILURE');
-  for (const suffix of ['/runtime-client.mjs', '/test-selection.mjs']) {
-    const contractsFail = runWithRejectedModule(suffix, [bin, 'contracts']);
-    assert.equal(contractsFail.status, 5);
-    assert.equal(contractsFail.stderr.trim(), 'Local contracts could not be read. Reason: REVIEW_LOAD_FAILURE');
-  }
 
   const launcherFailScript = 'import(process.argv[1]).then(async ({ runShim }) => { process.exitCode = await runShim(process.argv[2], process.argv.slice(3)); }).catch(() => { process.stderr.write("pdd: The installed adapter could not load. Run pdd simulate STORY --cli again.\\n"); process.exitCode = 125; });';
   const launcherFail = runWithRejectedModule(
@@ -1292,7 +1288,7 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
   assert.deepEqual(migrationPreview.unresolved, []);
   assert.equal(migrationPreview.items[0]?.state, 'ready');
 
-  // 2. Legacy readEvidenceEligibility & redactSecrets overrides win on createTryGuide; synchronous runContracts works.
+  // 2. Legacy readEvidenceEligibility & redactSecrets overrides win on createTryGuide.
   let guideLegacyCalls = 0;
   const customGuide = seam.createTryGuide({
     root: dstRoot,
@@ -1312,17 +1308,6 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
     },
   });
   assert.equal(customGuide.wire({ say: 'hi CUSTOM_SECRET_TOKEN', fill: null }).say, 'hi [custom-redacted]');
-  const syncCode = seam.runContracts(
-    { cwd: dstRoot, words: [], options: {} },
-    {
-      stdout: { write() {} },
-      stderr: { write() {} },
-      evidenceEligibility: undefined,
-      readEvidenceEligibility: () => ({ state: 'eligible', reason: null }),
-    },
-  );
-  assert.equal(typeof syncCode, 'number');
-  assert.equal(syncCode, 0);
 
   // 3. Own undefined port values never erase seam defaults (SVG --lint --local --json warning + headerPrompts + product + jobs + redaction).
   const svgRepo = join(tmp, 'svg-repo');
@@ -2509,7 +2494,7 @@ test('SEAM18 (M3-1, M3-2, M3-3): section 4.1 API keeps zero-static-import lazy l
   const seam = await import('../src/runtime-seam.mjs');
   const { redactSecrets } = await import('../src/secret-redaction.mjs');
 
-  for (const name of ['lint', 'check', 'read', 'retry', 'local', 'simulate', 'jobs', 'health', 'mcp', 'contracts', 'render']) {
+  for (const name of ['lint', 'check', 'read', 'retry', 'local', 'simulate', 'jobs', 'health', 'mcp', 'render']) {
     assert.equal(typeof seam[name], 'function', `seam.${name} must be a function`);
     assert.notEqual(seam[name], index[name], `seam.${name} must wrap host ports, not re-export index.${name}`);
   }

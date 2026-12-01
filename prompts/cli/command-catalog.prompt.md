@@ -2,7 +2,7 @@
 
 Own `src/command-catalog.mjs`; export `PUBLIC_COMMAND_ROUTES`, `PUBLIC_COMMAND_IDS`, `PUBLIC_COMMAND_MANIFEST`, `REMOVED_COMMANDS`, `NAMES` ([Names](#names)), `PUBLIC_HELP_TEXT` ([Help text](#help-text)), and `BUNDLED_WORKFLOW_NAMES` (`feature`, `bug`, `small-change`, `product`).
 
-Each route has a stable `id`, exact `prefix`, `local` disposition, operand/option specs, and plain help forms. Expose no excluded command, private schema/type, service flag, or removed `pdd workflow` / `pdd approve` / `pdd dependencies` route. Help, parser, and shell completion share this one authority.
+Each route has a stable `id`, exact `prefix`, `local` disposition, operand/option specs, and plain help forms. Expose no excluded command, private schema/type, service flag, or removed `pdd workflow` / `pdd approve` / `pdd dependencies` / `pdd graph` / `pdd contracts` route. Help, parser, and shell completion share this one authority.
 
 ## Authoring
 
@@ -19,7 +19,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 | `try` | *(empty — direct execution)* | `runtime-try` | | `simulate`, `sim`, `try` (in `REMOVED_COMMANDS`: `Run pdd <PROMPT.md|STORY> instead.`) |
 
 - A quiet word (`-V`) parses like the prefix of its route, with nothing added. Completion never offers it.
-- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, and `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review) with exit 2 and zero side effects.
+- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies, and `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`) with exit 2 and zero side effects.
 
 ## Core PDD workflow routes
 
@@ -35,7 +35,6 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 - `files` (`files`, local `project-files`, [files view](files.prompt.md)): flag `--json`. Form `pdd files [--json]`.
 - `owner` (`owner`, local `file-owner`, [file owner lookup](file-owner.prompt.md)): required repeated text `path`, flag `--json`. Form `pdd owner PATH... [--json]`.
 - `update` (`update`, local `update-sync`, [Changed-map wrapper](update-sync.prompt.md)): optional repeated text `file`, options `--from` (text), `--branch` (flag), `--all` (flag), `--check` (flag), hidden `--write` (flag, refused read-only by handler without advertising in help or completion), and `--json` (flag). Form: `pdd update [FILE...] [--from RANGE] [--branch] [--all] [--check] [--json]`.
-- `contracts` (`contracts`, local `contracts`) and `contracts.sync` (`contracts sync`, local `contracts-sync`, flag `--write`).
 - `jobs` (`jobs`, local `runtime-jobs`): no operands or options. Form `pdd jobs`.
 - `mcp` (`mcp`, local `mcp`): no operands or options. Form `pdd mcp`.
 - `upgrade` (`upgrade`, local `upgrade`): flag `--main`. Form `pdd upgrade [--main]`.
@@ -45,13 +44,11 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 
 Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts`, `accounts.list`, `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
 
-## Product and graph routes
+## Product routes
 
 - `product.status` (`product status`, local `product-status`, `--json`, `--through prompt-pr|code`)
 - `product.next` (`product next`, local `product-next`, `--through prompt-pr|code`)
 - `product.start` (`product start`, local `product-start`, operand `run`, `--no-run`, `--agent` text with `codex|claude|gemini|agy` choices, `--through prompt-pr|code`, `--base`): form `pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]` describes creating or reusing the scoped run issue and printing a `/pdd` handoff prompt (`--no-run` only prepares the issue; no interpreter calls). [Product](product.prompt.md) owns behavior.
-- `product.contracts` (`product contracts`, local `contracts`)
-- `graph` (`graph`, local `issue-dependency-graph`, `--open`, `--issue`, `--repo`)
 
 ## Autopilot routes
 
@@ -77,7 +74,7 @@ Catalog exactly 7 Autopilot routes, all executed by [Autopilot CLI and ledger](.
 
 ## Help text
 
-Export the frozen `PUBLIC_HELP_TEXT` object with `heading`, `usageLine`, `quickStartLines`, `groups`, `focusedHelpLines`, `closingLines`, `learnLines`, and `promptingLines`. Keep every rendered non-installation-path line of root help and `promptingLines` within 80 columns (`Skill:` and `Prompting guide:` print full local package paths). `usageLine` shows both direct execution (`pdd <PROMPT.md|STORY|.> [args...]`) and subcommands (`pdd <command> [options]`). Quick start highlights the 4-step workflow (`pdd setup`, `pdd init`, `/pdd`, `pdd prove`), and `Core PDD workflow` leads with `pdd <PROMPT.md|STORY|.>` on the Prompt Interpreter. Groups have zero duplicate entries across groups and zero user-facing `sim`/`simulate`/`Simulator` wording. Groups order human-first: `Core PDD workflow`, `Product & graph (pdd product --help)`, `Autopilot (pdd autopilot --help)`, `Cloud accounts (pdd accounts --help)`, and `Shell & help`.
+Export the frozen `PUBLIC_HELP_TEXT` object with `heading`, `usageLine`, `quickStartLines`, `groups`, `focusedHelpLines`, `closingLines`, `learnLines`, and `promptingLines`. Keep every rendered non-installation-path line of root help and `promptingLines` within 80 columns (`Skill:` and `Prompting guide:` print full local package paths). `usageLine` shows both direct execution (`pdd <PROMPT.md|STORY|.> [args...]`) and subcommands (`pdd <command> [options]`). Quick start highlights the 4-step workflow (`pdd setup`, `pdd init`, `/pdd`, `pdd prove`), and `Core PDD workflow` leads with `pdd <PROMPT.md|STORY|.>` on the Prompt Interpreter. Groups have zero duplicate entries across groups and zero user-facing `sim`/`simulate`/`Simulator` wording. Groups order human-first: `Core PDD workflow`, `Product (pdd product --help)`, `Autopilot (pdd autopilot --help)`, `Cloud accounts (pdd accounts --help)`, and `Shell & help`.
 
 ## Learn PDD
 

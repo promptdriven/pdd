@@ -25,7 +25,14 @@ Parse Markdown tables by heading and column name, trimming cells, handling escap
 - `parseProductWorldWriters({ worldText })` selects the single non-fenced table containing `Key` and `Writer`, rejects duplicate tables or conflicting writers (`world-writer-conflict`), and returns ordered `{ key, writer }` records.
 - `auditProductPlan({ mapText, planText, promptFiles })` deterministically checks `## Prompts` inventory drift (`product-prompt-inventory-drift`) under tracked part folders (skipping `examples/` unless tracked), flags unparseable boundary tables (`product-boundaries-unparseable`), and checks `## Boundaries` dotted operations (`product-boundary-unwired`) using strictly linear scans.
 
-Reject missing maps, missing required columns, duplicate part/Story/journey/run/rule IDs, or unknown part/Story/need references with `invalid-product` naming the file and offending token. Never reject an oversized run (>12 Stories emits an advisory warning).
+Reject missing maps, missing required columns, duplicate part/Story/journey/run/rule IDs, or unknown part/Story/need references with `invalid-product` naming the file and offending token. When `product/map.md` does not exist (`ENOENT`), fail with `invalid-product` and the friendly two-line guidance:
+
+```text
+This repository has no multi-part product plan (product/map.md).
+Single-app repositories do not need pdd product. Use pdd status instead.
+```
+
+Symlinked (`ELOOP`) or otherwise unreadable `product/map.md` files still fail with `invalid-product` naming `product/map.md`. Never reject an oversized run (>12 Stories emits an advisory warning).
 
 ## GitHub state, PR matching, and progress (`src/core/product/github-state.mjs`, `pr-matching.mjs`, `progress.mjs`)
 
@@ -52,7 +59,7 @@ Resolve repository identity from `git remote get-url origin` (via Layer-0 `src/s
   - `--noRun` returns `{ exitCode: 0, issue, created, started: false }`.
   - If an explicit `startRun` callback was injected via `ports`, invoke it once with `{ name: 'feature', issue, agent, cwd, ... }`.
   - Otherwise (default workflow-free mode), return `{ exitCode: 0, issue, created, started: false, handoff: '/pdd' }` with a concise message showing wave, base branch/SHA, and `/pdd` / `pdd autopilot tick --issue N` next step.
-- `runProduct` prints waves (`Wave 1: ...`), ready runs, waiting needs, status tables, optional `Base: <branch> (<sha7>)`, local comparison base hints, and all warnings; `--json` emits structured JSON for `status`.
+- `runProduct` preserves the full two-line missing-`product/map.md` message on exit 1 when `product/map.md` does not exist. For `status`, format the `Part / Stories pass / Stale / Not run` table with aligned padded columns (two spaces between columns, no trailing spaces), print waves (`Wave 1: ...`), ready runs, waiting needs, optional `Base: <branch> (<sha7>)`, local comparison base hints, and all warnings, and include the `Stale = passed on older files; a contract or prompt changed since.` legend line only when at least one part or slice has `stale > 0` (omitting it when total stale count is `0`); `--json` emits structured JSON for `status`.
 
 ## Dependencies
 

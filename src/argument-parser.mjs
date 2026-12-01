@@ -302,7 +302,10 @@ function parseWords(argv, { resolveTarget } = {}) {
       if (!route || route.prefix.length === words.length) return helpFor(words);
       return parseRoute(route, argv.slice(route.prefix.length), true);
     }
-    if (!matchedRoute) fail();
+    if (!matchedRoute) {
+      if (argv.length === 1 && argv[0] === 'product') return help(['product']);
+      fail();
+    }
     return parseRoute(matchedRoute, argv.slice(matchedRoute.prefix.length), false);
   }
   if (directRoute) {

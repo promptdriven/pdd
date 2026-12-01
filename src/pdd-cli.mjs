@@ -489,8 +489,8 @@ function resolveLocalDirectTarget(word, cwd) {
 
 export async function runPdd(argv, { stdout = process.stdout, stderr = process.stderr,
   cwd = process.cwd(), packageRoot = PACKAGE_ROOT, env = process.env,
-  stdin = process.stdin, confirm, mcpServer, runtimeSlots, contracts, product, productPorts, gitContext,
-  issueGraph, issueGraphPorts = {}, setupSkills,
+  stdin = process.stdin, confirm, mcpServer, runtimeSlots, product, productPorts, gitContext,
+  setupSkills,
   setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
   readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, codexLint, codexLintPorts = {}, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
@@ -506,12 +506,6 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     } catch { /* An optional PATH diagnostic never prevents the requested command. */ }
   }
   const code = await (async () => { switch (plan.local) {
-    case 'issue-dependency-graph': {
-      try { const module = issueGraph ?? await import('./issue-dependency-graph.mjs');
-        const result = await module.runIssueGraph({cwd, repository:plan.options['--repo'], issue:plan.options['--issue'], open:!!plan.options['--open']}, issueGraphPorts);
-        (result.exitCode ? stderr : stdout).write(result.message); return result.exitCode;
-      } catch (error) { line(stderr, `Graph failed.${reason(error)}`); return 1; }
-    }
     case 'autopilot-start': case 'autopilot-stop': case 'autopilot-status':
     case 'autopilot-tick': case 'autopilot-cluster': case 'autopilot-investigate': case 'autopilot-eject': {
       try {
@@ -749,14 +743,6 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return await jobs({ env }, { stdout, stderr });
       }
       catch (error) { line(stderr, `Local interpreter jobs could not be read.${reason(error)}`); return 5; }
-    case 'contracts': case 'contracts-sync':
-      try {
-        const input = { words: plan.local === 'contracts-sync' ? ['sync'] : [], options: { ...plan.options }, cwd };
-        const ports = { env, stdout, stderr };
-        if (contracts) return await (contracts.contracts ?? contracts.runContracts).call(contracts, input, ports);
-        const { contracts: run } = await import('./runtime-seam.mjs');
-        return await run(input, ports);
-      } catch (error) { line(stderr, `Local contracts could not be read.${reason(error)}`); return 5; }
     case 'lint': {
       if (LINT_FORBIDDEN_TEST_FLAGS.some(flag => plan.options[flag] !== undefined)) {
         line(stderr, `This mix of options does not work together. Run pdd ${NAMES.lint} --help.`);

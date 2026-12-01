@@ -10,7 +10,7 @@ For a `CommandInputError`, print its message once to stderr, leave stdout empty
 and return its exitCode (2). Every line written to stdout or stderr ends with
 one newline. Preserve other commands and their existing dispatch and effects.
 
-A [removed name](argument-parser.prompt.md#removed-names) (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`) is a `CommandInputError`, so pdd prints its one line and runs nothing: no help, PATH probe, skill check, sign-in, file read or interpreter call.
+A [removed name](argument-parser.prompt.md#removed-names) (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`) is a `CommandInputError`, so pdd prints its one line and runs nothing: no help, PATH probe, skill check, sign-in, file read or interpreter call.
 
 ## Detailed version dispatch
 
@@ -64,8 +64,6 @@ All existing interface declarations and transport defaults remain in force.
 
 Read the entire [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories. Follow [public alpha boundary](public-boundary.prompt.md) for native authoring/generation scope and shared local command policy. Runtime parsing/forwarding receives no guide input; applicable concrete validation and route facts remain with the required parser/catalog contracts.
 
-Dispatch `issue-dependency-graph` (`pdd graph`) to injected `issueGraph` (default `src/issue-dependency-graph.mjs`) module function `runIssueGraph({cwd,repository,issue,open}, issueGraphPorts)`, mapping repository and issue from the corresponding options and open to a Boolean. Print its message to stdout on exit 0, stderr otherwise, and return its exitCode. On a throw, print a finite diagnostic and return 1.
-
 Dispatch default `lint` offline (`pdd lint [STORY...] [--diff [BASE]] [--json]`) directly to `src/core/lint/run-local-lint.mjs` (`runLocalLint`) with 0 AI calls, 0 network calls, and 0 batch-state writes; `pdd lint --local` also uses `runLocalLint` unless repo-wide `--local` or the selected `--local` targets exercise scenario `.json` files (or explicit prompt targets in a scenario-bearing repo), in which case `--local` forwards to [Runtime seam](runtime-seam.prompt.md) `lint` for offline local scenario/criterion assessment (0 AI/network calls) while using upfront `resolveLintScope` for deterministic project error collection. Forward `--ai` (and hidden `--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) to [Adaptive AI lint](ai-lint.prompt.md) `runAdaptiveAiLint` (accepting `--diff`, `--base`, `--provider`, hidden `--model`, `--json`, `--timeout`; refusing conflicting `--codex`/`--remote`/`--local`/`--emit-v1`/`--write`/`--bind-criteria`/`--max-calls` or `--provider`/`--model` without `--ai` (or on `pdd test`) with exit 2). Forward `--codex` to [Codex lint](codex-lint.prompt.md) and `--remote`, `--emit-v1`, `--write`, or `--bind-criteria` to [Runtime seam](runtime-seam.prompt.md) `lint`. Dispatch `vector-export` offline directly to [Formal-to-Vector Short JSON export](vector-export.prompt.md) `runVectorExport` (0 AI calls, 0 network calls; skips skill sync and release notice). Dispatch `prove` directly to [Stateless proof](prove.prompt.md) `runProve`.
 
 Dispatch `project-files` to `runProjectFiles({cwd,json}, {stdout,stderr})`
@@ -97,11 +95,10 @@ skill sync and the cached release notice.
 - [Detailed version](interpreter-version.prompt.md): required generation, runtime and verification context for the single detailed-version call and result.
 - [Repo status](status.prompt.md): required generation, runtime and verification context for offline `pdd status`.
 - [CLI upgrade](cli-upgrade.prompt.md): required generation, runtime and verification context for `pdd upgrade [--main]`.
-- [PDD to Runtime seam](runtime-seam.prompt.md#public-contract): required generation and verification context for Runtime command and reader dispatch (`check`, `lint`, `runTry`, `jobs`, `mcp`, `contracts`, and `causeText`).
+- [PDD to Runtime seam](runtime-seam.prompt.md#public-contract): required generation and verification context for Runtime command and reader dispatch (`check`, `lint`, `runTry`, `jobs`, `mcp`, and `causeText`).
 - [Files view](files.prompt.md): required generation/verification/testing context for read-only file inspection and exits.
 - [File owner lookup](file-owner.prompt.md): required generation/verification/testing context for the read-only owner command and its exits.
 - [Code-to-prompt sync](update-sync.prompt.md): required generation/verification/testing context for the offline scoped `pdd update` command and per-module derived hash sync.
-- [Issue dependency graph](issue-dependency-graph.prompt.md): required generation and verification context for graph dispatch.
 - [Stateless proof](prove.prompt.md): required generation and verification context for `pdd prove` dispatch.
 - [Autopilot CLI and ledger](../autopilot/cli-and-ledger.prompt.md): required native context for Autopilot subcommand dispatch (`start`, `stop`, `status`, `tick`, `cluster`, `investigate`, `eject`).
 - [Universal Autopilot metrics CLI](metrics-command.prompt.md): required native context for `pdd metrics` dispatch.
@@ -137,7 +134,7 @@ authentication or runtime-client import belongs to these routes.
 
 ## Help contract
 
-The required [catalog help text](command-catalog.prompt.md#help-text) owns the heading, usage line, quick-start lines, grouped summaries, focused-help note, Learn PDD lines and closing lines. Root help (`pdd`, `pdd --help`, `pdd -h`, `pdd -help`, `pdd help`) prints the heading, one empty line, `usageLine`, one empty line, `Quick start:` followed by `quickStartLines`, one empty line, each `{title, lines}` group from `PUBLIC_HELP_TEXT.groups` separated by one empty line, one empty line, `focusedHelpLines`, `learnLines` (with `PACKAGE_ROOT` substituted), one empty line, and `closingLines`. `pdd WORDS --help` prints the heading, one empty line, only the complete `PUBLIC_COMMAND_MANIFEST` entries whose form starts with `pdd WORDS` (or all forms of the direct Prompt Interpreter `try` route when `helpPrefix` is `['.']`), wrapped within 80 columns, with no root learn or closing footer. A removed name (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`) gets no help, also with a help flag or after `help`. Print each scoped help entry cleanly.
+The required [catalog help text](command-catalog.prompt.md#help-text) owns the heading, usage line, quick-start lines, grouped summaries, focused-help note, Learn PDD lines and closing lines. Root help (`pdd`, `pdd --help`, `pdd -h`, `pdd -help`, `pdd help`) prints the heading, one empty line, `usageLine`, one empty line, `Quick start:` followed by `quickStartLines`, one empty line, each `{title, lines}` group from `PUBLIC_HELP_TEXT.groups` separated by one empty line, one empty line, `focusedHelpLines`, `learnLines` (with `PACKAGE_ROOT` substituted), one empty line, and `closingLines`. `pdd WORDS --help` (and bare `pdd product`) prints the heading, one empty line, only the complete `PUBLIC_COMMAND_MANIFEST` entries whose form starts with `pdd WORDS` (or all forms of the direct Prompt Interpreter `try` route when `helpPrefix` is `['.']`), wrapped within 80 columns, with no root learn or closing footer. A removed name (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`) gets no help, also with a help flag or after `help`. Print each scoped help entry cleanly.
 
 Render `pdd help prompting` from the catalog's heading, one empty line, prompting lines, one empty line and the two path lines. Substitute `PACKAGE_ROOT` with the absolute `packageRoot` of `runPdd`, defaulting to the parent folder of `src/`, never cwd or the person's repo. Read no file to print the paths. Help is exit 0, writes nothing to stderr and is local, with no runner, network or auth effects.
 
@@ -171,14 +168,6 @@ with external effects is invoked; no runtime resource is called for that path.
 
 Optional fields in the existing `dependencies` object may inject `setupSkills`, `setupProject`, `initProject`, `projectStatus`, `setupAgentMcp`, `cliUpgrade`, `doctor`, `doctorPorts`, `hostInstallWarnings`, `localLint`, `proveRunner`, and `pathDiagnostic` functions. Defaults remain the public package modules; these are dependency substitutions, not argv options or new operations.
 
-## Local contract commands
-
-For `contracts` and `contracts-sync`, dynamically import the [Runtime seam](runtime-seam.prompt.md), allowing an injected contracts module
-for native tests. Call `contracts` (or `runContracts` on an injected test module) with words [] or ['sync'], parsed options unchanged,
-cwd and env/stdout/stderr; return its exit code. Do not do runtime authentication,
-slot admission, skill discovery or PATH probing here. A thrown error prints one
-finite local cause and returns 5. Catalog owns all syntax.
-
 <details>
 <summary>Runtime interface</summary>
 
@@ -186,7 +175,7 @@ finite local cause and returns 5. Catalog owns all syntax.
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "1bb526f5fe06454830fcaf2806a53fc3b13ee5b31cdb18424051fd21bf1a1aef",
+  "prose_sha256": "ba96946e64ac54299d3ac33757baa6c9df1a479ea65ba5828523de4711dc7ce7",
   "entries": [
     {
       "operation": "runPdd",

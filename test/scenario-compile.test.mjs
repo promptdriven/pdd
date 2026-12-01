@@ -1150,7 +1150,7 @@ test('Review hardening: Short JSON explicit AC1 + numeric check "1", repo-bounda
   // Ensure outsideStoryText was never leaked into any pending case artifact or message
   assert.equal(JSON.stringify(traversalSaved).includes(outsideStoryText), false);
 
-  // 3 & 4. createStrictSourceAccess + runContracts on Short JSON, AND captureSource sibling exclusion
+  // 3 & 4. createStrictSourceAccess on Short JSON with $contract, AND captureSource sibling exclusion
   const storyLine = 'Placing two small espressos returns totalCents 550.';
   const expectedOrderId = criterionContentId(storyLine, 'user_stories/place-order.md');
   const strictSetup = harbor(t, repo => {
@@ -1236,18 +1236,4 @@ test('Review hardening: Short JSON explicit AC1 + numeric check "1", repo-bounda
   const strictCap = strictAccess.captureSource({ tests: ['tests/place-order.json'] });
   assert.equal(strictCap.files.some(f => f.path === 'tests/place-order.extra.json'), false);
   assert.equal(strictCap.sha256, singleCap.sha256);
-
-  // 3b. Verify runContracts (pdd contracts) succeeds cleanly with Short JSON tests and zero footprint warnings
-  const contractsOut = sink();
-  const contractsErr = sink();
-  assert.equal(
-    seam.runContracts(
-      { cwd: strictSetup.repo, words: [], options: {} },
-      { env: { ...process.env, HOME: strictSetup.home, PDD_STATE_DIR: strictSetup.state }, stdout: contractsOut, stderr: contractsErr },
-    ),
-    0,
-    contractsErr.text,
-  );
-  assert.equal(contractsErr.text.includes('footprint unavailable'), false, contractsErr.text);
-  assert.match(contractsOut.text, /contracts\/money\.schema\.json/);
 });
