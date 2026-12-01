@@ -931,7 +931,7 @@ registerHooks({
 
   // Every route local in PUBLIC_COMMAND_ROUTES must map to a probed switch arm.
   const coveredLocals = new Set([
-    'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'project-files', 'file-owner', 'update-sync',
+    'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'file-owner',
     'runtime-check', 'runtime-try', 'contracts', 'contracts-sync', 'runtime-jobs', 'mcp',
     'issue-dependency-graph',
     'product-status', 'product-next', 'product-start',
@@ -954,9 +954,9 @@ registerHooks({
     ['cli:doctor', [bin, 'doctor', '--json'], nonGit],
     ['cli:init', [bin, 'init'], repo],
     ['cli:status', [bin, 'status', '--json'], repo],
-    ['cli:files', [bin, 'files', '--json'], repo],
+    ['cli:status-files', [bin, 'status', '--files', '--json'], repo],
     ['cli:owner', [bin, 'owner', 'prompts/a.prompt.md', '--json'], repo],
-    ['cli:update', [bin, 'update', 'prompts/a.prompt.md', '--json'], repo],
+    ['cli:status-changed', [bin, 'status', '--changed', 'prompts/a.prompt.md', '--json'], repo],
     ['cli:test', [bin, 'test', 'a'], repo],
     ['cli:lint', [bin, 'lint', '--local'], repo],
     ['cli:vector-export', [bin, 'vector', 'export', '--json'], repo],
@@ -981,23 +981,23 @@ registerHooks({
     ['child:try-doors-launcher', ['--input-type=commonjs', '-e', launcherScript, '--', pathToFileURL(join(root, 'src/try-doors.mjs')).href, join(scratch, 'missing.door.json')], nonGit],
     ['lib:svg-layout.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/svg-layout.mjs')).href)})`], nonGit],
     ['lib:file-owner.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/file-owner.mjs')).href)})`], nonGit],
-    ['lib:update-sync.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/update-sync.mjs')).href)})`], nonGit],
+    ['lib:changed-map.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/core/changed-map.mjs')).href)})`], nonGit],
     ['lib:shared/agent-process.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/shared/agent-process.mjs')).href)})`], nonGit],
     ['lib:product.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/product.mjs')).href)})`], nonGit],
   ];
 
   const ACYCLIC_ENTRIES = new Set([
-    'cli:--help', 'cli:doctor', 'cli:owner', 'cli:update', 'cli:files', 'cli:vector-export',
+    'cli:--help', 'cli:doctor', 'cli:owner', 'cli:status-changed', 'cli:status-files', 'cli:vector-export',
     'lib:svg-layout.mjs',
-    'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
+    'lib:file-owner.mjs', 'lib:changed-map.mjs', 'lib:shared/agent-process.mjs',
   ]);
   const ZERO_SRC_ENTRIES = new Set();
   const LIGHT_ENTRIES = new Set([
     'cli:--help', 'cli:help-topic', 'cli:--version', 'cli:completion', 'cli:doctor',
-    'cli:files', 'cli:owner', 'cli:update', 'cli:vector-export',
+    'cli:status-files', 'cli:owner', 'cli:status-changed', 'cli:vector-export',
     'cli:jobs', 'cli:contracts', 'cli:contracts-sync', 'cli:direct-try', 'cli:mcp',
     'child:try-doors-launcher',
-    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
+    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:changed-map.mjs', 'lib:shared/agent-process.mjs',
   ]);
   const HEAVY_ORCHESTRATORS = new Set([
     'src/autopilot/cli-and-ledger.mjs',

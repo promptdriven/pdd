@@ -938,7 +938,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Discovery, help, version, completion
   'help', 'version', 'version.detailed', 'completion',
   // Core PDD workflow
-  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor',
+  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor',
   // Cloud accounts
   'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
@@ -1068,31 +1068,44 @@ test('core local authoring commands: setup, init, status, files, owner, contract
   assert.match(init2.stdout, /already has this PDD block\. No change\./);
   markExecuted('init');
 
-  // status & status --json (offline repo overview + pdd.json verify.paths Feature Map)
+  // status, status --files, and status --changed [--check] (offline repo overview + pdd.json verify.paths)
   const statusText = await fx.cli(['status']);
   assert.equal(statusText.code, 0, statusText.stderr);
   assert.match(statusText.stdout, /PDD status: \d+ prompts?, \d+ Stor(?:y|ies), \d+ tests?/);
+  assert.doesNotMatch(statusText.stdout, /Feature Map/);
   const statusJson = await fx.cli(['status', 'app.mjs', '--json']);
   assert.equal(statusJson.code, 0, statusJson.stderr);
   const statusData = JSON.parse(statusJson.stdout);
   assert.equal(statusData.schema_version, 'pdd.status.v1');
   assert.equal(statusData.has_pdd_block, true);
   assert.equal(statusData.files[0].owner, 'prompts/app.prompt.md');
-  markExecuted('status');
 
-  // files & files --json
-  const filesText = await fx.cli(['files']);
+  // status --files & status --files --json
+  const filesText = await fx.cli(['status', '--files']);
   assert.equal(filesText.code, 0, filesText.stderr);
-  assert.match(filesText.stdout, /Prompt: prompts\/app\.prompt\.md/);
-  assert.match(filesText.stdout, /Story: user_stories\/demo\.md/);
-  const filesJson = await fx.cli(['files', '--json']);
+  assert.match(filesText.stdout, /prompts\/app\.prompt\.md/);
+  assert.match(filesText.stdout, /user_stories\/demo\.md/);
+  const filesJson = await fx.cli(['status', '--files', '--json']);
   assert.equal(filesJson.code, 0, filesJson.stderr);
   const filesData = JSON.parse(filesJson.stdout);
-  assert.equal(filesData.schema_version, 'pdd.files.v1');
-  assert.ok(filesData.prompts.some(p => p.path === 'prompts/app.prompt.md' && p.has_interface === true));
-  assert.ok(filesData.stories.some(s => s.path === 'user_stories/demo.md'));
-  assert.ok(filesData.tests.some(t => t.path === 'tests/demo.json'));
-  markExecuted('files');
+  assert.equal(filesData.schema_version, 'pdd.status.v1');
+  assert.ok(filesData.prompts.includes('prompts/app.prompt.md'));
+  assert.ok(filesData.stories.includes('user_stories/demo.md'));
+  assert.ok(filesData.tests.includes('tests/demo.json'));
+
+  // status --changed & status --changed --check
+  const changedPlan = await fx.cli(['status', '--changed', 'app.mjs', 'README.md', '--json']);
+  assert.equal(changedPlan.code, 0, changedPlan.stderr);
+  const planData = JSON.parse(changedPlan.stdout);
+  assert.equal(planData.schema_version, 'pdd.status.v1');
+  assert.equal(planData.changed_map.schema_version, 'pdd.changed-map.v1');
+  assert.equal(planData.changed_map.prompts[0].prompt, 'prompts/app.prompt.md');
+  assert.equal(planData.changed_map.modules[0].status, 'current');
+  assert.deepEqual(planData.changed_map.unowned, [{ path: 'README.md', reason: 'no owning prompt' }]);
+  const changedCheckPass = await fx.cli(['status', '--changed', 'app.mjs', '--check', '--json']);
+  assert.equal(changedCheckPass.code, 0, changedCheckPass.stderr);
+  assert.equal(JSON.parse(changedCheckPass.stdout).check.ok, true);
+  markExecuted('status');
 
   // owner & owner --json (binding, header, prose-advisory, and unowned)
   const ownerRes = await fx.cli(['owner', 'bound.mjs', 'app.mjs', 'prose-owned.mjs', 'README.md', '--json']);
@@ -1113,22 +1126,6 @@ test('core local authoring commands: setup, init, status, files, owner, contract
   assert.equal(ownerText.code, 0, ownerText.stderr);
   assert.match(ownerText.stdout, /app\.mjs: prompts\/app\.prompt\.md \(header\)/);
   markExecuted('owner');
-
-  // update: read-only changed-map report, --check clean pass, and --write refusal (exit 2)
-  const updatePlan = await fx.cli(['update', 'app.mjs', 'README.md', '--json']);
-  assert.equal(updatePlan.code, 0, updatePlan.stderr);
-  const planData = JSON.parse(updatePlan.stdout);
-  assert.equal(planData.schema_version, 'pdd.update-sync.v1');
-  assert.equal(planData.prompts[0].prompt, 'prompts/app.prompt.md');
-  assert.equal(planData.modules[0].status, 'current');
-  assert.deepEqual(planData.unowned, [{ path: 'README.md', reason: 'no owning prompt' }]);
-  const updateCheckPass = await fx.cli(['update', 'app.mjs', '--check', '--json']);
-  assert.equal(updateCheckPass.code, 0, updateCheckPass.stderr);
-  assert.equal(JSON.parse(updateCheckPass.stdout).ok, true);
-  const updateWrite = await fx.cli(['update', 'app.mjs', '--write', '--json']);
-  assert.equal(updateWrite.code, 2, updateWrite.stderr);
-  assert.match(updateWrite.stderr, /read-only|Invariant:/i);
-  markExecuted('update');
 
   // contracts & contracts sync [--write]
   const contractsRes = await fx.cli(['contracts']);
@@ -1724,11 +1721,19 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['help', 'check'], match: /was removed.*Use pdd test/ },
     { args: ['help', 'sim'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
     { args: ['help', 'simulate'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
+    { args: ['files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['files', '--json'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
+    { args: ['update', '--check'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
+    { args: ['help', 'files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['help', 'update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     // Unknown commands & unknown/duplicate flags
     { args: ['not-a-real-command'], match: /Unknown command "not-a-real-command"/ },
     { args: ['--no-such-flag'], match: /Unsupported command or options/ },
     { args: ['setup', '--no-such-flag'], match: /Unsupported command or options/ },
-    { args: ['files', '--json', '--json'], match: /Unsupported command or options/ },
+    { args: ['status', '--json', '--json'], match: /Unsupported command or options/ },
+    { args: ['status', '--files', '--changed'], match: /Cannot combine --files/ },
+    { args: ['status', '--files', '--check'], match: /Cannot combine --files/ },
     // Invalid bounds & choices
     { args: ['test', '--timeout', '0'], match: /Unsupported command or options/ },
     { args: ['test', '--timeout', '999'], match: /Unsupported command or options/ },

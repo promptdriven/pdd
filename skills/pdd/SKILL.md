@@ -11,7 +11,7 @@ In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned mo
 
 ## Step 0 — Orient first and pick mode
 
-1. Run `pdd status --json` to inspect prompts, Stories, ownership, and the Feature Map (`pdd.json` `verify.paths`). If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
+1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
 2. Pick mode in strict fail-safe order (`product` → `bug` → `feature` → `small-change`):
    - **`product`** — Multi-part roadmap, shared contracts, or `product/plan.md`. Load [references/product.md](references/product.md).
    - **`bug`** — Defect, stack trace, or broken existing product behavior/code.

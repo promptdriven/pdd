@@ -5,8 +5,8 @@
 | Offline work | What it establishes |
 |---|---|
 | `pdd lint` / `pdd lint --local` | Deterministic offline structural, SVG, Short JSON, criterion-binding, and diff lint; no network or AI calls. |
-| `pdd status [--changed]` | Offline overview of prompts, Stories, ownership, and `pdd.json` Feature Map; no network or AI calls. |
-| `pdd files [--json]` | Discovered prompts, Stories, tests and local refusals; nothing is sent. |
+| `pdd status [--changed]` | Offline overview of prompts, Stories, ownership, changed files, and `pdd.json` `verify.paths`; no network or AI calls. |
+| `pdd status --files [--all]` | Discovered prompts, Stories, tests and orphans; nothing is sent. |
 | `pdd test --files [STORY...]` | The selected upload paths, byte sizes and capture safety checks; nothing is sent. |
 | `pdd prove [--base REF]` | Offline lint, diff checks, repository tests, and `verify.paths` recipes against base; no AI calls. |
 | Read the prompt, Story and test together | Check declared schemas, exact criterion text, dependencies and expected-value ownership. This is an authoring review. |

@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import { promptHeaderHash } from '../src/file-owner.mjs';
 import {
   analyzeChangedMap,
+  evaluateChangedMap,
   formatChangedMapText,
   reminderForModule,
 } from '../src/core/changed-map.mjs';
-import { analyzeUpdate } from '../src/update-sync.mjs';
 
 const PROMPT_PATH = 'prompts/spec.prompt.md';
 const PROMPT_OLD = '# Spec\n\nOwn `src/a.mjs`, `src/b.mjs`, `config/c.json`.\n\n## Domain decisions\n- Old rule.\n';
@@ -15,10 +15,11 @@ const PROMPT_CUR = '# Spec\n\nOwn `src/a.mjs`, `src/b.mjs`, `config/c.json`.\n\n
 const OLD_HASH = promptHeaderHash(PROMPT_OLD);
 const CUR_HASH = promptHeaderHash(PROMPT_CUR);
 
-const GROUP_PRECEDENCE = ['prompt-stale', 'deleted', 'changed', 'prompt-changed', 'reconciled', 'current'];
+const GROUP_PRECEDENCE = ['prompt-missing', 'prompt-stale', 'deleted', 'changed', 'prompt-changed', 'reconciled', 'current'];
 
-function expectedModuleStatus({ deleted, headerKind, codeChanged, promptChanged }) {
+function expectedModuleStatus({ deleted, promptMissing = false, headerKind, codeChanged, promptChanged }) {
   if (deleted) return 'deleted';
+  if (promptMissing) return 'prompt-missing';
   if (headerKind === 'legacy-stale') return 'prompt-stale';
   if (codeChanged) return promptChanged ? 'reconciled' : 'changed';
   return promptChanged ? 'prompt-changed' : 'current';
@@ -46,8 +47,8 @@ function makeModuleContent(headerKind, bodyLine) {
   throw new Error(`Unknown headerKind: ${headerKind}`);
 }
 
-function buildPorts({ modules, promptChanged, promptChangeKind = promptChanged ? 'modified' : 'none' }) {
-  const fileMap = new Map([[PROMPT_PATH, Buffer.from(PROMPT_CUR, 'utf8')]]);
+function buildPorts({ modules, promptChanged, promptMissing = false, promptChangeKind = promptChanged ? 'modified' : 'none' }) {
+  const fileMap = new Map(promptMissing ? [] : [[PROMPT_PATH, Buffer.from(PROMPT_CUR, 'utf8')]]);
   const bindingModules = [];
   const workingEntries = [];
   const diffChunks = [];
@@ -158,7 +159,7 @@ test('formal grid: single-module classification, reminder parity, and --check ex
               modules: [{ path: modPath, deleted, headerKind, codeChangeKind }],
               promptChanged,
             });
-            const res = analyzeUpdate({ cwd: '/virtual-repo', all: true, check }, ports);
+            const res = evaluateChangedMap({ cwd: '/virtual-repo', all: true, check }, ports);
             assert.equal(res.error, null, `unexpected error: ${res.error}`);
 
             const expectedStatus = expectedModuleStatus({ deleted, headerKind, codeChanged, promptChanged });
@@ -171,7 +172,7 @@ test('formal grid: single-module classification, reminder parity, and --check ex
             const expectedMsg = expectedReminder(modPath, PROMPT_PATH, expectedStatus);
             assert.equal(reminderForModule(mod), expectedMsg);
 
-            const isFailing = expectedStatus === 'deleted' || expectedStatus === 'prompt-stale';
+            const isFailing = expectedStatus === 'deleted' || expectedStatus === 'prompt-missing' || expectedStatus === 'prompt-stale';
             assert.equal(res.report.drifted.length, isFailing ? 1 : 0);
             assert.equal(res.report.reminders.length, expectedMsg ? 1 : 0);
             if (expectedMsg) {
@@ -190,7 +191,7 @@ test('formal grid: single-module classification, reminder parity, and --check ex
             assert.equal(res.exitCode, expectedExit);
             assert.equal(res.report.ok, expectedExit === 0);
 
-            const text = formatChangedMapText(res.report, `pdd update (${res.report.mode})`);
+            const text = formatChangedMapText(res.report, `pdd status --changed (${res.report.mode})`);
             assert.ok(text.includes(`${modPath} [${expectedStatus}]`), text);
             assert.equal(text.includes(`reminder: ${expectedMsg}`), Boolean(expectedMsg));
             cells++;
@@ -200,8 +201,29 @@ test('formal grid: single-module classification, reminder parity, and --check ex
     }
   }
 
-  assert.equal(cells, 84);
-  t.diagnostic(`bounds: ${cells} single-module state cells verified against real changed-map and update-sync`);
+  // Also verify prompt-missing cells for active modules (header + binding, check false/true) without aborting.
+  for (const headerKind of ['hashless-prompt', 'binding']) {
+    for (const check of [false, true]) {
+      const modPath = headerKind === 'binding' ? 'config/c.json' : 'src/a.mjs';
+      const ports = buildPorts({
+        modules: [{ path: modPath, deleted: false, headerKind, codeChangeKind: 'none' }],
+        promptChanged: false,
+        promptMissing: true,
+      });
+      const res = evaluateChangedMap({ cwd: '/virtual-repo', all: true, check }, ports);
+      assert.equal(res.error, null, `prompt-missing must not throw/abort: ${res.error}`);
+      assert.equal(res.report.modules[0].status, 'prompt-missing');
+      assert.equal(res.report.modules[0].certain, false);
+      assert.equal(res.report.prompts[0].status, 'prompt-missing');
+      assert.deepEqual(res.report.drifted, [{ path: modPath, owner: PROMPT_PATH, status: 'prompt-missing' }]);
+      assert.equal(res.exitCode, check ? 1 : 0);
+      assert.equal(res.report.ok, !check);
+      cells++;
+    }
+  }
+
+  assert.equal(cells, 88);
+  t.diagnostic(`bounds: ${cells} single-module state cells verified against real changed-map`);
 });
 
 test('formal grid: two-module prompt group aggregation precedence and non-masking reminders', t => {
@@ -230,7 +252,7 @@ test('formal grid: two-module prompt group aggregation precedence and non-maskin
         });
         const cm = analyzeChangedMap({ cwd: '/virtual-repo', all: true }, ports);
         assert.equal(cm.ok, true, cm.error);
-        const upd = analyzeUpdate({ cwd: '/virtual-repo', all: true, check: true }, ports);
+        const upd = evaluateChangedMap({ cwd: '/virtual-repo', all: true, check: true }, ports);
         assert.equal(upd.error, null, upd.error);
 
         const statusA = expectedModuleStatus({ ...a, promptChanged });
@@ -295,7 +317,7 @@ test('formal grid: files scope parity with working-tree and all scopes across st
       ];
 
       for (const scope of scopes) {
-        const upd = analyzeUpdate(scope.opts, ports);
+        const upd = evaluateChangedMap(scope.opts, ports);
         assert.equal(upd.error, null, `${scope.name} (${promptChangeKind}/${codeChangeKind}): ${upd.error}`);
         const mod = upd.report.modules.find(m => m.path === modPath);
         assert.ok(mod, `${scope.name} missing ${modPath}`);

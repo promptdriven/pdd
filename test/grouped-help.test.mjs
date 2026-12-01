@@ -51,10 +51,11 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
 
   // Core commands come right at the top, not buried behind shell/help
   assert.ok(baseline.indexOf('  1. pdd setup') < baseline.indexOf('  pdd completion bash|zsh'));
-  const statusIdx = baseline.indexOf('  pdd status [--changed]', coreIdx);
+  const statusIdx = baseline.indexOf('  pdd status [--files|--changed]', coreIdx);
   assert.ok(statusIdx > coreIdx && statusIdx < productIdx);
   assert.ok(baseline.indexOf('  pdd autopilot status') > autopilotIdx);
   assert.ok(baseline.includes('  pdd --version, pdd -V, pdd -VV Show CLI version & interpreter build.'));
+  assert.doesNotMatch(baseline, /Feature Map/);
 
   // No removed approve command or duplicate approval heredoc blocks on root help
   assert.doesNotMatch(baseline, /\bapprove\b/i);
@@ -78,7 +79,7 @@ test('3496: root help is concise, grouped human-first, 80-column wrapped in its 
 });
 
 test('3496: focused family and command help exposes complete options, defaults, and constraints within 80 columns', async () => {
-  const families = ['test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot', 'metrics'];
+  const families = ['status', 'owner', 'test', 'lint', 'prove', '.', 'accounts', 'product', 'autopilot', 'metrics'];
   for (const family of families) {
     const res = await runHelp([family, '--help']);
     assert.equal(res.exit, 0, `${family} --help`);
