@@ -494,3 +494,22 @@ fn codex_and_claude_gateway_materialization_overlays_and_restore_work_cleanly() 
     prepared.cleanup();
     assert!(!sp.exists());
 }
+
+#[test]
+fn codex_gateway_endpoints_debug_redacts_grant_token() {
+    use pdd_accounts::config::codex_gateway::resolve_codex_gateway_endpoints;
+    use serde_json::json;
+    let secret = "pddg_secret_token_never_leak_987654";
+    let lease = json!({
+        "codex_gateway_token": secret,
+        "codex_gateway_url": "https://gateway.example.test",
+    });
+    let ep = resolve_codex_gateway_endpoints(&lease, None, true).expect("resolve endpoints");
+    assert_eq!(ep.grant_token(), secret);
+    let dbg = format!("{ep:?}");
+    assert!(dbg.contains("[redacted]"), "expected [redacted] in {dbg}");
+    assert!(
+        !dbg.contains(secret),
+        "grant_token leaked into Debug output: {dbg}"
+    );
+}

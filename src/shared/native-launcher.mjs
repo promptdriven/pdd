@@ -221,7 +221,7 @@ function spawnNative(binaryPath, args, env) {
 
     const forwardSignal = sig => {
       try {
-        if (!child.killed) child.kill(sig);
+        if (child.exitCode === null && child.signalCode === null) child.kill(sig);
       } catch {
         // Ignore already-exited child.
       }

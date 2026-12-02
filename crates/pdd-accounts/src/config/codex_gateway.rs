@@ -171,7 +171,7 @@ pub fn resolve_codex_responses_base_url(backend_api_url: Option<&str>) -> Option
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CodexGatewayEndpoints {
     grant_token: String,
     gateway_url: Option<String>,
@@ -179,6 +179,19 @@ pub struct CodexGatewayEndpoints {
     codex_api_url: Option<String>,
     native_backend_api: bool,
     embedded_lease_grant: bool,
+}
+
+impl std::fmt::Debug for CodexGatewayEndpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexGatewayEndpoints")
+            .field("grant_token", &"[redacted]")
+            .field("gateway_url", &self.gateway_url)
+            .field("backend_api_url", &self.backend_api_url)
+            .field("codex_api_url", &self.codex_api_url)
+            .field("native_backend_api", &self.native_backend_api)
+            .field("embedded_lease_grant", &self.embedded_lease_grant)
+            .finish()
+    }
 }
 
 impl CodexGatewayEndpoints {

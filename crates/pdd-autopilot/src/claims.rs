@@ -124,7 +124,7 @@ impl GhApiError {
     }
 }
 
-pub trait GhClient {
+pub trait GhClient: Sync {
     fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, GhApiError>;
 
     fn graphql(&self, query: &str, variables: &Value) -> Result<Value, GhApiError> {

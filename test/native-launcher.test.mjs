@@ -1,5 +1,6 @@
 import './helpers/test-home.mjs';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -152,6 +153,72 @@ test('resolveShadowLogPath falls back to TMPDIR when HOME is read-only (#3743)',
     assert.ok(p.startsWith(roTmp), `Expected fallback under ${roTmp}, got ${p}`);
   } finally {
     chmodSync(roHome, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('spawnNative forwards SIGTERM escalation after child traps SIGINT', async () => {
+  if (process.platform === 'win32') return;
+  const dir = mkdtempSync(path.join(tmpdir(), 'pdd-native-sig-'));
+  const fakeBin = path.join(dir, 'pdd');
+  writeFileSync(
+    fakeBin,
+    `#!${process.execPath}
+process.on('SIGINT', () => {
+  process.stdout.write('TRAPPED_INT\\n');
+});
+process.on('SIGTERM', () => {
+  process.stdout.write('GOT_TERM\\n');
+  process.exit(0);
+});
+process.stdout.write('READY\\n');
+setInterval(() => {}, 1000);
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const out = await new Promise((resolve, reject) => {
+      const binMjs = path.resolve(process.cwd(), 'bin/pdd.mjs');
+      const proc = spawn(process.execPath, [binMjs, '--version'], {
+        env: { ...process.env, PDD_NATIVE_BIN: fakeBin, PDD_USE_JS: '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let sentInt = false;
+      let sentTerm = false;
+      const timer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        reject(new Error(`Timed out waiting for signal escalation. stdout=${stdout} stderr=${stderr}`));
+      }, 8000);
+      proc.stdout.on('data', chunk => {
+        stdout += chunk.toString('utf8');
+        if (!sentInt && stdout.includes('READY')) {
+          sentInt = true;
+          proc.kill('SIGINT');
+        }
+        if (!sentTerm && stdout.includes('TRAPPED_INT')) {
+          sentTerm = true;
+          proc.kill('SIGTERM');
+        }
+      });
+      proc.stderr.on('data', chunk => {
+        stderr += chunk.toString('utf8');
+      });
+      proc.on('exit', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+      proc.on('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.match(out.stdout, /TRAPPED_INT/, `stdout=${out.stdout}`);
+    assert.match(out.stdout, /GOT_TERM/, `SIGTERM escalation was dropped! stdout=${out.stdout}`);
+    assert.equal(out.code, 0, `stderr=${out.stderr}`);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -777,7 +777,7 @@ pub fn run_direct_program(
     };
 
     let meta_path = program_meta_path(&state_dir, &real_root, &rel_path);
-    let mut session_id: Option<String> = if !opts.new_session && !opts.fresh {
+    let mut session_meta: Option<Value> = if !opts.new_session && !opts.fresh {
         fs::read_to_string(&meta_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -785,10 +785,30 @@ pub fn run_direct_program(
                 v.get("source_sha256").and_then(Value::as_str) == Some(captured.sha256())
                     && v.get("origin").and_then(Value::as_str) == Some(client.origin())
             })
-            .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
     } else {
         None
     };
+    let mut session_id: Option<String> = session_meta
+        .as_ref()
+        .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from));
+
+    if let (Some(sid), Some(meta_val)) = (session_id.as_deref(), session_meta.as_mut()) {
+        if meta_val.get("pending").is_some() || meta_val.get("world_version").is_some() {
+            let data_path = opts.data_file.as_deref().map(Path::new);
+            if let Err((code, msg)) = recover_program_action(&client, sid, meta_val, data_path) {
+                write_stderr_safe(&format!("{msg}\n"));
+                return code;
+            }
+            let _ = write_atomic(
+                &meta_path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(meta_val).unwrap_or_default()
+                )
+                .as_bytes(),
+            );
+        }
+    }
 
     if session_id.is_none() {
         let cap_info = client.check_capacity().ok().flatten();
@@ -980,4 +1000,249 @@ pub fn run_direct_program(
     }
     let _ = cli_entry.plain_prose;
     code
+}
+
+fn pct_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Parse `<32-hex-epoch>:<positive-seq>` program world version (`runtime-client.mjs:7413`).
+pub fn parse_program_version(value: &str) -> Option<(&str, u64)> {
+    let (epoch, seq_str) = value.split_once(':')?;
+    if epoch.len() != 32
+        || !epoch
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    if seq_str.is_empty()
+        || seq_str.starts_with('0')
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    if seq == 0 {
+        return None;
+    }
+    Some((epoch, seq))
+}
+
+fn read_saved_world(data_path: Option<&Path>) -> Option<Value> {
+    let path = data_path?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Sync exact committed program world via `GET /v1/try/{id}/world?after=...`
+/// (`@promptdriven/runtime-client@2.0.0` `runtime-client.mjs:7420-7434`).
+pub fn sync_program_world(
+    client: &RuntimeClient,
+    session_id: &str,
+    record: &mut Value,
+    data_path: Option<&Path>,
+) -> Result<(), (i32, String)> {
+    let after = record
+        .get("world_version")
+        .and_then(Value::as_str)
+        .unwrap_or("0");
+    let path = format!(
+        "/v1/try/{session_id}/world?after={}",
+        pct_encode_query(after)
+    );
+    let mut reply = client
+        .get_json(&path, None)
+        .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+
+    let cursor_reset = reply.status() == 409
+        && reply
+            .json()
+            .and_then(|v| v.get("error").and_then(|e| e.get("code")))
+            .and_then(Value::as_str)
+            == Some("world-cursor-reset");
+    if cursor_reset {
+        let reset_path = format!("/v1/try/{session_id}/world?after=0");
+        reply = client
+            .get_json(&reset_path, None)
+            .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("world_version".to_string(), Value::Null);
+        }
+    }
+
+    let prior_str = record
+        .get("world_version")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let prior = prior_str.as_deref().and_then(parse_program_version);
+
+    if reply.status() == 204 && prior.is_some() {
+        return Ok(());
+    }
+
+    let reply_version_str = reply
+        .json()
+        .and_then(|v| v.get("version"))
+        .and_then(Value::as_str);
+    let version = reply_version_str.and_then(parse_program_version);
+    let world = reply
+        .json()
+        .and_then(|v| v.get("world"))
+        .filter(|w| w.is_object());
+
+    let (Some((ver_epoch, ver_seq)), Some(ver_str), Some(world_val)) =
+        (version, reply_version_str, world)
+    else {
+        return Err((
+            3,
+            "The current exact program world is not confirmed. The last saved data is kept; read this session again."
+                .to_string(),
+        ));
+    };
+    if reply.status() != 200 {
+        return Err((
+            3,
+            "The current exact program world is not confirmed. The last saved data is kept; read this session again."
+                .to_string(),
+        ));
+    }
+
+    if let Some((prior_epoch, prior_seq)) = prior {
+        if prior_epoch == ver_epoch && ver_seq < prior_seq {
+            return Err((
+                3,
+                "An older program world was refused. The last saved data is kept.".to_string(),
+            ));
+        }
+        if prior_str.as_deref() == Some(ver_str) {
+            if let Some(saved) = read_saved_world(data_path) {
+                if saved != *world_val {
+                    return Err((
+                        3,
+                        "The same program version returned different data. The last saved data is kept."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        if prior_epoch != ver_epoch {
+            return Err((
+                3,
+                "The program world epoch changed without a reset response. Read this session again."
+                    .to_string(),
+            ));
+        }
+    }
+
+    if let Some(path) = data_path {
+        let _ = write_atomic(
+            path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(world_val).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(obj) = record.as_object_mut() {
+        obj.insert(
+            "world_version".to_string(),
+            Value::String(ver_str.to_string()),
+        );
+    }
+    Ok(())
+}
+
+/// Recover an unconfirmed pending program call or Screen action without ever repeating it
+/// (`@promptdriven/runtime-client@2.0.0` `runtime-client.mjs:7448-7459`):
+/// - `kind == "call"`: polls `GET /v1/runs/{pending.id}`
+/// - otherwise (screen): polls `GET /v1/try/{id}/screen/api/action?id={pending.id}`
+pub fn recover_program_action(
+    client: &RuntimeClient,
+    session_id: &str,
+    record: &mut Value,
+    data_path: Option<&Path>,
+) -> Result<(), (i32, String)> {
+    let Some(pending) = record.get("pending").cloned() else {
+        return sync_program_world(client, session_id, record, data_path);
+    };
+    let pending_kind = pending
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("screen")
+        .to_string();
+    let pending_id = pending
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if pending.get("terminal").is_none() {
+        if pending_kind == "call" {
+            let reply = client
+                .get_json(&format!("/v1/runs/{}", pct_encode_query(&pending_id)), None)
+                .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+            let confirmed = reply.status() == 200
+                && reply.json().is_some_and(|j| {
+                    j.get("id").and_then(Value::as_str) == Some(pending_id.as_str())
+                        && j.get("session_id")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s == session_id)
+                        && j.get("state").and_then(Value::as_str).is_some_and(|st| {
+                            matches!(st, "passed" | "failed" | "refused" | "not_run")
+                        })
+                        && j.get("result")
+                            .and_then(|r| r.get("world"))
+                            .is_some_and(Value::is_object)
+                });
+            if !confirmed {
+                return Err((
+                    3,
+                    format!(
+                        "Program action {pending_id} is not confirmed. Its original ID is kept; no action was repeated."
+                    ),
+                ));
+            }
+        } else {
+            let action_path = format!(
+                "/v1/try/{session_id}/screen/api/action?id={}",
+                pct_encode_query(&pending_id)
+            );
+            let reply = client
+                .get_json(&action_path, None)
+                .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+            let confirmed = reply.status() == 200
+                && reply.json().is_some_and(|j| {
+                    j.get("action").is_some_and(|a| {
+                        a.get("action_id").and_then(Value::as_str) == Some(pending_id.as_str())
+                            && a.get("verdict")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| matches!(v, "passed" | "failed" | "refused"))
+                    })
+                });
+            if !confirmed {
+                return Err((
+                    3,
+                    format!(
+                        "Program action {pending_id} is not confirmed. Its original ID is kept; no action was repeated."
+                    ),
+                ));
+            }
+        }
+    }
+
+    sync_program_world(client, session_id, record, data_path)?;
+    if let Some(obj) = record.as_object_mut() {
+        obj.remove("pending");
+    }
+    Ok(())
 }

@@ -904,6 +904,16 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
         });
     }
 
+    let base_vc = base_sha
+        .as_ref()
+        .map(|bsha| load_verify_config(opts.worktree_path, Some(bsha.as_str())));
+    let has_trusted_verify = base_vc
+        .as_ref()
+        .is_some_and(|vc| *vc.load_status() != VerifyLoadStatus::Absent);
+    let should_prove = opts.run_pdd_prove == Some(true)
+        || (opts.run_pdd_prove != Some(false) && has_trusted_verify);
+    let mut ran_prove = false;
+
     if let Some(pdd_bin) = opts.pdd_bin {
         let pdd_str = pdd_bin.to_string_lossy().into_owned();
         let (lint_chk, _) = run_step(
@@ -935,15 +945,20 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
             checks.push(test_chk);
         }
 
-        if opts.run_pdd_prove == Some(true) {
+        if should_prove {
+            ran_prove = true;
+            let mut prove_args = vec![
+                "prove".to_string(),
+                "--base".to_string(),
+                trusted_base_ref.clone(),
+            ];
+            if base_vc.as_ref().is_some_and(|vc| !vc.paths().is_empty()) {
+                prove_args.push("--focused".to_string());
+            }
             let (prove_chk, _) = run_step(
                 "pdd-prove",
                 &pdd_str,
-                &[
-                    "prove".to_string(),
-                    "--base".to_string(),
-                    trusted_base_ref.clone(),
-                ],
+                &prove_args,
                 opts.worktree_path,
                 &child_env,
                 timeout_ms,
@@ -954,7 +969,7 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
 
     let effective_verify = if !opts.config.verify_command.trim().is_empty() {
         Some(opts.config.verify_command.clone())
-    } else if opts.run_pdd_prove == Some(true) {
+    } else if (ran_prove && has_trusted_verify) || opts.run_pdd_prove == Some(true) {
         None
     } else {
         detect_repo_test_command(opts.worktree_path)
@@ -987,20 +1002,32 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
         }
     }
 
-    if let Some(ref bsha) = base_sha {
-        let base_vc = load_verify_config(opts.worktree_path, Some(bsha.as_str()));
-        if matches!(base_vc.load_status(), VerifyLoadStatus::Invalid) {
+    if let (Some(ref bsha), Some(ref base_vc)) = (&base_sha, &base_vc) {
+        if matches!(
+            base_vc.load_status(),
+            VerifyLoadStatus::Invalid | VerifyLoadStatus::Unreadable
+        ) {
+            let fallback = if *base_vc.load_status() == VerifyLoadStatus::Unreadable {
+                "verify config unreadable"
+            } else {
+                "verify config invalid"
+            };
+            let msg = if base_vc.errors().is_empty() {
+                fallback.to_string()
+            } else {
+                base_vc.errors().join("; ")
+            };
             checks.push(VerifyCheckEntry {
                 name: "verify-config".to_string(),
-                command: "loadVerifyConfig".to_string(),
+                command: "pdd.json".to_string(),
                 exit_code: Some(1),
                 duration_ms: 0,
                 passed: false,
-                summary: redact_outbound(&base_vc.errors().join("; "), &[]),
+                summary: redact_outbound(&msg, &[]),
             });
-        } else {
-            let ext_matches = match_external_checks(&base_vc, &changed_files);
-            let perf_matches = match_perf_checks(&base_vc, &changed_files);
+        } else if *base_vc.load_status() == VerifyLoadStatus::Ok {
+            let ext_matches = match_external_checks(base_vc, &changed_files);
+            let perf_matches = match_perf_checks(base_vc, &changed_files);
             if !ext_matches.is_empty() || !perf_matches.is_empty() {
                 let mut all_needs: Vec<String> = Vec::new();
                 for r in &ext_matches {

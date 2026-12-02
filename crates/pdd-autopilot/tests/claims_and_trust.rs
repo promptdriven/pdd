@@ -5,18 +5,18 @@ use pdd_autopilot::claims::{
     GhApiError, GhClient, CLAIM_LABEL, DEFAULT_LEASE_TTL_MS,
 };
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 struct MockGh {
     permissions: BTreeMap<String, String>,
-    labels: RefCell<Vec<String>>,
-    timeline: RefCell<Vec<Value>>,
-    comments: RefCell<Vec<Value>>,
-    next_id: RefCell<u64>,
-    graphql_reply: RefCell<Value>,
-    mutations: RefCell<Vec<(String, Value)>>,
+    labels: Mutex<Vec<String>>,
+    timeline: Mutex<Vec<Value>>,
+    comments: Mutex<Vec<Value>>,
+    next_id: Mutex<u64>,
+    graphql_reply: Mutex<Value>,
+    mutations: Mutex<Vec<(String, Value)>>,
 }
 
 impl MockGh {
@@ -27,17 +27,17 @@ impl MockGh {
         permissions.insert("reader".to_string(), "read".to_string());
         Self {
             permissions,
-            labels: RefCell::new(Vec::new()),
-            timeline: RefCell::new(Vec::new()),
-            comments: RefCell::new(Vec::new()),
-            next_id: RefCell::new(100),
-            graphql_reply: RefCell::new(json!({})),
-            mutations: RefCell::new(Vec::new()),
+            labels: Mutex::new(Vec::new()),
+            timeline: Mutex::new(Vec::new()),
+            comments: Mutex::new(Vec::new()),
+            next_id: Mutex::new(100),
+            graphql_reply: Mutex::new(json!({})),
+            mutations: Mutex::new(Vec::new()),
         }
     }
 
     fn alloc_id(&self) -> u64 {
-        let mut n = self.next_id.borrow_mut();
+        let mut n = self.next_id.lock().unwrap();
         *n += 1;
         *n
     }
@@ -64,10 +64,10 @@ impl GhClient for MockGh {
             });
         }
         if method == "GET" && path.contains("/issues/") && path.contains("/timeline") {
-            return Ok(Value::Array(self.timeline.borrow().clone()));
+            return Ok(Value::Array(self.timeline.lock().unwrap().clone()));
         }
         if method == "GET" && path.contains("/issues/") && path.contains("/comments") {
-            return Ok(Value::Array(self.comments.borrow().clone()));
+            return Ok(Value::Array(self.comments.lock().unwrap().clone()));
         }
         if method == "POST" && path.contains("/issues/") && path.ends_with("/labels") {
             let lbls = body
@@ -77,10 +77,10 @@ impl GhClient for MockGh {
                 .unwrap_or_default();
             for l in lbls {
                 if let Some(s) = l.as_str() {
-                    if !self.labels.borrow().iter().any(|x| x == s) {
-                        self.labels.borrow_mut().push(s.to_string());
+                    if !self.labels.lock().unwrap().iter().any(|x| x == s) {
+                        self.labels.lock().unwrap().push(s.to_string());
                         let eid = self.alloc_id();
-                        self.timeline.borrow_mut().push(json!({
+                        self.timeline.lock().unwrap().push(json!({
                             "id": eid,
                             "event": "labeled",
                             "label": { "name": s },
@@ -95,9 +95,9 @@ impl GhClient for MockGh {
         if method == "DELETE" && path.contains("/labels/") {
             let lbl = path.rsplit('/').next().unwrap_or("");
             let dec = lbl.replace("%3A", ":").replace("%3a", ":");
-            self.labels.borrow_mut().retain(|x| x != &dec);
+            self.labels.lock().unwrap().retain(|x| x != &dec);
             let eid = self.alloc_id();
-            self.timeline.borrow_mut().push(json!({
+            self.timeline.lock().unwrap().push(json!({
                 "id": eid,
                 "event": "unlabeled",
                 "label": { "name": dec },
@@ -118,7 +118,7 @@ impl GhClient for MockGh {
                 "user": { "login": "alice" },
                 "created_at": "2026-01-01T00:00:01Z"
             });
-            self.comments.borrow_mut().push(c.clone());
+            self.comments.lock().unwrap().push(c.clone());
             return Ok(c);
         }
         if method == "PATCH" && path.contains("/issues/comments/") {
@@ -127,7 +127,7 @@ impl GhClient for MockGh {
                 .and_then(|b| b.get("body"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let mut list = self.comments.borrow_mut();
+            let mut list = self.comments.lock().unwrap();
             for c in list.iter_mut() {
                 if c.get("id").and_then(Value::as_u64) == Some(cid) {
                     c["body"] = json!(text);
@@ -143,7 +143,8 @@ impl GhClient for MockGh {
         if method == "DELETE" && path.contains("/issues/comments/") {
             let cid: u64 = path.rsplit('/').next().unwrap_or("0").parse().unwrap_or(0);
             self.comments
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .retain(|c| c.get("id").and_then(Value::as_u64) != Some(cid));
             return Ok(json!({}));
         }
@@ -156,9 +157,10 @@ impl GhClient for MockGh {
 
     fn graphql(&self, query: &str, variables: &Value) -> Result<Value, GhApiError> {
         self.mutations
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((query.to_string(), variables.clone()));
-        Ok(self.graphql_reply.borrow().clone())
+        Ok(self.graphql_reply.lock().unwrap().clone())
     }
 }
 
@@ -298,7 +300,7 @@ fn local_tick_lock_and_dependency_graph_safety() {
 
     // Blocked-by fail-closed on truncation, clear when empty, blocked on open blocker
     let gh = MockGh::new();
-    *gh.graphql_reply.borrow_mut() = json!({
+    *gh.graphql_reply.lock().unwrap() = json!({
         "data": { "repository": { "issue": { "blockedBy": {
             "pageInfo": { "hasNextPage": false },
             "nodes": [{ "id": "I_1", "number": 7, "state": "OPEN" }]
@@ -308,7 +310,7 @@ fn local_tick_lock_and_dependency_graph_safety() {
     assert!(b.blocked);
     assert_eq!(b.open_blockers.len(), 1);
 
-    *gh.graphql_reply.borrow_mut() = json!({
+    *gh.graphql_reply.lock().unwrap() = json!({
         "data": { "repository": { "issue": { "blockedBy": {
             "pageInfo": { "hasNextPage": true },
             "nodes": []

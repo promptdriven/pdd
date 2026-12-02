@@ -23,6 +23,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub const SCREEN_PREFIX: &str = "/__pdd/screen/";
+pub const HEADER_X_CONTENT_TYPE_OPTIONS: &str = "X-Content-Type-Options";
 pub const SCREEN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
 const MAX_SERVE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -1193,7 +1194,7 @@ pub fn open_serve_door_with_options(
                         .map(|j| try_usage_headers(&try_usage_from_reply(j)))
                         .unwrap_or_default();
                     let mut raw_resp = format!(
-                        "HTTP/1.1 {status} {}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {SCREEN_CSP}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+                        "HTTP/1.1 {status} {}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {SCREEN_CSP}\r\nReferrer-Policy: no-referrer\r\n{HEADER_X_CONTENT_TYPE_OPTIONS}: nosniff\r\nConnection: close\r\n",
                         http_status_reason(status),
                         text.len()
                     );

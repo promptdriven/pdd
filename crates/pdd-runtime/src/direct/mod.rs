@@ -3,6 +3,7 @@
 pub mod doors;
 pub mod program;
 pub mod serve_config;
+pub mod try_sync;
 
 use crate::check::render::normalize_runtime_hints;
 use crate::client::archive::{capture_source, CaptureSourceOptions};
@@ -1263,6 +1264,9 @@ pub fn run_try_ext(
             write_stderr_safe(&format!("{}\n", e.code()));
             return 3;
         }
+    } else if !opts.no_wait {
+        let story_hint = primary_test.map(|t| t.story()).unwrap_or(".");
+        try_sync::sync_try_session_once(&client, &state_dir, &session_id, story_hint);
     }
     let _ = read_prompt;
     0
@@ -1288,6 +1292,9 @@ fn open_new_try(
     live_bridge: Option<&LocalCommandBridge>,
     opts: &TryOptions,
 ) -> Result<OpenedTry, (i32, String)> {
+    if opts.product {
+        client.check_product_parts_support()?;
+    }
     let req_id = Uuid::new_v4().to_string();
     if let Some(sg) = slot.as_mut() {
         sg.record_request_id(&req_id);

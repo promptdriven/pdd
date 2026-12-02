@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const PROFILE_NAMES: &[&str] = &["laptop", "vm", "custom"];
@@ -76,6 +76,52 @@ pub struct ActiveWorkerRecord {
     pub pid: u32,
     pub worktree_path: String,
     pub started_at: String,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MachineObservation {
+    pub free_ram_bytes: Option<f64>,
+    pub free_disk_bytes: Option<f64>,
+    pub cpu_load: Option<f64>,
+    pub cpu_count: Option<u32>,
+    pub pressure_level: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneWorktreesResult {
+    pub pruned: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerScope {
+    pub issue: Option<u64>,
+    pub touched_files: Vec<String>,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileConflict {
+    pub conflict: bool,
+    pub reason: Option<String>,
+    pub matched: Vec<String>,
+    pub conflicting_issue: Option<u64>,
+}
+
+pub struct HeadroomEvalOptions<'a> {
+    pub cwd: &'a Path,
+    pub worktree_root: &'a Path,
+    pub limits: &'a ResourceLimits,
+    pub active_workers: usize,
+    pub active_paths: &'a [PathBuf],
+    pub allow_prune: bool,
+    pub quota_backoff_until_ms: i64,
+    pub now_ms: i64,
+    pub env: &'a BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,11 +173,15 @@ fn has_ctrl(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-pub fn default_worktree_root(cwd: &Path, env: &BTreeMap<String, String>) -> PathBuf {
+pub fn default_worktree_root_for(state_root: &Path, cwd: &Path) -> PathBuf {
     let real_repo = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    autopilot_state_root(env)
+    state_root
         .join("worktrees")
         .join(short_hash(&real_repo.to_string_lossy()))
+}
+
+pub fn default_worktree_root(cwd: &Path, env: &BTreeMap<String, String>) -> PathBuf {
+    default_worktree_root_for(&autopilot_state_root(env), cwd)
 }
 
 pub fn extract_explicit_cli_resources(flags: &BTreeMap<String, AutopilotFlag>) -> Value {
@@ -595,7 +645,15 @@ pub fn read_active_workers(state_root: &Path, repo_key: &str) -> Vec<ActiveWorke
         .collect()
 }
 
+fn worker_registry_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub fn register_active_worker(state_root: &Path, repo_key: &str, rec: ActiveWorkerRecord) {
+    let _guard = worker_registry_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(file) = worker_registry_file(state_root, repo_key) else {
         return;
     };
@@ -609,6 +667,9 @@ pub fn register_active_worker(state_root: &Path, repo_key: &str, rec: ActiveWork
 }
 
 pub fn unregister_active_worker(state_root: &Path, repo_key: &str, issue: u64) {
+    let _guard = worker_registry_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(file) = worker_registry_file(state_root, repo_key) else {
         return;
     };
@@ -620,32 +681,177 @@ pub fn unregister_active_worker(state_root: &Path, repo_key: &str, issue: u64) {
     }
 }
 
-pub fn evaluate_machine_headroom(
-    cwd: &Path,
+#[cfg(target_os = "macos")]
+fn read_macos_memory_pressure() -> Option<u32> {
+    let out = Command::new("sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let val = raw.trim().parse::<u32>().ok()?;
+    // kern.memorystatus_vm_pressure_level: 1=normal, 2=warn, 4=critical -> map to 0/1/2 scale matching machine-resources.mjs
+    Some(match val {
+        4 => 2,
+        2 => 1,
+        _ => 0,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_macos_memory_pressure() -> Option<u32> {
+    None
+}
+
+pub fn read_live_machine_observation(probe_dir: &Path) -> MachineObservation {
+    MachineObservation {
+        free_ram_bytes: read_available_ram_bytes(),
+        free_disk_bytes: read_available_disk_bytes(probe_dir),
+        cpu_load: read_cpu_load_1m(),
+        cpu_count: std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get() as u32),
+        pressure_level: read_macos_memory_pressure(),
+    }
+}
+
+pub fn prune_stale_worktrees(
+    repo_root: &Path,
     worktree_root: &Path,
+    active_paths: &[PathBuf],
+    env: &BTreeMap<String, String>,
+) -> PruneWorktreesResult {
+    let mut res = PruneWorktreesResult::default();
+    let repo_s = repo_root.to_string_lossy();
+    let wt_s = worktree_root.to_string_lossy();
+    if repo_s.is_empty() || has_ctrl(&repo_s) || wt_s.is_empty() || has_ctrl(&wt_s) {
+        return res;
+    }
+    let Ok(r_st) = fs::symlink_metadata(worktree_root) else {
+        return res;
+    };
+    if r_st.file_type().is_symlink() || !r_st.is_dir() {
+        return res;
+    }
+    let (Ok(real_repo), Ok(real_root)) =
+        (fs::canonicalize(repo_root), fs::canonicalize(worktree_root))
+    else {
+        return res;
+    };
+    if real_root == Path::new("/") || real_root == real_repo || real_repo.starts_with(&real_root) {
+        return res;
+    }
+
+    let mut active_set: HashSet<PathBuf> = HashSet::new();
+    for p in active_paths {
+        if !p.as_os_str().is_empty() {
+            active_set.insert(p.clone());
+            if let Ok(c) = fs::canonicalize(p) {
+                active_set.insert(c);
+            }
+        }
+    }
+
+    let mut git_env = env.clone();
+    git_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    let run_git = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&real_repo)
+            .env_clear()
+            .envs(&git_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("git spawn failed: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    };
+
+    let porcelain = match run_git(&["worktree", "list", "--porcelain"]) {
+        Ok(text) => text,
+        Err(e) => {
+            res.errors.push(if e.is_empty() {
+                "worktree list failed".to_string()
+            } else {
+                e
+            });
+            return res;
+        }
+    };
+
+    for line in porcelain.lines() {
+        let Some(raw_str) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let raw = PathBuf::from(raw_str.trim());
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(st) = fs::symlink_metadata(&raw) else {
+            continue;
+        };
+        if st.file_type().is_symlink() || !st.is_dir() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&raw) else {
+            continue;
+        };
+        if canon == real_repo
+            || !canon.starts_with(&real_root)
+            || canon == real_root
+            || active_set.contains(&canon)
+            || active_set.contains(&raw)
+        {
+            continue;
+        }
+        let canon_str = canon.to_string_lossy().into_owned();
+        match run_git(&["worktree", "remove", "--force", "--", &canon_str]) {
+            Ok(_) => res.pruned.push(canon_str),
+            Err(e) => res.errors.push(if e.is_empty() {
+                format!("remove failed: {canon_str}")
+            } else {
+                e
+            }),
+        }
+    }
+    let _ = run_git(&["worktree", "prune"]);
+    res
+}
+
+pub fn evaluate_machine_headroom_with_obs(
+    obs: &MachineObservation,
     limits: &ResourceLimits,
     active_workers: usize,
+    quota_backoff_until_ms: i64,
+    now_ms: i64,
+    pruned_worktrees: Vec<String>,
 ) -> HeadroomReport {
-    let probe_dir = if worktree_root.is_dir() {
-        worktree_root
-    } else {
-        cwd
-    };
-    let ram_bytes = read_available_ram_bytes();
-    let disk_bytes = read_available_disk_bytes(probe_dir);
-    let raw_load = read_cpu_load_1m();
-    let cpu_count = std::thread::available_parallelism()
-        .ok()
-        .map(|n| n.get() as u32);
-    let free_ram_gb = ram_bytes.map(|b| round1(b / GIB));
-    let free_disk_gb = disk_bytes.map(|b| round1(b / GIB));
-    let cpu_load = raw_load.map(round1);
+    let free_ram_gb = obs.free_ram_bytes.map(|b| round1(b / GIB));
+    let free_disk_gb = obs.free_disk_bytes.map(|b| round1(b / GIB));
+    let cpu_load = obs.cpu_load.map(round1);
 
     let mut reasons = Vec::new();
     let mut effective_limit = limits.max_parallel;
     let active_u32 = active_workers as u32;
 
-    match ram_bytes {
+    let backoff_remaining_ms = quota_backoff_until_ms.saturating_sub(now_ms);
+    if backoff_remaining_ms > 0 {
+        effective_limit = effective_limit.min(1);
+        let secs = (backoff_remaining_ms + 999) / 1000;
+        reasons.push(format!("capped by quota backoff ({secs}s remaining)"));
+    }
+
+    match obs.free_ram_bytes {
         None => {
             effective_limit = effective_limit.min(1);
             reasons.push("capped to 1: free RAM unavailable".to_string());
@@ -660,7 +866,7 @@ pub fn evaluate_machine_headroom(
         }
         _ => {}
     }
-    if let Some(d) = disk_bytes {
+    if let Some(d) = obs.free_disk_bytes {
         if d / GIB < limits.min_free_disk_gb {
             effective_limit = effective_limit.min(active_u32);
             reasons.push(format!(
@@ -670,7 +876,7 @@ pub fn evaluate_machine_headroom(
             ));
         }
     }
-    if let (Some(max_l), Some(rl)) = (limits.max_cpu_load, raw_load) {
+    if let (Some(max_l), Some(rl)) = (limits.max_cpu_load, obs.cpu_load) {
         if rl > max_l {
             effective_limit = effective_limit.min(active_u32);
             reasons.push(format!(
@@ -678,6 +884,12 @@ pub fn evaluate_machine_headroom(
                 cpu_load.unwrap_or(rl),
                 max_l
             ));
+        }
+    }
+    if let Some(lvl) = obs.pressure_level {
+        if lvl >= 2 {
+            effective_limit = effective_limit.min(active_u32);
+            reasons.push(format!("capped by OS memory pressure level {lvl}"));
         }
     }
 
@@ -701,12 +913,197 @@ pub fn evaluate_machine_headroom(
             free_ram_gb,
             free_disk_gb,
             cpu_load,
-            cpu_count,
-            pressure_level: None,
+            cpu_count: obs.cpu_count,
+            pressure_level: obs.pressure_level,
             active_workers,
         },
-        pruned_worktrees: Vec::new(),
+        pruned_worktrees,
         summary,
+    }
+}
+
+pub fn evaluate_machine_headroom_ext(opts: &HeadroomEvalOptions<'_>) -> HeadroomReport {
+    let probe_dir = if opts.worktree_root.is_dir() {
+        opts.worktree_root
+    } else {
+        opts.cwd
+    };
+    let mut obs = read_live_machine_observation(probe_dir);
+    let mut pruned_worktrees = Vec::new();
+    if opts.allow_prune {
+        if let Some(disk_b) = obs.free_disk_bytes {
+            if disk_b / GIB < opts.limits.min_free_disk_gb {
+                let pr = prune_stale_worktrees(
+                    opts.cwd,
+                    opts.worktree_root,
+                    opts.active_paths,
+                    opts.env,
+                );
+                pruned_worktrees = pr.pruned;
+                if !pruned_worktrees.is_empty() {
+                    obs = read_live_machine_observation(probe_dir);
+                }
+            }
+        }
+    }
+    evaluate_machine_headroom_with_obs(
+        &obs,
+        opts.limits,
+        opts.active_workers,
+        opts.quota_backoff_until_ms,
+        opts.now_ms,
+        pruned_worktrees,
+    )
+}
+
+pub fn evaluate_machine_headroom(
+    cwd: &Path,
+    worktree_root: &Path,
+    limits: &ResourceLimits,
+    active_workers: usize,
+) -> HeadroomReport {
+    let empty_env = BTreeMap::new();
+    evaluate_machine_headroom_ext(&HeadroomEvalOptions {
+        cwd,
+        worktree_root,
+        limits,
+        active_workers,
+        active_paths: &[],
+        allow_prune: false,
+        quota_backoff_until_ms: 0,
+        now_ms: 0,
+        env: &empty_env,
+    })
+}
+
+pub fn extract_touched_files(classification: Option<&Value>, beef: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for src in [classification, beef].into_iter().flatten() {
+        if let Some(arr) = src.get("touched_files").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !has_ctrl(trimmed) && seen.insert(trimmed.to_string())
+                    {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_path_and_stem(raw: &str) -> Option<(String, Option<String>)> {
+    let mut s = raw.trim().replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    let trimmed = s
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stem = if let Some(rest) = trimmed
+        .strip_prefix("prompts/")
+        .and_then(|r| r.strip_suffix(".prompt.md"))
+    {
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("src/")
+        .or_else(|| trimmed.strip_prefix("lib/"))
+        .or_else(|| trimmed.strip_prefix("app/"))
+    {
+        let stripped = match rest.rfind('.') {
+            Some(dot) if !rest[dot + 1..].contains('/') => &rest[..dot],
+            _ => rest,
+        };
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    } else {
+        None
+    };
+    Some((trimmed, stem))
+}
+
+pub fn has_file_conflict(
+    candidate_files: &[String],
+    active_workers: &[WorkerScope],
+) -> FileConflict {
+    if active_workers.is_empty() {
+        return FileConflict {
+            conflict: false,
+            reason: None,
+            matched: Vec::new(),
+            conflicting_issue: None,
+        };
+    }
+    let cand_entries: Vec<(String, Option<String>)> = candidate_files
+        .iter()
+        .filter_map(|f| normalize_path_and_stem(f))
+        .collect();
+    if cand_entries.is_empty() {
+        return FileConflict {
+            conflict: true,
+            reason: Some("unknown-scope-while-active".to_string()),
+            matched: Vec::new(),
+            conflicting_issue: active_workers[0].issue,
+        };
+    }
+    let cand_paths: HashSet<&str> = cand_entries.iter().map(|(p, _)| p.as_str()).collect();
+    let cand_stems: HashSet<&str> = cand_entries
+        .iter()
+        .filter_map(|(_, st)| st.as_deref())
+        .collect();
+
+    for w in active_workers {
+        let w_entries: Vec<(String, Option<String>)> = w
+            .touched_files
+            .iter()
+            .filter_map(|f| normalize_path_and_stem(f))
+            .collect();
+        if w_entries.is_empty() {
+            return FileConflict {
+                conflict: true,
+                reason: Some("active-worker-unknown-scope".to_string()),
+                matched: Vec::new(),
+                conflicting_issue: w.issue,
+            };
+        }
+        let mut matched: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (wf_norm, wf_stem) in &w_entries {
+            let hit = cand_paths.contains(wf_norm.as_str())
+                || wf_stem.as_deref().is_some_and(|st| cand_stems.contains(st));
+            if hit && seen.insert(wf_norm.clone()) {
+                matched.push(wf_norm.clone());
+            }
+        }
+        if !matched.is_empty() {
+            return FileConflict {
+                conflict: true,
+                reason: Some("overlapping-files".to_string()),
+                matched,
+                conflicting_issue: w.issue,
+            };
+        }
+    }
+
+    FileConflict {
+        conflict: false,
+        reason: None,
+        matched: Vec::new(),
+        conflicting_issue: None,
     }
 }
 
@@ -730,8 +1127,23 @@ pub fn compute_status_capacity(
                 quota_backoff_ms: LAPTOP_PRESET.quota_backoff_ms,
             });
     let workers = read_active_workers(state_root, repo_key);
-    let wt_root = default_worktree_root(cwd, env);
-    let hr = evaluate_machine_headroom(cwd, &wt_root, &limits, workers.len());
+    let wt_root = default_worktree_root_for(state_root, cwd);
+    let active_paths: Vec<PathBuf> = workers
+        .iter()
+        .filter(|w| !w.worktree_path.is_empty())
+        .map(|w| PathBuf::from(&w.worktree_path))
+        .collect();
+    let hr = evaluate_machine_headroom_ext(&HeadroomEvalOptions {
+        cwd,
+        worktree_root: &wt_root,
+        limits: &limits,
+        active_workers: workers.len(),
+        active_paths: &active_paths,
+        allow_prune: false,
+        quota_backoff_until_ms: 0,
+        now_ms: 0,
+        env,
+    });
     StatusCapacity {
         limits,
         active_workers: workers,

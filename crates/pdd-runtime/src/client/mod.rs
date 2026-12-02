@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 90;
 const SSE_IDLE_TIMEOUT_SECS: u64 = 45;
 const VERSION_TOTAL_DEADLINE_SECS: u64 = 10;
+pub const HEADER_PDD_FEATURES: &str = "X-PDD-Features";
+pub const PRODUCT_PARTS_FEATURE: &str = "product-parts-v1";
 const MIN_RETRY_BACKOFF_MS: u64 = 1_000;
 const MAX_RETRY_BACKOFF_MS: u64 = 300_000;
 
@@ -579,8 +581,26 @@ impl RuntimeClient {
         &self,
         total_timeout: Duration,
     ) -> Result<HttpReply, RuntimeHttpError> {
+        self.get_version_with_features(Some(PRODUCT_PARTS_FEATURE), total_timeout)
+    }
+
+    /// Fetch `GET /v1/version` advertising optional `X-PDD-Features` capability header
+    /// (matching `@promptdriven/runtime-client@2.0.0` `runtime-client.mjs:8197`).
+    pub fn get_version_with_features(
+        &self,
+        features: Option<&str>,
+        total_timeout: Duration,
+    ) -> Result<HttpReply, RuntimeHttpError> {
         let url = format!("{}/v1/version", self.origin);
-        let headers = self.base_headers(false);
+        let mut headers = self.base_headers(false);
+        if let Some(feat) = features.map(str::trim).filter(|f| !f.is_empty()) {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(HEADER_PDD_FEATURES.as_bytes()),
+                HeaderValue::from_str(feat),
+            ) {
+                headers.insert(name, val);
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let res = Client::builder()
@@ -623,6 +643,47 @@ impl RuntimeClient {
                 Some(MIN_RETRY_BACKOFF_MS),
             )),
         }
+    }
+
+    /// Verify interpreter advertises `product-parts-v1` on `GET /v1/version` before uploading
+    /// whole-product Simulator payloads (`runtime-client.mjs:8197-8203`).
+    pub fn check_product_parts_support(&self) -> Result<(), (i32, String)> {
+        let reply = self
+            .get_version_with_features(
+                Some(PRODUCT_PARTS_FEATURE),
+                Duration::from_secs(VERSION_TOTAL_DEADLINE_SECS),
+            )
+            .map_err(|e| (5, e.message().to_string()))?;
+        if let Some(err) =
+            classify_http_access_error(reply.status, reply.json(), self.identity.login())
+        {
+            return Err((5, err.message().to_string()));
+        }
+        if reply.status != 200 {
+            return Err((
+                5,
+                format!(
+                    "Product support could not be read (HTTP {}). Nothing was uploaded.",
+                    reply.status
+                ),
+            ));
+        }
+        let supported = reply
+            .json()
+            .and_then(|v| v.get("features"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|f| f.as_str() == Some(PRODUCT_PARTS_FEATURE))
+            });
+        if !supported {
+            return Err((
+                5,
+                "This interpreter needs an upgrade for whole-product Simulator support (product-parts-v1). Nothing was uploaded."
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn check_capacity(&self) -> Result<Option<CapacityInfo>, RuntimeHttpError> {

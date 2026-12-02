@@ -9,12 +9,12 @@ use pdd_autopilot::ledger::{
 use pdd_autopilot::runner::StageRunResult;
 use pdd_autopilot::workflow::read_bundled_playbook;
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -165,29 +165,29 @@ fn workpad_ledger_and_cluster_plan_invariants() {
 }
 
 struct E2eGh {
-    issues: RefCell<Vec<Value>>,
-    pulls: RefCell<Vec<Value>>,
-    comments: RefCell<BTreeMap<u64, Vec<Value>>>,
-    timeline: RefCell<BTreeMap<u64, Vec<Value>>>,
-    next_id: RefCell<u64>,
-    graphql_calls: RefCell<Vec<String>>,
-    mutations: RefCell<Vec<(String, String)>>,
-    review_threads: RefCell<Value>,
-    last_head_sha: RefCell<String>,
+    issues: Mutex<Vec<Value>>,
+    pulls: Mutex<Vec<Value>>,
+    comments: Mutex<BTreeMap<u64, Vec<Value>>>,
+    timeline: Mutex<BTreeMap<u64, Vec<Value>>>,
+    next_id: Mutex<u64>,
+    graphql_calls: Mutex<Vec<String>>,
+    mutations: Mutex<Vec<(String, String)>>,
+    review_threads: Mutex<Value>,
+    last_head_sha: Mutex<String>,
 }
 
 impl E2eGh {
     fn new(issues: Vec<Value>, pulls: Vec<Value>) -> Self {
         Self {
-            issues: RefCell::new(issues),
-            pulls: RefCell::new(pulls),
-            comments: RefCell::new(BTreeMap::new()),
-            timeline: RefCell::new(BTreeMap::new()),
-            next_id: RefCell::new(500),
-            graphql_calls: RefCell::new(Vec::new()),
-            mutations: RefCell::new(Vec::new()),
-            last_head_sha: RefCell::new(String::new()),
-            review_threads: RefCell::new(json!({
+            issues: Mutex::new(issues),
+            pulls: Mutex::new(pulls),
+            comments: Mutex::new(BTreeMap::new()),
+            timeline: Mutex::new(BTreeMap::new()),
+            next_id: Mutex::new(500),
+            graphql_calls: Mutex::new(Vec::new()),
+            mutations: Mutex::new(Vec::new()),
+            last_head_sha: Mutex::new(String::new()),
+            review_threads: Mutex::new(json!({
                 "data": { "repository": { "pullRequest": { "reviewThreads": {
                     "pageInfo": { "hasNextPage": false },
                     "nodes": []
@@ -197,7 +197,7 @@ impl E2eGh {
     }
 
     fn alloc_id(&self) -> u64 {
-        let mut n = self.next_id.borrow_mut();
+        let mut n = self.next_id.lock().unwrap();
         *n += 1;
         *n
     }
@@ -207,20 +207,21 @@ impl GhClient for E2eGh {
     fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, GhApiError> {
         if method != "GET" {
             self.mutations
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((method.to_string(), path.to_string()));
         }
         if method == "GET" && path.contains("/issues?") {
-            return Ok(Value::Array(self.issues.borrow().clone()));
+            return Ok(Value::Array(self.issues.lock().unwrap().clone()));
         }
         if method == "GET" && path.contains("/pulls?") {
-            return Ok(Value::Array(self.pulls.borrow().clone()));
+            return Ok(Value::Array(self.pulls.lock().unwrap().clone()));
         }
         if method == "GET" && path.contains("/pulls/") && path.contains("/comments") {
             return Ok(json!([]));
         }
         if method == "GET" && path.ends_with("/pulls/101") {
-            let head_sha = self.last_head_sha.borrow().clone();
+            let head_sha = self.last_head_sha.lock().unwrap().clone();
             return Ok(json!({
                 "number": 101,
                 "state": "open",
@@ -249,7 +250,8 @@ impl GhClient for E2eGh {
                 .unwrap_or(0);
             return Ok(Value::Array(
                 self.timeline
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .get(&num)
                     .cloned()
                     .unwrap_or_default(),
@@ -264,7 +266,8 @@ impl GhClient for E2eGh {
                 .unwrap_or(0);
             return Ok(Value::Array(
                 self.comments
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .get(&num)
                     .cloned()
                     .unwrap_or_default(),
@@ -279,7 +282,8 @@ impl GhClient for E2eGh {
                 .unwrap_or(0);
             let eid = self.alloc_id();
             self.timeline
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .entry(num)
                 .or_default()
                 .push(json!({
@@ -308,7 +312,8 @@ impl GhClient for E2eGh {
                 .unwrap_or("");
             let c = json!({ "id": cid, "body": text, "user": { "login": "alice" }, "created_at": "2026-01-01T00:00:01Z" });
             self.comments
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .entry(num)
                 .or_default()
                 .push(c.clone());
@@ -328,7 +333,7 @@ impl GhClient for E2eGh {
     }
 
     fn graphql(&self, query: &str, _variables: &Value) -> Result<Value, GhApiError> {
-        self.graphql_calls.borrow_mut().push(query.to_string());
+        self.graphql_calls.lock().unwrap().push(query.to_string());
         if query.contains("blockedBy") {
             return Ok(json!({
                 "data": { "repository": { "issue": { "blockedBy": {
@@ -348,7 +353,7 @@ impl GhClient for E2eGh {
             }));
         }
         if query.contains("reviewThreads") {
-            return Ok(self.review_threads.borrow().clone());
+            return Ok(self.review_threads.lock().unwrap().clone());
         }
         Ok(json!({}))
     }
@@ -527,7 +532,8 @@ fn cli_subcommands_eject_start_status_stop_cluster_tick_land_investigate() {
     assert_eq!(r_cl.exit_code, 0, "cluster stderr: {}", r_cl.stderr);
     assert!(gh_cluster
         .graphql_calls
-        .borrow()
+        .lock()
+        .unwrap()
         .iter()
         .any(|q| q.contains("addBlockedBy")));
 
@@ -559,7 +565,10 @@ fn cli_subcommands_eject_start_status_stop_cluster_tick_land_investigate() {
         skip_live_health: true,
     });
     assert_eq!(r_dry.exit_code, 0);
-    assert!(gh_dry.mutations.borrow().is_empty(), "dry-run mutated GH!");
+    assert!(
+        gh_dry.mutations.lock().unwrap().is_empty(),
+        "dry-run mutated GH!"
+    );
 
     // 5. tick PR shepherding (LAND.md dry-run) when no eligible issues exist but a failing PR exists
     let head_sha: String = std::iter::repeat_n('e', 40).collect();
@@ -688,7 +697,7 @@ fn full_tick_classify_solve_verify_break_it_review_and_open_pr() {
             fs::write(wt.join("app.txt"), "hello\nworld\n").unwrap();
             run_git(wt, &["add", "app.txt"]);
             run_git(wt, &["commit", "-m", "Add world line"]);
-            *gh.last_head_sha.borrow_mut() = run_git(wt, &["rev-parse", "HEAD"]);
+            *gh.last_head_sha.lock().unwrap() = run_git(wt, &["rev-parse", "HEAD"]);
             Ok(ok_stage(
                 stage,
                 prov,
@@ -743,7 +752,8 @@ fn full_tick_classify_solve_verify_break_it_review_and_open_pr() {
     assert_eq!(body["mergeGate"]["action"], json!("held-observe"));
     assert!(gh
         .mutations
-        .borrow()
+        .lock()
+        .unwrap()
         .iter()
         .any(|(m, p)| m == "POST" && p.ends_with("/pulls")));
 }

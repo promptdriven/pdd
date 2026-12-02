@@ -15,11 +15,11 @@ use pdd_autopilot::workflow::{
     parse_yaml_frontmatter, read_bundled_playbook, validate_workflow_config, WorkflowConfig,
 };
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -222,14 +222,15 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
 }
 
 struct MergeMockGh {
-    calls: RefCell<Vec<(String, String)>>,
+    calls: Mutex<Vec<(String, String)>>,
     pull: Value,
 }
 
 impl GhClient for MergeMockGh {
     fn rest(&self, method: &str, path: &str, _body: Option<&Value>) -> Result<Value, GhApiError> {
         self.calls
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((method.to_string(), path.to_string()));
         if method == "GET" && path.ends_with("/pulls/77") {
             return Ok(self.pull.clone());
@@ -382,7 +383,7 @@ fn protected_paths_and_merge_gate_decisions() {
 
     // Auto mode with green checks + cross-family review merges via squash
     let gh = MergeMockGh {
-        calls: RefCell::new(Vec::new()),
+        calls: Mutex::new(Vec::new()),
         pull: pull.clone(),
     };
     let exec_res = execute_merge_gate(
@@ -409,7 +410,8 @@ fn protected_paths_and_merge_gate_decisions() {
     assert!(exec_res.executed);
     assert!(gh
         .calls
-        .borrow()
+        .lock()
+        .unwrap()
         .iter()
         .any(|(m, p)| m == "PUT" && p.ends_with("/pulls/77/merge")));
 }
@@ -500,4 +502,170 @@ fn post_merge_health_and_circuit_breaker_persistence() {
     let cleared = clear_breaker_state(Some(tmp.path()), "org/repo", Some(1_700_000_005_000), &env)
         .expect("clear");
     assert!(!cleared.active);
+}
+
+#[test]
+fn verify_gate_fails_closed_on_unreadable_pdd_json_and_auto_runs_pdd_prove_focused() {
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    // 1. Unreadable base pdd.json (git symlink 120000 in origin/main) must FAIL CLOSED!
+    let tmp1 = TempDir::new().unwrap();
+    let origin1 = tmp1.path().join("origin.git");
+    let wt1 = tmp1.path().join("wt");
+    fs::create_dir_all(&origin1).unwrap();
+    fs::create_dir_all(&wt1).unwrap();
+    git(&origin1, &["init", "--bare", "-b", "main"]);
+    git(&wt1, &["init", "-b", "main"]);
+    git(
+        &wt1,
+        &["remote", "add", "origin", origin1.to_str().unwrap()],
+    );
+    fs::write(wt1.join("real.json"), r#"{"verify":{"test":"true"}}"#).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("real.json", wt1.join("pdd.json")).unwrap();
+    fs::write(wt1.join("src.txt"), "v1\n").unwrap();
+    git(&wt1, &["add", "."]);
+    git(&wt1, &["commit", "-m", "base with symlink pdd.json"]);
+    git(&wt1, &["push", "-u", "origin", "main"]);
+    fs::write(wt1.join("src.txt"), "v2\n").unwrap();
+    git(&wt1, &["add", "src.txt"]);
+    git(&wt1, &["commit", "-m", "change"]);
+    let head1 = git(&wt1, &["rev-parse", "HEAD"]);
+
+    let cfg = make_config("observe", "");
+    let env = BTreeMap::new();
+    let receipt_unreadable = run_verify_gate(&RunVerifyGateOptions {
+        worktree_path: &wt1,
+        base_ref: Some("main"),
+        expected_head_sha: &head1,
+        config: &cfg,
+        pdd_bin: None,
+        review_before_exec_approved: false,
+        run_pdd_test: Some(false),
+        run_pdd_prove: Some(false),
+        timeout_ms: Some(15_000),
+        env: &env,
+        now_override_ms: None,
+        base_worktree_path: None,
+    });
+    assert!(
+        !receipt_unreadable.passed,
+        "unreadable base pdd.json must fail closed: {:?}",
+        receipt_unreadable.checks
+    );
+    let vc_chk = receipt_unreadable
+        .checks
+        .iter()
+        .find(|c| c.name == "verify-config")
+        .expect("verify-config failure check must be present");
+    assert!(!vc_chk.passed);
+    assert!(
+        vc_chk.summary.contains("verify config unreadable"),
+        "expected unreadable fallback summary, got: {}",
+        vc_chk.summary
+    );
+
+    // 2. Trusted origin/main:pdd.json with verify.paths automatically runs `pdd prove --base origin/main --focused`
+    //    when run_pdd_prove is None (default from tick.rs), and suppresses redundant detect_repo_test_command!
+    let tmp2 = TempDir::new().unwrap();
+    let origin2 = tmp2.path().join("origin.git");
+    let wt2 = tmp2.path().join("wt");
+    let log_file = tmp2.path().join("pdd-calls.log");
+    let fake_pdd = tmp2.path().join("fake-pdd.sh");
+    fs::create_dir_all(&origin2).unwrap();
+    fs::create_dir_all(&wt2).unwrap();
+    fs::write(
+        &fake_pdd,
+        format!(
+            "#!/usr/bin/env sh\necho \"$*\" >> '{}'\nexit 0\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    git(&origin2, &["init", "--bare", "-b", "main"]);
+    git(&wt2, &["init", "-b", "main"]);
+    git(
+        &wt2,
+        &["remote", "add", "origin", origin2.to_str().unwrap()],
+    );
+    fs::write(
+        wt2.join("pdd.json"),
+        r#"{"verify":{"test":"true","paths":[{"id":"src-unit","when":["src/**"],"run":"true"}]}}"#,
+    )
+    .unwrap();
+    // Package.json with failing test script proves detect_repo_test_command is suppressed when auto-prove runs.
+    fs::write(
+        wt2.join("package.json"),
+        r#"{"name":"demo","scripts":{"test":"exit 99"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(wt2.join("src")).unwrap();
+    fs::write(wt2.join("src/app.js"), "export const x = 1;\n").unwrap();
+    git(&wt2, &["add", "."]);
+    git(&wt2, &["commit", "-m", "base with trusted verify"]);
+    git(&wt2, &["push", "-u", "origin", "main"]);
+    fs::write(wt2.join("src/app.js"), "export const x = 2;\n").unwrap();
+    git(&wt2, &["add", "src/app.js"]);
+    git(&wt2, &["commit", "-m", "edit src"]);
+    let head2 = git(&wt2, &["rev-parse", "HEAD"]);
+
+    let receipt_prove = run_verify_gate(&RunVerifyGateOptions {
+        worktree_path: &wt2,
+        base_ref: Some("main"),
+        expected_head_sha: &head2,
+        config: &cfg,
+        pdd_bin: Some(&fake_pdd),
+        review_before_exec_approved: false,
+        run_pdd_test: Some(false),
+        run_pdd_prove: None,
+        timeout_ms: Some(15_000),
+        env: &env,
+        now_override_ms: None,
+        base_worktree_path: None,
+    });
+    assert!(
+        receipt_prove.passed,
+        "auto pdd prove with suppressed redundant npm test must pass: {:?}",
+        receipt_prove.checks
+    );
+    assert!(
+        receipt_prove.checks.iter().any(|c| c.name == "pdd-prove"),
+        "expected pdd-prove check in {:?}",
+        receipt_prove.checks
+    );
+    assert!(
+        !receipt_prove.checks.iter().any(|c| c.name == "repo-tests"),
+        "redundant detect_repo_test_command must be suppressed when auto pdd-prove runs: {:?}",
+        receipt_prove.checks
+    );
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        logged.contains("prove --base origin/main --focused"),
+        "expected fake pdd to receive `prove --base origin/main --focused`, got:\n{logged}"
+    );
 }

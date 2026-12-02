@@ -52,7 +52,7 @@ pub struct AutopilotCommandInput<'a> {
 }
 
 pub type StageRunnerFn<'a> =
-    dyn Fn(&str, &str, &Path, &str, bool, &Value) -> Result<StageRunResult, String> + 'a;
+    dyn Fn(&str, &str, &Path, &str, bool, &Value) -> Result<StageRunResult, String> + Sync + 'a;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

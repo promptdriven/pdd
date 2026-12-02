@@ -805,6 +805,17 @@ pub fn load_verify_config(root: &Path, git_ref: Option<&str>) -> VerifyConfig {
         if !git_exec(&real_root, &["cat-file", "-e", &commit_spec]).ok() {
             return VerifyConfig::empty(Some(src), VerifyLoadStatus::Unreadable);
         }
+        let ls = git_exec(&real_root, &["ls-tree", gref, "--", "pdd.json"]);
+        if ls.ok() {
+            let entry = ls.stdout_utf8();
+            let trimmed = entry.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("100644 ")
+                && !trimmed.starts_with("100755 ")
+            {
+                return VerifyConfig::empty(Some(src), VerifyLoadStatus::Unreadable);
+            }
+        }
         let show = git_exec(&real_root, &["show", &src]);
         if show.ok() {
             (show.stdout_utf8(), src)
