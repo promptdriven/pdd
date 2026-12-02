@@ -434,6 +434,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
             ]
         }),
     };
+    let ext_cache = tempdir().expect("ext cache");
     let req = AdaptiveAiLintRequest {
         real_root: root,
         package_root: None,
@@ -445,6 +446,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
         model: Some("gpt-5.4"),
         verify_min: 2,
         use_cache: true,
+        cache_dir: Some(ext_cache.path()),
         workspace_policy: None,
         secrets: &[],
     };
@@ -465,4 +467,8 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     assert!(run2.cache_hit);
     assert_eq!(runner.pass1_calls, 1, "second run must hit cache");
     assert_eq!(runner.verifier_calls, 1, "second run must hit cache");
+    assert!(
+        !root.join(".pdd").exists(),
+        "ai lint cache must never write inside repo .pdd/"
+    );
 }

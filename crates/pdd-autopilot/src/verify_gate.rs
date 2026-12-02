@@ -7,6 +7,10 @@ use crate::redaction::{redact_outbound, register_env_secrets, FAIL_CLOSED_REDACT
 use crate::runner::build_child_env;
 use crate::workflow::{is_valid_branch_ref, WorkflowConfig};
 use chrono::DateTime;
+use pdd_core::verify_paths::{
+    detect_host_capabilities, evaluate_perf_budget, extract_perf_metric, load_verify_config,
+    match_external_checks, match_perf_checks, VerifyLoadStatus,
+};
 use pdd_infra::glob_regex::compile_glob_matcher;
 use pdd_infra::test_paths::is_test_scenario_json_path;
 use regex::Regex;
@@ -508,6 +512,7 @@ pub struct RunVerifyGateOptions<'a> {
     pub timeout_ms: Option<u64>,
     pub env: &'a BTreeMap<String, String>,
     pub now_override_ms: Option<i64>,
+    pub base_worktree_path: Option<&'a Path>,
 }
 
 fn run_step(
@@ -982,6 +987,319 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
         }
     }
 
+    if let Some(ref bsha) = base_sha {
+        let base_vc = load_verify_config(opts.worktree_path, Some(bsha.as_str()));
+        if matches!(base_vc.load_status(), VerifyLoadStatus::Invalid) {
+            checks.push(VerifyCheckEntry {
+                name: "verify-config".to_string(),
+                command: "loadVerifyConfig".to_string(),
+                exit_code: Some(1),
+                duration_ms: 0,
+                passed: false,
+                summary: redact_outbound(&base_vc.errors().join("; "), &[]),
+            });
+        } else {
+            let ext_matches = match_external_checks(&base_vc, &changed_files);
+            let perf_matches = match_perf_checks(&base_vc, &changed_files);
+            if !ext_matches.is_empty() || !perf_matches.is_empty() {
+                let mut all_needs: Vec<String> = Vec::new();
+                for r in &ext_matches {
+                    all_needs.extend(r.needs().iter().cloned());
+                }
+                for r in &perf_matches {
+                    all_needs.extend(r.needs().iter().cloned());
+                }
+                let env_map: std::collections::HashMap<String, String> = opts
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let caps = detect_host_capabilities(&all_needs, Some(&env_map));
+                for r in &ext_matches {
+                    let missing = caps.missing_for(r.needs());
+                    if !missing.is_empty() {
+                        checks.push(VerifyCheckEntry {
+                            name: format!("external:{}", r.id()),
+                            command: redact_outbound(r.run(), &[]),
+                            exit_code: Some(1),
+                            duration_ms: 0,
+                            passed: false,
+                            summary: redact_outbound(
+                                &format!("missing host capability: {}", missing.join(", ")),
+                                &[],
+                            ),
+                        });
+                        continue;
+                    }
+                    match parse_safe_command(r.run()) {
+                        Ok(cmd) => {
+                            let mut step_env = child_env.clone();
+                            step_env.extend(cmd.env_overrides);
+                            let step_to = r.timeout_ms().map_or(timeout_ms, |t| timeout_ms.min(t));
+                            let (chk, _) = run_step(
+                                &format!("external:{}", r.id()),
+                                &cmd.bin,
+                                &cmd.args,
+                                opts.worktree_path,
+                                &step_env,
+                                step_to,
+                            );
+                            checks.push(chk);
+                        }
+                        Err(reason) => {
+                            checks.push(VerifyCheckEntry {
+                                name: format!("external:{}", r.id()),
+                                command: redact_outbound(r.run(), &[]),
+                                exit_code: Some(1),
+                                duration_ms: 0,
+                                passed: false,
+                                summary: redact_outbound(&reason, &[]),
+                            });
+                        }
+                    }
+                }
+
+                let mut runnable_perf = Vec::new();
+                for r in &perf_matches {
+                    let missing = caps.missing_for(r.needs());
+                    if !missing.is_empty() {
+                        checks.push(VerifyCheckEntry {
+                            name: format!("perf:{}", r.id()),
+                            command: redact_outbound(r.run(), &[]),
+                            exit_code: Some(1),
+                            duration_ms: 0,
+                            passed: false,
+                            summary: redact_outbound(
+                                &format!("missing host capability: {}", missing.join(", ")),
+                                &[],
+                            ),
+                        });
+                        continue;
+                    }
+                    match parse_safe_command(r.run()) {
+                        Ok(cmd) => runnable_perf.push((r, cmd)),
+                        Err(reason) => {
+                            checks.push(VerifyCheckEntry {
+                                name: format!("perf:{}", r.id()),
+                                command: redact_outbound(r.run(), &[]),
+                                exit_code: Some(1),
+                                duration_ms: 0,
+                                passed: false,
+                                summary: redact_outbound(&reason, &[]),
+                            });
+                        }
+                    }
+                }
+
+                if !runnable_perf.is_empty() {
+                    let mut base_wt: Option<std::path::PathBuf> = None;
+                    let mut tmp_parent: Option<std::path::PathBuf> = None;
+                    let mut linked_nm: Option<std::path::PathBuf> = None;
+                    let mut base_err: Option<String> = None;
+
+                    if let Some(explicit_base) = opts.base_worktree_path {
+                        let meta = fs::symlink_metadata(explicit_base).ok();
+                        if meta
+                            .as_ref()
+                            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                        {
+                            base_wt = Some(explicit_base.to_path_buf());
+                        } else {
+                            base_err = Some("invalid baseWorktreePath".to_string());
+                        }
+                    } else {
+                        let uniq = uuid::Uuid::new_v4();
+                        let candidate =
+                            std::env::temp_dir().join(format!("pdd-verify-perf-{uniq}"));
+                        match fs::create_dir_all(&candidate) {
+                            Ok(()) => {
+                                let wt_dst = candidate.join("base");
+                                let (add_chk, _) = run_step(
+                                    "git-perf-base-add",
+                                    "git",
+                                    &[
+                                        "worktree".to_string(),
+                                        "add".to_string(),
+                                        "--detach".to_string(),
+                                        wt_dst.to_string_lossy().into_owned(),
+                                        bsha.clone(),
+                                    ],
+                                    opts.worktree_path,
+                                    &git_env,
+                                    timeout_ms,
+                                );
+                                if add_chk.passed {
+                                    tmp_parent = Some(candidate);
+                                    let nm_src = opts.worktree_path.join("node_modules");
+                                    let nm_dst = wt_dst.join("node_modules");
+                                    let nm_ok = fs::symlink_metadata(&nm_src)
+                                        .ok()
+                                        .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                                    if nm_ok
+                                        && !nm_dst.exists()
+                                        && !changed_files.iter().any(|f| is_nm_touched_path(f))
+                                        && symlink_dir_best_effort(&nm_src, &nm_dst)
+                                    {
+                                        linked_nm = Some(nm_dst);
+                                    }
+                                    base_wt = Some(wt_dst);
+                                } else {
+                                    let _ = fs::remove_dir_all(&candidate);
+                                    let _ = run_step(
+                                        "git-perf-base-prune",
+                                        "git",
+                                        &["worktree".to_string(), "prune".to_string()],
+                                        opts.worktree_path,
+                                        &git_env,
+                                        timeout_ms,
+                                    );
+                                    base_err = Some(format!(
+                                        "unable to create base worktree: {}",
+                                        add_chk.summary
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                base_err = Some(format!("unable to create temp dir: {e}"));
+                            }
+                        }
+                    }
+
+                    for (r, cmd) in &runnable_perf {
+                        let Some(ref bdir) = base_wt else {
+                            checks.push(VerifyCheckEntry {
+                                name: format!("perf:{}", r.id()),
+                                command: redact_outbound(r.run(), &[]),
+                                exit_code: Some(1),
+                                duration_ms: 0,
+                                passed: false,
+                                summary: redact_outbound(
+                                    base_err.as_deref().unwrap_or("base worktree unavailable"),
+                                    &[],
+                                ),
+                            });
+                            continue;
+                        };
+                        let mut p_env = child_env.clone();
+                        p_env.extend(cmd.env_overrides.clone());
+                        let p_timeout = r.timeout_ms().map_or(timeout_ms, |t| timeout_ms.min(t));
+                        let mut base_vals = Vec::with_capacity(r.samples());
+                        let mut head_vals = Vec::with_capacity(r.samples());
+                        let mut total_dur: u64 = 0;
+                        let mut sample_fail: Option<(String, Option<i32>)> = None;
+                        for i in 0..r.samples() {
+                            if sample_fail.is_some() {
+                                break;
+                            }
+                            for (side, dir, dest) in [
+                                ("base", bdir.as_path(), &mut base_vals),
+                                ("head", opts.worktree_path, &mut head_vals),
+                            ] {
+                                let (s_chk, s_out) = run_step(
+                                    &format!("perf:{}:{side}", r.id()),
+                                    &cmd.bin,
+                                    &cmd.args,
+                                    dir,
+                                    &p_env,
+                                    p_timeout,
+                                );
+                                total_dur = total_dur.saturating_add(s_chk.duration_ms);
+                                if !s_chk.passed {
+                                    sample_fail = Some((
+                                        format!("{side} sample {}: {}", i + 1, s_chk.summary),
+                                        s_chk.exit_code,
+                                    ));
+                                    break;
+                                }
+                                let metric = extract_perf_metric(
+                                    r.metric(),
+                                    Some(s_chk.duration_ms as f64),
+                                    &s_out,
+                                );
+                                if !metric.ok() {
+                                    sample_fail = Some((
+                                        format!("{side} sample {}: {}", i + 1, metric.reason()),
+                                        Some(1),
+                                    ));
+                                    break;
+                                }
+                                if let Some(val) = metric.value() {
+                                    dest.push(val);
+                                }
+                            }
+                        }
+                        if let Some((msg, code)) = sample_fail {
+                            checks.push(VerifyCheckEntry {
+                                name: format!("perf:{}", r.id()),
+                                command: redact_outbound(r.run(), &[]),
+                                exit_code: code,
+                                duration_ms: total_dur,
+                                passed: false,
+                                summary: redact_outbound(&msg, &[]),
+                            });
+                            continue;
+                        }
+                        let ev = evaluate_perf_budget(
+                            &base_vals,
+                            &head_vals,
+                            r.max_regression_pct(),
+                            r.max_absolute_ms(),
+                            r.min_delta_ms(),
+                            r.metric(),
+                        );
+                        checks.push(VerifyCheckEntry {
+                            name: format!("perf:{}", r.id()),
+                            command: redact_outbound(r.run(), &[]),
+                            exit_code: Some(if ev.passed() { 0 } else { 1 }),
+                            duration_ms: total_dur,
+                            passed: ev.passed(),
+                            summary: redact_outbound(ev.summary(), &[]),
+                        });
+                    }
+
+                    if let Some(ref nm) = linked_nm {
+                        if fs::symlink_metadata(nm)
+                            .ok()
+                            .is_some_and(|m| m.file_type().is_symlink())
+                        {
+                            let _ = fs::remove_file(nm).or_else(|_| fs::remove_dir(nm));
+                        }
+                    }
+                    if let Some(ref tp) = tmp_parent {
+                        let mut rm_ok = false;
+                        if let Some(ref bdir) = base_wt {
+                            let (rm_chk, _) = run_step(
+                                "git-perf-base-rm",
+                                "git",
+                                &[
+                                    "worktree".to_string(),
+                                    "remove".to_string(),
+                                    "--force".to_string(),
+                                    bdir.to_string_lossy().into_owned(),
+                                ],
+                                opts.worktree_path,
+                                &git_env,
+                                timeout_ms,
+                            );
+                            rm_ok = rm_chk.passed;
+                        }
+                        let _ = fs::remove_dir_all(tp);
+                        if !rm_ok {
+                            let _ = run_step(
+                                "git-perf-base-prune",
+                                "git",
+                                &["worktree".to_string(), "prune".to_string()],
+                                opts.worktree_path,
+                                &git_env,
+                                timeout_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let (mut post_chk, post_out) = run_step(
         "git-head-post",
         "git",
@@ -1053,4 +1371,36 @@ pub fn verify_receipt_matches_head(
         return Err("invalid-checked-at");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn symlink_dir_best_effort(src: &Path, dst: &Path) -> bool {
+    std::os::unix::fs::symlink(src, dst).is_ok()
+}
+
+#[cfg(windows)]
+fn symlink_dir_best_effort(src: &Path, dst: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(src, dst).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn symlink_dir_best_effort(_src: &Path, _dst: &Path) -> bool {
+    false
+}
+
+fn is_nm_touched_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.split('/').any(|seg| {
+        matches!(
+            seg,
+            "package.json"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lock"
+                | "bun.lockb"
+                | "node_modules"
+        )
+    })
 }

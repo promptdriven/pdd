@@ -139,6 +139,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
         run_pdd_prove: Some(false),
         timeout_ms: Some(15_000),
         env: &env,
+        base_worktree_path: None,
         now_override_ms: Some(1_700_000_000_000),
     });
     assert!(r_ok.passed, "verify failed: {:?}", r_ok.checks);
@@ -157,6 +158,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
         run_pdd_prove: Some(false),
         timeout_ms: Some(15_000),
         env: &env,
+        base_worktree_path: None,
         now_override_ms: Some(1_700_000_000_000),
     });
     assert!(!r_sha.passed);
@@ -174,6 +176,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
         run_pdd_prove: Some(false),
         timeout_ms: Some(15_000),
         env: &env,
+        base_worktree_path: None,
         now_override_ms: Some(1_700_000_000_000),
     });
     assert!(!r_dirty.passed);
@@ -195,6 +198,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
         run_pdd_prove: Some(false),
         timeout_ms: Some(15_000),
         env: &env,
+        base_worktree_path: None,
         now_override_ms: Some(1_700_000_000_000),
     });
     assert!(!r_hold.passed);
@@ -211,6 +215,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
         run_pdd_prove: Some(false),
         timeout_ms: Some(15_000),
         env: &env,
+        base_worktree_path: None,
         now_override_ms: Some(1_700_000_000_000),
     });
     assert!(r_approved.passed);

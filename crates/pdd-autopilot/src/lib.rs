@@ -8,6 +8,7 @@ pub mod cli;
 pub mod cli_helpers;
 pub mod ledger;
 pub mod merge_gate;
+pub mod parallel;
 pub mod providers;
 pub mod redaction;
 pub mod runner;

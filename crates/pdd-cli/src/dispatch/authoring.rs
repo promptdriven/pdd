@@ -17,9 +17,12 @@ use pdd_infra::redact::{cause_text, redact_secrets};
 use pdd_infra::subprocess::run_command_with_stdin;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::ai_lint::{
-    build_ai_lint_target, run_adaptive_ai_lint, AdaptiveAiLintRequest, AiLintModelRunner,
+    build_adaptive_lint_prompt, build_ai_lint_target, collect_linked_manifest,
+    compute_ai_lint_cache_key, load_checklist_docs, pass1_json_schema, read_ai_lint_cache,
+    resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_review_checklists,
+    AdaptiveAiLintRequest, AiLintModelRunner,
 };
-use pdd_lint::runner::{run_local_lint, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint, run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -454,6 +457,57 @@ impl AiLintModelRunner for CliAiLintRunner<'_> {
     }
 }
 
+fn command_on_path(bin: &str, env: &std::collections::BTreeMap<String, String>) -> bool {
+    let Some(path_val) = env.get("PATH").filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    for dir in std::env::split_paths(path_val) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in [".exe", ".cmd", ".bat"] {
+                if dir.join(format!("{bin}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_auto_ai_provider(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let in_claude = env.get("CLAUDECODE").is_some_and(|v| !v.trim().is_empty())
+        || env.iter().any(|(k, v)| {
+            k.to_ascii_uppercase().starts_with("CLAUDE_CODE_") && !v.trim().is_empty()
+        });
+    if in_claude && command_on_path("claude", env) {
+        return Some("claude");
+    }
+    let in_codex = env
+        .get("CODEX_THREAD_ID")
+        .is_some_and(|v| !v.trim().is_empty())
+        || env.iter().any(|(k, v)| {
+            k.to_ascii_uppercase().starts_with("CODEX_SANDBOX") && !v.trim().is_empty()
+        });
+    if in_codex && command_on_path("codex", env) {
+        return Some("codex");
+    }
+    let in_gemini = env.iter().any(|(k, v)| {
+        k.to_ascii_uppercase().starts_with("GEMINI_CLI_SESSION") && !v.trim().is_empty()
+    });
+    if in_gemini && command_on_path("gemini", env) {
+        return Some("gemini");
+    }
+    ["codex", "claude", "gemini"]
+        .into_iter()
+        .find(|cand| command_on_path(cand, env))
+}
+
 fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let provider_raw = opt_str(&plan.options, "--provider")
         .or_else(|| opt_str(&plan.options, "--agent"))
@@ -466,12 +520,13 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         })
         .unwrap_or("auto");
     let provider_lower = provider_raw.trim().to_ascii_lowercase();
-    let provider = match provider_lower.as_str() {
-        "auto" => "codex",
-        "pdd-codex" => "codex",
-        "pdd-claude" => "claude",
+    let as_json = has_flag(&plan.options, "--json");
+    let resolved_provider: Option<&'static str> = match provider_lower.as_str() {
+        "auto" => resolve_auto_ai_provider(opts.env),
+        "pdd-codex" => command_on_path("codex", opts.env).then_some("codex"),
+        "pdd-claude" => command_on_path("claude", opts.env).then_some("claude"),
         other => match normalize_readonly_provider(other) {
-            Ok(p) => p,
+            Ok(p) => command_on_path(p, opts.env).then_some(p),
             Err(_) => {
                 write_stderr_safe(&format!(
                     "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, codex, claude, gemini, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json.\n"
@@ -480,11 +535,42 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             }
         },
     };
+
+    // Always run offline Tier-0 structural lint first (errors exit 1; invalid args exit 2).
+    let diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
+        OptionValue::Text(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let base_ref = opt_str(&plan.options, "--base");
+    let mut off_out = String::new();
+    let mut off_err = String::new();
+    let offline_rc = run_local_lint_buffered(
+        &LocalLintRequest {
+            cwd: opts.cwd,
+            words: &plan.operands,
+            json: as_json,
+            diff: diff_opt,
+            base_ref,
+            run_commands: false,
+            trust_working_tree: false,
+            include_svg: true,
+            include_upstream: false,
+        },
+        &mut off_out,
+        &mut off_err,
+    );
+    if offline_rc != 0 {
+        if !off_out.is_empty() {
+            let _ = write_stdout_epipe_safe(&off_out);
+        }
+        if !off_err.is_empty() {
+            write_stderr_safe(&off_err);
+        }
+        return offline_rc;
+    }
+
+    let emit_pack = has_flag(&plan.options, "--ai-emit-pack");
     let model = opt_str(&plan.options, "--model");
-    let timeout_min = opt_str(&plan.options, "--timeout")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(10);
-    let as_json = has_flag(&plan.options, "--json");
     let real_root = fs::canonicalize(opts.cwd).unwrap_or_else(|_| opts.cwd.to_path_buf());
     let allowed_files = discover_project(&real_root, false)
         .map(|proj| proj.visible().to_vec())
@@ -512,6 +598,96 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         "adaptive"
     };
     let secrets = known_secret_values(opts.env, &[]);
+    let cache_dir = resolve_ai_lint_cache_dir(opts.env);
+
+    if emit_pack {
+        let (manifest, graph_facts) = collect_linked_manifest(&real_root, &allowed_files, &targets);
+        let selected = select_review_checklists(mode, &targets, &manifest, &graph_facts, &[]);
+        let checklist_docs = load_checklist_docs(selected.checklists(), opts.package_root);
+        let prov_label = resolved_provider.unwrap_or(provider_lower.as_str());
+        let cache_key = compute_ai_lint_cache_key(
+            &real_root,
+            mode,
+            prov_label,
+            model,
+            1,
+            None,
+            &checklist_docs,
+            &targets,
+            &manifest,
+            &graph_facts,
+        );
+        let cached = cache_dir
+            .as_deref()
+            .and_then(|d| read_ai_lint_cache(d, &cache_key));
+        let prompt = build_adaptive_lint_prompt(
+            &targets,
+            &checklist_docs,
+            &manifest,
+            &graph_facts,
+            &secrets,
+        );
+        let pack = serde_json::json!({
+            "schema_version": "pdd.ai-lint-pack.v1",
+            "mode": mode,
+            "provider": prov_label,
+            "model": model,
+            "verify_min": 1,
+            "cache_key": cache_key,
+            "cache_hit": cached.is_some(),
+            "repo_root": real_root.to_string_lossy(),
+            "targets": targets.iter().map(|t| serde_json::json!({
+                "path": t.path,
+                "kind": t.kind,
+                "lines": t.lines,
+                "is_new": t.is_new,
+                "native_only": t.native_only,
+            })).collect::<Vec<_>>(),
+            "checklists": selected.checklists(),
+            "checklist_reasons": selected.reasons(),
+            "manifest": manifest,
+            "graph_facts": graph_facts,
+            "tier0_errors": [],
+            "prompt": prompt,
+            "json_schema": pass1_json_schema(),
+        });
+        if let Ok(encoded) = serde_json::to_string_pretty(&pack) {
+            let _ = write_stdout_epipe_safe(&format!(
+                "{encoded}
+"
+            ));
+        }
+        return 0;
+    }
+
+    let Some(provider) = resolved_provider else {
+        if as_json {
+            let payload = serde_json::json!({
+                "schema_version": "pdd.ai-lint.v2",
+                "ok": true,
+                "exit_code": 0,
+                "ai_status": "unavailable",
+                "provider": provider_lower,
+                "findings": [],
+                "note": "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0).",
+            });
+            if let Ok(encoded) = serde_json::to_string_pretty(&payload) {
+                let _ = write_stdout_epipe_safe(&format!("{encoded}\n"));
+            }
+        } else {
+            if !off_out.is_empty() {
+                let _ = write_stdout_epipe_safe(&off_out);
+            }
+            write_stderr_safe(
+                "Note: No supported AI CLI provider (codex, claude, gemini) found on PATH; skipping advisory AI lint.\n",
+            );
+        }
+        return 0;
+    };
+
+    let timeout_min = opt_str(&plan.options, "--timeout")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(10);
     let mut runner = CliAiLintRunner {
         provider,
         model,
@@ -529,7 +705,8 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             provider,
             model,
             verify_min: 1,
-            use_cache: true,
+            use_cache: cache_dir.is_some(),
+            cache_dir: cache_dir.as_deref(),
             workspace_policy: None,
             secrets: &secrets,
         },
@@ -540,7 +717,7 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             let _ = write_stdout_epipe_safe(&format!("{encoded}\n"));
         }
     } else if let Some(ref err) = res.error {
-        write_stderr_safe(&format!("AI lint error: {err}\n"));
+        write_stderr_safe(&format!("Note: AI lint unavailable/incomplete: {err}\n"));
     } else if res.findings.is_empty() {
         let _ = write_stdout_epipe_safe(&format!(
             "AI lint OK ({}, {} checklist(s), 0 findings).\n",
@@ -555,7 +732,8 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             ));
         }
     }
-    res.exit_code
+    // Advisory: exits 0 on AI warnings or unavailable provider (offline errors already returned 1).
+    0
 }
 
 pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

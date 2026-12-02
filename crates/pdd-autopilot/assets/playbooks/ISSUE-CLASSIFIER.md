@@ -21,11 +21,19 @@ Inspect `recent_commits`, `open_issues_summary`, and implicated files read-only:
   - Route to **`needs-person`** ONLY when the general structural fix requires a breaking public contract change or multi-PR redesign (offer Option `A:` general structural fix vs Option `B:` targeted fix, with `Recommended: <letter>`).
   - When already specified cleanly as `ready` (or routed to `needs-beef`), note the repeat/structural pattern concisely in `summary`.
 
+## Universal PR-Ability Test (No Hardcoded Issue-Type Lists)
+Do not rely on hardcoded category lists. Route every issue with one universal test first:
+> **Can a pull request changing files in this repository complete this issue?**
+- **No** -> classify as `out-of-scope` (quiet local skip, zero GitHub comment) when no file change in this repository can complete the task (for example external ops/cloud work, hosted-only actions, meetings, admin, or missing external access), or `cross-repo` when the code clearly belongs to a different repository.
+- **Yes, once clear** -> classify as `needs-beef` for vague/thin repo engineering work, or `needs-person` strictly for repo-scoped work blocked on a human product, design, or policy decision.
+- **Yes, ready now** -> classify as `ready` (or `already-fixed` / `duplicate` if already resolved or tracked).
+
 ## Classes
 Pick exactly one `class`:
 - `ready`: Clear problem, clear expected behavior, verifiable locally, no open blocker, and no unspecified repeat-pattern redesign needed. Ready for `SOLVE.md`.
-- `needs-beef`: Valid engineering issue, but missing exact file locations, repro steps, crisp acceptance criteria, or a general structural fix plan for a repeat/brittle pattern. Route to `ISSUE-BEEFER.md`.
-- `needs-person`: Requires a product choice, breaking/multi-PR structural redesign decision, security/policy decision, missing external credentials, or human clarification before work starts. Must set `question` to one concise plain string containing the question, 2–3 labeled options (`A: ...`, `B: ...`, optional `C: ...`), and a `Recommended: <letter>` line.
+- `needs-beef`: Valid engineering issue in this repository, but missing exact file locations, repro steps, crisp acceptance criteria, or a general structural fix plan for a repeat/brittle pattern. Route to `ISSUE-BEEFER.md`.
+- `needs-person`: Repo-scoped PR task that requires a human product choice, breaking/multi-PR structural redesign decision, security/policy decision, or human clarification before work starts. Must set `question` to one concise plain string containing the question, 2–3 labeled options (`A: ...`, `B: ...`, optional `C: ...`), and a `Recommended: <letter>` line.
+- `out-of-scope`: Cannot be completed by a pull request changing files in this repository (quiet local skip with zero GitHub comment). Set `touched_files: []`, `question: null`, `duplicate_of: null`, and a concise 1-line `summary` explaining why no PR in this repository can complete it.
 - `duplicate`: Clearly duplicates another open issue. Must set `duplicate_of` to the canonical open issue integer.
 - `already-fixed`: Already solved on the current base branch. Must verify directly in base-branch files and cite exact `file:line` in `summary`.
 - `cross-repo`: Belongs in a different repository, not this one. Verify the referenced component, package, or language does not live in this repository and set `touched_files: []`.

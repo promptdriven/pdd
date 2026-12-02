@@ -673,7 +673,7 @@ pub fn compute_ai_lint_cache_key(
     cl_hashes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let payload = json!({
-        "cache_schema": "pdd.ai-lint-cache.v1",
+        "cache_schema": "pdd.ai-lint-cache.v2",
         "mode": mode,
         "provider": provider,
         "model": model.unwrap_or(""),
@@ -687,7 +687,37 @@ pub fn compute_ai_lint_cache_key(
     sha256_hex(payload.to_string().as_bytes())
 }
 
-fn safe_cache_path(real_root: &Path, cache_key: &str) -> Option<PathBuf> {
+pub fn resolve_ai_lint_cache_dir(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if let Some(d) = env
+        .get("PDD_CACHE_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(d).join("lint"));
+    }
+    if let Some(d) = env
+        .get("XDG_CACHE_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(d).join("pdd").join("lint"));
+    }
+    if let Some(d) = env
+        .get("PDD_STATE_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(d).join("cache").join("lint"));
+    }
+    if let Some(home) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(home).join(".cache").join("pdd").join("lint"));
+    }
+    None
+}
+
+fn safe_cache_path(cache_dir: &Path, cache_key: &str) -> Option<PathBuf> {
     if cache_key.len() != 64
         || !cache_key
             .bytes()
@@ -695,16 +725,12 @@ fn safe_cache_path(real_root: &Path, cache_key: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let mut cur = real_root.to_path_buf();
-    for part in [".pdd", "cache", "lint"] {
-        cur.push(part);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return None;
-            }
+    if let Ok(meta) = fs::symlink_metadata(cache_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
         }
     }
-    let file_path = cur.join(format!("{cache_key}.json"));
+    let file_path = cache_dir.join(format!("{cache_key}.json"));
     if let Ok(meta) = fs::symlink_metadata(&file_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return None;
@@ -713,11 +739,11 @@ fn safe_cache_path(real_root: &Path, cache_key: &str) -> Option<PathBuf> {
     Some(file_path)
 }
 
-pub fn read_ai_lint_cache(real_root: &Path, cache_key: &str) -> Option<Value> {
-    let path = safe_cache_path(real_root, cache_key)?;
+pub fn read_ai_lint_cache(cache_dir: &Path, cache_key: &str) -> Option<Value> {
+    let path = safe_cache_path(cache_dir, cache_key)?;
     let raw = fs::read_to_string(path).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
-    if parsed.get("cache_schema").and_then(Value::as_str) == Some("pdd.ai-lint-cache.v1")
+    if parsed.get("cache_schema").and_then(Value::as_str) == Some("pdd.ai-lint-cache.v2")
         && parsed.get("cache_key").and_then(Value::as_str) == Some(cache_key)
     {
         Some(parsed)
@@ -726,8 +752,8 @@ pub fn read_ai_lint_cache(real_root: &Path, cache_key: &str) -> Option<Value> {
     }
 }
 
-pub fn write_ai_lint_cache(real_root: &Path, cache_key: &str, record: &Value) -> bool {
-    let Some(path) = safe_cache_path(real_root, cache_key) else {
+pub fn write_ai_lint_cache(cache_dir: &Path, cache_key: &str, record: &Value) -> bool {
+    let Some(path) = safe_cache_path(cache_dir, cache_key) else {
         return false;
     };
     let encoded = serde_json::to_string_pretty(record).unwrap_or_default();

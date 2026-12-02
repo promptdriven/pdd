@@ -20,6 +20,9 @@ use crate::cli_helpers::{
 use crate::ledger::{
     append_ledger_entry, read_ledger, read_runner_state, save_runner_state, validate_cluster_plan,
 };
+use crate::parallel::{
+    compute_status_capacity, extract_explicit_cli_resources, resolve_limits_for_repo,
+};
 use crate::redaction::{autopilot_state_root, redact_outbound, register_env_secrets};
 use crate::tick::cmd_tick;
 use crate::workflow::{
@@ -559,12 +562,21 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                         .and_then(|r| r.get("running"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let capacity = compute_status_capacity(
+                        input.cwd,
+                        &state_root,
+                        &repo_key,
+                        &wf.config,
+                        runner.as_ref(),
+                        input.env,
+                    );
                     Ok(make_reply(
                         0,
                         &format!(
-                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, ledger={}.",
+                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, capacity={}, ledger={}.",
                             if running { "running" } else { "stopped" },
                             if breaker.active { "active" } else { "inactive" },
+                            capacity.summary,
                             recent_ledger.len()
                         ),
                         json!({
@@ -578,6 +590,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                             "effectiveMode": effective_mode,
                             "breaker": breaker,
                             "runner": runner,
+                            "capacity": capacity,
                             "recentLedger": recent_ledger,
                         }),
                         as_json,
@@ -646,12 +659,33 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
             ) {
                 Err((code, msg, key)) => Err((code, msg, key)),
                 Ok((_breaker, effective_mode)) => {
+                    let limits = match resolve_limits_for_repo(
+                        input.cwd,
+                        Some(&wf.config.base),
+                        &wf.config,
+                        input.flags,
+                        None,
+                        true,
+                        input.env,
+                    ) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            return make_reply(
+                                e.0,
+                                &e.1,
+                                json!({ "ok": false, "subcommand": "start", "error": e.2, "message": e.1 }),
+                                as_json,
+                            )
+                        }
+                    };
                     let runner_data = json!({
                         "v": 1,
                         "running": true,
                         "repo": repo.full_name,
                         "mode": effective_mode,
                         "provider": provider_name,
+                        "resources": limits,
+                        "resourceOverrides": extract_explicit_cli_resources(input.flags),
                         "updatedAt": iso_from_ms(input.now_override_ms.unwrap_or_else(now_ms)),
                     });
                     let state_file = save_runner_state(
@@ -669,6 +703,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                             entry.insert("event".to_string(), json!("start"));
                             entry.insert("mode".to_string(), json!(effective_mode));
                             entry.insert("provider".to_string(), json!(provider_name));
+                            entry.insert("resources".to_string(), json!(limits));
                             entry.insert("once".to_string(), json!(once));
                             let _ = append_ledger_entry(
                                 Some(&state_root),
@@ -695,6 +730,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                                 "subcommand": "start",
                                                 "repo": repo.full_name,
                                                 "mode": effective_mode,
+                                                "resources": limits,
                                                 "stateFile": sf.to_string_lossy(),
                                                 "tick": tr.json,
                                             }),
@@ -706,8 +742,10 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                 Ok(make_reply(
                                     0,
                                     &format!(
-                                        "Autopilot started for {} (mode={effective_mode}, provider={provider_name}).",
-                                        repo.full_name
+                                        "Autopilot started for {} (mode={effective_mode}, provider={provider_name}, profile={}, maxParallel={}).",
+                                        repo.full_name,
+                                        limits.profile,
+                                        limits.max_parallel
                                     ),
                                     json!({
                                         "ok": true,
@@ -715,6 +753,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                         "repo": repo.full_name,
                                         "mode": effective_mode,
                                         "provider": provider_name,
+                                        "resources": limits,
                                         "stateFile": sf.to_string_lossy(),
                                     }),
                                     as_json,

@@ -694,6 +694,7 @@ dependencies = [
  "hex",
  "libc",
  "pdd-accounts",
+ "pdd-core",
  "pdd-infra",
  "regex",
  "serde",

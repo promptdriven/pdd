@@ -19,6 +19,7 @@ const CHOICES_7: &[&str] = &["prompt-pr", "code"];
 const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
 const CHOICES_9: &[&str] = &["observe", "auto"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
+const CHOICES_11: &[&str] = &["laptop", "vm", "custom"];
 
 pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
     RouteSpec {
@@ -521,8 +522,21 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--mode", CHOICES_9), OptionSpec::text("--provider"), OptionSpec::flag("--once"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot start [--mode observe|auto] [--provider NAME] [--once] [--json]", description: "Start Autopilot for this repository using trusted WORKFLOW.md configuration; pass --once to run a single tick immediately." }],
+        options: &[
+            OptionSpec::value("--mode", CHOICES_9),
+            OptionSpec::text("--provider"),
+            OptionSpec::integer("--concurrency", 1, 16),
+            OptionSpec::value("--profile", CHOICES_11),
+            OptionSpec::text("--min-free-ram-gb"),
+            OptionSpec::text("--min-free-disk-gb"),
+            OptionSpec::text("--max-cpu-load"),
+            OptionSpec::flag("--once"),
+            OptionSpec::flag("--json"),
+        ],
+        forms: &[HelpForm {
+            form: "pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]",
+            description: "Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately.",
+        }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -550,7 +564,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot status [--json]", description: "Show Autopilot effective mode, runner state, circuit breaker status, and recent ledger entries for this repository." }],
+        forms: &[HelpForm { form: "pdd autopilot status [--json]", description: "Show Autopilot effective mode, runner state, machine resource capacity, circuit breaker status, and recent ledger entries for this repository." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -563,8 +577,22 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::text("--issue"), OptionSpec::value("--mode", CHOICES_9), OptionSpec::text("--provider"), OptionSpec::flag("--dry-run"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--dry-run] [--json]", description: "Run one bounded Autopilot tick using trusted base playbooks and WORKFLOW.md; defaults to observe mode without merging." }],
+        options: &[
+            OptionSpec::text("--issue"),
+            OptionSpec::value("--mode", CHOICES_9),
+            OptionSpec::text("--provider"),
+            OptionSpec::integer("--concurrency", 1, 16),
+            OptionSpec::value("--profile", CHOICES_11),
+            OptionSpec::text("--min-free-ram-gb"),
+            OptionSpec::text("--min-free-disk-gb"),
+            OptionSpec::text("--max-cpu-load"),
+            OptionSpec::flag("--dry-run"),
+            OptionSpec::flag("--json"),
+        ],
+        forms: &[HelpForm {
+            form: "pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]",
+            description: "Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging.",
+        }],
         hidden_forms: &[],
     },
     RouteSpec {

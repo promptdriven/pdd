@@ -1,5 +1,6 @@
 pub mod checklists;
 pub mod verify;
+pub use verify::resolve_ai_lint_cache_dir;
 
 pub use checklists::{
     builtin_checklist_text, load_checklist_docs, pass1_json_schema, select_review_checklists,
@@ -483,6 +484,7 @@ pub struct AdaptiveAiLintRequest<'a> {
     pub model: Option<&'a str>,
     pub verify_min: usize,
     pub use_cache: bool,
+    pub cache_dir: Option<&'a Path>,
     pub workspace_policy: Option<&'a WorkspacePolicy>,
     pub secrets: &'a [String],
 }
@@ -551,7 +553,10 @@ pub fn run_adaptive_ai_lint(
     );
 
     if req.use_cache {
-        if let Some(cached) = read_ai_lint_cache(req.real_root, &cache_key) {
+        if let Some(cached) = req
+            .cache_dir
+            .and_then(|d| read_ai_lint_cache(d, &cache_key))
+        {
             if let Ok(mut res) =
                 serde_json::from_value::<AdaptiveAiLintResult>(cached["result"].clone())
             {
@@ -656,12 +661,14 @@ pub fn run_adaptive_ai_lint(
     };
 
     if req.use_cache {
-        let record = json!({
-            "cache_schema": "pdd.ai-lint-cache.v1",
-            "cache_key": cache_key,
-            "result": result,
-        });
-        let _ = write_ai_lint_cache(req.real_root, &cache_key, &record);
+        if let Some(cdir) = req.cache_dir {
+            let record = json!({
+                "cache_schema": "pdd.ai-lint-cache.v2",
+                "cache_key": cache_key,
+                "result": result,
+            });
+            let _ = write_ai_lint_cache(cdir, &cache_key, &record);
+        }
     }
 
     result

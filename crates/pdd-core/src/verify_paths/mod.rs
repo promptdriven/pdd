@@ -20,7 +20,10 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const MAX_VERIFY_PATHS: usize = 100;
+const MAX_VERIFY_HOOKS: usize = 25;
 const PROOF_TIERS: &[&str] = &["simulated", "real-host", "adversarial"];
+const EXTERNAL_KINDS: &[&str] = &["cli", "web", "playwright", "command"];
+const FORBIDDEN_METRIC_SEGS: &[&str] = &["__proto__", "constructor", "prototype"];
 
 #[derive(Debug, Clone)]
 pub struct VerifyPathRecipe {
@@ -84,6 +87,13 @@ impl MatchedVerifyPath {
     }
 }
 
+mod hooks;
+pub use hooks::{
+    evaluate_perf_budget, extract_perf_metric, match_external_checks, match_perf_checks,
+    PerfBudgetResult, PerfMetricResult, VerifyExternalCheck, VerifyPerfCheck,
+};
+use hooks::{parse_optional_hook_needs, parse_optional_hook_timeout, parse_optional_hook_when};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyLoadStatus {
     Ok,
@@ -101,6 +111,8 @@ pub struct VerifyConfig {
     formal_command: Option<String>,
     mutation_command: Option<String>,
     paths: Vec<VerifyPathRecipe>,
+    external: Vec<VerifyExternalCheck>,
+    perf: Vec<VerifyPerfCheck>,
     errors: Vec<String>,
     load_status: VerifyLoadStatus,
 }
@@ -115,6 +127,8 @@ impl VerifyConfig {
             formal_command: None,
             mutation_command: None,
             paths: Vec::new(),
+            external: Vec::new(),
+            perf: Vec::new(),
             errors: Vec::new(),
             load_status,
         }
@@ -146,6 +160,14 @@ impl VerifyConfig {
 
     pub fn paths(&self) -> &[VerifyPathRecipe] {
         &self.paths
+    }
+
+    pub fn external(&self) -> &[VerifyExternalCheck] {
+        &self.external
+    }
+
+    pub fn perf(&self) -> &[VerifyPerfCheck] {
+        &self.perf
     }
 
     pub fn errors(&self) -> &[String] {
@@ -333,6 +355,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
                 formal_command,
                 mutation_command,
                 paths,
+                external: Vec::new(),
+                perf: Vec::new(),
                 errors,
                 load_status: VerifyLoadStatus::Invalid,
             };
@@ -495,11 +519,258 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         }
     }
 
+    let mut external = Vec::new();
+    let mut perf = Vec::new();
+
+    if let Some(raw_ext) = section.get("external") {
+        if let Some(arr) = raw_ext.as_array() {
+            if arr.len() > MAX_VERIFY_HOOKS {
+                errors.push(format!("{source_path}: \"verify.external\" exceeds the maximum of {MAX_VERIFY_HOOKS} entries."));
+            } else {
+                let mut seen = HashSet::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(obj) = item.as_object() else {
+                        errors.push(format!(
+                            "{source_path}: verify.external[{i}] must be an object."
+                        ));
+                        continue;
+                    };
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !id_re.is_match(id) {
+                        errors.push(format!(
+                            "{source_path}: verify.external[{i}].id must be a valid identifier."
+                        ));
+                        continue;
+                    }
+                    if !seen.insert(id.to_string()) {
+                        errors.push(format!(
+                            "{source_path}: duplicate verify.external id \"{id}\"."
+                        ));
+                        continue;
+                    }
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(id)
+                        .to_string();
+                    let run = obj
+                        .get("run")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if run.is_empty() {
+                        errors.push(format!("{source_path}: verify.external[\"{id}\"].run must be a nonblank command string."));
+                        continue;
+                    }
+                    let Some((when, matchers)) =
+                        parse_optional_hook_when(obj, source_path, "external", id, &mut errors)
+                    else {
+                        continue;
+                    };
+                    let Some(needs) = parse_optional_hook_needs(
+                        obj,
+                        source_path,
+                        "external",
+                        id,
+                        id_re,
+                        &mut errors,
+                    ) else {
+                        continue;
+                    };
+                    let Some(timeout_ms) =
+                        parse_optional_hook_timeout(obj, source_path, "external", id, &mut errors)
+                    else {
+                        continue;
+                    };
+                    let kind = if let Some(kv) = obj.get("kind") {
+                        let k = kv
+                            .as_str()
+                            .map(|v| v.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !EXTERNAL_KINDS.contains(&k.as_str()) {
+                            errors.push(format!("{source_path}: verify.external[\"{id}\"].kind must be one of \"cli\", \"web\", \"playwright\", or \"command\"."));
+                            continue;
+                        }
+                        k
+                    } else {
+                        "command".to_string()
+                    };
+                    external.push(VerifyExternalCheck {
+                        id: id.to_string(),
+                        name,
+                        kind,
+                        when,
+                        matchers,
+                        run: run.to_string(),
+                        needs,
+                        timeout_ms,
+                    });
+                }
+            }
+        } else {
+            errors.push(format!(
+                "{source_path}: \"verify.external\" must be an array."
+            ));
+        }
+    }
+
+    if let Some(raw_perf) = section.get("perf") {
+        static PERF_METRIC_RE: OnceLock<Regex> = OnceLock::new();
+        let metric_re = PERF_METRIC_RE.get_or_init(|| {
+            Regex::new(r"^(?:duration_ms|json:[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)$")
+                .expect("metric re")
+        });
+        if let Some(arr) = raw_perf.as_array() {
+            if arr.len() > MAX_VERIFY_HOOKS {
+                errors.push(format!("{source_path}: \"verify.perf\" exceeds the maximum of {MAX_VERIFY_HOOKS} entries."));
+            } else {
+                let mut seen = HashSet::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(obj) = item.as_object() else {
+                        errors.push(format!(
+                            "{source_path}: verify.perf[{i}] must be an object."
+                        ));
+                        continue;
+                    };
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !id_re.is_match(id) {
+                        errors.push(format!(
+                            "{source_path}: verify.perf[{i}].id must be a valid identifier."
+                        ));
+                        continue;
+                    }
+                    if !seen.insert(id.to_string()) {
+                        errors.push(format!("{source_path}: duplicate verify.perf id \"{id}\"."));
+                        continue;
+                    }
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(id)
+                        .to_string();
+                    let run = obj
+                        .get("run")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if run.is_empty() {
+                        errors.push(format!("{source_path}: verify.perf[\"{id}\"].run must be a nonblank command string."));
+                        continue;
+                    }
+                    let Some((when, matchers)) =
+                        parse_optional_hook_when(obj, source_path, "perf", id, &mut errors)
+                    else {
+                        continue;
+                    };
+                    let Some(needs) =
+                        parse_optional_hook_needs(obj, source_path, "perf", id, id_re, &mut errors)
+                    else {
+                        continue;
+                    };
+                    let Some(timeout_ms) =
+                        parse_optional_hook_timeout(obj, source_path, "perf", id, &mut errors)
+                    else {
+                        continue;
+                    };
+                    let metric = match obj.get("metric") {
+                        None => "duration_ms".to_string(),
+                        Some(v) => {
+                            let Some(ms) = v.as_str().map(str::trim) else {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].metric must be \"duration_ms\" or \"json:<field>\"."));
+                                continue;
+                            };
+                            if !metric_re.is_match(ms)
+                                || ms
+                                    .split([':', '.'])
+                                    .any(|seg| FORBIDDEN_METRIC_SEGS.contains(&seg))
+                            {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].metric must be \"duration_ms\" or \"json:<field>\"."));
+                                continue;
+                            }
+                            ms.to_string()
+                        }
+                    };
+                    let max_regression_pct = match obj.get("max_regression_pct") {
+                        None => 20.0,
+                        Some(v) => match v.as_f64() {
+                            Some(n) if n.is_finite() && (0.0..=500.0).contains(&n) => n,
+                            _ => {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].max_regression_pct must be a number in 0..500."));
+                                continue;
+                            }
+                        },
+                    };
+                    let max_absolute_ms = match obj.get("max_absolute_ms") {
+                        None => None,
+                        Some(v) => match v.as_f64() {
+                            Some(n) if n.is_finite() && n > 0.0 => Some(n),
+                            _ => {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].max_absolute_ms must be a positive number."));
+                                continue;
+                            }
+                        },
+                    };
+                    let default_min_delta = if metric == "duration_ms" { 50.0 } else { 0.0 };
+                    let min_delta_ms = match obj.get("min_delta_ms") {
+                        None => default_min_delta,
+                        Some(v) => match v.as_f64() {
+                            Some(n) if n.is_finite() && n >= 0.0 => n,
+                            _ => {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].min_delta_ms must be a non-negative number."));
+                                continue;
+                            }
+                        },
+                    };
+                    let samples = match obj.get("samples") {
+                        None => 1usize,
+                        Some(v) => match v.as_i64() {
+                            Some(n) if (1..=10).contains(&n) && !v.is_f64() => n as usize,
+                            _ => {
+                                errors.push(format!("{source_path}: verify.perf[\"{id}\"].samples must be an integer in 1..10."));
+                                continue;
+                            }
+                        },
+                    };
+                    perf.push(VerifyPerfCheck {
+                        id: id.to_string(),
+                        name,
+                        when,
+                        matchers,
+                        run: run.to_string(),
+                        needs,
+                        timeout_ms,
+                        metric,
+                        max_regression_pct,
+                        max_absolute_ms,
+                        min_delta_ms,
+                        samples,
+                    });
+                }
+            }
+        } else {
+            errors.push(format!("{source_path}: \"verify.perf\" must be an array."));
+        }
+    }
+
     let configured = test.is_some()
         || report.is_some()
         || formal_command.is_some()
         || mutation_command.is_some()
         || !paths.is_empty()
+        || !external.is_empty()
+        || !perf.is_empty()
         || !errors.is_empty();
     let load_status = if !errors.is_empty() {
         VerifyLoadStatus::Invalid
@@ -517,6 +788,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         formal_command,
         mutation_command,
         paths,
+        external,
+        perf,
         errors,
         load_status,
     }

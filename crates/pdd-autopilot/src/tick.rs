@@ -17,6 +17,7 @@ use crate::ledger::{append_ledger_entry, read_ledger, should_skip_handled_issue}
 use crate::merge_gate::{
     execute_merge_gate, BreakItReceipt, ExecuteMergeGateInput, GateReceipts, ReviewReceipt,
 };
+use crate::parallel::{resolve_limits_for_repo, select_tick_candidates};
 use crate::providers::select_reviewer_provider;
 use crate::runner::{create_issue_worktree, remove_issue_worktree};
 use crate::verify_gate::{is_sha40, run_verify_gate, RunVerifyGateOptions, UNTRUSTED_SCRIPT_GLOBS};
@@ -33,7 +34,9 @@ const CLASSIFIER_CLASSES: &[&str] = &[
     "duplicate",
     "already-fixed",
     "cross-repo",
+    "out-of-scope",
 ];
+const OPEN_PR_CLOSES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { pullRequests(states: OPEN, first: 100) { nodes { number closingIssuesReferences(first: 20) { nodes { number repository { nameWithOwner } } } } } } }";
 const CLASSIFIER_MODES: &[&str] = &["bug", "feature", "small-change"];
 
 const PR_THREADS_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved comments(first:100){pageInfo{hasNextPage} nodes{author{login} body}}}}}}}";
@@ -638,6 +641,15 @@ fn cmd_tick_locked(
         );
     };
 
+    let _limits = resolve_limits_for_repo(
+        input.cwd,
+        Some(&cfg.base),
+        cfg,
+        input.flags,
+        None,
+        false,
+        input.env,
+    )?;
     let recent_ledger =
         read_ledger(Some(state_root), &repo.full_name, 30, input.env).unwrap_or_default();
     let bundles: Vec<Value> = recent_ledger
@@ -679,13 +691,31 @@ fn cmd_tick_locked(
             .as_array()
             .map(|a| a.iter().filter(|v| is_open_issue(v)).cloned().collect())
             .unwrap_or_default();
-        let lbl_lo = cfg.label.to_ascii_lowercase();
-        let mut cands: Vec<Value> = opens
-            .iter()
-            .filter(|v| !has_label(v, "pdd:working"))
-            .cloned()
-            .collect();
-        cands.sort_by_key(|v| !has_label(v, &lbl_lo));
+        let open_pulls = gh
+            .rest(
+                "GET",
+                &format!(
+                    "repos/{}/{}/pulls?state=open&per_page=100",
+                    repo.owner, repo.repo
+                ),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.as_array().cloned());
+        let gql_pulls = gh
+            .graphql(
+                OPEN_PR_CLOSES_QUERY,
+                &json!({ "owner": repo.owner, "repo": repo.repo }),
+            )
+            .ok();
+        let cands = select_tick_candidates(
+            &opens,
+            open_pulls.as_deref(),
+            gql_pulls.as_ref(),
+            &repo.full_name,
+            cfg,
+            &recent_ledger,
+        );
         (opens, cands)
     };
 
@@ -928,6 +958,45 @@ fn cmd_tick_locked(
                 .unwrap_or("")
                 .to_string();
         }
+    }
+
+    if cls == "out-of-scope" {
+        let had_label = has_label(&chosen_issue, &cfg.label.to_ascii_lowercase());
+        let issue_updated_at = chosen_issue
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reason = cls_json
+            .and_then(|j| j.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("out-of-scope")
+            .to_string();
+        if !dry_run {
+            let mut m = Map::new();
+            m.insert("event".to_string(), json!("tick"));
+            m.insert("issue".to_string(), json!(issue_num));
+            m.insert("status".to_string(), json!("out-of-scope"));
+            m.insert("issueUpdatedAt".to_string(), json!(issue_updated_at));
+            m.insert("hadLabel".to_string(), json!(had_label));
+            m.insert("mode".to_string(), json!(effective_mode));
+            m.insert("reason".to_string(), json!(reason));
+            log_entry(m);
+        }
+        return Ok(make_reply(
+            0,
+            &format!("Skipped #{issue_num} quietly: out-of-scope (0 GitHub mutations)."),
+            json!({
+                "ok": true,
+                "subcommand": "tick",
+                "dryRun": dry_run,
+                "mode": effective_mode,
+                "status": "out-of-scope",
+                "issue": issue_num,
+                "reason": reason,
+            }),
+            as_json,
+        ));
     }
 
     if dry_run {
@@ -1204,6 +1273,7 @@ fn cmd_tick_locked(
             timeout_ms: None,
             env: input.env,
             now_override_ms: input.now_override_ms,
+            base_worktree_path: None,
         });
         if verify.review_before_exec_required {
             early_reply = Some(make_reply(
