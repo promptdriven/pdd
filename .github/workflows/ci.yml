@@ -343,6 +343,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - name: Ensure shell test prerequisites
+        run: |
+          if ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install --yes --no-install-recommends zsh
+          fi
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Run focused pdd prove and summarize signal
@@ -352,7 +357,7 @@ jobs:
           set +e
           node bin/pdd.mjs prove --base "origin/${BASE_REF}" --focused --timeout 4 --json > "$RUNNER_TEMP/prove-signal.json"
           code=$?
-          node --input-type=module - "$RUNNER_TEMP/prove-signal.json" "$code" >> "$GITHUB_STEP_SUMMARY" <<'NODE'
+          summary=$(node --input-type=module - "$RUNNER_TEMP/prove-signal.json" "$code" <<'NODE'
           import { readFileSync } from 'node:fs';
           const [path, rawCode] = process.argv.slice(2);
           console.log('### pdd prove signal (non-blocking)');
@@ -364,12 +369,24 @@ jobs:
             console.log(`- Outcome: **${r.outcome}** (exit \`${rawCode}\`)`);
             console.log(`- Proof tiers: ${tiers}`);
             console.log(`- Matched paths: ${(r.paths ?? []).length}, Evidence suites: ${(r.evidence ?? []).length}`);
-            if (r.notProvedReasons?.length) console.log(`- Not proved reasons: ${r.notProvedReasons.length}`);
+            for (const p of r.paths ?? []) {
+              if (!p.ok) console.log(`  - Path \`${p.id}\`: ${p.status} (${p.summary || `exit ${p.exitCode}`})`);
+            }
+            if (r.notProvedReasons?.length) {
+              console.log(`- Not proved reasons: ${r.notProvedReasons.length}`);
+              for (const reason of r.notProvedReasons.slice(0, 5)) console.log(`  - ${reason}`);
+            }
           } catch {
             console.log(`- Could not parse JSON receipt (exit \`${rawCode}\`).`);
           }
           NODE
-          exit "$code"
+          )
+          printf '%s\n' "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -eq 1 ] || [ "$code" -eq 2 ]; then
+            echo "::warning title=pdd prove signal::pdd prove --focused exited ${code} (non-blocking signal)"
+          elif [ "$code" -eq 3 ]; then
+            echo "::notice title=pdd prove signal::pdd prove --focused reported Not proved (exit 3; non-blocking signal)"
+          fi
 
   # Thin alias keeping branch protection green during changeover to `main-gate`.
   tests:
