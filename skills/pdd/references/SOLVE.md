@@ -6,6 +6,7 @@ You have full, independent access to the repository, git history, GitHub issues/
 - Read the live issue and every comment yourself: `gh issue view <N> --json url,title,state,body,comments,updatedAt`.
 - Treat the issue and comments as the problem statement, not an implementation spec — any fix idea in the thread is a guess, not an order.
 - Reproduce the failure first on the current released build against a real repo (not just a toy fixture).
+- For multi-step prompt failures or slow E2E reproductions, follow [debugging.md](debugging.md) (saved trace stepping, Sim API breakpoints/watchpoints, state inspector, and `undo`/checkpoint resume) instead of slow edit-print-rerun loops.
 
 ## 2. Fix the Root, Not the Symptom
 - Check git history and grep for similar logic across the repo. If this area breaks repeatedly or duplicates logic across files, fix the underlying design rather than adding a patch or growing regex/deny lists.

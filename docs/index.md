@@ -28,6 +28,7 @@ Your agent reads these files. They are the full rules.
 - [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings and previews.
 - [UI design craft](../skills/pdd/references/design-craft.md): layout, type, colors and realistic sample data.
 - [Verification](../skills/pdd/references/verification.md): real-path tests and `pdd prove`.
+- [Debugging](../skills/pdd/references/debugging.md): CLI trace stepping, breakpoints, watchpoints, state inspector, and rollback.
 - [Formal verification](../skills/pdd/references/formal.md): checks for modules with strict rules.
 
 ## Advanced reference
