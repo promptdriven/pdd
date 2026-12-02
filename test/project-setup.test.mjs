@@ -1,13 +1,17 @@
 import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { detectProjectStack, initProject, PDD_BLOCK } from '../src/project-setup.mjs';
 import { classifyInstallKind, detectGlobalInstallPrefix, runCliUpgrade } from '../src/setup/cli-upgrade.mjs';
 import { inspectStatus, runStatus } from '../src/core/status.mjs';
+import { runtimePreflightSlice } from '../src/runtime-seam.mjs';
+
+const BIN_PDD = resolve(fileURLToPath(new URL('../bin/pdd.mjs', import.meta.url)));
 
 const temp = (t, prefix = 'pdd-s1c1-') => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -232,11 +236,122 @@ test('C1 status inspects repo offline: counts files, ownership, PDD block, Featu
   );
   assert.equal(epipeCode, 0);
 
-  // Outside Git returns exit 2.
+  // Outside Git returns exit 2 with Fix guidance.
   const outside = temp(t, 'pdd-status-nogit-');
   let nogitErr = '';
   assert.equal(await runStatus({ cwd: outside }, { stdout: { write() {} }, stderr: { write(s) { nogitErr += s; } } }), 2);
-  assert.match(nogitErr, /Git repository/);
+  assert.equal(nogitErr, 'pdd status needs a Git repository.\nFix: run it inside your project, or run `git init`.\n');
+});
+
+test('S1/C1 status hides Verify paths when unset, prints calm Repo init, and lists --files (<=20 flat, >20 grouped, --all, zero preflight, EPIPE)', async t => {
+  const repo = temp(t, 'pdd-status-files-');
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  mkdirSync(join(repo, 'prompts/cli'), { recursive: true });
+  mkdirSync(join(repo, 'user_stories'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  writeFileSync(join(repo, 'prompts/app.prompt.md'), '# App\n');
+  writeFileSync(join(repo, 'user_stories/demo.md'), '# Demo\n\n## Acceptance criteria\n1. Works.\n');
+  writeFileSync(join(repo, 'tests/demo.json'), JSON.stringify({ schema_version: 'prompt-runtime.program-scenario.v1', steps: [] }));
+
+  // Calm Repo init and hidden Verify paths when pdd.json has no verify config.
+  let overviewOut = '', overviewErr = '';
+  assert.equal(
+    await runStatus({ cwd: repo }, { stdout: { write(s) { overviewOut += s; } }, stderr: { write(s) { overviewErr += s; } } }),
+    0,
+    overviewErr,
+  );
+  assert.match(overviewOut, /Repo init: optional \(run pdd init to add the 4-line PDD block\)/);
+  assert.doesNotMatch(overviewOut, /Feature Map/);
+  assert.doesNotMatch(overviewOut, /Verify paths/);
+
+  // <= 20 items: --files lists every path flat AND never calls preflight().
+  const realSlice = runtimePreflightSlice();
+  let flatOut = '', flatErr = '';
+  const flatCode = await runStatus(
+    { cwd: repo, files: true },
+    {
+      stdout: { write(s) { flatOut += s; } },
+      stderr: { write(s) { flatErr += s; } },
+      preflightSlice: {
+        findTests: realSlice.findTests,
+        preflight() { throw new Error('preflight() must never be called by pdd status --files'); },
+      },
+    },
+  );
+  assert.equal(flatCode, 0, flatErr);
+  assert.match(flatOut, /Prompts \(1\):\n  prompts\/app\.prompt\.md\n/);
+  assert.match(flatOut, /Stories \(1\):\n  user_stories\/demo\.md\n/);
+  assert.match(flatOut, /Tests \(1\):\n  tests\/demo\.json\n/);
+  assert.doesNotMatch(flatOut, /Orphans/);
+
+  // > 20 items: --files groups by folder with counts + 1-line note; --all expands all paths.
+  for (let i = 0; i < 25; i++) {
+    writeFileSync(join(repo, `prompts/cli/cmd-${String(i).padStart(2, '0')}.prompt.md`), `# Cmd ${i}\n`);
+  }
+  let groupedOut = '', groupedErr = '';
+  assert.equal(
+    await runStatus({ cwd: repo, files: true }, { stdout: { write(s) { groupedOut += s; } }, stderr: { write(s) { groupedErr += s; } } }),
+    0,
+    groupedErr,
+  );
+  assert.match(groupedOut, /Prompts \(26\):/);
+  assert.match(groupedOut, /  prompts\/ \(1\)/);
+  assert.match(groupedOut, /  prompts\/cli\/ \(25\)/);
+  assert.match(groupedOut, /\(run pdd status --files --all or --json for all 26 paths\)/);
+  assert.doesNotMatch(groupedOut, /cmd-00\.prompt\.md/);
+
+  let allOut = '', allErr = '';
+  assert.equal(
+    await runStatus({ cwd: repo, files: true, all: true }, { stdout: { write(s) { allOut += s; } }, stderr: { write(s) { allErr += s; } } }),
+    0,
+    allErr,
+  );
+  assert.match(allOut, /  prompts\/cli\/cmd-00\.prompt\.md/);
+  assert.match(allOut, /  prompts\/cli\/cmd-24\.prompt\.md/);
+  assert.doesNotMatch(allOut, /for all 26 paths/);
+
+  // Flag conflict guards return exit 2.
+  for (const badOpts of [
+    { cwd: repo, files: true, changed: true },
+    { cwd: repo, files: true, from: 'HEAD~1' },
+    { cwd: repo, files: true, branch: true },
+    { cwd: repo, files: true, check: true },
+    { cwd: repo, files: true, paths: ['prompts/app.prompt.md'] },
+    { cwd: repo, all: true },
+  ]) {
+    let err = '';
+    const code = await runStatus(badOpts, { stdout: { write() {} }, stderr: { write(s) { err += s; } } });
+    assert.equal(code, 2, JSON.stringify(badOpts));
+    assert.ok(err.trim().length > 0, JSON.stringify(badOpts));
+  }
+
+  // Real subprocess pipe (`pdd status --files --all | head -1` and `pdd status --changed | head -1`) exits 0 cleanly on EPIPE.
+  for (let i = 25; i < 65; i++) {
+    writeFileSync(join(repo, `prompts/cli/cmd-${String(i).padStart(2, '0')}.prompt.md`), `# Cmd ${i}\n`);
+  }
+  const runHeadOnePipe = args => new Promise((resolveDone, rejectDone) => {
+    const child = spawn(process.execPath, [BIN_PDD, ...args], {
+      cwd: repo,
+      env: { ...process.env, PDD_NO_UPDATE_CHECK: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '', firstLine = '', closed = false;
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.stdout.on('data', chunk => {
+      if (closed) return;
+      firstLine += chunk.toString('utf8');
+      if (firstLine.includes('\n')) { closed = true; child.stdout.destroy(); }
+    });
+    child.on('error', rejectDone);
+    child.on('close', (code, signal) => resolveDone({ code, signal, stderr, firstLine: firstLine.split('\n')[0] }));
+  });
+  for (const args of [['status', '--files', '--all'], ['status', '--changed']]) {
+    const res = await runHeadOnePipe(args);
+    assert.equal(res.signal, null, `${args.join(' ')} terminated by signal ${res.signal}`);
+    assert.equal(res.code, 0, `${args.join(' ')} exited ${res.code}; stderr: ${res.stderr}`);
+    assert.equal(res.stderr, '', `${args.join(' ')} unexpected stderr: ${res.stderr}`);
+    assert.ok(res.firstLine.length > 0, `${args.join(' ')} produced first line`);
+  }
 });
 
 test('S1/C1 in-repo symlink CLAUDE.md -> AGENTS.md updates AGENTS.md cleanly and status sees has_pdd_block: true', async t => {

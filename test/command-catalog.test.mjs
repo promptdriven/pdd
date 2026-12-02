@@ -16,10 +16,12 @@ test('3444 check route exposes --max-total-calls and --no-restart-replacement in
     form === 'pdd test [PATH|STORY...] [--max-total-calls N] [--no-restart-replacement] [--max-calls N] [--timeout MIN] [--json]',
   );
   assert.ok(formEntry, 'manifest must advertise the invocation call-budget and restart-replacement form');
-  const help = renderHelp(['test']);
+  const help = renderHelp(['test'], undefined, { all: true });
   assert.match(help, /--max-total-calls N/);
   assert.match(help, /--no-restart-replacement/);
   assert.match(help, /1\.\.999999/);
+  const concise = renderHelp(['test']);
+  assert.match(concise, /pdd test --help --all/);
   assert.deepEqual(
     parseArgv(['test', '--journeys', 'checkout', '--max-total-calls', '40', '--no-restart-replacement']),
     {

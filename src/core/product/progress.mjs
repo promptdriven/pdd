@@ -25,6 +25,10 @@ const LINE_PATTERN = new RegExp(`${PROMPT_TESTS_WORDS}((?:\\s*\\([^)]*\\))*):\\s
 const RESULT_PART = /^(?:(?:waiting|sent|passed|failed|refused|partial|not run)(?: \([^()]+\))?|\d+ (?:waiting|sent|passed|failed|refused|partial|not run)(?: \([^()]+\))?|\d+ tests could not run|\d+ criteria not checked|(?:✓|✗|no verdict|running|busy|unknown|UNKNOWN|queued|refused|not run)(?: (?:\d+ of \d+ criteri(?:a|on)|passed))?|\d+ of \d+ criteri(?:a|on)|passed|criteria details not reported|\d+\/\d+ checks|(?:\d+ AI calls?(?: \(\d+ for reruns\))?|\d+ for reruns)(?: \+ \d+ unknown)?|\d+ (?:refused|not run|unknown|queued|running|ahead|not yet settled|Stor(?:y|ies) skipped)|\d+ AI calls? so far|step \d+(?: of \d+)?(?: \([^)]*\))?)$/;
 
 export const comparisonBases = Symbol('comparisonBases');
+export const MISSING_PRODUCT_MAP_MESSAGE = [
+  'This repository has no multi-part product plan (product/map.md).',
+  'Single-app repositories do not need pdd product. Use pdd status instead.',
+].join('\n');
 
 export function readSafeInRoot(rootDir, relPath, maxBytes = MAX_PRODUCT_FILE_BYTES) {
   const realRoot = realpathSync(rootDir);
@@ -220,6 +224,9 @@ export async function documents({ cwd }, p) {
   try { map = await readDoc('product/map.md'); }
   catch (error) {
     if (error?.code === 'ELOOP') invalid('product/map.md: cannot read the product map (symlinks are not allowed).');
+    if (error?.code === 'ENOENT') {
+      throw Object.assign(Error(MISSING_PRODUCT_MAP_MESSAGE), { code: 'invalid-product', missingProductMap: true });
+    }
     invalid('product/map.md: cannot read the product map.');
   }
   try { plan = await readDoc('product/plan.md'); }

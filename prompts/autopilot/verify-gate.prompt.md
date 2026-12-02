@@ -55,7 +55,7 @@ against an expected commit SHA.
   and `reviewBeforeExecApproved !== true` (strict boolean), returns a frozen
   fail-closed receipt (`passed: false`, `reviewBeforeExecRequired: true`) with
   zero `pdd` or repository test invocations.
-- **Shell-free verification and post-run drift lock.** Executes `pdd lint
+- **Shell-free verification and post-run drift lock.** On real Git worktrees, checks for shadow binaries via `detectShadowBinaries` from `src/core/gate/prove-guards.mjs` (recording a failed `shadow-binaries` check and refusing repository test execution if any tracked/untracked/on-disk shadow binary is present). Executes `pdd lint
   --diff origin/<base>`, conditional `pdd test` (when `runPddTest === true`, or
   `runPddTest !== false` with changed Stories via `isLintableStoryPath`,
   `stories/*.md`, or candidate runtime scenario JSON classified by shared

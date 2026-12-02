@@ -1,18 +1,17 @@
 // Prompt: prompts/cli/status.prompt.md
-import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { findOwners } from '../file-owner.mjs';
 import { runtimePreflightSlice } from '../runtime-seam.mjs';
 import { gitFiles, resolveRepoRoot } from '../shared/git-context.mjs';
 import { readBoundedUtf8 } from '../shared/safe-read.mjs';
-import { resolveDefaultBaseRef } from './lint/diagnostics.mjs';
+import { evaluateChangedMap, formatChangedMapText } from './changed-map.mjs';
 import { loadVerifyConfig, matchVerifyPaths } from './verify-paths.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
 const START = '<!-- pdd:start -->';
 const END = '<!-- pdd:end -->';
+const FILES_GROUP_THRESHOLD = 20;
+const NON_GIT_MESSAGE = 'pdd status needs a Git repository.\nFix: run it inside your project, or run `git init`.';
 
 const canonicalPath = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 1000 && !isAbsolute(value)
   && !/[\\\x00-\x1f\x7f]/.test(value) && !value.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git');
@@ -29,6 +28,7 @@ function hasBalancedPddBlock(text) {
 
 function readInstructionBlockState(root) {
   const realRoot = (() => { try { return realpathSync(root); } catch { return resolve(root); } })();
+  let fallback = null;
   for (const name of ['CLAUDE.md', 'AGENTS.md']) {
     const full = join(root, name);
     let st;
@@ -38,97 +38,113 @@ function readInstructionBlockState(root) {
       try {
         const resolved = realpathSync(full);
         const rel = relative(realRoot, resolved);
-        if (!rel || rel.startsWith('..') || isAbsolute(rel) || !statSync(resolved).isFile()) return { instruction_file: name, has_pdd_block: false };
+        if (!rel || rel.startsWith('..') || isAbsolute(rel) || !statSync(resolved).isFile()) {
+          if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+          continue;
+        }
         target = resolved;
-      } catch { return { instruction_file: name, has_pdd_block: false }; }
+      } catch {
+        if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+        continue;
+      }
     }
     try {
       const content = readBoundedUtf8(target, { maxBytes: 256 * 1024, noFollow: true });
-      return { instruction_file: name, has_pdd_block: hasBalancedPddBlock(content) };
-    } catch { return { instruction_file: name, has_pdd_block: false }; }
-  }
-  return { instruction_file: null, has_pdd_block: false };
-}
-
-async function detectChangedFiles(root, ports = {}) {
-  const found = new Set();
-  const changedMapPath = join(HERE, 'changed-map.mjs');
-  if (existsSync(changedMapPath)) {
-    try {
-      const mod = await import(pathToFileURL(changedMapPath).href);
-      if (typeof mod.analyzeChangedMap === 'function') {
-        const res = mod.analyzeChangedMap({ cwd: root }, ports);
-        if (res?.ok && res.report) {
-          for (const p of (res.report.scope?.files ?? []).filter(canonicalPath)) found.add(p);
-        }
-      }
-    } catch { /* Fall back cleanly to git status/diff when optional changed-map fails. */ }
-  }
-  const status = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (status.status === 0 && status.stdout) {
-    const tokens = status.stdout.split('\0').filter(Boolean);
-    for (let i = 0; i < tokens.length; i++) {
-      const entry = tokens[i];
-      if (entry.length < 4) continue;
-      const code = entry.slice(0, 2);
-      const path = entry.slice(3);
-      if (canonicalPath(path)) found.add(path);
-      if ((code[0] === 'R' || code[0] === 'C') && tokens[i + 1]) i++;
+      if (hasBalancedPddBlock(content)) return { instruction_file: name, has_pdd_block: true };
+      if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
+    } catch {
+      if (!fallback) fallback = { instruction_file: name, has_pdd_block: false };
     }
   }
-  const diff = spawnSync('git', ['diff', '--name-only', '-z', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (diff.status === 0 && diff.stdout) {
-    for (const path of diff.stdout.split('\0').filter(Boolean)) if (canonicalPath(path)) found.add(path);
-  }
-  // Also include committed branch changes since the default branch merge-base when HEAD is ahead of base.
-  const baseRef = resolveDefaultBaseRef(root);
-  if (baseRef) {
-    const mb = spawnSync('git', ['merge-base', 'HEAD', baseRef], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const baseSha = mb.status === 0 ? mb.stdout.trim() : '';
-    const headSha = head.status === 0 ? head.stdout.trim() : '';
-    if (baseSha && headSha && baseSha !== headSha) {
-      const branchDiff = spawnSync('git', ['diff', '--name-only', '-z', `${baseSha}...HEAD`], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      if (branchDiff.status === 0 && branchDiff.stdout) {
-        for (const path of branchDiff.stdout.split('\0').filter(Boolean)) if (canonicalPath(path)) found.add(path);
-      }
-    }
-  }
-  return [...found].sort();
+  return fallback ?? { instruction_file: null, has_pdd_block: false };
 }
 
-export async function inspectStatus({ cwd = process.cwd(), paths = [], changed = false } = {}, ports = {}) {
+function stopError(exitCode, message) {
+  const err = new Error(message);
+  err.exitCode = exitCode;
+  return err;
+}
+
+export async function inspectStatus(
+  { cwd = process.cwd(), paths = [], files = false, changed = false, from, branch = false, all = false, check = false } = {},
+  ports = {},
+) {
+  const changedMode = Boolean(changed || from !== undefined || branch || check);
+  if (files && changedMode) {
+    throw stopError(2, 'Cannot combine --files with --changed, --from, --branch, or --check.');
+  }
+  if (files && paths.length > 0) {
+    throw stopError(2, 'pdd status --files does not accept explicit file paths.');
+  }
+  if (all && !files && !changedMode) {
+    throw stopError(2, 'Use --all with --files or with --changed / --check.');
+  }
+
   const root = await (ports.resolveRepoRoot ?? resolveRepoRoot)(cwd, ports);
   if (!root) {
-    const err = new Error('pdd status works inside a Git repository.');
-    err.exitCode = 2;
-    throw err;
-  }
-  const base = realpathSync(cwd);
-  const explicitPaths = [];
-  for (const typed of paths) {
-    const rel = relative(root, resolve(base, typed)).split(sep).join('/');
-    if (!canonicalPath(rel)) {
-      const err = new Error(`${typed} is not a file path inside this repository.`);
-      err.exitCode = 2;
-      throw err;
-    }
-    explicitPaths.push(rel);
+    throw stopError(2, NON_GIT_MESSAGE);
   }
 
-  const changedFiles = changed ? await detectChangedFiles(root, ports) : [];
-  const targetPaths = [...new Set([...explicitPaths, ...changedFiles])].sort();
+  let changedFiles = [];
+  let changedMapReport = null;
+  let changedExitCode = 0;
+  let targetPaths = [];
+
+  if (changedMode) {
+    const evalResult = evaluateChangedMap({ cwd, files: paths, from, all, branch, check }, ports);
+    if (evalResult.error !== null) {
+      const msg = evalResult.error === 'This command works inside a Git repository.' ? NON_GIT_MESSAGE : evalResult.error;
+      throw stopError(evalResult.exitCode, msg);
+    }
+    changedMapReport = evalResult.report;
+    changedExitCode = evalResult.exitCode;
+    changedFiles = [...(changedMapReport.scope?.files ?? [])];
+    targetPaths = changedFiles;
+  } else if (paths.length > 0) {
+    const base = realpathSync(cwd);
+    const explicitPaths = [];
+    for (const typed of paths) {
+      const rel = relative(root, resolve(base, typed)).split(sep).join('/');
+      if (!canonicalPath(rel)) {
+        throw stopError(2, `${typed} is not a file path inside this repository.`);
+      }
+      explicitPaths.push(rel);
+    }
+    targetPaths = [...new Set(explicitPaths)].sort();
+  }
 
   const { findTests } = ports.preflightSlice ?? runtimePreflightSlice();
   const discovered = findTests({ root, excludeFixtureProjects: true });
   const promptPaths = [...discovered.discoveryVisible].filter(path => path.endsWith('.prompt.md')).sort();
-  const ownership = targetPaths.length
-    ? findOwners({ root, paths: targetPaths }, { ...(ports.files ? { files: ports.files } : { files: () => gitFiles(root) }), ...(ports.read ? { read: ports.read } : {}) }).files
-    : [];
+  const storyPaths = discovered.stories.map(s => s.path).sort();
+  const testPaths = discovered.tests.map(t => t.path).sort();
+  const orphanPaths = discovered.orphans.map(o => o.path).sort();
+
+  let ownership = [];
+  if (changedMode && changedMapReport?.scope?.kind === 'all') {
+    const seen = new Set();
+    for (const mod of changedMapReport.modules) {
+      if (seen.has(mod.path)) continue;
+      seen.add(mod.path);
+      ownership.push({
+        path: mod.path,
+        owner: mod.owners?.[0] ?? mod.owner ?? null,
+        owners: mod.owners ?? (mod.owner ? [mod.owner] : []),
+        source: mod.source ?? null,
+        certain: mod.certain ?? true,
+        note: mod.note ?? '',
+      });
+    }
+  } else if (targetPaths.length) {
+    ownership = findOwners(
+      { root, paths: targetPaths },
+      { ...(ports.files ? { files: ports.files } : { files: () => gitFiles(root) }), ...(ports.read ? { read: ports.read } : {}) },
+    ).files;
+  }
 
   const { instruction_file, has_pdd_block } = readInstructionBlockState(root);
-  const featureMap = loadVerifyConfig(root);
-  const matchedVerify = matchVerifyPaths(featureMap, targetPaths).matched;
+  const verifyConfig = loadVerifyConfig(root);
+  const matchedVerify = matchVerifyPaths(verifyConfig, targetPaths).matched;
 
   return {
     schema_version: 'pdd.status.v1',
@@ -137,34 +153,76 @@ export async function inspectStatus({ cwd = process.cwd(), paths = [], changed =
     has_pdd_block,
     counts: {
       prompts: promptPaths.length,
-      stories: discovered.stories.length,
-      tests: discovered.tests.length,
-      orphans: discovered.orphans.length,
+      stories: storyPaths.length,
+      tests: testPaths.length,
+      orphans: orphanPaths.length,
       warnings: discovered.warnings.length,
-      verify_paths: featureMap.paths.length,
+      verify_paths: verifyConfig.paths.length,
     },
     prompts: promptPaths,
-    stories: discovered.stories.map(s => s.path),
-    tests: discovered.tests.map(t => t.path),
-    orphans: discovered.orphans.map(o => o.path),
+    stories: storyPaths,
+    tests: testPaths,
+    orphans: orphanPaths,
     verify: {
-      test: featureMap.test,
-      paths: featureMap.paths.map(({ id, name, when, needs }) => ({ id, name, when, needs })),
+      test: verifyConfig.test,
+      paths: verifyConfig.paths.map(({ id, name, when, needs }) => ({ id, name, when, needs })),
       matched: matchedVerify.map(p => p.id),
-      ...(featureMap.errors.length ? { errors: featureMap.errors } : {}),
+      ...(verifyConfig.errors.length ? { errors: verifyConfig.errors } : {}),
     },
-    ...(changed ? { changed: changedFiles } : {}),
+    ...(changedMode ? { changed: changedFiles, changed_map: changedMapReport } : {}),
+    ...(check ? {
+      check: {
+        ok: changedMapReport.ok,
+        exit_code: changedExitCode,
+        drifted: changedMapReport.drifted,
+        reminders: changedMapReport.reminders,
+      },
+    } : {}),
     files: ownership.map(({ path, owner, owners, source, certain, note }) => ({ path, owner, owners, source, certain, note })),
   };
 }
 
-function formatStatusText(view) {
+function formatFileSection(label, items, { all = false } = {}) {
+  if (items.length === 0) return [`${label} (0): none`];
+  const lines = [`${label} (${items.length}):`];
+  if (all || items.length <= FILES_GROUP_THRESHOLD) {
+    for (const item of items) lines.push(`  ${item}`);
+    return lines;
+  }
+  const countsByFolder = new Map();
+  for (const item of items) {
+    const dir = posix.dirname(item);
+    const folder = dir === '.' ? './' : `${dir}/`;
+    countsByFolder.set(folder, (countsByFolder.get(folder) ?? 0) + 1);
+  }
+  for (const [folder, count] of [...countsByFolder.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    lines.push(`  ${folder} (${count})`);
+  }
+  lines.push(`  (run pdd status --files --all or --json for all ${items.length} paths)`);
+  return lines;
+}
+
+function formatFilesLines(view, { all = false } = {}) {
+  const lines = [
+    ...formatFileSection('Prompts', view.prompts, { all }),
+    ...formatFileSection('Stories', view.stories, { all }),
+    ...formatFileSection('Tests', view.tests, { all }),
+  ];
+  if (view.orphans.length > 0) {
+    lines.push(...formatFileSection('Orphans', view.orphans, { all }));
+  }
+  return lines;
+}
+
+function formatStatusLines(view, { check = false } = {}) {
   const c = view.counts;
   const lines = [
     `PDD status: ${c.prompts} prompt${c.prompts === 1 ? '' : 's'}, ${c.stories} Stor${c.stories === 1 ? 'y' : 'ies'}, ${c.tests} test${c.tests === 1 ? '' : 's'}${c.orphans ? `, ${c.orphans} orphan${c.orphans === 1 ? '' : 's'}` : ''}`,
-    `Repo init: ${view.has_pdd_block ? `ready (${view.instruction_file})` : 'not initialized (run `pdd init` to add the 4-line PDD block)'}`,
-    `Feature Map: ${c.verify_paths} path${c.verify_paths === 1 ? '' : 's'}${view.verify.test ? ` · test: ${view.verify.test}` : ''}`,
+    `Repo init: ${view.has_pdd_block ? `ready (${view.instruction_file})` : 'optional (run pdd init to add the 4-line PDD block)'}`,
   ];
+  if (view.verify.paths.length > 0 || view.verify.test || view.verify.errors?.length) {
+    lines.push(`Verify paths (pdd.json): ${c.verify_paths} path${c.verify_paths === 1 ? '' : 's'}${view.verify.test ? ` · test: ${view.verify.test}` : ''}`);
+  }
   if (view.verify.errors?.length) {
     for (const err of view.verify.errors) lines.push(`  verify config error: ${err}`);
   }
@@ -173,17 +231,21 @@ function formatStatusText(view) {
     const more = view.verify.paths.length > 4 ? ` +${view.verify.paths.length - 4} more` : '';
     lines.push(`  paths: ${shown}${more}`);
   }
-  if (view.changed) {
-    lines.push(`Changed files (${view.changed.length}):${view.changed.length === 0 ? ' none' : ''}`);
-  }
-  for (const row of view.files) {
-    const label = row.owner ? `${row.owner} (${row.source})` : 'unowned';
-    lines.push(`  ${row.path}: ${label}${row.note ? ` — ${row.note}` : ''}`);
-  }
   if (view.verify.matched.length) {
     lines.push(`Touched verify paths: ${view.verify.matched.join(', ')}`);
   }
-  return `${lines.join('\n')}\n`;
+  if (view.changed_map) {
+    const scopeLabel = view.changed_map.scope?.kind ?? 'working-tree';
+    const heading = check ? `pdd status --changed --check (${scopeLabel})` : `pdd status --changed (${scopeLabel})`;
+    const mapLines = formatChangedMapText(view.changed_map, heading).replace(/\n$/, '').split('\n');
+    lines.push('', ...mapLines);
+  } else {
+    for (const row of view.files) {
+      const label = row.owner ? `${row.owner} (${row.source})` : 'unowned';
+      lines.push(`  ${row.path}: ${label}${row.note ? ` — ${row.note}` : ''}`);
+    }
+  }
+  return lines;
 }
 
 const epipeGuards = new WeakMap();
@@ -193,20 +255,38 @@ function guardEpipe(stream) {
   if (!state) {
     state = { closed: false };
     epipeGuards.set(stream, state);
+    // Keep the EPIPE handler attached through async stream drain so `pdd status --files --all | head -1` exits 0 cleanly.
     stream.on('error', err => { if (err?.code === 'EPIPE') { state.closed = true; return; } throw err; });
   }
   state.closed = false;
   return state;
 }
 
-export async function runStatus({ cwd = process.cwd(), paths = [], changed = false, json = false } = {}, ports = {}) {
+export async function runStatus(
+  { cwd = process.cwd(), paths = [], files = false, changed = false, from, branch = false, all = false, check = false, json = false } = {},
+  ports = {},
+) {
   const stdout = ports.stdout ?? process.stdout, stderr = ports.stderr ?? process.stderr;
   const pipeState = guardEpipe(stdout);
+  const safeWrite = text => {
+    if (pipeState.closed) return false;
+    try {
+      stdout.write(text);
+      return !pipeState.closed;
+    } catch (err) {
+      if (err?.code === 'EPIPE') { pipeState.closed = true; return false; }
+      throw err;
+    }
+  };
   try {
-    const view = await inspectStatus({ cwd, paths, changed }, ports);
-    const out = json ? `${JSON.stringify(view)}\n` : formatStatusText(view);
-    if (!pipeState.closed) { try { stdout.write(out); } catch (err) { if (err?.code !== 'EPIPE') throw err; } }
-    return 0;
+    const view = await inspectStatus({ cwd, paths, files, changed, from, branch, all, check }, ports);
+    if (json) {
+      safeWrite(`${JSON.stringify(view)}\n`);
+    } else {
+      const lines = files ? formatFilesLines(view, { all }) : formatStatusLines(view, { check });
+      for (const l of lines) if (!safeWrite(`${l}\n`)) break;
+    }
+    return view.check?.exit_code ?? 0;
   } catch (error) {
     if (error?.code === 'EPIPE') return 0;
     stderr.write(`${error.message}\n`);

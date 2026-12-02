@@ -5,6 +5,7 @@ import { lstatSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectShadowBinaries, formatShadowBinaryError } from '../core/gate/prove-guards.mjs';
 import { detectRepoTestCommand } from '../core/prove.mjs';
 import { detectHostCapabilities, evaluatePerfBudget, extractPerfMetric, loadVerifyConfig, matchCapabilities, matchExternalChecks, matchPerfChecks } from '../core/verify-paths.mjs';
 import { isCandidateScenarioJsonPath, isPddScenarioJsonFile } from '../shared/test-paths.mjs';
@@ -231,6 +232,14 @@ export async function runVerifyGate(rawOpts = {}) {
     return makeReceipt({ headSha: actualHeadSha, baseSha, checkedAt, passed: false, reviewBeforeExecRequired: true, untrustedScriptEdits: scriptCheck.matchedFiles, checks });
   }
   if (scriptCheck.hasUntrustedScriptEdits) checks.push({ name: 'review-before-exec', command: 'detectBuildScriptEdits', exitCode: 0, durationMs: 0, passed: true, summary: 'review-before-exec approved for script edits' });
+  if (hasRealGit) {
+    const shadowBins = detectShadowBinaries(worktreePath, { touchedFiles: changedFiles, baseSha });
+    if (shadowBins.length > 0) {
+      const shadowSummary = shadowBins.map(hit => formatShadowBinaryError(hit, { rerun: 'pdd prove' }).formatted).join('\n');
+      checks.push({ name: 'shadow-binaries', command: 'detectShadowBinaries', exitCode: 1, durationMs: 0, passed: false, summary: redactOutbound(shadowSummary) });
+      return makeReceipt({ headSha: actualHeadSha, baseSha, checkedAt, passed: false, reviewBeforeExecRequired: false, untrustedScriptEdits: scriptCheck.matchedFiles, checks });
+    }
+  }
   checks.push((await step('pdd-lint', process.execPath, [pddBin, 'lint', '--diff', trustedBaseRef])).check);
   if (opts.runPddTest === true || (opts.runPddTest !== false && hasStoryChanges(changedFiles, hasRealGit ? worktreePath : null))) checks.push((await step('pdd-test', process.execPath, [pddBin, 'test'])).check);
   const baseVerifyCfg = hasRealGit ? loadVerifyConfig(worktreePath, { gitRef: trustedBaseRef }) : null;
