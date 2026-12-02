@@ -19,6 +19,10 @@ pub struct ProcessRow {
 }
 
 impl ProcessRow {
+    fn has_valid_identity(&self) -> bool {
+        self.pid > 0 && !self.start.is_empty()
+    }
+
     pub fn new(
         pid: u32,
         ppid: u32,
@@ -287,7 +291,7 @@ fn read_valid_rows(ports: &mut dyn ProcessLifecyclePorts) -> Option<Vec<ProcessR
     if list.incomplete {
         return None;
     }
-    if list.rows.iter().all(|r| r.pid > 0 && !r.start.is_empty()) {
+    if list.rows.iter().all(ProcessRow::has_valid_identity) {
         Some(list.rows)
     } else {
         None

@@ -407,8 +407,8 @@ impl LocalCommandBridge {
         .ok()
     }
 
-    pub fn resource_setup(&self) -> &Value {
-        &self.resource_setup
+    pub fn attach_resource_setup(&self, req_obj: &mut serde_json::Map<String, Value>) {
+        req_obj.insert("resource_setup".to_string(), self.resource_setup.clone());
     }
 
     pub fn registration_id(&self) -> &str {

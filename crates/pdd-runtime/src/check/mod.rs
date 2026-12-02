@@ -1227,7 +1227,7 @@ pub fn run_check_ext(
                     "resource_mode".to_string(),
                     Value::String("live".to_string()),
                 );
-                req_obj.insert("resource_setup".to_string(), b.resource_setup().clone());
+                b.attach_resource_setup(&mut req_obj);
             }
 
             let req_body = Value::Object(req_obj.clone());
@@ -1290,10 +1290,7 @@ pub fn run_check_ext(
                     old_b.close(worker_client, None);
                     match register_bridge(&all_req_ids) {
                         Ok(Some(fresh_b)) => {
-                            req_obj.insert(
-                                "resource_setup".to_string(),
-                                fresh_b.resource_setup().clone(),
-                            );
+                            fresh_b.attach_resource_setup(&mut req_obj);
                             bridge = Some(fresh_b);
                         }
                         Ok(None) => {}

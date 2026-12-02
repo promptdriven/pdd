@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub fn accounts_state_path(env: &BTreeMap<String, String>) -> PathBuf {
+pub(in crate::cloud) fn accounts_state_path(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_pdd_state_base(env).join("accounts-state.json")
 }
 

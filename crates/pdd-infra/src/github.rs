@@ -540,7 +540,7 @@ pub struct GithubUsage {
     pub rate: BTreeMap<String, RateObserved>,
 }
 
-pub fn github_usage(entries: &[GithubLedgerEntry], now_ms: i64) -> GithubUsage {
+fn github_usage(entries: &[GithubLedgerEntry], now_ms: i64) -> GithubUsage {
     let mut calls = 0usize;
     let mut rest = 0usize;
     let mut graphql = 0usize;

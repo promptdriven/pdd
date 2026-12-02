@@ -315,6 +315,10 @@ struct PartLookups {
 }
 
 impl PartLookups {
+    fn folder_for_part(&self, part: &str) -> Option<&str> {
+        self.folder_by_part.get(part).map(String::as_str)
+    }
+
     fn build(parts: &[PlanPart]) -> Self {
         let mut folder_by_part = HashMap::new();
         let mut parts_by_folder_desc = Vec::new();
@@ -632,9 +636,7 @@ pub fn parse_plan_prompts(plan_text: &str, parts: &[PlanPart]) -> ParsedPlanProm
                 .unwrap_or_default();
             let row_folder = if !row_part.is_empty() {
                 lookups
-                    .folder_by_part
-                    .get(&row_part)
-                    .map(String::as_str)
+                    .folder_for_part(&row_part)
                     .unwrap_or(&current_folder)
             } else {
                 &current_folder
@@ -1494,9 +1496,8 @@ pub fn audit_product_plan(
             };
             let owner_folder = if !owner_part.is_empty() {
                 lookups
-                    .folder_by_part
-                    .get(owner_part)
-                    .cloned()
+                    .folder_for_part(owner_part)
+                    .map(String::from)
                     .unwrap_or_else(|| format!("prompts/{owner_part}"))
             } else {
                 String::new()

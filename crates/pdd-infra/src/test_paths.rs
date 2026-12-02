@@ -118,11 +118,11 @@ fn js_test_dot_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\.(?:test|spec)\.").expect("re"))
 }
 
-pub fn is_test_dir_segment(seg: &str) -> bool {
+fn is_test_dir_segment(seg: &str) -> bool {
     test_dir_name_re().is_match(seg)
 }
 
-pub fn has_test_dir_segment(path: &str) -> bool {
+fn has_test_dir_segment(path: &str) -> bool {
     path.split('/').any(is_test_dir_segment)
 }
 
@@ -130,7 +130,7 @@ pub fn has_test_dir_segment(path: &str) -> bool {
 /// `crates/pdd-runtime/src/compiled_test.rs`, `src/gates/test_env.rs`,
 /// `crates/pdd-validator/src/probes/test_probes.rs`) follow snake_case naming and are
 /// production modules, not standalone test suites (which live in `tests/` or use `.test.rs`).
-pub fn is_production_rust_src_module(path: &str) -> bool {
+fn is_production_rust_src_module(path: &str) -> bool {
     if path.len() < 3 || !path[path.len() - 3..].eq_ignore_ascii_case(".rs") {
         return false;
     }
@@ -191,7 +191,7 @@ fn non_scenario_json_name_re() -> &'static Regex {
     })
 }
 
-pub fn is_non_scenario_json_name(base: &str) -> bool {
+fn is_non_scenario_json_name(base: &str) -> bool {
     non_scenario_json_name_re().is_match(base)
 }
 

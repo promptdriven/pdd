@@ -159,6 +159,38 @@ impl MatchedTest {
         }
     }
 
+    fn cmp_by_path(&self, other: &Self) -> std::cmp::Ordering {
+        self.path.cmp(&other.path)
+    }
+
+    fn attach_lazy_ctx(&mut self, ctx: LazyTestContext) {
+        self.lazy_ctx = Some(ctx);
+    }
+
+    fn matches_selection_word(&self, word: &str, dir_prefix: &str) -> bool {
+        let base_no_json = posix_basename(&self.path)
+            .strip_suffix(".json")
+            .unwrap_or(posix_basename(&self.path));
+        let prefix_match = !word.starts_with("../")
+            && word != ".."
+            && (self.path.starts_with(dir_prefix)
+                || self.files.iter().any(|f| f.starts_with(dir_prefix))
+                || self.story_paths.iter().any(|p| p.starts_with(dir_prefix))
+                || self
+                    .story_path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(dir_prefix)));
+        self.path == word
+            || self.files.iter().any(|f| f == word)
+            || self.story_path.as_deref() == Some(word)
+            || self.story_paths.iter().any(|p| p == word)
+            || self.story == word
+            || word == "."
+            || prefix_match
+            || base_no_json == word
+            || self.story_paths.iter().any(|p| story_name(p) == word)
+    }
+
     fn loaded_state(&self) -> &LoadedTestState {
         self.loaded.get_or_init(|| {
             if let Some(ref prob) = self.problem {
@@ -898,7 +930,7 @@ pub fn match_tests_with_root(
         }
     }
 
-    tests.sort_by(|a, b| a.path.cmp(&b.path));
+    tests.sort_by(MatchedTest::cmp_by_path);
     untested.sort_by(|a, b| a.story_path.cmp(&b.story_path));
     orphans.sort_by(|a, b| a.path.cmp(&b.path));
     MatchTestsResult {
@@ -936,28 +968,7 @@ pub fn select_tests(found: &DiscoveredProject, words: &[String]) -> SelectionRes
         let dir_prefix = format!("{}/", word.trim_end_matches('/'));
         let mut hit_any = false;
         for (idx, test) in found.tests.iter().enumerate() {
-            let base_no_json = posix_basename(&test.path)
-                .strip_suffix(".json")
-                .unwrap_or(posix_basename(&test.path));
-            let prefix_match = !word.starts_with("../")
-                && word != ".."
-                && (test.path.starts_with(&dir_prefix)
-                    || test.files.iter().any(|f| f.starts_with(&dir_prefix))
-                    || test.story_paths.iter().any(|p| p.starts_with(&dir_prefix))
-                    || test
-                        .story_path
-                        .as_deref()
-                        .is_some_and(|p| p.starts_with(&dir_prefix)));
-            let is_hit = test.path == word
-                || test.files.iter().any(|f| f == word)
-                || test.story_path.as_deref() == Some(word)
-                || test.story_paths.iter().any(|p| p == word)
-                || test.story == word
-                || word == "."
-                || prefix_match
-                || base_no_json == word
-                || test.story_paths.iter().any(|p| story_name(p) == word);
-            if is_hit {
+            if test.matches_selection_word(word, &dir_prefix) {
                 selected_indices.insert(idx);
                 hit_any = true;
             }
@@ -1270,7 +1281,7 @@ pub fn discover_project(
     };
     let mut tests = Vec::with_capacity(matched.tests.len());
     for mut test in matched.tests {
-        test.lazy_ctx = Some(lazy_ctx.clone());
+        test.attach_lazy_ctx(lazy_ctx.clone());
         tests.push(test);
     }
 

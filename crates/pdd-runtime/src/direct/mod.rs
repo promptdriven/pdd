@@ -954,8 +954,6 @@ pub fn run_try_ext(
         None
     };
 
-    let resource_setup_opt = live_bridge.as_ref().map(|b| b.resource_setup());
-
     if is_direct_app_map {
         if let Err((code, msg)) =
             inspect_program(&client, &captured, app_map_opt, cap_info.as_ref())
@@ -1036,7 +1034,7 @@ pub fn run_try_ext(
                     primary_test,
                     effective_tab,
                     app_map_opt,
-                    resource_setup_opt,
+                    live_bridge.as_ref(),
                     opts,
                 ) {
                     Ok(v) => v,
@@ -1059,7 +1057,7 @@ pub fn run_try_ext(
                 primary_test,
                 effective_tab,
                 app_map_opt,
-                resource_setup_opt,
+                live_bridge.as_ref(),
                 opts,
             ) {
                 Ok(v) => v,
@@ -1082,7 +1080,7 @@ pub fn run_try_ext(
             primary_test,
             effective_tab,
             app_map_opt,
-            resource_setup_opt,
+            live_bridge.as_ref(),
             opts,
         ) {
             Ok(v) => v,
@@ -1287,7 +1285,7 @@ fn open_new_try(
     primary_test: Option<&MatchedTest>,
     tab: Option<&str>,
     app_map: Option<&str>,
-    resource_setup: Option<&Value>,
+    live_bridge: Option<&LocalCommandBridge>,
     opts: &TryOptions,
 ) -> Result<OpenedTry, (i32, String)> {
     let req_id = Uuid::new_v4().to_string();
@@ -1320,8 +1318,8 @@ fn open_new_try(
     let _ = cap_definitive;
     req_body.insert("lazy_interfaces".to_string(), Value::Bool(true));
     append_source_provenance(&mut req_body, cap_info, captured);
-    if let Some(rs) = resource_setup {
-        req_body.insert("resource_setup".to_string(), rs.clone());
+    if let Some(bridge) = live_bridge {
+        bridge.attach_resource_setup(&mut req_body);
     }
     if opts.product {
         if let Some(ref p) = opts.parts {

@@ -26,7 +26,7 @@ use url::Url;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://pdd-byok-api-c437voydwa-uc.a.run.app";
 
-pub fn resolve_cloud_accounts_endpoint(
+pub(in crate::cloud) fn resolve_cloud_accounts_endpoint(
     env: &BTreeMap<String, String>,
 ) -> Result<String, CloudAccountsError> {
     let raw = env
@@ -89,7 +89,7 @@ pub struct MachineIdentity {
 }
 
 impl MachineIdentity {
-    pub fn machine_id(&self) -> &str {
+    pub(in crate::cloud) fn machine_id(&self) -> &str {
         &self.machine_id
     }
 
@@ -140,7 +140,7 @@ pub fn resolve_machine_identity(
     }
 }
 
-pub fn resolve_cloud_accounts_token(
+pub(in crate::cloud) fn resolve_cloud_accounts_token(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout_ms: u64,

@@ -422,7 +422,7 @@ fn load_workspace_lint_rule_files(real_root: &Path, acc: &mut ConfigAccumulator)
         let rel_path = format!("rules/lint/{name}");
         match fs::symlink_metadata(real_root.join(&rel_path)) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                acc.config_errors.push(RawFinding::new(
+                acc.push_error(RawFinding::new(
                     &rel_path,
                     1,
                     0,
@@ -447,7 +447,7 @@ fn load_workspace_lint_rule_files(real_root: &Path, acc: &mut ConfigAccumulator)
         let parsed: Value = match serde_json::from_str(&raw_text) {
             Ok(v) => v,
             Err(_) => {
-                acc.config_errors.push(RawFinding::new(
+                acc.push_error(RawFinding::new(
                     &rel_path,
                     1,
                     0,

@@ -62,6 +62,18 @@ pub fn open_options_nofollow(opts: &mut OpenOptions) -> &mut OpenOptions {
     }
 }
 
+fn metadata_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
 pub fn metadata_uid(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
@@ -171,7 +183,7 @@ fn verify_repo_path_segments(
             if !meta.file_type().is_file() {
                 return Err(ReadStatus::NonFile);
             }
-            observed = Some((meta.dev(), meta.ino()));
+            observed = Some(metadata_dev_ino(&meta));
         } else if !meta.file_type().is_dir() {
             return Err(ReadStatus::NonFile);
         }
@@ -211,7 +223,7 @@ fn read_bounded_file(
         return ReadStatus::NonFile;
     }
     if let Some((dev, ino)) = observed {
-        if meta.dev() != dev || meta.ino() != ino {
+        if metadata_dev_ino(&meta) != (dev, ino) {
             return ReadStatus::Symlink;
         }
     }

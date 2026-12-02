@@ -40,13 +40,13 @@ jobs:
         include:
           - platform_key: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-latest
             ext: ""
             static_musl: false
             can_run_native: true
           - platform_key: darwin-x64
             target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-latest
             ext: ""
             static_musl: false
             can_run_native: false

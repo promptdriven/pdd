@@ -118,7 +118,7 @@ pub fn is_gateway_grant_revoked_text(text: &str) -> bool {
     !s.is_empty() && !looks_like_test_diagnostic(s) && gateway_grant_revoked_re().is_match(s)
 }
 
-pub fn is_gateway_grant_revoked_error(err: &CloudAccountsError) -> bool {
+pub(in crate::cloud) fn is_gateway_grant_revoked_error(err: &CloudAccountsError) -> bool {
     let re = gateway_grant_revoked_re();
     if re.is_match(err.code()) || re.is_match(err.message()) {
         return true;
@@ -149,7 +149,7 @@ pub fn is_explicit_reauth_code_text(text: &str) -> bool {
     !s.is_empty() && !looks_like_test_diagnostic(s) && reauth_code_re().is_match(s)
 }
 
-pub fn is_explicit_reauth_code_error(err: &CloudAccountsError) -> bool {
+pub(in crate::cloud) fn is_explicit_reauth_code_error(err: &CloudAccountsError) -> bool {
     if err.code() == "missing_auth_token" {
         return false;
     }
@@ -279,7 +279,7 @@ pub fn classify_rate_limit_failure(
     }
 }
 
-pub fn normalize_usage_percent_int(value: Option<f64>) -> Option<i64> {
+pub(in crate::cloud) fn normalize_usage_percent_int(value: Option<f64>) -> Option<i64> {
     let v = value.filter(|v| v.is_finite())?;
     if v >= 100.0 {
         Some(100)
