@@ -139,3 +139,18 @@ test('SVG prompt comment check skips inline code spans but still flags a real br
   writeFileSync(join(repo, 'prompts/screen.prompt.md'), promptText('\n<!-- never closed\n'));
   assert.equal(svgXml(runOfflineLintCore({ cwd: repo })).length, 1);
 });
+
+test('scenario size comes from the runtime warning only; old lint.scenario config is ignored with a note', t => {
+  const { repo, home } = makeRepo(t, {
+    'prompts/greet.prompt.md': greetPrompt,
+    'user_stories/greet.md': greetStory,
+    'tests/greet.json': greetTest(16),
+    'pdd.json': { lint: { scenario: { max_steps: 10 } } },
+  });
+  const { status, doc } = lintJson(repo, home);
+  assert.equal(status, 0);
+  assert.equal(codes(doc, 'scenario-oversized').length, 0);
+  assert.equal(codes(doc, 'lint-config-invalid').length, 0);
+  assert.equal(codes(doc, 'runtime-warning').length, 1);
+  assert.equal(doc.notes.length, 1);
+});

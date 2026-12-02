@@ -28,12 +28,6 @@ export {
   compileGlobMatcher,
 } from './shared/glob-match.mjs';
 export {
-  DEFAULT_SCENARIO_MAX_STEPS,
-  DEFAULT_SCENARIO_MAX_WORLD_BYTES,
-  evaluateScenarioHygiene,
-  collectScenarioHygieneFindings,
-} from './core/lint/scenario-hygiene.mjs';
-export {
   runOfflineLintCore,
   runLocalLint,
 } from './core/lint/run-local-lint.mjs';

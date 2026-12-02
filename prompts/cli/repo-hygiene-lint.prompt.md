@@ -4,7 +4,7 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 
 ## Domain decisions
 
-- **Strict Layer-1 DAG:** `src/core/lint/*.mjs` imports only peer `src/core/lint/*`, Layer-1 core helpers (`file-owner`, `story-lint`, `product-documents`, `svg-layout`, `scenario-compile`), and Layer-0 `src/shared/*` (including `src/shared/test-paths.mjs` for the canonical `isCandidateScenarioJsonPath` / `NON_SCENARIO_JSON_NAME_RE` filter shared with `test-selection`, `scenario-hygiene`, `lint-scope`, `pdd-cli`, and `autopilot/verify-gate`). Linear DP glob matching (`compileGlobMatcher`, `matchGlobSegments`, `normalizeGlob`, `MAX_GLOB_WILDCARDS`) lives in Layer-0 `src/shared/glob-match.mjs` so `changed-map`, `prove`, and `verify-paths` reuse it cleanly.
+- **Strict Layer-1 DAG:** `src/core/lint/*.mjs` imports only peer `src/core/lint/*`, Layer-1 core helpers (`file-owner`, `story-lint`, `product-documents`, `svg-layout`, `scenario-compile`), and Layer-0 `src/shared/*` (including `src/shared/test-paths.mjs` for the canonical `isCandidateScenarioJsonPath` / `NON_SCENARIO_JSON_NAME_RE` filter shared with `test-selection`, `lint-scope`, `pdd-cli`, and `autopilot/verify-gate`). Linear DP glob matching (`compileGlobMatcher`, `matchGlobSegments`, `normalizeGlob`, `MAX_GLOB_WILDCARDS`) lives in Layer-0 `src/shared/glob-match.mjs` so `changed-map`, `prove`, and `verify-paths` reuse it cleanly.
 - **Workspace scope and safety:** Resolve `realRoot = realpathSync(root)`, list Git-visible paths once via `gitFiles(realRoot)` unless `files` is supplied, resolve `workspacePolicy` from `workspacePolicy` / `workspaceRoot` / `realRoot`, exclude secret paths (`isSecretPath`) and paths outside `workspace.allows`, and skip `fixtures/` unless explicitly selected. Open regular in-root files with `O_NOFOLLOW | O_NONBLOCK` and verify `dev`/`ino` parity without throwing on unreadable, escaping, symlinked, binary, or oversized files. Flag non-UTF-8 / NUL-byte (e.g., UTF-16) prompts and Stories explicitly with `file-not-utf8` instead of silently skipping them.
 - **Single-pass I/O and upfront scope resolution (`src/core/lint/lint-scope.mjs`):** Build ONE upfront reporting scope before running checks while ALWAYS keeping the full repository lookup index for resolving prompt links, headers, dependencies, scenarios, and ownership (so unchanged linked prompts or files never trigger false missing-dependency or broken-header errors). Bare `pdd lint` uses full-repository scope. `pdd lint <targets...>` scopes strictly to targeted files plus their directly linked prompt/Story/scenario/owned-code/drawing closure without pulling in unrelated sibling Stories or untouched broken files. `pdd lint --diff [BASE]` computes `BASE..WORKTREE` changes FIRST (committed + staged + unstaged + untracked + renames/deletions), removes working-tree deleted paths from the live lookup index, follows **old paths on renames and deletions** so callers/headers/dependencies/scenarios referencing a deleted or renamed file ARE included in scope and flagged, and scopes ALL checks strictly to that closure. Share single-pass file caches across `lintRepoProject` and coded `.ui.svg` checks.
 - **Polyglot `broken-prompt-header` discovery:** Discover files carrying `Prompt: ` or `Generated from ` headers across all languages (including `.asm`, `.s`, `.hs`, `.zig`, `.ex`, `.sql`, etc.) via `git grep -I -l --untracked -e 'Prompt: ' -e 'Generated from '` (falling back to a non-binary 4 KiB head scan when Git grep is unavailable or a custom `files` list is supplied), checking only the first 4 KiB header window of non-test, non-fixture, non-doc files.
@@ -36,7 +36,7 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `compact-scenario-compile` | `error` | Candidate scenario JSON in scope (`scenario-compile-lint.mjs`) | Compact scenario JSON compiles cleanly through `compileScenario` without refusals. |
 | `invalid-json` | `error` | `pdd.json`, `pdd-bindings.json`, candidate scenario JSONs, and `app-map.json` / `app/maps/*.json` when present | Every PDD JSON file lint reads parses as valid JSON. |
 | `file-not-utf8` | `error` | `.prompt.md` and lintable Stories in scope | File contains valid UTF-8 text without NUL bytes / UTF-16 encoding. |
-| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid JSON object shape for `lint.rules`, `lint.scenario`, and `lint.disable`. |
+| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid JSON object shape for `lint.rules` and `lint.disable`. |
 | `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed inert XML (allowing inert entity-free `<!DOCTYPE svg>`). |
 | `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | No `<script>`, `on*`, `<iframe>`, `<object>`, `<embed>`, `<foreignObject>`, or external URLs (allowing `data:image/*;base64,` URIs). |
 | `diff-focus-only` | `error` | `--diff` touched test files | No executable focus-only test markers: JS/TS `.only(` and statement-start `fit`/`fdescribe` with a string/template first argument (`const m = fit(x, y)` passes), Python `@pytest.mark.only`, and Ruby RSpec `focus: true` or statement-start string-arg `fit`/`fdescribe`/`fcontext`. |
@@ -49,7 +49,6 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `misplaced-test-prompt` | `warn` | Prompts in scope (single owner across `pdd lint` and `--diff`) | Prompts own production modules, not test files. |
 | `prompt-dependency-cycle` | `warn` | Prompt `## Dependencies` links in scope | No cycle across `## Dependencies` (`link.inDependencies`) edges. Report one finding per cycle group (a strongly connected set of prompts) that holds a prompt in scope, at its first in-scope member by path, listing every member. Prose navigation links outside `## Dependencies` never create cycles. |
 | `inverted-native-only-dependency` | `warn` | Prompt `## Dependencies` links in scope | A checkable prompt does not list a `kind: native-only` prompt directly under `## Dependencies`. Report each direct link once, at the link line. Do not report transitive paths: the direct link is the one cause to fix. |
-| `scenario-oversized` | `warn` | Candidate scenario JSON in scope | Scenario stays within `max_steps` (default `15`) and `max_world_bytes` (default `16384`) via [Scenario size hygiene](scenario-hygiene.prompt.md). |
 | `svg-invalid-viewbox` | `warn` | Linked `.ui.svg` drawings in scope | Valid finite `viewBox` (positive dims, `>= 1e-3`, `<= 1_000_000`, aspect ratio `<= 50:1`). |
 | `svg-link-syntax` | `warn` | Prompts linking `.ui.svg` drawings | `.ui.svg` linked via `![...]` or under `## Dependencies` so scoped uploads include it. |
 | `product-prompt-inventory-drift` | `warn` | `product/plan.md` when present | `product/plan.md ## Prompts` agrees with disk. |
@@ -59,8 +58,8 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 ## Project lint config (`src/core/lint/project-config.mjs`)
 
 `loadProjectLintConfig` reads `pdd.json` `"lint"` only:
-- Keep `lint.rules` (`{ "<code": "off" | "warn" | "error" }`), `lint.scenario` (`{ max_steps?, max_world_bytes? }`), and 7-line `lint.disable` read-compat.
-- Gracefully ignore removed legacy keys (`commands`, `mutation_command`, `custom_rules`) with a 1-line note instead of breaking existing repositories.
+- Keep `lint.rules` (`{ "<code": "off" | "warn" | "error" }`) and 7-line `lint.disable` read-compat.
+- Gracefully ignore removed keys (`commands`, `mutation_command`, `custom_rules`, `scenario`) with a 1-line note instead of breaking existing repositories. Lint has no scenario size limits of its own: the runtime's own warnings (`runtime-warning`) show oversized scenarios.
 - `loadBaseTrustedLintOverrides` reads merge-base `pdd.json` `"lint"` ONLY when `enforceBaseTrust: true` is explicitly requested (used by `pdd prove`; disabled in everyday `pdd lint --diff` so developers' local `pdd.json` edits work as expected).
 
 ## Everyday `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
@@ -78,7 +77,6 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 
 - [Story structural lint](story-lint.prompt.md): `isLintableStoryPath` and `lintStory`.
 - [Short scenario compiler](scenario-compile.prompt.md): `compileScenario`, `extractStoryCriteria`, `isShortScenarioDoc`, `needsScenarioCompile`, `parseExactScenarioJson`.
-- [Scenario size hygiene](scenario-hygiene.prompt.md): `collectScenarioHygieneFindings` and `evaluateScenarioHygiene`.
 - [File owner lookup](file-owner.prompt.md): `findTestPromptViolations`, `headerEntries`, `isTestOwnedPath`, and `resolveOwners`.
 - [SVG layout lint](svg-layout.prompt.md): `collectSvgLayoutFindings` and `lintSvgLayouts`.
 - [Product plans and progress](product.prompt.md): `auditProductPlan`.
