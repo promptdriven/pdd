@@ -12,8 +12,9 @@ import { workspace } from '../../shared/workspace-policy.mjs';
 import { HEAD_BYTES, canonicalRepoPath, readSafeHeadUtf8, readSafeUtf8 } from './diagnostics.mjs';
 import { extractDependencyLinks, isNativeOnlyPrompt } from './prompt-metadata.mjs';
 
-export const CODE_FILE_EXT = /\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift|c|cc|cpp|h|hpp|php|scala|lua|sh)$/i;
-export const TEST_CODE_EXT = /\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift)$/i;
+export const CODE_FILE_EXT = /\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift|c|cc|cpp|h|hpp|php|scala|lua|sh|s|asm|hs|zig|ex|exs|dart|ml|mli|sql|vue|svelte|astro|clj|cljs|erl|fs|nim|v|jl|r|pl|pm|groovy|m|mm)$/i;
+export const TEST_CODE_EXT = /\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift|c|cc|cpp|php|scala|lua|zig|ex|exs|dart|hs|ml)$/i;
+const BINARY_OR_NON_CODE_EXT = /\.(?:mdx?|rst|txt|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|lock|lockb|csv|tsv|svg|png|jpe?g|gif|webp|avif|ico|bmp|pdf|zip|gz|tar|tgz|7z|rar|woff2?|ttf|otf|eot|mp3|mp4|mov|wav|ogg|webm|exe|dll|so|dylib|a|o|obj|class|jar|pyc|pyo|wasm|bin|dat|sqlite|db)$/i;
 export const FIXTURE_DIR = /(?:^|\/)fixtures(?:\/|$)/i;
 export const EXAMPLE_DIR = /(?:^|\/)examples(?:\/|$)/i;
 export const NON_CODE_DIR = /^(?:user_stories|docs?|\.github)\//i;
@@ -21,8 +22,8 @@ export const SCENARIO_JSON_RE = TEST_SCENARIO_JSON_RE;
 export const APP_MAP_PATH_RE = /(?:^|\/)(?:app-map\.json|app\/maps\/[^/]+\.json)$/i;
 
 export const isContractDocPath = p => /(?:^|\/)contracts\/.+\.md$/i.test(p) && !p.endsWith('.prompt.md');
-export const isEligibleProductionCodeFile = p => canonicalRepoPath(p) && CODE_FILE_EXT.test(p) && !p.endsWith('.prompt.md') && !isTestOwnedPath(p) && !FIXTURE_DIR.test(p) && !EXAMPLE_DIR.test(p) && !NON_CODE_DIR.test(p);
-export const isCustomRuleTestFile = p => canonicalRepoPath(p) && isTestOwnedPath(p) && TEST_CODE_EXT.test(p) && !/(?:^|\/)(?:fixtures|helpers)\//i.test(p);
+export const isEligibleProductionCodeFile = p => canonicalRepoPath(p) && !BINARY_OR_NON_CODE_EXT.test(p) && !p.endsWith('.prompt.md') && !isTestOwnedPath(p) && !FIXTURE_DIR.test(p) && !EXAMPLE_DIR.test(p) && !NON_CODE_DIR.test(p);
+export const isCustomRuleTestFile = p => canonicalRepoPath(p) && isTestOwnedPath(p) && !BINARY_OR_NON_CODE_EXT.test(p) && !/(?:^|\/)(?:fixtures|helpers)\//i.test(p);
 
 export function scenarioPromptRefs(doc) {
   if (!doc || typeof doc !== 'object') return [];
@@ -90,10 +91,10 @@ function extractPromptSvgTargets(promptText, promptPath) {
 
   // Reference-style definitions: [label]: path/to/file.ui.svg
   const refDefs = new Map();
-  const refDefRe = /^[ \t]*\[([^\[\]\r\n]+)\]:[ \t]*<?([^\s>\r\n]+)>?(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/gm;
+  const refDefRe = /^[ \t]*\[([^\[\]\r\n]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s>\r\n]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/gm;
   let m;
   while ((m = refDefRe.exec(promptText)) !== null) {
-    refDefs.set(REF_LABEL_NORM(m[1]), m[2]);
+    refDefs.set(REF_LABEL_NORM(m[1]), m[2] || m[3]);
   }
   // Inline Markdown links/images (linear character class — zero quadratic backtracking).
   const inlineRe = /!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)\r\n]+))(?:\s+["'][^)\r\n]*)?\)/g;
@@ -463,6 +464,23 @@ export function resolveLintScope({
       if (am.promptRefs.includes(promptPath)) addAppMap(am.path);
     }
   };
+  const addPromptClosure = startPrompt => {
+    const queue = [startPrompt];
+    const seen = new Set();
+    while (queue.length > 0 && seen.size < 128) {
+      const cur = queue.shift();
+      if (!cur || seen.has(cur) || !scopedSet.has(cur) || !cur.endsWith('.prompt.md')) continue;
+      seen.add(cur);
+      addPrompt(cur);
+      const text = getPrompt(cur);
+      if (typeof text !== 'string') continue;
+      for (const link of extractDependencyLinks(text, cur)) {
+        if (link.canonical && link.target.endsWith('.prompt.md') && !seen.has(link.target)) {
+          queue.push(link.target);
+        }
+      }
+    }
+  };
 
   for (const seed of directFiles) {
     if (seed === 'product/plan.md' || seed === 'product/map.md') {
@@ -482,7 +500,7 @@ export function resolveLintScope({
         addScenario(rec.path);
         for (const m of rec.appMaps) addAppMap(m);
         for (const ref of rec.promptRefs) {
-          addPrompt(ref);
+          addPromptClosure(ref);
           addOwnedCodeOfPrompt(ref);
           if (rec.appMaps.length === 0) addAppMapsForPrompt(ref);
         }
@@ -496,7 +514,7 @@ export function resolveLintScope({
         if (rec.story) addStory(rec.story);
         for (const m of rec.appMaps) addAppMap(m);
         for (const ref of rec.promptRefs) {
-          addPrompt(ref);
+          addPromptClosure(ref);
           addOwnedCodeOfPrompt(ref);
           if (rec.appMaps.length === 0) addAppMapsForPrompt(ref);
         }

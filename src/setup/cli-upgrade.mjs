@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { formatHostInstallWarnings } from '../path-diagnostic.mjs';
 import { isNewerRelease, parseReleaseVersion, pickLatestRelease } from '../release-notice.mjs';
+import { shortenHomePath } from '../shared/cli-format.mjs';
 import {
   classifyInstallKind,
   detectGlobalInstallPrefix,
@@ -173,7 +174,7 @@ function runFallbackSkillsSync(skillsModule, {
           folder,
           stale: row.stale ?? 'older',
           details,
-          recovery: row.scope === 'project' ? "npx skills add promptdriven/pdd --skill '*'" : (hasRetired && !hasStale ? 'pdd setup' : "npx skills add promptdriven/pdd -g --skill '*'"),
+          recovery: row.scope === 'project' ? 'npx skills add promptdriven/pdd -a codex -a claude-code -y' : (hasRetired && !hasStale ? 'pdd setup' : 'npx skills add promptdriven/pdd -g -a codex -a claude-code -y'),
         });
       }
     } catch {}
@@ -193,7 +194,7 @@ export async function runCliUpgrade({
     return { exitCode: 1, cliUpdated: false, ...(fromVersion ? { fromVersion, toVersion } : {}), updatedSkills: [], skippedSkills: [], failedSkills: [] };
   };
   if (install.kind !== 'npm-global' && install.kind !== 'volta') {
-    return fail(`pdd upgrade skips ${SKIP_LABELS[install.kind] ?? 'this installation'} (${packageRoot}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run \`${install.hint ?? 'npm install -g @promptdriven/pdd && pdd setup'}\`.\n  Rerun: pdd --version`);
+    return fail(`pdd upgrade skips ${SKIP_LABELS[install.kind] ?? 'this installation'} (${shortenHomePath(packageRoot, resolvedHome)}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run \`${install.hint ?? 'npm install -g @promptdriven/pdd && pdd setup'}\`.\n  Rerun: pdd --version`);
   }
   const currentVersion = readJson(join(install.realPackageRoot, 'package.json'), fs)?.version;
   if (!parseReleaseVersion(currentVersion)) {

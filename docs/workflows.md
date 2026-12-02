@@ -21,7 +21,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 /pdd Update the README installation steps.
 ```
 
-1. **Orient offline:** the agent runs `pdd status --json` (and `pdd owner PATH...` for planned files) to inspect prompts, Stories, tests, ownership headers, and the `pdd.json` `verify.paths` Feature Map.
+1. **Orient offline:** the agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.paths`.
 2. **Load only the needed references on demand:**
    - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, and prompt authoring.
    - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`) and scenario JSON (`tests/*.json`).
@@ -41,7 +41,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 5. **Review and approve prompts:**
    - Review prompt changes in chat or on a GitHub pull request and reply in your own words. Never let an agent invent a person's decision or auto-merge without explicit permission.
 6. **Build, prove, and review:**
-   - Implement code from the approved prompts and keep `// Prompt: ...` headers or `pdd-bindings.json` current (`pdd update --check`).
+   - Implement code from the approved prompts and keep `// Prompt: ...` headers or `pdd-bindings.json` current (`pdd status --changed --check`).
    - Run `pdd prove --base origin/main` to verify offline lint, diff checks, the repository test suite, and merge-base trusted `verify.paths` recipes. For bug fixes, prove base-vs-head contrast with `pdd prove --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - Use a writable Fresh Verifier (running real checks and a Deliberate-Break Probe) plus a Blind Read-Only Reviewer with clean file paths only.
    - Open one PR when authorized by the person (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr` / `pdd product start RUN --through prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
@@ -52,7 +52,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 |---|---|---|
 | Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
 | Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
-| Inspection | `pdd status`, `pdd lint`, `pdd update`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate`, `pdd graph` |
+| Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate` |
 | Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
 | PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges or enqueues after verification, break-testing, cross-family blind review, and CI pass (in `observe` mode holds for a person to merge) |
 
@@ -73,8 +73,6 @@ For multi-part products with shared contracts, use `/pdd` in `product` mode to p
 - `pdd product status [--json] [--through prompt-pr|code]`
 - `pdd product next [--through prompt-pr|code]`
 - `pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]` (creates or reuses the scoped run issue and prints a `/pdd` handoff prompt)
-- `pdd product contracts` (alias: `pdd contracts`)
-- `pdd graph [--open] [--issue N]`
 
 See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
 

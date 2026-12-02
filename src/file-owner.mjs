@@ -434,7 +434,7 @@ export function findTestPromptViolations({ root, promptPaths = [], checkPaths = 
 export function runOwner({ cwd = process.cwd(), paths = [], json = false } = {}, { stdout = process.stdout, stderr = process.stderr, files, read } = {}) {
   let root;
   try { root = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
-  catch { stderr.write('pdd owner works inside a Git repository.\n'); return 2; }
+  catch { stderr.write('pdd owner needs a Git repository.\nFix: run it inside your project, or run `git init`.\n'); return 2; }
   const base = realpathSync(cwd), named = [];
   for (const typed of paths) {
     const path = relative(root, resolve(base, typed)).split(sep).join('/');

@@ -4,8 +4,11 @@ import { spawnSync as nativeSpawnSync } from 'node:child_process';
 import * as nativeFs from 'node:fs';
 import { homedir as nativeHomedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { shortenHomePath } from './shared/cli-format.mjs';
 import { classifyInstallKind, quoteShellArg, resolveInstalledRoot } from './shared/install-kind.mjs';
 import { PACKAGE_ROOT } from './shared/package-root.mjs';
+
+export { shortenHomePath };
 
 const DEFAULT_TIMEOUT_MS = 1500;
 const MIN_TIMEOUT_MS = 100;
@@ -61,18 +64,6 @@ function resolveSafeHome(explicitHome, env, homedirFn = nativeHomedir, platform 
   } catch {
     return '';
   }
-}
-
-export function shortenHomePath(targetPath, home) {
-  if (typeof targetPath !== 'string' || !targetPath) return '';
-  if (typeof home !== 'string' || !home) return targetPath;
-  const trimmedHome = home.length > 1 ? home.replace(/[\\/]+$/, '') : home;
-  if (!trimmedHome || trimmedHome === '/') return targetPath;
-  if (targetPath === trimmedHome) return '~';
-  if (targetPath.startsWith(`${trimmedHome}/`) || targetPath.startsWith(`${trimmedHome}\\`)) {
-    return `~${targetPath.slice(trimmedHome.length)}`;
-  }
-  return targetPath;
 }
 
 function safeRealpath(target, fs = nativeFs) {

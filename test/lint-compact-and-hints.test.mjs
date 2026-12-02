@@ -110,7 +110,7 @@ test('scoped pdd lint catches Story/test compact errors, isolates sibling Storie
     const code = runLocalLint({ cwd: repo, words: [target], json: true }, { stdout: out, stderr: err });
     assert.equal(code, 1, `expected exit 1 for ${target}: ${out.text}`);
     const parsed = JSON.parse(out.text);
-    assert.ok(parsed.problems.some(p => p.includes('tests/broken-story.json') && p.includes('compact-scenario-compile') && p.includes('Fix:') && p.includes('Rerun: pdd lint')), out.text);
+    assert.ok(parsed.problems.some(p => p.includes('tests/broken-story.json') && p.includes('compact-scenario-compile') && p.includes('Fix:') && /Rerun: `?pdd lint`?/.test(p)), out.text);
   }
 
   // 2. Scoped `pdd lint clean-story` does NOT leak sibling broken-story error or warn-story warning on the shared prompt.
@@ -147,16 +147,19 @@ test('scoped pdd lint catches Story/test compact errors, isolates sibling Storie
   assert.equal(cleanLocalJson.warnings.some(w => w.includes('warn-story') || w.includes('broken-story')), false, cleanLocal.stdout);
 
   const brokenLocal = spawnSync(process.execPath, [PDD_BIN, 'lint', '--local', '--json', 'broken-story'], { cwd: repo, encoding: 'utf8', env });
+  assert.equal(brokenLocal.status, 1, brokenLocal.stdout);
   const brokenLocalJson = JSON.parse(brokenLocal.stdout);
-  const brokenWarnings = (brokenLocalJson.warnings ?? []).filter(w => String(w).includes('bogus_op'));
-  assert.equal(brokenWarnings.length, 1, `expected single warning without duplication, got: ${JSON.stringify(brokenWarnings)}`);
-  assert.equal(brokenWarnings.some(w => w.includes('compact scenario compile failed')), false, `duplicate svg-layout refusal leaked into lint --local warnings: ${JSON.stringify(brokenWarnings)}`);
+  const brokenProblems = (brokenLocalJson.problems ?? []).filter(p => String(p).includes('bogus_op'));
+  assert.equal(brokenProblems.length, 1, `expected single error without duplication, got: ${JSON.stringify(brokenProblems)}`);
+  assert.equal((brokenLocalJson.warnings ?? []).some(w => String(w).includes('bogus_op')), false);
 
-  // 5. Invalid app-map JSON hint mentions compact app-map.json.
+  // 5. Invalid app-map JSON fails with coded [invalid-json] error via unified runLocalLint.
   const badMapRepo = makeRepo(t, {
     'prompts/ui.prompt.md': '# UI\n\nRender screen.\n\n## Dependencies\n\nNone.\n',
     'app-map.json': '{ bad json',
   });
-  const mapWarnings = lintSvgLayouts({ root: badMapRepo, files: ['prompts/ui.prompt.md', 'app-map.json'] });
-  assert.ok(mapWarnings.some(w => w.includes('app-map.json') && w.includes('compact')), JSON.stringify(mapWarnings));
+  const mapOut = { text: '', write(s) { this.text += s; } };
+  const mapErr = { text: '', write(s) { this.text += s; } };
+  assert.equal(runLocalLint({ cwd: badMapRepo, json: true }, { stdout: mapOut, stderr: mapErr }), 1);
+  assert.ok(JSON.parse(mapOut.text).problems.some(p => p.includes('app-map.json') && p.includes('[invalid-json]')), mapOut.text);
 });

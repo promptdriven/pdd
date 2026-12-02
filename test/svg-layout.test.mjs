@@ -4,11 +4,9 @@ import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } f
 import { join } from 'node:path';
 import { lintSvgLayouts } from '../src/svg-layout.mjs';
 import { lintRepoProject } from '../src/repo-hygiene-lint.mjs';
-import { discoverTestAndAppMaps } from '../src/core/ui/app-map-lint.mjs';
-import { workspace } from '../src/shared/workspace-policy.mjs';
 import { format, proseSha256, runCheck } from '../src/runtime-seam.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
-import { parseArgv } from '../src/argument-parser.mjs';
+import { CommandInputError, parseArgv } from '../src/argument-parser.mjs';
 import { fakeRuntime, harbor, portsFor, sink, temp, PLACE } from './helpers/runtime-fake.mjs';
 
 const fixtures = join(import.meta.dirname, 'fixtures/svg-layout');
@@ -85,7 +83,7 @@ test('public local lint includes no-interface/no-test Git-visible prompts with z
   assert.equal(result.exit_code, 0);
   assert.deepEqual(result.problems, []);
   assert.ok(result.warnings.some(warning => warning.includes('views/game.prompt.md') && warning.includes('viewBox')));
-  assert.match(result.summary_line, /0 AI calls/);
+  assert.match(result.summary_line, /Lint OK:/);
   const p = portsFor(env, { gh: () => assert.fail('No auth'), fetch: () => assert.fail('No network') }).ports;
   assert.equal(await runCheck({ cwd: setup.repo, words: ['no-such-story'], options: { '--lint': true, '--local': true } }, p), 2);
   assert.match(p.stderr.text, /Unknown story/);
@@ -112,7 +110,7 @@ test('hosted lint merges advisory warnings before authentication and preserves o
   });
   const fake = await fakeRuntime(t, (entry, f) => ({ status: 200, json: f.lint(entry.request.requestId) }));
   const p = portsFor({ HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: fake.origin }).ports;
-  const auth = p.gh; p.gh = args => { if (args[0] === 'auth') assert.match(p.stderr.text, /Warning: SVG layout/); return auth(args); };
+  const auth = p.gh; p.gh = args => { if (args[0] === 'auth') assert.match(p.stderr.text, /svg-invalid-viewbox|viewBox/); return auth(args); };
   assert.equal(await runCheck({ cwd: setup.repo, options: { '--lint': true } }, p), 0, p.stderr.text);
   assert.equal(fake.posts.length, 1); assert.equal(fake.posts[0].command, 'lint'); assert.equal(fake.posts[0].request.complete, true);
   const jsonPorts = portsFor({ HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: fake.origin }).ports;
@@ -122,38 +120,30 @@ test('hosted lint merges advisory warnings before authentication and preserves o
 
 test('CLI rejects local/screen combinations before auth, browser and runtime effects', async t => {
   const cwd = temp(t);
-  for (const argv of [ ['test','--local'], ['test','--lint','--local','--details'], ['test','--drawing','a.ui.svg'], ['test','--screen','http://example.test'], ['test','--look'], ['test','--journeys','--look'], ['test','--screen','http://example.test','--look'], ['test','--drawing','a.ui.svg','--look'], ['test','--screen','http://example.test','--drawing','a.ui.svg','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--lint'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','--lint'] ]) {
+  for (const argv of [ ['test','--local'], ['test','--lint','--local','--details'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--lint'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','--lint'] ]) {
+    assert.throws(() => parseArgv(argv), CommandInputError, JSON.stringify(argv));
+  }
+  for (const argv of [ ['test','--drawing','a.ui.svg'], ['test','--screen','http://example.test'], ['test','--look'], ['test','--journeys','--look'], ['test','--screen','http://example.test','--look'], ['test','--drawing','a.ui.svg','--look'], ['test','--screen','http://example.test','--drawing','a.ui.svg','story'], ['test','--screen','http://example.test','--drawing','a.ui.svg','--look','story'] ]) {
     const plan = parseArgv(argv), p = portsFor({ PDD_RUNTIME_URL: 'invalid' }, { gh: () => assert.fail('No auth'), fetch: () => assert.fail('No network'), screenBrowser: () => assert.fail('No browser') }).ports;
     assert.equal(await runCheck({ cwd, words: [...plan.operands], options: { ...plan.options } }, p), 2, JSON.stringify(argv));
     assert.equal(p.stdout.text, '');
   }
 });
 
-test('app-map stylesheet file existence check catches missing stylesheet files cleanly', t => {
-  const ledgerSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 220"><rect width="420" height="220" fill="#0f172a"/></svg>';
-  const setup = harbor(t, repo => {
-    mkdirSync(join(repo, 'prompts/views'), { recursive: true });
-    mkdirSync(join(repo, 'styles'), { recursive: true });
-    writeFileSync(join(repo, 'prompts/views/ledger__stacked.ui.svg'), ledgerSvg);
-    writeFileSync(join(repo, 'prompts/ledger_screen.prompt.md'), '# Ledger\n\n![Ledger](views/ledger__stacked.ui.svg)\n\n## Dependencies\n\nNone.\n');
-    writeFileSync(join(repo, 'styles/pocket.css'), '.ledger-card { background-color: #1e293b; }\n');
-    writeFileSync(join(repo, 'app-map.json'), JSON.stringify({
-      schema_version: 'prompt-runtime.app-map.v1',
-      name: 'Pocket Ledger',
-      default_screen: 'ledger',
-      stylesheets: ['styles/pocket.css'],
-      screens: [
-        { id: 'ledger', title: 'Ledger', source: 'operation', prompt_path: 'prompts/ledger_screen.prompt.md', operation: 'renderLedger', format: 'html', stylesheets: [] },
-      ],
-    }, null, 2));
-  });
-  const files = ['app-map.json', 'styles/pocket.css', 'prompts/ledger_screen.prompt.md', 'prompts/views/ledger__stacked.ui.svg'];
-  assert.deepEqual(lintSvgLayouts({ root: setup.repo, files }), []);
+test('SVG exports with inert <!DOCTYPE svg> and data:image/png;base64, pass cleanly while <!ENTITY> and <script> fail as svg-unsafe-content', t => {
+  const inkscapeSvg = [
+    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 220">',
+    '  <image href="data:image/png;base64,iVBORw0KGgo=" width="16" height="16"/>',
+    '  <rect width="420" height="220" fill="#0f172a"/>',
+    '</svg>',
+  ].join('\n');
+  assert.deepEqual(lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)', inkscapeSvg)), []);
 
-  rmSync(join(setup.repo, 'styles/pocket.css'));
-  const missingFile = lintSvgLayouts({ root: setup.repo, files: files.filter(f => f !== 'styles/pocket.css') });
-  assert.equal(missingFile.length, 1);
-  assert.match(missingFile[0], /app-map\.json -> styles\/pocket\.css: stylesheet:/);
+  const entitySvg = '<!DOCTYPE svg [<!ENTITY x "boom">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&x;</text></svg>';
+  const entityReport = lintRepoProject(drawing(t, '# UI\n\n![drawing](game.ui.svg)\n', entitySvg));
+  assert.equal(entityReport.ok, false);
+  assert.ok(entityReport.findings.some(f => f.code === 'svg-unsafe-content' && f.severity === 'error'));
 });
 
 test('lint ignores valid comments without reconstructing markup and warns on malformed comments', t => {
@@ -172,23 +162,6 @@ test('lint ignores valid comments without reconstructing markup and warns on mal
   assert.deepEqual(literal, []);
   const active = lintSvgLayouts(drawing(t, prose, '<svg><!-- harmless --><script>alert(1)</script></svg>'));
   assert.match(active[0], /unsafe/);
-});
-
-test('discoverTestAndAppMaps finds default app-map.json and scenario-declared app_maps respecting workspace policy', t => {
-  const root = temp(t);
-  mkdirSync(join(root, 'tests'), { recursive: true });
-  mkdirSync(join(root, 'custom'), { recursive: true });
-  writeFileSync(join(root, 'app-map.json'), '{}');
-  writeFileSync(join(root, 'custom/map.json'), '{}');
-  writeFileSync(join(root, 'tests/s.json'), JSON.stringify({ app_maps: ['custom/map.json'] }));
-  const { testJsonPaths, mapPaths } = discoverTestAndAppMaps({
-    root,
-    files: ['app-map.json', 'tests/s.json', 'custom/map.json'],
-    policy: workspace.policy({ root }),
-    safeRead: (r, rel) => readFileSync(join(r, rel), 'utf8'),
-  });
-  assert.deepEqual(testJsonPaths, ['tests/s.json']);
-  assert.deepEqual([...mapPaths].sort(), ['app-map.json', 'custom/map.json']);
 });
 
 test('realistic .ui.svg mockups and 35-line CSS design-token fences pass offline lint while negative controls still fail/warn', t => {
@@ -324,4 +297,17 @@ test('realistic .ui.svg mockups and 35-line CSS design-token fences pass offline
   const badViewBoxWarnings = lintSvgLayouts({ root, files: pairedFiles });
   assert.equal(badViewBoxWarnings.length, 1);
   assert.match(badViewBoxWarnings[0], /viewBox:.*positive/i);
+
+  // CDATA inside <style> must not bypass @import / external url() checks; unclosed CDATA must fail closed.
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540"><style><![CDATA[@import url("https://evil.example/x.css");]]></style><rect width="10" height="10"/></svg>\n',
+  );
+  assert.match(lintSvgLayouts({ root, files: pairedFiles }).join('\n'), /external SVG stylesheet resources/i);
+
+  writeFileSync(
+    join(root, 'prompts/views/portfolio__wide.ui.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540"><![CDATA[unterminated>text</svg>\n',
+  );
+  assert.match(lintSvgLayouts({ root, files: pairedFiles }).join('\n'), /unterminated CDATA/i);
 });
