@@ -842,11 +842,31 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         }
     });
 
+    let home_tmp = tempdir().unwrap();
+    let home_dir = fs::canonicalize(home_tmp.path()).unwrap();
+    let home_str = home_dir.to_string_lossy().into_owned();
+    let fake_bin = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gh_shim = fake_bin.path().join("gh");
+        fs::write(
+            &gh_shim,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo test-token-123; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo testuser; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let path_str = format!("{}:{sys_path}", fake_bin.path().display());
+
     let state_str = state_dir.to_string_lossy().into_owned();
     let base_env = [
+        ("HOME", home_str.as_str()),
+        ("PATH", path_str.as_str()),
+        ("GH_TOKEN", "test-token-123"),
         ("PDD_RUNTIME_URL", origin.as_str()),
         ("PDD_STATE_DIR", state_str.as_str()),
-        ("PDD_AUTH_TOKEN", "test-token-123"),
     ];
 
     for argv in [
