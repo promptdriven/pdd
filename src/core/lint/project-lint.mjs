@@ -1,37 +1,99 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
-// Single-pass structural PDD-files-only project lint orchestrator (Layer-1 Core: ZERO autopilot/, ZERO runtime-seam/).
+// Single-pass unified offline structural PDD lint core (Layer-1 Core: ZERO autopilot/, ZERO runtime-seam/).
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { posix } from 'node:path';
 import { findTestPromptViolations, headerEntries, isTestOwnedPath, resolveOwners } from '../../file-owner.mjs';
 import { auditProductPlan } from '../../product-documents.mjs';
+import { parseExactScenarioJson } from '../../scenario-compile.mjs';
 import { isLintableStoryPath, lintStory } from '../../story-lint.mjs';
+import { collectSvgLayoutFindings } from '../../svg-layout.mjs';
 import { gitFiles } from '../../shared/git-context.mjs';
-import { causeText, isSecretPath } from '../../shared/safe-read.mjs';
-import { ROOT_TEST_SCENARIO_JSON_RE, TEST_SCENARIO_JSON_RE, looksLikePddScenarioText } from '../../shared/test-paths.mjs';
+import { isSecretPath } from '../../shared/safe-read.mjs';
+import { NON_SCENARIO_JSON_NAME_RE, ROOT_TEST_SCENARIO_JSON_RE, TEST_SCENARIO_JSON_RE, looksLikePddScenarioText } from '../../shared/test-paths.mjs';
 import { workspace } from '../../shared/workspace-policy.mjs';
-import { HEAD_BYTES, canonicalRepoPath, formatDiagnosticLine, formatTeachingDetail, readSafeHeadUtf8, readSafeUtf8, scrubChildEnv } from './diagnostics.mjs';
 import {
+  HEAD_BYTES,
+  canonicalRepoPath,
+  formatDiagnosticLine,
+  formatTeachingDetail,
+  readSafeHeadUtf8,
+  readSafeUtf8,
+  readSafeUtf8Detailed,
+} from './diagnostics.mjs';
+import {
+  APP_MAP_PATH_RE,
   EXAMPLE_DIR,
   FIXTURE_DIR,
   extractBoundModules,
   isEligibleProductionCodeFile,
   scenarioPromptRefs,
 } from './lint-scope.mjs';
-import { loadBaseTrustedLintCommands, loadBaseTrustedLintOverrides, loadProjectLintConfig } from './project-config.mjs';
-import { APP_MAP_PATH_RE, collectAppMapWholeEventRefFindings } from '../ui/app-map-lint.mjs';
+import { loadBaseTrustedLintOverrides, loadProjectLintConfig } from './project-config.mjs';
 import {
+  collectConflictMarkerFindings,
   collectMarkdownIntegrityFindings,
-  collectOperationsTableIntegrityFindings,
   collectPromptDependencyFindings,
   collectPromptStructureFindings,
 } from './prompt-rules.mjs';
+import { collectScenarioCompileFindings } from './scenario-compile-lint.mjs';
 import { DEFAULT_SCENARIO_MAX_STEPS, DEFAULT_SCENARIO_MAX_WORLD_BYTES, collectScenarioHygieneFindings } from './scenario-hygiene.mjs';
 import { collectStoryUnboundCriteriaFindings, isCandidateScenarioJson } from './story-criteria-parity.mjs';
 
-const STORY_HARD_ERROR_RULES = new Set(['story-missing-criteria']);
 const NON_SUPPRESSIBLE_CONFIG_CODES = new Set(['lint-config-invalid', 'lint-config-untrusted']);
+
+function discoverHeaderCandidates(realRoot, scopedFiles, scopedSet, { allowGitGrep = true } = {}) {
+  if (allowGitGrep) {
+    const res = spawnSync(
+      'git',
+      ['grep', '-I', '-l', '-z', '--untracked', '-e', 'Prompt: ', '-e', 'Generated from '],
+      { cwd: realRoot, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 },
+    );
+    if (!res.error && (res.status === 0 || res.status === 1) && res.stdout) {
+      const matched = res.stdout.toString('utf8').split('\0').filter(Boolean);
+      return [...new Set(matched)]
+        .filter(p => scopedSet.has(p) && isEligibleProductionCodeFile(p))
+        .sort();
+    }
+  }
+  return scopedFiles.filter(isEligibleProductionCodeFile);
+}
+
+function buildPairedStorySet(scopedFiles, readFile) {
+  const byStem = new Map();
+  for (const rel of scopedFiles) {
+    if (!isLintableStoryPath(rel)) continue;
+    const stem = posix.basename(rel).replace(/\.md$/i, '');
+    if (!byStem.has(stem)) byStem.set(stem, []);
+    byStem.get(stem).push(rel);
+  }
+  const paired = new Set();
+  for (const sc of scopedFiles.filter(isCandidateScenarioJson)) {
+    const fileName = posix.basename(sc);
+    if (NON_SCENARIO_JSON_NAME_RE.test(fileName)) continue;
+    const base = fileName.replace(/\.json$/i, '');
+    if (base === 'cases' || base.endsWith('-cases')) continue;
+    const raw = readFile(sc);
+    let doc = null;
+    if (typeof raw === 'string') {
+      try { doc = JSON.parse(raw); } catch { doc = null; }
+    }
+    if (doc && (Array.isArray(doc.cases) || String(doc.schema_version ?? '').startsWith('pdd.native-cases.'))) continue;
+    if (typeof doc?.story_path === 'string' && doc.story_path.trim()) {
+      paired.add(doc.story_path.trim().replace(/^\.\//, ''));
+      continue;
+    }
+    const owners = byStem.has(base) ? [base] : [];
+    for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
+      if (byStem.has(base.slice(0, at))) owners.push(base.slice(0, at));
+    }
+    if (owners.length === 1 && (byStem.get(owners[0]) ?? []).length === 1) {
+      paired.add(byStem.get(owners[0])[0]);
+    }
+  }
+  return paired;
+}
 
 function resolveTargetStories({ realRoot, scopedFiles, scopedSet, promptPaths, tests, targetPrompts }) {
   if (promptPaths === undefined && tests === undefined) return scopedFiles.filter(isLintableStoryPath);
@@ -73,33 +135,30 @@ function resolveTargetStories({ realRoot, scopedFiles, scopedSet, promptPaths, t
   return [...candidates].filter(p => scopedSet.has(p) && isLintableStoryPath(p)).sort();
 }
 
-export function runConfiguredLintCommands({ root, commands = [], timeoutMs = 120_000, env = process.env } = {}, ports = {}) {
-  const results = [], errors = [];
-  if (!Array.isArray(commands) || !commands.length) return { ok: true, results, errors };
-  const runner = ports.spawnSync ?? spawnSync;
-  const scrubbedEnv = scrubChildEnv(env);
-  for (const item of commands) {
-    const id = item?.id ?? 'lint-command', command = item?.command;
-    if (typeof command !== 'string' || !command.trim()) continue;
-    const proc = runner(command, { cwd: root, env: scrubbedEnv, shell: true, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-    const exitCode = typeof proc.status === 'number' ? proc.status : 1;
-    const ok = exitCode === 0 && !proc.error && !proc.signal;
-    const summary = causeText(proc.stderr || proc.stdout || proc.error?.message || (proc.signal ? `signal ${proc.signal}` : ''));
-    results.push({ id, command, ok, exitCode, signal: proc.signal ?? null, summary });
-    if (!ok) {
-      const detail = formatTeachingDetail({
-        invariant: `Configured native linter "${id}" (\`${command}\`) exited with ${proc.signal ? `signal ${proc.signal}` : `code ${exitCode}`}${summary ? `: ${summary}` : ''}`,
-        fix: `Fix the reported issues from \`${command}\``,
-        rerun: command,
-      });
-      errors.push(`Error: native lint command: pdd.json:1 [lint-command-failed:${id}] ${detail}`);
-    }
-  }
-  return { ok: errors.length === 0, results, errors };
-}
-
-export function lintRepoProject({ root, files, promptPaths, tests, scope, config, workspaceRoot, workspacePolicy, trustBaseRef, enforceBaseTrust = false, requireFullStoryCriteria = false } = {}) {
-  const empty = { ok: true, configured: false, warnings: [], errors: [], findings: [], commands: [], untrustedConfigOverrides: [], counts: { prompts: 0, stories: 0, scenarios: 0 } };
+export function lintRepoProject({
+  root,
+  files,
+  promptPaths,
+  tests,
+  scope,
+  config,
+  workspaceRoot,
+  workspacePolicy,
+  trustBaseRef,
+  enforceBaseTrust = false,
+  requireFullStoryCriteria = false,
+  includeSvg = true,
+} = {}) {
+  const empty = {
+    ok: true,
+    configured: false,
+    warnings: [],
+    errors: [],
+    findings: [],
+    notes: [],
+    untrustedConfigOverrides: [],
+    counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+  };
   if (!root || typeof root !== 'string') return empty;
   let realRoot, policy;
   try {
@@ -107,26 +166,20 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
     policy = workspacePolicy ?? workspace.policy({ root: typeof workspaceRoot === 'string' && workspaceRoot.trim() ? realpathSync(workspaceRoot) : realRoot });
   } catch { return empty; }
 
+  const hasCustomFiles = Array.isArray(files) && !scope;
   let rawFiles;
   try { rawFiles = Array.isArray(files) ? files : (Array.isArray(scope?.effectiveFiles) ? scope.effectiveFiles : gitFiles(realRoot)); } catch { return empty; }
 
   const lintConfig = loadProjectLintConfig(config !== undefined ? config : realRoot);
-  let effectiveDisabled = lintConfig.disabledRules;
-  let effectiveSeverities = lintConfig.ruleSeverities;
-  let effectiveCommands = lintConfig.commands;
-  let effectiveMutationCommand = lintConfig.mutationCommand ?? null;
+  let effectiveDisabled = new Set(lintConfig.disabledRules);
+  let effectiveSeverities = new Map(lintConfig.ruleSeverities);
   let effectiveScenarioConfig = {
     maxSteps: lintConfig.scenarioConfig?.maxSteps ?? DEFAULT_SCENARIO_MAX_STEPS,
     maxWorldBytes: lintConfig.scenarioConfig?.maxWorldBytes ?? DEFAULT_SCENARIO_MAX_WORLD_BYTES,
   };
   const untrustedConfigOverrides = [];
-  if (config === undefined && (enforceBaseTrust || trustBaseRef !== undefined)) {
+  if (config === undefined && enforceBaseTrust) {
     const baseTrusted = loadBaseTrustedLintOverrides(realRoot, { baseRef: trustBaseRef });
-    const baseCmds = loadBaseTrustedLintCommands(realRoot, { baseRef: trustBaseRef });
-    effectiveCommands = baseCmds.commands;
-    effectiveMutationCommand = baseCmds.mutationCommand ?? null;
-    if (baseCmds.skippedCommands) untrustedConfigOverrides.push('lint.commands');
-    if (baseCmds.skippedMutationCommand) untrustedConfigOverrides.push('lint.mutation_command');
     effectiveDisabled = new Set(baseTrusted.disabledRules);
     effectiveSeverities = new Map(baseTrusted.ruleSeverities);
     const baseMaxSteps = baseTrusted.scenarioConfig?.maxSteps ?? DEFAULT_SCENARIO_MAX_STEPS;
@@ -177,16 +230,41 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
 
   const allPrompts = scopedFiles.filter(p => p.endsWith('.prompt.md'));
   const allPromptSet = new Set(allPrompts);
-  const prodCodePaths = scopedFiles.filter(isEligibleProductionCodeFile);
   const promptCache = scope?.caches?.promptCache ?? new Map();
   const headCache = scope?.caches?.headCache ?? new Map();
   const fullCache = scope?.caches?.fullCache ?? new Map();
+  const detailedCache = new Map();
   const verifiedDirs = new Set();
-  const getPrompt = p => (promptCache.has(p) ? promptCache.get(p) : (promptCache.set(p, readSafeUtf8(realRoot, p, undefined, verifiedDirs)), promptCache.get(p)));
+  const readDetailed = p => {
+    if (detailedCache.has(p)) return detailedCache.get(p);
+    const res = readSafeUtf8Detailed(realRoot, p, undefined, verifiedDirs);
+    detailedCache.set(p, res);
+    if (res.status === 'ok') {
+      if (p.endsWith('.prompt.md')) promptCache.set(p, res.text);
+      else fullCache.set(p, res.text);
+    }
+    return res;
+  };
+  const getPrompt = p => {
+    if (promptCache.has(p)) return promptCache.get(p);
+    const res = readDetailed(p);
+    const val = res.status === 'ok' ? res.text : null;
+    promptCache.set(p, val);
+    return val;
+  };
   const getHead = p => (headCache.has(p) ? headCache.get(p) : (headCache.set(p, readSafeHeadUtf8(realRoot, p, HEAD_BYTES + 1, verifiedDirs)), headCache.get(p)));
-  const getFull = p => (fullCache.has(p) ? fullCache.get(p) : (fullCache.set(p, readSafeUtf8(realRoot, p, undefined, verifiedDirs)), fullCache.get(p)));
+  const getFull = p => {
+    if (fullCache.has(p)) return fullCache.get(p);
+    const res = readDetailed(p);
+    const val = res.status === 'ok' ? res.text : null;
+    fullCache.set(p, val);
+    return val;
+  };
 
-  const rawFindings = [...lintConfig.configErrors.map(err => ({ ...err, defaultSeverity: 'error' }))];
+  const rawFindings = [
+    ...(lintConfig.jsonErrors ?? []).map(err => ({ ...err, defaultSeverity: 'error' })),
+    ...lintConfig.configErrors.map(err => ({ ...err, defaultSeverity: 'error' })),
+  ];
   if (untrustedConfigOverrides.length > 0) {
     rawFindings.push({
       filePath: 'pdd.json',
@@ -197,23 +275,47 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
       defaultSeverity: 'warn',
       detail: formatTeachingDetail({
         invariant: `Working-tree/branch lint overrides (${untrustedConfigOverrides.join(', ')}) are not yet trusted on merge base and were ignored`,
-        fix: 'Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json or rules/lint/*.json',
-        rerun: 'pdd lint --diff',
+        fix: 'Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json',
+        rerun: 'pdd prove',
       }),
     });
   }
 
-  const ownedByPrompt = new Map(), ownersByCode = new Map(), heads = [], brokenHeaderCandidates = [];
+  // Unified `invalid-json` check for `pdd-bindings.json` when present.
   const rawBindings = scopedSet.has('pdd-bindings.json') ? getFull('pdd-bindings.json') : null;
+  if (typeof rawBindings === 'string') {
+    const checkBindings = !hasExplicitScope || scope.directFiles.has('pdd-bindings.json');
+    if (checkBindings) {
+      try { JSON.parse(rawBindings); } catch {
+        rawFindings.push({
+          filePath: 'pdd-bindings.json',
+          line: 1,
+          order: 0,
+          code: 'invalid-json',
+          category: 'json syntax',
+          defaultSeverity: 'error',
+          detail: formatTeachingDetail({
+            invariant: 'pdd-bindings.json contains invalid JSON',
+            fix: 'Repair the JSON syntax in pdd-bindings.json',
+            rerun: 'pdd lint',
+          }),
+        });
+      }
+    }
+  }
+
+  // Polyglot `broken-prompt-header` discovery via `git grep -I -l -z --untracked` (with head-scan fallback).
+  const headerCandidatePaths = discoverHeaderCandidates(realRoot, scopedFiles, scopedSet, { allowGitGrep: !hasCustomFiles });
+  const ownedByPrompt = new Map(), ownersByCode = new Map(), heads = [], brokenHeaderCandidates = [];
   const boundModulePaths = [...new Set(
     extractBoundModules(rawBindings)
       .map(e => e.module)
       .filter(m => scopedSet.has(m) && !isTestOwnedPath(m) && !m.endsWith('.prompt.md')),
   )];
-  const prodCodeSet = new Set(prodCodePaths);
-  const extraBoundPaths = boundModulePaths.filter(m => !prodCodeSet.has(m));
+  const headerCandSet = new Set(headerCandidatePaths);
+  const extraBoundPaths = boundModulePaths.filter(m => !headerCandSet.has(m));
 
-  for (const codePath of prodCodePaths) {
+  for (const codePath of headerCandidatePaths) {
     const head = getHead(codePath);
     heads.push({ path: codePath, content: head });
     if (typeof head !== 'string') continue;
@@ -228,7 +330,7 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
     heads.push({ path: extraPath, content: getHead(extraPath) });
   }
 
-  const ownershipPaths = extraBoundPaths.length ? [...prodCodePaths, ...extraBoundPaths].sort() : prodCodePaths;
+  const ownershipPaths = extraBoundPaths.length ? [...headerCandidatePaths, ...extraBoundPaths].sort() : headerCandidatePaths;
   const duplicateOwnerRows = [];
   if (allPrompts.length && ownershipPaths.length) {
     const promptRows = allPrompts.map(p => ({ path: p, content: getPrompt(p) })).filter(r => typeof r.content === 'string');
@@ -252,7 +354,7 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
   const targetPromptSet = new Set(targetPrompts);
 
   const reportCodeSet = hasExplicitScope
-    ? scope.codeFiles
+    ? new Set([...scope.codeFiles, ...[...scope.directFiles].filter(p => isEligibleProductionCodeFile(p))])
     : (isLegacyScoped
       ? new Set(ownershipPaths.filter(p => (ownersByCode.get(p) ?? []).some(o => targetPromptSet.has(o))))
       : null);
@@ -260,10 +362,15 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
   for (const { codePath, line, prompt } of brokenHeaderCandidates) {
     if (reportCodeSet && !reportCodeSet.has(codePath)) continue;
     rawFindings.push({
-      filePath: codePath, line, order: 1, code: 'broken-prompt-header', category: 'prompt ownership', defaultSeverity: 'error',
+      filePath: codePath,
+      line,
+      order: 1,
+      code: 'broken-prompt-header',
+      category: 'prompt ownership',
+      defaultSeverity: 'error',
       detail: formatTeachingDetail({
         invariant: `Prompt header in ${codePath} references "${prompt}", which does not exist as a Git-visible file`,
-        fix: `Update the \`// Prompt:\` / \`// Generated from\` header in ${codePath}:${line} to an existing .prompt.md path or remove it`,
+        fix: `Update the \`Prompt:\` / \`Generated from\` header in ${codePath}:${line} to an existing .prompt.md path or remove it`,
         rerun: 'pdd lint',
       }),
     });
@@ -272,7 +379,12 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
   for (const dup of duplicateOwnerRows) {
     if (reportCodeSet && !reportCodeSet.has(dup.path) && !dup.owners.some(o => targetPromptSet.has(o))) continue;
     rawFindings.push({
-      filePath: dup.path, line: 1, order: 2, code: 'duplicate-owner', category: 'prompt ownership', defaultSeverity: 'warn',
+      filePath: dup.path,
+      line: 1,
+      order: 2,
+      code: 'duplicate-owner',
+      category: 'prompt ownership',
+      defaultSeverity: 'warn',
       detail: formatTeachingDetail({
         invariant: `${dup.path} is explicitly owned by ${dup.owners.length} prompts (${dup.owners.join(', ')}); one prompt should own each file`,
         fix: `Keep a single owning prompt for ${dup.path} by removing duplicate Prompt headers or pdd-bindings.json entries`,
@@ -288,7 +400,12 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
     });
     for (const v of check.violations) {
       rawFindings.push({
-        filePath: v.prompt, line: 1, order: 1, code: 'misplaced-test-prompt', category: 'prompt ownership', defaultSeverity: 'warn',
+        filePath: v.prompt,
+        line: 1,
+        order: 1,
+        code: 'misplaced-test-prompt',
+        category: 'prompt ownership',
+        defaultSeverity: 'warn',
         detail: `${v.message.replace(/^Error:\s*/i, '')} Prompts own production modules, not test files.`,
         fix: v.kind === 'test-prompt-path' ? `Delete ${v.prompt} and keep test assertions in native test files` : `Remove test-file ownership (${v.targets.join(', ')}) from ${v.prompt}`,
       });
@@ -297,35 +414,82 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
   }
 
   for (const promptPath of targetPrompts) {
-    const content = getPrompt(promptPath);
-    if (typeof content !== 'string') continue;
-    const ownedPaths = ownedByPrompt.get(promptPath) ?? [];
-
+    const det = readDetailed(promptPath);
+    if (det.status === 'not-utf8') {
+      rawFindings.push({
+        filePath: promptPath,
+        line: 1,
+        order: 0,
+        code: 'file-not-utf8',
+        category: 'encoding',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${promptPath} is not valid UTF-8 text (contains NUL bytes or UTF-16 encoding)`,
+          fix: `Re-save ${promptPath} as UTF-8 without NUL bytes`,
+          rerun: 'pdd lint',
+        }),
+      });
+      continue;
+    }
+    if (det.status !== 'ok') continue;
+    const content = det.text;
     rawFindings.push(
+      ...collectConflictMarkerFindings(content, { path: promptPath }),
       ...collectMarkdownIntegrityFindings(content, { path: promptPath }),
-      ...collectOperationsTableIntegrityFindings(content, { path: promptPath }),
-      ...collectPromptStructureFindings(content, { path: promptPath, hasOwnedCode: ownedPaths.length > 0 }),
+      ...collectPromptStructureFindings(content, { path: promptPath }),
     );
   }
 
+  const storiesWithScenarios = buildPairedStorySet(scopedFiles, getFull);
   const targetStories = hasExplicitScope
     ? [...scope.stories].filter(p => scopedSet.has(p) && isLintableStoryPath(p)).sort()
     : resolveTargetStories({ realRoot, scopedFiles, scopedSet, promptPaths, tests, targetPrompts });
   for (const storyPath of targetStories) {
-    const content = getFull(storyPath);
-    if (typeof content !== 'string') continue;
-    rawFindings.push(...collectMarkdownIntegrityFindings(content, { path: storyPath }));
-    for (const problem of lintStory(content, { path: storyPath, criteriaHygiene: true }).problems) {
+    const det = readDetailed(storyPath);
+    if (det.status === 'not-utf8') {
       rawFindings.push({
-        filePath: storyPath, line: problem.line, order: 10, code: problem.code, category: 'Story hygiene',
-        defaultSeverity: STORY_HARD_ERROR_RULES.has(problem.code) ? 'error' : 'warn',
+        filePath: storyPath,
+        line: 1,
+        order: 0,
+        code: 'file-not-utf8',
+        category: 'encoding',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${storyPath} is not valid UTF-8 text (contains NUL bytes or UTF-16 encoding)`,
+          fix: `Re-save ${storyPath} as UTF-8 without NUL bytes`,
+          rerun: 'pdd lint',
+        }),
+      });
+      continue;
+    }
+    if (det.status !== 'ok') continue;
+    const content = det.text;
+    rawFindings.push(
+      ...collectConflictMarkerFindings(content, { path: storyPath }),
+      ...collectMarkdownIntegrityFindings(content, { path: storyPath }),
+    );
+    const hasPairedScenario = storiesWithScenarios.has(storyPath);
+    for (const problem of lintStory(content, { path: storyPath, criteriaHygiene: true, hasPairedScenario }).problems) {
+      rawFindings.push({
+        filePath: storyPath,
+        line: problem.line,
+        order: 10,
+        code: problem.code,
+        category: 'Story hygiene',
+        defaultSeverity: problem.severity ?? (problem.code === 'story-missing-criteria' ? 'error' : 'warn'),
         detail: problem.message,
         fix: problem.fix || `Update ${storyPath}:${problem.line} to satisfy Story hygiene rule "${problem.code}" (see \`pdd help prompting\`)`,
       });
     }
   }
   if (targetStories.length) {
-    rawFindings.push(...collectStoryUnboundCriteriaFindings({ realRoot, storyPaths: targetStories, scopedFiles, readFile: getFull, allowExplicitSubset: !requireFullStoryCriteria }));
+    rawFindings.push(...collectStoryUnboundCriteriaFindings({
+      realRoot,
+      storyPaths: targetStories,
+      scopedFiles,
+      readFile: getFull,
+      allowExplicitSubset: !requireFullStoryCriteria,
+    }));
   }
 
   const targetScenarios = hasExplicitScope
@@ -339,8 +503,36 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
             try { return scenarioPromptRefs(JSON.parse(raw)).some(r => targetPromptSet.has(r)); } catch { return false; }
           })
         : scopedFiles.filter(isCandidateScenarioJson)));
+
+  // Unified `invalid-json` for candidate scenario JSONs and app-map JSONs when present.
+  for (const sc of targetScenarios) {
+    if (!isCandidateScenarioJson(sc)) continue;
+    const raw = getFull(sc);
+    if (typeof raw !== 'string') continue;
+    try {
+      parseExactScenarioJson(raw);
+    } catch {
+      rawFindings.push({
+        filePath: sc,
+        line: 1,
+        order: 0,
+        code: 'invalid-json',
+        category: 'json syntax',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${sc} contains invalid JSON`,
+          fix: `Repair the JSON syntax in ${sc}`,
+          rerun: 'pdd lint',
+        }),
+      });
+    }
+  }
+
   if (targetScenarios.length) {
-    rawFindings.push(...collectScenarioHygieneFindings({ realRoot, scenarioPaths: targetScenarios, readFile: getFull, scenarioConfig: effectiveScenarioConfig }));
+    rawFindings.push(
+      ...collectScenarioCompileFindings({ realRoot, scenarioPaths: targetScenarios, scopedFiles, readFile: getFull }),
+      ...collectScenarioHygieneFindings({ realRoot, scenarioPaths: targetScenarios, readFile: getFull, scenarioConfig: effectiveScenarioConfig }),
+    );
   }
 
   const appMapCandidates = new Set(
@@ -363,13 +555,45 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
       }
     } catch {}
   }
-  const targetAppMaps = [...appMapCandidates].filter(p => scopedSet.has(p)).sort();
-  if (targetAppMaps.length) {
-    rawFindings.push(...collectAppMapWholeEventRefFindings({ appMapPaths: targetAppMaps, readFile: getFull }));
+  for (const mapPath of [...appMapCandidates].filter(p => scopedSet.has(p)).sort()) {
+    const raw = getFull(mapPath);
+    if (typeof raw !== 'string') continue;
+    try {
+      JSON.parse(raw);
+    } catch {
+      rawFindings.push({
+        filePath: mapPath,
+        line: 1,
+        order: 0,
+        code: 'invalid-json',
+        category: 'json syntax',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${mapPath} contains invalid JSON`,
+          fix: `Repair the JSON syntax in ${mapPath}`,
+          rerun: 'pdd lint',
+        }),
+      });
+    }
+  }
+
+  // Coded `.ui.svg` structural findings inside unified offline core (no duplicate missing-link errors).
+  const svgStats = { drawings: 0 };
+  if (includeSvg && targetPrompts.length > 0) {
+    const sharedReadCache = new Map([...promptCache, ...fullCache]);
+    rawFindings.push(
+      ...collectSvgLayoutFindings({
+        root: realRoot,
+        files: allowedFiles,
+        promptPaths: targetPrompts,
+        readCache: sharedReadCache,
+        statsOut: svgStats,
+        skipMissingDrawing: true,
+      }),
+    );
   }
 
   const promptFilterSet = isReportingScoped ? targetPromptSet : null;
-
   const deletedPrompts = hasExplicitScope
     ? [...(scope.deletedOrRenamedOldPaths ?? [])].filter(p => p.endsWith('.prompt.md'))
     : [];
@@ -387,7 +611,9 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
       const promptFiles = allPrompts.filter(p => mentionsExamples || !EXAMPLE_DIR.test(p)).map(p => ({ path: p, content: getPrompt(p) })).filter(r => typeof r.content === 'string');
       const filterProductByPrompt = hasExplicitScope ? !scope.productPlan : Boolean(promptFilterSet);
       for (const item of auditProductPlan({ mapText, planText, promptFiles }).findings) {
-        if (!filterProductByPrompt || (Array.isArray(item.relatedPrompts) && item.relatedPrompts.some(p => productPromptMatchSet.has(p)))) rawFindings.push({ ...item, defaultSeverity: 'warn' });
+        if (!filterProductByPrompt || (Array.isArray(item.relatedPrompts) && item.relatedPrompts.some(p => productPromptMatchSet.has(p)))) {
+          rawFindings.push({ ...item, defaultSeverity: 'warn' });
+        }
       }
     }
   }
@@ -406,10 +632,24 @@ export function lintRepoProject({ root, files, promptPaths, tests, scope, config
     findings.push({ path: item.filePath, line: item.line, code: item.code, category: item.category, severity, message: item.detail, formatted });
     if (severity === 'error') errors.push(formatted); else warnings.push(formatted);
   }
+  const testCount = targetScenarios.filter(sc => isCandidateScenarioJson(sc) && looksLikePddScenarioText(getFull(sc))).length;
   const counts = {
     prompts: targetPrompts.length,
     stories: targetStories.length,
-    scenarios: targetScenarios.filter(sc => isCandidateScenarioJson(sc) && looksLikePddScenarioText(getFull(sc))).length,
+    tests: testCount,
+    drawings: svgStats.drawings,
+    scenarios: testCount,
   };
-  return { ok: errors.length === 0, configured: lintConfig.configured, warnings, errors, findings, commands: effectiveCommands, mutationCommand: effectiveMutationCommand, untrustedConfigOverrides, counts };
+  return {
+    ok: errors.length === 0,
+    configured: lintConfig.configured,
+    warnings,
+    errors,
+    findings,
+    notes: [...(lintConfig.notes ?? [])],
+    effectiveDisabled,
+    effectiveSeverities,
+    untrustedConfigOverrides,
+    counts,
+  };
 }

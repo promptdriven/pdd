@@ -45,7 +45,7 @@ function expectedResult(answer) {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || !buildIsSafe(value.engine_sha)) {
     lines.push('PDD interpreter: unknown');
   } else {
-    lines.push(`PDD interpreter: ${value.engine_sha.toLowerCase()}`);
+    lines.push(`PDD interpreter: ${value.engine_sha.toLowerCase().slice(0, 8)}`);
     for (let i = 0; i < keys.length; i++) lines.push(`${labels[i]}: ${listDisplay(value.formats?.[keys[i]])}`);
   }
   return { exit_code: 0, stdout: lines.join('\n') + '\n', stderr: '' };

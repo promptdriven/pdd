@@ -111,7 +111,9 @@ test('3146 clear-and-target-prerequisites separates omitted problems and preserv
   const data=vector('clear-and-target-prerequisites');
   for(const missing of ['A','C','fallback'])await t.test(missing,async t=>{
     const setup=affectedFixture(t),path=join(setup.repo,`prompts/${missing==='fallback'?'C':missing}.prompt.md`);
-    writeFileSync(path,readFileSync(path,'utf8').split('<details>')[0]);commit(setup.repo);if(missing!=='fallback')setup.change('prompts/A.prompt.md');
+    const text=readFileSync(path,'utf8'),block=interfaceBlocks(text)[0],def=JSON.parse(block[1]);
+    delete def.limits.max_model_calls;def.prose_sha256=proseSha256(text);
+    writeFileSync(path,text.replace(block[1],JSON.stringify(def)));commit(setup.repo);if(missing!=='fallback')setup.change('prompts/A.prompt.md');
     const fake=await affectedRuntime(t,setup),result=await check(setup,fake,{options:{'--affected':true,'--cache-clear':true,'--json':true}});
     if(missing==='C'){assert.equal(result.code,0,result.ports.stderr.text);assert.deepEqual(sorted(checks(fake).map(row=>row.request.scenario)),sorted(data.expected.cache_clear_scope));}
     else {assert.notEqual(result.code,0);assert.equal(checks(fake).length,0);if(missing==='fallback'){assert.equal(result.output.baseline_report.availability,'available');assert.deepEqual(result.output.baseline_report.warnings,[]);}}
@@ -131,7 +133,8 @@ test('3146 invalid-option-combinations rejects before state/auth/network',async 
 
 test('3146 public-help-completion-and-docs publishes exact form and accepts flag',async t=>{
   const data=vector('public-help-completion-and-docs'),setup=affectedFixture(t);
-  const help=await cli(setup,['test','--help']);assert.equal(help.code,0);assert.ok(help.stdout.replace(/\n      /g,' ').includes(data.given.new_form));
+  const help=await cli(setup,['test','--help']);assert.equal(help.code,0);assert.match(help.stdout,/--affected/);
+  const fullHelp=await cli(setup,['test','--help','--all']);assert.equal(fullHelp.code,0);assert.ok(fullHelp.stdout.replace(/\n      /g,' ').includes(data.given.new_form));
   const completion=await cli(setup,['completion','bash']);assert.equal(completion.code,0);assert.match(completion.stdout,/--affected/);
   assert.ok(readFileSync(new URL('../docs/cli.md',import.meta.url),'utf8').includes(data.given.new_form));
 });

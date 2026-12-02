@@ -443,7 +443,7 @@ test("#3764: standalone PROMPT.md --cli works on plain CLI prompts, --no-open is
   assert.match(badOptPorts.stderr.text, /Fix:.*--page/);
   assert.doesNotMatch(badOptPorts.stderr.text, /Check the prompt, data and interpreter connection/);
 
-  // 5. `pdd . --help` separates direct CLI prefix options from session options
+  // 5. `pdd . --help` shows concise everyday help (with --no-open) and `pdd . --help --all` separates direct CLI prefix options from session options
   const helpRes = spawnSync(process.execPath, [BIN, ".", "--help"], {
     cwd: fx.repo,
     env: { PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
@@ -451,5 +451,15 @@ test("#3764: standalone PROMPT.md --cli works on plain CLI prompts, --no-open is
     timeout: 15000,
   });
   assert.equal(helpRes.status, 0, helpRes.stderr);
-  assert.match(helpRes.stdout, /Direct CLI prefix options:[\s\S]*--no-open/);
+  assert.match(helpRes.stdout, /--no-open/);
+  assert.match(helpRes.stdout, /pdd \. --help --all/);
+
+  const helpAllRes = spawnSync(process.execPath, [BIN, ".", "--help", "--all"], {
+    cwd: fx.repo,
+    env: { PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  assert.equal(helpAllRes.status, 0, helpAllRes.stderr);
+  assert.match(helpAllRes.stdout, /Direct CLI prefix options:[\s\S]*--no-open/);
 });
