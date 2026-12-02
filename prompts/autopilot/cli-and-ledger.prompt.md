@@ -45,28 +45,33 @@ fail-closed safety enforcement and zero English-judgment regexes.
   (positive `issue`, distinct `duplicate_of`, non-empty `children`, disjoint 6-slot placement),
   runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
   under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across
-  `[...acc, ...planned, ...bundleEdges]` before `linkBlockedBy`, and logs bundles. `tick` rejects
-  closed issues/PRs on `--issue N` with zero mutations/SOLVE calls, passes `open_issues_summary`
-  (<=50), `base_branch`, `repo_files` (<=2,000), `repo_files_truncated`, and `recent_commits` to
-  triage, and when `--issue` is omitted skips handled workpad statuses (`needs-person`, `duplicate`,
-  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`,
-  `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`,
-  `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on a newer trusted
-  non-claim/non-workpad comment. Validates `ISSUE-CLASSIFIER` (6 classes, 3 modes) and
-  `ISSUE-BEEFER` (`ready`/`needs-person`), posts `specMarkdown` to the single workpad and returns
-  `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, and worktree,
-  aborts (`claim-lost`) on failed heartbeat, skips bundled children and GraphQL-blocked issues,
-  filters hydrated `bundledChildren` (dropping closed/PR, `pdd:working`, externally blocked except
-  solely by parent, or untargeted handled children), normalizes `"#N"` in `SOLVE` `closed_issues`,
-  passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
-  and `recent_commits` to `SOLVE` (and `base_branch`, `protected_paths`, `recent_commits` to
-  `BREAK-IT`; `recent_commits` to `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks
-  Bucket-2 `outage` without burning `max_repair_rounds`, reads changed files via `-z` diff (with
-  `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA
-  changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort/non-fatally
-  and includes the pushed branch name in the workpad before removing the worktree; feeds `BREAK-IT`
-  diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing
-  `must_fix === []` and `<= 7` findings).
+  `[...acc, ...planned, ...bundleEdges]` before `linkBlockedBy`, and logs `independent`, `bundles`, and `dependencies`.
+  `tick` rejects closed issues/PRs on `--issue N` with zero mutations/SOLVE calls, passes `open_issues_summary` (<=50),
+  `base_branch`, `repo_files` (<=2,000), `repo_files_truncated`, and `recent_commits` to triage, and when `--issue` is
+  omitted applies zero-cost pre-filters before triage: skips `pdd:working`, `exclude_labels` (case-insensitive), missing
+  `cfg.label` when `require_label` is true, issues linked to an open PR (via open-PR closing keywords, Autopilot title/branch
+  `issue-N`, or best-effort GraphQL `closingIssuesReferences`), ledger quiet `out-of-scope` skips unless `updated_at`
+  changed or `cfg.label` was newly added, bundled children, GraphQL-blocked issues, and handled workpad statuses
+  (`needs-person`, `duplicate`, `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`,
+  `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`, `repair-exhausted`, `failed`,
+  `land-failed`), re-enabling `needs-person` on a newer trusted non-claim/non-workpad comment. Untargeted `tick` orders
+  candidates by `cfg.label` first, then latest `cluster` `independent` and `bundles` parents before remaining issues, and
+  scans a bounded triage batch (`max_triage_per_tick`, default `10`): runs read-only `ISSUE-CLASSIFIER` (7 classes
+  including `out-of-scope`, 3 modes) before claiming so `out-of-scope` records a quiet ledger skip (`issueUpdatedAt`,
+  `hadLabel`, `reason`) with zero GitHub comments or labels; claims remaining candidates for `ISSUE-BEEFER` (`ready`/
+  `needs-person`), workpad updates (with concise `classification.summary`), and `SOLVE`, releasing each non-ready claim
+  and continuing until a `ready` issue is found or the batch/candidates exhaust (returning `triaged-batch` when triaged
+  candidates exist and no PR needs `LAND`). On `repair-exhausted`, workpad `Checks` includes a concise redacted `priorFindings` summary.
+  Posts `specMarkdown` to the single workpad and returns `beef` JSON, enforces nested `try/finally` custody for local lock,
+  claim lease, and worktree, aborts (`claim-lost`) on failed heartbeat, filters hydrated `bundledChildren` (dropping closed/PR,
+  `pdd:working`, externally blocked except solely by parent, or untargeted handled children), normalizes `"#N"` in `SOLVE`
+  `closed_issues`, passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`), and
+  `recent_commits` to `SOLVE` (and `base_branch`, `protected_paths`, `recent_commits` to `BREAK-IT`; `recent_commits` to
+  `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks Bucket-2 `outage` without burning `max_repair_rounds`, reads
+  changed files via `-z` diff (with `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND`
+  SHA changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort/non-fatally and includes the
+  pushed branch name in the workpad before removing the worktree; feeds `BREAK-IT` diagnostics; passes 120 KB diff +
+  `base_branch` + `protected_paths` to `REVIEW`, enforcing `must_fix === []` and `<= 7` findings).
   Reviewer selection never collapses `availableProviders` to `[builderName]` merely because
   `--provider` chose the builder: uses explicit `deps.availableProviders`, else all configured
   providers when `deps.runStage`/`deps.spawnFn` is injected, else probes regular executable files

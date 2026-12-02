@@ -37,11 +37,12 @@ for Autopilot with zero external npm dependencies.
 - **Strict workflow schema validation.** Accepts only plain objects whose
   prototype is `Object.prototype` or `null` (rejecting custom prototypes,
   `Date`, `Map`, and `RegExp`) and reads all config, `hooks`, and `providers`
-  fields exclusively via own properties (`Object.hasOwn`). Accepts only 16
+  fields exclusively via own properties (`Object.hasOwn`). Accepts only 19
   top-level keys: `mode`, `allow_same_family_in_observe`, `base`, `label`,
-  `max_concurrent`, `max_turns`, `timeout_minutes`, `max_cost_usd`,
-  `max_repair_rounds`, `verify_command`, `merge_strategy`, `trusted_users`,
-  `protected_paths`, `hooks`, `metrics`, and `providers`. Rejects unknown keys
+  `require_label`, `exclude_labels`, `max_concurrent`, `max_triage_per_tick`,
+  `max_turns`, `timeout_minutes`, `max_cost_usd`, `max_repair_rounds`,
+  `verify_command`, `merge_strategy`, `trusted_users`, `protected_paths`,
+  `hooks`, `metrics`, and `providers`. Rejects unknown keys
   at top level, in `hooks` (`after_create`, `before_remove`), in optional
   `metrics` (`timezone`, `day_start`, `window`), and in provider entries
   (`family`, `cmd`, `read_only_cmd`, `prompt_via`, `model`, `account_pool`).
@@ -50,9 +51,13 @@ for Autopilot with zero external npm dependencies.
   non-empty `day_start` as 24-hour `HH:MM`, and non-empty `window` as
   `today`, `yesterday`, `<N>h` (`1..8760`), or `<N>d` (`1..365`).
   Defaults `mode` to `'observe'` only when omitted (never coerces invalid
-  values), defaults `allow_same_family_in_observe` to `false`, enforces numeric
-  bounds (normalizing `-0` to `0`: `max_concurrent` 1..16, `max_turns` 1..100,
-  `timeout_minutes` 1..240, `max_cost_usd` >0..500, `max_repair_rounds` 0..5),
+  values), defaults `allow_same_family_in_observe` to `false`, defaults
+  `require_label` to `false` (must be boolean when set), defaults
+  `exclude_labels` to `[]` (array of non-empty trimmed control-free label
+  strings, deduplicated preserving order), defaults `max_triage_per_tick` to
+  `10` (int `1..50`), enforces numeric bounds (normalizing `-0` to `0`:
+  `max_concurrent` 1..16, `max_turns` 1..100, `timeout_minutes` 1..240,
+  `max_cost_usd` >0..500, `max_repair_rounds` 0..5),
   validates git branch names via a strict positive allowlist
   (`/^[A-Za-z0-9_][A-Za-z0-9._/+-]{0,199}$/`, rejecting shell metacharacters,
   whitespace, control bytes, `@`, `HEAD`, `refs/...`, `..`, `//`, leading `-`,
@@ -102,7 +107,7 @@ for Autopilot with zero external npm dependencies.
 | Operation | Trusted source / guard | On invalid input or violation |
 |---|---|---|
 | `parseYamlFrontmatter` | Strict line-1 `---` YAML mapping | Throws `WorkflowValidationError` (`code: 'yaml_syntax'`) |
-| `validateWorkflowConfig` | Exact 16-key allowlist + `agy` guard + deep freeze | Throws `WorkflowValidationError` with `code` and `field` |
+| `validateWorkflowConfig` | Exact 19-key allowlist + `agy` guard + deep freeze | Throws `WorkflowValidationError` with `code` and `field` |
 | `loadWorkflow` | `origin/<base>:WORKFLOW.md` (`ls-tree` + OID) then bundled | Corrupt/symlink `origin/<base>` fails closed; ignores working tree |
 | `loadPlaybook` | Allowlisted `origin/<base>:.pdd/autopilot/<NAME>` (`ls-tree` + OID) | Rejects unknown names/traversal (`invalid_playbook_name`) & git symlinks (`symlink_rejected`) |
 | `ejectPlaybook` | `realpathSync(cwd)` + `lstatSync` + `O_NOFOLLOW` | Rejects symlinks (`symlink_rejected`) and overwrites (`file_exists`) |
