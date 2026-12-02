@@ -1,15 +1,13 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
-// 100% offline (<1s) CLI handler for `local: 'lint'` (0 AI, 0 network, 0 batch-state writes, structural PDD lint + --diff).
+// Unified 100% offline (<1s) lint core (`runOfflineLintCore`) and CLI handler (`runLocalLint`)
+// shared by `pdd lint`, `pdd lint --ai`, and `pdd prove` (0 AI, 0 network, 0 repo writes).
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { lintSvgLayouts as defaultLintSvgLayouts } from '../../svg-layout.mjs';
 import { gitFiles } from '../../shared/git-context.mjs';
 import { resolveLintScope } from './lint-scope.mjs';
-import { loadBaseTrustedLintCommands } from './project-config.mjs';
-import { lintRepoProject, runConfiguredLintCommands } from './project-lint.mjs';
+import { lintRepoProject } from './project-lint.mjs';
 import { runDiffSpotlight } from './test-inventory.mjs';
-import { formatUpstreamLinterReport, runUpstreamLinters } from './upstream-linters.mjs';
 
 function resolveGitRoot(cwd) {
   try {
@@ -25,86 +23,115 @@ function resolveGitRoot(cwd) {
   }
 }
 
-function formatOfflineSummary({ ok, counts, errorCount, warningCount }) {
-  const errLabel = `${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`;
-  const warnLabel = `${warningCount} ${warningCount === 1 ? 'warning' : 'warnings'}`;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+export function formatOfflineSummary({ ok, counts, errorCount, warningCount }) {
   const status = ok ? 'Lint OK' : 'Lint FAILED';
-  const storyScenarioCount = (counts.stories ?? 0) + (counts.scenarios ?? 0);
-  return `${status}: ${counts.prompts ?? 0} prompt(s), ${storyScenarioCount} story/scenario(s), ${counts.app_maps ?? 0} app-map(s), ${counts.drawings ?? 0} drawing(s) validated offline (${errLabel}, ${warnLabel})`;
+  const parts = [
+    plural(counts.prompts ?? 0, 'prompt', 'prompts'),
+    plural(counts.stories ?? 0, 'Story', 'Stories'),
+    plural(counts.tests ?? counts.scenarios ?? 0, 'test', 'tests'),
+  ];
+  if ((counts.drawings ?? 0) > 0) {
+    parts.push(plural(counts.drawings, 'drawing', 'drawings'));
+  }
+  return `${status}: ${parts.join(', ')} (${plural(errorCount, 'error', 'errors')}, ${plural(warningCount, 'warning', 'warnings')})`;
 }
 
 /**
- * Run deterministic offline PDD lint with 0 network calls, 0 AI calls, and 0 batch-state writes.
- * Clean repos print `Lint OK: N prompt(s), M story/scenario(s), K app-map(s), J drawing(s) validated offline (0 errors, 0 warnings)` to stdout with empty stderr.
+ * Unified offline structural lint core invoked by `pdd lint`, `pdd lint --ai`, and `pdd prove`.
+ * Runs 0 network calls, 0 AI calls, and performs 0 filesystem writes.
  */
-export function runLocalLint(
+export function runOfflineLintCore(
   {
     cwd = process.cwd(),
     words = [],
-    json = false,
     diff = undefined,
     baseRef = undefined,
-    runCommands = false,
-    trustWorkingTree = false,
     includeSvg = true,
-    includeUpstream = false,
+    enforceBaseTrust = false,
+    requireFullStoryCriteria = false,
+    strictBase = false,
     config,
     workspaceRoot,
     workspacePolicy,
-    env = process.env,
   } = {},
   ports = {},
 ) {
-  const stdout = ports.stdout ?? process.stdout;
-  const stderr = ports.stderr ?? process.stderr;
   const root = resolveGitRoot(cwd);
-
   let repoFiles = [];
   try {
-    repoFiles = (ports.gitFiles ?? gitFiles)(root);
+    repoFiles = Array.isArray(ports.files) ? ports.files : (ports.gitFiles ?? gitFiles)(root);
   } catch (err) {
     const msg = `Local lint failed to list repository files: ${err?.message || String(err)}. Run inside a Git repository.`;
-    if (json) stdout.write(`${JSON.stringify({ schema_version: 'pdd.local-lint.v1', ok: false, exit_code: 2, local_only: true, summary_line: msg, problems: [msg], warnings: [], findings: [] }, null, 2)}\n`);
-    else stderr.write(`${msg}\n`);
-    return 2;
+    return {
+      ok: false,
+      exitCode: 2,
+      usageError: msg,
+      root,
+      scope: null,
+      diff: null,
+      project: null,
+      counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+      problems: [msg],
+      warnings: [],
+      findings: [],
+      notes: [],
+      summaryLine: msg,
+    };
   }
 
   const isDiffRequested = diff !== undefined && diff !== false;
   const resolvedDiffBase = typeof diff === 'string' && diff.trim()
     ? diff.trim()
     : (typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : undefined);
-  const enforceBaseTrust = Boolean(isDiffRequested && !trustWorkingTree);
   const targetWords = Array.isArray(words) ? words : [];
 
-  // 1. In --diff mode, compute the Git diff FIRST so base-unavailable fails closed and working-tree deletions are stripped.
+  // 1. In --diff mode, resolve base & compute Git diff FIRST.
   let diffResult = null;
   if (isDiffRequested) {
-    diffResult = (ports.runDiffSpotlight ?? runDiffSpotlight)({ cwd: root, baseRef: resolvedDiffBase });
+    diffResult = (ports.runDiffSpotlight ?? runDiffSpotlight)({
+      cwd: root,
+      baseRef: resolvedDiffBase,
+      strictBase,
+    });
     if (diffResult && diffResult.baseAvailable === false) {
+      if (diffResult.invalidExplicitBase || diffResult.notGit) {
+        const msg = diffResult.baseError || `Invalid --diff base ref "${resolvedDiffBase}".`;
+        return {
+          ok: false,
+          exitCode: 2,
+          usageError: msg,
+          root,
+          scope: null,
+          diff: diffResult,
+          project: null,
+          counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+          problems: [msg],
+          warnings: [],
+          findings: [],
+          notes: [],
+          summaryLine: msg,
+        };
+      }
       const problems = diffResult.errors.map(e => e.formatted);
-      const warnings = diffResult.advisories.map(a => `Warning: ${a}`);
-      const counts = { prompts: 0, stories: 0, scenarios: 0, app_maps: 0, drawings: 0 };
-      const summaryLine = formatOfflineSummary({ ok: false, counts, errorCount: problems.length, warningCount: warnings.length });
-      const payload = {
-        schema_version: 'pdd.local-lint.v1',
+      const counts = { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 };
+      const summaryLine = formatOfflineSummary({ ok: false, counts, errorCount: problems.length, warningCount: 0 });
+      return {
         ok: false,
-        exit_code: 1,
-        local_only: true,
-        summary_line: summaryLine,
+        exitCode: 1,
+        usageError: null,
+        root,
+        scope: null,
+        diff: diffResult,
+        project: null,
         counts,
         problems,
-        warnings,
+        warnings: [],
         findings: [],
-        diff: diffResult,
+        notes: [],
+        summaryLine,
       };
-      if (json) {
-        stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-        return 1;
-      }
-      for (const warn of warnings) stdout.write(`${warn}\n`);
-      for (const err of problems) stderr.write(`${err}\n`);
-      stdout.write(`${summaryLine}\n`);
-      return 1;
     }
   }
 
@@ -122,14 +149,27 @@ export function runLocalLint(
   });
 
   if (scope.unmatched.length > 0) {
-    const problems = scope.unmatched.map(w => `No prompt, Story, or test matched "${w}". Run \`pdd files\` to list available Stories and prompts.`);
-    const summaryLine = `Lint FAILED: ${problems.length} unmatched target${problems.length === 1 ? '' : 's'} validated offline (0 AI calls, 0 network calls)`;
-    if (json) stdout.write(`${JSON.stringify({ schema_version: 'pdd.local-lint.v1', ok: false, exit_code: 2, local_only: true, summary_line: summaryLine, problems, unmatched: scope.unmatched, warnings: [], findings: [] }, null, 2)}\n`);
-    else { for (const p of problems) stderr.write(`${p}\n`); }
-    return 2;
+    const problems = scope.unmatched.map(w => `No prompt, Story, or test matched "${w}". Run \`pdd status --files\` to list available Stories and prompts.`);
+    const summaryLine = `Lint FAILED: ${problems.length} unmatched target${problems.length === 1 ? '' : 's'} (0 AI calls, 0 network calls)`;
+    return {
+      ok: false,
+      exitCode: 2,
+      usageError: problems.join('\n'),
+      unmatched: scope.unmatched,
+      root,
+      scope,
+      diff: diffResult,
+      project: null,
+      counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+      problems,
+      warnings: [],
+      findings: [],
+      notes: [],
+      summaryLine,
+    };
   }
 
-  // Combined `--diff` + explicit targets: re-run diff spotlight strictly scoped to the resolved target closure.
+  // Combined `--diff` + explicit targets: re-run diff spotlight scoped strictly to the resolved target closure.
   if (isDiffRequested && targetWords.length > 0) {
     const scopePaths = new Set([
       ...scope.directFiles,
@@ -140,149 +180,177 @@ export function runLocalLint(
       ...scope.testFiles,
       ...scope.appMaps,
     ]);
-    diffResult = (ports.runDiffSpotlight ?? runDiffSpotlight)({ cwd: root, baseRef: resolvedDiffBase, filterPaths: scopePaths });
+    diffResult = (ports.runDiffSpotlight ?? runDiffSpotlight)({
+      cwd: root,
+      baseRef: resolvedDiffBase,
+      filterPaths: scopePaths,
+      strictBase,
+    });
   }
 
-  // Share a single-pass read cache across lintRepoProject and lintSvgLayouts even in full-repo mode.
   if (!scope.caches) {
     scope.caches = { promptCache: new Map(), headCache: new Map(), fullCache: new Map() };
   }
-  const effectiveFiles = scope.effectiveFiles;
 
-  // 3. Run deterministic project lint strictly scoped while keeping full-repo lookup index intact.
+  // 3. Run unified deterministic project lint (includes coded `.ui.svg`, compact-scenario-compile, invalid-json, file-not-utf8, conflict-marker).
   const project = lintRepoProject({
     root,
-    files: effectiveFiles,
+    files: scope.effectiveFiles,
     scope,
     config,
     workspaceRoot,
     workspacePolicy,
     enforceBaseTrust,
     trustBaseRef: resolvedDiffBase,
+    requireFullStoryCriteria,
+    includeSvg,
   });
 
-  // 4. Run structural SVG/app-map/scenario checks strictly scoped while keeping full-repo lookup index intact.
-  const svgWarnings = [];
-  const scenarioErrors = [];
-  const svgStats = { appMaps: 0, drawings: 0 };
-  if (includeSvg && effectiveFiles.length > 0) {
-    try {
-      const lintSvg = ports.lintSvgLayouts ?? defaultLintSvgLayouts;
-      const sharedReadCache = new Map([...scope.caches.promptCache, ...scope.caches.fullCache]);
-      const svgArgs = scope.fullRepo
-        ? { root, files: effectiveFiles, includeShortDiagnostics: true, readCache: sharedReadCache, statsOut: svgStats }
-        : {
-            root,
-            files: effectiveFiles,
-            promptPaths: [...scope.prompts].sort(),
-            appMapPaths: [...scope.appMaps].sort(),
-            scenarioPaths: [...scope.scenarios].sort(),
-            includeShortDiagnostics: true,
-            readCache: sharedReadCache,
-            statsOut: svgStats,
-          };
-      const rawSvg = lintSvg(svgArgs);
-      if (Array.isArray(rawSvg)) {
-        for (const entry of rawSvg) {
-          if (typeof entry === 'string' && entry.includes('compact scenario compile failed [')) {
-            const m = entry.match(/^Warning:\s*([^\s:(]+)(?:\s*\(([^)]+)\))?:\s*(compact scenario compile failed \[[^\]]+\]:\s*[\s\S]*)$/);
-            if (m) {
-              const [, filePath, section, detail] = m;
-              const locDetail = section ? `(${section}) ${detail}` : detail;
-              scenarioErrors.push(`Error: scenario: ${filePath}:1 [compact-scenario-compile] ${locDetail}\n  Fix: Fix the compact scenario structure or operator in ${filePath} (see stories.md in the pdd skill or run \`pdd help prompting\`).\n  Rerun: pdd lint`);
-            } else {
-              scenarioErrors.push(entry.replace(/^Warning:\s*/, 'Error: scenario: '));
-            }
-          } else {
-            svgWarnings.push(entry);
-          }
-        }
-      }
-    } catch {
-      // Missing or unconfigured SVG layouts never block offline PDD lint.
-    }
+  // 4. Merge `--diff` findings respecting `lint.rules` / `lint.disable` and avoiding duplicate conflict-marker findings.
+  const disabled = project.effectiveDisabled ?? new Set();
+  const severities = project.effectiveSeverities ?? new Map();
+  const conflictLocs = new Set(
+    project.findings
+      .filter(f => f.code === 'conflict-marker')
+      .map(f => `${f.path}:${f.line}`),
+  );
+  const diffProblems = [];
+  const diffWarnings = [];
+  const diffFindings = [];
+  for (const err of diffResult?.errors ?? []) {
+    if (err.code === 'diff-conflict-marker' && conflictLocs.has(`${err.path}:${err.line}`)) continue;
+    if (disabled.has(err.code) || (err.code === 'diff-conflict-marker' && disabled.has('conflict-marker'))) continue;
+    const sev = severities.get(err.code)
+      ?? (err.code === 'diff-conflict-marker' ? severities.get('conflict-marker') : undefined)
+      ?? 'error';
+    if (sev === 'off') continue;
+    const formatted = sev === 'warn' ? err.formatted.replace(/^Error:/, 'Warning:') : err.formatted;
+    diffFindings.push({
+      path: err.path,
+      line: err.line,
+      code: err.code,
+      category: 'diff gate',
+      severity: sev,
+      message: formatted,
+      formatted,
+    });
+    if (sev === 'error') diffProblems.push(formatted);
+    else diffWarnings.push(formatted);
   }
 
-  let commandResult = null;
-  const commandWarnings = [];
-  if (runCommands) {
-    let cmdsToRun = [];
-    if (trustWorkingTree) {
-      cmdsToRun = project.commands;
-    } else {
-      const trusted = loadBaseTrustedLintCommands(root, { baseRef: resolvedDiffBase });
-      cmdsToRun = trusted.commands;
-      if (trusted.skippedUntrusted) {
-        const changedKeys = [
-          ...(trusted.skippedCommands ? ['"lint.commands"'] : []),
-          ...(trusted.skippedMutationCommand ? ['"lint.mutation_command"'] : []),
-        ].join(' and ') || '"lint.commands"';
-        commandWarnings.push(`Warning: lint config: pdd.json:1 [lint-commands-untrusted] Working-tree changes to ${changedKeys} were skipped because only merge-base pdd.json commands are trusted by default.`);
-      }
-    }
-    if (cmdsToRun.length > 0) {
-      commandResult = (ports.runConfiguredLintCommands ?? runConfiguredLintCommands)(
-        { root, commands: cmdsToRun, env },
-        ports,
-      );
-    }
-  }
-
-  const upstreamResult = (includeUpstream && scope.fullRepo)
-    ? (ports.runUpstreamLinters ?? runUpstreamLinters)(root, { env }, ports)
-    : null;
-
-  const problems = [
-    ...project.errors,
-    ...scenarioErrors,
-    ...(diffResult ? diffResult.errors.map(e => e.formatted) : []),
-    ...(commandResult ? commandResult.errors : []),
-    ...(upstreamResult ? upstreamResult.errors : []),
-  ];
-  const warnings = [
-    ...new Set([
-      ...svgWarnings,
-      ...project.warnings,
-      ...commandWarnings,
-      ...(diffResult ? diffResult.advisories.map(a => `Warning: ${a}`) : []),
-    ]),
+  const problems = [...project.errors, ...diffProblems];
+  const warnings = [...new Set([...project.warnings, ...diffWarnings])];
+  const findings = [...project.findings, ...diffFindings];
+  const notes = [
+    ...(project.notes ?? []),
+    ...(diffResult?.note ? [diffResult.note] : []),
   ];
   const exitCode = problems.length > 0 ? 1 : 0;
   const ok = exitCode === 0;
   const counts = {
     prompts: project.counts?.prompts ?? 0,
     stories: project.counts?.stories ?? 0,
-    scenarios: project.counts?.scenarios ?? 0,
-    app_maps: svgStats.appMaps,
-    drawings: svgStats.drawings,
+    tests: project.counts?.tests ?? project.counts?.scenarios ?? 0,
+    drawings: project.counts?.drawings ?? 0,
+    scenarios: project.counts?.tests ?? project.counts?.scenarios ?? 0,
   };
   const summaryLine = formatOfflineSummary({ ok, counts, errorCount: problems.length, warningCount: warnings.length });
 
-  const payload = {
-    schema_version: 'pdd.local-lint.v1',
+  return {
     ok,
-    exit_code: exitCode,
-    local_only: true,
-    summary_line: summaryLine,
+    exitCode,
+    usageError: null,
+    root,
+    scope,
+    diff: diffResult,
+    project,
     counts,
     problems,
     warnings,
-    findings: project.findings,
-    ...(diffResult ? { diff: diffResult } : {}),
-    ...(commandResult ? { commands: commandResult.results } : {}),
-    ...(upstreamResult && upstreamResult.results.length ? { upstream_linters: upstreamResult.results } : {}),
+    findings,
+    notes,
+    summaryLine,
+  };
+}
+
+/**
+ * Run deterministic offline PDD lint with 0 network calls, 0 AI calls, and 0 repo writes.
+ */
+export function runLocalLint(
+  {
+    cwd = process.cwd(),
+    words = [],
+    json = false,
+    diff = undefined,
+    baseRef = undefined,
+    includeSvg = true,
+    enforceBaseTrust = false,
+    config,
+    workspaceRoot,
+    workspacePolicy,
+  } = {},
+  ports = {},
+) {
+  const stdout = ports.stdout ?? process.stdout;
+  const stderr = ports.stderr ?? process.stderr;
+
+  const core = runOfflineLintCore(
+    {
+      cwd,
+      words,
+      diff,
+      baseRef,
+      includeSvg,
+      enforceBaseTrust,
+      config,
+      workspaceRoot,
+      workspacePolicy,
+    },
+    ports,
+  );
+
+  if (core.exitCode === 2) {
+    if (json) {
+      stdout.write(`${JSON.stringify({
+        schema_version: 'pdd.local-lint.v1',
+        ok: false,
+        exit_code: 2,
+        local_only: true,
+        summary_line: core.summaryLine,
+        counts: core.counts,
+        problems: core.problems,
+        ...(core.unmatched ? { unmatched: core.unmatched } : {}),
+        warnings: [],
+        findings: [],
+      }, null, 2)}\n`);
+    } else {
+      for (const p of core.problems) stderr.write(`${p}\n`);
+    }
+    return 2;
+  }
+
+  const payload = {
+    schema_version: 'pdd.local-lint.v1',
+    ok: core.ok,
+    exit_code: core.exitCode,
+    local_only: true,
+    summary_line: core.summaryLine,
+    counts: core.counts,
+    problems: core.problems,
+    warnings: core.warnings,
+    findings: core.findings,
+    ...(core.notes.length ? { notes: core.notes } : {}),
+    ...(core.diff ? { diff: core.diff } : {}),
   };
 
   if (json) {
     stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    return exitCode;
+    return core.exitCode;
   }
 
-  if (upstreamResult && upstreamResult.results.length > 0) {
-    stdout.write(formatUpstreamLinterReport(upstreamResult.results));
-  }
-  for (const warn of warnings) stdout.write(`${warn}\n`);
-  for (const err of problems) stderr.write(`${err}\n`);
-  stdout.write(`${summaryLine}\n`);
-  return exitCode;
+  for (const note of core.notes) stdout.write(`${note}\n`);
+  for (const warn of core.warnings) stdout.write(`${warn}\n`);
+  for (const err of core.problems) stderr.write(`${err}\n`);
+  stdout.write(`${core.summaryLine}\n`);
+  return core.exitCode;
 }

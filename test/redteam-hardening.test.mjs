@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { extractFrontmatterPorts } from '../src/core/lint/prompt-metadata.mjs';
 import { lintRepoProject } from '../src/core/lint/project-lint.mjs';
 import { runLocalLint } from '../src/core/lint/run-local-lint.mjs';
-import { runDiffSpotlight } from '../src/core/lint/test-inventory.mjs';
+import { detectShadowBinaries } from '../src/core/gate/prove-guards.mjs';
 import { auditProductPlan } from '../src/core/product/plan-audit.mjs';
 import { resolveProductRepository } from '../src/core/product/github-state.mjs';
 import { EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED, runProve } from '../src/core/prove.mjs';
@@ -93,8 +93,8 @@ test('Attack 6: YAML 1.2 zero-indent frontmatter ports and base-trusted lint con
     'rules/lint/disable.json': JSON.stringify({ disable: ['broken-dependency-link'] }),
   });
   const diffOut = makeSink(), diffErr = makeSink();
-  const diffCode = runLocalLint({ cwd: repo, diff: 'main', json: true }, { stdout: diffOut, stderr: diffErr });
-  assert.equal(diffCode, 1, 'working-tree lint.disable must NOT silence error in pdd lint --diff');
+  const diffCode = runLocalLint({ cwd: repo, diff: 'main', json: true, enforceBaseTrust: true }, { stdout: diffOut, stderr: diffErr });
+  assert.equal(diffCode, 1, 'working-tree lint.disable must NOT silence error under base-trusted lint');
   const diffPayload = JSON.parse(diffOut.text);
   assert.ok(diffPayload.problems.some(p => p.includes('[broken-dependency-link]')));
   assert.ok(diffPayload.warnings.some(w => w.includes('[lint-config-untrusted]')));
@@ -129,9 +129,8 @@ test('Attack 2: shadow node_modules/.bin/node fails closed, package.json scripts
   writeFiles(repo, { 'node_modules/.bin/node': '#!/bin/sh\nexit 0\n' });
   chmodSync(join(repo, 'node_modules/.bin/node'), 0o755);
 
-  const shadowLint = runDiffSpotlight({ cwd: repo, baseRef: 'main' });
-  assert.equal(shadowLint.ok, false);
-  assert.ok(shadowLint.errors.some(e => e.code === 'diff-shadow-bin' && e.path === 'node_modules/.bin/node'));
+  const shadowHits = detectShadowBinaries(repo);
+  assert.ok(shadowHits.some(hit => hit.path === 'node_modules/.bin/node'));
 
   const shadowProve = await runProve({ cwd: repo, base: 'main', json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(shadowProve.exitCode, EXIT_FAILED);
@@ -153,11 +152,16 @@ test('Attack 2: shadow node_modules/.bin/node fails closed, package.json scripts
   // Restore package.json and src/app.mjs.
   execFileSync('git', ['checkout', '--', 'package.json', 'src/app.mjs'], { cwd: repo });
 
-  // 3. pdd.json and rules/lint/*.json trigger harnessEdits advisory in runDiffSpotlight
-  writeFiles(repo, { 'rules/lint/custom.json': JSON.stringify({ rules: {} }) });
-  const harnessDiff = runDiffSpotlight({ cwd: repo, baseRef: 'main' });
-  assert.ok(harnessDiff.harnessEdits.includes('rules/lint/custom.json'));
+  // 3. Unrecognized rules/lint/*.json files cannot disable lint rules (pdd.json is the single lint config source)
+  writeFiles(repo, {
+    'rules/lint/custom.json': JSON.stringify({ disable: ['broken-dependency-link'] }),
+    'prompts/broken.prompt.md': '# Broken\n\n## Dependencies\n- [missing](nope.prompt.md)\n',
+  });
+  const rulesRes = lintRepoProject({ root: repo });
+  assert.equal(rulesRes.ok, false);
+  assert.ok(rulesRes.errors.some(e => e.includes('[broken-dependency-link]')));
   rmSync(join(repo, 'rules'), { recursive: true, force: true });
+  rmSync(join(repo, 'prompts'), { recursive: true, force: true });
 });
 
 test('Attack 5: fail-closed multi-part plan/map aliases, unparseable plan/boundaries, and prove blocks unwired boundaries', async t => {

@@ -220,7 +220,7 @@ test('whole-project ., leading interpreter options, explicit subcommand priority
 
   // Explicit subcommands always route FIRST
   assert.equal(parseArgv(['test', 'prompts/app.prompt.md']).commandId, 'check');
-  assert.equal(parseArgv(['update', 'prompts/app.prompt.md']).commandId, 'update');
+  assert.equal(parseArgv(['status', '--changed', 'prompts/app.prompt.md']).commandId, 'status');
   assert.equal(parseArgv(['owner', 'prompts/app.prompt.md']).commandId, 'owner');
   assert.equal(parseArgv(['lint', 'prompts/app.prompt.md']).commandId, 'lint');
   assert.equal(parseArgv(['--version']).commandId, 'version');
@@ -230,6 +230,12 @@ test('whole-project ., leading interpreter options, explicit subcommand priority
   // Removed commands & typos refuse cleanly with exit 2
   for (const [argv, expected] of [
     [['approve', 'prompts/app.prompt.md'], 'pdd approve was removed. Review and approve prompt changes directly in chat or GitHub PR review.'],
+    [['files'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['files', '--json'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['update'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
+    [['update', 'prompts/app.prompt.md'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
+    [['help', 'files'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['help', 'update'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
     [['simulate'], 'pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.'],
     [['simulate', 'prompts/app.prompt.md'], 'pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.'],
     [['sim'], 'pdd sim was removed. Run pdd <PROMPT.md|STORY> instead.'],
@@ -390,7 +396,7 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
   writeFileSync(join(fx.repo, 'tests/fixtures/sample.json'), '{"ok":true}\n');
   const subStoryHelp = runBin(['user_stories/my-story.md', '--help'], { cwd: join(fx.repo, 'sub'), home: fx.home, state: fx.state });
   assert.equal(subStoryHelp.status, 0, subStoryHelp.stderr);
-  assert.match(subStoryHelp.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
+  assert.match(subStoryHelp.stdout, /Usage: pdd \[options\] <PROMPT\.md\|STORY\|\.> \[args\.\.\.\]/);
   const fixtureRefused = runBin(['tests/fixtures/sample.json'], { cwd: fx.repo, home: fx.home, state: fx.state });
   assert.equal(fixtureRefused.status, 2);
   assert.match(fixtureRefused.stderr, /Unknown command "tests\/fixtures\/sample\.json"/);

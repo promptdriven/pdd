@@ -175,6 +175,8 @@ export async function runStepAgentProcess({
   tiering = null,
   cwd,
   env = process.env,
+  leaseEnv = null,
+  requireCloud = false,
   input = '',
   signal,
   timeoutMs = 120_000,
@@ -185,6 +187,7 @@ export async function runStepAgentProcess({
   accountsPorts = {},
 } = {}) {
   const childEnv = { ...env, ...definition?.env };
+  const cloudLeaseEnv = leaseEnv ? { ...leaseEnv } : childEnv;
   const overrideExplicitModel = Boolean(tiering && typeof tiering === 'object' && tiering.overrideExplicitModel === true);
   const hasModelOpt = model !== null && model !== undefined;
   const caller = inspectCallerArgs(args, overrideExplicitModel || hasModelOpt);
@@ -200,12 +203,15 @@ export async function runStepAgentProcess({
   let cloudMod = null;
   if ((launch.agent === 'codex' || launch.agent === 'claude') && childEnv.PDD_CLOUD_STEP_ISOLATED !== '1') {
     const loaded = await import('../login-pool.mjs');
-    if (loaded.isCloudAccountsActive({ env: childEnv, provider: launch.agent }, accountsPorts)) cloudMod = loaded;
+    if (loaded.isCloudAccountsActive({ env: cloudLeaseEnv, provider: launch.agent }, accountsPorts)) cloudMod = loaded;
   }
   let result;
   let activeAccount = null;
   try {
     if (!cloudMod) {
+      if (requireCloud) {
+        throw Object.assign(new Error(`No enrolled PDD Cloud ${launch.agent} account is active.`), { code: 'cloud_not_enrolled' });
+      }
       result = await run(launch.command, childArgs, { cwd, env: childEnv, input, signal, timeoutMs, maxBytes });
     } else {
       const triedIds = [];
@@ -219,42 +225,42 @@ export async function runStepAgentProcess({
         try {
           leaseReply = await cloudMod.leaseCloudAccount(
             { provider: launch.agent, skipAccountIds: triedIds, holderId: `step-${phase || 'cli'}` },
-            { cwd, env: childEnv, timeoutMs: accountsPorts?.leaseTimeoutMs ?? 15_000 },
+            { cwd, env: cloudLeaseEnv, timeoutMs: accountsPorts?.leaseTimeoutMs ?? 15_000 },
             accountsPorts,
           );
         } catch (leaseErr) {
-          if (!triedIds.length && (leaseErr?.code === 'timeout' || leaseErr?.code === 'network_error' || leaseErr?.code === 'missing_auth_token')) {
+          if (!requireCloud && !triedIds.length && (leaseErr?.code === 'timeout' || leaseErr?.code === 'network_error' || leaseErr?.code === 'missing_auth_token')) {
             result = await run(launch.command, childArgs, { cwd, env: childEnv, input, signal, timeoutMs, maxBytes });
             break;
           }
           throw leaseErr;
         }
         if (leaseReply?.state === 'all_cooling') {
-          if (!triedIds.length && !leaseReply.wake_at) {
+          if (!requireCloud && !triedIds.length && !leaseReply.wake_at) {
             let fallBackLocal = false;
             try {
-              const listed = await cloudMod.cloudAccountsRequest('GET', '/v1/accounts', { cwd, env: childEnv, timeoutMs: accountsPorts?.leaseTimeoutMs ?? 1500 }, accountsPorts);
+              const listed = await cloudMod.cloudAccountsRequest('GET', '/v1/accounts', { cwd, env: cloudLeaseEnv, timeoutMs: accountsPorts?.leaseTimeoutMs ?? 1500 }, accountsPorts);
               const accessible = (Array.isArray(listed?.accounts) ? listed.accounts : []).filter(a => a && !a.revoked);
               if (!accessible.some(a => a.provider === launch.agent)) {
-                const saved = cloudMod.readCloudAccountsState({ env: childEnv }, accountsPorts);
+                const saved = cloudMod.readCloudAccountsState({ env: cloudLeaseEnv }, accountsPorts);
                 const nextProviders = [...new Set(accessible.map(a => a.provider).filter(Boolean))];
                 const nextActive = Object.fromEntries(Object.entries(saved.active ?? {}).filter(([p]) => nextProviders.includes(p)));
                 const prevCodex = saved.active?.codex;
                 if (prevCodex && (!nextActive.codex || (prevCodex.managed_codex_gateway === true && !nextActive.codex?.managed_codex_gateway))) {
                   try {
-                    cloudMod.restoreLocalCodexGatewayConfig({ env: childEnv, previousModelProvider: prevCodex.previous_codex_model_provider ?? null, removeAuthFile: !nextActive.codex }, accountsPorts);
+                    cloudMod.restoreLocalCodexGatewayConfig({ env: cloudLeaseEnv, previousModelProvider: prevCodex.previous_codex_model_provider ?? null, removeAuthFile: !nextActive.codex }, accountsPorts);
                   } catch {}
                 }
                 const prevClaude = saved.active?.claude;
                 if (prevClaude && !nextActive.claude) {
-                  try { cloudMod.restoreLocalClaudeGatewayConfig?.({ env: childEnv }, accountsPorts); } catch {}
+                  try { cloudMod.restoreLocalClaudeGatewayConfig?.({ env: cloudLeaseEnv }, accountsPorts); } catch {}
                 }
                 const nextCooling = Object.fromEntries(Object.entries(saved.cooling ?? {}).filter(([p]) => nextProviders.includes(p)));
-                cloudMod.writeCloudAccountsState({ enrolled: accessible.length > 0, providers: nextProviders, active: nextActive, cooling: nextCooling }, { env: childEnv }, accountsPorts);
+                cloudMod.writeCloudAccountsState({ enrolled: accessible.length > 0, providers: nextProviders, active: nextActive, cooling: nextCooling }, { env: cloudLeaseEnv }, accountsPorts);
                 fallBackLocal = true;
               }
             } catch {
-              if (!cloudMod.readCloudAccountsState({ env: childEnv }, accountsPorts).active?.[launch.agent]) fallBackLocal = true;
+              if (!cloudMod.readCloudAccountsState({ env: cloudLeaseEnv }, accountsPorts).active?.[launch.agent]) fallBackLocal = true;
             }
             if (fallBackLocal) {
               result = await run(launch.command, childArgs, { cwd, env: childEnv, input, signal, timeoutMs, maxBytes });
@@ -266,7 +272,7 @@ export async function runStepAgentProcess({
         }
         const acc = leaseReply?.account;
         if (acc && cloudMod.isReauthRequiredAccount?.(acc)) {
-          cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: childEnv }, accountsPorts);
+          cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: cloudLeaseEnv }, accountsPorts);
           if (!acc.account_id || triedIds.includes(acc.account_id) || triedIds.length >= 24) {
             throw Object.assign(new Error(`All ${launch.agent} Cloud accounts require re-authentication or are cooling.`), { code: 'reauth_required', wakeAt: null });
           }
@@ -287,7 +293,7 @@ export async function runStepAgentProcess({
         prevAccountId = acc?.account_id ?? null;
         if ((typeof acc?.five_hour_used_percent === 'number' && acc.five_hour_used_percent >= 100)
           || (typeof acc?.weekly_used_percent === 'number' && acc.weekly_used_percent >= 100)) {
-          await cloudMod.reportCloudAccountUsage(acc.account_id, { ...acc, limit_reached: true }, { cwd, env: childEnv, timeoutMs: 1500 }, accountsPorts).catch(() => {});
+          await cloudMod.reportCloudAccountUsage(acc.account_id, { ...acc, limit_reached: true }, { cwd, env: cloudLeaseEnv, timeoutMs: 1500 }, accountsPorts).catch(() => {});
           triedIds.push(acc.account_id);
           if (triedIds.length < 12) continue;
         }
@@ -323,7 +329,7 @@ export async function runStepAgentProcess({
         const combined = `${result?.stderr ?? ''}\n${result?.stdout ?? ''}`;
         if (result?.code !== 0 && acc?.account_id && triedIds.length < 12 && !triedIds.includes(acc.account_id)) {
           if (cloudMod.isExplicitReauthCodeFailure?.(combined)) {
-            cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: childEnv }, accountsPorts);
+            cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: cloudLeaseEnv }, accountsPorts);
             triedIds.push(acc.account_id);
             burstRetried = false;
             continue;
@@ -336,7 +342,7 @@ export async function runStepAgentProcess({
           if (cloudMod.isReauthRequiredFailure?.(combined)) {
             const isBorrowed = acc.is_owner === false || (acc.is_owner == null && acc.shared === true);
             if (!isBorrowed) {
-              cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: childEnv }, accountsPorts);
+              cloudMod.markLocalAccountReauthRequired?.(acc.account_id, { env: cloudLeaseEnv }, accountsPorts);
             }
             triedIds.push(acc.account_id);
             burstRetried = false;
@@ -360,7 +366,7 @@ export async function runStepAgentProcess({
             }
           }
           const report = cloudMod.extractRateLimitReport(combined, windows, now());
-          await cloudMod.reportCloudAccountUsage(acc.account_id, report, { cwd, env: childEnv, timeoutMs: 1500 }, accountsPorts).catch(() => {});
+          await cloudMod.reportCloudAccountUsage(acc.account_id, report, { cwd, env: cloudLeaseEnv, timeoutMs: 1500 }, accountsPorts).catch(() => {});
           triedIds.push(acc.account_id);
           burstRetried = false;
           continue;

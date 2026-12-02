@@ -6,6 +6,7 @@ import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkd
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { isTestOwnedPath } from '../file-owner.mjs';
+import { formatGitRequiredError, plural, pluralWord } from '../shared/cli-format.mjs';
 import { READONLY_PROVIDERS, redactReadonlyOutput, runReadonlyAgent } from '../shared/readonly-agent.mjs';
 import { causeText } from '../shared/safe-read.mjs';
 import { executableMissing } from '../shared/subprocess.mjs';
@@ -13,7 +14,8 @@ import { COLOCATED_TEST_PATH_RE, TEST_SCENARIO_JSON_RE, TEST_TARGET_FILE_RE, det
 import { canonicalRepoPath, formatTeachingDetail, readSafeUtf8, resolveDefaultBaseRef, scrubChildEnv } from './lint/diagnostics.mjs';
 import { lintRepoProject } from './lint/project-lint.mjs';
 import { compileGlobMatcher } from '../shared/glob-match.mjs';
-import { detectShadowBinaries, formatShadowBinaryError, runDiffSpotlight } from './lint/test-inventory.mjs';
+import { detectShadowBinaries, formatShadowBinaryError } from './gate/prove-guards.mjs';
+import { runDiffSpotlight } from './lint/test-inventory.mjs';
 import { runFormalVerification } from './formal-verify.mjs';
 import { classifyVerifyPathTier, detectHostCapabilities, formatProofTiersLine, inspectMultiPartIntegrationGuard, loadVerifyConfig, matchCapabilities, matchVerifyPaths, summarizeProofTiers } from './verify-paths.mjs';
 
@@ -82,7 +84,7 @@ function findSetupFailureLine(stderr, stdout) {
 }
 
 const gitExec = (cwd, args) => spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-const resolveGitRoot = cwd => { const r = gitExec(cwd, ['rev-parse', '--show-toplevel']); return r.status === 0 && r.stdout.trim() ? realpathSync(r.stdout.trim()) : realpathSync(cwd); };
+const resolveGitRoot = cwd => { const r = gitExec(cwd, ['rev-parse', '--show-toplevel']); return r.status === 0 && r.stdout.trim() ? realpathSync(r.stdout.trim()) : null; };
 const resolveCommit = (root, ref) => { const r = gitExec(root, ['rev-parse', '--verify', `${ref}^{commit}`]); return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null; };
 
 const SEPARATOR_LINE_RE = /^[=\-*_~#\s]+$/;
@@ -905,7 +907,7 @@ async function runBugContrastProve(
       base: null, head: null, notProvedReasons: [`Offline merge-base between HEAD and "${requestedBase}" could not be resolved locally.`],
     };
     if (json) stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
-    else stderr.write(`Not proved: offline base ref "${requestedBase}" not found locally.\n`);
+    else stderr.write(`Not proved. Base branch "${requestedBase}" was not found locally.\nFix: pdd prove --base <branch> (for example: pdd prove --base HEAD~1)\n`);
     return { exitCode: EXIT_NOT_PROVED, outcome: OUTCOME_NOT_PROVED, receipt };
   }
 
@@ -1049,6 +1051,7 @@ export async function runProve(
     cwd = process.cwd(),
     base,
     focused = false,
+    verbose = false,
     test,
     expect,
     overlay,
@@ -1064,6 +1067,10 @@ export async function runProve(
 ) {
   const stdout = ports.stdout ?? process.stdout, stderr = ports.stderr ?? process.stderr;
   const root = resolveGitRoot(cwd);
+  if (!root) {
+    stderr.write(`${formatGitRequiredError('pdd prove')}\n`);
+    return { exitCode: EXIT_USAGE, outcome: OUTCOME_FAILED, receipt: null };
+  }
   const resolvedIdleMs = idleTimeoutMs ?? ports.idleTimeoutMs ?? DEFAULT_IDLE_WINDOW_MS;
   const explicitRepeatThreshold = repeatLoopThreshold !== undefined || ports.repeatLoopThreshold !== undefined;
   const resolvedRepeat = repeatLoopThreshold ?? ports.repeatLoopThreshold ?? DEFAULT_REPEAT_LOOP_THRESHOLD;
@@ -1089,7 +1096,7 @@ export async function runProve(
 
   const lint = lintRepoProject({ root, enforceBaseTrust: true, trustBaseRef: baseSha || baseRef || undefined, requireFullStoryCriteria: true });
   completedPhases.push({ phase: 'lint', status: lint.ok ? 'ok' : 'failed' });
-  const diff = runDiffSpotlight({ cwd: root, baseRef: baseSha || baseRef || undefined });
+  const diff = runDiffSpotlight({ cwd: root, baseRef: baseSha || baseRef || undefined, strictBase: true });
   completedPhases.push({ phase: 'diff', status: diff.ok ? 'ok' : 'failed' });
   const notProvedReasons = [];
 
@@ -1104,7 +1111,7 @@ export async function runProve(
       test: null, formal: null, paths: [], notProvedReasons,
     };
     if (json) stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
-    else stdout.write(`Not proved:\n${notProvedReasons.map(r => `  - ${r}`).join('\n')}\n`);
+    else stdout.write(`Not proved. ${notProvedReasons[0]}\nFix: pdd prove --base <branch> (for example: pdd prove --base HEAD~1)\n`);
     return { exitCode: EXIT_NOT_PROVED, outcome: OUTCOME_NOT_PROVED, receipt };
   }
 
@@ -1136,7 +1143,7 @@ export async function runProve(
   }
   const changedReferencedScripts = detectUntrustedReferencedScriptEdits(root, baseSha, allVerifyCommands, diff.touchedFiles);
   if (changedReferencedScripts.length > 0) {
-    notProvedReasons.push(`Working-tree/branch edits to verify-referenced script(s) (${changedReferencedScripts.join(', ')}) are not yet trusted on merge base; human review required.`);
+    notProvedReasons.push(`Working-tree/branch edits to verify-referenced ${pluralWord(changedReferencedScripts.length, 'script')} (${changedReferencedScripts.join(', ')}) are not yet trusted on merge base; human review required.`);
   }
   const usesPytest = allVerifyCommands.some(c => typeof c === 'string' && /\bpytest\b/i.test(c));
   const changedPytestConfigs = usesPytest ? detectPytestConfigEdits(root, baseSha, diff.touchedFiles) : [];
@@ -1170,6 +1177,7 @@ export async function runProve(
   let testResult = null;
   let formalResult = null;
   let abortedPhase = null;
+  let skipFullTest = false;
   const { matched, changedSurfaces, unmappedSurfaces } = matchVerifyPaths(baseVerify, diff.touchedFiles, { root, baseSha });
   const pathResults = [];
   const scrubbedBaseEnv = scrubChildEnv(env);
@@ -1270,7 +1278,7 @@ export async function runProve(
     }
 
     // 2. Run the full repository test suite after fast checks complete (unless --focused covers all changed surfaces).
-    const skipFullTest = focused === true && unmappedSurfaces.length === 0 && (matched.length > 0 || changedSurfaces.length === 0);
+    skipFullTest = focused === true && unmappedSurfaces.length === 0 && (matched.length > 0 || changedSurfaces.length === 0);
     if (!skipFullTest) {
       if (testCommand) {
         const testEnv = resolveStepEnv('test', null, testCommand);
@@ -1326,7 +1334,7 @@ export async function runProve(
       }
     }
   }
-  if (unmappedSurfaces.length > 0) notProvedReasons.push(`No verify.paths recipe covers changed production surface(s): ${unmappedSurfaces.join(', ')}.`);
+  if (unmappedSurfaces.length > 0) notProvedReasons.push(`No verify.paths recipe covers changed production ${pluralWord(unmappedSurfaces.length, 'surface')}: ${unmappedSurfaces.join(', ')}.`);
   const multiPartGuard = inspectMultiPartIntegrationGuard(root, baseVerify, { executedPathResults: pathResults, changedSurfaces });
   if (multiPartGuard.applicable && !multiPartGuard.covered && multiPartGuard.reason) {
     notProvedReasons.push(multiPartGuard.reason);
@@ -1334,7 +1342,7 @@ export async function runProve(
 
   const touchedSet = new Set(diff.touchedFiles);
   for (const finding of lint.findings) {
-    if (finding.code === 'product-boundary-unwired' || finding.code === 'product-boundaries-unparseable') {
+    if (finding.code === 'product-boundary-unwired') {
       notProvedReasons.push(`${finding.path}:${finding.line} [${finding.code}] ${finding.message}`);
     } else if (finding.code === 'story-unbound-criteria') {
       const slug = finding.path.split('/').at(-1).replace(/\.md$/i, '');
@@ -1343,22 +1351,22 @@ export async function runProve(
       if (touched) notProvedReasons.push(`${finding.path}:${finding.line} [story-unbound-criteria] ${finding.message}`);
     }
   }
-  if (diff.newSkips.length > 0) {
-    notProvedReasons.push(`[diff-new-skips] Diff introduces ${diff.newSkips.length} new skipped test(s) (${diff.newSkips.slice(0, 6).map(s => `${s.path}:${s.line} ${s.name}`).join(', ')}); human review required.`);
+  if (diff.newSkips?.length > 0) {
+    notProvedReasons.push(`[diff-new-skips] Diff introduces ${plural(diff.newSkips.length, 'new skipped test')} (${diff.newSkips.slice(0, 6).map(s => `${s.path}:${s.line} ${s.name}`).join(', ')}); human review required.`);
   }
-  if (diff.assertionDrops.length > 0) {
-    notProvedReasons.push(`[diff-assertion-drops] Diff reduces assertion count in ${diff.assertionDrops.length} kept test(s) (${diff.assertionDrops.slice(0, 6).map(a => `${a.path}::${a.name} ${a.before}->${a.after}`).join(', ')}); human review required.`);
+  if (diff.assertionDrops?.length > 0) {
+    notProvedReasons.push(`[diff-assertion-drops] Diff reduces assertion count in ${plural(diff.assertionDrops.length, 'kept test')} (${diff.assertionDrops.slice(0, 6).map(a => `${a.path}::${a.name} ${a.before}->${a.after}`).join(', ')}); human review required.`);
   }
-  if (diff.removedTests.length > 0) {
-    notProvedReasons.push(`[diff-removed-tests] Diff removes ${diff.removedTests.length} test(s) (${diff.removedTests.slice(0, 6).map(r => `${r.path}::${r.name}`).join(', ')}); human review required.`);
+  if (diff.removedTests?.length > 0) {
+    notProvedReasons.push(`[diff-removed-tests] Diff removes ${plural(diff.removedTests.length, 'test')} (${diff.removedTests.slice(0, 6).map(r => `${r.path}::${r.name}`).join(', ')}); human review required.`);
   }
-  if (diff.tableDrops.length > 0) {
+  if (diff.tableDrops?.length > 0) {
     notProvedReasons.push(`[diff-table-drops] Diff reduces table-driven test case count in ${diff.tableDrops.map(t => `${t.path} (${t.before}->${t.after})`).join(', ')}; human review required.`);
   }
   if (diff.mockOnlyBoundaryTests?.length > 0) {
     for (const entry of diff.mockOnlyBoundaryTests) {
       const detail = formatTeachingDetail({
-        invariant: `Changed I/O/subprocess boundary file(s) (${entry.prodFiles.join(', ')}) are only covered by mocked tests (${entry.testFiles.join(', ')}) with zero real unmocked boundary calls`,
+        invariant: `Changed I/O/subprocess boundary ${pluralWord(entry.prodFiles.length, 'file')} (${entry.prodFiles.join(', ')}) are only covered by mocked tests (${entry.testFiles.join(', ')}) with zero real unmocked boundary calls`,
         fix: `Add a real non-mocked integration test exercising ${entry.prodFiles.join(', ')} against an actual local server or subprocess`,
         rerun: 'pdd prove',
       });
@@ -1391,13 +1399,57 @@ export async function runProve(
     test: testResult, formal: formalResult, paths: pathResults, proofTiers, notProvedReasons,
   };
 
+  if (json) {
+    stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
+    return { exitCode, outcome, receipt };
+  }
+
   const scopeSuffix = statusFailed
-    ? ' (unknown checkout cleanliness)'
-    : (dirty ? ` (working tree, uncommitted changes: ${dirtyFiles.slice(0, 4).join(', ')})` : '');
+    ? ' (working-tree status unknown)'
+    : (dirty ? ` (uncommitted changes${verbose ? `: ${dirtyFiles.slice(0, 4).join(', ')}` : ''})` : '');
   const formalLine = formalResult?.summary || 'Formal: not-applicable';
-  if (json) stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
-  else if (outcome === OUTCOME_PROVED) stdout.write(`Proved${scopeSuffix}: lint clean, tests passed, ${pathResults.length} verify path(s) green. ${formalLine}.\n${proofTiersLine}\n`);
-  else if (outcome === OUTCOME_NOT_PROVED) stdout.write(`Not proved${scopeSuffix} (${formalLine}):\n${notProvedReasons.map(r => `  - ${r}`).join('\n')}\n${proofTiersLine}\n`);
-  else { for (const err of failedErrors) stderr.write(`${err}\n`); stderr.write(`Failed${scopeSuffix} (${formalLine}): ${failedErrors.length} check(s) failed.\n${proofTiersLine}\n`); }
+  const formalApplicable = !((formalResult?.state ?? 'not-applicable') === 'not-applicable' && formalLine === 'Formal: not-applicable');
+  const stepLines = [`Compared with ${baseRef} (${baseSha.slice(0, 7)})${scopeSuffix}:`];
+  stepLines.push(lint.ok ? '  ✓ Lint clean' : `  ✗ Lint ${plural(lint.errors.length, 'error')}`);
+  if (testResult) {
+    if (testResult.ok) stepLines.push(`  ✓ Tests ${testResult.command} passed`);
+    else if (testResult.notProved) stepLines.push(`  – Tests ${testResult.command} not proved`);
+    else stepLines.push(`  ✗ Tests ${testResult.command} failed`);
+  } else if (skipFullTest) {
+    stepLines.push('  – Tests skipped (--focused)');
+  } else if (testCommand) {
+    stepLines.push('  – Tests not run');
+  } else {
+    stepLines.push('  – Tests none detected');
+  }
+  if (pathResults.length === 0) {
+    stepLines.push(unmappedSurfaces.length > 0
+      ? `  – User paths ${plural(unmappedSurfaces.length, 'unmapped surface')}`
+      : '  – User paths none needed');
+  } else {
+    const okPaths = pathResults.filter(p => p.status === 'proved').length;
+    const failedPaths = pathResults.filter(p => p.status === 'failed').length;
+    if (failedPaths > 0) stepLines.push(`  ✗ User paths ${okPaths}/${pathResults.length} passed (${failedPaths} failed)`);
+    else if (okPaths === pathResults.length) stepLines.push(`  ✓ User paths ${plural(pathResults.length, 'path')} passed`);
+    else stepLines.push(`  – User paths ${okPaths}/${pathResults.length} passed`);
+  }
+  if (verbose || formalApplicable) {
+    const formalIcon = formalResult?.errors?.length ? '✗' : ((formalResult?.state === 'proved_solver_code' || formalResult?.state === 'bounded') ? '✓' : '–');
+    stepLines.push(`  ${formalIcon} ${formalLine}`);
+  }
+  if (verbose) stepLines.push(proofTiersLine);
+
+  if (outcome === OUTCOME_PROVED) {
+    stdout.write(`${stepLines.join('\n')}\nProved.\n`);
+  } else if (outcome === OUTCOME_NOT_PROVED) {
+    const reasonLines = notProvedReasons.map(r => `  - ${r}`);
+    const hasFixHint = notProvedReasons.some(r => /\bFix:/.test(r));
+    const fixLine = hasFixHint ? '' : '\nFix: resolve the items above and rerun `pdd prove`.';
+    stdout.write(`${stepLines.join('\n')}\n${reasonLines.join('\n')}\nNot proved. ${plural(notProvedReasons.length, 'thing')} to fix.${fixLine}\n`);
+  } else {
+    stderr.write(`${stepLines.join('\n')}\n`);
+    for (const err of failedErrors) stderr.write(`${err}\n`);
+    stderr.write(`Failed. ${plural(failedErrors.length, 'thing')} to fix.\n`);
+  }
   return { exitCode, outcome, receipt };
 }

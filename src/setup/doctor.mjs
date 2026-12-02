@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import * as nativeFs from 'node:fs';
 import { homedir as nativeHomedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
-import { diagnoseHostInstalls, resolveCanonicalPddTarget, shortenHomePath } from '../path-diagnostic.mjs';
+import { diagnoseHostInstalls, resolveCanonicalPddTarget } from '../path-diagnostic.mjs';
+import { plural, shortenHomePath } from '../shared/cli-format.mjs';
 import { quoteShellArg } from '../shared/install-kind.mjs';
 import { PACKAGE_ROOT } from '../shared/package-root.mjs';
 import { PDD_SKILL_NAMES, RETIRED_SKILL_NAMES } from '../shared/skills-install.mjs';
@@ -515,7 +516,7 @@ function checkMcpHealth({ cwd, env, home, fs, platform, installDiagnosis }) {
       detected: Boolean(claudeDir && safeExists(claudeDir, fs)) || safeExists(claudeFile, fs) || executableOnPath('claude', env, fs, platform),
     }] : []),
     ...(geminiFile ? [{
-      name: 'Gemini CLI',
+      name: 'Gemini',
       file: geminiFile,
       boundary: join(home, '.gemini'),
       toml: false,
@@ -986,6 +987,40 @@ export function collectDoctorReport(options = {}, ports = {}) {
 
 export function formatDoctorReport(report, { home } = {}) {
   const fmt = p => cleanText(shortenHomePath(p, home));
+  const fmtFix = fix => {
+    const cleaned = cleanText(fix);
+    if (!home || !cleaned) return cleaned;
+    return cleaned.replace(/--prefix\s+(?:'([^']+)'|(\S+))/g, (match, quoted, bare) => {
+      const rawPrefix = quoted ?? bare;
+      const shortened = shortenHomePath(rawPrefix, home);
+      if (shortened === rawPrefix) return match;
+      const tail = shortened.slice(1);
+      if (!tail) return '--prefix ~';
+      if (/^[A-Za-z0-9_./@-]+$/.test(tail)) return `--prefix ${shortened}`;
+      return `--prefix ~${quoteShellArg(tail)}`;
+    });
+  };
+  const pushSectionItems = items => {
+    const counts = new Map();
+    const formatted = items.map(item => {
+      const fix = item.fix ? fmtFix(item.fix) : null;
+      if (fix) counts.set(fix, (counts.get(fix) ?? 0) + 1);
+      return { bullet: item.bullet, fix };
+    });
+    const sharedFixes = [];
+    const seenShared = new Set();
+    for (const entry of formatted) {
+      lines.push(`  • ${entry.bullet}`);
+      if (!entry.fix) continue;
+      if ((counts.get(entry.fix) ?? 0) === 1) {
+        lines.push(`    fix: ${entry.fix}`);
+      } else if (!seenShared.has(entry.fix)) {
+        seenShared.add(entry.fix);
+        sharedFixes.push(entry.fix);
+      }
+    }
+    for (const fix of sharedFixes) lines.push(`    fix: ${fix}`);
+  };
   const { runtime, installs, skills, mcp, gh } = report.checks;
   const safeVersion = cleanText(runtime.pdd_version ?? 'unknown');
   const lines = [`pdd doctor (${safeVersion})`, ''];
@@ -997,7 +1032,7 @@ export function formatDoctorReport(report, { home } = {}) {
     ? `Node v${cleanText(runtime.node_version)}`
     : `Node v${cleanText(runtime.node_version)} (requires >= ${cleanText(runtime.min_node_version)})`;
   lines.push(`${runtimeIcon} CLI & Node      pdd ${safeVersion} (${cleanText(runtime.install_kind)} · ${fmt(displayCurrentBin)}) · ${nodeDetail}`);
-  if (runtime.remediation) lines.push(`    fix: ${cleanText(runtime.remediation)}`);
+  if (runtime.remediation) lines.push(`    fix: ${fmtFix(runtime.remediation)}`);
 
   // 2. Installs & shell PATH
   const installIcon = installs.status === 'ok' ? '✓' : '⚠';
@@ -1010,29 +1045,34 @@ export function formatDoctorReport(report, { home } = {}) {
     const splitNote = installs.shell_splits.length > 0
       ? `; ${installs.shell_splits.map(s => `${cleanText(s.name)} -lc`).join(', ')} mismatch`
       : '';
-    lines.push(`${installIcon} Installs & PATH ${count} pdd install${count === 1 ? '' : 's'} detected${splitNote}`);
+    lines.push(`${installIcon} Installs & PATH ${plural(count, 'pdd install')} detected${splitNote}`);
+    const installItems = [];
     for (const dup of installs.duplicates) {
       const ver = dup.version ? cleanText(dup.version) : (dup.versionTimedOut ? 'version timed out' : 'version unknown');
       const label = dup.shadowsCurrent ? 'shadowing PATH' : cleanText(dup.kind);
-      lines.push(`  • ${fmt(dup.path)} (${ver}, ${label})`);
-      if (dup.remediation) lines.push(`    fix: ${cleanText(dup.remediation)}`);
+      installItems.push({ bullet: `${fmt(dup.path)} (${ver}, ${label})`, fix: dup.remediation });
     }
     for (const split of installs.shell_splits) {
       const ver = split.version ? ` (${cleanText(split.version)})` : '';
       const currVer = runtime.pdd_version ? ` (${safeVersion})` : '';
-      lines.push(`  • shell split: ${cleanText(split.name)} -lc resolves ${fmt(split.resolvedPath)}${ver} instead of ${fmt(displayCurrentBin)}${currVer}`);
-      if (split.remediation && !installs.duplicates.some(d => d.remediation === split.remediation)) {
-        lines.push(`    fix: ${cleanText(split.remediation)}`);
-      }
+      installItems.push({
+        bullet: `shell split: ${cleanText(split.name)} -lc resolves ${fmt(split.resolvedPath)}${ver} instead of ${fmt(displayCurrentBin)}${currVer}`,
+        fix: split.remediation,
+      });
     }
     if (installs.unscoped_npm.foreign) {
-      lines.push(`  • unrelated npm package "pdd" at ${fmt(installs.unscoped_npm.foreign)}`);
-      if (installs.unscoped_npm.remediation) lines.push(`    fix: ${cleanText(installs.unscoped_npm.remediation)}`);
+      installItems.push({
+        bullet: `unrelated npm package "pdd" at ${fmt(installs.unscoped_npm.foreign)}`,
+        fix: installs.unscoped_npm.remediation,
+      });
     }
     if (installs.unscoped_npm.legacy) {
-      lines.push(`  • unscoped npm package "pdd" at ${fmt(installs.unscoped_npm.legacy)}`);
-      if (installs.unscoped_npm.remediation) lines.push(`    fix: ${cleanText(installs.unscoped_npm.remediation)}`);
+      installItems.push({
+        bullet: `unscoped npm package "pdd" at ${fmt(installs.unscoped_npm.legacy)}`,
+        fix: installs.unscoped_npm.remediation,
+      });
     }
+    pushSectionItems(installItems);
   }
 
   // 3. Agent skills
@@ -1044,11 +1084,8 @@ export function formatDoctorReport(report, { home } = {}) {
     lines.push(`${skillsIcon} Agent skills    ${okParts.length ? okParts.join(', ') : 'none configured'} (${safeVersion})`);
   } else {
     const skillFindings = report.findings.filter(f => f.check === 'skills');
-    lines.push(`${skillsIcon} Agent skills    ${skillFindings.length} issue${skillFindings.length === 1 ? '' : 's'} found`);
-    for (const f of skillFindings) {
-      lines.push(`  • ${cleanText(f.message)}`);
-      if (f.remediation) lines.push(`    fix: ${cleanText(f.remediation)}`);
-    }
+    lines.push(`${skillsIcon} Agent skills    ${plural(skillFindings.length, 'issue')} found`);
+    pushSectionItems(skillFindings.map(f => ({ bullet: cleanText(f.message), fix: f.remediation })));
   }
 
   // 4. Agent MCP configs
@@ -1062,19 +1099,16 @@ export function formatDoctorReport(report, { home } = {}) {
     const mcpFindings = report.findings.filter(f => f.check === 'mcp');
     const issueCount = mcpFindings.filter(f => f.severity !== 'advisory').length;
     const summaryLabel = mcp.status === 'advisory'
-      ? `${mcpFindings.length} advisory`
-      : `${issueCount} issue${issueCount === 1 ? '' : 's'} found`;
+      ? plural(mcpFindings.length, 'advisory', 'advisories')
+      : `${plural(issueCount, 'issue')} found`;
     lines.push(`${mcpIcon} Agent MCP       ${summaryLabel}`);
-    for (const f of mcpFindings) {
-      lines.push(`  • ${cleanText(f.message)}`);
-      if (f.remediation) lines.push(`    fix: ${cleanText(f.remediation)}`);
-    }
+    pushSectionItems(mcpFindings.map(f => ({ bullet: cleanText(f.message), fix: f.remediation })));
   }
 
   // 5. GitHub CLI (gh)
   const ghIcon = gh.status === 'ok' ? '✓' : '–';
   if (gh.status === 'ok') {
-    lines.push(`${ghIcon} GitHub CLI      gh signed in (ready for hosted interpreter runs)`);
+    lines.push(`${ghIcon} GitHub CLI      gh signed in (ready for live previews)`);
   } else {
     const hint = gh.remediation ? ` — ${cleanText(gh.remediation)}` : '';
     lines.push(`${ghIcon} GitHub CLI      ${cleanText(gh.advisory)}${hint}`);
@@ -1084,7 +1118,7 @@ export function formatDoctorReport(report, { home } = {}) {
   if (report.ok) {
     lines.push('Healthy: no actionable issues found.');
   } else {
-    lines.push(`Found ${report.summary.issues} actionable issue${report.summary.issues === 1 ? '' : 's'}.`);
+    lines.push(`Found ${plural(report.summary.issues, 'actionable issue')}.`);
   }
   return `${lines.join('\n')}\n`;
 }
