@@ -410,3 +410,87 @@ fn try_saved_tests_and_approvals_wire_sync_and_post_answer() {
 
     assert_eq!(srv.finish().len(), 6);
 }
+
+#[test]
+fn pr_3809_reconcile_format_labels_snapshot_commit_and_prefers_snapshot_over_server() {
+    use pdd_runtime::check::reconcile::format_check_reconciliation;
+
+    let make = |prov: Value| {
+        json!({
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "http_status": 200,
+            "disposition": { "state": "passed", "verdict": "passed" },
+            "dispatch": { "status": "dispatched", "proven": true },
+            "accounting": {
+                "status": "complete",
+                "accounting_complete": true,
+                "calls": 2,
+                "known_calls": 2,
+                "unknown_calls": 0,
+                "cap": 40
+            },
+            "retry": { "blocked": false },
+            "evidence": { "proof_basis": ["receipt_store"], "contradictions": [] },
+            "provenance": prov
+        })
+    };
+
+    // 1. Legacy server_commit renders snapshot=<12>, never server=.
+    let legacy = format_check_reconciliation(&make(json!({
+        "source_sha256": "a".repeat(64),
+        "engine_sha": "b".repeat(40),
+        "server_commit": "c".repeat(40),
+        "sources_consulted": ["receipt_store"]
+    })));
+    assert!(legacy.contains("Provenance: source=aaaaaaaaaaaa, engine=bbbbbbbbbbbb, snapshot=cccccccccccc, sources=receipt_store"), "{legacy}");
+    assert!(!legacy.contains("server="), "{legacy}");
+
+    // 2. Canonical snapshot_commit renders snapshot=<12>.
+    let canonical = format_check_reconciliation(&make(json!({
+        "source_sha256": "1".repeat(64),
+        "engine_sha": "2".repeat(40),
+        "snapshot_commit": "3".repeat(40)
+    })));
+    assert!(
+        canonical.contains(
+            "Provenance: source=111111111111, engine=222222222222, snapshot=333333333333"
+        ),
+        "{canonical}"
+    );
+    assert!(!canonical.contains("server="), "{canonical}");
+
+    // 3. When both are present, snapshot_commit wins and only one snapshot= renders.
+    let both = format_check_reconciliation(&make(json!({
+        "engine_sha": "d".repeat(40),
+        "snapshot_commit": "e".repeat(40),
+        "server_commit": "f".repeat(40)
+    })));
+    assert!(
+        both.contains("Provenance: engine=dddddddddddd, snapshot=eeeeeeeeeeee"),
+        "{both}"
+    );
+    assert_eq!(both.matches("snapshot=").count(), 1, "{both}");
+    assert!(!both.contains("server="), "{both}");
+
+    // 4. Blank/control-only snapshot_commit falls back to server_commit with control chars stripped.
+    let fallback = format_check_reconciliation(&make(json!({
+        "snapshot_commit": " \n\t ",
+        "server_commit": "\u{001b}1234567890ab\rcdef"
+    })));
+    assert!(
+        fallback.contains("Provenance: snapshot=1234567890ab"),
+        "{fallback}"
+    );
+
+    // 5. Neither present omits snapshot=.
+    let neither = format_check_reconciliation(&make(json!({
+        "source_sha256": "9".repeat(64),
+        "engine_sha": "8".repeat(40)
+    })));
+    assert!(
+        neither.contains("Provenance: source=999999999999, engine=888888888888"),
+        "{neither}"
+    );
+    assert!(!neither.contains("snapshot="), "{neither}");
+    assert!(!neither.contains("server="), "{neither}");
+}

@@ -1166,9 +1166,17 @@ pub fn format_check_reconciliation(record: &Value) -> String {
             let c = clean_text(s, 64);
             prov_parts.push(format!("engine={}", &c[..c.len().min(12)]));
         }
-        if let Some(s) = val_str(p, "server_commit") {
-            let c = clean_text(s, 64);
-            prov_parts.push(format!("server={}", &c[..c.len().min(12)]));
+        let snapshot_commit = val_str(p, "snapshot_commit")
+            .map(|s| clean_text(s, 64))
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                val_str(p, "server_commit")
+                    .map(|s| clean_text(s, 64))
+                    .filter(|c| !c.is_empty())
+            });
+        if let Some(c) = snapshot_commit {
+            let prefix: String = c.chars().take(12).collect();
+            prov_parts.push(format!("snapshot={prefix}"));
         }
         if let Some(srcs) = p
             .get("sources_consulted")
