@@ -6,11 +6,11 @@
 use crate::cloud::client::heartbeat_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
+use pdd_infra::fs_safe::open_options_nofollow;
 use pdd_infra::fs_safe::{
     assert_safe_private_dir, create_private_dir_atomic, current_uid, read_json_object_quiet,
     resolve_absolute, resolve_pdd_state_base, unlink_quiet,
 };
-use pdd_infra::fs_safe::{metadata_uid, open_options_nofollow};
 use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -844,4 +844,17 @@ pub fn read_live_codex_runtime_leases(
         expected_uid: None,
         is_pid_alive: None,
     })
+}
+
+fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }

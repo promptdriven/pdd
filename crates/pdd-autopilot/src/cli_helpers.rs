@@ -8,7 +8,6 @@ use crate::redaction::{redact_json_line, redact_outbound};
 use crate::runner::{run_stage_in_worktree, RunStageOptions, StageRunResult};
 use crate::verify_gate::VerifyReceipt;
 use crate::workflow::{load_playbook, unwrap_env_argv, WorkflowConfig};
-use pdd_infra::fs_safe::is_executable_metadata;
 use pdd_infra::fs_safe::short_hash;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -581,4 +580,16 @@ pub(crate) fn open_or_update_pr(
         .unwrap_or("")
         .to_string();
     Ok((num, url))
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

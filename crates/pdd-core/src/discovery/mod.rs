@@ -146,6 +146,7 @@ impl MatchedTest {
         story_path: Option<String>,
         story_paths: Vec<String>,
         problem: Option<String>,
+        lazy_ctx: Option<LazyTestContext>,
     ) -> Self {
         Self {
             path,
@@ -154,17 +155,13 @@ impl MatchedTest {
             story_path,
             story_paths,
             problem,
-            lazy_ctx: None,
+            lazy_ctx,
             loaded: OnceLock::new(),
         }
     }
 
     fn cmp_by_path(&self, other: &Self) -> std::cmp::Ordering {
         self.path.cmp(&other.path)
-    }
-
-    fn attach_lazy_ctx(&mut self, ctx: LazyTestContext) {
-        self.lazy_ctx = Some(ctx);
     }
 
     fn matches_selection_word(&self, word: &str, dir_prefix: &str) -> bool {
@@ -796,6 +793,15 @@ pub fn match_tests_with_root(
     files: &[String],
     root: Option<&Path>,
 ) -> MatchTestsResult {
+    match_tests_with_ctx(story_paths, files, root, None)
+}
+
+fn match_tests_with_ctx(
+    story_paths: &[String],
+    files: &[String],
+    root: Option<&Path>,
+    lazy_ctx: Option<&LazyTestContext>,
+) -> MatchTestsResult {
     type StoryGroup = (Vec<String>, BTreeMap<String, Vec<String>>);
     let mut groups: BTreeMap<String, StoryGroup> = BTreeMap::new();
     let mut names: HashSet<String> = HashSet::new();
@@ -863,6 +869,7 @@ pub fn match_tests_with_root(
                 None,
                 stories,
                 Some(prob),
+                lazy_ctx.cloned(),
             ));
             continue;
         }
@@ -905,6 +912,7 @@ pub fn match_tests_with_root(
                 None,
                 stories,
                 Some(prob),
+                lazy_ctx.cloned(),
             ));
             continue;
         }
@@ -926,6 +934,7 @@ pub fn match_tests_with_root(
                 Some(stories[0].clone()),
                 stories.clone(),
                 prob,
+                lazy_ctx.cloned(),
             ));
         }
     }
@@ -1250,7 +1259,17 @@ pub fn discover_project(
         }
     }
 
-    let matched = match_tests_with_root(&all_story_files, &discovery_visible, Some(root));
+    // Attach lazy context at construction — do NOT eagerly open, parse, or compile scenario JSON DOMs.
+    let lazy_ctx = LazyTestContext {
+        root: root_arc,
+        visible_set: Arc::clone(&visible_set),
+    };
+    let matched = match_tests_with_ctx(
+        &all_story_files,
+        &discovery_visible,
+        Some(root),
+        Some(&lazy_ctx),
+    );
     let untested: Vec<UntestedStory> = matched
         .untested
         .into_iter()
@@ -1274,16 +1293,7 @@ pub fn discover_project(
         warnings.push(orphan_summary(&matched.orphans));
     }
 
-    // Attach lazy context ONLY — do NOT eagerly open, parse, or compile scenario JSON DOMs.
-    let lazy_ctx = LazyTestContext {
-        root: root_arc,
-        visible_set: Arc::clone(&visible_set),
-    };
-    let mut tests = Vec::with_capacity(matched.tests.len());
-    for mut test in matched.tests {
-        test.attach_lazy_ctx(lazy_ctx.clone());
-        tests.push(test);
-    }
+    let tests = matched.tests;
 
     Ok(DiscoveredProject {
         root: root.to_path_buf(),

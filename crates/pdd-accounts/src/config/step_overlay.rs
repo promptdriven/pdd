@@ -16,7 +16,6 @@ use crate::core::toml_codec::{
     CODEX_GATEWAY_PROVIDER_ID,
 };
 use crate::core::types::{login_environment, CloudAccountsError, LoginSpec};
-use pdd_infra::fs_safe::symlink_path as symlink;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, resolve_absolute, resolve_pdd_state_base, write_atomic_private,
 };
@@ -490,4 +489,19 @@ pub fn prepare_cloud_step_execution(
         overlay_dir: None,
         guard: None,
     })
+}
+
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
 }

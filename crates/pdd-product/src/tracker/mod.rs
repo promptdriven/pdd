@@ -315,7 +315,7 @@ pub fn source_fingerprint(root: &Path) -> Option<String> {
                 records.push(json!([rel, "link", target.to_string_lossy().into_owned()]));
             }
             Ok(st) if st.file_type().is_file() => {
-                let mode = pdd_infra::fs_safe::metadata_mode(&st) & 0o111;
+                let mode = metadata_mode(&st) & 0o111;
                 let bytes = fs::read(&full).ok()?;
                 records.push(json!([rel, mode, sha256_hex(&bytes)]));
             }
@@ -1244,4 +1244,17 @@ pub(crate) fn fetch_pull_requests(
         }
     }
     Ok((prs, has_merged_same_repo))
+}
+
+fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
 }

@@ -7,8 +7,8 @@ use super::codex_mirror::{
     MIRRORED_CODEX_DOT_TMP_ENTRIES,
 };
 use crate::cloud::state::{
-    local_codex_config_path, local_codex_home, managed_codex_auth_path, managed_codex_config_path,
-    pdd_managed_codex_home, strip_codex_auth_bundle,
+    local_codex_home, managed_codex_auth_path, managed_codex_config_path, pdd_managed_codex_home,
+    strip_codex_auth_bundle,
 };
 use crate::core::toml_codec::{
     format_toml_key, format_toml_value, is_managed_codex_gateway_url, parse_codex_toml_quiet,
@@ -16,8 +16,8 @@ use crate::core::toml_codec::{
     strip_gateway_from_toml_object, CODEX_GATEWAY_PROVIDER_ID,
 };
 use crate::core::types::{base64url_encode, iso_from_epoch_ms, now_epoch_ms, CloudAccountsError};
+use pdd_infra::fs_safe::set_unix_mode;
 use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
-use pdd_infra::fs_safe::{set_unix_mode, symlink_path as symlink};
 use pdd_infra::redact::remember_secret;
 use pdd_infra::subprocess::run_direct_command;
 use regex::Regex;
@@ -1233,7 +1233,7 @@ pub fn restore_local_codex_gateway_config(
     let managed_home = pdd_managed_codex_home(env);
     let config_path = managed_codex_config_path(env);
     let auth_path = managed_codex_auth_path(env);
-    let user_config_path = local_codex_config_path(env);
+    let user_config_path = local_codex_home(env).join("config.toml");
     let mut restored_config = false;
     let mut removed_auth = false;
 
@@ -1406,7 +1406,7 @@ pub fn materialize_local_codex_auth(
     let auth_path = managed_codex_auth_path(env);
     let config_path = managed_codex_config_path(env);
     let user_home = local_codex_home(env);
-    let user_config_path = local_codex_config_path(env);
+    let user_config_path = local_codex_home(env).join("config.toml");
 
     let is_gateway =
         auth_or_lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant");
@@ -1590,4 +1590,19 @@ pub fn materialize_local_codex_auth(
         codex_gateway_url: None,
         previous_codex_model_provider: None,
     })
+}
+
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
 }

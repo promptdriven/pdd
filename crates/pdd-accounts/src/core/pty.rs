@@ -9,6 +9,11 @@ mod unix_impl {
     // forwarding, process-group `killpg`, and `poll(2)`.
 
     use std::collections::BTreeMap;
+
+    #[cfg(target_os = "linux")]
+    type IoctlReq = libc::Ioctl;
+    #[cfg(not(target_os = "linux"))]
+    type IoctlReq = libc::c_ulong;
     use std::ffi::CString;
     use std::io::{self, Write};
     use std::os::unix::io::RawFd;
@@ -414,7 +419,7 @@ mod unix_impl {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let _ = libc::ioctl(sfd, libc::TIOCSCTTY as libc::Ioctl, 0);
+                let _ = libc::ioctl(sfd, libc::TIOCSCTTY as IoctlReq, 0);
                 if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 || libc::dup2(sfd, 2) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -644,7 +649,7 @@ mod unix_impl {
                     if libc::setsid() < 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    let _ = libc::ioctl(sfd, libc::TIOCSCTTY as libc::Ioctl, 0);
+                    let _ = libc::ioctl(sfd, libc::TIOCSCTTY as IoctlReq, 0);
                     if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 || libc::dup2(sfd, 2) < 0 {
                         return Err(io::Error::last_os_error());
                     }

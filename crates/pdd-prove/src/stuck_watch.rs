@@ -2,7 +2,7 @@
 //! missing-runner classification (PR #3750).
 
 use pdd_infra::redact::{cause_text, scrub_child_env};
-use pdd_infra::subprocess::{exit_status_signal_name, signal_process_group, spawn_shell_isolated};
+use pdd_infra::subprocess::{signal_process_group, spawn_shell_isolated};
 use regex::Regex;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
@@ -770,4 +770,24 @@ pub fn exec_shell_watched(
         frozen_tail,
         started.elapsed().as_millis() as u64,
     )
+}
+
+fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|sig| match sig {
+            1 => "SIGHUP".to_string(),
+            2 => "SIGINT".to_string(),
+            3 => "SIGQUIT".to_string(),
+            9 => "SIGKILL".to_string(),
+            15 => "SIGTERM".to_string(),
+            other => format!("SIG{other}"),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
 }

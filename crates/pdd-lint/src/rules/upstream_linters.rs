@@ -1,4 +1,3 @@
-use pdd_infra::fs_safe::is_executable_metadata;
 use pdd_infra::redact::{format_teaching_detail, scrub_child_env};
 use pdd_infra::subprocess::run_direct_command;
 use serde::Serialize;
@@ -737,4 +736,16 @@ pub fn format_upstream_linter_report(results: &[UpstreamLinterResult]) -> String
         }
     }
     out
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

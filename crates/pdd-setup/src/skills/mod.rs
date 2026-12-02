@@ -5,7 +5,6 @@ pub use bundled::{BUNDLED_VERSION, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES};
 use bundled::{
     digest_dir, load_bundled_skills, read_package_version, write_skill_payload, BundledSkill,
 };
-use pdd_infra::fs_safe::is_executable_metadata;
 use pdd_infra::fs_safe::{resolve_pdd_state_base, write_atomic_private};
 use regex::Regex;
 use serde::Serialize;
@@ -1128,4 +1127,16 @@ pub fn find_skills(
     }
 
     Ok(results)
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

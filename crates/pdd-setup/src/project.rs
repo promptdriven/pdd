@@ -1,5 +1,5 @@
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::fs_safe::{metadata_mode, open_options_mode, set_unix_mode};
+use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
 use pdd_infra::git::git_root;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -306,4 +306,17 @@ pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
         language: stack.language,
         test_command: stack.test_command,
     })
+}
+
+fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
 }

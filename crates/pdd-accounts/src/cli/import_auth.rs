@@ -1,11 +1,8 @@
 //! Local Codex/Claude credential reading, ANSI-wrapped token unwrapping, provider detection,
 //! symlink guards, and refresh_token scrubbing matching `src/accounts/import-auth.mjs`.
 
-use crate::cloud::state::{
-    local_claude_paths, local_codex_auth_path, local_codex_home, pdd_managed_codex_home,
-};
+use crate::cloud::state::{local_claude_paths, local_codex_home, pdd_managed_codex_home};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
-use pdd_infra::fs_safe::metadata_uid;
 use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
 use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
 use regex::Regex;
@@ -287,7 +284,7 @@ pub fn read_codex_full_auth_bundle(
 ) -> Result<CodexAuthBundle, CloudAccountsError> {
     let auth_path = explicit_auth_path
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| local_codex_auth_path(env));
+        .unwrap_or_else(|| local_codex_home(env).join("auth.json"));
     let raw_str = fs::read_to_string(&auth_path).map_err(|_| {
         CloudAccountsError::new(
             format!(
@@ -518,7 +515,7 @@ pub fn resolve_codex_import_source(
     env: &BTreeMap<String, String>,
     from_option: Option<&str>,
 ) -> Result<ResolvedCodexImportSource, CloudAccountsError> {
-    let default_auth = local_codex_auth_path(env);
+    let default_auth = local_codex_home(env).join("auth.json");
     let Some(from_str) = from_option.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(ResolvedCodexImportSource {
             auth_path: default_auth,
@@ -730,7 +727,7 @@ pub fn detect_import_provider(
         return Ok("codex");
     }
 
-    if let Ok(raw_text) = fs::read_to_string(local_codex_auth_path(env)) {
+    if let Ok(raw_text) = fs::read_to_string(local_codex_home(env).join("auth.json")) {
         if let Ok(raw) = serde_json::from_str::<Value>(&raw_text) {
             remember_codex_payload_secrets(&raw);
             if let Some(t) = raw.get("tokens").and_then(Value::as_object) {
@@ -753,4 +750,17 @@ pub fn detect_import_provider(
         Err(_) => {}
     }
     Ok("codex")
+}
+
+fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }

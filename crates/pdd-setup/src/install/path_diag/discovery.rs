@@ -2,7 +2,6 @@ use super::super::kind::{
     classify_install_kind, is_native_binary, norm_path, quote_shell_arg, resolve_installed_root,
 };
 use super::python_meta::{extract_python_shebang_prefix, inspect_python_pdd_install};
-use pdd_infra::fs_safe::is_executable_metadata;
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::redact::strip_ansi;
 use regex::Regex;
@@ -1258,4 +1257,16 @@ pub(super) fn find_unscoped_npm_pdd(
         }
     }
     (foreign, legacy)
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

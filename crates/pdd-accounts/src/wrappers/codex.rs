@@ -28,7 +28,6 @@ use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use pdd_infra::fs_safe::symlink_path as symlink;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute, unlink_quiet,
     write_atomic_private,
@@ -1454,4 +1453,19 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         );
     }
     code
+}
+
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
 }

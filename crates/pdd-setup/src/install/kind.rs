@@ -1,6 +1,5 @@
 pub use super::git_spec::is_git_install_spec;
 use super::git_spec::is_safe_unquoted_spec;
-use pdd_infra::fs_safe::metadata_uid;
 use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -619,4 +618,17 @@ pub fn format_npm_uninstall_command(install: &InstallClassification) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!("npm uninstall -g --prefix {} pdd", quote_shell_arg(&prefix))
+}
+
+fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }

@@ -3,7 +3,7 @@
 
 use crate::cloud::state::{
     claude_token_fingerprint, local_claude_paths, managed_claude_settings_path,
-    normalize_token_hashes, pdd_managed_claude_home, read_cloud_accounts_state,
+    normalize_token_hashes, read_cloud_accounts_state,
 };
 use crate::core::types::{is_managed_claude_gateway_url, CloudAccountsError};
 use pdd_infra::fs_safe::{
@@ -322,8 +322,11 @@ pub fn materialize_local_claude_auth(
     env: &BTreeMap<String, String>,
 ) -> Result<MaterializedClaudeOutcome, CloudAccountsError> {
     let built = build_claude_gateway_settings_overlay(lease, env, None)?;
-    let claude_home = pdd_managed_claude_home(env);
     let settings_path = managed_claude_settings_path(env);
+    let claude_home = settings_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| settings_path.clone());
     if !claude_home.exists() {
         create_private_dir_atomic(&claude_home, true).map_err(|e| {
             CloudAccountsError::new(format!("mkdir {}: {e}", claude_home.display()), "io_error")
@@ -443,7 +446,10 @@ pub fn restore_local_claude_gateway_config(
             next_settings.insert("env".to_string(), Value::Object(settings_env));
         }
         let mut write_target = settings_path.clone();
-        let managed_home = pdd_managed_claude_home(env);
+        let managed_home = managed_claude_settings_path(env)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         if let Ok(st) = fs::symlink_metadata(&settings_path) {
             if st.file_type().is_symlink() {
                 let resolved = fs::canonicalize(&settings_path).ok();

@@ -113,7 +113,7 @@ pub fn is_local_reauth_unresolved(
     }
 }
 
-pub fn is_gateway_grant_revoked_text(text: &str) -> bool {
+fn is_gateway_grant_revoked_text(text: &str) -> bool {
     let s = text.trim();
     !s.is_empty() && !looks_like_test_diagnostic(s) && gateway_grant_revoked_re().is_match(s)
 }
@@ -144,7 +144,7 @@ pub(in crate::cloud) fn is_gateway_grant_revoked_error(err: &CloudAccountsError)
     false
 }
 
-pub fn is_explicit_reauth_code_text(text: &str) -> bool {
+fn is_explicit_reauth_code_text(text: &str) -> bool {
     let s = text.trim();
     !s.is_empty() && !looks_like_test_diagnostic(s) && reauth_code_re().is_match(s)
 }
@@ -226,7 +226,7 @@ pub fn extract_error_account_id(err: &CloudAccountsError) -> Option<String> {
         .map(String::from)
 }
 
-pub fn is_auth_failure_message(text: &str) -> bool {
+fn is_auth_failure_message(text: &str) -> bool {
     static AUTH_RE: OnceLock<Regex> = OnceLock::new();
     let s = text.trim();
     if s.is_empty() || looks_like_test_diagnostic(s) {
@@ -241,7 +241,7 @@ pub fn is_auth_failure_message(text: &str) -> bool {
     re.is_match(s) || reauth_text_re().is_match(s) || gateway_grant_revoked_re().is_match(s)
 }
 
-pub fn is_quota_exhaustion_message(text: &str) -> bool {
+fn is_quota_exhaustion_message(text: &str) -> bool {
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     let s = text.trim();
     if s.is_empty() || looks_like_test_diagnostic(s) {
@@ -367,4 +367,27 @@ pub fn extract_rate_limit_report(
         "weekly_reset_at": seven_reset,
         "limit_reached": true,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseFailureKind {
+    QuotaExhausted,
+    ExplicitReauth,
+    GatewayGrantRevoked,
+    AuthFailure,
+    Other,
+}
+
+pub fn classify_lease_failure_text(text: &str) -> LeaseFailureKind {
+    if is_quota_exhaustion_message(text) {
+        LeaseFailureKind::QuotaExhausted
+    } else if is_explicit_reauth_code_text(text) {
+        LeaseFailureKind::ExplicitReauth
+    } else if is_gateway_grant_revoked_text(text) {
+        LeaseFailureKind::GatewayGrantRevoked
+    } else if is_auth_failure_message(text) {
+        LeaseFailureKind::AuthFailure
+    } else {
+        LeaseFailureKind::Other
+    }
 }

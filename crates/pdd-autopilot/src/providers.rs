@@ -5,7 +5,7 @@
 use crate::redaction::{redact_json_line, redact_outbound, register_env_secrets};
 use crate::workflow::{normalize_exe, unwrap_env_argv, ProviderConfig, WorkflowConfig};
 use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow, set_unix_mode};
-use pdd_infra::subprocess::{exit_status_signal_name, signal_process_group};
+use pdd_infra::subprocess::signal_process_group;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1418,4 +1418,24 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         stdout: proc.stdout,
         stderr: redact_outbound(&proc.stderr, &[]),
     })
+}
+
+fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|sig| match sig {
+            1 => "SIGHUP".to_string(),
+            2 => "SIGINT".to_string(),
+            3 => "SIGQUIT".to_string(),
+            9 => "SIGKILL".to_string(),
+            15 => "SIGTERM".to_string(),
+            other => format!("SIG{other}"),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
 }

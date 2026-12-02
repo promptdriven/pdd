@@ -702,7 +702,7 @@ pub fn find_chrome_executable(env: &BTreeMap<String, String>) -> Option<PathBuf>
     }
     for cand in candidates {
         if let Ok(meta) = fs::metadata(&cand) {
-            if pdd_infra::fs_safe::is_executable_metadata(&meta) {
+            if is_executable_metadata(&meta) {
                 return Some(cand);
             }
         }
@@ -1374,4 +1374,16 @@ pub fn run_screen_compare(
     Err(format_cli_screen_error(ScreenCompareError::unavailable(
         "Headless Chrome CDP pipe screen comparison requires Unix/POSIX.",
     )))
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

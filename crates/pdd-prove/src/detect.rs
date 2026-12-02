@@ -276,7 +276,7 @@ pub(crate) fn symlink_local_dependency_dirs(
             if fs::symlink_metadata(&dst_path).is_ok() {
                 continue;
             }
-            if pdd_infra::fs_safe::symlink_path(&src_path, &dst_path).is_ok() {
+            if symlink(&src_path, &dst_path).is_ok() {
                 links.push(dst_path);
                 linked_any = true;
             }
@@ -286,4 +286,19 @@ pub(crate) fn symlink_local_dependency_dirs(
         }
     }
     (links, dirs)
+}
+
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
 }

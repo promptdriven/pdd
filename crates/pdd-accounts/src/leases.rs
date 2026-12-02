@@ -2,9 +2,8 @@
 //! matching `src/accounts/cloud-leases.mjs`.
 
 use crate::cloud::classify::{
-    extract_error_account_id, extract_rate_limit_report, is_auth_failure_message,
-    is_explicit_reauth_code_text, is_gateway_grant_revoked_text, is_quota_exhaustion_message,
-    is_reauth_required_account, is_reauth_required_error,
+    classify_lease_failure_text, extract_error_account_id, extract_rate_limit_report,
+    is_reauth_required_account, is_reauth_required_error, LeaseFailureKind,
 };
 use crate::cloud::client::{
     cloud_accounts_request, report_cloud_account_usage, resolve_machine_identity,
@@ -654,14 +653,15 @@ pub struct ExhaustCloudPoolOptions<'a> {
 pub fn exhaust_cloud_pool_login(opts: &ExhaustCloudPoolOptions<'_>) -> CloudPoolSelection {
     let now = opts.now_ms.unwrap_or_else(now_epoch_ms);
     if let Some(lid) = opts.login_id.filter(|s| !s.is_empty()) {
-        if is_quota_exhaustion_message(opts.reason) {
+        let failure_kind = classify_lease_failure_text(opts.reason);
+        if failure_kind == LeaseFailureKind::QuotaExhausted {
             let report = extract_rate_limit_report(opts.reason, opts.account_windows, now);
             let _ = report_cloud_account_usage(lid, &report, opts.cwd, opts.env, 4000);
-        } else if is_explicit_reauth_code_text(opts.reason) {
+        } else if failure_kind == LeaseFailureKind::ExplicitReauth {
             mark_local_account_reauth_required(lid, opts.env, Some(now));
-        } else if is_gateway_grant_revoked_text(opts.reason) {
+        } else if failure_kind == LeaseFailureKind::GatewayGrantRevoked {
             // Revoked borrower lease/share rotates cleanly without tainting reauth_required.
-        } else if is_auth_failure_message(opts.reason) {
+        } else if failure_kind == LeaseFailureKind::AuthFailure {
             let saved = read_cloud_accounts_state(opts.env);
             let cached_active = saved
                 .active()

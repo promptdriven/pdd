@@ -1,5 +1,4 @@
 use crate::skills::executable_on_path;
-use pdd_infra::fs_safe::metadata_mode;
 use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::display_path;
@@ -884,5 +883,18 @@ where
         1
     } else {
         0
+    }
+}
+
+fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
     }
 }

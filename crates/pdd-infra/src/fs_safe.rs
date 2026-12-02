@@ -74,7 +74,7 @@ fn metadata_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
     }
 }
 
-pub fn metadata_uid(meta: &fs::Metadata) -> u32 {
+fn metadata_uid(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         meta.uid()
@@ -86,7 +86,7 @@ pub fn metadata_uid(meta: &fs::Metadata) -> u32 {
     }
 }
 
-pub fn metadata_mode(meta: &fs::Metadata) -> u32 {
+fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         meta.permissions().mode() & 0o777
@@ -95,17 +95,6 @@ pub fn metadata_mode(meta: &fs::Metadata) -> u32 {
     {
         let _ = meta;
         0o644
-    }
-}
-
-pub fn is_executable_metadata(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
     }
 }
 
@@ -122,20 +111,6 @@ pub(crate) fn is_eloop(err: &std::io::Error) -> bool {
     }
 }
 
-pub fn symlink_path(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)
-    }
-    #[cfg(windows)]
-    {
-        if src.is_dir() {
-            std::os::windows::fs::symlink_dir(src, dst)
-        } else {
-            std::os::windows::fs::symlink_file(src, dst)
-        }
-    }
-}
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;

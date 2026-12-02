@@ -31,7 +31,7 @@ pub fn managed_codex_config_path(env: &BTreeMap<String, String>) -> PathBuf {
     pdd_managed_codex_home(env).join("config.toml")
 }
 
-pub fn pdd_managed_claude_home(env: &BTreeMap<String, String>) -> PathBuf {
+fn pdd_managed_claude_home(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_pdd_state_base(env).join("claude-home")
 }
 
@@ -582,14 +582,6 @@ pub fn local_codex_home(env: &BTreeMap<String, String>) -> PathBuf {
     } else {
         PathBuf::from(exp)
     }
-}
-
-pub fn local_codex_auth_path(env: &BTreeMap<String, String>) -> PathBuf {
-    local_codex_home(env).join("auth.json")
-}
-
-pub fn local_codex_config_path(env: &BTreeMap<String, String>) -> PathBuf {
-    local_codex_home(env).join("config.toml")
 }
 
 pub struct LocalClaudePaths {

@@ -325,7 +325,7 @@ pub fn signal_process_group(pid: u32, force_kill: bool) {
 }
 
 /// Return the canonical POSIX signal name if `status` terminated due to a signal.
-pub fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> {
+fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> {
     #[cfg(unix)]
     {
         status.signal().map(signal_name)
