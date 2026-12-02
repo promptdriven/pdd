@@ -167,13 +167,13 @@ test('S1 release-notice filters prereleases when stable exists, sorts by semver,
   );
   assert.match(notice, /88\.0\.0/);
 
-  // files, setup, init, and status never trigger releaseNotice even on a TTY.
+  // status --files, setup, init, and status never trigger releaseNotice even on a TTY.
   let noticeCalls = 0;
   const repoDir = mkdtempSync(join(tmpdir(), 'pdd-release-excl-'));
   t.after(() => rmSync(repoDir, { recursive: true, force: true }));
   const { execFileSync } = await import('node:child_process');
   execFileSync('git', ['init', '-q'], { cwd: repoDir });
-  for (const argv of [['files'], ['init'], ['status'], ['setup']]) {
+  for (const argv of [['status', '--files'], ['init'], ['status'], ['setup']]) {
     const out = capture(true), err = capture(true);
     const code = await runPdd(argv, {
       cwd: repoDir,

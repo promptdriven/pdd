@@ -522,9 +522,9 @@ test('--ports real runs result/error checks directly and honestly reports unbrid
   }));
   commitAll(root);
 
-  // Without --ports real: fail-closed before executing.
+  // Without --ports real: fail-closed before executing (no selected Story can run on code -> exit 5).
   const simRes = runPdd(root, ['test', '--target', 'code', 'real', '--json']);
-  assert.equal(simRes.status, 1);
+  assert.equal(simRes.status, 5);
   const simReport = JSON.parse(simRes.stdout);
   assert.equal(simReport.stories[0].steps[0].status, 'not run');
   assert.equal(simReport.stories[0].steps[0].checks, undefined);

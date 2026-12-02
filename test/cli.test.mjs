@@ -18,15 +18,17 @@ const capture = () => ({ text: '', write(value) { this.text += value; } });
 
 // Wrong: deleting the adapter leaves private catalog/validator routes or unknown help succeeds.
 test('ALPHA1: only local plans are admitted without Host disposition or forwarded arguments', () => {
-  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'product.contracts', 'graph', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
+  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
   for (const argv of [[], ['--help'], ['-h'], ['help'], ['--version'], ['completion', 'bash'],
-    ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['autopilot', 'status'], ['metrics'], ['metrics', '--repo', 'a/b', '--repo', 'c/d', '--tz', 'UTC', '--day-start', '09:00', '--window', '24h', '--json'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--changed', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product', '--help'], ['autopilot', '--help'], ['metrics', '--help']]) {
+    ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['autopilot', 'status'], ['metrics'], ['metrics', '--repo', 'a/b', '--repo', 'c/d', '--tz', 'UTC', '--day-start', '09:00', '--window', '24h', '--json'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--files'], ['status', '--files', '--all'], ['status', '--changed', '--json'], ['status', '--changed', '--branch', '--check', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product'], ['product', '--help'], ['autopilot', '--help'], ['metrics', '--help']]) {
     const input = [...argv], plan = parseArgv(input);
     assert.equal(plan.hostArgv, undefined); assert.equal(plan.host, undefined); assert.deepEqual(input, argv);
   }
   // G1: people call the skills in their own chat; pdd starts no session and no named-workflow chat.
-  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
+  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['files'], ['files', '--json'], ['help', 'files'], ['update'], ['update', '--check'], ['help', 'update'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
     ['sim', 'demo'], ['simulate', 'demo'],
+    ['graph'], ['graph', '--open'], ['graph', '--help'], ['help', 'graph'], ['autopilot', 'graph'],
+    ['contracts'], ['contracts', 'sync'], ['contracts', '--help'], ['help', 'contracts'], ['product', 'contracts'], ['help', 'product', 'contracts'],
     ['setup', 'now'], ['setup', '--json'], ['doctor', 'extra'], ['run', 'start', 'issue'], ['verify'], ['runtime', 'discover'],
     ['replay'], ['call'], ['tests'], ['phone'], ['machine'], ['repo'], ['agents'], ['workbench'],
     ['unknown', '--help'], ['workflow', 'new', 'feature'], ['workflow', 'list', '--brief'],
@@ -75,14 +77,16 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const or
     const answer = run(argv); assert.equal(answer.status, 0, answer.stderr); assert.equal(answer.stderr, '');
     assert.ok(answer.stdout.includes('pdd')); assert.doesNotMatch(answer.stdout, /pdd (?:run|verify|runtime|phone)\b/);
   }
-  // help-teaches-pdd: root help and the prompting topic name the skill and guide files of the installed package, not of the cwd.
-  for (const argv of [['help'], ['help', 'prompting']]) {
-    const answer = run(argv); assert.equal(answer.status, 0, answer.stderr); assert.equal(answer.stderr, '');
-    for (const file of ['skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md']) {
-      const path = answer.stdout.split('\n').find(line => line.endsWith(`/${file}`))?.replace(/^[^/]*/, '');
-      assert.equal(path, join(realpathSync(packed), file)); assert.ok(existsSync(path), file);
-    }
+  // help-teaches-pdd: `pdd help prompting` names the skill and guide files of the installed package, not of the cwd.
+  const promptingHelp = run(['help', 'prompting']);
+  assert.equal(promptingHelp.status, 0, promptingHelp.stderr); assert.equal(promptingHelp.stderr, '');
+  for (const file of ['skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md']) {
+    const path = promptingHelp.stdout.split('\n').find(line => line.endsWith(`/${file}`))?.replace(/^[^/]*/, '');
+    assert.equal(path, join(realpathSync(packed), file)); assert.ok(existsSync(path), file);
   }
+  const rootHelpAll = run(['help', 'all']);
+  assert.equal(rootHelpAll.status, 0, rootHelpAll.stderr); assert.equal(rootHelpAll.stderr, '');
+  assert.ok(rootHelpAll.stdout.includes('pdd mcp'));
   const version = run(['--version']); assert.equal(version.status, 0); assert.equal(version.stdout, `${metadata.version}\n`);
   const skill = run(['--skill']); assert.equal(skill.status, 2); assert.equal(skill.stdout, '');
   for (const shell of ['bash', 'zsh']) {
@@ -112,7 +116,7 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const or
       assert.equal(selected.status,0,selected.stderr);assert.deepEqual(selected.stdout.trim().split('\n').sort(),['agy','claude','codex','gemini']);
     }
   }
-  for (const word of ['run', 'verify', 'runtime', 'replay', 'call', 'tests', 'phone', 'machine', 'repo', 'agents', 'workbench', 'unknown', 'workflow', 'sim', 'simulate']) {
+  for (const word of ['run', 'verify', 'runtime', 'replay', 'call', 'tests', 'phone', 'machine', 'repo', 'agents', 'workbench', 'unknown', 'workflow', 'sim', 'simulate', 'graph', 'contracts']) {
     for (const args of [[word], [word, '--help'], [word, '-h']]) {
       const result = run(args); assert.equal(result.status, 2, JSON.stringify(args)); assert.equal(result.stdout, ''); assert.ok(result.stderr.trim());
     }
@@ -226,15 +230,14 @@ test('3537 CLI: pdd --help omits approve, pdd approve exits 2 cleanly, and lefto
 
   const proveRes = spawnSync(process.execPath, [bin, 'prove', '--base', 'main'], { cwd: repo, env, encoding: 'utf8', timeout: 20000 });
   assert.equal(proveRes.status, 0, `prove stderr: ${proveRes.stderr}\nstdout: ${proveRes.stdout}`);
-  assert.match(proveRes.stdout, /^Proved:/);
+  assert.match(proveRes.stdout, /^Proved\.$/m);
 });
 
-test('3751 CLI: rejects --model without --ai (on pdd lint and pdd test) matching --provider', async () => {
+test('3751 CLI: rejects --model without --ai on pdd lint and rejects unknown --model on pdd test', async () => {
   for (const argv of [
     ['lint', '--model', 'gpt-5'],
     ['lint', '--local', '--model', 'gpt-5'],
-    ['lint', '--codex', '--model', 'gpt-5'],
-    ['test', '--model', 'gpt-5'],
+    ['lint', '--remote', '--model', 'gpt-5'],
   ]) {
     const out = capture(), err = capture();
     const code = await runPdd(argv, { stdout: out, stderr: err });
@@ -242,4 +245,8 @@ test('3751 CLI: rejects --model without --ai (on pdd lint and pdd test) matching
     assert.equal(out.text, '');
     assert.match(err.text, /--ai/);
   }
+  const out = capture(), err = capture();
+  assert.equal(await runPdd(['test', '--model', 'gpt-5'], { stdout: out, stderr: err }), 2);
+  assert.equal(out.text, '');
+  assert.match(err.text, /unknown option "--model"/);
 });

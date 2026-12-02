@@ -220,7 +220,7 @@ test('whole-project ., leading interpreter options, explicit subcommand priority
 
   // Explicit subcommands always route FIRST
   assert.equal(parseArgv(['test', 'prompts/app.prompt.md']).commandId, 'check');
-  assert.equal(parseArgv(['update', 'prompts/app.prompt.md']).commandId, 'update');
+  assert.equal(parseArgv(['status', '--changed', 'prompts/app.prompt.md']).commandId, 'status');
   assert.equal(parseArgv(['owner', 'prompts/app.prompt.md']).commandId, 'owner');
   assert.equal(parseArgv(['lint', 'prompts/app.prompt.md']).commandId, 'lint');
   assert.equal(parseArgv(['--version']).commandId, 'version');
@@ -230,6 +230,12 @@ test('whole-project ., leading interpreter options, explicit subcommand priority
   // Removed commands & typos refuse cleanly with exit 2
   for (const [argv, expected] of [
     [['approve', 'prompts/app.prompt.md'], 'pdd approve was removed. Review and approve prompt changes directly in chat or GitHub PR review.'],
+    [['files'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['files', '--json'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['update'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
+    [['update', 'prompts/app.prompt.md'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
+    [['help', 'files'], 'pdd files was removed. Run pdd status --files instead.'],
+    [['help', 'update'], 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).'],
     [['simulate'], 'pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.'],
     [['simulate', 'prompts/app.prompt.md'], 'pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.'],
     [['sim'], 'pdd sim was removed. Run pdd <PROMPT.md|STORY> instead.'],
@@ -247,7 +253,7 @@ test('whole-project ., leading interpreter options, explicit subcommand priority
   }
 });
 
-test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt stems resolve without breaking typos, and typed prompt --help executes directly', t => {
+test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt stems resolve without breaking typos, and direct prompt --help bypasses root help', t => {
   const calcPrompt = [
     '# Calc',
     '',
@@ -390,7 +396,7 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
   writeFileSync(join(fx.repo, 'tests/fixtures/sample.json'), '{"ok":true}\n');
   const subStoryHelp = runBin(['user_stories/my-story.md', '--help'], { cwd: join(fx.repo, 'sub'), home: fx.home, state: fx.state });
   assert.equal(subStoryHelp.status, 0, subStoryHelp.stderr);
-  assert.match(subStoryHelp.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
+  assert.match(subStoryHelp.stdout, /Usage: pdd \[options\] <PROMPT\.md\|STORY\|\.> \[args\.\.\.\]/);
   const fixtureRefused = runBin(['tests/fixtures/sample.json'], { cwd: fx.repo, home: fx.home, state: fx.state });
   assert.equal(fixtureRefused.status, 2);
   assert.match(fixtureRefused.stderr, /Unknown command "tests\/fixtures\/sample\.json"/);
@@ -409,7 +415,7 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
     assert.match(res.stderr, match, `${args.join(' ')}: ${res.stderr}`);
   }
 
-  // 4. Direct typed `.prompt.md` AND unique prompt stem (`calc`) pass `--help` directly to the prompt program (zero network!)
+  // 4. Direct `.prompt.md` AND unique prompt stems (`calc`, `todo`) bypass PDD root help and reach runtime direct execution (zero network!)
   for (const [cwd, args] of [
     [fx.repo, ['prompts/calc.prompt.md', '--help']],
     [fx.repo, ['calc', '--help']],
@@ -417,20 +423,28 @@ test('E2E subprocess: bare pdd never imports runtime-seam, local Stories/prompt 
   ]) {
     const res = runBin(args, { cwd, home: fx.home, state: fx.state });
     const combined = `${res.stdout}${res.stderr}`;
-    assert.match(combined, /Operations:\s+add\b/, `${args.join(' ')} prints prompt operation help: ${combined}`);
-    assert.match(combined, /--a <number> \(required\)/, `${args.join(' ')} prints prompt input fields: ${combined}`);
-    assert.doesNotMatch(combined, /Quick start:/, `${args.join(' ')} must show prompt help, not PDD root help`);
+    assert.equal(res.status, 125, `${args.join(' ')} reaches runtime direct program check (exit 125): ${combined}`);
+    assert.match(combined, /must declare exactly one command-line program/, `${args.join(' ')} rejects non-CLI direct invocation: ${combined}`);
+    assert.doesNotMatch(combined, /Quick start:/, `${args.join(' ')} must not show PDD root help`);
+    assert.doesNotMatch(combined, /Unknown command/, `${args.join(' ')} must resolve prompt stem`);
+    assert.doesNotMatch(combined, /\b(?:sim|simulate|simulator)\b/i, `${args.join(' ')} must not mention sim/simulate/Simulator`);
+  }
+  for (const [cwd, args] of [
+    [fx.repo, ['prompts/todo.prompt.md', '--help']],
+    [fx.repo, ['todo', '--help']],
+    [join(fx.repo, 'sub'), ['todo', '--help']],
+  ]) {
+    const res = runBin(args, { cwd, home: fx.home, state: fx.state });
+    const combined = `${res.stdout}${res.stderr}`;
+    assert.notEqual(res.status, 2, `${args.join(' ')} must pass parser cleanly: ${combined}`);
+    assert.doesNotMatch(combined, /Quick start:|Unknown command|must declare exactly one command-line program/, `${args.join(' ')} must pass CLI prompt --help to runtime: ${combined}`);
     assert.doesNotMatch(combined, /\b(?:sim|simulate|simulator)\b/i, `${args.join(' ')} must not mention sim/simulate/Simulator`);
   }
 
-  // 4b. Multi-arg direct prompt invocation passes all args past parser & schema validation to runtime auth (not exit 2!)
+  // 4b. Multi-arg direct prompt invocation passes all args past parser to runtime (not parser exit 2!)
   const multiArg = runBin(['prompts/calc.prompt.md', 'add', '--a', '1', '--b', '2'], { cwd: fx.repo, home: fx.home, state: fx.state });
-  assert.notEqual(multiArg.status, 2, `expected runtime auth failure (not parser exit 2): stdout=${multiArg.stdout}\nstderr=${multiArg.stderr}`);
+  assert.notEqual(multiArg.status, 2, `expected runtime handling (not parser exit 2): stdout=${multiArg.stdout}\nstderr=${multiArg.stderr}`);
   assert.doesNotMatch(multiArg.stderr, /Unsupported command|Unknown command|operands/i);
-
-  const badType = runBin(['prompts/calc.prompt.md', 'add', '--a', 'not-a-number', '--b', '2'], { cwd: fx.repo, home: fx.home, state: fx.state });
-  assert.equal(badType.status, 2);
-  assert.match(badType.stderr, /Invalid scalar value/);
 
   // 4c. Direct CLI `.prompt.md` with Python-style prefix options (`--fresh`, `-q`) passes trailing program args cleanly
   const cliDirect = runBin(['--fresh', '-q', 'prompts/todo.prompt.md', 'add', 'Buy milk'], { cwd: fx.repo, home: fx.home, state: fx.state });

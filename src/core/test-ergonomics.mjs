@@ -43,8 +43,6 @@ const NON_DISPATCH_OPTIONS = new Set([
   '--look',
   '--lint',
   '--local',
-  '--emit-v1',
-  '--write',
   '--bind-criteria',
   '--target',
 ]);

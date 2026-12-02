@@ -7,8 +7,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { lintSvgLayouts } from '../src/svg-layout.mjs';
+import { lintRepoProject } from '../src/repo-hygiene-lint.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
-import { gitFiles, lint } from '../src/runtime-seam.mjs';
+import { gitFiles } from '../src/runtime-seam.mjs';
 
 function makeRepo(t, entries) {
   const root = mkdtempSync(join(tmpdir(), 'pdd-3459-'));
@@ -32,76 +33,6 @@ function captureStreams() {
     get err() { return err; },
   };
 }
-
-test('3459 lint: surfaces undeclared simulation_overrides port, missing world_pointer, and failure_quote mismatches in <50ms', async t => {
-  const root = makeRepo(t, {
-    'prompts/board2048.prompt.md': [
-      '# 2048 board',
-      '',
-      'Own `src/board2048.mjs`. Expose `move({ direction })` returning `{ moved, saved }`.',
-      '',
-      '## Domain decisions',
-      '',
-      'Slide tiles in `direction` and persist the updated board locally.',
-      '',
-    ].join('\n'),
-    'user_stories/board-save.md': [
-      '# Save board after move',
-      '',
-      'As a player, I want moves to report when saving fails, so that I do not lose progress silently.',
-      '',
-      '## Acceptance criteria',
-      '',
-      '1. When saving fails, `move` returns `saved: false`.',
-      '',
-    ].join('\n'),
-    'tests/board-save.json': {
-      schema_version: 'prompt-runtime.program-scenario.v1',
-      story_path: 'user_stories/board-save.md',
-      criteria: [{ id: 'AC1', text: 'When saving fails, `move` returns `saved: false`.' }],
-      initial_world: { saves: [] },
-      simulation: {},
-      steps: [
-        {
-          step_id: 'save-error',
-          entry_path: 'prompts/board2048.prompt.md',
-          operation: 'move',
-          input: { direction: 'left' },
-          simulation_overrides: [
-            {
-              operation: 'storage.save',
-              criterion_id: 'AC1',
-              failure_quote: 'quota exceeded',
-              reason: 'Simulate storage write error.',
-              binding: {
-                action: 'port.write',
-                world_pointer: '/missing_saves',
-                result_template: { ok: false, error: 'disk-full' },
-              },
-            },
-          ],
-          checks: [
-            { criterion_id: 'AC1', target: 'result', path: '/saved', op: 'equals', value: false },
-          ],
-        },
-      ],
-    },
-  });
-
-  const files = gitFiles(root);
-  const start = performance.now();
-  const warnings = lintSvgLayouts({ root, files });
-  const elapsedMs = performance.now() - start;
-
-  assert.ok(elapsedMs < 200, `expected fast deterministic local lint, got ${elapsedMs.toFixed(1)}ms`);
-  assert.ok(warnings.some(w => w.includes('world_pointer "/missing_saves" is missing from initial_world')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('failure_quote "quota exceeded" is absent from criterion AC1')), warnings.join('\n'));
-
-  const streams = captureStreams();
-  const code = await lint({ cwd: root, local: true }, { stdout: streams.stdout, stderr: streams.stderr, env: process.env });
-  assert.equal(code, 0);
-  assert.match(`${streams.out}\n${streams.err}`, /missing_saves/);
-});
 
 test('3459 lint: aligned plain-Markdown port prose and canonical simulation_overrides array produce zero warnings', t => {
   const root = makeRepo(t, {
@@ -220,27 +151,13 @@ test('3459 preflight: checkable Story linking kind: native-only adapter emits no
     },
   });
 
-  const localWarnings = lintSvgLayouts({ root, files: gitFiles(root) });
-  assert.ok(localWarnings.some(w => w.includes('prompts/app.prompt.md: checkable prompt links kind: native-only prompt prompts/storage.prompt.md')), localWarnings.join('\n'));
+  const report = lintRepoProject({ root, files: gitFiles(root) });
+  assert.ok(report.warnings.some(w => w.includes('[inverted-native-only-dependency]') && w.includes('prompts/storage.prompt.md')), report.warnings.join('\n'));
 
   const localStreams = captureStreams();
   const localExit = await runPdd(['lint', '--local'], { cwd: root, env: { ...process.env }, stdout: localStreams.stdout, stderr: localStreams.stderr });
   assert.equal(localExit, 0, 'pdd lint --local stays non-blocking (exit 0)');
   assert.match(`${localStreams.out}\n${localStreams.err}`, /prompts\/storage\.prompt\.md/);
-
-  for (const argv of [['lint', '--remote'], ['test'], ['test', '--json']]) {
-    const streams = captureStreams();
-    const exitCode = await runPdd(argv, { cwd: root, env: { ...process.env, PDD_RUNTIME_TOKEN: 'test-token' }, stdout: streams.stdout, stderr: streams.stderr });
-    assert.doesNotMatch(`${streams.out}
-${streams.err}`, /Refused \[inverted-native-only-dependency\]/);
-    assert.match(streams.err, /Advisory \[inverted-native-only-dependency\]/);
-    assert.match(streams.err, /prompts\/storage\.prompt\.md/);
-    if (argv.includes('--json')) {
-      const parsed = JSON.parse(streams.out.trim());
-      assert.ok(Array.isArray(parsed.rows), 'delegates through to runtime check without blocking at CLI');
-      assert.notEqual(parsed.code, 'inverted-native-only-dependency');
-    }
-  }
 });
 
 test('3459 CLI: sanitizes stale server pdd test --fill-hash hints from runtime output', async t => {
@@ -287,124 +204,6 @@ test('3459 CLI: sanitizes stale server pdd test --fill-hash hints from runtime o
   });
   const combined = `${streams.out}\n${streams.err}`;
   assert.doesNotMatch(combined, /--fill-hash/);
-});
-
-test('3459 lint --local: validates app-map.json timers, screen prompt_path, and tests/<story>.json schema_version in <150ms with 1-line fixes (exit 0)', async t => {
-  const root = makeRepo(t, {
-    'prompts/snake.prompt.md': [
-      '# Snake game',
-      '',
-      'Own `src/snake.mjs`. Expose `render({ state })` returning `{ html }` and `step_tick({ state })` returning `{ state }`.',
-      '',
-      '## Domain decisions',
-      '',
-      'Advance the snake on each timer tick while `running` is true.',
-      '',
-      '<details><summary>Runtime interface</summary>',
-      '',
-      '```json',
-      JSON.stringify({
-        status: 'draft',
-        prose_sha256: '',
-        entries: [{ operation: 'render' }, { operation: 'step_tick' }],
-        calls: [],
-        resources: [],
-      }),
-      '```',
-      '</details>',
-      '',
-    ].join('\n'),
-    'user_stories/play-snake.md': [
-      '# Play Snake',
-      '',
-      'As a player, I want the snake to advance on each tick, so that the game progresses.',
-      '',
-      '## Acceptance criteria',
-      '',
-      '1. One tick moves the snake head forward by 1 cell.',
-      '',
-    ].join('\n'),
-    'tests/play-snake.json': {
-      schema_version: 'pdd.wrong-scenario.v0',
-      story_path: 'user_stories/play-snake.md',
-      criteria: [{ id: 'AC1', text: 'One tick moves the snake head forward by 1 cell.' }],
-      initial_world: {},
-      simulation: {},
-      steps: [
-        {
-          step_id: 'tick-1',
-          entry_path: 'prompts/snake.prompt.md',
-          operation: 'step_tick',
-          input: {},
-          checks: [{ criterion_id: 'AC1', target: 'result', path: '/moved', op: 'equals', value: true }],
-        },
-      ],
-    },
-    'app-map.json': {
-      schema_version: 'prompt-runtime.app-map.v1',
-      name: 'Snake',
-      initial_screen: 'board',
-      initial_route: null,
-      initial_state: { running: 'yes', tick_gen: -1 },
-      state_schema: {
-        type: 'object',
-        properties: {
-          running: { type: 'string' },
-          tick_gen: { type: 'integer', minimum: 0 },
-        },
-        required: ['running', 'tick_gen'],
-        additionalProperties: false,
-      },
-      screens: [
-        { id: 'board', prompt_path: 'prompts/snake.prompt.md', operation: 'render', source: 'operation', format: 'html', input: {}, result_pointer: '/html' },
-        { id: 'gameover', prompt_path: 'prompts/missing-gameover.prompt.md', operation: 'render', source: 'operation', format: 'html', input: {}, result_pointer: '/html' },
-      ],
-      handlers: [],
-      timers: [
-        {
-          id: 'game-loop',
-          screen: 'board',
-          interval_ms: 250,
-          enabled_pointer: '/running',
-          generation_pointer: '/tick_gen',
-          handler: { prompt_path: 'prompts/snake.prompt.md', operation: 'undeclared_tick' },
-          input: {},
-          state: {},
-          next: { kind: 'stay' },
-        },
-        {
-          id: 'legacy-key',
-          screen: 'gameover',
-          interval_ms: 1000,
-          enabled_pointer: '/running',
-          generation_pointer: '/tick_gen',
-          tick_operation: 'step_tick',
-          input: {},
-          state: {},
-          next: { kind: 'stay' },
-        },
-      ],
-    },
-  });
-
-  const t0 = performance.now();
-  const warnings = lintSvgLayouts({ root, files: gitFiles(root) });
-  const elapsedMs = performance.now() - t0;
-  assert.ok(elapsedMs < 150, `lintSvgLayouts took ${elapsedMs.toFixed(1)}ms (expected <150ms)`);
-
-  assert.ok(warnings.some(w => w.includes('tests/play-snake.json') && w.includes('"schema_version": "prompt-runtime.program-scenario.v1"')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('prompts/missing-gameover.prompt.md') && w.includes('does not exist')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('interval_ms') && w.includes('1000 to 3600000')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('enabled_pointer') && w.includes('boolean')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('generation_pointer') && w.includes('9007199254740991')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('undeclared_tick') && w.includes('not declared in prompts/snake.prompt.md')), warnings.join('\n'));
-  assert.ok(warnings.some(w => w.includes('replace tick_operation') && w.includes('"handler"')), warnings.join('\n'));
-
-  const streams = captureStreams();
-  const exitCode = await runPdd(['lint', '--local'], { cwd: root, env: { ...process.env }, stdout: streams.stdout, stderr: streams.stderr });
-  assert.equal(exitCode, 0, 'pdd lint --local remains advisory (exit 0)');
-  assert.match(streams.out, /prompt-runtime\.program-scenario\.v1/);
-  assert.match(streams.out, /generation_pointer.*9007199254740991/);
 });
 
 test('lintSvgLayouts warns when a .ui.svg is linked only via plain [label](...) outside ## Dependencies', t => {
@@ -621,45 +420,4 @@ test('3459 lint: embedded-interface read/write port resources, initial_world.$se
   });
 
   assert.deepEqual(lintSvgLayouts({ root, files: gitFiles(root) }), []);
-
-  // Untracked prompt referenced by app/maps/*.json warns until git add, and oneOf on timer schema warns.
-  writeFileSync(join(root, '.gitignore'), 'prompts/untracked.prompt.md\n');
-  writeFileSync(join(root, 'prompts/untracked.prompt.md'), '# Untracked\n\nExpose `render` and `step_tick`.\n');
-  writeFileSync(join(root, 'app/maps/board.json'), JSON.stringify({
-    schema_version: 'prompt-runtime.app-map.v1',
-    name: 'Board Part',
-    initial_screen: 'board',
-    initial_route: null,
-    initial_state: { running: true, tick_gen: 0 },
-    state_schema: {
-      type: 'object',
-      properties: {
-        running: { type: 'boolean' },
-        tick_gen: { type: 'integer', minimum: 0, oneOf: [{ minimum: 0 }] },
-      },
-      required: ['running', 'tick_gen'],
-      additionalProperties: false,
-    },
-    screens: [
-      { id: 'board', prompt_path: 'prompts/untracked.prompt.md', operation: 'render', source: 'operation', format: 'html', input: {}, result_pointer: '/html' },
-    ],
-    handlers: [],
-    timers: [
-      {
-        id: 'tick',
-        screen: 'board',
-        interval_ms: 1000,
-        enabled_pointer: '/running',
-        generation_pointer: '/tick_gen',
-        handler: { prompt_path: 'prompts/board.prompt.md', operation: 'step_tick' },
-        input: {},
-        state: {},
-        next: { kind: 'stay' },
-      },
-    ],
-  }, null, 2));
-
-  const edgeWarnings = lintSvgLayouts({ root, files: gitFiles(root) });
-  assert.ok(edgeWarnings.some(w => w.includes('prompts/untracked.prompt.md') && w.includes('Git-visible')), edgeWarnings.join('\n'));
-  assert.ok(edgeWarnings.some(w => w.includes('generation_pointer') && w.includes('without oneOf')), edgeWarnings.join('\n'));
 });

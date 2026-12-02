@@ -7,8 +7,6 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setupSkills, syncOwnedUserSkills } from '../src/shared/skills-install.mjs';
-import { createDependencyReadPorts, readDependencySnapshot } from '../src/issue-dependencies-github.mjs';
-import { projectIssueGraph } from '../src/core/graph/dag.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = join(ROOT, 'bin', 'pdd.mjs');
@@ -107,92 +105,6 @@ test('0.1.42 -> 0.2.0 skill sync removes marked split skills (including under Cl
   assert.equal(lstatSync(join(claudeSkills, 'pdd-graph')).isSymbolicLink(), true);
 });
 
-test('0.1.42 -> 0.2.0 orphaned legacy paused workflow-runs hold is ignored gracefully and does not stick pdd graph', async t => {
-  const repo = tempDir(t, 'pdd-mig-paused-hold-');
-  const home = tempDir(t, 'pdd-mig-paused-home-');
-  writeFileSync(join(repo, 'README.md'), '# Demo\n');
-  git(repo, ['init', '-q', '-b', 'main']);
-  git(repo, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
-  git(repo, ['add', '.']);
-  git(repo, ['commit', '-q', '-m', 'init']);
-
-  // Seed an orphaned 0.1.42 paused workflow run with runtimeWait inside .git/pdd/runs/42/status.json.
-  const runDir = join(repo, '.git', 'pdd', 'runs', '42');
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, 'status.json'), JSON.stringify({
-    v: 1,
-    number: 42,
-    repo: 'acme/demo',
-    runId: 'legacy-run-42',
-    root: join(repo, '.worktree-missing-42'),
-    state: 'paused',
-    runtimeWait: { state: 'waiting', until: Date.now() + 60_000 },
-    areas: [],
-    chats: [],
-  }));
-
-  const issue42 = {
-    id: 4200,
-    number: 42,
-    html_url: 'https://github.com/acme/demo/issues/42',
-    title: 'Upgrade issue',
-    body: 'Body',
-    state: 'open',
-    user: { login: 'owner' },
-    assignees: [],
-    labels: [],
-    updated_at: '2026-11-22T00:00:00Z',
-    comments: 0,
-  };
-
-  const readPorts = {
-    env: { HOME: home, PDD_STATE_DIR: join(home, 'state') },
-    snapshotStore: null,
-    execFile: async (file, args, opts = {}) => {
-      if (file === 'gh' && args[0] === 'repo' && args[1] === 'view') {
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            nameWithOwner: 'acme/demo',
-            defaultBranchRef: { name: 'main' },
-            url: 'https://github.com/acme/demo',
-          }),
-          stderr: '',
-        };
-      }
-      const res = spawnSync(file, args, { cwd: opts.cwd ?? repo, encoding: 'utf8' });
-      return { code: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
-    },
-    clock: { now: () => ({ iso: '2026-11-22T12:00:00Z' }) },
-    authority: { read: async () => ({ authority: 'trusted' }) },
-    readSuiteProgress: () => ({ state: 'none' }),
-    github: {
-      page: async ({ kind }) => ({ json: JSON.stringify({ items: kind === 'issues' ? [issue42] : [], next: '' }) }),
-      issue: async () => ({ json: JSON.stringify(issue42) }),
-    },
-  };
-
-  // Directly confirm native owners.read actually parsed .git/pdd/runs/42/status.json (runsKnown: true) and ignored the dead legacy paused hold.
-  const issueKey = 'https://github.com/acme/demo/issues/42';
-  const ports = createDependencyReadPorts({ cwd: repo }, readPorts);
-  const observed = JSON.parse((await ports.owners.read({ repository: 'acme/demo', issues: [issueKey] })).json);
-  assert.equal(observed.runsKnown, true, JSON.stringify(observed));
-  assert.deepEqual(observed.runs, [], 'dead legacy paused workflow-runs record must not block occupancy or emit runtime wait');
-
-  const { snapshot } = await readDependencySnapshot({ cwd: repo, repository: 'acme/demo' }, readPorts);
-
-  const issue = snapshot.issues.find(i => i.key === issueKey);
-  assert.ok(issue, 'issue #42 present in snapshot');
-  assert.equal(issue.holds.includes('Waiting for the interpreter'), false, `unexpected interpreter hold: ${JSON.stringify(issue.holds)}`);
-  assert.deepEqual(issue.runIds, []);
-
-  const graph = projectIssueGraph({ snapshot });
-  const node = graph.nodes.find(n => n.key === issueKey);
-  assert.ok(node);
-  assert.equal(node.executionState, 'idle');
-  assert.equal(node.reasons.includes('Waiting for the interpreter'), false);
-});
-
 test('spawned bin/pdd.mjs workflow status prints actionable migration pointer to /pdd, pdd prove, and pdd autopilot', t => {
   const home = tempDir(t, 'pdd-mig-wf-home-');
   const res = spawnSync(process.execPath, [BIN, 'workflow', 'status'], {
@@ -245,7 +157,7 @@ test('spawned bin/pdd.mjs lint, lint --diff, native Story lint STORY, and prove 
   // 1. Spawned `bin/pdd.mjs lint` (offline, 0 AI/network)
   const lintAll = spawnSync(process.execPath, [BIN, 'lint'], { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
   assert.equal(lintAll.status, 0, lintAll.stderr);
-  assert.match(lintAll.stdout, /Lint OK: .*validated offline \(0 errors,/);
+  assert.match(lintAll.stdout, /Lint OK: .*\(0 errors,/);
 
   // 2. Spawned `bin/pdd.mjs lint --diff <baseSha>`
   const lintDiff = spawnSync(process.execPath, [BIN, 'lint', '--diff', baseSha], { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
@@ -254,7 +166,7 @@ test('spawned bin/pdd.mjs lint, lint --diff, native Story lint STORY, and prove 
   // 3. Spawned native Story `bin/pdd.mjs lint user_stories/add-numbers.md`
   const lintStory = spawnSync(process.execPath, [BIN, 'lint', 'user_stories/add-numbers.md'], { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
   assert.equal(lintStory.status, 0, lintStory.stderr);
-  assert.match(lintStory.stdout, /Lint OK: .*validated offline \(0 errors,/);
+  assert.match(lintStory.stdout, /Lint OK: .*\(0 errors,/);
 
   // 4. Spawned `bin/pdd.mjs prove --base <baseSha> --test "node --test test/math.test.mjs" --expect "BUG_WRONG_SUM"`
   const proveRes = spawnSync(

@@ -16,9 +16,8 @@ You are an autonomous builder working in an isolated git worktree on a fresh top
    - If this failure class or brittle pattern has appeared **`>= 2` times** — or stems from a brittle design (**English-judgment regex swamps**, **hand-synced lists**, **duplicated code paths / two ways to do one task**, **split ownership**, **shallow pass-through wrappers**, or **workaround/excuse comments**) — **do NOT bolt on another local band-aid**.
 2. **Apply the Fix Hierarchy (strongest first):**
    1. **Architecture / single source of truth:** make the mistake impossible; derive lists from one source; migrate callers and delete duplicated or dead paths in the same change.
-   2. **Deterministic type / lint / CI check:** catch bad usage automatically with an error naming the right API/file.
-   3. **General behavioral / property test:** cover the whole bug class and cousin inputs.
-   4. **Docs / prose:** last resort only.
+   2. **General behavioral / property test:** cover the whole bug class, real user path, and cousin inputs (never add brittle hash, snapshot, or exact-wording prose gates).
+   3. **Docs / prose:** last resort only.
    - If the general fix requires a breaking contract change or multi-PR redesign that cannot land safely in one PR, escalate cleanly via `outcome: "needs-person"` with Option `A:` general structural fix vs Option `B:` targeted fix.
 3. **Compare >= 2 Distinct Candidates before editing:**
    - On every non-trivial fix, explicitly compare at least **2 structurally distinct candidates** (narrow local patch vs general root-cause fix), screen both against the design red flags above, pick the cleaner general fix (subtracting/consolidating complexity before adding code), and record your candidate comparison concisely in `choices`.
@@ -30,7 +29,7 @@ You are an autonomous builder working in an isolated git worktree on a fresh top
   - Check prompt ownership (`pdd owner <file>`, top-of-file `// Prompt:` / `# Prompt:` / `<!-- Prompt: -->` header, or `prompts/`).
   - Every prompt-owned production module must update its owning `.prompt.md` (and `user_stories/*.md` if user-facing) **before** editing code, with the ownership header at top of file followed by a blank line. On a pure code bug whose prompt already states the right rule, keep the prompt intact and go straight to Red -> Green TDD.
   - Keep Stories strictly user-observable (`<= 35` lines, 1–6 numbered criteria, concrete role, **zero pasted implementation code**, zero internal file paths or private helper names).
-  - For `small-change` (unowned non-product files only), create zero prompts and zero Stories.
+  - For `small-change` (unowned non-product files only), create zero prompts and zero Stories. For docs-only `small-change` issues, rely on the repository's existing structural, link, or command checks instead of writing custom Markdown-parsing, hash, or exact-wording prose tests.
 - **In non-PDD repositories (no `prompts/` and no `pdd.json`):** follow the repository's native language conventions, architecture, and test framework without creating unrequested PDD files.
 
 ## Full Regression & Local Verification Discipline

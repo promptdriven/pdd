@@ -68,9 +68,11 @@ function openRegularInRoot(realRoot, relPath, maxBytes, verifiedDirs = null) {
   }
 }
 
-export function readSafeUtf8(realRoot, relPath, maxBytes = MAX_FILE_BYTES, verifiedDirs = null) {
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+export function readSafeUtf8Detailed(realRoot, relPath, maxBytes = MAX_FILE_BYTES, verifiedDirs = null) {
   const opened = openRegularInRoot(realRoot, relPath, maxBytes, verifiedDirs);
-  if (!opened) return null;
+  if (!opened) return { status: 'unreadable', text: null };
   const { fd, size } = opened;
   try {
     const buf = Buffer.alloc(size);
@@ -81,13 +83,27 @@ export function readSafeUtf8(realRoot, relPath, maxBytes = MAX_FILE_BYTES, verif
       offset += n;
     }
     const slice = buf.subarray(0, offset);
-    if (slice.includes(0)) return null;
-    return slice.toString('utf8');
+    if (
+      slice.includes(0)
+      || (slice.length >= 2 && ((slice[0] === 0xff && slice[1] === 0xfe) || (slice[0] === 0xfe && slice[1] === 0xff)))
+    ) {
+      return { status: 'not-utf8', text: null };
+    }
+    try {
+      return { status: 'ok', text: STRICT_UTF8_DECODER.decode(slice) };
+    } catch {
+      return { status: 'not-utf8', text: null };
+    }
   } catch {
-    return null;
+    return { status: 'unreadable', text: null };
   } finally {
     try { closeSync(fd); } catch {}
   }
+}
+
+export function readSafeUtf8(realRoot, relPath, maxBytes = MAX_FILE_BYTES, verifiedDirs = null) {
+  const res = readSafeUtf8Detailed(realRoot, relPath, maxBytes, verifiedDirs);
+  return res.status === 'ok' ? res.text : null;
 }
 
 export function readSafeHeadUtf8(realRoot, relPath, limit = HEAD_BYTES + 1, verifiedDirs = null) {
