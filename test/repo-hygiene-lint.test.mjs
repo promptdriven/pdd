@@ -2,18 +2,16 @@ import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { runPdd } from '../src/pdd-cli.mjs';
-import { buildCodexLintPrompt, runCodexLint } from '../src/codex-lint.mjs';
 import {
   lintPromptStructure,
   lintRepoProject,
   loadProjectLintConfig,
   stripPromptMetadata,
 } from '../src/repo-hygiene-lint.mjs';
-import { compileGlobMatcher } from '../src/shared/glob-match.mjs';
 import { runCheck } from '../src/runtime-seam.mjs';
 import { lintStories, lintStory } from '../src/story-lint.mjs';
 import { fakeRuntime, harbor, portsFor, sink, TOKEN } from './helpers/runtime-fake.mjs';
@@ -84,8 +82,8 @@ test('3453 pdd lint --local emits advisory structural warnings with exit code 0,
     }, null, 2) + '\n',
   );
 
-  writeFileSync(join(repo, 'prompts/missing-deps.prompt.md'), '# Missing deps module\n\nOwn `src/missing-deps.mjs`.\n');
-  writeFileSync(join(repo, 'src/missing-deps.mjs'), '// Generated from prompts/missing-deps.prompt.md\nexport const missing = () => [];\n');
+  writeFileSync(join(repo, 'prompts/missing-title.prompt.md'), 'Own `src/missing-title.mjs` without a top heading.\n');
+  writeFileSync(join(repo, 'src/missing-title.mjs'), '// Generated from prompts/missing-title.prompt.md\nexport const missing = () => [];\n');
 
   execFileSync('git', ['init', '-q'], { cwd: repo });
   execFileSync('git', ['add', '.'], { cwd: repo });
@@ -99,22 +97,22 @@ test('3453 pdd lint --local emits advisory structural warnings with exit code 0,
   const parsed = JSON.parse(jsonOut.text);
   assert.equal(parsed.exit_code, 0);
   assert.deepEqual(parsed.problems, []);
-  assert.ok(parsed.warnings.some(w => w.startsWith('Warning:') && w.includes('prompts/missing-deps.prompt.md:1') && w.includes('[prompt-missing-dependencies]')));
+  assert.ok(parsed.warnings.some(w => w.startsWith('Warning:') && w.includes('prompts/missing-title.prompt.md:1') && w.includes('[prompt-missing-title]')));
 
   const txtOut = sink(), txtErr = sink();
   const exitTxt = await runPdd(['lint', '--local'], { cwd: repo, env, stdout: txtOut, stderr: txtErr });
   assert.equal(exitTxt, 0, txtErr.text);
-  assert.match(txtOut.text, /Warning:.*prompts\/missing-deps\.prompt\.md:1/);
+  assert.match(txtOut.text, /Warning:.*prompts\/missing-title\.prompt\.md:1/);
 
   const scopedOut = sink(), scopedErr = sink();
   const exitScoped = await runPdd(['lint', '--local', 'clean-order', '--json'], { cwd: repo, env, stdout: scopedOut, stderr: scopedErr });
   assert.equal(exitScoped, 0, scopedErr.text);
   const scopedParsed = JSON.parse(scopedOut.text);
   assert.equal(scopedParsed.exit_code, 0);
-  assert.ok(!scopedParsed.warnings.some(w => w.includes('missing-deps')));
+  assert.ok(!scopedParsed.warnings.some(w => w.includes('missing-title')));
 
   const directReport = lintRepoProject({ root: repo });
-  assert.ok(directReport.warnings.some(w => w.includes('prompts/missing-deps.prompt.md:1')));
+  assert.ok(directReport.warnings.some(w => w.includes('prompts/missing-title.prompt.md:1')));
 
   const overridePorts = portsFor(env, {
     gh: () => assert.fail('No auth in --local'),
@@ -126,19 +124,19 @@ test('3453 pdd lint --local emits advisory structural warnings with exit code 0,
   assert.ok(JSON.parse(overridePorts.stdout.text).warnings.includes('Warning: custom caller override warning'));
 });
 
-test('3499 lintPromptStructure checks top-level title and Dependencies section', () => {
-  const missingTitleAndDeps = 'Own `src/ship.mjs`. Compute shipping rates in cents.\n';
-  const structWarnings = lintPromptStructure(missingTitleAndDeps, {
+test('3499 lintPromptStructure checks top-level title without nagging standalone prompts for ## Dependencies', () => {
+  const missingTitle = 'Own `src/ship.mjs`. Compute shipping rates in cents.\n';
+  const structWarnings = lintPromptStructure(missingTitle, {
     path: 'prompts/ship.prompt.md',
     hasOwnedCode: true,
   });
   assert.ok(structWarnings.some(w => w.includes('prompts/ship.prompt.md:1') && w.includes('[prompt-missing-title]')));
-  assert.ok(structWarnings.some(w => w.includes('prompts/ship.prompt.md:1') && w.includes('[prompt-missing-dependencies]')));
+  assert.equal(structWarnings.some(w => w.includes('prompt-missing-dependencies')), false);
 
   assert.deepEqual(
     lintPromptStructure('# Greeting\n\nReturn a plain-English welcome greeting for the signed-in visitor.\n', {
       path: 'prompts/greeting.prompt.md',
-      hasOwnedCode: false,
+      hasOwnedCode: true,
     }),
     [],
   );
@@ -162,7 +160,8 @@ test('3499 pdd.json lint config supports disabling rules, promoting rules to err
     mkdirSync(dir, { recursive: true });
   }
 
-  writeFileSync(join(repo, 'prompts/calc.prompt.md'), 'Own `src/calc.mjs`. Compute tax in cents.\n');
+  writeFileSync(join(repo, 'prompts/calc.prompt.md'), 'Own `src/calc.mjs`. Compute tax in cents.\n\n## Dependencies\n- [Other](other.prompt.md)\n');
+  writeFileSync(join(repo, 'prompts/other.prompt.md'), '# Other\n\n## Dependencies\n- [Calc](calc.prompt.md)\n');
   writeFileSync(join(repo, 'src/calc.mjs'), '// Generated from prompts/calc.prompt.md\nexport const calcTax = n => n;\n');
   writeFileSync(join(repo, 'user_stories/calc.md'), '# Tax\n\nAs a cashier, I want tax shown, so that totals match.\n\n## Acceptance criteria\n\n1. Tax for 100 is 100.\n');
   writeFileSync(
@@ -191,13 +190,13 @@ test('3499 pdd.json lint config supports disabling rules, promoting rules to err
   assert.equal(baseProject.ok, true);
   assert.equal(baseProject.configured, false);
   assert.ok(baseProject.warnings.some(w => w.includes('[prompt-missing-title]')));
-  assert.ok(baseProject.warnings.some(w => w.includes('[prompt-missing-dependencies]')));
+  assert.ok(baseProject.warnings.some(w => w.includes('[prompt-dependency-cycle]')));
 
   writeFileSync(
     join(repo, 'pdd.json'),
     JSON.stringify({
       lint: {
-        disable: ['prompt-missing-dependencies'],
+        disable: ['prompt-dependency-cycle'],
         rules: {
           'prompt-missing-title': 'error',
         },
@@ -209,7 +208,7 @@ test('3499 pdd.json lint config supports disabling rules, promoting rules to err
   const configuredProject = lintRepoProject({ root: repo });
   assert.equal(configuredProject.ok, false);
   assert.equal(configuredProject.configured, true);
-  assert.ok(!configuredProject.warnings.some(w => w.includes('[prompt-missing-dependencies]')));
+  assert.ok(!configuredProject.warnings.some(w => w.includes('[prompt-dependency-cycle]')));
   assert.ok(configuredProject.errors.some(e => e.startsWith('Error:') && e.includes('[prompt-missing-title]')));
 
   const errJsonOut = sink(), errJsonErr = sink();
@@ -237,420 +236,17 @@ test('3499 pdd.json lint config supports disabling rules, promoting rules to err
   assert.equal(invalidCfg.configErrors[0].code, 'lint-config-invalid');
 });
 
-test('3499 pdd lint --codex runs read-only Codex Prompt and Story readability/quality lint with clear pass/fail output, JSON mode and Story scoping', async t => {
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-codex-lint-3499-'));
+test('pdd test --bind-criteria binds matching Story acceptance criteria on disk while pdd lint stays 100% read-only', async t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'pdd-bind-criteria-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
-
-  const repo = join(scratch, 'repo');
-  const home = join(scratch, 'home');
-  const state = join(scratch, 'state');
-  for (const dir of [
-    home,
-    state,
-    join(repo, 'prompts'),
-    join(repo, 'src'),
-    join(repo, 'user_stories'),
-    join(repo, 'tests'),
-  ]) {
-    mkdirSync(dir, { recursive: true });
-  }
-
-  writeFileSync(
-    join(repo, 'prompts/checkout.prompt.md'),
-    [
-      '# Checkout total',
-      '',
-      'Own `src/checkout.mjs`. Return integer cent totals for valid cart items.',
-      '',
-      '## Dependencies',
-      '',
-      'None.',
-      '',
-      '<details><summary>Runtime interface</summary>',
-      '```json',
-      '{"status":"draft","secret_marker":"SHOULD_BE_STRIPPED"}',
-      '```',
-      '</details>',
-    ].join('\n') + '\n',
-  );
-  writeFileSync(
-    join(repo, 'src/checkout.mjs'),
-    Array.from({ length: 12 }, (_, i) => `// line ${i}\nexport const checkout${i} = () => ${i};`).join('\n') + '\n',
-  );
-  writeFileSync(
-    join(repo, 'user_stories/checkout.md'),
-    '# Checkout total\n\nAs a shopper, I want an itemised cent total, so that I know the final charge.\n\n## Acceptance criteria\n\n1. Two 250-cent drinks return 500 cents.\n',
-  );
-  writeFileSync(
-    join(repo, 'tests/checkout.json'),
-    JSON.stringify({
-      schema_version: 'prompt-runtime.program-scenario.v1',
-      story_path: 'user_stories/checkout.md',
-      criteria: [{ id: 'AC1', text: 'Two 250-cent drinks return 500 cents.' }],
-      initial_world: {},
-      steps: [{
-        step_id: 's1',
-        entry_path: 'prompts/checkout.prompt.md',
-        operation: 'checkout0',
-        input: {},
-        checks: [{ criterion_id: 'AC1', target: 'result', path: '', op: 'equals', value: 0 }],
-      }],
-    }, null, 2) + '\n',
-  );
-  writeFileSync(
-    join(repo, 'prompts/vague.prompt.md'),
-    '# Vague dump\n\nlet x = 1; do stuff cleanly and handle errors fast.\n\n## Dependencies\n\nNone.\n',
-  );
-  writeFileSync(
-    join(repo, 'src/vague.mjs'),
-    Array.from({ length: 10 }, (_, i) => `export const vague${i} = ${i};`).join('\n') + '\n',
-  );
-  writeFileSync(join(repo, '.env'), 'OPENAI_API_KEY=never-send-me\n');
-
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['add', '.'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
-
-  const env = {
-    HOME: home,
-    PDD_STATE_DIR: state,
-    GH_TOKEN: 'ghs_should_not_leak',
-    GITHUB_TOKEN: 'ghp_should_not_leak',
-  };
-
-  // Verify buildCodexLintPrompt numbers lines and labels prompt vs story.
-  const builtPrompt = buildCodexLintPrompt([
-    { path: 'prompts/checkout.prompt.md', kind: 'prompt', text: '# Checkout total\n\nCompute total.' },
-    { path: 'user_stories/checkout.md', kind: 'story', text: '# Checkout total' },
-  ]);
-  assert.match(builtPrompt, /=== FILE: prompts\/checkout\.prompt\.md \(kind: prompt\) ===/);
-  assert.match(builtPrompt, /1: # Checkout total/);
-  assert.match(builtPrompt, /=== FILE: user_stories\/checkout\.md \(kind: story\) ===/);
-
-  // 1. Story-scoped PASS run: verifies read-only sandbox flags, token stripping, secret & Runtime-interface exclusion, and PASS output.
-  const calls = [];
-  const passRunner = async (command, args, opts) => {
-    calls.push({ command, args, ...opts });
-    const outIdx = args.indexOf('--output-last-message');
-    const outFile = args[outIdx + 1];
-    writeFileSync(outFile, JSON.stringify({
-      files: [
-        { path: 'prompts/checkout.prompt.md', verdict: 'pass', summary: 'Concise domain contract with clear integer-cent behavior.', issues: [] },
-        { path: 'user_stories/checkout.md', verdict: 'pass', summary: 'Clear shopper role and concrete acceptance criterion.', issues: [] },
-      ],
-    }));
-    return { code: 0, stdout: '', stderr: '' };
-  };
-
-  const passOut = sink(), passErr = sink();
-  const passCode = await runPdd(['lint', '--codex', 'checkout'], {
-    cwd: repo,
-    env,
-    stdout: passOut,
-    stderr: passErr,
-    codexLintPorts: { runAgentProcess: passRunner },
-  });
-  assert.equal(passCode, 0, passErr.text);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, 'codex');
-  assert.ok(calls[0].args.includes('exec'));
-  assert.equal(calls[0].args[calls[0].args.indexOf('--sandbox') + 1], 'read-only');
-  assert.equal(calls[0].env.GH_TOKEN, undefined);
-  assert.equal(calls[0].env.GITHUB_TOKEN, undefined);
-  assert.ok(!calls[0].input.includes('SHOULD_BE_STRIPPED'));
-  assert.ok(!calls[0].input.includes('never-send-me'));
-  assert.ok(!calls[0].input.includes('prompts/vague.prompt.md'));
-  assert.match(passOut.text, /PASS prompts\/checkout\.prompt\.md — Concise domain contract/);
-  assert.match(passOut.text, /PASS user_stories\/checkout\.md — Clear shopper role/);
-  assert.match(passOut.text, /Lint \(Codex\): PASS \(2\/2 files passed\)/);
-
-  // 2. Repo-wide FAIL run (plain text + --json): reports actionable line-numbered readability issues and exits 1.
-  const failRunner = async (_command, args) => {
-    const outFile = args[args.indexOf('--output-last-message') + 1];
-    writeFileSync(outFile, JSON.stringify({
-      files: [
-        { path: 'prompts/checkout.prompt.md', verdict: 'pass', summary: 'Clear contract.', issues: [] },
-        {
-          path: 'prompts/vague.prompt.md',
-          verdict: 'fail',
-          summary: 'Uses imperative variable assignment and vague non-observable prose.',
-          issues: [{ line: 3, rule: 'prompt-readability', message: 'Replace "let x = 1; do stuff cleanly" with observable inputs, outputs, and error rules.' }],
-        },
-        { path: 'user_stories/checkout.md', verdict: 'pass', summary: 'Testable acceptance criterion.', issues: [] },
-      ],
-    }));
-    return { code: 0, stdout: '', stderr: '' };
-  };
-
-  const failOut = sink(), failErr = sink();
-  const failCode = await runPdd(['lint', '--codex'], {
-    cwd: repo,
-    env,
-    stdout: failOut,
-    stderr: failErr,
-    codexLintPorts: { runAgentProcess: failRunner },
-  });
-  assert.equal(failCode, 1);
-  assert.match(failOut.text, /FAIL prompts\/vague\.prompt\.md — Uses imperative variable assignment/);
-  assert.match(failOut.text, /prompts\/vague\.prompt\.md:3 \[prompt-readability\] Replace "let x = 1/);
-  assert.match(failOut.text, /Lint \(Codex\): FAIL \(2\/3 files passed, 1 failed\)/);
-
-  const jsonOut = sink(), jsonErr = sink();
-  const jsonCode = await runPdd(['lint', '--codex', '--json'], {
-    cwd: repo,
-    env,
-    stdout: jsonOut,
-    stderr: jsonErr,
-    codexLintPorts: { runAgentProcess: failRunner },
-  });
-  assert.equal(jsonCode, 1);
-  const parsedCodexJson = JSON.parse(jsonOut.text);
-  assert.equal(parsedCodexJson.schema_version, 'pdd.codex-lint.v1');
-  assert.equal(parsedCodexJson.ok, false);
-  assert.equal(parsedCodexJson.exit_code, 1);
-  assert.equal(parsedCodexJson.passed, 2);
-  assert.equal(parsedCodexJson.failed, 1);
-  assert.equal(parsedCodexJson.files.find(f => f.path === 'prompts/vague.prompt.md')?.status, 'fail');
-
-  // 3. Unknown target and invalid option combinations exit 2 with clear guidance.
-  const unknownOut = sink(), unknownErr = sink();
-  assert.equal(
-    await runPdd(['lint', '--codex', 'missing-story'], {
-      cwd: repo,
-      env,
-      stdout: unknownOut,
-      stderr: unknownErr,
-      codexLintPorts: { runAgentProcess: passRunner },
-    }),
-    2,
-  );
-  assert.match(unknownErr.text, /Unknown Story or prompt path: missing-story/);
-
-  const badTestFlagErr = sink();
-  assert.equal(await runPdd(['test', '--codex'], { cwd: repo, env, stdout: sink(), stderr: badTestFlagErr }), 2);
-  assert.match(badTestFlagErr.text, /Use pdd lint --codex/);
-
-  const badComboErr = sink();
-  assert.equal(await runPdd(['lint', '--codex', '--local'], { cwd: repo, env, stdout: sink(), stderr: badComboErr }), 2);
-  assert.match(badComboErr.text, /accepts only Story or prompt paths, --json, and --timeout MIN/);
-});
-
-test('3499 glob guards and no-symlink pdd.json checks reject excessive wildcards and symlinked configs', async t => {
-  assert.ok(compileGlobMatcher('**/a/**/**/b/*.mjs').test('x/a/y/z/b/handler.mjs'));
-  assert.ok(compileGlobMatcher('**/a/**/**/b/*.mjs').test('a/b/handler.mjs'));
-  assert.equal(compileGlobMatcher('a/*/*/*/*/*/*/*/*/*/*/*/*/*.mjs'), null);
-
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-symlink-cfg-3499-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-
-  const outsideConfig = join(scratch, 'outside-pdd.json');
-  writeFileSync(outsideConfig, JSON.stringify({
-    lint: { rules: { 'prompt-missing-dependencies': 'error' } },
-  }));
-
-  const repo = join(scratch, 'repo');
-  const home = join(scratch, 'home');
-  const state = join(scratch, 'state');
-  for (const dir of [home, state, join(repo, 'prompts'), join(repo, 'src')]) mkdirSync(dir, { recursive: true });
-  writeFileSync(join(repo, 'prompts/order.prompt.md'), '# Order\n\nOwn `src/order.mjs`.\n');
-  writeFileSync(join(repo, 'src/order.mjs'), '// Prompt: prompts/order.prompt.md\nexport const o = 1;\n');
-  symlinkSync(outsideConfig, join(repo, 'pdd.json'));
-
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['add', 'prompts/order.prompt.md', 'src/order.mjs'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
-
-  assert.equal(loadProjectLintConfig(repo).configured, false);
-  const out = sink(), err = sink();
-  const code = await runPdd(['lint', '--local'], {
-    cwd: repo,
-    env: { HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' },
-    stdout: out,
-    stderr: err,
-  });
-  assert.equal(code, 0, err.text);
-});
-
-test('3499 runCodexLint enforces --ignore-rules, -- end-of-options, global batch deadline, full credential/session scrubbing and output redaction', async t => {
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-codex-hardening-3499-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-
-  const repo = join(scratch, 'repo');
-  const home = join(scratch, 'home');
-  const state = join(scratch, 'state');
-  for (const dir of [home, state, join(repo, 'prompts'), join(repo, 'src')]) mkdirSync(dir, { recursive: true });
-
-  // Create 7 prompts (> 6 files per batch) with an embedded secret value to test redaction + 2-batch global deadline.
-  for (let idx = 0; idx < 7; idx++) {
-    writeFileSync(
-      join(repo, `prompts/mod-${idx}.prompt.md`),
-      `# Module ${idx}\n\nOwn \`src/mod-${idx}.mjs\`. Reference value: sec_live_verysecretvalue999.\n\n## Dependencies\n\nNone.\n`,
-    );
-    writeFileSync(
-      join(repo, `src/mod-${idx}.mjs`),
-      Array.from({ length: 8 }, (_, line) => `export const m${idx}_${line} = ${line};`).join('\n') + '\n',
-    );
-  }
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['add', '.'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
-
-  const sensitiveEnv = {
-    HOME: home,
-    PDD_STATE_DIR: state,
-    PATH: process.env.PATH,
-    GH_TOKEN: 'ghs_tok1234567890abcdef',
-    GITHUB_TOKEN: 'ghp_tok1234567890abcdef',
-    GITHUB_PAT: 'github_pat_1234567890abcdef',
-    GH_PAT: 'ghp_pat1234567890abcdef',
-    PDD_CLOUD_TOKEN: 'pddg_cloudtoken1234567890',
-    NPM_TOKEN: 'npm_secret_token_12345',
-    AWS_SECRET_ACCESS_KEY: 'aws_secret_access_key_val',
-    AWS_SESSION_TOKEN: 'aws_session_token_val',
-    OPENAI_API_KEY: 'sk-proj-1234567890abcdef',
-    ANTHROPIC_API_KEY: 'sk-ant-1234567890abcdef',
-    CODEX_THREAD_ID: 'thread-parent-1',
-    CODEX_SANDBOX_NETWORK_DISABLED: '1',
-    CLAUDECODE: '1',
-    HERDR_SESSION: 'pdd',
-    PDD_AGENT_SESSION: 'sess-1',
-    PDD_AUTOPILOT_CONTEXT: 'auto-1',
-    CUSTOM_SERVICE_SECRET: 'sec_live_verysecretvalue999',
-  };
-
-  // 1. Single-file run checks clamped timeoutMinutes, --ignore-rules, resolved outFile, trailing ['--', '-'], env scrubbing, and input/output redaction.
-  const observedCalls = [];
-  const leakingFailRunner = async (command, args, opts) => {
-    observedCalls.push({ command, args, ...opts });
-    const outFile = args[args.indexOf('--output-last-message') + 1];
-    writeFileSync(outFile, JSON.stringify({
-      files: [{
-        path: 'prompts/mod-0.prompt.md',
-        verdict: 'fail',
-        summary: 'Leaked secret sec_live_verysecretvalue999 and ghp_tok1234567890abcdef in summary.',
-        issues: [{ line: 3, rule: 'prompt-readability', message: 'Remove sec_live_verysecretvalue999 from prose.' }],
-      }],
-    }));
-    return { code: 0, stdout: '', stderr: '' };
-  };
-
-  const jsonOut = sink(), jsonErr = sink();
-  const singleExit = await runCodexLint(
-    { cwd: repo, words: ['prompts/mod-0.prompt.md'], timeoutMinutes: 999, json: true, env: sensitiveEnv },
-    { stdout: jsonOut, stderr: jsonErr, now: () => 1_000_000, runAgentProcess: leakingFailRunner },
-  );
-  assert.equal(singleExit, 1);
-  assert.equal(observedCalls.length, 1);
-  const call = observedCalls[0];
-  assert.equal(call.timeoutMs, 120 * 60 * 1000, 'timeoutMinutes > 120 clamps to 120 minutes');
-  assert.ok(call.args.includes('--ignore-rules'));
-  const outFileArg = call.args[call.args.indexOf('--output-last-message') + 1];
-  assert.equal(isAbsolute(outFileArg), true);
-  assert.deepEqual(call.args.slice(-2), ['--', '-']);
-
-  for (const strippedKey of [
-    'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'PDD_CLOUD_TOKEN', 'NPM_TOKEN',
-    'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
-    'CODEX_THREAD_ID', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CLAUDECODE', 'HERDR_SESSION',
-    'PDD_AGENT_SESSION', 'PDD_AUTOPILOT_CONTEXT',
-  ]) {
-    assert.equal(call.env[strippedKey], undefined, `${strippedKey} must be scrubbed from Codex env`);
-  }
-  assert.ok(!call.input.includes('sec_live_verysecretvalue999'), 'known env secret must be redacted from prompt input');
-  assert.ok(call.input.includes('[redacted]'));
-
-  const parsedJson = JSON.parse(jsonOut.text);
-  assert.equal(parsedJson.ok, false);
-  assert.ok(!jsonOut.text.includes('sec_live_verysecretvalue999'));
-  assert.ok(!jsonOut.text.includes('ghp_tok1234567890abcdef'));
-  assert.match(parsedJson.files[0].summary, /\[redacted\]/);
-  assert.match(parsedJson.files[0].issues[0].message, /\[redacted\]/);
-
-  // 2. Multi-batch global deadline: 7 files (batch 1 = 6 files, batch 2 = 1 file) share one overall budget instead of multiplying.
-  let fakeNow = 1_000_000;
-  const batchTimeouts = [];
-  const clockAdvancingRunner = async (_cmd, args, opts) => {
-    batchTimeouts.push(opts.timeoutMs);
-    const outFile = args[args.indexOf('--output-last-message') + 1];
-    writeFileSync(outFile, JSON.stringify({
-      files: Array.from({ length: 6 }, (_, idx) => ({
-        path: `prompts/mod-${idx}.prompt.md`,
-        verdict: 'pass',
-        summary: 'Clean.',
-        issues: [],
-      })),
-    }));
-    // Advance clock past the clamped 0.1-minute (6000ms) overall deadline during batch 1.
-    fakeNow += 6_500;
-    return { code: 0, stdout: '', stderr: '' };
-  };
-
-  const deadlineOut = sink(), deadlineErr = sink();
-  const deadlineExit = await runCodexLint(
-    { cwd: repo, words: [], timeoutMinutes: 0.01, json: false, env: { HOME: home, PDD_STATE_DIR: state } },
-    { stdout: deadlineOut, stderr: deadlineErr, now: () => fakeNow, runAgentProcess: clockAdvancingRunner },
-  );
-  assert.equal(deadlineExit, 1);
-  assert.deepEqual(batchTimeouts, [6000], 'timeoutMinutes < 0.1 clamps to 6000ms and batch 2 stops once overall deadline expires');
-  assert.match(deadlineErr.text, /Codex lint timed out after 6s/);
-});
-
-test('3499 + 3522 Short JSON scenarios omitting story_path with singular entry_path scope Story and Prompt rules in lint --local and lint --codex while keeping --emit-v1 and --bind-criteria clean', async t => {
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-short-json-lint-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-
   const repo = join(scratch, 'repo');
   const home = join(scratch, 'home');
   const state = join(scratch, 'state');
   for (const dir of [home, state, join(repo, 'prompts'), join(repo, 'user_stories'), join(repo, 'tests')]) {
     mkdirSync(dir, { recursive: true });
   }
-  const env = { HOME: home, PDD_STATE_DIR: state };
-
-  writeFileSync(join(repo, 'prompts/calc.prompt.md'), '# Calculator\n\nAdd two numbers.\n\n```json\n{"cut": true\n');
-  writeFileSync(join(repo, 'user_stories/calc.md'), '# Calculator\n\nAs a shopper, I want totals added, so that I see my bill.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n');
-  writeFileSync(
-    join(repo, 'tests/calc.json'),
-    JSON.stringify({
-      schema_version: 'pdd.scenario.short.v1',
-      entry_path: 'prompts/calc.prompt.md',
-      steps: [{ op: 'add', input: { a: 2, b: 3 }, checks: [['1', 'result', '/sum', '=', 5]] }],
-    }, null, 2) + '\n',
-  );
-
-  execFileSync('git', ['init'], { cwd: repo });
-  execFileSync('git', ['add', '.'], { cwd: repo });
-
-  const localOut = sink(), localErr = sink();
-  const localExit = await runPdd(['lint', '--local', 'calc', '--json'], { cwd: repo, env, stdout: localOut, stderr: localErr });
-  assert.equal(localExit, 1, localErr.text);
-  const localJson = JSON.parse(localOut.text);
-  assert.equal(localJson.ok, false);
-  assert.ok(localJson.problems.some(p => p.includes('prompts/calc.prompt.md') && p.includes('[truncated-markdown-fence]')));
-
-  const codexRunner = async (_cmd, args) => {
-    const outFile = args[args.indexOf('--output-last-message') + 1];
-    writeFileSync(outFile, JSON.stringify({
-      files: [
-        { path: 'prompts/calc.prompt.md', verdict: 'pass', summary: 'Clear calculator prompt.', issues: [] },
-        { path: 'user_stories/calc.md', verdict: 'pass', summary: 'Clear shopper Story.', issues: [] },
-      ],
-    }));
-    return { code: 0, stdout: '', stderr: '' };
-  };
-  const codexOut = sink(), codexErr = sink();
-  const codexExit = await runCodexLint(
-    { cwd: repo, words: ['calc'], json: true, env },
-    { stdout: codexOut, stderr: codexErr, runAgentProcess: codexRunner },
-  );
-  assert.equal(codexExit, 1);
-  assert.deepEqual(JSON.parse(codexOut.text).files.map(f => f.path).sort(), ['prompts/calc.prompt.md', 'user_stories/calc.md']);
-
-  const emitOut = sink(), emitErr = sink();
-  const emitExit = await runPdd(['lint', '--emit-v1', 'calc', '--json'], { cwd: repo, env, stdout: emitOut, stderr: emitErr });
-  assert.equal(emitExit, 0, emitErr.text);
-  assert.equal(JSON.parse(emitOut.text).scenarios[0].scenario.story_path, 'user_stories/calc.md');
-
+  writeFileSync(join(repo, 'prompts/calc.prompt.md'), '# Calc\n\nAdd two integers.\n');
+  writeFileSync(join(repo, 'user_stories/calc.md'), '# Calc\n\nAs a user, I want sums computed.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n');
   writeFileSync(
     join(repo, 'tests/calc.json'),
     JSON.stringify({
@@ -660,8 +256,17 @@ test('3499 + 3522 Short JSON scenarios omitting story_path with singular entry_p
       steps: [{ op: 'add', input: { a: 2, b: 3 }, checks: [['1', 'result', '/sum', '=', 5]] }],
     }, null, 2) + '\n',
   );
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
+  const env = { HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' };
+
+  assert.equal(await runPdd(['lint', '--codex'], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
+  assert.equal(await runPdd(['lint', '--emit-v1'], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
+  assert.equal(await runPdd(['lint', '--bind-criteria', 'calc'], { cwd: repo, env, stdout: sink(), stderr: sink() }), 2);
+
   const bindOut = sink(), bindErr = sink();
-  const bindExit = await runPdd(['lint', '--bind-criteria', 'calc', '--json'], { cwd: repo, env, stdout: bindOut, stderr: bindErr });
+  const bindExit = await runPdd(['test', '--bind-criteria', 'calc', '--json'], { cwd: repo, env, stdout: bindOut, stderr: bindErr });
   assert.equal(bindExit, 0, bindErr.text);
   assert.equal(JSON.parse(bindOut.text).ok, true);
 });
@@ -684,7 +289,7 @@ test('3574 + 3578 Round 2/3 regressions: Story-scoped sibling isolation and host
     initial_world: {},
     steps: [{ step_id: 's1', entry_path: 'prompts/shared.prompt.md', operation: 'price', input: {}, checks: [{ criterion_id: 'AC1', target: 'result', path: '', op: 'equals', value: 100 }] }],
   }, null, 2) + '\n');
-  writeFileSync(join(repo, 'user_stories/bad.md'), '# Bad story\n\nAs a shopper, I want a table.\n\n## Acceptance criteria\n\n1. Check 1 returns 1.\n\n| A | B |\n| --- | --- |\n| 1 | cut\n');
+  writeFileSync(join(repo, 'user_stories/bad.md'), '# Bad story\n\nAs a shopper, I want a fence.\n\n## Acceptance criteria\n\n1. Check 1 returns 1.\n\n```json\n{"cut": true\n');
   writeFileSync(join(repo, 'tests/bad.json'), JSON.stringify({
     schema_version: 'prompt-runtime.program-scenario.v1',
     story_path: 'user_stories/bad.md',
@@ -702,11 +307,11 @@ test('3574 + 3578 Round 2/3 regressions: Story-scoped sibling isolation and host
 
   const badOut = sink(), badErr = sink();
   assert.equal(await runPdd(['lint', '--local', 'user_stories/bad.md'], { cwd: repo, env, stdout: badOut, stderr: badErr }), 1);
-  assert.match(badErr.text, /user_stories\/bad\.md.*\[truncated-markdown-table\]/);
+  assert.match(badErr.text, /user_stories\/bad\.md.*\[truncated-markdown-fence\]/);
 
   const repoOut = sink(), repoErr = sink();
   assert.equal(await runPdd(['lint', '--local'], { cwd: repo, env, stdout: repoOut, stderr: repoErr }), 1);
-  assert.match(repoErr.text, /user_stories\/bad\.md.*\[truncated-markdown-table\]/);
+  assert.match(repoErr.text, /user_stories\/bad\.md.*\[truncated-markdown-fence\]/);
 
   const h = harbor(t, hRepo => {
     writeFileSync(

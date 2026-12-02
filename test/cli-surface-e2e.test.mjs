@@ -518,7 +518,7 @@ if (process.argv[2] === '--fail') {
   );
 
   // Second prompt with a linked SVG drawing + inline schema copy matching contracts/item.md#item_record
-  // so `pdd contracts`, `pdd contracts sync`, and `pdd lint --local` all exercise real data.
+  // so `pdd lint --local` exercises real contract data.
   const linkedIface = {
     status: 'draft',
     prose_sha256: 'HASH',
@@ -938,15 +938,13 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Discovery, help, version, completion
   'help', 'version', 'version.detailed', 'completion',
   // Core PDD workflow
-  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'files', 'owner', 'update', 'contracts', 'contracts.sync', 'jobs', 'mcp', 'upgrade', 'doctor',
+  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor',
   // Cloud accounts
   'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
   'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log',
   // Product
-  'product.status', 'product.next', 'product.start', 'product.contracts',
-  // Graph
-  'graph',
+  'product.status', 'product.next', 'product.start',
   // Autopilot
   'autopilot.start', 'autopilot.stop', 'autopilot.status',
   'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject',
@@ -970,17 +968,30 @@ test('every public command renders focused --help via real bin/pdd.mjs subproces
   const helpTargets = PUBLIC_COMMAND_ROUTES.filter(
     route => !['help', 'version', 'version.detailed'].includes(route.id),
   );
+  const compactOnlyRoutes = new Set(['setup', 'init', 'doctor', 'prove', 'upgrade']);
+  const expandAllRoutes = new Set(['check', 'try']);
   const results = await runPool(helpTargets, 8, async route => {
-    const res = await fx.cli([...(route.prefix.length ? route.prefix : ['.']), '--help']);
-    return { route, res };
+    const prefix = route.prefix.length ? route.prefix : ['.'];
+    const res = await fx.cli([...prefix, '--help']);
+    const allRes = expandAllRoutes.has(route.id) ? await fx.cli([...prefix, '--help', '--all']) : null;
+    return { route, res, allRes };
   });
-  for (const { route, res } of results) {
+  for (const { route, res, allRes } of results) {
     assert.equal(res.code, 0, `${route.id} (--help) exited ${res.code}: ${res.stderr}`);
-    const unwrappedHelp = res.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
+    if (compactOnlyRoutes.has(route.id)) {
+      assert.match(res.stdout, /^Usage: pdd /m, `${route.id} --help missing Usage line:\n${res.stdout}`);
+      continue;
+    }
+    const targetHelp = allRes ?? res;
+    if (allRes) {
+      assert.equal(allRes.code, 0, `${route.id} (--help --all) exited ${allRes.code}: ${allRes.stderr}`);
+      assert.match(res.stdout, /^Usage: pdd /m, `${route.id} --help missing Usage line:\n${res.stdout}`);
+    }
+    const unwrappedHelp = targetHelp.stdout.replace(/\|\n      /g, '|').replace(/\n      /g, ' ');
     for (const entry of route.forms) {
       assert.ok(
         unwrappedHelp.includes(entry.form),
-        `${route.id} --help missing documented form: ${entry.form}\nActual stdout:\n${res.stdout}`,
+        `${route.id} --help missing documented form: ${entry.form}\nActual stdout:\n${targetHelp.stdout}`,
       );
     }
   }
@@ -1024,9 +1035,15 @@ test('discovery, help, version, and shell completion commands work end-to-end', 
   });
   assert.equal(onlineVV.code, 0, onlineVV.stderr);
   assert.ok(onlineVV.stdout.includes(`PDD CLI: ${PKG_VERSION}\n`), onlineVV.stdout);
-  assert.match(onlineVV.stdout, /PDD interpreter: 0123456789abcdef0123456789abcdef01234567/);
-  assert.match(onlineVV.stdout, /PDD service: fedcba9876543210fedcba9876543210fedcba98/);
+  assert.match(onlineVV.stdout, /PDD interpreter: 01234567\b/);
+  assert.match(onlineVV.stdout, /PDD service: fedcba98\b/);
   assert.match(onlineVV.stdout, /Interface formats: prompt-runtime\.interface\.v1/);
+  const verboseVV = await fx.cli(['-VV', '--verbose'], {
+    extraEnv: { PDD_RUNTIME_URL: stub.baseUrl, PDD_E2E_FAKE_GH: 'ok' },
+  });
+  assert.equal(verboseVV.code, 0, verboseVV.stderr);
+  assert.match(verboseVV.stdout, /PDD interpreter: 0123456789abcdef0123456789abcdef01234567/);
+  assert.match(verboseVV.stdout, /PDD service: fedcba9876543210fedcba9876543210fedcba98/);
   markExecuted('version.detailed');
 
   // completion: bash & zsh
@@ -1040,7 +1057,7 @@ test('discovery, help, version, and shell completion commands work end-to-end', 
   markExecuted('completion');
 });
 
-test('core local authoring commands: setup, init, status, files, owner, contracts, jobs, mcp, upgrade', async () => {
+test('core local authoring commands: setup, init, status, files, owner, jobs, mcp, upgrade', async () => {
   const fx = makeIsolatedFixture('core-local');
 
   // setup --yes: laptop-only — installs global skills to temp HOME without touching repo files
@@ -1065,34 +1082,47 @@ test('core local authoring commands: setup, init, status, files, owner, contract
   assert.match(agentsMd, /<!-- pdd:start -->[\s\S]*<!-- pdd:end -->/);
   const init2 = await fx.cli(['init']);
   assert.equal(init2.code, 0, init2.stderr);
-  assert.match(init2.stdout, /already has this PDD block\. No change\./);
+  assert.match(init2.stdout, /already (?:has|have) this PDD block\. No change\./);
   markExecuted('init');
 
-  // status & status --json (offline repo overview + pdd.json verify.paths Feature Map)
+  // status, status --files, and status --changed [--check] (offline repo overview + pdd.json verify.paths)
   const statusText = await fx.cli(['status']);
   assert.equal(statusText.code, 0, statusText.stderr);
   assert.match(statusText.stdout, /PDD status: \d+ prompts?, \d+ Stor(?:y|ies), \d+ tests?/);
+  assert.doesNotMatch(statusText.stdout, /Feature Map/);
   const statusJson = await fx.cli(['status', 'app.mjs', '--json']);
   assert.equal(statusJson.code, 0, statusJson.stderr);
   const statusData = JSON.parse(statusJson.stdout);
   assert.equal(statusData.schema_version, 'pdd.status.v1');
   assert.equal(statusData.has_pdd_block, true);
   assert.equal(statusData.files[0].owner, 'prompts/app.prompt.md');
-  markExecuted('status');
 
-  // files & files --json
-  const filesText = await fx.cli(['files']);
+  // status --files & status --files --json
+  const filesText = await fx.cli(['status', '--files']);
   assert.equal(filesText.code, 0, filesText.stderr);
-  assert.match(filesText.stdout, /Prompt: prompts\/app\.prompt\.md/);
-  assert.match(filesText.stdout, /Story: user_stories\/demo\.md/);
-  const filesJson = await fx.cli(['files', '--json']);
+  assert.match(filesText.stdout, /prompts\/app\.prompt\.md/);
+  assert.match(filesText.stdout, /user_stories\/demo\.md/);
+  const filesJson = await fx.cli(['status', '--files', '--json']);
   assert.equal(filesJson.code, 0, filesJson.stderr);
   const filesData = JSON.parse(filesJson.stdout);
-  assert.equal(filesData.schema_version, 'pdd.files.v1');
-  assert.ok(filesData.prompts.some(p => p.path === 'prompts/app.prompt.md' && p.has_interface === true));
-  assert.ok(filesData.stories.some(s => s.path === 'user_stories/demo.md'));
-  assert.ok(filesData.tests.some(t => t.path === 'tests/demo.json'));
-  markExecuted('files');
+  assert.equal(filesData.schema_version, 'pdd.status.v1');
+  assert.ok(filesData.prompts.includes('prompts/app.prompt.md'));
+  assert.ok(filesData.stories.includes('user_stories/demo.md'));
+  assert.ok(filesData.tests.includes('tests/demo.json'));
+
+  // status --changed & status --changed --check
+  const changedPlan = await fx.cli(['status', '--changed', 'app.mjs', 'README.md', '--json']);
+  assert.equal(changedPlan.code, 0, changedPlan.stderr);
+  const planData = JSON.parse(changedPlan.stdout);
+  assert.equal(planData.schema_version, 'pdd.status.v1');
+  assert.equal(planData.changed_map.schema_version, 'pdd.changed-map.v1');
+  assert.equal(planData.changed_map.prompts[0].prompt, 'prompts/app.prompt.md');
+  assert.equal(planData.changed_map.modules[0].status, 'current');
+  assert.deepEqual(planData.changed_map.unowned, [{ path: 'README.md', reason: 'no owning prompt' }]);
+  const changedCheckPass = await fx.cli(['status', '--changed', 'app.mjs', '--check', '--json']);
+  assert.equal(changedCheckPass.code, 0, changedCheckPass.stderr);
+  assert.equal(JSON.parse(changedCheckPass.stdout).check.ok, true);
+  markExecuted('status');
 
   // owner & owner --json (binding, header, prose-advisory, and unowned)
   const ownerRes = await fx.cli(['owner', 'bound.mjs', 'app.mjs', 'prose-owned.mjs', 'README.md', '--json']);
@@ -1113,40 +1143,6 @@ test('core local authoring commands: setup, init, status, files, owner, contract
   assert.equal(ownerText.code, 0, ownerText.stderr);
   assert.match(ownerText.stdout, /app\.mjs: prompts\/app\.prompt\.md \(header\)/);
   markExecuted('owner');
-
-  // update: read-only changed-map report, --check clean pass, and --write refusal (exit 2)
-  const updatePlan = await fx.cli(['update', 'app.mjs', 'README.md', '--json']);
-  assert.equal(updatePlan.code, 0, updatePlan.stderr);
-  const planData = JSON.parse(updatePlan.stdout);
-  assert.equal(planData.schema_version, 'pdd.update-sync.v1');
-  assert.equal(planData.prompts[0].prompt, 'prompts/app.prompt.md');
-  assert.equal(planData.modules[0].status, 'current');
-  assert.deepEqual(planData.unowned, [{ path: 'README.md', reason: 'no owning prompt' }]);
-  const updateCheckPass = await fx.cli(['update', 'app.mjs', '--check', '--json']);
-  assert.equal(updateCheckPass.code, 0, updateCheckPass.stderr);
-  assert.equal(JSON.parse(updateCheckPass.stdout).ok, true);
-  const updateWrite = await fx.cli(['update', 'app.mjs', '--write', '--json']);
-  assert.equal(updateWrite.code, 2, updateWrite.stderr);
-  assert.match(updateWrite.stderr, /read-only|Invariant:/i);
-  markExecuted('update');
-
-  // contracts & contracts sync [--write]
-  const contractsRes = await fx.cli(['contracts']);
-  assert.equal(contractsRes.code, 0, contractsRes.stderr);
-  assert.match(contractsRes.stdout, /contracts\/item\.md#item_record/);
-  markExecuted('contracts');
-
-  const syncPreview = await fx.cli(['contracts', 'sync']);
-  assert.equal(syncPreview.code, 0, syncPreview.stderr);
-  assert.match(syncPreview.stdout, /prompts\/linked\.prompt\.md .* -> contracts\/item\.md#item_record/);
-  assert.match(syncPreview.stdout, /Preview: 1 files\. Use --write to apply\./);
-  const syncWrite = await fx.cli(['contracts', 'sync', '--write']);
-  assert.equal(syncWrite.code, 0, syncWrite.stderr);
-  assert.match(readFileSync(join(fx.repo, 'prompts', 'linked.prompt.md'), 'utf8'), /"\$contract":\s*"contracts\/item\.md#item_record"/);
-  const syncAfter = await fx.cli(['contracts', 'sync']);
-  assert.equal(syncAfter.code, 0, syncAfter.stderr);
-  assert.match(syncAfter.stdout, /Preview: 0 files\./);
-  markExecuted('contracts.sync');
 
   // jobs: clean empty state
   const jobsRes = await fx.cli(['jobs']);
@@ -1259,7 +1255,14 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.doesNotMatch(screenRes.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('check');
 
-  // pdd lint --local [--json] (0 network, checks SVG layout)
+  // pdd lint [--json] and compatibility alias --local [--json] (0 network, checks SVG layout & compact scenarios)
+  const lintDefault = await fx.cli(['lint', '--json']);
+  assert.equal(lintDefault.code, 0, lintDefault.stderr);
+  const lintDefaultData = JSON.parse(lintDefault.stdout);
+  assert.equal(lintDefaultData.exit_code, 0);
+  assert.equal(lintDefaultData.local_only, true);
+  assert.deepEqual(lintDefaultData.problems, []);
+
   const lintLocal = await fx.cli(['lint', '--local', '--json']);
   assert.equal(lintLocal.code, 0, lintLocal.stderr);
   const lintLocalData = JSON.parse(lintLocal.stdout);
@@ -1267,30 +1270,22 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.equal(lintLocalData.local_only, true);
   assert.deepEqual(lintLocalData.problems, []);
 
-  // pdd lint --emit-v1 (0 network, expands Short JSON to program-scenario.v1)
-  const emitV1 = await fx.cli(['lint', '--emit-v1', 'short-demo']);
-  assert.equal(emitV1.code, 0, emitV1.stderr);
-  assert.match(emitV1.stdout, /"schema_version":\s*"prompt-runtime\.program-scenario\.v1"/);
-  assert.match(emitV1.stdout, /"step_id":\s*"echo-hi"/);
-  assert.match(emitV1.stdout, /"criterion_id":\s*"AC1"/);
+  // pdd lint --help --all reveals hidden --remote compatibility form; --remote --diff fails with exit 2
+  const lintHelpAll = await fx.cli(['lint', '--help', '--all']);
+  assert.equal(lintHelpAll.code, 0, lintHelpAll.stderr);
+  assert.match(lintHelpAll.stdout, /pdd lint --remote/);
+  const remoteDiffErr = await fx.cli(['lint', '--remote', '--diff']);
+  assert.equal(remoteDiffErr.code, 2);
 
-  // pdd lint --bind-criteria [--json] (0 network, binds AC1 -> ac-sha256-... on disk)
-  const bindRes = await fx.cli(['lint', '--bind-criteria', 'short-demo', '--json']);
+  // pdd test --bind-criteria [--json] (0 network, binds AC1 -> ac-sha256-... on disk)
+  const bindRes = await fx.cli(['test', '--bind-criteria', 'short-demo', '--json']);
   assert.equal(bindRes.code, 0, bindRes.stderr);
   assert.match(readFileSync(join(fx.repo, 'tests', 'short-demo.json'), 'utf8'), /ac-sha256-/);
 
-  // pdd lint --emit-v1 --write [--json] (0 network, writes expanded v1 JSON to disk)
-  const emitWriteRes = await fx.cli(['lint', '--emit-v1', '--write', 'short-demo', '--json']);
-  assert.equal(emitWriteRes.code, 0, emitWriteRes.stderr);
-  assert.match(
-    readFileSync(join(fx.repo, 'tests', 'short-demo.json'), 'utf8'),
-    /"schema_version":\s*"prompt-runtime\.program-scenario\.v1"/,
-  );
-
-  // pdd lint --codex --json --timeout 1 (runs through codex-lint with safe codex shim)
-  const codexLint = await fx.cli(['lint', '--codex', 'demo', '--json', '--timeout', '1']);
-  assert.notEqual(codexLint.code, 2, `valid lint --codex flags failed parser: ${codexLint.stderr}`);
-  assert.doesNotMatch(codexLint.stderr, /ReferenceError|TypeError|SyntaxError/);
+  // pdd lint --ai --ai-emit-pack (offline pack emission)
+  const aiPack = await fx.cli(['lint', '--ai', '--ai-emit-pack', 'demo']);
+  assert.equal(aiPack.code, 0, aiPack.stderr);
+  assert.equal(JSON.parse(aiPack.stdout).schema_version, 'pdd.ai-lint-pack.v1');
   markExecuted('lint');
 
   // pdd prove --json (stateless offline proof against base ref)
@@ -1298,11 +1293,6 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.ok([0, 1, 3].includes(proveLocal.code), `unexpected pdd prove exit ${proveLocal.code}: ${proveLocal.stderr}`);
   assert.equal(JSON.parse(proveLocal.stdout).schema_version, 'pdd.prove.v1');
   markExecuted('prove');
-
-  // pdd product contracts (alias for pdd contracts)
-  const prodContracts = await fx.cli(['product', 'contracts']);
-  assert.equal(prodContracts.code, 0, prodContracts.stderr);
-  markExecuted('product.contracts');
 
   // Direct Prompt Interpreter execution: offline --stop, --save-last, Story, prompt file, and `.`
   const directStop = await fx.cli(['--stop', 'demo']);
@@ -1585,50 +1575,11 @@ test('all 3 product commands work end-to-end on real coffee-pickup product fixtu
   const directProduct = await fx.cli(['--product', '--no-open', '--no-wait']);
   assert.doesNotMatch(directProduct.stderr, /Unsupported command or options|ReferenceError|TypeError|SyntaxError/);
   assert.match(directProduct.stderr, /No tests found/);
-});
 
-test('graph and dependencies commands execute end-to-end safely offline', async () => {
-  const fx = makeIsolatedFixture('graph-deps');
-
-  // pdd graph offline (no saved graph -> clean summary, exit 0; never opens a browser)
-  const graphEmpty = await fx.cli(['graph', '--repo', 'example/cli-fixture']);
-  assert.equal(graphEmpty.code, 0, graphEmpty.stderr);
-  assert.match(graphEmpty.stdout, /Repository: example\/cli-fixture/);
-  assert.match(graphEmpty.stdout, /offline/);
-  assert.match(graphEmpty.stdout, /Review: 0 current/);
-
-  // Seed a cached graph in temp HOME and query a specific --issue
-  const cachedGraphPath = join(fx.home, '.cache', 'pdd', 'graph', 'example', 'cli-fixture.json');
-  mkdirSync(dirname(cachedGraphPath), { recursive: true });
-  writeFileSync(
-    cachedGraphPath,
-    JSON.stringify({
-      lastSync: '2026-11-18T12:00:00Z',
-      graph: {
-        repository: 'example/cli-fixture',
-        capturedAt: '2026-11-18T12:00:00Z',
-        nodes: [
-          {
-            key: 'https://github.com/example/cli-fixture/issues/1',
-            title: 'Root E2E issue',
-            dependencyState: 'ready',
-            reviewState: 'current',
-            executionState: 'idle',
-            eligible: true,
-            reasons: [],
-            blockers: [],
-            facts: [],
-          },
-        ],
-        edges: [],
-      },
-    }),
-  );
-  const graphSeeded = await fx.cli(['graph', '--repo', 'example/cli-fixture', '--issue', '1']);
-  assert.equal(graphSeeded.code, 0, graphSeeded.stderr);
-  assert.match(graphSeeded.stdout, /Root E2E issue/);
-  assert.match(graphSeeded.stdout, /no recorded open blocker/);
-  markExecuted('graph');
+  // Bare `pdd product` prints product help cleanly (exit 0)
+  const bareProduct = await fx.cli(['product']);
+  assert.equal(bareProduct.code, 0, bareProduct.stderr);
+  assert.match(bareProduct.stdout, /pdd product status/);
 });
 
 test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
@@ -1724,11 +1675,24 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['help', 'check'], match: /was removed.*Use pdd test/ },
     { args: ['help', 'sim'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
     { args: ['help', 'simulate'], match: /was removed\. Run pdd <PROMPT\.md\|STORY> instead\./ },
+    { args: ['graph'], match: /pdd graph was removed/ },
+    { args: ['autopilot', 'graph'], match: /pdd autopilot graph was removed/ },
+    { args: ['contracts'], match: /pdd contracts was removed/ },
+    { args: ['contracts', 'sync'], match: /pdd contracts was removed/ },
+    { args: ['product', 'contracts'], match: /pdd product contracts was removed/ },
+    { args: ['files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['files', '--json'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
+    { args: ['update', '--check'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
+    { args: ['help', 'files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
+    { args: ['help', 'update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     // Unknown commands & unknown/duplicate flags
     { args: ['not-a-real-command'], match: /Unknown command "not-a-real-command"/ },
     { args: ['--no-such-flag'], match: /Unsupported command or options/ },
     { args: ['setup', '--no-such-flag'], match: /Unsupported command or options/ },
-    { args: ['files', '--json', '--json'], match: /Unsupported command or options/ },
+    { args: ['status', '--json', '--json'], match: /Unsupported command or options/ },
+    { args: ['status', '--files', '--changed'], match: /Cannot combine --files/ },
+    { args: ['status', '--files', '--check'], match: /Cannot combine --files/ },
     // Invalid bounds & choices
     { args: ['test', '--timeout', '0'], match: /Unsupported command or options/ },
     { args: ['test', '--timeout', '999'], match: /Unsupported command or options/ },
@@ -1754,8 +1718,11 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
   // Direct Prompt Interpreter help (`pdd . --help`, `pdd --stop --help`) exits 0 cleanly
   const dotHelp = await fx.cli(['.', '--help']);
   assert.equal(dotHelp.code, 0, dotHelp.stderr);
-  assert.match(dotHelp.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
+  assert.match(dotHelp.stdout, /Usage: pdd \[options\] <PROMPT\.md\|STORY\|\.> \[args\.\.\.\]/);
   assert.doesNotMatch(dotHelp.stdout, /\b(?:sim|simulate|simulator)\b/i);
+  const dotHelpAll = await fx.cli(['.', '--help', '--all']);
+  assert.equal(dotHelpAll.code, 0, dotHelpAll.stderr);
+  assert.match(dotHelpAll.stdout, /pdd \[OPTIONS\] <PROMPT\.md\|app-map\.json> \[ARGS\.\.\.\]/);
 
   const stopHelp = await fx.cli(['--stop', '--help']);
   assert.equal(stopHelp.code, 0, stopHelp.stderr);

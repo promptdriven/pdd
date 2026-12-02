@@ -6,7 +6,7 @@ import { command, portsFor } from './github-state.mjs';
 import { canonicalGithubUrl, marker, validBase, validThrough } from './pr-matching.mjs';
 import { invalid } from './markdown-utils.mjs';
 import { auditProductPlan } from './plan-audit.mjs';
-import { collectSafePromptFiles, comparisonBases, counts, documents, progress, readProduct, rulesForRun, storyEvidence, trimFolderSlashes, warnings } from './progress.mjs';
+import { collectSafePromptFiles, comparisonBases, counts, documents, MISSING_PRODUCT_MAP_MESSAGE, progress, readProduct, rulesForRun, storyEvidence, trimFolderSlashes, warnings } from './progress.mjs';
 
 const BUILTIN_AGENTS = ['codex', 'claude', 'gemini', 'agy'];
 const AGENT_CHOICES = '--agent codex, --agent claude, --agent gemini or --agent agy';
@@ -232,8 +232,27 @@ export async function productStart({ cwd, run, noRun = false, agent = 'codex', t
     ].filter(Boolean).join('\n');
     return { exitCode: 0, message: handoffLines, issue: issue.number, created, started: false, handoff: '/pdd' };
   } catch (error) {
-    return { exitCode: 1, message: causeText(error.message) || 'The planned run could not start.', issue: issue?.number ?? null, created, started: false };
+    return {
+      exitCode: 1,
+      message: error?.missingProductMap ? MISSING_PRODUCT_MAP_MESSAGE : (causeText(error.message) || 'The planned run could not start.'),
+      issue: issue?.number ?? null,
+      created,
+      started: false,
+    };
   }
+}
+
+function formatPartsTable(parts) {
+  const headers = ['Part', 'Stories pass', 'Stale', 'Not run'];
+  const rows = parts.map(part => [
+    String(part.part),
+    `${part.pass} of ${part.total}`,
+    String(part.stale),
+    String(part.notRun),
+  ]);
+  const widths = headers.map((header, i) => Math.max(header.length, ...rows.map(row => row[i].length)));
+  const formatRow = cells => cells.map((cell, i) => (i === cells.length - 1 ? cell : cell.padEnd(widths[i]))).join('  ');
+  return [formatRow(headers), ...rows.map(formatRow)];
 }
 
 export async function runProduct(input, given = {}) {
@@ -263,23 +282,27 @@ export async function runProduct(input, given = {}) {
     }
     if (input.command !== 'status') invalid('Unknown product command.');
     const status = await productStatus(input, given);
+    const hasStale = status.parts.some(part => (part.stale ?? 0) > 0)
+      || status.slices.some(slice => (slice.stale ?? 0) > 0);
     return {
       exitCode: 0,
       message: input.json ? JSON.stringify(status) : [
         `${status.name} (${status.size}, ${product.parts.length} parts). Plan: product/${product.size === 'small' ? 'map' : 'plan'}.md${status.base ? ` · Base: ${status.base}${status.baseSha ? ` (${status.baseSha.slice(0, 7)})` : ''}` : ''}`,
         ...warning,
         ...(status.warnings ?? []),
-        'Part  Stories pass  Stale  Not run',
-        ...status.parts.map(part => `${part.part}  ${part.pass} of ${part.total}  ${part.stale}  ${part.notRun}`),
+        ...formatPartsTable(status.parts),
         ...(status.waves ?? []).map(w => `Wave ${w.wave}${w.cyclic ? ' (cycle)' : ''}: ${w.runs.join(', ')}.`),
         ...status.runs.map(run => `${run.run}: ${run.state}${run.sharedSurfaces?.length ? ` · shared surfaces: ${run.sharedSurfaces.join(', ')}` : ''}${run.issue ? ` · issue #${run.issue}` : ''}${run.fromPr ? ` · from PR #${run.fromPr}` : ''}`),
         ...status.slices.map(slice => `Slice ${slice.slice}: ${slice.pass} of ${slice.total} pass.`),
         `Can start now: ${status.ready.join(', ') || 'none'}. Questions open: ${status.questions.join(', ') || 'none'}.`,
         ...(status[comparisonBases] ?? []).map(base => `Compared with your local ${base}. Run git pull to see changes merged on GitHub.`),
-        'Stale = passed on older files; a contract or prompt changed since.',
+        ...(hasStale ? ['Stale = passed on older files; a contract or prompt changed since.'] : []),
       ].join('\n'),
     };
   } catch (error) {
-    return { exitCode: 1, message: causeText(error.message) || 'The product could not be read.' };
+    return {
+      exitCode: 1,
+      message: error?.missingProductMap ? MISSING_PRODUCT_MAP_MESSAGE : (causeText(error.message) || 'The product could not be read.'),
+    };
   }
 }

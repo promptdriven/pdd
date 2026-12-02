@@ -10,7 +10,7 @@ Keep one catalog authoritative for help, parser, and completion. Parse before lo
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories.
 - [Stateless proof](prove.prompt.md) owns `pdd prove` execution (offline merge-base verification and isolated base-vs-head bug-contrast proofs with zero interpreter calls).
-- [Codex readability and quality lint](codex-lint.prompt.md) owns `pdd lint --codex` read-only checks.
+- [AI prompt and Story lint](ai-lint.prompt.md) owns recommended advisory `pdd lint --ai` read-only checks.
 
 ## Caller and installer navigation
 

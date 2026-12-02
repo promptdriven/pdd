@@ -342,7 +342,7 @@ jobs:
           node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));' "$HOME/.gemini/config/mcp_config.json"
           cp -R test/fixtures/harbor "$smoke_dir/harbor"
           git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
-          (cd "$smoke_dir/harbor" && "$pdd" lint --local --json >/dev/null && "$pdd" status --json >/dev/null && "$pdd" files --json >/dev/null)
+          (cd "$smoke_dir/harbor" && "$pdd" lint --json >/dev/null && "$pdd" status --json >/dev/null && "$pdd" status --files --json >/dev/null)
 
           # Real upgrade verification from previous release (stable) or latest -> next (rc).
           export HOME="$smoke_dir/upg-home" PDD_STATE_DIR="$smoke_dir/upg-state" PATH="$smoke_dir/upg/bin:$orig_path"

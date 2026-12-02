@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SHADOW_RUNTIME_BINS,
-  analyzeDiffEntries,
   formatShadowBinaryError,
   matchShadowBinPath,
-} from '../../../src/core/lint/test-inventory.mjs';
+} from '../../../src/core/gate/prove-guards.mjs';
+import { analyzeDiffEntries } from '../../../src/core/lint/test-inventory.mjs';
 import { isProductionSurfaceFile } from '../../../src/core/verify-paths.mjs';
 
 function mulberry32(seed) {
@@ -119,7 +119,7 @@ test('formal grid: matchShadowBinPath and formatShadowBinaryError preserve exact
   }
 });
 
-test('formal fuzz (mulberry32, 300 generated paths): analyzeDiffEntries and matchShadowBinPath agree on every path', () => {
+test('formal fuzz (mulberry32, 300 generated paths): matchShadowBinPath classifies shadow binaries while everyday analyzeDiffEntries never flags diff-shadow-bin', () => {
   const rand = mulberry32(0x3760cafe);
   const pick = arr => arr[Math.floor(rand() * arr.length)];
   const segPool = ['src', 'packages', 'services', 'api', 'app', 'tests', 'tools', 'my.venv', 'myvenv', 'bin', '.bin', 'lib'];
@@ -156,21 +156,21 @@ test('formal fuzz (mulberry32, 300 generated paths): analyzeDiffEntries and matc
       after: '',
       ...(untracked === undefined ? {} : { untracked }),
     }]);
-    const shadowErrors = analysis.errors.filter(e => e.code === 'diff-shadow-bin');
+    // Everyday `pdd lint --diff` does NOT run Autopilot shadow-binary anti-tamper (lives in `pdd prove`).
+    assert.equal(analysis.errors.some(e => e.code === 'diff-shadow-bin'), false);
 
     if (isShadow) {
       assert.ok(match, `expected match for ${relPath}`);
       assert.equal(match.matchedDir, expectedDir);
-      assert.equal(analysis.ok, false);
-      assert.equal(shadowErrors.length, 1);
-      assert.ok(shadowErrors[0].formatted.includes(`under ${match.prefix}`), shadowErrors[0].formatted);
+      const err = formatShadowBinaryError(relPath, { source: untracked === false ? 'tracked' : 'untracked', rerun: 'pdd prove' });
+      assert.equal(err.code, 'diff-shadow-bin');
+      assert.ok(err.formatted.includes(`under ${match.prefix}`), err.formatted);
       if (match.kind === 'venv') {
-        assert.equal(shadowErrors[0].formatted.includes('node_modules/.bin'), false, shadowErrors[0].formatted);
-        assert.match(shadowErrors[0].formatted, /\.gitignore/);
+        assert.equal(err.formatted.includes('node_modules/.bin'), false, err.formatted);
+        assert.match(err.formatted, /\.gitignore/);
       }
     } else {
       assert.equal(match, null, `unexpected match for ${relPath}: ${JSON.stringify(match)}`);
-      assert.equal(shadowErrors.length, 0, `unexpected shadow error for ${relPath}: ${JSON.stringify(shadowErrors)}`);
     }
   }
 });

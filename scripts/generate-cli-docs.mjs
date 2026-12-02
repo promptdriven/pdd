@@ -14,14 +14,12 @@ export const CLI_DOC_GROUPS = Object.freeze([
   'interpreter',
   'mcp',
   'other',
-  'contracts',
   'product',
 ]);
 
-const SETUP_IDS = new Set(['setup', 'init', 'status', 'files', 'owner', 'update', 'upgrade', 'doctor']);
+const SETUP_IDS = new Set(['setup', 'init', 'status', 'owner', 'upgrade', 'doctor']);
 const INTERPRETER_IDS = new Set(['check', 'lint', 'prove', 'try']);
-const CONTRACT_IDS = new Set(['contracts', 'contracts.sync', 'product.contracts']);
-const PRODUCT_IDS = new Set(['product.status', 'product.next', 'product.start', 'graph']);
+const PRODUCT_IDS = new Set(['product.status', 'product.next', 'product.start']);
 
 export function classifyRouteGroup(route) {
   const id = String(route?.id ?? '');
@@ -30,7 +28,6 @@ export function classifyRouteGroup(route) {
   if (id === 'accounts' || id.startsWith('accounts.')) return 'accounts';
   if (INTERPRETER_IDS.has(id)) return 'interpreter';
   if (id === 'mcp') return 'mcp';
-  if (CONTRACT_IDS.has(id) || id.startsWith('contracts.')) return 'contracts';
   if (PRODUCT_IDS.has(id) || id.startsWith('product.')) return 'product';
   return 'other';
 }

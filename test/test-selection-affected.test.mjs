@@ -405,9 +405,9 @@ test('3065 real repository prompt sync and affected selection remain aligned', (
   assert.ok(compiledTest.selectedCount > 0);
   assert.ok(compiledTest.selectedTests.includes('test/compiled-story-tests.test.mjs'));
 
-  const projectFiles = selectAffectedTests({ root: repoRoot, changedFiles: ['src/project-files.mjs'] });
-  assert.ok(projectFiles.selectedCount > 0);
-  assert.ok(projectFiles.selectedTests.includes('test/project-files.test.mjs'));
+  const statusCore = selectAffectedTests({ root: repoRoot, changedFiles: ['src/core/status.mjs'] });
+  assert.ok(statusCore.selectedCount > 0);
+  assert.ok(statusCore.selectedTests.includes('test/project-setup.test.mjs'));
 
   const projectSetup = selectAffectedTests({ root: repoRoot, changedFiles: ['src/project-setup.mjs'] });
   assert.ok(projectSetup.selectedCount > 0);

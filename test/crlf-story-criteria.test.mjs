@@ -209,7 +209,7 @@ test('CRLF Bug #1: compileScenarioText, bindScenarioCriteriaText, lintStory, and
   assert.deepEqual(crlfParity, lfParity);
 });
 
-test('CRLF Bug #1 (CLI E2E): pdd status --json, files --json, and lint --json recognize CRLF Stories identically to LF', t => {
+test('CRLF Bug #1 (CLI E2E): pdd status --json, status --files --json, and lint --json recognize CRLF Stories identically to LF', t => {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-crlf-e2e-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, 'home');
@@ -251,7 +251,7 @@ test('CRLF Bug #1 (CLI E2E): pdd status --json, files --json, and lint --json re
   const lfStatusDoc = JSON.parse(lfStatus.stdout);
   assert.equal(lfStatusDoc.counts.stories, 1);
 
-  const lfFiles = runPdd(['files', '--json']);
+  const lfFiles = runPdd(['status', '--files', '--json']);
   assert.equal(lfFiles.status, 0, lfFiles.stderr);
   const lfFilesDoc = JSON.parse(lfFiles.stdout);
   assert.equal(lfFilesDoc.stories.length, 1);
@@ -266,7 +266,7 @@ test('CRLF Bug #1 (CLI E2E): pdd status --json, files --json, and lint --json re
   assert.equal(crlfStatusDoc.counts.tests, lfStatusDoc.counts.tests);
   assert.equal(crlfStatusDoc.counts.orphans, 0);
 
-  const crlfFiles = runPdd(['files', '--json']);
+  const crlfFiles = runPdd(['status', '--files', '--json']);
   assert.equal(crlfFiles.status, 0, crlfFiles.stderr);
   const crlfFilesDoc = JSON.parse(crlfFiles.stdout);
   assert.equal(crlfFilesDoc.stories.length, lfFilesDoc.stories.length);

@@ -1533,7 +1533,7 @@ export function bindScenarioCriteriaText(
         code: 'invalid-json',
         section: 'scenario',
         message: `${path}: ${error.message}`,
-        hint: 'Fix the JSON syntax in the test file before running pdd lint --bind-criteria.',
+        hint: 'Fix the JSON syntax in the test file before running pdd test --bind-criteria.',
       },
     };
   }
@@ -1545,7 +1545,7 @@ export function bindScenarioCriteriaText(
         code: 'invalid-document',
         section: 'scenario',
         message: `${path}: Scenario root must be a JSON object.`,
-        hint: 'Fix the test file structure before running pdd lint --bind-criteria.',
+        hint: 'Fix the test file structure before running pdd test --bind-criteria.',
       },
     };
   }
@@ -1563,7 +1563,7 @@ export function bindScenarioCriteriaText(
         code: 'pdd-no-story',
         section: 'story_path',
         message: `${path}: The test has no story_path.`,
-        hint: 'Add story_path (for example "user_stories/<story>.md") before running pdd lint --bind-criteria.',
+        hint: 'Add story_path (for example "user_stories/<story>.md") before running pdd test --bind-criteria.',
       },
     };
   }

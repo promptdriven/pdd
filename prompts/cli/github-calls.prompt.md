@@ -237,4 +237,4 @@ a new entry changes its body, or GitHub serves the saved next page.
 
 ## Dependencies
 
-This module uses Node built-ins (`node:crypto`, `node:fs`, `node:path`) and the injected file port and clock. Its consumers, for navigation only: Autopilot (`src/autopilot/`) counts its GitHub calls, and the [dependency GitHub reader](issue-dependencies-github.prompt.md#conditional-reads) uses the ETag cache, the full-last-page rule and the floor guard.
+This module uses Node built-ins (`node:crypto`, `node:fs`, `node:path`) and the injected file port and clock. Its consumers, for navigation only: Autopilot (`src/autopilot/`) and product status (`src/core/product/`) count their GitHub calls and share the ETag cache, full-last-page rule, and floor guard.

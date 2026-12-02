@@ -105,7 +105,7 @@ test('Polyglot Bug #3 (Go toml-test CLI E2E): non-PDD polyglot repo with JSON te
   assert.equal(statusDoc.counts.orphans, 0);
   assert.deepEqual(statusDoc.orphans, []);
 
-  const filesRes = runPdd(['files', '--json']);
+  const filesRes = runPdd(['status', '--files', '--json']);
   assert.equal(filesRes.status, 0, filesRes.stderr);
   const filesDoc = JSON.parse(filesRes.stdout);
   assert.deepEqual(filesDoc.orphans, []);

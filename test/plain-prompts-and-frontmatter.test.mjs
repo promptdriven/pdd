@@ -152,23 +152,22 @@ test('3367 files, local lint and whyNoTests treat plain Markdown and frontmatter
     writeFileSync(join(repo, 'prompts/daemon.prompt.md'), '---\nkind: native-only\nreason: Spawns SSH tunnel.\n---\n\n# Daemon\n\nKeep tunnel open.\n');
   });
 
-  // 1) pdd files text & JSON
+  // 1) pdd status --files text & JSON
   const textOut = sink(), textErr = sink();
-  assert.equal(await runPdd(['files'], { cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state }, stdout: textOut, stderr: textErr }), 0, textErr.text);
-  assert.match(textOut.text, /^Prompt: prompts\/place_order\.prompt\.md$/m);
-  assert.match(textOut.text, /^Prompt: prompts\/menu\.prompt\.md$/m);
-  assert.match(textOut.text, /^Prompt: prompts\/daemon\.prompt\.md \(native-only\)$/m);
+  assert.equal(await runPdd(['status', '--files'], { cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state }, stdout: textOut, stderr: textErr }), 0, textErr.text);
+  assert.match(textOut.text, /prompts\/place_order\.prompt\.md/);
+  assert.match(textOut.text, /prompts\/menu\.prompt\.md/);
+  assert.match(textOut.text, /prompts\/daemon\.prompt\.md/);
   assert.doesNotMatch(textOut.text, /no single Runtime interface/);
 
   const jsonOut = sink(), jsonErr = sink();
-  assert.equal(await runPdd(['files', '--json'], { cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state }, stdout: jsonOut, stderr: jsonErr }), 0, jsonErr.text);
+  assert.equal(await runPdd(['status', '--files', '--json'], { cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state }, stdout: jsonOut, stderr: jsonErr }), 0, jsonErr.text);
   const view = JSON.parse(jsonOut.text);
-  assert.deepEqual(view.refusals, []);
-  const placeRow = view.prompts.find(row => row.path === PLACE);
-  assert.equal(placeRow.has_interface, false);
-  assert.deepEqual(view.tests.find(row => row.path === 'tests/place-order.json').prompts, ['prompts/menu.prompt.md', PLACE]);
-  const daemonRow = view.prompts.find(row => row.path === 'prompts/daemon.prompt.md');
-  assert.equal(daemonRow.native_only, true);
+  assert.equal(view.schema_version, 'pdd.status.v1');
+  assert.ok(view.prompts.includes(PLACE));
+  assert.ok(view.prompts.includes('prompts/menu.prompt.md'));
+  assert.ok(view.prompts.includes('prompts/daemon.prompt.md'));
+  assert.ok(view.tests.includes('tests/place-order.json'));
 
   // 2) pdd test --files captures transitive Markdown prompt dependency
   const captured = captureSource(setup.repo, { tests: ['tests/place-order.json'] });

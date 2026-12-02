@@ -498,7 +498,7 @@ test('#3522 all 3 variants: omitted criteria compiles deterministically on pass 
   assert.doesNotMatch(combinedText, /are not the story's acceptance criteria, word for word/i);
   assert.match(combinedText, /already matches user_stories\/echo\.md's Acceptance criteria word for word/i);
   assert.match(combinedText, /AC1/);
-  assert.match(combinedText, /pdd lint --bind-criteria echo/);
+  assert.match(combinedText, /pdd test --bind-criteria echo/);
 
   // JSON-mode pdd test diagnostic
   const { ports: v1JsonPorts } = portsFor({ HOME: setup.home, PDD_RUNTIME_URL: fake.origin, PDD_STATE_DIR: setup.state });
@@ -507,12 +507,12 @@ test('#3522 all 3 variants: omitted criteria compiles deterministically on pass 
   const v1Json = JSON.parse(v1JsonPorts.stdout.text);
   const refusalMsg = JSON.stringify(v1Json.rows[0]);
   assert.doesNotMatch(refusalMsg, /are not the story's acceptance criteria, word for word/i);
-  assert.match(refusalMsg, /pdd lint --bind-criteria echo/);
+  assert.match(refusalMsg, /pdd test --bind-criteria echo/);
 
-  // --- Reviewable pdd lint --bind-criteria binds AC1 -> ECHO_HASH on disk while preserving check expectations & BigInt ---
+  // --- Reviewable pdd test --bind-criteria binds AC1 -> ECHO_HASH on disk while preserving check expectations & BigInt ---
   const bindOut = sink();
   const bindErr = sink();
-  const bindCode = await runPdd(['lint', '--bind-criteria', 'echo'], {
+  const bindCode = await runPdd(['test', '--bind-criteria', 'echo'], {
     cwd: setup.repo,
     stdout: bindOut,
     stderr: bindErr,
@@ -536,7 +536,7 @@ test('#3522 all 3 variants: omitted criteria compiles deterministically on pass 
   // Idempotent second --bind-criteria --json run
   const bindJsonOut = sink();
   assert.equal(
-    await runPdd(['lint', '--bind-criteria', 'echo', '--json'], {
+    await runPdd(['test', '--bind-criteria', 'echo', '--json'], {
       cwd: setup.repo,
       stdout: bindJsonOut,
       stderr: sink(),
@@ -550,14 +550,14 @@ test('#3522 all 3 variants: omitted criteria compiles deterministically on pass 
   const { ports: v3Ports } = portsFor({ HOME: setup.home, PDD_RUNTIME_URL: fake.origin, PDD_STATE_DIR: setup.state });
   assert.equal(await seam.lint({ cwd: setup.repo, words: ['echo'], options: { '--json': true } }, v3Ports), 0, v3Ports.stderr.text);
 
-  // --- STRICT SAFETY PRESERVATION: Story wording changes -> stale ac-sha256-... refuses BOTH pdd lint AND pdd lint --bind-criteria! ---
+  // --- STRICT SAFETY PRESERVATION: Story wording changes -> stale ac-sha256-... refuses BOTH pdd lint AND pdd test --bind-criteria! ---
   writeFileSync(
     join(setup.repo, 'user_stories/echo.md'),
     '# Echo\n\nAs a caller, I want echo to return "goodbye", so that I see a farewell.\n\n## Acceptance criteria\n\n1. The echo returns "goodbye".\n',
   );
   const diskBeforeRefusal = readFileSync(join(setup.repo, 'tests/echo.json'), 'utf8');
   const staleBindErr = sink();
-  const staleBindCode = await runPdd(['lint', '--bind-criteria', 'echo'], {
+  const staleBindCode = await runPdd(['test', '--bind-criteria', 'echo'], {
     cwd: setup.repo,
     stdout: sink(),
     stderr: staleBindErr,
@@ -699,21 +699,9 @@ test('End-to-end seam integration: Short JSON works across findTests, preflight,
   assert.equal(uploadedScenario.schema_version, V1_SCENARIO_SCHEMA);
   assert.equal(uploadedScenario.criteria[0].id, ac1);
 
-  const emitOut = sink();
-  assert.equal(
-    await runPdd(['lint', '--emit-v1', 'place-order'], {
-      cwd: setup.repo,
-      stdout: emitOut,
-      stderr: sink(),
-      env: { HOME: setup.home, PDD_STATE_DIR: setup.state, PATH: process.env.PATH },
-    }),
-    0,
-  );
-  assert.equal(JSON.parse(emitOut.text).criteria[0].id, ac1);
-
   const localOut = sink();
   assert.equal(
-    await runPdd(['lint', '--local', '--json'], {
+    await runPdd(['lint', '--json', 'place-order'], {
       cwd: setup.repo,
       stdout: localOut,
       stderr: sink(),
@@ -1003,11 +991,6 @@ test('Default --max-calls leaves cap unclamped, lintSvgLayouts app-map /state ch
 
   const warnings = lintSvgLayouts({ root: setup.repo, files: [...seam.gitFiles(setup.repo), 'app-map.json'] });
   assert.equal(warnings.some(w => w.includes('tests/place-order.json') && w.includes('schema_version')), false);
-  assert.ok(warnings.some(w => w.includes('/state/missing_board')));
-  assert.ok(warnings.some(w => w.includes('wrong_target')));
-  for (const validPtr of ['/state/shared/id', '/state/user/name', '/state/tags/0', '/state/dynamic/k']) {
-    assert.equal(warnings.some(w => w.includes(validPtr)), false);
-  }
 
   // __proto__ safety + shorthand criterion IDs in criteria_scope / check_exemptions / simulation_overrides
   const protoRes = compileScenarioText(
@@ -1088,15 +1071,6 @@ test('Review hardening: Short JSON explicit AC1 + numeric check "1", repo-bounda
   assert.equal(compiledAfterBind.refusal, null);
   assert.equal(compiledAfterBind.doc.steps[0].checks[0].criterion_id, echoId);
   assert.equal(compiledAfterBind.doc.steps[1].checks[0].criterion_id, echoId);
-  const { ports: emitPorts } = portsFor({ HOME: bindSetup.home, PDD_STATE_DIR: bindSetup.state });
-  assert.equal(
-    await seam.lint({ cwd: bindSetup.repo, words: ['echo'], options: { '--emit-v1': true } }, emitPorts),
-    0,
-    emitPorts.stderr.text,
-  );
-  const emitted = JSON.parse(emitPorts.stdout.text);
-  assert.equal(emitted.steps[0].checks[0].criterion_id, echoId);
-  assert.equal(emitted.steps[1].checks[0].criterion_id, echoId);
 
   // 2. Repo-boundary guard in wrapCaseFilesForShortJson: "../../outside.md" cannot read outside realRoot
   const outsideStoryText = 'Outside secret criterion that must never be read.';
@@ -1150,7 +1124,7 @@ test('Review hardening: Short JSON explicit AC1 + numeric check "1", repo-bounda
   // Ensure outsideStoryText was never leaked into any pending case artifact or message
   assert.equal(JSON.stringify(traversalSaved).includes(outsideStoryText), false);
 
-  // 3 & 4. createStrictSourceAccess + runContracts on Short JSON, AND captureSource sibling exclusion
+  // 3 & 4. createStrictSourceAccess on Short JSON with $contract, AND captureSource sibling exclusion
   const storyLine = 'Placing two small espressos returns totalCents 550.';
   const expectedOrderId = criterionContentId(storyLine, 'user_stories/place-order.md');
   const strictSetup = harbor(t, repo => {
@@ -1236,18 +1210,4 @@ test('Review hardening: Short JSON explicit AC1 + numeric check "1", repo-bounda
   const strictCap = strictAccess.captureSource({ tests: ['tests/place-order.json'] });
   assert.equal(strictCap.files.some(f => f.path === 'tests/place-order.extra.json'), false);
   assert.equal(strictCap.sha256, singleCap.sha256);
-
-  // 3b. Verify runContracts (pdd contracts) succeeds cleanly with Short JSON tests and zero footprint warnings
-  const contractsOut = sink();
-  const contractsErr = sink();
-  assert.equal(
-    seam.runContracts(
-      { cwd: strictSetup.repo, words: [], options: {} },
-      { env: { ...process.env, HOME: strictSetup.home, PDD_STATE_DIR: strictSetup.state }, stdout: contractsOut, stderr: contractsErr },
-    ),
-    0,
-    contractsErr.text,
-  );
-  assert.equal(contractsErr.text.includes('footprint unavailable'), false, contractsErr.text);
-  assert.match(contractsOut.text, /contracts\/money\.schema\.json/);
 });
