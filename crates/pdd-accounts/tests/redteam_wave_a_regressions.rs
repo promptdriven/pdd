@@ -252,7 +252,7 @@ fn p1_4_fail_open_passthrough_survives_interactive_ctrl_c_when_child_traps_sigin
 trap 'echo "TRAPPED_SIGINT_ALIVE"' INT
 echo "AGENT_READY"
 while true; do
-  if ! IFS= read -r line; then
+  if ! IFS= read -t 0.1 -r line; then
     rc=$?
     if [ "$rc" -gt 128 ]; then
       continue
