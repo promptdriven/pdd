@@ -403,6 +403,7 @@ export function runLocalLint(
     local_only: true,
     summary_line: core.summaryLine,
     counts: core.counts,
+    metrics: { prompts: core.project?.promptMetrics ?? [] },
     problems: core.problems,
     warnings: core.warnings,
     findings: core.findings,

@@ -31,6 +31,7 @@ import {
   scenarioPromptRefs,
 } from './lint-scope.mjs';
 import { loadBaseTrustedLintOverrides, loadProjectLintConfig } from './project-config.mjs';
+import { countFileLines } from './prompt-metadata.mjs';
 import {
   collectConflictMarkerFindings,
   collectMarkdownIntegrityFindings,
@@ -398,6 +399,7 @@ export function lintRepoProject({
     rawFindings.push(...collectPromptDependencyFindings({ targetPrompts, allVisibleFiles: allowedFiles, getPromptText: getPrompt, realRoot }));
   }
 
+  const promptMetrics = [];
   for (const promptPath of targetPrompts) {
     const det = readDetailed(promptPath);
     if (det.status === 'not-utf8') {
@@ -418,6 +420,7 @@ export function lintRepoProject({
     }
     if (det.status !== 'ok') continue;
     const content = det.text;
+    promptMetrics.push({ path: promptPath, bytes: Buffer.byteLength(content, 'utf8'), lines: countFileLines(content) });
     rawFindings.push(
       ...collectConflictMarkerFindings(content, { path: promptPath }),
       ...collectMarkdownIntegrityFindings(content, { path: promptPath }),
@@ -633,5 +636,6 @@ export function lintRepoProject({
     effectiveSeverities,
     untrustedConfigOverrides,
     counts,
+    promptMetrics,
   };
 }

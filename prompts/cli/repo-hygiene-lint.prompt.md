@@ -22,7 +22,8 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
   - When `problems.length === 0`: print warnings (if any) and summary to `stdout` with empty `stderr` and exit `0`.
   - When `problems.length > 0`: print errors to `stderr`, print summary (`Lint FAILED: ...`) to `stdout`, and exit `1`.
   - Invalid explicit `--diff <BAD_REF>`, unmatched targets, or non-Git `--diff` exit `2`.
-  - `--json` emits `{schema_version: 'pdd.local-lint.v1', ok, exit_code, local_only: true, summary_line, counts: {prompts, stories, tests, drawings, scenarios}, problems, warnings, findings, diff?, notes?}` (`scenarios` aliases `tests` for compatibility with existing JSON readers).
+  - `--json` emits `{schema_version: 'pdd.local-lint.v1', ok, exit_code, local_only: true, summary_line, counts: {prompts, stories, tests, drawings, scenarios}, metrics: {prompts: [{path, bytes, lines}]}, problems, warnings, findings, diff?, notes?}` (`scenarios` aliases `tests` for compatibility with existing JSON readers).
+  - `metrics.prompts` lists each prompt in scope, sorted by path, with its UTF-8 byte size and line count. It is information only: no warning, no limit, and no effect on the exit code.
 
 ## Built-in deterministic structural rules (100% coded, configurable via `lint.rules`)
 

@@ -168,3 +168,16 @@ test('pdd lint works without .git: it walks the files on disk and skips node_mod
   assert.equal(doc.counts.tests, 1);
   assert.equal(doc.notes.length, 1, JSON.stringify(doc.notes));
 });
+
+test('--json lists prompt size as information only (bytes and lines, no finding)', t => {
+  const big = `# Big\n\n${'Say café.\n'.repeat(600)}\n## Dependencies\n\nNone.\n`;
+  const { repo } = makeRepo(t, { 'prompts/big.prompt.md': big, 'prompts/small.prompt.md': greetPrompt });
+  const out = sink();
+  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: sink() }), 0);
+  const doc = JSON.parse(out.text);
+  assert.deepEqual(doc.metrics.prompts, [
+    { path: 'prompts/big.prompt.md', bytes: Buffer.byteLength(big), lines: big.trimEnd().split('\n').length },
+    { path: 'prompts/small.prompt.md', bytes: Buffer.byteLength(greetPrompt), lines: greetPrompt.trimEnd().split('\n').length },
+  ]);
+  assert.equal(doc.findings.length, 0);
+});
