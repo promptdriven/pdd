@@ -1,4 +1,4 @@
-use pdd_core::discovery::project_files::inspect_project_files_with_fixtures;
+use pdd_core::discovery::discover_project;
 use std::fs;
 use std::process::Command;
 use tempfile::TempDir;
@@ -39,10 +39,10 @@ fn inspect_project_files_with_fixtures_toggles_fixture_discovery() {
     .unwrap();
     git(root, &["add", "."]);
 
-    let excluded = inspect_project_files_with_fixtures(root, true).unwrap();
+    let excluded = discover_project(root, true).unwrap();
     assert!(excluded.tests().is_empty());
 
-    let included = inspect_project_files_with_fixtures(root, false).unwrap();
+    let included = discover_project(root, false).unwrap();
     assert_eq!(included.tests().len(), 1);
     assert_eq!(
         included.tests()[0].path(),

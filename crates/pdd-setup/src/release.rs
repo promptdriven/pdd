@@ -412,14 +412,46 @@ pub fn run_detailed_version(
     env: &BTreeMap<String, String>,
     ports: &DetailedVersionPorts<'_>,
 ) -> DetailedVersionResult {
+    run_detailed_version_with_options(version, env, false, false, ports)
+}
+
+pub fn run_detailed_version_with_options(
+    version: &str,
+    env: &BTreeMap<String, String>,
+    verbose: bool,
+    json: bool,
+    ports: &DetailedVersionPorts<'_>,
+) -> DetailedVersionResult {
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
     let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[a-fA-F0-9]{40}$").expect("valid regex"));
 
     let prefix = format!("PDD CLI: {version}\n");
-    let unknown = DetailedVersionResult {
-        exit_code: 0,
-        stdout: format!("{prefix}PDD interpreter: unknown\n"),
-        stderr: String::new(),
+    let unknown = if json {
+        DetailedVersionResult {
+            exit_code: 0,
+            stdout: format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cli_version": version,
+                    "interpreter_sha": Value::Null,
+                }))
+                .unwrap_or_default()
+            ),
+            stderr: String::new(),
+        }
+    } else {
+        DetailedVersionResult {
+            exit_code: 0,
+            stdout: format!("{prefix}PDD interpreter: unknown\n"),
+            stderr: String::new(),
+        }
+    };
+    let fmt_sha = |sha: &str| -> String {
+        if verbose {
+            sha.to_string()
+        } else {
+            sha.chars().take(8).collect()
+        }
     };
 
     let Some(origin) = resolve_runtime_origin(env) else {
@@ -442,24 +474,62 @@ pub fn run_detailed_version(
     let Ok(Value::Object(metadata)) = serde_json::from_str::<Value>(&body) else {
         return unknown;
     };
-    let Some(engine_sha) = metadata
+    let Some(engine_sha_raw) = metadata
         .get("engine_sha")
         .and_then(|v| v.as_str())
         .filter(|s| sha_re.is_match(s))
     else {
         return unknown;
     };
-    let service_line = if let Some(sv) = metadata.get("service_sha") {
-        let shown = sv
-            .as_str()
-            .filter(|s| sha_re.is_match(s))
-            .map(str::to_ascii_lowercase)
+    let engine_sha = engine_sha_raw.to_ascii_lowercase();
+    let has_service = metadata.contains_key("service_sha");
+    let service_sha = metadata
+        .get("service_sha")
+        .and_then(|v| v.as_str())
+        .filter(|s| sha_re.is_match(s))
+        .map(str::to_ascii_lowercase);
+    let formats = metadata.get("formats").and_then(|v| v.as_object());
+
+    if json {
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "cli_version".to_string(),
+            Value::String(version.to_string()),
+        );
+        payload.insert("interpreter_sha".to_string(), Value::String(engine_sha));
+        if has_service {
+            payload.insert(
+                "service_sha".to_string(),
+                service_sha.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        let mut fmt_obj = serde_json::Map::new();
+        for key in ["interface", "test", "app_map"] {
+            let valid = formats
+                .and_then(|f| f.get(key))
+                .and_then(valid_format_ids_value);
+            fmt_obj.insert(key.to_string(), valid.unwrap_or(Value::Null));
+        }
+        payload.insert("formats".to_string(), Value::Object(fmt_obj));
+        return DetailedVersionResult {
+            exit_code: 0,
+            stderr: String::new(),
+            stdout: format!(
+                "{}\n",
+                serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_default()
+            ),
+        };
+    }
+
+    let service_line = if has_service {
+        let shown = service_sha
+            .as_deref()
+            .map(fmt_sha)
             .unwrap_or_else(|| "unknown".to_string());
         format!("PDD service: {shown}\n")
     } else {
         String::new()
     };
-    let formats = metadata.get("formats").and_then(|v| v.as_object());
     let iface = format_format_list(formats.and_then(|f| f.get("interface")));
     let test_f = format_format_list(formats.and_then(|f| f.get("test")));
     let app_map = format_format_list(formats.and_then(|f| f.get("app_map")));
@@ -469,7 +539,27 @@ pub fn run_detailed_version(
         stderr: String::new(),
         stdout: format!(
             "{prefix}PDD interpreter: {}\n{service_line}Interface formats: {iface}\nTest formats: {test_f}\nApp-map formats: {app_map}\n",
-            engine_sha.to_ascii_lowercase()
+            fmt_sha(&engine_sha),
         ),
     }
+}
+
+fn valid_format_ids_value(value: &Value) -> Option<Value> {
+    static ID_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ID_RE.get_or_init(|| {
+        Regex::new(r"^prompt-runtime\.[a-z0-9][a-z0-9._-]{0,127}$").expect("valid regex")
+    });
+    let arr = value.as_array()?;
+    if arr.len() > 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str()?;
+        if !re.is_match(s) {
+            return None;
+        }
+        out.push(Value::String(s.to_string()));
+    }
+    Some(Value::Array(out))
 }

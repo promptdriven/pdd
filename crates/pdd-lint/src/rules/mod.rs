@@ -1,19 +1,20 @@
 pub mod config;
 pub mod diff_spotlight;
 pub mod prompt_rules;
+pub mod scenario_compile_lint;
 pub mod scenario_hygiene;
 pub mod scope;
-pub mod upstream_linters;
 
 use crate::plan_audit::audit_product_plan;
 use crate::rules::config::{
-    load_base_trusted_lint_commands, load_base_trusted_lint_overrides, load_project_lint_config,
-    load_project_lint_config_from_value, merge_base_trusted_policy, LintCommandSpec,
+    load_base_trusted_lint_overrides, load_project_lint_config,
+    load_project_lint_config_from_value, merge_base_trusted_policy,
 };
 use crate::rules::prompt_rules::{
-    collect_markdown_integrity_findings, collect_operations_table_integrity_findings,
+    collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
 };
+use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
 use crate::rules::scenario_hygiene::collect_scenario_hygiene_findings;
 use crate::rules::scope::{
     extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_example_dir,
@@ -21,33 +22,185 @@ use crate::rules::scope::{
 };
 use crate::story::{
     collect_story_unbound_criteria_findings, is_candidate_scenario_json, is_lintable_story_path,
-    lint_story,
+    lint_story_with_options,
 };
-use crate::ui::app_map::collect_app_map_whole_event_ref_findings;
+use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
-use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::git_files;
+use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::{git_exec, git_files, split_null_tokens};
 use pdd_infra::path::{is_canonical_repo_path, is_secret_path, posix_basename};
-use pdd_infra::redact::{
-    cause_text, format_diagnostic_line, format_teaching_detail, DiagnosticSpec,
-};
-use pdd_infra::subprocess::run_shell_command;
+use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-fn is_story_hard_error(code: &str) -> bool {
-    code == "story-missing-criteria"
-}
-
 fn is_non_suppressible_config_code(code: &str) -> bool {
     matches!(code, "lint-config-invalid" | "lint-config-untrusted")
+}
+
+#[derive(Debug, Clone)]
+enum DetailedUtf8 {
+    Ok(String),
+    NotUtf8,
+    Unreadable,
+}
+
+fn read_safe_utf8_detailed(root: &Path, rel_path: &str) -> DetailedUtf8 {
+    match read_regular_bytes(root, rel_path, DEFAULT_MAX_FILE_BYTES, true) {
+        ReadStatus::Ok(bytes) => {
+            if bytes.contains(&0)
+                || (bytes.len() >= 2
+                    && ((bytes[0] == 0xff && bytes[1] == 0xfe)
+                        || (bytes[0] == 0xfe && bytes[1] == 0xff)))
+            {
+                return DetailedUtf8::NotUtf8;
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => DetailedUtf8::Ok(text),
+                Err(_) => DetailedUtf8::NotUtf8,
+            }
+        }
+        _ => DetailedUtf8::Unreadable,
+    }
+}
+
+fn discover_header_candidates(
+    real_root: &Path,
+    scoped_files: &[String],
+    scoped_set: &HashSet<String>,
+    allow_git_grep: bool,
+) -> Vec<String> {
+    if allow_git_grep {
+        let res = git_exec(
+            real_root,
+            &[
+                "grep",
+                "-I",
+                "-l",
+                "-z",
+                "--untracked",
+                "-e",
+                "Prompt: ",
+                "-e",
+                "Generated from ",
+            ],
+        );
+        if res.status_code() == Some(0) || res.status_code() == Some(1) {
+            let mut out: BTreeSet<String> = BTreeSet::new();
+            for p in split_null_tokens(&res.stdout_utf8()) {
+                if scoped_set.contains(&p) && is_eligible_production_code_file(&p) {
+                    out.insert(p);
+                }
+            }
+            return out.into_iter().collect();
+        }
+    }
+    scoped_files
+        .iter()
+        .filter(|p| is_eligible_production_code_file(p))
+        .cloned()
+        .collect()
+}
+
+fn build_paired_story_set<F>(scoped_files: &[String], mut read_file: F) -> HashSet<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+    for rel in scoped_files {
+        if !is_lintable_story_path(rel) {
+            continue;
+        }
+        let base = posix_basename(rel);
+        let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
+            &base[..base.len() - 3]
+        } else {
+            base
+        };
+        by_stem
+            .entry(stem.to_string())
+            .or_default()
+            .push(rel.clone());
+    }
+    let mut paired: HashSet<String> = HashSet::new();
+    for sc in scoped_files
+        .iter()
+        .filter(|p| is_candidate_scenario_json(p))
+    {
+        let file_name = posix_basename(sc);
+        if matches!(
+            file_name.to_ascii_lowercase().as_str(),
+            "package.json"
+                | "package-lock.json"
+                | "tsconfig.json"
+                | "jsconfig.json"
+                | "pdd.json"
+                | "pdd-bindings.json"
+                | "app-map.json"
+                | "composer.json"
+                | "manifest.json"
+        ) {
+            continue;
+        }
+        let base = if file_name.len() >= 5
+            && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".json")
+        {
+            &file_name[..file_name.len() - 5]
+        } else {
+            file_name
+        };
+        if base == "cases" || base.ends_with("-cases") {
+            continue;
+        }
+        let doc: Option<Value> = read_file(sc).and_then(|raw| serde_json::from_str(&raw).ok());
+        if let Some(ref d) = doc {
+            if d.get("cases").is_some_and(Value::is_array)
+                || d.get("schema_version")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("pdd.native-cases."))
+            {
+                continue;
+            }
+            if let Some(sp) = d
+                .get("story_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paired.insert(sp.strip_prefix("./").unwrap_or(sp).to_string());
+                continue;
+            }
+        }
+        let mut owners: Vec<&str> = Vec::new();
+        if by_stem.contains_key(base) {
+            owners.push(base);
+        }
+        let mut end = base.len();
+        while let Some(at) = base[..end].rfind('.') {
+            if at == 0 {
+                break;
+            }
+            let cand = &base[..at];
+            if by_stem.contains_key(cand) {
+                owners.push(cand);
+            }
+            end = at;
+        }
+        if owners.len() == 1 {
+            if let Some(list) = by_stem.get(owners[0]) {
+                if list.len() == 1 {
+                    paired.insert(list[0].clone());
+                }
+            }
+        }
+    }
+    paired
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +239,29 @@ impl RawFinding {
             fix,
             rerun: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_fix(
+        file_path: impl Into<String>,
+        line: usize,
+        order: usize,
+        code: impl Into<String>,
+        category: impl Into<String>,
+        default_severity: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            file_path,
+            line,
+            order,
+            code,
+            category,
+            default_severity,
+            detail,
+            Some(fix.into()),
+        )
     }
 
     pub fn with_rerun(mut self, rerun: impl Into<String>) -> Self {
@@ -142,6 +318,26 @@ pub struct LintFinding {
 }
 
 impl LintFinding {
+    pub fn new(
+        path: impl Into<String>,
+        line: usize,
+        code: impl Into<String>,
+        category: impl Into<String>,
+        severity: impl Into<String>,
+        message: impl Into<String>,
+        formatted: impl Into<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            line,
+            code: code.into(),
+            category: category.into(),
+            severity: severity.into(),
+            message: message.into(),
+            formatted: formatted.into(),
+        }
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -167,129 +363,6 @@ impl LintFinding {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct LintCommandResult {
-    id: String,
-    command: String,
-    ok: bool,
-    #[serde(rename = "exitCode")]
-    exit_code: i32,
-    signal: Option<String>,
-    summary: String,
-}
-
-impl LintCommandResult {
-    pub fn ok(&self) -> bool {
-        self.ok
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LintCommandsRun {
-    ok: bool,
-    results: Vec<LintCommandResult>,
-    errors: Vec<String>,
-}
-
-impl LintCommandsRun {
-    pub fn ok(&self) -> bool {
-        self.ok
-    }
-
-    pub fn results(&self) -> &[LintCommandResult] {
-        &self.results
-    }
-
-    pub fn errors(&self) -> &[String] {
-        &self.errors
-    }
-}
-
-pub fn run_configured_lint_commands(
-    root: &Path,
-    commands: &[LintCommandSpec],
-    timeout_ms: u64,
-    env: &BTreeMap<String, String>,
-) -> LintCommandsRun {
-    let mut results = Vec::new();
-    let mut errors = Vec::new();
-    if commands.is_empty() {
-        return LintCommandsRun {
-            ok: true,
-            results,
-            errors,
-        };
-    }
-    for item in commands {
-        let id = if item.id().is_empty() {
-            "lint-command"
-        } else {
-            item.id()
-        };
-        let command = item.command().trim();
-        if command.is_empty() {
-            continue;
-        }
-        let proc = run_shell_command(command, root, env, timeout_ms, false);
-        let exit_code = proc.exit_code().unwrap_or(1);
-        let ok = proc.ok();
-        let raw_summary = if !proc.stderr().is_empty() {
-            proc.stderr()
-        } else if !proc.stdout().is_empty() {
-            proc.stdout()
-        } else if let Some(err) = proc.spawn_error() {
-            err
-        } else {
-            proc.signal().unwrap_or_default()
-        };
-        let summary =
-            if proc.stderr().is_empty() && proc.stdout().is_empty() && proc.spawn_error().is_none()
-            {
-                proc.signal()
-                    .map(|s| format!("signal {s}"))
-                    .unwrap_or_default()
-            } else {
-                cause_text(raw_summary, &[])
-            };
-        results.push(LintCommandResult {
-            id: id.to_string(),
-            command: command.to_string(),
-            ok,
-            exit_code,
-            signal: proc.signal().map(String::from),
-            summary: summary.clone(),
-        });
-        if !ok {
-            let exit_desc = match proc.signal() {
-                Some(sig) => format!("signal {sig}"),
-                None => format!("code {exit_code}"),
-            };
-            let suffix = if summary.is_empty() {
-                String::new()
-            } else {
-                format!(": {summary}")
-            };
-            let detail = format_teaching_detail(
-                &format!("Configured native linter \"{id}\" (`{command}`) exited with {exit_desc}{suffix}"),
-                &format!("Fix the reported issues from `{command}`"),
-                command,
-            );
-            errors.push(format!(
-                "Error: native lint command: pdd.json:1 [lint-command-failed:{id}] {detail}"
-            ));
-        }
-    }
-    LintCommandsRun {
-        ok: errors.is_empty(),
-        results,
-        errors,
-    }
-}
-
 pub struct ProjectLintRequest<'a> {
     pub root: &'a Path,
     pub files: Option<&'a [String]>,
@@ -307,6 +380,8 @@ pub struct ProjectLintRequest<'a> {
 pub struct ProjectLintCounts {
     pub prompts: usize,
     pub stories: usize,
+    pub tests: usize,
+    pub drawings: usize,
     pub scenarios: usize,
 }
 
@@ -317,8 +392,9 @@ pub struct ProjectLintResult {
     warnings: Vec<String>,
     errors: Vec<String>,
     findings: Vec<LintFinding>,
-    commands: Vec<LintCommandSpec>,
-    mutation_command: Option<String>,
+    notes: Vec<String>,
+    effective_disabled: HashSet<String>,
+    effective_severities: HashMap<String, String>,
     untrusted_config_overrides: Vec<String>,
     counts: ProjectLintCounts,
 }
@@ -344,12 +420,16 @@ impl ProjectLintResult {
         &self.findings
     }
 
-    pub fn commands(&self) -> &[LintCommandSpec] {
-        &self.commands
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
-    pub fn mutation_command(&self) -> Option<&str> {
-        self.mutation_command.as_deref()
+    pub fn effective_disabled(&self) -> &HashSet<String> {
+        &self.effective_disabled
+    }
+
+    pub fn effective_severities(&self) -> &HashMap<String, String> {
+        &self.effective_severities
     }
 
     pub fn untrusted_config_overrides(&self) -> &[String] {
@@ -467,7 +547,14 @@ fn resolve_target_stories(
         .collect()
 }
 
-pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
+pub fn lint_repo_project(req: ProjectLintRequest<'_>) -> ProjectLintResult {
+    lint_repo_project_with_svg(req, true)
+}
+
+pub fn lint_repo_project_with_svg(
+    mut req: ProjectLintRequest<'_>,
+    include_svg: bool,
+) -> ProjectLintResult {
     let Ok(real_root) = fs::canonicalize(req.root) else {
         return ProjectLintResult {
             ok: true,
@@ -513,23 +600,23 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     };
     let mut effective_disabled = lint_config.disabled_rules().clone();
     let mut effective_severities = lint_config.rule_severities().clone();
-    let mut effective_commands = lint_config.commands().to_vec();
-    let mut effective_mutation = lint_config.mutation_command().map(String::from);
     let mut effective_scenario_config = lint_config.scenario_config();
-    let mut untrusted_overrides = Vec::new();
-
-    if req.config.is_none() && (req.enforce_base_trust || req.trust_base_ref.is_some()) {
+    let mut untrusted_overrides: Vec<String> = Vec::new();
+    if req.config.is_none() && req.enforce_base_trust {
         let base_trusted = load_base_trusted_lint_overrides(&real_root, req.trust_base_ref);
-        let base_cmds = load_base_trusted_lint_commands(&real_root, req.trust_base_ref);
-        let merged = merge_base_trusted_policy(&lint_config, &base_trusted, &base_cmds);
-        effective_disabled = merged.disabled_rules;
-        effective_severities = merged.rule_severities;
-        effective_commands = merged.commands;
-        effective_mutation = merged.mutation_command;
-        effective_scenario_config = merged.scenario_config;
-        untrusted_overrides = merged.untrusted_overrides;
+        let (eff_dis, eff_sev, eff_sc, untrusted) = merge_base_trusted_policy(
+            &lint_config,
+            &base_trusted,
+            crate::rules::scenario_hygiene::DEFAULT_SCENARIO_MAX_STEPS,
+            crate::rules::scenario_hygiene::DEFAULT_SCENARIO_MAX_WORLD_BYTES,
+        );
+        effective_disabled = eff_dis;
+        effective_severities = eff_sev;
+        effective_scenario_config = eff_sc;
+        untrusted_overrides = untrusted;
     }
 
+    let has_custom_files = req.files.is_some() && req.scope.is_none();
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
     let allowed_files: Vec<String> = raw_files
         .into_iter()
@@ -576,11 +663,13 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         .cloned()
         .collect();
     let all_prompt_set: HashSet<&str> = all_prompts.iter().map(String::as_str).collect();
-    let prod_code_paths: Vec<String> = scoped_files
-        .iter()
-        .filter(|p| is_eligible_production_code_file(p))
-        .cloned()
-        .collect();
+    let header_candidate_paths: Vec<String> =
+        discover_header_candidates(&real_root, &scoped_files, &scoped_set, !has_custom_files);
+    let scope_direct_files: HashSet<String> = req
+        .scope
+        .as_ref()
+        .map(|s| s.direct_files().clone())
+        .unwrap_or_default();
 
     let mut fallback_caches = ScopeCaches::default();
     let scope_prompts_owned: Vec<String> = req
@@ -657,7 +746,9 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         None => &mut fallback_caches,
     };
 
-    let mut raw_findings: Vec<RawFinding> = lint_config.config_errors().to_vec();
+    let mut raw_findings: Vec<RawFinding> = Vec::new();
+    raw_findings.extend(lint_config.json_errors().iter().cloned());
+    raw_findings.extend(lint_config.config_errors().iter().cloned());
     if !untrusted_overrides.is_empty() {
         raw_findings.push(RawFinding::new(
             "pdd.json",
@@ -671,8 +762,8 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
                     "Working-tree/branch lint overrides ({}) are not yet trusted on merge base and were ignored",
                     untrusted_overrides.join(", ")
                 ),
-                "Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json or rules/lint/*.json",
-                "pdd lint --diff",
+                "Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json",
+                "pdd prove",
             ),
             None,
         ));
@@ -683,7 +774,28 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     } else {
         None
     };
-    let prod_code_set: HashSet<&str> = prod_code_paths.iter().map(String::as_str).collect();
+    if let Some(ref rb) = raw_bindings {
+        if (!has_explicit_scope || scope_direct_files.contains("pdd-bindings.json"))
+            && serde_json::from_str::<Value>(rb).is_err()
+        {
+            raw_findings.push(RawFinding::new(
+                "pdd-bindings.json",
+                1,
+                0,
+                "invalid-json",
+                "json syntax",
+                "error",
+                format_teaching_detail(
+                    "pdd-bindings.json contains invalid JSON",
+                    "Repair the JSON syntax in pdd-bindings.json",
+                    "pdd lint",
+                ),
+                None,
+            ));
+        }
+    }
+    let header_cand_set: HashSet<&str> =
+        header_candidate_paths.iter().map(String::as_str).collect();
     let bound_entries = extract_bound_modules(raw_bindings.as_deref());
     let mut bound_by_module: HashMap<String, Vec<String>> = HashMap::new();
     let mut extra_bound_set: BTreeSet<String> = BTreeSet::new();
@@ -698,7 +810,7 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         if scoped_set.contains(&mod_path)
             && !is_test_owned_path(&mod_path)
             && !mod_path.ends_with(".prompt.md")
-            && !prod_code_set.contains(mod_path.as_str())
+            && !header_cand_set.contains(mod_path.as_str())
         {
             extra_bound_set.insert(mod_path);
         }
@@ -707,7 +819,7 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
 
     let mut broken_header_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut header_prompts_by_code: HashMap<String, Vec<String>> = HashMap::new();
-    for code_path in &prod_code_paths {
+    for code_path in &header_candidate_paths {
         let Some(head) = caches.get_head(&real_root, code_path) else {
             continue;
         };
@@ -744,9 +856,9 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     }
 
     let ownership_paths: Vec<String> = if extra_bound_paths.is_empty() {
-        prod_code_paths.clone()
+        header_candidate_paths.clone()
     } else {
-        let mut all = prod_code_paths.clone();
+        let mut all = header_candidate_paths.clone();
         all.extend(extra_bound_paths);
         all.sort();
         all
@@ -820,7 +932,13 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     let target_prompt_set: HashSet<String> = target_prompts.iter().cloned().collect();
 
     let report_code_set: Option<HashSet<String>> = if has_explicit_scope {
-        Some(scope_code_set)
+        let mut combined = scope_code_set;
+        for df in &scope_direct_files {
+            if is_eligible_production_code_file(df) {
+                combined.insert(df.clone());
+            }
+        }
+        Some(combined)
     } else if is_legacy_scoped {
         Some(
             ownership_paths
@@ -855,7 +973,7 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
                     "Prompt header in {code_path} references \"{prompt}\", which does not exist as a Git-visible file"
                 ),
                 &format!(
-                    "Update the `// Prompt:` / `// Generated from` header in {code_path}:{line} to an existing .prompt.md path or remove it"
+                    "Update the `Prompt:` / `Generated from` header in {code_path}:{line} to an existing .prompt.md path or remove it"
                 ),
                 "pdd lint",
             ),
@@ -938,26 +1056,39 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     }
 
     for prompt_path in &target_prompts {
-        let Some(content) = caches.get_prompt(&real_root, prompt_path) else {
-            continue;
-        };
-        let owned_paths = owned_by_prompt
-            .get(prompt_path)
-            .cloned()
-            .unwrap_or_default();
-
-        raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
-        raw_findings.extend(collect_operations_table_integrity_findings(
-            &content,
-            prompt_path,
-        ));
-        raw_findings.extend(collect_prompt_structure_findings(
-            &content,
-            prompt_path,
-            !owned_paths.is_empty(),
-        ));
+        match read_safe_utf8_detailed(&real_root, prompt_path) {
+            DetailedUtf8::NotUtf8 => {
+                raw_findings.push(RawFinding::new(
+                    prompt_path,
+                    1,
+                    0,
+                    "file-not-utf8",
+                    "encoding",
+                    "error",
+                    format_teaching_detail(
+                        &format!("{prompt_path} is not valid UTF-8 text (contains NUL bytes or UTF-16 encoding)"),
+                        &format!("Re-save {prompt_path} as UTF-8 without NUL bytes"),
+                        "pdd lint",
+                    ),
+                    None,
+                ));
+                continue;
+            }
+            DetailedUtf8::Unreadable => continue,
+            DetailedUtf8::Ok(content) => {
+                raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
+                raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
+                raw_findings.extend(collect_prompt_structure_findings(
+                    &content,
+                    prompt_path,
+                    false,
+                ));
+            }
+        }
     }
 
+    let stories_with_scenarios =
+        build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
     let target_stories: Vec<String> = if has_explicit_scope {
         scope_stories
     } else {
@@ -971,36 +1102,52 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         )
     };
     for story_path in &target_stories {
-        let Some(content) = caches.get_full(&real_root, story_path) else {
-            continue;
-        };
-        raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));
-        let linted = lint_story(&content, story_path, true);
-        for problem in linted.problems() {
-            let sev = if is_story_hard_error(problem.code()) {
-                "error"
-            } else {
-                "warn"
-            };
-            let fix = if !problem.fix().is_empty() {
-                problem.fix().to_string()
-            } else {
-                format!(
-                    "Update {story_path}:{} to satisfy Story hygiene rule \"{}\" (see `pdd help prompting`)",
-                    problem.line(),
-                    problem.code()
-                )
-            };
-            raw_findings.push(RawFinding::new(
-                story_path,
-                problem.line(),
-                10,
-                problem.code(),
-                "Story hygiene",
-                sev,
-                problem.message(),
-                Some(fix),
-            ));
+        match read_safe_utf8_detailed(&real_root, story_path) {
+            DetailedUtf8::NotUtf8 => {
+                raw_findings.push(RawFinding::new(
+                    story_path,
+                    1,
+                    0,
+                    "file-not-utf8",
+                    "encoding",
+                    "error",
+                    format_teaching_detail(
+                        &format!("{story_path} is not valid UTF-8 text (contains NUL bytes or UTF-16 encoding)"),
+                        &format!("Re-save {story_path} as UTF-8 without NUL bytes"),
+                        "pdd lint",
+                    ),
+                    None,
+                ));
+                continue;
+            }
+            DetailedUtf8::Unreadable => continue,
+            DetailedUtf8::Ok(content) => {
+                raw_findings.extend(collect_conflict_marker_findings(&content, story_path));
+                raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));
+                let has_paired = stories_with_scenarios.contains(story_path);
+                let linted = lint_story_with_options(&content, story_path, true, has_paired);
+                for problem in linted.problems() {
+                    let fix = if !problem.fix().is_empty() {
+                        problem.fix().to_string()
+                    } else {
+                        format!(
+                            "Update {story_path}:{} to satisfy Story hygiene rule \"{}\" (see `pdd help prompting`)",
+                            problem.line(),
+                            problem.code()
+                        )
+                    };
+                    raw_findings.push(RawFinding::new(
+                        story_path,
+                        problem.line(),
+                        10,
+                        problem.code(),
+                        "Story hygiene",
+                        problem.severity(),
+                        problem.message(),
+                        Some(fix),
+                    ));
+                }
+            }
         }
     }
     if !target_stories.is_empty() {
@@ -1029,15 +1176,15 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     } else if let Some(tp) = req.test_paths {
         tp.iter()
             .map(|p| p.strip_prefix("./").unwrap_or(p))
-            .filter(|p| p.ends_with(".json") && scoped_set.contains(*p))
+            .filter(|p| scoped_set.contains(*p) && is_candidate_scenario_json(p))
             .map(String::from)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
-    } else if req.prompt_paths.is_some() {
+    } else if is_legacy_scoped {
         scoped_files
             .iter()
-            .filter(|p| pdd_infra::test_paths::is_test_scenario_json_path(p))
+            .filter(|p| is_candidate_scenario_json(p))
             .filter(|sc| {
                 let Some(raw) = caches.get_full(&real_root, sc) else {
                     return false;
@@ -1057,7 +1204,38 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
             .cloned()
             .collect()
     };
+
+    for sc in &target_scenarios {
+        if !is_candidate_scenario_json(sc) {
+            continue;
+        }
+        let Some(raw) = caches.get_full(&real_root, sc) else {
+            continue;
+        };
+        if serde_json::from_str::<Value>(&raw).is_err() {
+            raw_findings.push(RawFinding::new(
+                sc,
+                1,
+                0,
+                "invalid-json",
+                "json syntax",
+                "error",
+                format_teaching_detail(
+                    &format!("{sc} contains invalid JSON"),
+                    &format!("Repair the JSON syntax in {sc}"),
+                    "pdd lint",
+                ),
+                None,
+            ));
+        }
+    }
+
     if !target_scenarios.is_empty() {
+        raw_findings.extend(collect_scenario_compile_findings(
+            &target_scenarios,
+            &scoped_files,
+            |p| caches.get_full(&real_root, p),
+        ));
         raw_findings.extend(collect_scenario_hygiene_findings(
             &target_scenarios,
             |p| caches.get_full(&real_root, p),
@@ -1073,7 +1251,7 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
             .filter(|p| is_app_map_path(p) && scoped_set.contains(*p))
             .map(String::from)
             .collect()
-    } else if req.prompt_paths.is_some() {
+    } else if is_legacy_scoped {
         BTreeSet::new()
     } else {
         scoped_files
@@ -1086,10 +1264,10 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         if let Some(raw) = caches.get_full(&real_root, sc) {
             if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
                 if let Some(arr) = doc.get("app_maps").and_then(Value::as_array) {
-                    for r in arr {
-                        if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            let norm = s.strip_prefix("./").unwrap_or(s);
-                            if scoped_set.contains(norm) {
+                    for item in arr {
+                        if let Some(m) = item.as_str() {
+                            let norm = m.strip_prefix("./").unwrap_or(m);
+                            if is_canonical_repo_path(norm) && scoped_set.contains(norm) {
                                 app_map_candidates.insert(norm.to_string());
                             }
                         }
@@ -1098,23 +1276,54 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
             }
         }
     }
-    let target_app_maps: Vec<String> = app_map_candidates
+    for map_path in app_map_candidates
         .into_iter()
         .filter(|p| scoped_set.contains(p))
-        .collect();
-    if !target_app_maps.is_empty() {
-        for item in collect_app_map_whole_event_ref_findings(&target_app_maps, |p| {
-            caches.get_full(&real_root, p)
-        }) {
+    {
+        let Some(raw) = caches.get_full(&real_root, &map_path) else {
+            continue;
+        };
+        if serde_json::from_str::<Value>(&raw).is_err() {
             raw_findings.push(RawFinding::new(
-                item.file_path(),
-                item.line(),
-                item.order(),
-                item.code(),
-                item.category(),
-                item.default_severity(),
-                item.detail(),
-                Some(item.fix().to_string()),
+                &map_path,
+                1,
+                0,
+                "invalid-json",
+                "json syntax",
+                "error",
+                format_teaching_detail(
+                    &format!("{map_path} contains invalid JSON"),
+                    &format!("Repair the JSON syntax in {map_path}"),
+                    "pdd lint",
+                ),
+                None,
+            ));
+        }
+    }
+
+    let mut svg_stats = SvgLayoutStats::default();
+    if include_svg && !target_prompts.is_empty() {
+        for f in collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: &real_root,
+                files: &allowed_files,
+                prompt_paths: Some(&target_prompts),
+                skip_missing_drawing: true,
+            },
+            None,
+            Some(&mut svg_stats),
+        ) {
+            let (file_path, line, order, code, category, default_severity, detail, fix) =
+                f.into_parts();
+            raw_findings.push(RawFinding::with_fix(
+                file_path,
+                line,
+                order,
+                code,
+                category,
+                default_severity,
+                detail,
+                fix,
             ));
         }
     }
@@ -1241,6 +1450,8 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
     let counts = ProjectLintCounts {
         prompts: target_prompts.len(),
         stories: target_stories.len(),
+        tests: scenario_count,
+        drawings: svg_stats.drawings,
         scenarios: scenario_count,
     };
 
@@ -1250,8 +1461,9 @@ pub fn lint_repo_project(mut req: ProjectLintRequest<'_>) -> ProjectLintResult {
         warnings,
         errors,
         findings,
-        commands: effective_commands,
-        mutation_command: effective_mutation,
+        notes: lint_config.notes().to_vec(),
+        effective_disabled,
+        effective_severities,
         untrusted_config_overrides: untrusted_overrides,
         counts,
     }

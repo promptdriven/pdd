@@ -1,6 +1,7 @@
 use pdd_core::discovery::{discover_project, has_acceptance, match_tests_with_root};
-use pdd_core::ownership::changed_map::{analyze_changed_map, ChangedMapRequest};
-use pdd_core::ownership::update_sync::{analyze_update, UpdateRequest};
+use pdd_core::ownership::changed_map::{
+    analyze_changed_map, evaluate_changed_map, ChangedMapEvalRequest, ChangedMapRequest,
+};
 use pdd_core::ownership::{header_entries, prompt_header_hash};
 use pdd_core::scenario::{
     compile_scenario_text, extract_story_criteria, has_acceptance_heading, normalize_line_endings,
@@ -85,14 +86,13 @@ fn pr3768_update_flags_prompt_changed_when_code_untouched() {
     );
 
     // pdd update emits reminder for prompt-changed without failing check mode.
-    let upd = analyze_update(UpdateRequest {
+    let upd = evaluate_changed_map(ChangedMapEvalRequest {
         cwd: root,
         files: &[],
         from: None,
         all: false,
         branch: false,
         check: true,
-        write: false,
     });
     assert!(upd.ok());
     assert_eq!(upd.exit_code(), 0);

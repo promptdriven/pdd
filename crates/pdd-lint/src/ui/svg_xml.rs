@@ -169,6 +169,7 @@ pub fn markup_tokens(source: &str) -> Result<Vec<&str>, String> {
                 pos = end;
                 continue;
             }
+            return Err("unterminated CDATA section".to_string());
         }
         if let Some(rel_gt) = source[pos + 1..].find('>') {
             let end = pos + 1 + rel_gt + 1;
@@ -196,6 +197,17 @@ fn has_url_or_import_ascii(text: &str) -> bool {
     bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"url"))
 }
 
+fn is_safe_data_image(val: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^data:image/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$",
+        )
+        .expect("re")
+    })
+    .is_match(val.trim())
+}
+
 fn strip_local_hash_urls(text: &str) -> String {
     if !has_url_or_import_ascii(text) {
         return text.to_string();
@@ -204,13 +216,22 @@ fn strip_local_hash_urls(text: &str) -> String {
     static LOCAL_URL_SQ: OnceLock<Regex> = OnceLock::new();
     static LOCAL_URL_BARE: OnceLock<Regex> = OnceLock::new();
     let s1 = LOCAL_URL_DQ
-        .get_or_init(|| Regex::new(r##"(?i)url\(\s*"#[^)"\s]+"\s*\)"##).expect("re"))
+        .get_or_init(|| {
+            Regex::new(r##"(?i)url\(\s*"(?:#[^)"\s]+|data:image/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+)"\s*\)"##)
+                .expect("re")
+        })
         .replace_all(text, "");
     let s2 = LOCAL_URL_SQ
-        .get_or_init(|| Regex::new(r"(?i)url\(\s*'#[^)'\s]+'\s*\)").expect("re"))
+        .get_or_init(|| {
+            Regex::new(r"(?i)url\(\s*'(?:#[^)'\s]+|data:image/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+)'\s*\)")
+                .expect("re")
+        })
         .replace_all(&s1, "");
     LOCAL_URL_BARE
-        .get_or_init(|| Regex::new(r"(?i)url\(\s*#[^)\s]+\s*\)").expect("re"))
+        .get_or_init(|| {
+            Regex::new(r"(?i)url\(\s*(?:#[^)\s]+|data:image/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+)\s*\)")
+                .expect("re")
+        })
         .replace_all(&s2, "")
         .into_owned()
 }
@@ -253,15 +274,49 @@ fn parse_styles_and_check(active: &str) -> Result<Vec<CssRule>, String> {
     Ok(rules)
 }
 
+fn is_inert_svg_doctype(tok: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)^<!DOCTYPE\s+svg(?:\s+(?:PUBLIC\s+(?:"[^"\[\]]*"|'[^'\[\]]*')\s+(?:"[^"\[\]]*"|'[^'\[\]]*')|SYSTEM\s+(?:"[^"\[\]]*"|'[^'\[\]]*')))?\s*>$"#)
+            .expect("re")
+    })
+    .is_match(tok)
+}
+
 fn validate_raw_tokens(tokens: &[&str]) -> Result<(), String> {
     static XML_PI_RE: OnceLock<Regex> = OnceLock::new();
+    static DOCTYPE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
     let xml_pi = XML_PI_RE.get_or_init(|| Regex::new(r"(?s)^<\?xml\s.*\?>$").expect("re"));
+    let doctype_re = DOCTYPE_PREFIX_RE.get_or_init(|| Regex::new(r"(?i)^<!DOCTYPE\b").expect("re"));
+    let entity_re = ENTITY_RE.get_or_init(|| Regex::new(r"(?i)<!ENTITY\b").expect("re"));
+    let mut saw_element = false;
     for &tok in tokens {
-        if tok.starts_with("<?") && !xml_pi.is_match(tok) {
-            return Err("unsafe SVG processing instruction".to_string());
+        if tok.starts_with("<!--") {
+            continue;
         }
-        if tok.starts_with("<!DOCTYPE") || tok.starts_with("<!ENTITY") {
-            return Err("malformed XML element".to_string());
+        let body = if tok.starts_with("<![CDATA[") && tok.ends_with("]]>") {
+            &tok[9..tok.len() - 3]
+        } else {
+            tok
+        };
+        if entity_re.is_match(body) {
+            return Err("unsafe SVG entity declaration".to_string());
+        }
+        if tok.starts_with("<?") {
+            if !xml_pi.is_match(tok) {
+                return Err("unsafe SVG processing instruction".to_string());
+            }
+            continue;
+        }
+        if doctype_re.is_match(tok) {
+            if saw_element || !is_inert_svg_doctype(tok) {
+                return Err("unsafe SVG DOCTYPE declaration".to_string());
+            }
+            continue;
+        }
+        if tok.starts_with('<') && !tok.starts_with("</") && !tok.starts_with("<![CDATA[") {
+            saw_element = true;
         }
     }
     Ok(())
@@ -416,7 +471,7 @@ fn visit_svg_node(
             || name.eq_ignore_ascii_case("src")
             || (attr.namespace().is_some_and(|ns| ns.contains("xlink"))
                 && name.eq_ignore_ascii_case("href"));
-        if is_href_like && !val.starts_with('#') {
+        if is_href_like && !val.starts_with('#') && !is_safe_data_image(val) {
             return Err("external SVG resources are not allowed".to_string());
         }
         if !all_attr_vals.is_empty() {
@@ -493,14 +548,25 @@ pub fn validate_svg_xml(source: &str) -> Result<Option<String>, (&'static str, S
     validate_raw_tokens(&tokens).map_err(|e| ("drawing", e))?;
     let active: String = tokens
         .iter()
-        .filter(|t| !t.starts_with("<!--") && !t.starts_with("<![CDATA["))
-        .copied()
+        .filter(|t| !t.starts_with("<!--"))
+        .map(|t| {
+            if t.starts_with("<![CDATA[") && t.ends_with("]]>") {
+                &t[9..t.len() - 3]
+            } else {
+                *t
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let styles = parse_styles_and_check(&active).map_err(|e| ("drawing", e))?;
+    let parse_src: String = tokens
+        .iter()
+        .filter(|t| !is_inert_svg_doctype(t))
+        .copied()
+        .collect();
 
     let doc = Document::parse_with_options(
-        source,
+        &parse_src,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
@@ -532,14 +598,25 @@ pub fn parts_of(source: &str) -> Result<Vec<SvgPart>, String> {
     validate_raw_tokens(&tokens)?;
     let active: String = tokens
         .iter()
-        .filter(|t| !t.starts_with("<!--") && !t.starts_with("<![CDATA["))
-        .copied()
+        .filter(|t| !t.starts_with("<!--"))
+        .map(|t| {
+            if t.starts_with("<![CDATA[") && t.ends_with("]]>") {
+                &t[9..t.len() - 3]
+            } else {
+                *t
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let styles = parse_styles_and_check(&active)?;
+    let parse_src: String = tokens
+        .iter()
+        .filter(|t| !is_inert_svg_doctype(t))
+        .copied()
+        .collect();
 
     let doc = Document::parse_with_options(
-        source,
+        &parse_src,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
@@ -558,4 +635,14 @@ pub fn parts_of(source: &str) -> Result<Vec<SvgPart>, String> {
     let mut parts = Vec::new();
     visit_svg_node(root_elem, false, &styles, &mut parts)?;
     Ok(parts)
+}
+
+pub fn classify_svg_error_code(part: &str, message: &str) -> &'static str {
+    if part == "viewBox" {
+        return "svg-invalid-viewbox";
+    }
+    if message.contains("unsafe SVG") || message.contains("external SVG") {
+        return "svg-unsafe-content";
+    }
+    "svg-invalid-xml"
 }

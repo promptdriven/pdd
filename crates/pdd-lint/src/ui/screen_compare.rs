@@ -607,19 +607,75 @@ pub fn evaluate_screen_comparison(
     }
 }
 
-fn escape_md_cell(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
+fn display_drawing_path(drawing_path: &str, cwd: Option<&Path>) -> String {
+    if drawing_path.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(drawing_path);
+    if path.is_absolute() {
+        let mut dir_opt = path.parent();
+        while let Some(dir) = dir_opt {
+            if dir.join(".git").exists() {
+                if let Ok(rel) = path.strip_prefix(dir) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() && !s.starts_with("..") {
+                        return s;
+                    }
+                }
+                break;
+            }
+            dir_opt = dir.parent();
+        }
+        if let Some(c) = cwd {
+            if let Ok(rel) = path.strip_prefix(c) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() && !s.starts_with("..") {
+                    return s;
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = if home.len() > 1 {
+            home.trim_end_matches(['/', '\\'])
+        } else {
+            home.as_str()
+        };
+        if !trimmed.is_empty() && trimmed != "/" {
+            if drawing_path == trimmed {
+                return "~".to_string();
+            }
+            if let Some(rest) = drawing_path
+                .strip_prefix(&format!("{trimmed}/"))
+                .or_else(|| drawing_path.strip_prefix(&format!("{trimmed}\\")))
+            {
+                return format!("~/{rest}");
+            }
+        }
+    }
+    drawing_path.to_string()
+}
+
+fn sanitize_table_cell(value: &str) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi_re = ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("re"));
+    let no_ansi = ansi_re.replace_all(value, "");
+    let mut out = String::with_capacity(no_ansi.len());
+    let mut chars = no_ansi.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\r' | '\n' => {
+                while matches!(chars.peek(), Some('\r' | '\n')) {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push(' '),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\r' | '\n' => out.push(' '),
-            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '.' | '!'
-            | '|' | '~' | '-' => {
-                out.push('\\');
-                out.push(ch);
-            }
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
             other => out.push(other),
         }
     }
@@ -638,17 +694,19 @@ pub fn format_screen_comparison(report: &ScreenCompareReport) -> String {
             .unwrap_or("The Screen is not ready.");
         return format!("Screen not ready ({state}; {reason}): {message}");
     }
+    let cwd = std::env::current_dir().ok();
     let has_look = report.look || report.rows.iter().any(|r| r.kind == "look");
     let note = if has_look {
         "Parts, text, regions, order and look within tolerance; pixel equivalence is not required."
     } else {
-        "Parts, text, regions and order; colors, typography and pixel equivalence require their separate comparator."
+        "Parts, text, regions and order only; pass --look to also check main colors, painted boxes and spacing."
     };
+    let shown_drawing = display_drawing_path(&report.drawing, cwd.as_deref());
     let passed_count = report.rows.iter().filter(|r| r.status == "pass").count();
     let mut lines = vec![
         format!(
             "Screen vs drawing ({}, {} × {})",
-            escape_md_cell(&report.drawing),
+            sanitize_table_cell(&shown_drawing),
             report.viewport.width,
             report.viewport.height
         ),
@@ -659,18 +717,20 @@ pub fn format_screen_comparison(report: &ScreenCompareReport) -> String {
     for row in &report.rows {
         lines.push(format!(
             "| {} | {} | {} | {} | {} |",
-            escape_md_cell(&row.part),
-            escape_md_cell(&row.kind),
-            escape_md_cell(&row.expected),
-            escape_md_cell(&row.actual),
-            escape_md_cell(&row.status)
+            sanitize_table_cell(&row.part),
+            sanitize_table_cell(&row.kind),
+            sanitize_table_cell(&row.expected),
+            sanitize_table_cell(&row.actual),
+            sanitize_table_cell(&row.status),
         ));
     }
     lines.push(String::new());
     lines.push(format!(
-        "Screen vs drawing: {} ({passed_count} of {} parts pass). {note}",
+        "Screen vs drawing: {} ({} of {} parts pass). {}",
         if report.passed { "PASS" } else { "FAIL" },
-        report.rows.len()
+        passed_count,
+        report.rows.len(),
+        note
     ));
     lines.join("\n")
 }

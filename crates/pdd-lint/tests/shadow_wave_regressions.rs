@@ -15,11 +15,11 @@ fn story_missing_criteria_matches_0157_wording_and_first_non_empty_line() {
     assert_eq!(p.line(), 2);
     assert_eq!(
         p.message(),
-        "Story is missing an \"## Acceptance criteria\" section. Add \"## Acceptance criteria\" with 1 to 6 concrete, user-observable acceptance items."
+        "Story paired with a scenario JSON has 0 acceptance criteria. Add \"## Acceptance criteria\" with 1 to 6 concrete, user-observable acceptance items."
     );
     assert_eq!(
         p.fix(),
-        "Add a \"## Acceptance criteria\" section to user_stories/bare.md with 1 to 6 numbered, user-observable checks"
+        "Add 1 to 6 numbered acceptance criteria under \"## Acceptance criteria\" in user_stories/bare.md"
     );
 }
 

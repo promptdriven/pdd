@@ -46,17 +46,20 @@ pub fn is_contract_doc_path(p: &str) -> bool {
         && !p.ends_with(".prompt.md")
 }
 
-pub fn is_eligible_production_code_file(p: &str) -> bool {
-    static CODE_EXT: OnceLock<Regex> = OnceLock::new();
-    static NON_CODE: OnceLock<Regex> = OnceLock::new();
-    let code_re = CODE_EXT.get_or_init(|| {
-        Regex::new(r"(?i)\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift|c|cc|cpp|h|hpp|php|scala|lua|sh)$")
+fn binary_or_non_code_ext() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\.(?:mdx?|rst|txt|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|lock|lockb|csv|tsv|svg|png|jpe?g|gif|webp|avif|ico|bmp|pdf|zip|gz|tar|tgz|7z|rar|woff2?|ttf|otf|eot|mp3|mp4|mov|wav|ogg|webm|exe|dll|so|dylib|a|o|obj|class|jar|pyc|pyo|wasm|bin|dat|sqlite|db)$")
             .expect("re")
-    });
+    })
+}
+
+pub fn is_eligible_production_code_file(p: &str) -> bool {
+    static NON_CODE: OnceLock<Regex> = OnceLock::new();
     let non_code =
         NON_CODE.get_or_init(|| Regex::new(r"(?i)^(?:user_stories|docs?|\.github)/").expect("re"));
     is_canonical_repo_path(p)
-        && code_re.is_match(p)
+        && !binary_or_non_code_ext().is_match(p)
         && !p.ends_with(".prompt.md")
         && !is_test_owned_path(p)
         && !is_fixture_dir(p)
@@ -65,17 +68,13 @@ pub fn is_eligible_production_code_file(p: &str) -> bool {
 }
 
 pub fn is_custom_rule_test_file(p: &str) -> bool {
-    static TEST_EXT: OnceLock<Regex> = OnceLock::new();
     static SKIP_SUB: OnceLock<Regex> = OnceLock::new();
-    let test_re = TEST_EXT.get_or_init(|| {
-        Regex::new(r"(?i)\.(?:mjs|cjs|js|ts|tsx|jsx|py|rs|go|rb|java|kt|cs|swift)$").expect("re")
-    });
-    let skip_re =
+    let skip =
         SKIP_SUB.get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:fixtures|helpers)/").expect("re"));
     is_canonical_repo_path(p)
         && is_test_owned_path(p)
-        && test_re.is_match(p)
-        && !skip_re.is_match(p)
+        && !binary_or_non_code_ext().is_match(p)
+        && !skip.is_match(p)
 }
 
 pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {

@@ -19,6 +19,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Default)]
 pub struct TargetBothOptions {
     pub json: bool,
+    pub verbose: bool,
     pub ports: Option<String>,
     pub fresh: bool,
     pub max_calls: Option<u64>,
@@ -799,11 +800,15 @@ fn render_text_report(report: &ExactValue) -> String {
         .map(|b| b.to_decimal_string())
         .unwrap_or_else(|| "0".to_string());
     let calls_str = match report.get("interpreter").and_then(|i| i.get("calls")) {
-        Some(ExactValue::Int(b)) => format!("{} interpreter call(s)", b.to_decimal_string()),
+        Some(ExactValue::Int(b)) => {
+            let ds = b.to_decimal_string();
+            format!("{ds} interpreter call{}", if ds == "1" { "" } else { "s" })
+        }
         _ => "interpreter calls unknown".to_string(),
     };
+    let checks_lbl = if compared == "1" { "check" } else { "checks" };
     let mut lines = vec![format!(
-        "Target both: {compared} check(s) compared · {disagree} disagree · {agree} agree · {not_compared} not compared · {calls_str}"
+        "Target both: {compared} {checks_lbl} compared · {disagree} disagree · {agree} agree · {not_compared} not compared · {calls_str}"
     )];
     for story in report
         .get("stories")

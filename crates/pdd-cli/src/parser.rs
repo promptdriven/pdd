@@ -83,6 +83,7 @@ pub struct ParsedPlan {
     pub options: BTreeMap<String, OptionValue>,
     pub help_prefix: Vec<String>,
     pub topic: Option<String>,
+    pub show_all: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +152,10 @@ fn find_route(words: &[String]) -> Option<&'static RouteSpec> {
 }
 
 fn help_plan(prefix: &[String], topic: Option<String>) -> ParsedPlan {
+    help_plan_ext(prefix, topic, false)
+}
+
+fn help_plan_ext(prefix: &[String], topic: Option<String>, show_all: bool) -> ParsedPlan {
     ParsedPlan {
         command_id: "help".to_string(),
         local: "help".to_string(),
@@ -158,6 +163,7 @@ fn help_plan(prefix: &[String], topic: Option<String>) -> ParsedPlan {
         options: BTreeMap::new(),
         help_prefix: prefix.to_vec(),
         topic,
+        show_all,
     }
 }
 
@@ -229,16 +235,16 @@ fn expand_quiet(argv: &[String], at: usize) -> Vec<String> {
     argv.to_vec()
 }
 
-fn help_for(words: &[String]) -> Result<ParsedPlan, CommandInputError> {
+fn help_for(words: &[String], show_all: bool) -> Result<ParsedPlan, CommandInputError> {
     if words.is_empty() {
-        return Ok(help_plan(&[], None));
+        return Ok(help_plan_ext(&[], None, show_all));
     }
     if words.len() == 1 && words[0] == "." {
-        return Ok(help_plan(&[".".to_string()], None));
+        return Ok(help_plan_ext(&[".".to_string()], None, show_all));
     }
     if let Some(route) = find_route(words) {
         if route.prefix.len() == words.len() {
-            return Ok(help_plan(words, None));
+            return Ok(help_plan_ext(words, None, show_all));
         }
     }
     if words.len() == 1
@@ -246,7 +252,7 @@ fn help_for(words: &[String]) -> Result<ParsedPlan, CommandInputError> {
             .iter()
             .any(|r| r.prefix.first().copied() == Some(words[0].as_str()))
     {
-        return Ok(help_plan(words, None));
+        return Ok(help_plan_ext(words, None, show_all));
     }
     Err(fail())
 }
@@ -402,6 +408,7 @@ fn parse_direct_file(
             options: prefix_options,
             help_prefix: Vec::new(),
             topic: None,
+            show_all: false,
         };
     }
     if tail[0] == "--" {
@@ -414,6 +421,7 @@ fn parse_direct_file(
             options: prefix_options,
             help_prefix: Vec::new(),
             topic: None,
+            show_all: false,
         };
     }
     let trailing_set: HashSet<&str> = DIRECT_TRAILING_OPTIONS.iter().copied().collect();
@@ -448,6 +456,7 @@ fn parse_direct_file(
             options: merged,
             help_prefix: Vec::new(),
             topic: None,
+            show_all: false,
         };
     }
     let mut operands = vec![file.to_string()];
@@ -459,6 +468,7 @@ fn parse_direct_file(
         options: prefix_options,
         help_prefix: Vec::new(),
         topic: None,
+        show_all: false,
     }
 }
 
@@ -506,6 +516,7 @@ fn parse_direct_tail(
         options,
         help_prefix: Vec::new(),
         topic: None,
+        show_all: false,
     })
 }
 
@@ -541,6 +552,7 @@ where
             options: prefix_options,
             help_prefix: Vec::new(),
             topic: None,
+            show_all: false,
         });
     }
     let next = &argv[index];
@@ -584,27 +596,11 @@ where
     parse_direct_tail(direct, &argv[index..], prefix_options, 1)
 }
 
-fn route_like(
-    route: &'static RouteSpec,
-    options: &BTreeMap<String, OptionValue>,
-) -> &'static RouteSpec {
-    explicit_routes_sorted()
-        .into_iter()
-        .find(|other| {
-            other.id != route.id
-                && !other.implies.is_empty()
-                && other
-                    .implies
-                    .iter()
-                    .all(|flag| options.get(*flag).is_some_and(OptionValue::is_flag))
-        })
-        .unwrap_or(route)
-}
-
 fn parse_route(
     route: &'static RouteSpec,
     words: &[String],
     allow_help: bool,
+    show_all: bool,
 ) -> Result<ParsedPlan, CommandInputError> {
     static ISSUE_RE: OnceLock<Regex> = OnceLock::new();
     if route.passthrough {
@@ -620,6 +616,7 @@ fn parse_route(
             options: BTreeMap::new(),
             help_prefix: Vec::new(),
             topic: None,
+            show_all: false,
         });
     }
     let mut options = BTreeMap::new();
@@ -670,10 +667,9 @@ fn parse_route(
             return Err(fail());
         }
     }
-    let effective = route_like(route, &options);
     if help_requested {
-        let prefix: Vec<String> = effective.prefix.iter().map(|s| (*s).to_string()).collect();
-        return Ok(help_plan(&prefix, None));
+        let prefix: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
+        return Ok(help_plan_ext(&prefix, None, show_all));
     }
     let mut final_opts = BTreeMap::new();
     for flag in route.implies {
@@ -682,11 +678,12 @@ fn parse_route(
     final_opts.extend(options);
     Ok(ParsedPlan {
         command_id: route.id.to_string(),
-        local: effective.local.to_string(),
+        local: route.local.to_string(),
         operands,
         options: final_opts,
         help_prefix: Vec::new(),
         topic: None,
+        show_all: false,
     })
 }
 
@@ -707,6 +704,12 @@ where
     if argv.is_empty() || (argv.len() == 1 && HELP_WORDS.contains(&argv[0].as_str())) {
         return Ok(help_plan(&[], None));
     }
+    if argv.len() == 2
+        && ((HELP_WORDS.contains(&argv[0].as_str()) && argv[1] == "--all")
+            || (argv[0] == "--all" && HELP_WORDS.contains(&argv[1].as_str())))
+    {
+        return Ok(help_plan_ext(&[], None, true));
+    }
     if argv[0] == "help" {
         if let Some(topic) = argv.get(1) {
             if help_topics().contains(&topic.as_str()) {
@@ -717,7 +720,20 @@ where
                 };
             }
         }
-        return help_for(&argv[1..]);
+        let tail = &argv[1..];
+        if tail.len() == 1 && HELP_WORDS.contains(&tail[0].as_str()) {
+            return Ok(help_plan(&[], None));
+        }
+        if tail.len() == 1 && tail[0] == "all" {
+            return Ok(help_plan_ext(&[], None, true));
+        }
+        if tail.len() > 1 && tail[0] == "all" {
+            return Err(fail());
+        }
+        if tail.last().map(String::as_str) == Some("--all") {
+            return help_for(&tail[..tail.len() - 1], true);
+        }
+        return help_for(tail, false);
     }
 
     let matched = find_route(&argv);
@@ -730,34 +746,69 @@ where
             let prefix: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
             return Ok(help_plan(&prefix, None));
         }
-        return parse_route(route, &argv[route.prefix.len()..], false);
+        if argv.len() == route.prefix.len() + 2 {
+            let a = argv[argv.len() - 2].as_str();
+            let b = argv[argv.len() - 1].as_str();
+            if (HELP_WORDS.contains(&a) && b == "--all")
+                || (a == "--all" && HELP_WORDS.contains(&b))
+            {
+                let prefix: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
+                return Ok(help_plan_ext(&prefix, None, true));
+            }
+        }
+        return parse_route(route, &argv[route.prefix.len()..], false, false);
     }
     if matched.is_some()
         || explicit_routes_sorted()
             .iter()
             .any(|c| c.prefix.first().copied() == Some(argv[0].as_str()))
     {
-        let last_is_help = argv
-            .last()
-            .is_some_and(|w| HELP_WORDS.contains(&w.as_str()));
         let passthrough_text = matched.is_some_and(|r| {
             r.operands
                 .last()
                 .is_some_and(|op| op.ty == OperandType::Text)
         }) && argv.iter().any(|w| w == "--");
-        if last_is_help && !passthrough_text {
+        if !passthrough_text
+            && argv.len() >= 2
+            && argv[argv.len() - 1] == "--all"
+            && HELP_WORDS.contains(&argv[argv.len() - 2].as_str())
+        {
+            let words = &argv[..argv.len() - 2];
+            let route = find_route(words);
+            if route.is_none_or(|r| r.prefix.len() == words.len()) {
+                return help_for(words, true);
+            }
+            let r = route.expect("checked");
+            let mut sub: Vec<String> = argv[r.prefix.len()..argv.len() - 2].to_vec();
+            sub.push(argv[argv.len() - 2].clone());
+            return parse_route(r, &sub, true, true);
+        }
+        let last_is_help = argv
+            .last()
+            .is_some_and(|w| HELP_WORDS.contains(&w.as_str()));
+        if !passthrough_text && last_is_help {
+            if argv.len() >= 2 && argv[argv.len() - 2] == "--all" {
+                let words_without_all = &argv[..argv.len() - 2];
+                let route_without_all = find_route(words_without_all);
+                if route_without_all.is_none_or(|r| r.prefix.len() == words_without_all.len()) {
+                    return help_for(words_without_all, true);
+                }
+            }
             let words = &argv[..argv.len() - 1];
             let route = find_route(words);
             if route.is_none_or(|r| r.prefix.len() == words.len()) {
-                return help_for(words);
+                return help_for(words, false);
             }
             let r = route.expect("checked");
-            return parse_route(r, &argv[r.prefix.len()..], true);
+            return parse_route(r, &argv[r.prefix.len()..], true, false);
         }
         let Some(route) = matched else {
+            if argv.len() == 1 && argv[0] == "product" {
+                return Ok(help_plan(&["product".to_string()], None));
+            }
             return Err(fail());
         };
-        return parse_route(route, &argv[route.prefix.len()..], false);
+        return parse_route(route, &argv[route.prefix.len()..], false, false);
     }
 
     if let Some(direct) = direct_route() {
@@ -773,6 +824,12 @@ where
             return parse_direct_tail(direct, &argv, BTreeMap::new(), 1);
         }
         if argv[0] == "." {
+            if argv.len() == 3
+                && ((HELP_WORDS.contains(&argv[1].as_str()) && argv[2] == "--all")
+                    || (argv[1] == "--all" && HELP_WORDS.contains(&argv[2].as_str())))
+            {
+                return Ok(help_plan_ext(&[".".to_string()], None, true));
+            }
             return parse_direct_tail(direct, &argv[1..], BTreeMap::new(), 0);
         }
         if argv[0].starts_with('-') {

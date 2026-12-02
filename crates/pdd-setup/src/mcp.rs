@@ -24,23 +24,21 @@ pub struct AgentDefinition {
 }
 
 fn default_agents() -> Vec<AgentDefinition> {
-    ["codex", "claude", "gemini"]
-        .into_iter()
-        .map(|kind| {
-            let mut chars = kind.chars();
-            let cap = match chars.next() {
-                Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            };
-            AgentDefinition {
-                id: kind.to_string(),
-                name: cap,
-                kind: kind.to_string(),
-                command: kind.to_string(),
-                env: BTreeMap::new(),
-            }
-        })
-        .collect()
+    [
+        ("codex", "Codex"),
+        ("claude", "Claude"),
+        ("gemini", "Gemini"),
+        ("agy", "Antigravity"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| AgentDefinition {
+        id: kind.to_string(),
+        name: name.to_string(),
+        kind: kind.to_string(),
+        command: kind.to_string(),
+        env: BTreeMap::new(),
+    })
+    .collect()
 }
 
 fn has_control_chars(text: &str) -> bool {
@@ -184,7 +182,7 @@ pub fn load_agent_definitions(
         let Some(kind) = entry.get("kind").and_then(Value::as_str) else {
             return Err("Invalid agents configuration: unknown agent kind.".to_string());
         };
-        if !matches!(kind, "codex" | "claude" | "gemini") {
+        if !matches!(kind, "codex" | "claude" | "gemini" | "agy") {
             return Err("Invalid agents configuration: unknown agent kind.".to_string());
         }
         let Some(raw_cmd) = entry.get("command").and_then(Value::as_str) else {

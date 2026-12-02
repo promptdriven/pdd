@@ -711,7 +711,6 @@ dependencies = [
  "pdd-accounts",
  "pdd-autopilot",
  "pdd-core",
- "pdd-graph",
  "pdd-infra",
  "pdd-lint",
  "pdd-metrics",
@@ -737,24 +736,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "pdd-graph"
-version = "0.1.58"
-dependencies = [
- "chrono",
- "dirs",
- "hex",
- "pdd-infra",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "url",
- "uuid",
 ]
 
 [[package]]

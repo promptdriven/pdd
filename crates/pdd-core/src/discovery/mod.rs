@@ -1,7 +1,6 @@
 pub mod markdown_refs;
 mod number_warnings;
 pub mod preflight;
-pub mod project_files;
 pub mod scenario_cmds;
 
 pub use markdown_refs::{
@@ -361,6 +360,7 @@ impl DiscoveredProject {
         &self.stories
     }
 
+    #[allow(dead_code)]
     pub(crate) fn story_texts(&self) -> &HashMap<String, Arc<str>> {
         &self.story_texts
     }

@@ -750,11 +750,32 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             skill_findings.len(),
             if skill_findings.len() == 1 { "" } else { "s" }
         ));
-        for f in skill_findings {
-            lines.push(format!("  • {}", clean_diag_text(&f.message)));
-            if let Some(ref rem) = f.remediation {
-                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+        let mut fix_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let items: Vec<(String, Option<String>)> = skill_findings
+            .iter()
+            .map(|f| {
+                let fix = f.remediation.as_deref().map(clean_diag_text);
+                if let Some(ref fx) = fix {
+                    *fix_counts.entry(fx.clone()).or_insert(0) += 1;
+                }
+                (clean_diag_text(&f.message), fix)
+            })
+            .collect();
+        let mut shared_fixes = Vec::new();
+        let mut seen_shared = std::collections::HashSet::new();
+        for (bullet, fix) in items {
+            lines.push(format!("  • {bullet}"));
+            if let Some(fx) = fix {
+                if fix_counts.get(&fx).copied().unwrap_or(0) == 1 {
+                    lines.push(format!("    fix: {fx}"));
+                } else if seen_shared.insert(fx.clone()) {
+                    shared_fixes.push(fx);
+                }
             }
+        }
+        for fx in shared_fixes {
+            lines.push(format!("    fix: {fx}"));
         }
     }
 
@@ -796,7 +817,15 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             .filter(|f| f.severity != "advisory")
             .count();
         let summary_label = if mcp.status == "advisory" {
-            format!("{} advisory", mcp_findings.len())
+            format!(
+                "{} {}",
+                mcp_findings.len(),
+                if mcp_findings.len() == 1 {
+                    "advisory"
+                } else {
+                    "advisories"
+                }
+            )
         } else {
             format!(
                 "{issue_count} issue{} found",
@@ -804,18 +833,39 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             )
         };
         lines.push(format!("{mcp_icon} Agent MCP       {summary_label}"));
-        for f in mcp_findings {
-            lines.push(format!("  • {}", clean_diag_text(&f.message)));
-            if let Some(ref rem) = f.remediation {
-                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+        let mut fix_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let items: Vec<(String, Option<String>)> = mcp_findings
+            .iter()
+            .map(|f| {
+                let fix = f.remediation.as_deref().map(clean_diag_text);
+                if let Some(ref fx) = fix {
+                    *fix_counts.entry(fx.clone()).or_insert(0) += 1;
+                }
+                (clean_diag_text(&f.message), fix)
+            })
+            .collect();
+        let mut shared_fixes = Vec::new();
+        let mut seen_shared = std::collections::HashSet::new();
+        for (bullet, fix) in items {
+            lines.push(format!("  • {bullet}"));
+            if let Some(fx) = fix {
+                if fix_counts.get(&fx).copied().unwrap_or(0) == 1 {
+                    lines.push(format!("    fix: {fx}"));
+                } else if seen_shared.insert(fx.clone()) {
+                    shared_fixes.push(fx);
+                }
             }
+        }
+        for fx in shared_fixes {
+            lines.push(format!("    fix: {fx}"));
         }
     }
 
     let gh_icon = if gh.status == "ok" { "✓" } else { "–" };
     if gh.status == "ok" {
         lines.push(format!(
-            "{gh_icon} GitHub CLI      gh signed in (ready for hosted interpreter runs)"
+            "{gh_icon} GitHub CLI      gh signed in (ready for live previews)"
         ));
     } else {
         let hint = gh

@@ -233,11 +233,11 @@ fn cli_0157_flag_validation_and_help_surface() {
 
     // 2. Root help includes all 0.1.57 additions
     let help = String::from_utf8_lossy(&run(&["--help"]).stdout).to_string();
-    assert!(help.contains("pdd lint --ai [STORY] [--diff]"));
+    assert!(help.contains("pdd lint --ai [--diff]"));
     assert!(help.contains("pdd autopilot cluster"));
     assert!(help.contains("pdd autopilot eject PLAYBOOK"));
     assert!(help.contains("pdd metrics [--window DUR]"));
-    assert!(help.contains("Shell & help:"));
+    assert!(help.contains("Help:"));
 
     // 3. `pdd test --ports real` without --target exits 2
     let ports_only = run(&["test", "--ports", "real"]);
@@ -254,7 +254,9 @@ fn cli_0157_flag_validation_and_help_surface() {
     // 5. `pdd test --ai` redirects to `pdd lint --ai`
     let test_ai = run(&["test", "--ai"]);
     assert_eq!(test_ai.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&test_ai.stderr).contains("Use pdd lint --ai"));
+    assert!(
+        String::from_utf8_lossy(&test_ai.stderr).contains(r#"unknown option "--ai" for pdd test"#)
+    );
 
     // 6. `pdd test --blind-build --resume abc calc` rejects extra args
     let bb_resume = run(&["test", "--blind-build", "--resume", "abc", "calc"]);

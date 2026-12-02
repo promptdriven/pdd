@@ -170,8 +170,8 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
     for args in [
         &["init"][..],
         &["status", "--json"][..],
-        &["files", "--json"][..],
-        &["lint", "--emit-v1", "--json"][..],
+        &["status", "--files", "--json"][..],
+        &["lint", "--json"][..],
         &["test", "--files", "--json"][..],
         &["test", "--explain-bindings", "--json"][..],
         &["jobs"][..],
@@ -316,12 +316,8 @@ fn run_cli_direct_library_dispatch_rejects_bad_flag_combos() {
     };
     let res = pdd_setup::release::run_detailed_version("0.1.57", &vv_env, &ports);
     assert_eq!(res.exit_code, 0);
-    assert!(res
-        .stdout
-        .contains("PDD interpreter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-    assert!(res
-        .stdout
-        .contains("PDD service: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert!(res.stdout.contains("PDD interpreter: aaaaaaaa"));
+    assert!(res.stdout.contains("PDD service: bbbbbbbb"));
     assert!(res
         .stdout
         .contains("Interface formats: prompt-runtime.interface.v1"));
@@ -668,13 +664,12 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         r#"{"lastSync":"2026-11-18T12:00:00Z","graph":{"repository":"example/cli-fixture","capturedAt":"2026-11-18T12:00:00Z","nodes":[{"key":"https://github.com/example/cli-fixture/issues/1","title":"Root E2E issue","dependencyState":"ready","reviewState":"current","executionState":"idle","eligible":true,"reasons":[],"blockers":[],"facts":[]}],"edges":[]}}"#,
     )
     .unwrap();
-    // 0.1.57 retired `pdd autopilot graph`; `pdd graph` serves issue dependency graphs directly.
+    // #3802 retired `pdd graph` cleanly with exit 2.
     {
         let g = run_pdd(&["graph", "--repo", "example/cli-fixture", "--issue", "1"]);
-        assert_eq!(g.status.code(), Some(0));
-        let g_out = String::from_utf8_lossy(&g.stdout);
-        assert!(g_out.contains("Root E2E issue"), "stdout={g_out}");
-        assert!(g_out.contains("no recorded open blocker"), "stdout={g_out}");
+        assert_eq!(g.status.code(), Some(2));
+        let g_err = String::from_utf8_lossy(&g.stderr);
+        assert!(g_err.contains("pdd graph was removed"), "stderr={g_err}");
     }
 
     // 11. `pdd metrics` accepts 0.1.57 repeatable --repo, --tz, --day-start, --window, --markdown, --offline
@@ -1409,7 +1404,8 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     let cwd_fake_skill = work_dir.join("skills/pdd/SKILL.md");
 
     // 1. Before `pdd setup`: standalone binary with empty HOME must NEVER print `<cwd>/skills/pdd/SKILL.md`.
-    for argv in [&["help", "prompting"][..], &["help"][..]] {
+    {
+        let argv = &["help", "prompting"][..];
         let out = Command::new(&standalone_bin)
             .args(argv)
             .current_dir(&work_dir)
@@ -1462,7 +1458,8 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     assert!(installed_skill.is_file());
     assert!(installed_guide.is_file());
 
-    for argv in [&["help", "prompting"][..], &["help"][..]] {
+    {
+        let argv = &["help", "prompting"][..];
         let out = Command::new(&standalone_bin)
             .args(argv)
             .current_dir(&work_dir)
@@ -1586,44 +1583,11 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
         .collect();
     assert_eq!(all_tests, vec!["tests/alpha.json", "tests/beta.json"]);
 
-    // `--base HEAD~1` and `--diff HEAD~1` scope strictly to `tests/alpha.json` (NOT beta!).
-    for scoped_args in [
-        &["test", "--base", "HEAD~1", "--files", "--json"][..],
-        &["test", "--diff", "HEAD~1", "--files", "--json"][..],
-    ] {
-        let out = run_pdd(scoped_args);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "args={scoped_args:?} stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let tests: Vec<&str> = json["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r["test"].as_str())
-            .collect();
-        assert_eq!(tests, vec!["tests/alpha.json"], "args={scoped_args:?}");
-    }
-
-    // No changes against HEAD -> exit 0 with 0 AI calls and empty rows.
-    let none_out = run_pdd(&["test", "--base", "HEAD", "--json"]);
-    assert_eq!(none_out.status.code(), Some(0));
-    let none_json: Value = serde_json::from_slice(&none_out.stdout).unwrap();
-    assert_eq!(none_json["exit_code"], 0);
-    assert_eq!(none_json["rows"].as_array().unwrap().len(), 0);
-    assert!(none_json["summary_line"]
-        .as_str()
-        .unwrap_or("")
-        .contains("0 AI calls"));
-
-    // Invalid base ref, conflicting flags, and `--local`/`--remote` without `--lint` all exit 2.
+    // #3802 removed --base/--diff/--lint from `pdd test`; `pdd lint --diff HEAD~1 --json` handles diff-scoped lint.
     for bad in [
-        &["test", "--base", "nonexistent-ref-xyz", "--files"][..],
-        &["test", "--diff", "HEAD~1", "--base", "HEAD"][..],
-        &["test", "--base", "HEAD~1", "--affected"][..],
+        &["test", "--base", "HEAD~1"][..],
+        &["test", "--diff", "HEAD~1"][..],
+        &["test", "--lint"][..],
         &["test", "--local"][..],
         &["test", "--remote"][..],
     ] {
@@ -1637,8 +1601,7 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
         );
     }
 
-    // `pdd test --lint --diff HEAD~1 --json` still routes through `dispatch_lint`.
-    let lint_diff = run_pdd(&["test", "--lint", "--diff", "HEAD~1", "--json"]);
+    let lint_diff = run_pdd(&["lint", "--diff", "HEAD~1", "--json"]);
     assert_eq!(
         lint_diff.status.code(),
         Some(0),
@@ -1649,11 +1612,12 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
 
 #[test]
 fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
-    // 1. Parser accepts `pdd upgrade --check` and `pdd upgrade --main --check`.
-    let plan = parse_argv(&["upgrade".to_string(), "--check".to_string()], |_| None)
-        .expect("parse --check");
+    // 1. #3802 removed `pdd upgrade --check`; parser accepts `pdd upgrade --main` and rejects `--check`.
+    assert!(parse_argv(&["upgrade".to_string(), "--check".to_string()], |_| None).is_err());
+    let plan =
+        parse_argv(&["upgrade".to_string(), "--main".to_string()], |_| None).expect("parse --main");
     assert_eq!(plan.command_id, "upgrade");
-    assert!(plan.options.contains_key("--check"));
+    assert!(plan.options.contains_key("--main"));
 
     let help = render_help(&["upgrade".to_string()], "");
     assert!(
@@ -1693,9 +1657,9 @@ fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
         fs::set_permissions(&npm_spy, perms).unwrap();
 
         let pdd_bin = env!("CARGO_BIN_EXE_pdd");
-        // Verify `--check` is accepted (never exit 2 unknown option) and NEVER invokes canary `npm`.
+        // Verify `pdd upgrade` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
         let out = Command::new(pdd_bin)
-            .args(["upgrade", "--check"])
+            .args(["upgrade", "--help"])
             .current_dir(tmp.path())
             .env_clear()
             .env("HOME", &home)

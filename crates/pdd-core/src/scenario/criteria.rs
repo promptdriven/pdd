@@ -363,7 +363,7 @@ pub fn bind_scenario_criteria_text(
                     "scenario",
                     format!("{path}: {err}"),
                     Some(
-                        "Fix the JSON syntax in the test file before running pdd lint --bind-criteria."
+                        "Fix the JSON syntax in the test file before running pdd test --bind-criteria."
                             .to_string(),
                     ),
                     None,
@@ -381,7 +381,7 @@ pub fn bind_scenario_criteria_text(
                 "scenario",
                 format!("{path}: Scenario root must be a JSON object."),
                 Some(
-                    "Fix the test file structure before running pdd lint --bind-criteria."
+                    "Fix the test file structure before running pdd test --bind-criteria."
                         .to_string(),
                 ),
                 None,
@@ -406,7 +406,7 @@ pub fn bind_scenario_criteria_text(
                 "story_path",
                 format!("{path}: The test has no story_path."),
                 Some(
-                    "Add story_path (for example \"user_stories/<story>.md\") before running pdd lint --bind-criteria."
+                    "Add story_path (for example \"user_stories/<story>.md\") before running pdd test --bind-criteria."
                         .to_string(),
                 ),
                 None,

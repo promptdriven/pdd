@@ -1,5 +1,4 @@
 use pdd_core::discovery::discover_project;
-use pdd_core::discovery::project_files::inspect_project_files;
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::scenario::compile_scenario;
 use pdd_core::verify_paths::{
@@ -124,15 +123,11 @@ fn lazy_discovery_and_p2_1_fixture_exclusion_match_0154() {
     );
     assert!(streamed.refusals().is_empty());
 
-    // Project files report uses streaming inspection cleanly
-    let report = inspect_project_files(root).expect("files");
-    assert_eq!(report.prompts().len(), 2);
-    assert_eq!(report.tests().len(), 1);
-    let report_json = serde_json::to_value(&report).expect("json");
-    assert_eq!(
-        report_json["tests"][0]["prompts"],
-        json!(["prompts/app.prompt.md"])
-    );
+    // Status inspection discovers prompts and tests cleanly
+    let view = pdd_core::status::inspect_status(root, &[], false).expect("status");
+    let view_json = serde_json::to_value(&view).expect("json");
+    assert_eq!(view_json["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(view_json["tests"].as_array().unwrap().len(), 1);
 
     // Lazy doc() compiles on demand when needed
     let compiled_doc = test_ref.doc().expect("compiled doc");

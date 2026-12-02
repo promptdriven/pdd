@@ -50,17 +50,16 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
     .unwrap();
 
     let ok_files = vec![prompt_file.to_string(), valid_svg.to_string()];
-    let ok_warnings = lint_svg_layouts(&SvgLayoutRequest {
-        root: tmp.path(),
-        files: &ok_files,
-        prompt_paths: None,
-        app_map_paths: None,
-        scenario_paths: None,
-        tests: None,
-        include_short_diagnostics: false,
-        workspace_policy: None,
-    })
-    .unwrap();
+    let ok_warnings = lint_svg_layouts(
+        &SvgLayoutRequest {
+            root: tmp.path(),
+            files: &ok_files,
+            prompt_paths: None,
+            skip_missing_drawing: false,
+        },
+        None,
+        None,
+    );
     assert!(
         ok_warnings.is_empty(),
         "expected 0 warnings for valid SVG, got: {ok_warnings:?}"
@@ -77,17 +76,16 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
         missing_vb_svg.to_string(),
         malformed_svg.to_string(),
     ];
-    let bad_warnings = lint_svg_layouts(&SvgLayoutRequest {
-        root: tmp.path(),
-        files: &bad_files,
-        prompt_paths: None,
-        app_map_paths: None,
-        scenario_paths: None,
-        tests: None,
-        include_short_diagnostics: false,
-        workspace_policy: None,
-    })
-    .unwrap();
+    let bad_warnings = lint_svg_layouts(
+        &SvgLayoutRequest {
+            root: tmp.path(),
+            files: &bad_files,
+            prompt_paths: None,
+            skip_missing_drawing: false,
+        },
+        None,
+        None,
+    );
     assert!(
         bad_warnings
             .iter()

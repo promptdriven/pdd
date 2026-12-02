@@ -1325,37 +1325,51 @@ fn py_split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-fn is_ac_heading_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("##") else {
-        return false;
+fn ac_heading_level(line: &str) -> Option<usize> {
+    let (level, rest) = if let Some(r) = line.strip_prefix("###") {
+        (3usize, r)
+    } else {
+        let r = line.strip_prefix("##")?;
+        (2usize, r)
     };
     let trimmed = rest.trim_start_matches([' ', '\t']);
     if trimmed.len() == rest.len() {
-        return false;
+        return None;
     }
-    let body = trimmed.trim_end_matches([' ', '\t']);
-    if body.eq_ignore_ascii_case("acceptance") {
-        return true;
+    let clean = trimmed
+        .trim_end_matches([' ', '\t'])
+        .strip_suffix(':')
+        .unwrap_or(trimmed.trim_end_matches([' ', '\t']))
+        .trim_end_matches([' ', '\t']);
+    let mut parts = clean.split([' ', '\t']).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("acceptance") {
+        return None;
     }
-    if body.len() > 10 && body[..10].eq_ignore_ascii_case("acceptance") {
-        let after = &body[10..];
-        let crit = after.trim_start_matches([' ', '\t']);
-        return crit.len() < after.len() && crit.eq_ignore_ascii_case("criteria");
+    match parts.next() {
+        None => Some(level),
+        Some(second) if second.eq_ignore_ascii_case("criteria") && parts.next().is_none() => {
+            Some(level)
+        }
+        _ => None,
     }
-    false
 }
 
-fn find_ac_heading_end(source: &str) -> Option<usize> {
+fn find_ac_heading_end_with_level(source: &str) -> Option<(usize, usize)> {
     let mut offset = 0usize;
     for raw_line in source.split_inclusive('\n') {
         let no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let line = no_nl.strip_suffix('\r').unwrap_or(no_nl);
-        if is_ac_heading_line(line) {
-            return Some(offset + line.len());
+        if let Some(level) = ac_heading_level(line) {
+            return Some((offset + line.len(), level));
         }
         offset += raw_line.len();
     }
     None
+}
+
+fn find_ac_heading_end(source: &str) -> Option<usize> {
+    find_ac_heading_end_with_level(source).map(|(end, _)| end)
 }
 
 fn parse_numbered_item_line(line: &str) -> Option<(usize, &str)> {
@@ -1451,14 +1465,18 @@ pub fn numbered_story_criteria(source: Option<&str>, require_heading: bool) -> V
     result
 }
 
-fn find_next_h2_offset(body: &str) -> Option<usize> {
+fn find_next_heading_offset(body: &str, max_level: usize) -> Option<usize> {
     let mut offset = 0usize;
     for raw_line in body.split_inclusive('\n') {
         let bytes = raw_line.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'#'
-            && bytes[1] == b'#'
-            && (bytes[2] == b' ' || bytes[2] == b'\t')
+        let mut hashes = 0usize;
+        while hashes < bytes.len() && bytes[hashes] == b'#' {
+            hashes += 1;
+        }
+        if hashes >= 1
+            && hashes <= max_level
+            && hashes < bytes.len()
+            && (bytes[hashes] == b' ' || bytes[hashes] == b'\t')
         {
             return Some(offset);
         }
@@ -1491,11 +1509,11 @@ pub fn extract_story_criteria(source: Option<&str>) -> Vec<String> {
     if !numbered.is_empty() {
         return numbered;
     }
-    let Some(heading_end) = find_ac_heading_end(&normalized) else {
+    let Some((heading_end, level)) = find_ac_heading_end_with_level(&normalized) else {
         return Vec::new();
     };
     let body = &normalized[heading_end..];
-    let section = match find_next_h2_offset(body) {
+    let section = match find_next_heading_offset(body, level) {
         Some(idx) => &body[..idx],
         None => body,
     };

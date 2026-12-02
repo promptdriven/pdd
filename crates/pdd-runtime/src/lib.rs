@@ -12,12 +12,11 @@ pub mod jobs;
 pub mod live_local;
 pub mod mcp;
 
-pub use ai_lint::{run_codex_lint, CodexLintRequest};
 pub use check::{run_check, run_check_ext, run_request_mode, CheckOptions, CheckOptionsExt};
 pub use client::{check_runtime_health, HealthStatus, RuntimeClient};
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};
-pub use compiled_test::{run_compiled_test, run_compiled_test_ext};
+pub use compiled_test::{run_compiled_test, run_compiled_test_ext, run_compiled_test_with_verbose};
 pub use direct::doors::open_serve_door_with_options;
 pub use direct::serve_config::ServeOptions;
 pub use direct::{run_try, run_try_ext, TryOptions, TryOptionsExt};

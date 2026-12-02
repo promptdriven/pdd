@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
-pub const PDD_BLOCK: &str = "<!-- pdd:start -->\nThis project uses PDD — edit the owning `.prompt.md` before changing owned code, and verify with `pdd status`, `pdd lint`, `pdd test`, and `pdd prove`.\nInvoke `/pdd` in Claude Code or `$pdd` in Codex (first time? `npm i -g @promptdriven/pdd && pdd setup`).\n<!-- pdd:end -->";
+pub const PDD_BLOCK: &str = "<!-- pdd:start -->\nThis project uses PDD — edit the owning `.prompt.md` before changing owned code, and verify with `pdd status`, `pdd lint`, `pdd test`, and `pdd prove`.\nUse `/pdd` in Claude Code, Antigravity, or Gemini, or `$pdd` in Codex (first time? `npm i -g @promptdriven/pdd && pdd setup`).\n<!-- pdd:end -->";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectStack {
@@ -19,6 +19,8 @@ pub struct ProjectStack {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupProjectOutcome {
     pub file: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub updated_files: Vec<PathBuf>,
     pub changed: bool,
 }
 
@@ -27,6 +29,8 @@ pub struct InitProjectOutcome {
     pub root: PathBuf,
     pub in_git: bool,
     pub file: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub updated_files: Vec<PathBuf>,
     pub changed: bool,
     pub language: Option<String>,
     pub test_command: Option<String>,
@@ -201,17 +205,62 @@ fn write_atomic_regular(file: &Path, content: &str, mode: u32) -> Result<(), Str
     res
 }
 
-pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
-    let claude = cwd.join("CLAUDE.md");
-    let chosen = if fs::symlink_metadata(&claude).is_ok() {
-        claude
+fn detect_claude_code(env: &std::collections::BTreeMap<String, String>) -> bool {
+    let home = env
+        .get("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_default();
+    let claude_dir = env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    let claude_file = if env.get("CLAUDE_CONFIG_DIR").is_some_and(|s| !s.is_empty()) {
+        claude_dir.join(".claude.json")
     } else {
-        cwd.join("AGENTS.md")
+        home.join(".claude.json")
     };
-    let abs_root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let (file, existing_stat) = resolve_writable_target(&chosen, &abs_root)?;
-    let old = if existing_stat.is_some() {
-        Some(fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?)
+    if !claude_file.as_os_str().is_empty() && claude_file.exists() {
+        return true;
+    }
+    if !claude_dir.as_os_str().is_empty()
+        && (claude_dir.join("settings.json").exists() || claude_dir.join("plugins").exists())
+    {
+        return true;
+    }
+    crate::skills::executable_on_path("claude", env)
+}
+
+fn metadata_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
+}
+
+fn canonical_key(file: &Path, has_stat: bool) -> PathBuf {
+    if has_stat {
+        fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
+        fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| file.to_path_buf())
+    } else {
+        file.to_path_buf()
+    }
+}
+
+fn plan_instruction_content(file: &Path, has_stat: bool) -> Result<(String, bool), String> {
+    let old = if has_stat {
+        Some(fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?)
     } else {
         None
     };
@@ -272,51 +321,92 @@ pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
             }
         }
     };
+    let changed = old.as_deref() != Some(text.as_str());
+    Ok((text, changed))
+}
 
-    if old.as_deref() == Some(text.as_str()) {
-        return Ok(SetupProjectOutcome {
-            file,
-            changed: false,
-        });
+pub fn setup_project_with_env(
+    cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<SetupProjectOutcome, String> {
+    let abs_root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let agents = cwd.join("AGENTS.md");
+    let claude = cwd.join("CLAUDE.md");
+    let claude_present = fs::symlink_metadata(&claude).is_ok();
+
+    let mut candidates = vec![agents];
+    if claude_present || detect_claude_code(env) {
+        candidates.push(claude);
     }
 
-    let mode = existing_stat
-        .as_ref()
-        .map(metadata_mode)
-        .filter(|&m| m != 0)
-        .unwrap_or(0o644);
-    write_atomic_regular(&file, &text, mode)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved_targets = Vec::new();
+    for candidate in candidates {
+        let (target, existing_stat) = resolve_writable_target(&candidate, &abs_root)?;
+        let key = canonical_key(&target, existing_stat.is_some());
+        if seen.insert(key) {
+            resolved_targets.push((target, existing_stat));
+        }
+    }
+
+    let mut plans = Vec::with_capacity(resolved_targets.len());
+    for (target, stat) in resolved_targets {
+        let (text, changed) = plan_instruction_content(&target, stat.is_some())?;
+        plans.push((target, stat, text, changed));
+    }
+
+    let mut updated_files = Vec::new();
+    for (target, stat, text, changed) in &plans {
+        if !*changed {
+            continue;
+        }
+        let mode = stat
+            .as_ref()
+            .map(metadata_mode)
+            .filter(|&m| m != 0)
+            .unwrap_or(0o644);
+        write_atomic_regular(target, text, mode)?;
+        updated_files.push(target.clone());
+    }
+
+    let files: Vec<PathBuf> = plans.into_iter().map(|(t, _, _, _)| t).collect();
+    let file = files[0].clone();
+    let changed = !updated_files.is_empty();
     Ok(SetupProjectOutcome {
         file,
-        changed: true,
+        files,
+        updated_files,
+        changed,
     })
 }
 
-pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
+pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    setup_project_with_env(cwd, &env)
+}
+
+pub fn init_project_with_env(
+    cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<InitProjectOutcome, String> {
     let repo_root = git_root(cwd);
     let in_git = repo_root.is_some();
     let root = repo_root.unwrap_or_else(|| cwd.to_path_buf());
-    let setup = setup_project(&root)?;
+    let setup = setup_project_with_env(&root, env)?;
     let stack = detect_project_stack(&root);
     Ok(InitProjectOutcome {
         root,
         in_git,
         file: setup.file,
+        files: setup.files,
+        updated_files: setup.updated_files,
         changed: setup.changed,
         language: stack.language,
         test_command: stack.test_command,
     })
 }
 
-fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o777
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0o644
-    }
+pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    init_project_with_env(cwd, &env)
 }

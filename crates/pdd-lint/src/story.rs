@@ -15,6 +15,7 @@ pub struct StoryProblem {
     path: String,
     line: usize,
     code: String,
+    severity: String,
     message: String,
     fix: String,
     excerpt: String,
@@ -31,6 +32,10 @@ impl StoryProblem {
 
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    pub fn severity(&self) -> &str {
+        &self.severity
     }
 
     pub fn message(&self) -> &str {
@@ -120,121 +125,129 @@ fn blank_html_comments_preserving_newlines(text: &str) -> String {
     out
 }
 
-pub fn lint_story(text: &str, path: &str, criteria_hygiene: bool) -> StoryLintResult {
+fn strip_fences_and_comments_preserving_lines(normalized: &str) -> (String, Option<usize>) {
     static FENCE_RE: OnceLock<Regex> = OnceLock::new();
-    static H1_RE: OnceLock<Regex> = OnceLock::new();
-    static H2_RE: OnceLock<Regex> = OnceLock::new();
-    static NUM_ITEM_RE: OnceLock<Regex> = OnceLock::new();
-    static BULLET_ITEM_RE: OnceLock<Regex> = OnceLock::new();
-
+    static AC_HEADING_RE: OnceLock<Regex> = OnceLock::new();
     let fence_re = FENCE_RE.get_or_init(|| Regex::new(r"^\s*(`{3,}|~{3,})(.*)$").expect("re"));
-    let h1_re = H1_RE.get_or_init(|| Regex::new(r"^#\s+").expect("re"));
-    let h2_re = H2_RE.get_or_init(|| Regex::new(r"^##\s+").expect("re"));
-    let num_re = NUM_ITEM_RE.get_or_init(|| Regex::new(r"^\s*\d+[.)]\s+\S").expect("re"));
-    let bullet_re = BULLET_ITEM_RE.get_or_init(|| Regex::new(r"^ {0,3}[-*+]\s+\S").expect("re"));
+    let ac_re = AC_HEADING_RE.get_or_init(|| {
+        Regex::new(r"(?i)^#{2,3}[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*:?[ \t]*$").expect("re")
+    });
 
-    let normalized = normalize_line_endings(text);
-    let cleaned = blank_html_comments_preserving_newlines(&normalized);
-    let raw_lines: Vec<&str> = normalized.split('\n').collect();
-    let lines: Vec<&str> = cleaned.split('\n').collect();
-
-    let mut problems: Vec<StoryProblem> = Vec::new();
-    let mut numbered_criteria: Vec<(usize, &str)> = Vec::new();
-    let mut bullet_criteria: Vec<(usize, &str)> = Vec::new();
+    let without_comments = blank_html_comments_preserving_newlines(normalized);
+    let mut out = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    let mut in_criteria = false;
-    let mut criteria_heading: Option<(usize, &str)> = None;
+    let mut criteria_heading_line: Option<usize> = None;
 
-    for (idx, &line) in lines.iter().enumerate() {
-        let raw_line = raw_lines.get(idx).copied().unwrap_or(line);
+    for (idx, line) in without_comments.split('\n').enumerate() {
         if let Some(cap) = fence_re.captures(line) {
             let marker = &cap[1];
             let rest = &cap[2];
             let fch = marker.chars().next().unwrap_or('`');
             let flen = marker.len();
-            if let Some((och, olen)) = fence {
-                if fch == och && flen >= olen && rest.trim().is_empty() {
-                    fence = None;
-                    continue;
+            match fence {
+                None => {
+                    if !(fch == '`' && rest.contains('`')) {
+                        fence = Some((fch, flen));
+                        out.push("");
+                        continue;
+                    }
                 }
-            } else if !(fch == '`' && rest.contains('`')) {
-                fence = Some((fch, flen));
-                continue;
+                Some((cur_ch, cur_len)) => {
+                    if fch == cur_ch && flen >= cur_len && rest.trim().is_empty() {
+                        fence = None;
+                        out.push("");
+                        continue;
+                    }
+                }
             }
         }
         if fence.is_some() {
+            out.push("");
             continue;
         }
-        if h1_re.is_match(line) {
-            in_criteria = false;
-            continue;
+        if criteria_heading_line.is_none() && ac_re.is_match(line) {
+            criteria_heading_line = Some(idx + 1);
         }
-        if h2_re.is_match(line) {
-            let heading = h2_re.replace(line, "").trim().to_ascii_lowercase();
-            if heading == "acceptance criteria" || heading == "acceptance" {
-                in_criteria = true;
-                if criteria_heading.is_none() {
-                    criteria_heading = Some((idx + 1, raw_line));
-                }
-            } else {
-                in_criteria = false;
-            }
-            continue;
-        }
-        if in_criteria {
-            if num_re.is_match(line) {
-                numbered_criteria.push((idx + 1, raw_line));
-            } else if bullet_re.is_match(line) {
-                bullet_criteria.push((idx + 1, raw_line));
-            }
-        }
+        out.push(line);
     }
+    (out.join("\n"), criteria_heading_line)
+}
+
+pub fn lint_story_with_options(
+    text: &str,
+    path: &str,
+    criteria_hygiene: bool,
+    has_paired_scenario: bool,
+) -> StoryLintResult {
+    let normalized = normalize_line_endings(text);
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let (cleaned, criteria_heading_line) = strip_fences_and_comments_preserving_lines(&normalized);
+    let mut problems: Vec<StoryProblem> = Vec::new();
 
     if criteria_hygiene {
-        let items = if !numbered_criteria.is_empty() {
-            &numbered_criteria
-        } else {
-            &bullet_criteria
-        };
-        match criteria_heading {
-            None => {
-                let first_idx = raw_lines.iter().position(|row| !row.trim().is_empty());
-                let line_num = first_idx.map(|i| i + 1).unwrap_or(1);
-                let excerpt_src = first_idx
-                    .and_then(|i| raw_lines.get(i).copied())
-                    .or_else(|| raw_lines.first().copied())
-                    .unwrap_or("");
+        let criteria = extract_story_criteria(Some(&cleaned));
+        if criteria.is_empty() {
+            let first_idx = raw_lines.iter().position(|r| !r.trim().is_empty());
+            let line_no = criteria_heading_line.unwrap_or_else(|| first_idx.map_or(1, |i| i + 1));
+            let excerpt = trim_excerpt(
+                raw_lines
+                    .get(line_no.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(""),
+            );
+            if has_paired_scenario {
+                let message = if criteria_heading_line.is_none() {
+                    "Story paired with a scenario JSON has 0 acceptance criteria. Add \"## Acceptance criteria\" with 1 to 6 concrete, user-observable acceptance items."
+                } else {
+                    "\"## Acceptance criteria\" lists 0 acceptance items. Add 1 to 6 concrete, user-observable numbered or bulleted acceptance items."
+                };
                 problems.push(StoryProblem {
                     path: path.to_string(),
-                    line: line_num,
+                    line: line_no,
                     code: "story-missing-criteria".to_string(),
-                    message: "Story is missing an \"## Acceptance criteria\" section. Add \"## Acceptance criteria\" with 1 to 6 concrete, user-observable acceptance items.".to_string(),
-                    fix: format!("Add a \"## Acceptance criteria\" section to {path} with 1 to 6 numbered, user-observable checks"),
-                    excerpt: trim_excerpt(excerpt_src),
-                });
-            }
-            Some((heading_line, heading_raw)) if items.is_empty() => {
-                problems.push(StoryProblem {
-                    path: path.to_string(),
-                    line: heading_line,
-                    code: "story-missing-criteria".to_string(),
-                    message: "\"## Acceptance criteria\" lists 0 acceptance items. Add 1 to 6 concrete, user-observable numbered or bulleted acceptance items.".to_string(),
+                    severity: "error".to_string(),
+                    message: message.to_string(),
                     fix: format!(
                         "Add 1 to 6 numbered acceptance criteria under \"## Acceptance criteria\" in {path}"
                     ),
-                    excerpt: trim_excerpt(heading_raw),
+                    excerpt,
+                });
+            } else {
+                let message = if criteria_heading_line.is_none() {
+                    "Story has 0 acceptance criteria and no paired scenario JSON. Add \"## Acceptance criteria\" with concrete user-observable items if this is a testable Story."
+                } else {
+                    "\"## Acceptance criteria\" lists 0 acceptance items."
+                };
+                problems.push(StoryProblem {
+                    path: path.to_string(),
+                    line: line_no,
+                    code: "story-no-criteria".to_string(),
+                    severity: "warn".to_string(),
+                    message: message.to_string(),
+                    fix: format!(
+                        "Add numbered acceptance criteria under \"## Acceptance criteria\" in {path}"
+                    ),
+                    excerpt,
                 });
             }
-            _ => {}
         }
     }
 
     problems.sort_by_key(|p| p.line);
+    let ok = if has_paired_scenario {
+        problems.is_empty()
+    } else {
+        !problems.iter().any(|p| p.severity == "error")
+    };
     StoryLintResult {
-        ok: problems.is_empty(),
+        ok,
         path: path.to_string(),
         problems,
     }
+}
+
+pub fn lint_story(text: &str, path: &str, criteria_hygiene: bool) -> StoryLintResult {
+    lint_story_with_options(text, path, criteria_hygiene, true)
 }
 
 pub fn format_story_lint(result: &StoryLintResult) -> String {

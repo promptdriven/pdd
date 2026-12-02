@@ -932,6 +932,7 @@ fn target_both_exact_bigint_agreement_and_disagreement() {
             fresh: true,
             max_calls: None,
             timeout_secs: None,
+            verbose: false,
         },
         &env,
     );
@@ -951,6 +952,7 @@ fn target_both_exact_bigint_agreement_and_disagreement() {
             fresh: true,
             max_calls: None,
             timeout_secs: None,
+            verbose: false,
         },
         &env,
     );

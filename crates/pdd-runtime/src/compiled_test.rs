@@ -702,7 +702,7 @@ pub fn execute_code_test_report(
     };
 
     let Some(root) = git_root(cwd) else {
-        return fail("No Git project root is available.".to_string());
+        return fail("pdd test --target code needs a Git repository.\nFix: run it inside your project, or run `git init`.".to_string());
     };
     let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
@@ -779,7 +779,12 @@ pub fn execute_code_test_report(
     {
         let mut bad = filtered_unknown;
         bad.extend_from_slice(selection.untested());
-        return fail(format!("No selected Story tests: {}", bad.join(", ")));
+        let missing_names = bad.join(", ");
+        return fail(if missing_names.is_empty() {
+            "No Story tests found in this repository.".to_string()
+        } else {
+            format!("No selected Story tests: {missing_names}")
+        });
     }
 
     let commit = resolve_commit(&real_root, "HEAD");
@@ -1136,7 +1141,39 @@ pub fn execute_code_test_report(
 
     let (report, all_passed) =
         build_story_entries_report(commit.clone(), dirty, opts.ports.as_deref(), &groups);
-    let exit = if commit.is_some() && all_passed { 0 } else { 1 };
+    let stories_arr = report
+        .get("stories")
+        .and_then(ExactValue::as_array)
+        .unwrap_or(&[]);
+    let none_ran = !stories_arr.is_empty()
+        && stories_arr.iter().all(|row| {
+            let steps = row
+                .get("steps")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[]);
+            !steps.is_empty()
+                && steps.iter().all(|step| {
+                    step.get("status").and_then(ExactValue::as_str) == Some("not run")
+                        && !step
+                            .get("checks")
+                            .and_then(ExactValue::as_array)
+                            .unwrap_or(&[])
+                            .iter()
+                            .any(|c| {
+                                matches!(
+                                    c.get("status").and_then(ExactValue::as_str),
+                                    Some("passed" | "failed")
+                                )
+                            })
+                })
+        });
+    let exit = if all_passed {
+        0
+    } else if none_ran {
+        5
+    } else {
+        1
+    };
     CodeTestExecution {
         exit,
         report: Some(report),
@@ -1161,6 +1198,17 @@ pub fn run_compiled_test_ext(
     cwd: &Path,
     words: &[String],
     json: bool,
+    ports: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    run_compiled_test_with_verbose(cwd, words, json, false, ports, env)
+}
+
+pub fn run_compiled_test_with_verbose(
+    cwd: &Path,
+    words: &[String],
+    json: bool,
+    verbose: bool,
     ports: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> i32 {
@@ -1190,15 +1238,18 @@ pub fn run_compiled_test_ext(
     if json {
         let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
     } else {
-        let commit_lbl = report
-            .get("commit")
-            .and_then(ExactValue::as_str)
-            .unwrap_or("commit unknown");
+        let raw_commit = report.get("commit").and_then(ExactValue::as_str);
+        let commit_lbl = match raw_commit {
+            Some(c) if verbose => c,
+            Some(c) => &c[..c.len().min(7)],
+            None => "no commits",
+        };
         let dirty_lbl = match report.get("dirty").and_then(ExactValue::as_bool) {
             None => "dirty unknown",
             Some(true) => "dirty",
             Some(false) => "clean",
         };
+        let mut any_not_run = false;
         for story in report
             .get("stories")
             .and_then(ExactValue::as_array)
@@ -1216,47 +1267,111 @@ pub fn run_compiled_test_ext(
             let _ = write_stdout_epipe_safe(&format!(
                 "{status}  {story_name}  {commit_lbl}  {dirty_lbl}\n"
             ));
+            let mut skipped_order: Vec<String> = Vec::new();
+            let mut skipped_by_reason: HashMap<String, Vec<String>> = HashMap::new();
+            let mut check_details: Vec<String> = Vec::new();
             for step in story
                 .get("steps")
                 .and_then(ExactValue::as_array)
                 .unwrap_or(&[])
             {
+                if step.get("status").and_then(ExactValue::as_str) == Some("not run") {
+                    any_not_run = true;
+                }
                 let step_id = step
                     .get("step_id")
                     .and_then(ExactValue::as_str)
                     .unwrap_or("");
+                let checks = step
+                    .get("checks")
+                    .and_then(ExactValue::as_array)
+                    .unwrap_or(&[]);
                 if let Some(reason) = step.get("reason").and_then(ExactValue::as_str) {
-                    let _ = write_stdout_epipe_safe(&format!("  {step_id}: not run: {reason}\n"));
+                    if checks.is_empty() {
+                        if verbose {
+                            check_details.push(format!("  {step_id}: not run: {reason}\n"));
+                        } else {
+                            if !skipped_by_reason.contains_key(reason) {
+                                skipped_order.push(reason.to_string());
+                            }
+                            skipped_by_reason
+                                .entry(reason.to_string())
+                                .or_default()
+                                .push(step_id.to_string());
+                        }
+                        continue;
+                    }
                 }
                 let scen = step
                     .get("scenario")
                     .and_then(ExactValue::as_str)
                     .unwrap_or(story_name);
-                for chk in step
-                    .get("checks")
-                    .and_then(ExactValue::as_array)
-                    .unwrap_or(&[])
-                {
-                    if chk.get("status").and_then(ExactValue::as_str) == Some("failed") {
-                        let exp = chk
-                            .get("expected")
-                            .map(stringify_exact_json)
-                            .unwrap_or_default();
-                        let act = chk
-                            .get("actual")
-                            .map(stringify_exact_json)
-                            .unwrap_or_default();
-                        let cid = chk
-                            .get("criterion_id")
-                            .and_then(ExactValue::as_str)
-                            .unwrap_or("");
-                        let path = chk.get("path").and_then(ExactValue::as_str).unwrap_or("");
+                for chk in checks {
+                    let target_prefix = match chk.get("target").and_then(ExactValue::as_str) {
+                        Some(t) if !t.is_empty() && t != "result" => format!("{t}:"),
+                        _ => String::new(),
+                    };
+                    let cid = chk
+                        .get("criterion_id")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("");
+                    let path = chk.get("path").and_then(ExactValue::as_str).unwrap_or("");
+                    match chk.get("status").and_then(ExactValue::as_str) {
+                        Some("failed") => {
+                            let exp = chk
+                                .get("expected")
+                                .map(stringify_exact_json)
+                                .unwrap_or_default();
+                            let act = chk
+                                .get("actual")
+                                .map(stringify_exact_json)
+                                .unwrap_or_default();
+                            check_details.push(format!(
+                                "  {scen} · step {step_id} · {cid} {target_prefix}{path}: expected {exp}, actual {act}\n"
+                            ));
+                        }
+                        Some("not run") => {
+                            any_not_run = true;
+                            let reason = chk
+                                .get("reason")
+                                .and_then(ExactValue::as_str)
+                                .unwrap_or("not run");
+                            check_details.push(format!(
+                                "  {scen} · step {step_id} · {cid} {target_prefix}{path}: not run: {reason}\n"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for reason in skipped_order {
+                if let Some(step_ids) = skipped_by_reason.get(&reason) {
+                    if step_ids.len() == 1 {
                         let _ = write_stdout_epipe_safe(&format!(
-                            "  {scen} · step {step_id} · {cid} {path}: expected {exp}, actual {act}\n"
+                            "  {}: not run: {reason}\n",
+                            step_ids[0]
+                        ));
+                    } else {
+                        let _ = write_stdout_epipe_safe(&format!(
+                            "  {} steps not run: {reason}\n",
+                            step_ids.len()
                         ));
                     }
                 }
             }
+            for detail in check_details {
+                let _ = write_stdout_epipe_safe(&detail);
+            }
+        }
+        if any_not_run {
+            let _ = write_stdout_epipe_safe(
+                "Hint: --target code is for stateless CLI prompts; use pdd prove or pdd test for UI/stateful Stories.\n",
+            );
+        }
+        if raw_commit.is_none() && exec.exit == 0 {
+            write_stderr_safe(
+                "Note: this repository has no commits yet; commit hash is omitted from the report.\n",
+            );
         }
     }
 

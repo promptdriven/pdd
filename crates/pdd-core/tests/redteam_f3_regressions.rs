@@ -1,7 +1,6 @@
 use pdd_core::discovery::preflight::{
     interface_schema_problems, plain_markdown_calls_problems, prompt_refusal, PreflightCache,
 };
-use pdd_core::discovery::project_files::inspect_project_files;
 use pdd_core::discovery::{discover_project, preflight_test_problems, read_prompt};
 use pdd_core::prompt_meta::prose_sha256;
 use pdd_core::scenario::{compile_scenario, compile_scenario_text, criterion_content_id};
@@ -166,16 +165,6 @@ fn p1_9b_story_criterion_mismatch_caught_locally_in_discovery_preflight_and_file
             .iter()
             .any(|r| r.code() == "story-criterion-mismatch"),
         "expected story-criterion-mismatch from preflight_test_problems: {refusals:?}"
-    );
-
-    let report = inspect_project_files(root).expect("files");
-    assert!(
-        report
-            .refusals()
-            .iter()
-            .any(|r| r.code() == "story-criterion-mismatch" && r.section() == "criteria"),
-        "expected story-criterion-mismatch in pdd files: {:?}",
-        report.refusals()
     );
 }
 
@@ -349,68 +338,36 @@ fn r11_files_emits_interface_calls_refusals_single_entry_missing_and_null_story_
 
     commit_all(root, "init");
 
-    let view = inspect_project_files(root).expect("inspect_project_files");
-    let view_json = serde_json::to_value(&view).expect("json");
-
+    let disc = discover_project(root, true).expect("discover_project");
     // Verify null title on titleless Story
-    let no_heading = view_json["stories"]
-        .as_array()
-        .unwrap()
+    let no_heading = disc
+        .stories()
         .iter()
-        .find(|s| s["path"] == "user_stories/no-heading.md")
+        .find(|s| s.path() == "user_stories/no-heading.md")
         .expect("no-heading story");
-    assert!(
-        no_heading["title"].is_null(),
-        "expected null title, got {:?}",
-        no_heading["title"]
-    );
-
-    // Verify interface-unapproved + invalid-interface (/limits) on prompts/game.prompt.md
-    let refusals = view.refusals();
-    assert!(refusals
+    assert!(no_heading.title().is_none(), "expected None title");
+    let no_heading_test = disc
+        .tests()
         .iter()
-        .any(|r| r.path() == "prompts/game.prompt.md" && r.code() == "interface-unapproved"));
-    assert!(refusals.iter().any(|r| r.path() == "prompts/game.prompt.md"
-        && r.code() == "invalid-interface"
-        && r.section() == "/limits"));
-
-    // Verify test-level interface-stale on tests/no-heading.json via native-only helper
+        .find(|t| t.path() == "tests/no-heading.json")
+        .expect("no-heading test");
+    let (test_refusals, _) = preflight_test_problems(&disc, no_heading_test);
     assert!(
-        refusals
+        test_refusals.iter().any(|r| r.code() == "interface-stale"),
+        "expected test-level interface-stale from transitive native-only helper: {test_refusals:?}"
+    );
+    let missing_entry_test = disc
+        .tests()
+        .iter()
+        .find(|t| t.path() == "tests/missing-entry.json")
+        .expect("missing-entry test");
+    let (missing_entry_refusals, _) = preflight_test_problems(&disc, missing_entry_test);
+    assert!(
+        missing_entry_refusals
             .iter()
-            .any(|r| r.path() == "tests/no-heading.json" && r.code() == "interface-stale"),
-        "expected test-level interface-stale from transitive native-only helper: {refusals:?}"
+            .any(|r| r.code() == "entry-missing" && r.section() == "steps[0]"),
+        "expected entry-missing refusal: {missing_entry_refusals:?}"
     );
-
-    // Verify Operations and ports.Calls refusals (c10, c2, c8)
-    assert!(refusals
-        .iter()
-        .any(|r| r.path() == "prompts/caller.prompt.md"
-            && r.code() == "invalid-calls-syntax"
-            && r.section() == "Operations and ports.Calls"));
-    assert!(refusals
-        .iter()
-        .any(|r| r.path() == "prompts/caller.prompt.md"
-            && r.code() == "unknown-target"
-            && r.section() == "Operations and ports.Calls"));
-    assert!(refusals
-        .iter()
-        .any(|r| r.path() == "prompts/caller.prompt.md"
-            && r.code() == "unknown-target-operation"
-            && r.section() == "Operations and ports.Calls"));
-
-    // Verify EXACTLY ONE entry-missing refusal on multi-step missing-entry test
-    let missing_entry_refusals: Vec<_> = refusals
-        .iter()
-        .filter(|r| r.path() == "tests/missing-entry.json")
-        .collect();
-    assert_eq!(
-        missing_entry_refusals.len(),
-        1,
-        "expected exactly 1 entry-missing refusal, got {missing_entry_refusals:?}"
-    );
-    assert_eq!(missing_entry_refusals[0].code(), "entry-missing");
-    assert_eq!(missing_entry_refusals[0].section(), "steps[0]");
 
     // Verify prompt_refusal + plain_markdown_calls_problems direct unit coverage
     let discovered = discover_project(root, true).unwrap();

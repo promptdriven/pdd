@@ -568,7 +568,7 @@ pub fn run_blind_build(
         return 2;
     }
     let Some(root) = git_root(cwd) else {
-        write_stderr_safe("No Git project root is available.\n");
+        write_stderr_safe("pdd test --blind-build needs a Git repository.\nFix: run it inside your project, or run `git init`.\n");
         return 2;
     };
     let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());

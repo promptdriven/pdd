@@ -5,12 +5,11 @@ use pdd_lint::ai_lint::{
     REVIEW_CHECKLISTS,
 };
 use pdd_lint::rules::diff_spotlight::{
-    analyze_diff_entries, detect_shadow_binaries, format_shadow_binary_error,
-    match_shadow_bin_path, run_diff_spotlight, DiffSpotlightEntry,
+    detect_shadow_binaries, format_shadow_binary_error, match_shadow_bin_path, run_diff_spotlight,
 };
 use pdd_lint::rules::prompt_rules::{
-    collect_markdown_integrity_findings, collect_operations_table_integrity_findings,
-    collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
+    collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
+    collect_prompt_structure_findings,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
@@ -108,12 +107,6 @@ fn pr3752_tier0_structural_lint_deletes_legacy_heuristics_and_catches_real_defec
     assert_eq!(tbl_findings.len(), 1);
     assert_eq!(tbl_findings[0].code(), "truncated-markdown-table");
 
-    let bad_ops = "# Ops\n\n## Operations\n\n| Operation | Calls | Errors |\n| --- | --- | --- |\n| run | None (unknown inputs rejected) | None |\n";
-    let ops_findings =
-        collect_operations_table_integrity_findings(bad_ops, "prompts/ops.prompt.md");
-    assert_eq!(ops_findings.len(), 1);
-    assert_eq!(ops_findings[0].code(), "prompt-malformed-operations-cell");
-
     // 3. Structural prompt check emits title + dependencies only (never prompt-missing-diagram)
     let multi_branch = "# Branchy\n\nIf a then b.\nWhen c then d.\nUnless e then f.\nOtherwise g.\nIf h then i.\nTransitions from A to B.\nTransitions from B to C.\nTransitions from C to D.\n\n## Dependencies\n\nNone.\n";
     let struct_findings =
@@ -195,15 +188,13 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
             cwd: root,
             words: &[],
             json: false,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
-        false,
         &mut out,
         &mut err,
     );
@@ -259,24 +250,15 @@ fn pr3761_diff_shadow_bin_labels_untracked_venv_honestly() {
     assert_eq!(hits[0].source(), "untracked");
 
     let diff_res = run_diff_spotlight(root, Some("HEAD"), None);
-    assert!(!diff_res.ok());
-    assert!(diff_res.errors().iter().any(
-        |e| e.code() == "diff-shadow-bin" && e.formatted().contains("Untracked shadow binary")
-    ));
+    assert!(
+        diff_res.ok(),
+        "shadow-bin checks run in prove/verify-gate, not diff_spotlight"
+    );
 
-    // Unit check for analyze_diff_entries with explicit untracked flag
-    let entry_res = analyze_diff_entries(&[DiffSpotlightEntry {
-        status: "A".to_string(),
-        old_path: String::new(),
-        new_path: "services/api/.venv/bin/pytest".to_string(),
-        before: String::new(),
-        after: String::new(),
-        untracked: Some(true),
-    }]);
-    assert!(!entry_res.ok());
-    assert!(entry_res.errors()[0]
-        .formatted()
-        .contains("Untracked shadow binary"));
+    // Unit check for match_shadow_bin_path on nested venv path
+    let nested =
+        match_shadow_bin_path("services/api/.venv/bin/pytest").expect("nested venv shadow bin");
+    assert_eq!(nested.kind(), "venv");
 }
 
 struct MockAiRunner {

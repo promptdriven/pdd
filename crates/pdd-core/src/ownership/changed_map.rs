@@ -129,6 +129,14 @@ impl ChangedModuleRow {
         &self.owner
     }
 
+    pub fn owners(&self) -> &[String] {
+        &self.owners
+    }
+
+    pub fn is_certain(&self) -> bool {
+        self.certain
+    }
+
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -434,9 +442,15 @@ fn is_container_file(path: &str) -> bool {
     )
 }
 
+fn is_fixture_example_dir(path: &str) -> bool {
+    static FIXTURE_DIR: OnceLock<Regex> = OnceLock::new();
+    let fxd = FIXTURE_DIR
+        .get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:fixtures|examples)/").expect("valid"));
+    fxd.is_match(path)
+}
+
 fn is_non_candidate_path(path: &str) -> bool {
     static NON_CAND_DIR: OnceLock<Regex> = OnceLock::new();
-    static FIXTURE_DIR: OnceLock<Regex> = OnceLock::new();
     static DOT_SEG: OnceLock<Regex> = OnceLock::new();
     static CONFIG_FILE: OnceLock<Regex> = OnceLock::new();
     static ROOT_META: OnceLock<Regex> = OnceLock::new();
@@ -453,8 +467,6 @@ fn is_non_candidate_path(path: &str) -> bool {
     let ncd = NON_CAND_DIR.get_or_init(|| {
         Regex::new(r"(?i)^(?:user_stories|docs?|prompts|\.github|\.pdd)/").expect("valid")
     });
-    let fxd = FIXTURE_DIR
-        .get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:fixtures|examples)/").expect("valid"));
     let dot = DOT_SEG.get_or_init(|| Regex::new(r"(?:^|/)\.[^/]+(?:/|$)").expect("valid"));
     let cfg = CONFIG_FILE.get_or_init(|| {
         Regex::new(r"(?i)(?:^|/)(?:package[^/]*\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|pdd[^/]*\.json|tsconfig[^/]*\.json|jsconfig\.json|Makefile|GNUmakefile|Procfile|Justfile|Vagrantfile|Rakefile|Gemfile(?:\.lock)?|Cargo\.lock|poetry\.lock|uv\.lock|go\.(?:mod|sum)|pyproject\.toml|requirements[^/]*\.txt|CODEOWNERS|AGENTS\.md|CLAUDE\.md|(?:eslint|prettier|vitest|jest|vite|webpack|rollup|babel|postcss|tailwind|next|nuxt|svelte|astro|playwright|tsup|esbuild)\.config\.[^/]+)$").expect("valid")
@@ -467,7 +479,7 @@ fn is_non_candidate_path(path: &str) -> bool {
         Regex::new(r"(?i)\.(?:mdx?|rst|txt|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|lock|lockb|sum|csv|tsv|xml|svg|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|map)$").expect("valid")
     });
     ncd.is_match(path)
-        || fxd.is_match(path)
+        || is_fixture_example_dir(path)
         || dot.is_match(path)
         || cfg.is_match(path)
         || rmeta.is_match(path)
@@ -883,7 +895,10 @@ fn analyze_changed_map_inner(
 
     let touched_prompts: Vec<&GitEntry> = touched_entries
         .iter()
-        .filter(|e| e.path().ends_with(".prompt.md"))
+        .filter(|e| {
+            e.path().ends_with(".prompt.md")
+                && (scope_kind == "files" || !is_fixture_example_dir(e.path()))
+        })
         .collect();
     for entry in &touched_prompts {
         if !entry.deleted() && is_test_prompt_path(entry.path()) {
@@ -899,7 +914,12 @@ fn analyze_changed_map_inner(
 
     let mut non_prompt_map: BTreeMap<String, GitEntry> = touched_entries
         .iter()
-        .filter(|e| !e.path().ends_with(".prompt.md"))
+        .filter(|e| {
+            !e.path().ends_with(".prompt.md")
+                && (scope_kind == "files"
+                    || bound_modules.contains(e.path())
+                    || !is_fixture_example_dir(e.path()))
+        })
         .map(|e| (e.path().to_string(), e.clone()))
         .collect();
     let mut touched_prompt_targets: HashSet<String> = touched_prompts
@@ -908,7 +928,8 @@ fn analyze_changed_map_inner(
         .collect();
     for e in &touched_entries {
         if let Some(rf) = e.renamed_from() {
-            if rf.ends_with(".prompt.md") {
+            if rf.ends_with(".prompt.md") && (scope_kind == "files" || !is_fixture_example_dir(rf))
+            {
                 touched_prompt_targets.insert(rf.to_string());
             }
         }
@@ -1065,7 +1086,6 @@ fn analyze_changed_map_inner(
 
     let mut owned_pairs: Vec<OwnedPair<'_>> = Vec::new();
     let mut needed_prompts: BTreeSet<String> = BTreeSet::new();
-    let mut active_needed_prompts: HashSet<String> = HashSet::new();
     let mut code_text_map: HashMap<String, String> = HashMap::new();
 
     for entry in &candidate_entries {
@@ -1146,9 +1166,6 @@ fn analyze_changed_map_inner(
         }
         for owner in owner_row.owners() {
             needed_prompts.insert(owner.clone());
-            if !entry.deleted() {
-                active_needed_prompts.insert(owner.clone());
-            }
             owned_pairs.push(OwnedPair {
                 entry,
                 owner_row,
@@ -1177,7 +1194,7 @@ fn analyze_changed_map_inner(
             ));
         }
         let msg = format!("Owning prompt is missing or unreadable: {prompt_path}.");
-        let allow_missing = !active_needed_prompts.contains(prompt_path);
+        let allow_missing = true;
         if let Some(txt) = read_text_or_stop(
             &root,
             &mut code_bytes_map,
@@ -1302,6 +1319,8 @@ fn analyze_changed_map_inner(
         let prompt_changed = changed_prompt_targets.contains(&pair.owner);
         let status = if pair.entry.deleted() {
             "deleted"
+        } else if prompt_text.is_none() {
+            "prompt-missing"
         } else if header_state.as_deref() == Some("stale") {
             "prompt-stale"
         } else if code_changed {
@@ -1323,7 +1342,11 @@ fn analyze_changed_map_inner(
             owner: pair.owner.clone(),
             owners: pair.owner_row.owners().to_vec(),
             source: pair.owner_row.source().map(String::from),
-            certain: pair.owner_row.is_certain(),
+            certain: if prompt_text.is_none() {
+                false
+            } else {
+                pair.owner_row.is_certain()
+            },
             status: status.to_string(),
             prompt_sha256,
             header_state,
@@ -1360,7 +1383,9 @@ fn analyze_changed_map_inner(
             }
         }
         let statuses: HashSet<&str> = rows.iter().map(|r| r.status.as_str()).collect();
-        let status = if statuses.contains("prompt-stale") {
+        let status = if statuses.contains("prompt-missing") {
+            "prompt-missing"
+        } else if statuses.contains("prompt-stale") {
             "prompt-stale"
         } else if statuses.contains("deleted") {
             "deleted"
@@ -1443,18 +1468,329 @@ pub fn format_changed_map_json(report: &ChangedMapReport) -> String {
     )
 }
 
-pub fn format_changed_map_text(report: &ChangedMapReport, heading: &str) -> String {
-    format_changed_rows_text(heading, &report.prompts, &report.modules, &report.unowned)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DriftedItem {
+    path: String,
+    owner: String,
+    status: String,
 }
 
-pub(crate) fn format_changed_rows_text(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReminderItem {
+    path: String,
+    owner: String,
+    status: String,
+    message: String,
+}
+
+impl ReminderItem {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvaluatedPromptGroup {
+    #[serde(flatten)]
+    base: ChangedPromptGroup,
+    instructions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvaluatedChangedMapReport {
+    schema_version: &'static str,
+    ok: bool,
+    mode: &'static str,
+    scope: ChangedScope,
+    prompts: Vec<EvaluatedPromptGroup>,
+    modules: Vec<ChangedModuleRow>,
+    unowned: Vec<UnownedRow>,
+    drifted: Vec<DriftedItem>,
+    reminders: Vec<ReminderItem>,
+}
+
+impl EvaluatedChangedMapReport {
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+
+    pub fn scope(&self) -> &ChangedScope {
+        &self.scope
+    }
+
+    pub fn modules(&self) -> &[ChangedModuleRow] {
+        &self.modules
+    }
+
+    pub fn drifted(&self) -> &[DriftedItem] {
+        &self.drifted
+    }
+
+    pub fn reminders(&self) -> &[ReminderItem] {
+        &self.reminders
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EvaluatedChangedMapOutcome {
+    pub(crate) ok: bool,
+    pub(crate) exit_code: i32,
+    pub(crate) error: Option<String>,
+    pub(crate) report: Option<EvaluatedChangedMapReport>,
+}
+
+impl EvaluatedChangedMapOutcome {
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn report(&self) -> Option<&EvaluatedChangedMapReport> {
+        self.report.as_ref()
+    }
+
+    pub fn format_text(&self) -> String {
+        match self.report.as_ref() {
+            Some(rep) => format_evaluated_changed_map_text(rep, "pdd status --changed"),
+            None => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChangedMapEvalRequest<'a> {
+    pub cwd: &'a Path,
+    pub files: &'a [String],
+    pub from: Option<&'a str>,
+    pub all: bool,
+    pub branch: bool,
+    pub check: bool,
+}
+
+fn is_failing_status(status: &str) -> bool {
+    matches!(status, "prompt-missing" | "prompt-stale" | "deleted")
+}
+
+pub fn evaluate_changed_map(req: ChangedMapEvalRequest<'_>) -> EvaluatedChangedMapOutcome {
+    let mode = if req.check { "check" } else { "plan" };
+    let is_default_scope = req.files.is_empty() && req.from.is_none() && !req.all && !req.branch;
+    let mut analyzed = analyze_changed_map(ChangedMapRequest {
+        cwd: req.cwd,
+        files: req.files,
+        from: req.from,
+        all: req.all,
+        branch: req.branch,
+    });
+    if let Some(err) = analyzed.error() {
+        return EvaluatedChangedMapOutcome {
+            ok: false,
+            exit_code: analyzed.exit_code(),
+            error: Some(err.to_string()),
+            report: None,
+        };
+    }
+    let needs_widen = req.check
+        && is_default_scope
+        && analyzed
+            .report()
+            .is_some_and(|r| r.modules.is_empty() && r.prompts.is_empty());
+    if needs_widen {
+        let widened = analyze_changed_map(ChangedMapRequest {
+            cwd: req.cwd,
+            files: &[],
+            from: None,
+            all: true,
+            branch: false,
+        });
+        if let Some(err) = widened.error() {
+            return EvaluatedChangedMapOutcome {
+                ok: false,
+                exit_code: widened.exit_code(),
+                error: Some(err.to_string()),
+                report: None,
+            };
+        }
+        analyzed = widened;
+        if let Some(rep) = analyzed.report.as_mut() {
+            rep.scope = rep.scope.clone().with_widened_from("working-tree");
+        }
+    }
+
+    let base = analyzed.report.expect("analyzed report present when ok");
+    let drifted: Vec<DriftedItem> = base
+        .modules
+        .iter()
+        .filter(|m| is_failing_status(&m.status))
+        .map(|m| DriftedItem {
+            path: m.path.clone(),
+            owner: m.owner.clone(),
+            status: m.status.clone(),
+        })
+        .collect();
+    let reminders: Vec<ReminderItem> = base
+        .modules
+        .iter()
+        .filter_map(|m| {
+            reminder_for_module(m).map(|message| ReminderItem {
+                path: m.path.clone(),
+                owner: m.owner.clone(),
+                status: m.status.clone(),
+                message,
+            })
+        })
+        .collect();
+    let ok = if mode == "check" {
+        drifted.is_empty()
+    } else {
+        true
+    };
+    let exit_code = if mode == "check" && !drifted.is_empty() {
+        1
+    } else {
+        0
+    };
+
+    let mut mods_by_prompt: HashMap<&str, Vec<&ChangedModuleRow>> = HashMap::new();
+    for m in &base.modules {
+        mods_by_prompt.entry(m.owner.as_str()).or_default().push(m);
+    }
+
+    let prompts: Vec<EvaluatedPromptGroup> = base
+        .prompts
+        .iter()
+        .map(|group| {
+            let rows = mods_by_prompt
+                .get(group.prompt.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut out = Vec::new();
+            let missing: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.status == "prompt-missing")
+                .map(|r| r.path.as_str())
+                .collect();
+            if !missing.is_empty() {
+                out.push(format!(
+                    "Owning prompt is missing or unreadable: {} (referenced by {}); restore the prompt or update the // Prompt: header / pdd-bindings.json entry.",
+                    group.prompt,
+                    missing.join(", ")
+                ));
+            }
+            let stale: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.status == "prompt-stale")
+                .map(|r| r.path.as_str())
+                .collect();
+            if !stale.is_empty() {
+                out.push(format!(
+                    "Legacy header hash disagrees with {} for {}; verify behavior and update or remove the legacy sha256 header.",
+                    group.prompt,
+                    stale.join(", ")
+                ));
+            }
+            let deleted: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.status == "deleted")
+                .map(|r| r.path.as_str())
+                .collect();
+            if !deleted.is_empty() {
+                out.push(format!(
+                    "Bound module(s) missing on disk ({}); remove stale entries from pdd-bindings.json or restore the file.",
+                    deleted.join(", ")
+                ));
+            }
+            for row in rows {
+                if let Some(reminder) = reminder_for_module(row) {
+                    out.push(reminder);
+                }
+            }
+            let instructions = if !out.is_empty() {
+                out
+            } else if group.status == "reconciled" {
+                vec![format!("Co-changed with {}; reconciled.", group.prompt)]
+            } else {
+                vec!["In sync; no action needed.".to_string()]
+            };
+            EvaluatedPromptGroup {
+                base: group.clone(),
+                instructions,
+            }
+        })
+        .collect();
+
+    EvaluatedChangedMapOutcome {
+        ok,
+        exit_code,
+        error: None,
+        report: Some(EvaluatedChangedMapReport {
+            schema_version: "pdd.changed-map.v1",
+            ok,
+            mode,
+            scope: base.scope,
+            prompts,
+            modules: base.modules,
+            unowned: base.unowned,
+            drifted,
+            reminders,
+        }),
+    }
+}
+
+pub fn format_changed_map_text(report: &ChangedMapReport, heading: &str) -> String {
+    format_changed_rows_text(
+        heading,
+        report.scope.files.len(),
+        &report.prompts,
+        &report.modules,
+        &report.unowned,
+    )
+}
+
+pub(crate) fn format_evaluated_changed_map_text(
+    report: &EvaluatedChangedMapReport,
     heading: &str,
+) -> String {
+    let base_prompts: Vec<ChangedPromptGroup> =
+        report.prompts.iter().map(|g| g.base.clone()).collect();
+    format_changed_rows_text(
+        heading,
+        report.scope.files.len(),
+        &base_prompts,
+        &report.modules,
+        &report.unowned,
+    )
+}
+
+fn format_changed_rows_text(
+    heading: &str,
+    touched_count: usize,
     prompts: &[ChangedPromptGroup],
     modules: &[ChangedModuleRow],
     unowned: &[UnownedRow],
 ) -> String {
     if prompts.is_empty() && unowned.is_empty() {
-        return format!("{heading}: no touched files in scope.\n");
+        if touched_count == 0 {
+            return format!("{heading}: no touched files in scope.\n");
+        }
+        return format!(
+            "{heading}: 0 prompt(s), 0 owned module(s), 0 unowned ({touched_count} non-module file{} touched).\n",
+            if touched_count == 1 { "" } else { "s" }
+        );
     }
     let mut lines = vec![format!(
         "{heading}: {} prompt(s), {} owned module(s), {} unowned",
@@ -1471,7 +1807,13 @@ pub(crate) fn format_changed_rows_text(
             .prompt_sha256
             .as_deref()
             .map(|s| &s[..s.len().min(12)])
-            .unwrap_or("deleted");
+            .unwrap_or_else(|| {
+                if group.status == "prompt-missing" {
+                    "missing"
+                } else {
+                    "deleted"
+                }
+            });
         lines.push(format!(
             "{} [{}] (prompt_sha256: {sha_label})",
             group.prompt, group.status
@@ -1493,6 +1835,11 @@ pub(crate) fn format_changed_rows_text(
                 ));
                 if let Some(reminder) = reminder_for_module(m) {
                     lines.push(format!("    reminder: {reminder}"));
+                } else if m.status == "prompt-missing" {
+                    lines.push(format!(
+                        "    error: Owning prompt is missing or unreadable: {}.",
+                        m.owner
+                    ));
                 } else if m.status == "prompt-stale" {
                     lines.push(format!(
                         "    error: Legacy header hash disagrees with {}; verify behavior and update or remove the legacy sha256 header.",

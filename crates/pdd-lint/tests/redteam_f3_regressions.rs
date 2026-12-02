@@ -88,13 +88,12 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             cwd: root,
             words: &words,
             json: false,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
         false,
         true,
@@ -115,13 +114,12 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             cwd: root,
             words: &words,
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
         false,
         true,
@@ -132,7 +130,7 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
     let j_doc: Value = serde_json::from_str(&j_out).expect("json");
     assert_eq!(j_doc["ok"], false);
     assert_eq!(j_doc["exit_code"], 1);
-    assert_eq!(j_doc["state"], "partial");
+    assert_eq!(j_doc["local_only"], true);
     assert!(
         j_doc["problems"].as_array().unwrap().iter().any(|p| p
             .as_str()
@@ -148,15 +146,13 @@ fn r03_targeted_story_local_lint_catches_transitive_prompt_hard_error() {
             cwd: root,
             words: &words,
             json: false,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
-        false,
         &mut p_out,
         &mut p_err,
     );
@@ -238,13 +234,12 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
             cwd: root,
             words: &[],
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: true,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
         false,
         true,
@@ -263,35 +258,25 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
     assert_eq!(
         keys,
         vec![
-            "batch",
+            "counts",
             "exit_code",
-            "lint_state",
+            "findings",
             "local_only",
-            "local_scope",
+            "ok",
             "problems",
-            "reason",
-            "repo",
-            "report_url",
-            "rows",
             "schema_version",
-            "state",
             "summary_line",
             "warnings",
         ]
     );
-    assert_eq!(doc["state"], "partial");
-    assert_eq!(doc["lint_state"], "partial");
+    assert_eq!(doc["ok"], true);
     assert_eq!(doc["local_only"], true);
-    assert_eq!(doc["reason"]["code"], "local-only");
+    assert_eq!(doc["counts"]["prompts"], 2);
+    assert_eq!(doc["counts"]["tests"], 1);
     assert!(doc["summary_line"]
         .as_str()
         .unwrap()
-        .starts_with("partial:"));
-    assert_eq!(
-        doc["local_scope"]["prompts"],
-        json!(["prompts/elev.prompt.md", "prompts/mid.prompt.md"])
-    );
-    assert_eq!(doc["local_scope"]["tests"], json!([]));
+        .starts_with("Lint OK:"));
 
     let warnings: Vec<&str> = doc["warnings"]
         .as_array()
@@ -300,28 +285,10 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("Warning: oversized prompt: prompts/mid.prompt.md")),
-        "missing oversized prompt warning: {warnings:?}"
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("Warning: oversized prompt (elevated): prompts/elev.prompt.md")),
-        "missing elevated oversized prompt warning: {warnings:?}"
-    );
-    assert!(
-        warnings.iter().any(|w| w
-            .starts_with("Warning: oversized Story: user_stories/big-story.md")
+        warnings.iter().any(|w| w.contains("[scenario-oversized]")
+            && w.contains("tests/big-story.json")
             && w.contains("17 scenario steps (limit: 15)")),
-        "missing oversized Story warning: {warnings:?}"
-    );
-    assert!(
-        warnings.iter().any(|w| w
-            .starts_with("Warning: large Story closure: user_stories/big-story.md")
-            && w.contains("KiB of referenced contracts (limit: 48 KiB)")),
-        "missing large Story closure warning: {warnings:?}"
+        "missing scenario-oversized warning: {warnings:?}"
     );
 }
 
@@ -363,15 +330,13 @@ fn p1_9c_invalid_short_operator_emits_one_error_zero_warnings() {
             cwd: root,
             words: &[],
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
-        false,
         &mut out,
         &mut err,
     );
@@ -428,13 +393,12 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
             cwd: root,
             words: &words,
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
         false,
         true,
@@ -442,30 +406,19 @@ fn wave_c_item6_lint_local_json_broken_story_returns_rc4_and_single_bogus_op_war
         &mut err,
     );
     assert_eq!(
-        rc, 4,
-        "expected rc=4 on broken-story --local, out={out} err={err}"
+        rc, 1,
+        "expected rc=1 on broken-story offline lint, out={out} err={err}"
     );
     let doc: Value = serde_json::from_str(&out).expect("json");
-    assert_eq!(doc["exit_code"], 4);
+    assert_eq!(doc["exit_code"], 1);
     assert_eq!(doc["problems"].as_array().unwrap().len(), 1);
-    let bogus_warnings: Vec<&str> = doc["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|w| w.contains("bogus_op"))
-        .collect();
-    assert_eq!(
-        bogus_warnings.len(),
-        1,
-        "expected exactly 1 bogus_op warning without duplication, got: {bogus_warnings:?}"
-    );
     assert!(
-        !bogus_warnings
-            .iter()
-            .any(|w| w.contains("compact scenario compile failed")),
-        "duplicate svg-layout refusal must not leak into lint --local warnings: {bogus_warnings:?}"
+        doc["problems"][0]
+            .as_str()
+            .is_some_and(|p| p.contains("compact-scenario-compile") && p.contains("bogus_op")),
+        "expected single compact-scenario-compile problem: {doc}"
     );
+    assert!(doc["warnings"].as_array().unwrap().is_empty());
 }
 
 #[cfg(unix)]

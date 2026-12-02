@@ -1,3 +1,5 @@
+pub const MISSING_PRODUCT_MAP_MESSAGE: &str = "This repository has no multi-part product plan (product/map.md).\nSingle-app repositories do not need pdd product. Use pdd status instead.";
+
 pub mod fast_saved_evidence;
 pub mod github_state;
 pub mod pr_matching;
@@ -417,6 +419,9 @@ pub fn load_product_documents(
                 "product/map.md: cannot read the product map (symlinks are not allowed)."
                     .to_string(),
             );
+        }
+        Err(e) if e.contains("ENOENT") || e.contains("No such file") => {
+            return Err(MISSING_PRODUCT_MAP_MESSAGE.to_string());
         }
         Err(_) => return Err("product/map.md: cannot read the product map.".to_string()),
     };

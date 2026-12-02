@@ -3,15 +3,13 @@
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::project_files::run_project_files;
 use pdd_core::discovery::scenario_cmds::normalize_selection_words;
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
     select_tests, DiscoveredProject, MatchedTest, NO_TESTS,
 };
-use pdd_core::ownership::update_sync::{run_update, UpdateRequest};
 use pdd_core::ownership::{find_owners, run_owner};
-use pdd_core::status::run_status;
+use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
 use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
 use pdd_infra::redact::known_secret_values;
@@ -27,15 +25,15 @@ use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EX
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::ai_lint::{
     build_readonly_agent_args, extract_json_object, normalize_readonly_provider,
-    prepare_readonly_sandbox, run_codex_lint, scrub_readonly_env, CodexLintRequest,
+    prepare_readonly_sandbox, scrub_readonly_env,
 };
 use pdd_runtime::check::reconcile::is_valid_uuid;
 use pdd_runtime::check::render::{exit_for, render_text, summary_line};
 use pdd_runtime::client::state::BatchRow;
 use pdd_runtime::client::{is_terminal_job_state, RuntimeClient};
 use pdd_runtime::{
-    run_blind_build, run_check, run_check_ext, run_compiled_test_ext, run_target_both, run_try_ext,
-    BlindBuildOptions, CheckOptions, CheckOptionsExt, LiveLocalOptions, ServeOptions,
+    run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose, run_target_both,
+    run_try_ext, BlindBuildOptions, CheckOptions, CheckOptionsExt, LiveLocalOptions, ServeOptions,
     TargetBothOptions, TryOptions, TryOptionsExt,
 };
 use serde_json::{Map, Value};
@@ -67,12 +65,12 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--ports",
     "--blind-build",
     "--builds",
-    "--agent",
     "--resume",
     "--max-total-calls",
     "--no-restart-replacement",
     "--app-map",
     "--request",
+    "--bind-criteria",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -290,7 +288,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         last_failed: has_flag(&plan.options, "--lf"),
         fresh: has_flag(&plan.options, "--fresh"),
         cache_clear: has_flag(&plan.options, "--cache-clear"),
-        details: has_flag(&plan.options, "--details"),
+        details: has_flag(&plan.options, "--details") || has_flag(&plan.options, "--verbose"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
@@ -333,33 +331,21 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
 }
 
 pub(crate) fn dispatch_status(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    run_status(
-        opts.cwd,
-        &plan.operands,
-        has_flag(&plan.options, "--changed"),
-        has_flag(&plan.options, "--json"),
-    )
-}
-
-pub(crate) fn dispatch_project_files(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    run_project_files(opts.cwd, has_flag(&plan.options, "--json"))
+    run_status_with_options(StatusRequest {
+        cwd: opts.cwd,
+        paths: &plan.operands,
+        files: has_flag(&plan.options, "--files"),
+        changed: has_flag(&plan.options, "--changed"),
+        from: opt_str(&plan.options, "--from"),
+        branch: has_flag(&plan.options, "--branch"),
+        all: has_flag(&plan.options, "--all"),
+        check: has_flag(&plan.options, "--check"),
+        json: has_flag(&plan.options, "--json"),
+    })
 }
 
 pub(crate) fn dispatch_owner(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     run_owner(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"))
-}
-
-pub(crate) fn dispatch_update_sync(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let req = UpdateRequest {
-        cwd: opts.cwd,
-        files: &plan.operands,
-        from: opt_str(&plan.options, "--from"),
-        all: has_flag(&plan.options, "--all"),
-        branch: has_flag(&plan.options, "--branch"),
-        check: has_flag(&plan.options, "--check"),
-        write: has_flag(&plan.options, "--write"),
-    };
-    run_update(req, has_flag(&plan.options, "--json"))
 }
 
 pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -397,6 +383,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     };
     let prove_opts = ProveOptions {
         focused: has_flag(&plan.options, "--focused"),
+        verbose: has_flag(&plan.options, "--verbose"),
         explicit_timeout_minutes,
         idle_timeout_ms: None,
         repeat_loop_threshold: None,
@@ -468,13 +455,30 @@ impl AiLintModelRunner for CliAiLintRunner<'_> {
 }
 
 fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let provider_raw = opt_str(&plan.options, "--provider").unwrap_or("codex");
-    let provider = match normalize_readonly_provider(provider_raw) {
-        Ok(p) => p,
-        Err(msg) => {
-            write_stderr_safe(&format!("{msg}\n"));
-            return 2;
-        }
+    let provider_raw = opt_str(&plan.options, "--provider")
+        .or_else(|| opt_str(&plan.options, "--agent"))
+        .or_else(|| {
+            opts.env
+                .get("PDD_AI_LINT_PROVIDER")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("auto");
+    let provider_lower = provider_raw.trim().to_ascii_lowercase();
+    let provider = match provider_lower.as_str() {
+        "auto" => "codex",
+        "pdd-codex" => "codex",
+        "pdd-claude" => "claude",
+        other => match normalize_readonly_provider(other) {
+            Ok(p) => p,
+            Err(_) => {
+                write_stderr_safe(&format!(
+                    "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, codex, claude, gemini, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json.\n"
+                ));
+                return 2;
+            }
+        },
     };
     let model = opt_str(&plan.options, "--model");
     let timeout_min = opt_str(&plan.options, "--timeout")
@@ -574,16 +578,24 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         );
         return 2;
     }
-    let is_adaptive_ai = has_flag(&plan.options, "--ai") || plumbing_count > 0;
-    if plan.options.contains_key("--provider") && !is_adaptive_ai {
+    if plan.options.contains_key("--provider") && plan.options.contains_key("--agent") {
         write_stderr_safe(&format!(
-            "Use --provider only with pdd {NAME_LINT} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].\n"
+            "Use either --provider or --agent with pdd {NAME_LINT} --ai, not both.\n"
+        ));
+        return 2;
+    }
+    let has_provider_opt =
+        plan.options.contains_key("--provider") || plan.options.contains_key("--agent");
+    let is_adaptive_ai = has_flag(&plan.options, "--ai") || plumbing_count > 0;
+    if has_provider_opt && !is_adaptive_ai {
+        write_stderr_safe(&format!(
+            "Use --provider (or --agent) only with pdd {NAME_LINT} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN].\n"
         ));
         return 2;
     }
     if plan.options.contains_key("--model") && !is_adaptive_ai {
         write_stderr_safe(&format!(
-            "Use --model only with pdd {NAME_LINT} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].\n"
+            "Use --model only with pdd {NAME_LINT} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN].\n"
         ));
         return 2;
     }
@@ -594,6 +606,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 "--lint"
                     | "--ai"
                     | "--provider"
+                    | "--agent"
                     | "--model"
                     | "--ai-emit-pack"
                     | "--ai-emit-verify"
@@ -606,46 +619,11 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         });
         if disallowed {
             write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --ai accepts Story or prompt paths, --diff [BASE], --base REF, --provider codex|claude|gemini, --json, and --timeout MIN.\n"
+                "pdd {NAME_LINT} --ai accepts target paths, --diff [BASE], --base REF, --provider NAME (or --agent NAME), --json, and --timeout MIN.\n"
             ));
             return 2;
         }
         return dispatch_adaptive_ai_lint(plan, opts);
-    }
-
-    let is_codex = has_flag(&plan.options, "--codex");
-    if plan.options.contains_key("--issue") && !is_codex {
-        write_stderr_safe(&format!(
-            "Use --issue only with pdd {NAME_LINT} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].\n"
-        ));
-        return 2;
-    }
-    if is_codex {
-        let disallowed = plan.options.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "--lint" | "--codex" | "--issue" | "--json" | "--timeout"
-            )
-        });
-        if disallowed {
-            write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --codex accepts only Story or prompt paths, --json, and --timeout MIN, plus optional --issue N|FILE.\n"
-            ));
-            return 2;
-        }
-        let timeout_minutes =
-            opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<f64>().ok());
-        let req = CodexLintRequest {
-            cwd: opts.cwd,
-            words: &plan.operands,
-            issue: opt_str(&plan.options, "--issue"),
-            provider: "codex",
-            model: None,
-            timeout_minutes,
-            json: has_flag(&plan.options, "--json"),
-            env: opts.env,
-        };
-        return run_codex_lint(&req);
     }
 
     let is_remote = has_flag(&plan.options, "--remote");
@@ -653,6 +631,12 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     if is_remote && is_local {
         write_stderr_safe(&format!(
             "Use either --local or --remote with pdd {NAME_LINT}, not both.\n"
+        ));
+        return 2;
+    }
+    if is_remote && (plan.options.contains_key("--diff") || plan.options.contains_key("--base")) {
+        write_stderr_safe(&format!(
+            "pdd {NAME_LINT} --remote does not support --diff or --base. Run pdd {NAME_LINT} --diff offline instead.\n"
         ));
         return 2;
     }
@@ -664,23 +648,19 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
     if plan.options.contains_key("--timeout") && !is_remote {
         write_stderr_safe(&format!(
-            "Use --timeout only with pdd {NAME_LINT} --remote or pdd {NAME_LINT} --codex.\n"
+            "Use --timeout only with pdd {NAME_LINT} --ai or pdd {NAME_LINT} --remote.\n"
         ));
         return 2;
     }
 
-    let emit_v1 = has_flag(&plan.options, "--emit-v1");
-    let write = has_flag(&plan.options, "--write");
-    let bind_criteria = has_flag(&plan.options, "--bind-criteria");
-
-    if is_remote || emit_v1 || write || bind_criteria {
+    if is_remote {
         let check_opts = build_lint_remote_check_options(plan);
         return run_check(opts.cwd, &plan.operands, &check_opts, opts.env);
     }
 
-    // Default `pdd lint` and `pdd lint --local` / `pdd lint --diff`: offline 0-AI structural lint.
+    // Default `pdd lint` and `pdd lint --local` / `pdd lint --diff`: unified offline 0-AI structural lint.
     let diff_opt = plan.options.get("--diff");
-    let diff = diff_opt.is_some();
+    let diff = diff_opt.map(OptionValue::as_str);
     let base_ref =
         opt_str(&plan.options, "--base").or_else(|| diff_opt.and_then(OptionValue::as_str));
     let req = LocalLintRequest {
@@ -689,11 +669,10 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         json: has_flag(&plan.options, "--json"),
         diff,
         base_ref,
-        run_commands: true,
+        run_commands: false,
         trust_working_tree: false,
         include_svg: true,
-        config: None,
-        workspace_policy: None,
+        include_upstream: false,
     };
     run_local_lint(&req)
 }
@@ -703,26 +682,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         Ok(ll) => ll,
         Err(code) => return code,
     };
-
-    if has_flag(&plan.options, "--ai")
-        || plan.options.contains_key("--provider")
-        || plan.options.contains_key("--model")
-        || has_flag(&plan.options, "--ai-emit-pack")
-        || plan.options.contains_key("--ai-emit-verify")
-        || plan.options.contains_key("--ai-apply")
-    {
-        write_stderr_safe(&format!(
-            "Use pdd {NAME_LINT} --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN].\n"
-        ));
-        return 2;
-    }
-
-    if plan.options.contains_key("--issue") || has_flag(&plan.options, "--codex") {
-        write_stderr_safe(&format!(
-            "Use pdd {NAME_LINT} --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN].\n"
-        ));
-        return 2;
-    }
 
     if !has_flag(&plan.options, "--blind-build")
         && (plan.options.contains_key("--builds")
@@ -892,17 +851,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let disallowed = plan
             .options
             .keys()
-            .any(|k| !matches!(k.as_str(), "--target" | "--json" | "--ports"));
+            .any(|k| !matches!(k.as_str(), "--target" | "--json" | "--verbose" | "--ports"));
         if disallowed {
             write_stderr_safe(
-                "pdd test --target code accepts only --json, --ports and Story selections.\n",
+                "pdd test --target code accepts only --json, --verbose and Story selections.\n",
             );
             return 2;
         }
-        return run_compiled_test_ext(
+        return run_compiled_test_with_verbose(
             opts.cwd,
             &plan.operands,
             has_flag(&plan.options, "--json"),
+            has_flag(&plan.options, "--verbose"),
             opt_str(&plan.options, "--ports"),
             opts.env,
         );
@@ -912,17 +872,24 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let disallowed = plan.options.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "--target" | "--json" | "--ports" | "--fresh" | "--max-calls" | "--timeout"
+                "--target"
+                    | "--json"
+                    | "--verbose"
+                    | "--ports"
+                    | "--fresh"
+                    | "--max-calls"
+                    | "--timeout"
             )
         });
         if disallowed {
             write_stderr_safe(
-                "pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --ports and Story selections.\n",
+                "pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --verbose and Story selections.\n",
             );
             return 2;
         }
         let tb_opts = TargetBothOptions {
             json: has_flag(&plan.options, "--json"),
+            verbose: has_flag(&plan.options, "--verbose"),
             ports: opt_str(&plan.options, "--ports").map(String::from),
             fresh: has_flag(&plan.options, "--fresh"),
             max_calls: opt_u64(&plan.options, "--max-calls"),

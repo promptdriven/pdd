@@ -1,6 +1,5 @@
 pub mod changed_map;
 pub mod git_diff;
-pub mod update_sync;
 
 use crate::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
@@ -1633,7 +1632,7 @@ pub fn format_owner_text(report: &OwnerReport) -> String {
 
 pub fn run_owner(cwd: &Path, paths: &[String], json: bool) -> i32 {
     let Some(root) = git_root(cwd) else {
-        write_stderr_safe("pdd owner works inside a Git repository.\n");
+        write_stderr_safe("pdd owner needs a Git repository.\nFix: run it inside your project, or run `git init`.\n");
         return 2;
     };
     let base = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());

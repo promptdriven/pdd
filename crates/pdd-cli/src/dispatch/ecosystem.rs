@@ -4,19 +4,18 @@
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
-use pdd_graph::cli::{run_issue_graph, NativeGraphCliPorts, RunGraphInput};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::git::git_context;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_product::cli::{run_product, ProductCommandInput};
-use pdd_product::contracts::run_contracts;
 use pdd_product::tracker::github_state::NativeProductPorts;
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::upgrade::{check_cli_upgrade, run_cli_upgrade, CliUpgradeOptions};
-use pdd_setup::project::init_project;
+use pdd_setup::project::init_project_with_env;
 use pdd_setup::release::{
-    check_release_notice, run_detailed_version, DetailedVersionPorts, ReleaseNoticeOptions,
+    check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
+    ReleaseNoticeOptions,
 };
 use pdd_setup::skills::find_skills;
 use pdd_setup::{format_retired_line, format_stale_line, run_setup, RunSetupOptions};
@@ -48,14 +47,16 @@ fn resolve_home(env: &BTreeMap<String, String>) -> PathBuf {
         .unwrap_or_default()
 }
 
-pub(crate) fn dispatch_version(detailed: bool, opts: &RunCliOptions<'_>) -> i32 {
+pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let version = current_version(opts.package_root);
     if detailed {
         let ports = DetailedVersionPorts {
             read_token: None,
             get_metadata: None,
         };
-        let res = run_detailed_version(&version, opts.env, &ports);
+        let verbose = has_flag(&plan.options, "--verbose");
+        let json = has_flag(&plan.options, "--json");
+        let res = run_detailed_version_with_options(&version, opts.env, verbose, json, &ports);
         let _ = write_stdout_epipe_safe(&res.stdout);
         if !res.stderr.is_empty() {
             write_stderr_safe(&res.stderr);
@@ -157,18 +158,59 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     )
 }
 
+fn format_init_rel(file_path: &Path, base_dir: &Path, home: &Path) -> String {
+    let real_base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let real_file = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    if let Ok(rel) = real_file.strip_prefix(&real_base) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() && !s.starts_with("..") {
+            return s;
+        }
+    }
+    if let Ok(rel) = file_path.strip_prefix(base_dir) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() && !s.starts_with("..") {
+            return s;
+        }
+    }
+    pdd_infra::path::display_path(&file_path.to_string_lossy(), Some(&home.to_string_lossy()))
+}
+
 pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
-    match init_project(opts.cwd) {
+    let home = resolve_home(opts.env);
+    match init_project_with_env(opts.cwd, opts.env) {
         Ok(res) => {
-            let msg = if res.changed {
-                format!("Wrote the PDD block in {}.\n", res.file.display())
+            let files = if !res.files.is_empty() {
+                &res.files
             } else {
-                format!(
-                    "{} already has this PDD block. No change.\n",
-                    res.file.display()
-                )
+                std::slice::from_ref(&res.file)
+            };
+            let target_list = if res.changed && !res.updated_files.is_empty() {
+                &res.updated_files
+            } else {
+                files
+            };
+            let shown = target_list
+                .iter()
+                .map(|f| format_init_rel(f, &res.root, &home))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = if res.changed {
+                format!("Wrote the PDD block in {shown}.\n")
+            } else {
+                let verb = if target_list.len() == 1 {
+                    "has"
+                } else {
+                    "have"
+                };
+                format!("{shown} already {verb} this PDD block. No change.\n")
             };
             let _ = write_stdout_epipe_safe(&msg);
+            if !res.in_git {
+                let _ = write_stdout_epipe_safe(
+                    "Note: this folder is not a Git repository. Run `git init` before using other pdd commands.\n",
+                );
+            }
             let mut details = Vec::new();
             if let Some(ref lang) = res.language {
                 details.push(lang.clone());
@@ -183,7 +225,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 ));
             }
             let _ = write_stdout_epipe_safe(
-                "Next: invoke /pdd (or $pdd) in your coding agent, or run `pdd status`.\n",
+                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`.\n",
             );
             0
         }
@@ -302,39 +344,22 @@ pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
     res.exit_code
 }
 
-pub(crate) fn dispatch_contracts(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let sync = plan.local == "contracts-sync";
-    let write = has_flag(&plan.options, "--write");
-    let root = git_context(opts.cwd)
-        .map(|c| c.toplevel)
-        .unwrap_or_else(|| opts.cwd.to_path_buf());
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    run_contracts(&root, sync, write, &mut stdout, &mut stderr)
-}
-
-pub(crate) fn dispatch_graph(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let input = RunGraphInput {
-        cwd: opts.cwd,
-        repository: opt_str(&plan.options, "--repo"),
-        issue: opt_str(&plan.options, "--issue"),
-        open: has_flag(&plan.options, "--open"),
-    };
-    let ports = NativeGraphCliPorts::new(opts.env.clone());
-    let res = run_issue_graph(&input, &ports);
-    if res.exit_code == 0 {
-        let _ = write_stdout_epipe_safe(&res.message);
-    } else {
-        write_stderr_safe(&res.message);
-    }
-    res.exit_code
-}
-
 pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {
     run_jobs(opts.env)
 }
 
 pub(crate) fn dispatch_mcp(opts: &RunCliOptions<'_>) -> i32 {
+    if opts.stdin_is_tty && opts.stdout_is_tty {
+        write_stderr_safe(
+            "pdd mcp speaks JSON-RPC over stdio for coding agents (Claude Code, Codex, Gemini, Antigravity).
+",
+        );
+        write_stderr_safe(
+            "Run `pdd setup` to register it automatically. (Not meant for interactive terminals.)
+",
+        );
+        return 2;
+    }
     run_mcp(opts.cwd, opts.env)
 }
 

@@ -640,11 +640,11 @@ fn sync_user_skills_in_process(
                 detail_parts.push(format!("retired {}{ver}", r.name));
             }
             let recovery = if row.scope.as_deref() == Some("project") {
-                "npx skills add promptdriven/pdd --skill '*'"
+                "npx skills add promptdriven/pdd -a codex -a claude-code -y"
             } else if has_retired && !has_stale {
                 "pdd setup"
             } else {
-                "npx skills add promptdriven/pdd -g --skill '*'"
+                "npx skills add promptdriven/pdd -g -a codex -a claude-code -y"
             };
             skipped_skills.push(SkippedSkillItem {
                 folder: folder.to_string_lossy().into_owned(),
@@ -1106,10 +1106,13 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
             .hint
             .as_deref()
             .unwrap_or("npm install -g @promptdriven/pdd && pdd setup");
+        let pkg_shown = crate::install::path_diag::shorten_home_path(
+            &opts.package_root.to_string_lossy(),
+            opts.home.map(|h| h.to_string_lossy()).as_deref(),
+        );
         let msg = format!(
-            "pdd upgrade skips {} ({}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+            "pdd upgrade skips {} ({pkg_shown}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
             skip_label(&install.kind),
-            opts.package_root.display()
         );
         return fail(stderr, &msg, None, None);
     }

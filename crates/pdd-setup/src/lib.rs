@@ -20,24 +20,27 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) -> bool {
-    if !executable_on_path("gh", env) {
-        return false;
-    }
+fn check_pdd_account_non_blocking(env: &BTreeMap<String, String>, home: &str) -> (bool, bool) {
     if env.get("GH_TOKEN").is_some_and(|s| !s.trim().is_empty())
         || env
             .get("GITHUB_TOKEN")
             .is_some_and(|s| !s.trim().is_empty())
     {
-        return true;
+        return (true, true);
+    }
+    if !executable_on_path("gh", env) {
+        return (false, false);
     }
     if !has_gh_hosts_config(env, home) {
-        return false;
+        return (true, false);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let args = vec!["auth".to_string(), "token".to_string()];
     let res = run_direct_command("gh", &args, &cwd, env, 1500);
-    res.spawn_error().is_none() && res.exit_code() == Some(0) && !res.stdout().trim().is_empty()
+    let ok = res.spawn_error().is_none()
+        && res.exit_code() == Some(0)
+        && !res.stdout().trim().is_empty();
+    (true, ok)
 }
 
 fn canonical_folder(folder: &Path) -> PathBuf {
@@ -211,15 +214,21 @@ where
 
     let mut code = 0;
     if !opts.upgrade {
-        if check_pdd_account_non_blocking(opts.env, &home_str) {
+        let (gh_installed, gh_connected) = check_pdd_account_non_blocking(opts.env, &home_str);
+        if gh_connected {
             let _ = writeln!(
                 stdout,
                 "GitHub CLI (gh) sign-in detected (for promptdriven.ai)."
             );
+        } else if !gh_installed {
+            let _ = writeln!(
+                stdout,
+                "GitHub CLI (gh) is not installed — install it from https://cli.github.com and run `gh auth login` (needed for live previews; continuing setup)."
+            );
         } else {
             let _ = writeln!(
                 stdout,
-                "GitHub CLI (gh) is not signed in — run `gh auth login` or visit https://promptdriven.ai/login (continuing setup)."
+                "GitHub CLI (gh) is not signed in — run `gh auth login` (needed for live previews; continuing setup)."
             );
         }
     }
@@ -437,7 +446,7 @@ where
     if code == 0 && !opts.upgrade {
         let _ = writeln!(
             stdout,
-            "Done! Use /pdd in Claude Code or $pdd in Codex. Run `pdd init` inside a repo to add the 4-line PDD block."
+            "Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex)."
         );
     }
     code

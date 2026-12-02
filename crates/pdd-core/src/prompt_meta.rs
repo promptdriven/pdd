@@ -1053,13 +1053,13 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         .get_or_init(|| Regex::new(r"(?i)^(?:caller|consumer)\s+navigation\b").expect("re"));
     let ref_def_re = REF_DEF_RE.get_or_init(|| {
         Regex::new(
-            r#"^ {0,3}\[([^\]]+)\]:\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
+            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
         )
         .expect("re")
     });
     let inline_re = INLINE_RE.get_or_init(|| {
         Regex::new(
-            r#"!?\[[^\[\]\r\n]*\]\(\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
         )
         .expect("re")
     });
@@ -1075,7 +1075,12 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     let mut ref_map: HashMap<String, String> = HashMap::new();
     for item in &masked {
         if let Some(cap) = ref_def_re.captures(&item.text) {
-            ref_map.insert(normalize_ref_label(&cap[1]), cap[2].trim().to_string());
+            let target = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            ref_map.insert(normalize_ref_label(&cap[1]), target.trim().to_string());
         }
     }
 
@@ -1125,7 +1130,12 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
             continue;
         }
         for cap in inline_re.captures_iter(&item.text) {
-            push_target(&cap[1], item.line_no, in_deps, in_caller_nav);
+            let target = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            push_target(target, item.line_no, in_deps, in_caller_nav);
         }
         for cap in ref_use_re.captures_iter(&item.text) {
             let raw_lbl = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };

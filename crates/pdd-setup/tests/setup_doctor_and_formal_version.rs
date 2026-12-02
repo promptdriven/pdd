@@ -99,7 +99,10 @@ fn check_oracle(status: u16, body: &str) {
         .filter(|v| expected_build_safe(v))
         .and_then(Value::as_str);
     if let Some(sha) = ok_sha {
-        lines.push(format!("PDD interpreter: {}", sha.to_ascii_lowercase()));
+        lines.push(format!(
+            "PDD interpreter: {}",
+            &sha.to_ascii_lowercase()[..8]
+        ));
         let fmts = parsed.as_ref().and_then(|v| v.get("formats"));
         lines.push(format!(
             "Interface formats: {}",

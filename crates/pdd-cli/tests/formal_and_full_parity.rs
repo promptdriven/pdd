@@ -91,21 +91,10 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
         b.extend(tail.iter().map(|s| (*s).to_string()));
         assert_eq!(parse_argv(&a, |_| None), parse_argv(&b, |_| None));
     }
-    for tail in [
-        &[][..],
-        &["--local"][..],
-        &["--json"][..],
-        &["place-order", "--local"][..],
-    ] {
-        let mut lint_argv = vec!["lint".to_string()];
-        lint_argv.extend(tail.iter().map(|s| (*s).to_string()));
-        let mut test_lint_argv = vec!["test".to_string(), "--lint".to_string()];
-        test_lint_argv.extend(tail.iter().map(|s| (*s).to_string()));
-        let lp = parse_argv(&lint_argv, |_| None).unwrap();
-        let tlp = parse_argv(&test_lint_argv, |_| None).unwrap();
-        assert_eq!(lp.local, tlp.local);
-        assert_eq!(lp.operands, tlp.operands);
-        assert_eq!(lp.options, tlp.options);
+    // #3802 removed `pdd test --lint` and `pdd files`/`update`/`contracts`/`graph`
+    assert!(parse_argv(&["test".to_string(), "--lint".to_string()], |_| None).is_err());
+    for removed in ["files", "update", "contracts", "graph"] {
+        assert!(parse_argv(&[removed.to_string()], |_| None).is_err());
     }
 
     // 3. Every catalog help argv exits 0 and mentions NO removed commands
@@ -160,7 +149,10 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
 
         let prefix_vec: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
         let text = render_help(&prefix_vec, "/pkg");
-        assert!(text.contains("  pdd "), "empty help for {prefix_vec:?}");
+        assert!(
+            text.contains("  pdd ") || text.contains("Usage: pdd "),
+            "empty help for {prefix_vec:?}: {text}"
+        );
         for f in forbidden {
             assert!(!text.contains(f), "{prefix_vec:?} help mentions {f}");
         }
@@ -177,7 +169,7 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     }
     assert_eq!(
         run_cli(&["help".to_string(), "--help".to_string()], &opts),
-        2
+        0
     );
 
     // 4. Live bash completion check: offers test & lint, NEVER offers check/try/sim/simulate/workflow/tick
@@ -261,12 +253,11 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
     for args in [
         &["init"][..],
         &["status", "--json"][..],
-        &["files", "--json"][..],
+        &["status", "--files", "--json"][..],
         &["owner", "src/calc.rs", "--json"][..],
-        &["update", "--all", "--json"][..],
+        &["status", "--changed", "--all", "--json"][..],
         &["lint", "--json"][..],
         &["lint", "--local", "--json"][..],
-        &["contracts"][..],
         &["jobs"][..],
         &["accounts", "status", "--json"][..],
         &["accounts", "auto", "status"][..],
@@ -319,7 +310,11 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
 
     // Missing Git repository exits 2 with a clear stderr message
     let non_git = tempdir().unwrap();
-    for repo_cmd in [&["status"][..], &["files"][..], &["owner", "src/a.rs"][..]] {
+    for repo_cmd in [
+        &["status"][..],
+        &["status", "--files"][..],
+        &["owner", "src/a.rs"][..],
+    ] {
         let out = Command::new(pdd)
             .args(repo_cmd)
             .current_dir(non_git.path())

@@ -32,7 +32,7 @@ use pdd_infra::test_paths::{
     is_test_scenario_json_path, is_test_target_file, read_pytest_testpaths,
 };
 use pdd_lint::rules::diff_spotlight::{
-    detect_shadow_binaries, format_shadow_binary_error, run_diff_spotlight,
+    detect_shadow_binaries, format_shadow_binary_error, run_diff_spotlight_with_options,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use regex::Regex;
@@ -450,6 +450,7 @@ pub struct ProveRequest<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ProveOptions {
     pub focused: bool,
+    pub verbose: bool,
     /// When `Some(mins)`, enforces a hard wall-clock timeout (`1..=120` min).
     /// When `None`, uses the streaming idle/repeat-loop stuck watcher instead.
     pub explicit_timeout_minutes: Option<i32>,
@@ -922,6 +923,7 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
 pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
     let opts = ProveOptions {
         focused: false,
+        verbose: false,
         explicit_timeout_minutes: Some(req.timeout_minutes),
         idle_timeout_ms: None,
         repeat_loop_threshold: None,
@@ -930,9 +932,17 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
 }
 
 pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> ProveOutput {
-    let root = git_root(req.cwd)
-        .and_then(|r| fs::canonicalize(&r).ok().or(Some(r)))
-        .unwrap_or_else(|| fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()));
+    let Some(raw_root) = git_root(req.cwd) else {
+        write_stderr_safe(
+            "pdd prove needs a Git repository.\nFix: run it inside your project, or run `git init`.\n",
+        );
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    };
+    let root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
 
     if req.test.is_some() || req.expect.is_some() {
         return run_bug_contrast_prove(&root, req, opts);
@@ -971,7 +981,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "phase": "lint",
         "status": if lint.ok() { "ok" } else { "failed" }
     }));
-    let diff = run_diff_spotlight(&root, effective_base, None);
+    let diff = run_diff_spotlight_with_options(&root, effective_base, None, true);
     completed_phases.push(json!({
         "phase": "diff",
         "status": if diff.ok() { "ok" } else { "failed" }
@@ -1012,12 +1022,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 serde_json::to_string_pretty(&receipt).unwrap_or_default()
             ));
         } else {
-            let bullets = not_proved_reasons
-                .iter()
-                .map(|r| format!("  - {r}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let _ = write_stdout_epipe_safe(&format!("Not proved:\n{bullets}\n"));
+            let first_reason = not_proved_reasons.first().map(String::as_str).unwrap_or("");
+            let _ = write_stdout_epipe_safe(&format!(
+                "Not proved. {first_reason}\nFix: pdd prove --base <branch> (for example: pdd prove --base HEAD~1)\n"
+            ));
         }
         return ProveOutput {
             exit_code: EXIT_NOT_PROVED,
@@ -1684,14 +1692,27 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     receipt_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(receipt_map);
 
+    if req.json {
+        let _ = write_stdout_epipe_safe(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&receipt).unwrap_or_default()
+        ));
+        return ProveOutput {
+            exit_code,
+            outcome: outcome.to_string(),
+            receipt: Some(receipt),
+        };
+    }
+
     let scope_suffix = if status_failed {
-        " (unknown checkout cleanliness)".to_string()
+        " (working-tree status unknown)".to_string()
     } else if dirty {
-        let preview: Vec<&str> = dirty_files.iter().take(4).map(String::as_str).collect();
-        format!(
-            " (working tree, uncommitted changes: {})",
-            preview.join(", ")
-        )
+        if opts.verbose {
+            let preview: Vec<&str> = dirty_files.iter().take(4).map(String::as_str).collect();
+            format!(" (uncommitted changes: {})", preview.join(", "))
+        } else {
+            " (uncommitted changes)".to_string()
+        }
     } else {
         String::new()
     };
@@ -1700,33 +1721,122 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         .map(|f| f.summary.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Formal: not-applicable");
+    let formal_state = formal_result
+        .as_ref()
+        .map(|f| f.state.as_str())
+        .unwrap_or("not-applicable");
+    let formal_applicable =
+        !(formal_state == "not-applicable" && formal_line == "Formal: not-applicable");
 
-    if req.json {
-        let _ = write_stdout_epipe_safe(&format!(
-            "{}\n",
-            serde_json::to_string_pretty(&receipt).unwrap_or_default()
+    let base_ref_disp = base_ref.as_deref().unwrap_or("base");
+    let sha7 = &base_sha[..base_sha.len().min(7)];
+    let mut step_lines = vec![format!(
+        "Compared with {base_ref_disp} ({sha7}){scope_suffix}:"
+    )];
+    if lint.ok() {
+        step_lines.push("  ✓ Lint clean".to_string());
+    } else {
+        let n = lint.errors().len();
+        step_lines.push(format!(
+            "  ✗ Lint {n} error{}",
+            if n == 1 { "" } else { "s" }
         ));
-    } else if outcome == OUTCOME_PROVED {
-        let _ = write_stdout_epipe_safe(&format!(
-            "Proved{scope_suffix}: lint clean, tests passed, {} verify path(s) green. {formal_line}.\n{proof_tiers_line}\n",
-            path_results.len()
-        ));
+    }
+    if let Some(tr) = receipt.get("test").filter(|v| v.is_object()) {
+        let cmd = tr.get("command").and_then(Value::as_str).unwrap_or("");
+        if tr.get("ok").and_then(Value::as_bool) == Some(true) {
+            step_lines.push(format!("  ✓ Tests {cmd} passed"));
+        } else if tr.get("notProved").and_then(Value::as_bool) == Some(true) {
+            step_lines.push(format!("  – Tests {cmd} not proved"));
+        } else {
+            step_lines.push(format!("  ✗ Tests {cmd} failed"));
+        }
+    } else if opts.focused
+        && matched_res.unmapped_surfaces().is_empty()
+        && (!matched_res.matched().is_empty() || matched_res.changed_surfaces().is_empty())
+    {
+        step_lines.push("  – Tests skipped (--focused)".to_string());
+    } else if test_command.is_some() {
+        step_lines.push("  – Tests not run".to_string());
+    } else {
+        step_lines.push("  – Tests none detected".to_string());
+    }
+
+    if path_results.is_empty() {
+        let unmapped = matched_res.unmapped_surfaces().len();
+        if unmapped > 0 {
+            step_lines.push(format!(
+                "  – User paths {unmapped} unmapped surface{}",
+                if unmapped == 1 { "" } else { "s" }
+            ));
+        } else {
+            step_lines.push("  – User paths none needed".to_string());
+        }
+    } else {
+        let ok_paths = path_results.iter().filter(|p| p.status == "proved").count();
+        let failed_paths = path_results.iter().filter(|p| p.status == "failed").count();
+        if failed_paths > 0 {
+            step_lines.push(format!(
+                "  ✗ User paths {ok_paths}/{} passed ({failed_paths} failed)",
+                path_results.len()
+            ));
+        } else if ok_paths == path_results.len() {
+            let n = path_results.len();
+            step_lines.push(format!(
+                "  ✓ User paths {n} path{} passed",
+                if n == 1 { "" } else { "s" }
+            ));
+        } else {
+            step_lines.push(format!(
+                "  – User paths {ok_paths}/{} passed",
+                path_results.len()
+            ));
+        }
+    }
+    if opts.verbose || formal_applicable {
+        let has_formal_err = formal_result.as_ref().is_some_and(|f| !f.errors.is_empty());
+        let icon = if has_formal_err {
+            "✗"
+        } else if formal_state == "proved_solver_code" || formal_state == "bounded" {
+            "✓"
+        } else {
+            "–"
+        };
+        step_lines.push(format!("  {icon} {formal_line}"));
+    }
+    if opts.verbose {
+        step_lines.push(proof_tiers_line);
+    }
+
+    if outcome == OUTCOME_PROVED {
+        let _ = write_stdout_epipe_safe(&format!("{}\nProved.\n", step_lines.join("\n")));
     } else if outcome == OUTCOME_NOT_PROVED {
         let bullets = not_proved_reasons
             .iter()
             .map(|r| format!("  - {r}"))
             .collect::<Vec<_>>()
             .join("\n");
+        let has_fix = not_proved_reasons.iter().any(|r| r.contains("Fix:"));
+        let fix_line = if has_fix {
+            ""
+        } else {
+            "\nFix: resolve the items above and rerun `pdd prove`."
+        };
+        let n = not_proved_reasons.len();
         let _ = write_stdout_epipe_safe(&format!(
-            "Not proved{scope_suffix} ({formal_line}):\n{bullets}\n{proof_tiers_line}\n"
+            "{}\n{bullets}\nNot proved. {n} thing{} to fix.{fix_line}\n",
+            step_lines.join("\n"),
+            if n == 1 { "" } else { "s" }
         ));
     } else {
+        write_stderr_safe(&format!("{}\n", step_lines.join("\n")));
         for err in &failed_errors {
             write_stderr_safe(&format!("{err}\n"));
         }
+        let n = failed_errors.len();
         write_stderr_safe(&format!(
-            "Failed{scope_suffix} ({formal_line}): {} check(s) failed.\n{proof_tiers_line}\n",
-            failed_errors.len()
+            "Failed. {n} check{} failed.\n",
+            if n == 1 { "" } else { "s" }
         ));
     }
 

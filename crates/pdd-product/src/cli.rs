@@ -6,7 +6,7 @@ use crate::tracker::pr_matching::{
 use crate::tracker::{
     bind_run_issue, collect_safe_prompt_files, compute_counts, compute_progress,
     load_product_documents, product_warnings, read_product, rules_for_run, trim_folder_slashes,
-    StoryCounts,
+    StoryCounts, MISSING_PRODUCT_MAP_MESSAGE,
 };
 use pdd_infra::redact::cause_text;
 use pdd_lint::plan_audit::audit_product_plan;
@@ -809,7 +809,11 @@ pub fn product_start(
     match step {
         Ok(res) => res,
         Err(err) => {
-            let msg = cause_text(&err, &[]);
+            let msg = if err == MISSING_PRODUCT_MAP_MESSAGE {
+                MISSING_PRODUCT_MAP_MESSAGE.to_string()
+            } else {
+                cause_text(&err, &[])
+            };
             ProductCommandResult {
                 exit_code: 1,
                 message: if msg.is_empty() {
@@ -824,6 +828,57 @@ pub fn product_start(
             }
         }
     }
+}
+
+fn format_parts_table(parts: &[ProductPartCounts]) -> Vec<String> {
+    let headers = ["Part", "Stories pass", "Stale", "Not run"];
+    let rows: Vec<[String; 4]> = parts
+        .iter()
+        .map(|part| {
+            [
+                part.part.clone(),
+                format!("{} of {}", part.counts.pass, part.counts.total),
+                part.counts.stale.to_string(),
+                part.counts.not_run.to_string(),
+            ]
+        })
+        .collect();
+    let mut widths = [
+        headers[0].len(),
+        headers[1].len(),
+        headers[2].len(),
+        headers[3].len(),
+    ];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            if cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+    }
+    let format_row = |cells: [&str; 4]| -> String {
+        format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {}",
+            cells[0],
+            cells[1],
+            cells[2],
+            cells[3],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+        )
+    };
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    out.push(format_row(headers));
+    for row in &rows {
+        out.push(format_row([
+            row[0].as_str(),
+            row[1].as_str(),
+            row[2].as_str(),
+            row[3].as_str(),
+        ]));
+    }
+    out
 }
 
 pub fn run_product(
@@ -926,17 +981,7 @@ pub fn run_product(
             )];
             lines.extend(warning);
             lines.extend(status.warnings.clone());
-            lines.push("Part  Stories pass  Stale  Not run".to_string());
-            for part in &status.parts {
-                lines.push(format!(
-                    "{}  {} of {}  {}  {}",
-                    part.part,
-                    part.counts.pass,
-                    part.counts.total,
-                    part.counts.stale,
-                    part.counts.not_run
-                ));
-            }
+            lines.extend(format_parts_table(&status.parts));
             for w in &status.waves {
                 let cyc = if w.cyclic == Some(true) {
                     " (cycle)"
@@ -988,9 +1033,14 @@ pub fn run_product(
                     "Compared with your local {base_name}. Run git pull to see changes merged on GitHub."
                 ));
             }
-            lines.push(
-                "Stale = passed on older files; a contract or prompt changed since.".to_string(),
-            );
+            let has_stale = status.parts.iter().any(|p| p.counts.stale > 0)
+                || status.slices.iter().any(|sl| sl.counts.stale > 0);
+            if has_stale {
+                lines.push(
+                    "Stale = passed on older files; a contract or prompt changed since."
+                        .to_string(),
+                );
+            }
             lines.join("\n")
         };
         Ok(ProductCommandResult {
@@ -1006,7 +1056,11 @@ pub fn run_product(
     match step {
         Ok(r) => r,
         Err(err) => {
-            let msg = cause_text(&err, &[]);
+            let msg = if err == MISSING_PRODUCT_MAP_MESSAGE {
+                MISSING_PRODUCT_MAP_MESSAGE.to_string()
+            } else {
+                cause_text(&err, &[])
+            };
             ProductCommandResult {
                 exit_code: 1,
                 message: if msg.is_empty() {

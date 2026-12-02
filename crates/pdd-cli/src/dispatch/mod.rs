@@ -5,20 +5,19 @@ mod authoring;
 mod autopilot;
 mod ecosystem;
 
-use crate::catalog::{render_help_with_docs, render_topic_with_docs};
+use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
 pub use crate::dispatch::authoring::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
 };
 use crate::dispatch::authoring::{
-    dispatch_lint, dispatch_owner, dispatch_project_files, dispatch_prove, dispatch_status,
-    dispatch_test, dispatch_try, dispatch_update_sync, dispatch_vector_export,
+    dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test, dispatch_try,
+    dispatch_vector_export,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
-    current_version, dispatch_accounts, dispatch_contracts, dispatch_doctor, dispatch_graph,
-    dispatch_init, dispatch_jobs, dispatch_mcp, dispatch_product, dispatch_setup, dispatch_upgrade,
-    dispatch_version,
+    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
+    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_upgrade, dispatch_version,
 };
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::path::{posix_basename, rel_posix};
@@ -68,13 +67,11 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "autopilot-investigate",
     "autopilot-eject",
     "metrics",
-    "project-files",
     "file-owner",
     "status",
     "init",
     "lint",
     "prove",
-    "update-sync",
     "vector-export",
     "mcp",
     "setup",
@@ -404,11 +401,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    let setup_upgrade = plan
-        .options
-        .get("--upgrade")
-        .is_some_and(OptionValue::is_flag);
-    if plan.local == "version" || (plan.local == "setup" && !setup_upgrade) {
+    if plan.local == "version" {
         for msg in path_diagnostic(
             opts.package_root,
             opts.current_bin,
@@ -434,13 +427,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             let text = if let Some(ref topic) = plan.topic {
                 render_topic_with_docs(topic, docs)
             } else {
-                render_help_with_docs(&plan.help_prefix, docs)
+                render_help_with_docs_and_options(&plan.help_prefix, docs, plan.show_all)
             };
             let _ = write_stdout_epipe_safe(&format!("{text}\n"));
             0
         }
-        "version" => dispatch_version(false, opts),
-        "version-detailed" => dispatch_version(true, opts),
+        "version" => dispatch_version(false, &plan, opts),
+        "version-detailed" => dispatch_version(true, &plan, opts),
         "completion" => {
             let shell = plan.operands.first().map(String::as_str).unwrap_or("bash");
             match render_completion(shell) {
@@ -455,9 +448,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             }
         }
         "status" => dispatch_status(&plan, opts),
-        "project-files" => dispatch_project_files(&plan, opts),
         "file-owner" => dispatch_owner(&plan, opts),
-        "update-sync" => dispatch_update_sync(&plan, opts),
         "lint" => dispatch_lint(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
@@ -470,8 +461,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "doctor" => dispatch_doctor(&plan, opts),
         "upgrade" => dispatch_upgrade(&plan, opts),
         "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
-        "contracts" | "contracts-sync" => dispatch_contracts(&plan, opts),
-        "issue-dependency-graph" => dispatch_graph(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
         other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),

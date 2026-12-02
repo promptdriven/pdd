@@ -13,7 +13,6 @@ dirs.workspace = true
 pdd-accounts = { path = "../pdd-accounts" }
 pdd-autopilot = { path = "../pdd-autopilot" }
 pdd-core = { path = "../pdd-core" }
-pdd-graph = { path = "../pdd-graph" }
 pdd-infra = { path = "../pdd-infra" }
 pdd-lint = { path = "../pdd-lint" }
 pdd-metrics = { path = "../pdd-metrics" }

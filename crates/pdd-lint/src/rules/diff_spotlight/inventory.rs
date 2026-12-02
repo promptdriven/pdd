@@ -19,13 +19,6 @@ const SHADOW_BIN_ALL_PATHSPECS: &[&str] = &[
 ];
 const SHADOW_BIN_VENV_PATHSPECS: &[&str] = &[":(glob)**/.venv/bin/**", ":(glob)**/venv/bin/**"];
 
-pub(super) fn doc_or_fixture_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|/)(?:docs?|fixtures?|__fixtures__)/|\.md$").expect("re")
-    })
-}
-
 fn utility_test_dir_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -88,7 +81,7 @@ fn mask_js_non_code(source: &str) -> String {
         }
         if ch == b'\'' || ch == b'"' || ch == b'`' {
             let quote = ch;
-            out.push(' ');
+            out.push(if ch == b'`' { '`' } else { 'q' });
             i += 1;
             while i < len {
                 let c = bytes[i];
@@ -179,9 +172,21 @@ impl FocusHit {
     }
 }
 
+fn only_doc_or_fixture_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|/)(?:docs?|fixtures?|__fixtures__|testdata)/|\.md$").expect("re")
+    })
+}
+
+fn ruby_spec_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:spec/.*\.rb|[^/]+_spec\.rb)$").expect("re"))
+}
+
 pub fn find_executable_only_markers(source: &str, file_path: &str) -> Vec<FocusHit> {
     if source.is_empty()
-        || doc_or_fixture_re().is_match(file_path)
+        || only_doc_or_fixture_re().is_match(file_path)
         || utility_test_dir_re().is_match(file_path)
     {
         return Vec::new();
@@ -206,13 +211,51 @@ pub fn find_executable_only_markers(source: &str, file_path: &str) -> Vec<FocusH
         }
         return hits;
     }
+    if ruby_spec_path_re().is_match(file_path) {
+        static RB_FOCUS_CALL: OnceLock<Regex> = OnceLock::new();
+        static RB_FOCUS_OPT: OnceLock<Regex> = OnceLock::new();
+        let call_re = RB_FOCUS_CALL.get_or_init(|| {
+            Regex::new(r#"^\s*(fit|fdescribe|fcontext)(?:\s*\(\s*|\s+)['"]"#).expect("re")
+        });
+        let opt_re = RB_FOCUS_OPT.get_or_init(|| {
+            Regex::new(r"^\s*(?:it|describe|context|example|specify|RSpec\.describe)\b.*(?:\bfocus\s*:\s*true\b|:focus\s*=>\s*true\b)").expect("re")
+        });
+        let mut hits = Vec::new();
+        for (idx, raw) in source.split('\n').enumerate() {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            let code_only = line.split('#').next().unwrap_or(line);
+            if let Some(cap) = call_re.captures(code_only) {
+                hits.push(FocusHit {
+                    path: file_path.to_string(),
+                    line: idx + 1,
+                    marker: cap[1].to_string(),
+                });
+                continue;
+            }
+            if opt_re.is_match(code_only) {
+                hits.push(FocusHit {
+                    path: file_path.to_string(),
+                    line: idx + 1,
+                    marker: "focus: true".to_string(),
+                });
+            }
+        }
+        return hits;
+    }
     if !is_js_test_path(file_path) {
         return Vec::new();
     }
-    static JS_ONLY_RE: OnceLock<Regex> = OnceLock::new();
-    let re = JS_ONLY_RE.get_or_init(|| {
-        Regex::new(r"(?:(?:test|it|describe|suite|context)\s*\.\s*only(?:\s*\.\s*each)?|fit|fdescribe)\s*[(`]")
+    static DOT_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    static FIT_RE: OnceLock<Regex> = OnceLock::new();
+    let dot_re = DOT_ONLY_RE.get_or_init(|| {
+        Regex::new(r"(?:test|it|describe|suite|context)\s*\.\s*only(?:\s*\.\s*each)?\s*[(`]")
             .expect("re")
+    });
+    let fit_re = FIT_RE.get_or_init(|| {
+        Regex::new(r"(?m)(?:^|[;{}])[ \t]*(fit|fdescribe)[ \t]*\([ \t]*[q`]").expect("re")
     });
     let masked = mask_js_non_code(source);
     let ls = build_line_starts(&masked);
@@ -220,7 +263,7 @@ pub fn find_executable_only_markers(source: &str, file_path: &str) -> Vec<FocusH
     let mut hits = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
 
-    for m in re.find_iter(&masked) {
+    for m in dot_re.find_iter(&masked) {
         if m.start() > 0 {
             let prev = bytes[m.start() - 1];
             if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'_' | b'$') {
@@ -229,22 +272,31 @@ pub fn find_executable_only_markers(source: &str, file_path: &str) -> Vec<FocusH
         }
         let raw_match = m.as_str();
         let trimmed = raw_match.trim_end_matches(['(', '`', ' ', '\t', '\r', '\n']);
-        if trimmed.ends_with("fit") || trimmed.ends_with("fdescribe") {
-            if !raw_match.ends_with('(') {
-                continue;
-            }
-        } else if !trimmed.ends_with("each") && !raw_match.ends_with('(') {
+        if !trimmed.ends_with("each") && !raw_match.ends_with('(') {
             continue;
         }
         let line = line_number_at(&ls, m.start());
         if seen.insert(line) {
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
             hits.push(FocusHit {
                 path: file_path.to_string(),
                 line,
-                marker: trimmed.to_string(),
+                marker: compact,
             });
         }
     }
+    for cap in fit_re.captures_iter(&masked) {
+        let Some(m_name) = cap.get(1) else { continue };
+        let line = line_number_at(&ls, m_name.start());
+        if seen.insert(line) {
+            hits.push(FocusHit {
+                path: file_path.to_string(),
+                line,
+                marker: m_name.as_str().to_string(),
+            });
+        }
+    }
+    hits.sort_by_key(|h| h.line);
     hits
 }
 
@@ -264,45 +316,71 @@ impl ConflictHit {
     }
 }
 
+fn conflict_fixture_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|/)(?:fixtures?|__fixtures__|testdata)/").expect("re"))
+}
+
+fn markdown_ext_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\.(?:md|mdx|markdown)$").expect("re"))
+}
+
 pub fn find_conflict_markers(source: &str, file_path: &str) -> Vec<ConflictHit> {
-    if source.is_empty() || doc_or_fixture_re().is_match(file_path) {
+    if source.is_empty() || conflict_fixture_re().is_match(file_path) {
         return Vec::new();
     }
-    let lines: Vec<&str> = source
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
+    static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let fence_re = FENCE_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").expect("re"));
+    let close_re = CLOSE_RE.get_or_init(|| Regex::new(r"^ {0,3}(?:`+|~+)[ \t]*$").expect("re"));
+
+    let is_markdown = markdown_ext_re().is_match(file_path);
+    let mut fence: Option<(char, usize)> = None;
+    let mut state: u8 = 0; // 0 = outside, 1 = saw <<<<<<<, 2 = saw =======
+    let mut start_line = 0usize;
     let mut hits = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.starts_with("<<<<<<<")
-            && (line.len() == 7 || matches!(line.as_bytes()[7], b' ' | b'\t'))
-        {
-            let mut mid = None;
-            let mut end = None;
-            let lim = (i + 200).min(lines.len());
-            for (j, cand) in lines.iter().enumerate().take(lim).skip(i + 1) {
-                if mid.is_none() && cand.trim_end() == "=======" {
-                    mid = Some(j);
-                } else if mid.is_some()
-                    && cand.starts_with(">>>>>>>")
-                    && (cand.len() == 7 || matches!(cand.as_bytes()[7], b' ' | b'\t'))
-                {
-                    end = Some(j);
-                    break;
+
+    for (idx, raw) in source.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_markdown {
+            if let Some((fch, flen)) = fence {
+                if let Some(cap) = fence_re.captures(line) {
+                    let tok = &cap[1];
+                    if tok.starts_with(fch) && tok.len() >= flen && close_re.is_match(line) {
+                        fence = None;
+                    }
                 }
-            }
-            if let Some(end_idx) = end {
-                hits.push(ConflictHit {
-                    path: file_path.to_string(),
-                    line: i + 1,
-                });
-                i = end_idx + 1;
                 continue;
             }
+            if let Some(cap) = fence_re.captures(line) {
+                let tok = &cap[1];
+                let rest = &cap[2];
+                let fch = tok.chars().next().unwrap_or('`');
+                if !(fch == '`' && rest.contains('`')) {
+                    fence = Some((fch, tok.len()));
+                    state = 0;
+                    continue;
+                }
+            }
         }
-        i += 1;
+        if line.starts_with("<<<<<<<")
+            && (line.len() == 7 || line.as_bytes()[7].is_ascii_whitespace())
+        {
+            state = 1;
+            start_line = idx + 1;
+        } else if state == 1 && line == "=======" {
+            state = 2;
+        } else if state == 2
+            && line.starts_with(">>>>>>>")
+            && (line.len() == 7 || line.as_bytes()[7].is_ascii_whitespace())
+        {
+            hits.push(ConflictHit {
+                path: file_path.to_string(),
+                line: start_line,
+            });
+            state = 0;
+        }
     }
     hits
 }

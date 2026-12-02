@@ -1,10 +1,17 @@
-//! Public CLI route table synced 1:1 with `@promptdriven/pdd@0.1.57`.
+//! Public CLI route table synced 1:1 with `src/command-catalog.mjs`.
 
-use super::{HelpForm, OperandSpec, OperandType, OptionSpec, RouteSpec, NAME_LINT, NAME_TEST};
+use super::{HelpForm, OperandSpec, OperandType, OptionSpec, RouteSpec};
 
 const CHOICES_1: &[&str] = &["code", "both"];
 const CHOICES_2: &[&str] = &["sim", "simulated", "real"];
-const CHOICES_3: &[&str] = &["codex", "claude", "gemini"];
+const CHOICES_3: &[&str] = &[
+    "auto",
+    "codex",
+    "claude",
+    "gemini",
+    "pdd-codex",
+    "pdd-claude",
+];
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const CHOICES_6: &[&str] = &["on", "off", "status"];
@@ -24,8 +31,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--upgrade")],
-        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH] [--upgrade]", description: "Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting, or --upgrade to sync skills and refresh only already-registered stale MCP entries silently." }],
+        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::hidden_flag("--upgrade")],
+        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH]", description: "Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "init",
@@ -38,7 +46,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the 4-line PDD block in this repository's CLAUDE.md (else AGENTS.md) and report detected language and test command; never edits root .gitignore." }],
+        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the 4-line PDD block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "status",
@@ -50,12 +59,13 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "path", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[OptionSpec::flag("--changed"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd status [PATH...] [--changed] [--json]", description: "Show a compact offline overview of prompts, Stories, tests, file ownership and the pdd.json Feature Map; --changed inspects branch-diff and working-tree changes. No network or AI calls." }],
+        options: &[OptionSpec::flag("--files"), OptionSpec::flag("--changed"), OptionSpec::text("--from"), OptionSpec::flag("--branch"), OptionSpec::flag("--all"), OptionSpec::flag("--check"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd status [PATH...] [--json]", description: "Show a compact offline overview of prompts, Stories, tests, file ownership and pdd.json verify paths. No network or AI calls." }, HelpForm { form: "pdd status --files [--all] [--json]", description: "List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls)." }, HelpForm { form: "pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]", description: "Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "check",
-        prefix: &[NAME_TEST],
+        prefix: &["test"],
         local: "runtime-check",
         quiet: &[],
         removed: &["check"],
@@ -63,21 +73,23 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "story", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[OptionSpec::value("--target", CHOICES_1), OptionSpec::value("--ports", CHOICES_2), OptionSpec::flag("--blind-build"), OptionSpec::integer("--builds", 1, 2), OptionSpec::text("--agent"), OptionSpec::text("--resume"), OptionSpec::flag("--affected"), OptionSpec::flag("--journeys"), OptionSpec::flag("--lf"), OptionSpec::flag("--cache-clear"), OptionSpec::flag("--fresh"), OptionSpec::flag("--json"), OptionSpec::flag("--details"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::integer("--batch-timeout", 1, 1440), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::integer("--max-total-calls", 1, 999999), OptionSpec::flag("--no-restart-replacement"), OptionSpec::flag("--live-local"), OptionSpec::text("--command-manifest"), OptionSpec::flag("--allow-live-writes"), OptionSpec::flag("--read"), OptionSpec::text("--retry"), OptionSpec::text("--retry-unresolved"), OptionSpec::uuid_or_batch("--reconcile"), OptionSpec::flag("--reconcile-stale"), OptionSpec::flag("--explain-bindings"), OptionSpec::flag("--files"), OptionSpec::text("--app-map"), OptionSpec::hidden_flag("--lint"), OptionSpec::hidden_flag("--local"), OptionSpec::hidden_flag("--remote"), OptionSpec::hidden_optional_text("--diff"), OptionSpec::hidden_text("--base"), OptionSpec::hidden_flag("--ai"), OptionSpec::hidden_value("--provider", CHOICES_3), OptionSpec::hidden_text("--model"), OptionSpec::hidden_flag("--ai-emit-pack"), OptionSpec::hidden_text("--ai-emit-verify"), OptionSpec::hidden_text("--ai-apply"), OptionSpec::hidden_flag("--codex"), OptionSpec::hidden_text("--issue"), OptionSpec::hidden_flag("--emit-v1"), OptionSpec::hidden_flag("--write"), OptionSpec::hidden_flag("--bind-criteria"), OptionSpec::text("--screen"), OptionSpec::text("--drawing"), OptionSpec::flag("--look"), OptionSpec::hidden_uuid("--request")],
-        forms: &[HelpForm { form: "pdd test --target code [PATH|STORY...] [--ports real] [--json]", description: "Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls (--ports real runs result and error checks against real databases or services while reporting unbridged world and calls checks honestly as not run)." }, HelpForm { form: "pdd test --target both [STORY...] [--ports real] [--fresh] [--max-calls N] [--timeout MIN] [--json]", description: "Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh." }, HelpForm { form: "pdd test --blind-build [STORY...] [--builds 1|2] [--agent NAME] [--timeout MIN] [--json]", description: "Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input." }, HelpForm { form: "pdd test --blind-build --resume ID [--timeout MIN] [--json]", description: "Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again." }, HelpForm { form: "pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test --affected --files [--app-map PATH] [--json]", description: "Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls." }, HelpForm { form: "pdd test --journeys [JOURNEY] [--max-calls N]", description: "Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test [PATH|STORY...] [--lf] [--cache-clear] [--fresh] [--json] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N]", description: "Check stories or individual scenario JSON files (tests/<file>.json) on the PDD interpreter with your gh login: automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears the cache and sends the selected Stories again (the interpreter may reuse saved answers), --fresh bypasses local cache reuse and server-side saved answers (fresh: true; also accepted with --affected and --journeys); sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait and --batch-timeout MIN caps the whole batch wait) with a progress line every 30 s, then prints one table with report links. Defaults to 12 calls per step, at least 18 and at most 1000; --max-calls accepts 1 to 1000." }, HelpForm { form: "pdd test [PATH|STORY...] --live-local --command-manifest PATH [--allow-live-writes] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check Stories against allow-listed local commands defined in PATH on your machine (read-only by default; --allow-live-writes enables manifest write commands with a fresh terminal yes confirmation per write). Keep the manifest excluded from uploaded Git source." }, HelpForm { form: "pdd test [PATH|STORY...] [--max-total-calls N] [--no-restart-replacement] [--max-calls N] [--timeout MIN] [--json]", description: "Cap logical interpreter calls across all selected Stories and any permitted service-restarted replacement (--max-total-calls 1..999999), or decline automatic service-restarted replacement (--no-restart-replacement; saved across --read and --retry). Also accepted with --affected, --journeys and --batch-timeout MIN." }, HelpForm { form: "pdd test --read [BATCH|CALL_ID] [--json] [--details] [--timeout MIN]", description: "Read saved results (--details includes step and check detail, outputs, errors, calls and draft interfaces; also accepts --batch-timeout MIN); a normal Check held for lint may continue its original checks. Other reads send no work." }, HelpForm { form: "pdd test --retry BATCH [--json] [--details] [--timeout MIN]", description: "Retry only confirmed unstarted checks from a saved batch, with the same source and call caps (also accepts --batch-timeout MIN); preserve completed and uncertain runs." }, HelpForm { form: "pdd test --retry-unresolved BATCH [--json] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N] [--max-total-calls N] [--fresh]", description: "Reconcile expired reservations for a saved batch, skip already-passed scenarios, and re-run all non-passed scenarios (partial, unknown, not_run, and failed) in a new check batch." }, HelpForm { form: "pdd test --reconcile REQUEST_ID|BATCH [--json]", description: "Read-only reconciliation of a historical CHECK request UUID against the PDD interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks." }, HelpForm { form: "pdd test --reconcile-stale [--json]", description: "Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks." }, HelpForm { form: "pdd test --explain-bindings [STORY...] [--json]", description: "Explain local resource edges, fixture selection and repairs before any paid call." }, HelpForm { form: "pdd test --files [PATH|STORY...] [--app-map PATH] [--json]", description: "List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network. --app-map selects the Prompt Interpreter's app map." }, HelpForm { form: "pdd test --screen URL --drawing PATH [--look] [--json]", description: "Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance); no AI or interpreter calls." }],
+        options: &[OptionSpec::value("--target", CHOICES_1), OptionSpec::hidden_value("--ports", CHOICES_2), OptionSpec::flag("--blind-build"), OptionSpec::integer("--builds", 1, 2), OptionSpec::text("--agent"), OptionSpec::text("--resume"), OptionSpec::flag("--affected"), OptionSpec::flag("--journeys"), OptionSpec::flag("--lf"), OptionSpec::flag("--cache-clear"), OptionSpec::flag("--fresh"), OptionSpec::flag("--json"), OptionSpec::flag("--verbose"), OptionSpec::flag("--details"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::integer("--batch-timeout", 1, 1440), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::integer("--max-total-calls", 1, 999999), OptionSpec::flag("--no-restart-replacement"), OptionSpec::flag("--live-local"), OptionSpec::text("--command-manifest"), OptionSpec::flag("--allow-live-writes"), OptionSpec::flag("--read"), OptionSpec::text("--retry"), OptionSpec::text("--retry-unresolved"), OptionSpec::uuid_or_batch("--reconcile"), OptionSpec::flag("--reconcile-stale"), OptionSpec::flag("--explain-bindings"), OptionSpec::flag("--files"), OptionSpec::text("--app-map"), OptionSpec::hidden_flag("--bind-criteria"), OptionSpec::text("--screen"), OptionSpec::text("--drawing"), OptionSpec::flag("--look"), OptionSpec::hidden_uuid("--request")],
+        forms: &[HelpForm { form: "pdd test [PATH|STORY...] [--lf] [--cache-clear] [--fresh] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N]", description: "Check stories or individual scenario JSON files (tests/<file>.json) on the PDD interpreter with your gh login: automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears the cache and sends the selected Stories again (the interpreter may reuse saved answers), --fresh bypasses local cache reuse and server-side saved answers (fresh: true; also accepted with --affected and --journeys); sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait and --batch-timeout MIN caps the whole batch wait) with a progress line every 30 s, then prints one table with report links. Defaults to 12 calls per step, at least 18 and at most 1000; --max-calls accepts 1 to 1000." }, HelpForm { form: "pdd test --target code [PATH|STORY...] [--verbose] [--json]", description: "Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls." }, HelpForm { form: "pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]", description: "Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh." }, HelpForm { form: "pdd test --blind-build [STORY...] [--builds 1|2] [--agent NAME] [--timeout MIN] [--json]", description: "Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input." }, HelpForm { form: "pdd test --blind-build --resume ID [--timeout MIN] [--json]", description: "Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again." }, HelpForm { form: "pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test --affected --files [--app-map PATH] [--json]", description: "Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls." }, HelpForm { form: "pdd test --journeys [JOURNEY] [--max-calls N]", description: "Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test [PATH|STORY...] --live-local --command-manifest PATH [--allow-live-writes] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check Stories against allow-listed local commands defined in PATH on your machine (read-only by default; --allow-live-writes enables manifest write commands with a fresh terminal yes confirmation per write). Keep the manifest excluded from uploaded Git source." }, HelpForm { form: "pdd test [PATH|STORY...] [--max-total-calls N] [--no-restart-replacement] [--max-calls N] [--timeout MIN] [--json]", description: "Cap logical interpreter calls across all selected Stories and any permitted service-restarted replacement (--max-total-calls 1..999999), or decline automatic service-restarted replacement (--no-restart-replacement; saved across --read and --retry). Also accepted with --affected, --journeys and --batch-timeout MIN." }, HelpForm { form: "pdd test --read [BATCH|CALL_ID] [--json] [--details] [--timeout MIN]", description: "Read saved results (--details includes step and check detail, outputs, errors, calls and draft interfaces; also accepts --batch-timeout MIN); a normal Check held for lint may continue its original checks. Other reads send no work." }, HelpForm { form: "pdd test --retry BATCH [--json] [--details] [--timeout MIN]", description: "Retry only confirmed unstarted checks from a saved batch, with the same source and call caps (also accepts --batch-timeout MIN); preserve completed and uncertain runs." }, HelpForm { form: "pdd test --retry-unresolved BATCH [--json] [--details] [--timeout MIN] [--batch-timeout MIN] [--max-calls N] [--max-total-calls N] [--fresh]", description: "Reconcile expired reservations for a saved batch, skip already-passed scenarios, and re-run all non-passed scenarios (partial, unknown, not_run, and failed) in a new check batch." }, HelpForm { form: "pdd test --reconcile REQUEST_ID|BATCH [--json]", description: "Read-only reconciliation of a historical CHECK request UUID against the PDD interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks." }, HelpForm { form: "pdd test --reconcile-stale [--json]", description: "Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks." }, HelpForm { form: "pdd test --explain-bindings [STORY...] [--json]", description: "Explain local resource edges, fixture selection and repairs before any paid call." }, HelpForm { form: "pdd test --files [PATH|STORY...] [--app-map PATH] [--json]", description: "List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network. --app-map selects the Prompt Interpreter's app map." }, HelpForm { form: "pdd test --screen URL --drawing PATH [--look] [--json]", description: "Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance); no AI or interpreter calls." }],
+        hidden_forms: &[HelpForm { form: "pdd test --bind-criteria [STORY...] [--json]", description: "Bind matching Story acceptance criteria in selected test files to current content-hash IDs on disk; 0 AI/network calls." }],
     },
     RouteSpec {
         id: "lint",
-        prefix: &[NAME_LINT],
+        prefix: &["lint"],
         local: "lint",
         quiet: &[],
         removed: &["check", "--lint"],
         implies: &["--lint"],
         passthrough: false,
         topics: &[],
-        operands: &[OperandSpec { name: "story", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[OptionSpec::flag("--ai"), OptionSpec::value("--provider", CHOICES_3), OptionSpec::hidden_text("--model"), OptionSpec::hidden_flag("--ai-emit-pack"), OptionSpec::hidden_text("--ai-emit-verify"), OptionSpec::hidden_text("--ai-apply"), OptionSpec::flag("--json"), OptionSpec::flag("--local"), OptionSpec::flag("--remote"), OptionSpec::optional_text("--diff"), OptionSpec::text("--base"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::flag("--codex"), OptionSpec::text("--issue"), OptionSpec::flag("--emit-v1"), OptionSpec::flag("--write"), OptionSpec::flag("--bind-criteria")],
-        forms: &[HelpForm { form: "pdd lint [STORY...] [--diff [BASE]] [--json]", description: "Run fast offline structural, SVG layout, and optional diff checks (0 AI, 0 network)." }, HelpForm { form: "pdd lint --ai [STORY...] [--diff [BASE]] [--provider codex|claude|gemini] [--json] [--timeout MIN]", description: "Run advisory read-only AI prompt and Story lint with adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier (exit 0 on AI warnings)." }, HelpForm { form: "pdd lint --local [STORY...] [--json]", description: "Run offline local structural, compact scenario JSON, criterion-binding, and native-evidence checks (0 AI, 0 network)." }, HelpForm { form: "pdd lint --remote [STORY...] [--json] [--timeout MIN] [--max-calls N]", description: "Run hosted PDD interpreter cross-prompt lint (0 AI calls) on selected Stories and dependencies; --max-calls (1..1000) previews call budgets." }, HelpForm { form: "pdd lint --codex [STORY...] [--issue N|FILE] [--json] [--timeout MIN]", description: "Run local deterministic lint plus read-only Codex readability, Story-vs-Prompt alignment, and optional issue-coverage checks." }, HelpForm { form: "pdd lint --emit-v1 [STORY...] [--write] [--json]", description: "Expand compact scenario JSON files to full scenario JSON offline (--write updates each selected test file on disk)." }, HelpForm { form: "pdd lint --bind-criteria [STORY...] [--json]", description: "Bind matching Story acceptance criteria in selected test files to current content-hash IDs on disk; 0 AI/network calls." }],
+        operands: &[OperandSpec { name: "target", ty: OperandType::Text, optional: true, repeat: true }],
+        options: &[OptionSpec::flag("--ai"), OptionSpec::text_with_choices("--provider", CHOICES_3), OptionSpec::hidden_text("--agent"), OptionSpec::hidden_text("--model"), OptionSpec::hidden_flag("--ai-emit-pack"), OptionSpec::hidden_text("--ai-emit-verify"), OptionSpec::hidden_text("--ai-apply"), OptionSpec::flag("--json"), OptionSpec::hidden_flag("--local"), OptionSpec::hidden_flag("--remote"), OptionSpec::hidden_flag("--verbose"), OptionSpec::optional_text("--diff"), OptionSpec::hidden_text("--base"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::hidden_integer("--max-calls", 1, 1000)],
+        forms: &[HelpForm { form: "pdd lint [TARGET...] [--diff [BASE]] [--json]", description: "Run offline structural, SVG, scenario, and diff checks (0 AI, 0 network, read-only). Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref." }, HelpForm { form: "pdd lint --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN]", description: "Recommended read-only AI prompt and Story review after offline checks: runs adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier. --provider accepts auto (default), codex, claude, gemini, pdd-codex, pdd-claude, or an entry in ~/.config/pdd/agents.json (alias: --agent). Advisory: exits 0 on AI warnings or when no AI provider is available, 1 only on offline errors, 2 on invalid arguments." }],
+        hidden_forms: &[HelpForm { form: "pdd lint --remote [TARGET...] [--json] [--timeout MIN] [--max-calls N]", description: "Run hosted PDD interpreter cross-prompt lint (0 AI calls) on selected Stories and dependencies; incompatible with --diff." }],
     },
     RouteSpec {
         id: "vector.export",
@@ -91,6 +103,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "input", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[OptionSpec::text("--out"), OptionSpec::text("--story"), OptionSpec::text("--entry"), OptionSpec::text("--op"), OptionSpec::text("--criterion"), OptionSpec::integer("--max-steps", 1, 1000), OptionSpec::flag("--split"), OptionSpec::flag("--write"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]", description: "Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files)." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "prove",
@@ -102,8 +115,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::text("--base"), OptionSpec::flag("--focused"), OptionSpec::text("--test"), OptionSpec::text("--expect"), OptionSpec::text("--overlay"), OptionSpec::text("--setup"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd prove [--base REF] [--focused] [--timeout MIN] [--json]", description: "Run offline lint, diff checks, matched verify.paths recipes, formal checks, and repository tests against REF with progress-aware streaming watch (--focused skips repo-wide verify.test when verify.paths covers every changed surface; pass --timeout MIN for a hard per-step limit). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved." }, HelpForm { form: "pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]", description: "Run isolated base-vs-head bug-contrast proof in temporary worktrees: proves CMD fails on base with TEXT and passes on head (progress-aware watch by default or --timeout MIN; --overlay adds extra files alongside changed tests). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved." }],
+        options: &[OptionSpec::text("--base"), OptionSpec::flag("--focused"), OptionSpec::flag("--verbose"), OptionSpec::text("--test"), OptionSpec::text("--expect"), OptionSpec::text("--overlay"), OptionSpec::text("--setup"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd prove [--base REF] [--focused] [--timeout MIN] [--verbose] [--json]", description: "Run offline lint, diff checks, matched verify.paths recipes, formal checks, and repository tests against REF with progress-aware streaming watch (--focused skips repo-wide verify.test when verify.paths covers every changed surface; pass --timeout MIN for a hard per-step limit; pass --verbose for formal and proof-tier details). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved." }, HelpForm { form: "pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]", description: "Run isolated base-vs-head bug-contrast proof in temporary worktrees: proves CMD fails on base with TEXT and passes on head (progress-aware watch by default or --timeout MIN; --overlay adds extra files alongside changed tests). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "try",
@@ -115,21 +129,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "target", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[OptionSpec::flag("--product"), OptionSpec::text("--parts"), OptionSpec::text("--journey"), OptionSpec::text("--agent"), OptionSpec::value("--tab", CHOICES_4), OptionSpec::flag("--new"), OptionSpec::flag("--fresh"), OptionSpec::flag("--live-local"), OptionSpec::text("--command-manifest"), OptionSpec::flag("--allow-live-writes"), OptionSpec::flag("--page"), OptionSpec::flag("--cli"), OptionSpec::flag("--shell"), OptionSpec::flag("--save-last"), OptionSpec::optional_integer("--serve", 1, 65535, 8080), OptionSpec::text("--allow-origins"), OptionSpec::flag("--trust-proxy"), OptionSpec::text("--serve-token"), OptionSpec::text("--serve-header"), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::flag("--no-open"), OptionSpec::flag("--stop"), OptionSpec::text("--app-map"), OptionSpec::flag("--no-wait"), OptionSpec::text("--data"), OptionSpec::flag("--show-data"), OptionSpec::flag("--quiet"), OptionSpec::flag("-q")],
+        options: &[OptionSpec::flag("--product"), OptionSpec::text("--parts"), OptionSpec::text("--journey"), OptionSpec::text("--agent"), OptionSpec::value("--tab", CHOICES_4), OptionSpec::flag("--new"), OptionSpec::flag("--fresh"), OptionSpec::flag("--live-local"), OptionSpec::text("--command-manifest"), OptionSpec::flag("--allow-live-writes"), OptionSpec::flag("--page"), OptionSpec::flag("--cli"), OptionSpec::flag("--shell"), OptionSpec::flag("--save-last"), OptionSpec::optional_integer("--serve", 1, 65535, 8080), OptionSpec::text("--allow-origins"), OptionSpec::flag("--trust-proxy"), OptionSpec::text("--serve-token"), OptionSpec::text("--serve-header"), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::flag("--no-open"), OptionSpec::flag("--stop"), OptionSpec::text("--app-map"), OptionSpec::flag("--no-wait"), OptionSpec::text("--data"), OptionSpec::flag("--show-data"), OptionSpec::flag("--verbose"), OptionSpec::flag("--quiet"), OptionSpec::flag("-q")],
         forms: &[HelpForm { form: "pdd [OPTIONS] <PROMPT.md|app-map.json> [ARGS...]", description: "Run a prompt program directly on the PDD interpreter (Python-style: options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop." }, HelpForm { form: "pdd <PROMPT.md|STORY|.> [--max-calls N] [--tab call|screen|terminal|world] [--app-map PATH] [--new] [--fresh] [--no-open] [--no-wait] [--agent NAME]", description: "Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens (including single-file plain-prose UI prompts without app-map.json or Runtime interface) open the Prompt Interpreter Screen page, and typed operations open its Form tab. Make a session on the PDD interpreter with your gh login; it ends in 24 hours. A new session defaults to 400 calls; --max-calls accepts 1 to 1000. --fresh requests fresh uncached interpreter execution (fresh: true; also accepted with --page, --cli and --serve). With terminal stdout or explicit --agent, it stays running to connect your own agent; otherwise it reads saved cases once and returns. --agent selects a configured name or a default Codex, Claude or Gemini; --no-wait skips the bridge. In a terminal it adds each saved test case to the Story's test file." }, HelpForm { form: "pdd <STORY|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call|screen|terminal|world] [--no-open]", description: "Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation)." }, HelpForm { form: "pdd <PROMPT.md|STORY|.> --page [--new] [--fresh]", description: "Open the Prompt Interpreter browser page explicitly." }, HelpForm { form: "pdd <PROMPT.md|STORY|.> --cli [--shell] [--max-calls N] [--new] [--fresh]", description: "Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell." }, HelpForm { form: "pdd <PROMPT.md|STORY|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]", description: "Serve real HTTP requests through your Prompt Interpreter session on 127.0.0.1 (default port 8080). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token." }, HelpForm { form: "pdd --product [--parts PARTS] [--journey JOURNEY] [--max-calls N] [--no-open] [--no-wait]", description: "Compose declared product maps, data and planned operations into one Prompt Interpreter session." }, HelpForm { form: "pdd --save-last [STORY]", description: "Save the last terminal command and its output in the original Story test file." }, HelpForm { form: "pdd --stop [STORY|PROMPT.md]", description: "Stop the open Prompt Interpreter link of a Story, prompt, or exact Try ID." }],
-    },
-    RouteSpec {
-        id: "files",
-        prefix: &["files"],
-        local: "project-files",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd files [--json]", description: "List prompts, Stories, tests and refusal reasons; no network calls." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "owner",
@@ -142,46 +144,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "path", ty: OperandType::Text, optional: false, repeat: true }],
         options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd owner PATH... [--json]", description: "Show which prompt owns each file, from pdd-bindings.json and top-of-file Prompt / Generated from headers; reads local files only." }],
-    },
-    RouteSpec {
-        id: "update",
-        prefix: &["update"],
-        local: "update-sync",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[OperandSpec { name: "file", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[OptionSpec::text("--from"), OptionSpec::flag("--branch"), OptionSpec::flag("--all"), OptionSpec::flag("--check"), OptionSpec::hidden_flag("--write"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd update [FILE...] [--from RANGE] [--branch] [--all] [--check] [--json]", description: "Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). Use --branch to diff from merge-base(defaultBranch, HEAD), --all for all mapped files, and --check to fail on drift." }],
-    },
-    RouteSpec {
-        id: "contracts",
-        prefix: &["contracts"],
-        local: "contracts",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[],
-        forms: &[HelpForm { form: "pdd contracts", description: "List shared records, their users and Stories stale since their last check; local working files only." }],
-    },
-    RouteSpec {
-        id: "contracts.sync",
-        prefix: &["contracts", "sync"],
-        local: "contracts-sync",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::flag("--write")],
-        forms: &[HelpForm { form: "pdd contracts sync [--write]", description: "Show proposed changes for moving schema copies to references; apply only with --write. No interpreter calls." }],
+        forms: &[HelpForm { form: "pdd owner <file...> [--json]", description: "Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "jobs",
@@ -195,6 +159,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[],
         forms: &[HelpForm { form: "pdd jobs", description: "List active and waiting interpreter jobs on this machine without contacting the interpreter." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "mcp",
@@ -208,6 +173,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[],
         forms: &[HelpForm { form: "pdd mcp", description: "Serve the current repository’s Try tools over stdio MCP." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "upgrade",
@@ -219,8 +185,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--main"), OptionSpec::hidden_flag("--check")],
+        options: &[OptionSpec::flag("--main")],
         forms: &[HelpForm { form: "pdd upgrade [--main]", description: "Upgrade a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "doctor",
@@ -234,6 +201,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd doctor [--json]", description: "Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts",
@@ -247,6 +215,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts [--json]", description: "List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.list",
@@ -260,6 +229,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts list [--json]", description: "List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.status",
@@ -273,6 +243,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts status [--json]", description: "Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.add",
@@ -286,6 +257,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
         forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder, upload the encrypted bundle to PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally enroll in a loop, replace an existing label, or share immediately." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.import",
@@ -299,6 +271,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
         forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a local or external Codex auth.json or Claude token into PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally replace an existing label or share immediately." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.use",
@@ -312,6 +285,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.next",
@@ -325,6 +299,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts next [--provider codex|claude]", description: "Skip the active login and switch to the next ready account sorted by soonest weekly reset." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.reset",
@@ -338,6 +313,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--credit-id"), OptionSpec::flag("--dry-run"), OptionSpec::flag("--yes"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--dry-run] [--yes] [--json]", description: "Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats)." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.codex",
@@ -351,6 +327,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "arg", ty: OperandType::Text, optional: true, repeat: true }],
         options: &[],
         forms: &[HelpForm { form: "pdd accounts codex [ARGS...]", description: "Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.sync",
@@ -364,6 +341,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::flag("--quiet"), OptionSpec::hidden_flag("--print-codex-home"), OptionSpec::integer("--timeout-ms", 50, 60000)],
         forms: &[HelpForm { form: "pdd accounts sync [--provider codex|claude] [--quiet] [--timeout-ms MS]", description: "Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.auto",
@@ -377,6 +355,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "mode", ty: OperandType::Choice(CHOICES_6), optional: false, repeat: false }],
         options: &[],
         forms: &[HelpForm { form: "pdd accounts auto on|off|status", description: "Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default)." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.pause",
@@ -390,6 +369,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts pause LABEL [--provider codex|claude]", description: "Pause automatic leasing for LABEL." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.unpause",
@@ -403,6 +383,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts unpause LABEL [--provider codex|claude]", description: "Resume automatic leasing for LABEL." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.share",
@@ -416,6 +397,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--with")],
         forms: &[HelpForm { form: "pdd accounts share LABEL [--provider codex|claude] --with USER|ORG/TEAM[,...]", description: "Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials." }, HelpForm { form: "pdd accounts share --all [--provider codex|claude] --with USER|ORG/TEAM[,...]", description: "Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.accept",
@@ -429,6 +411,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "invite", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[],
         forms: &[HelpForm { form: "pdd accounts accept INVITE", description: "Accept a pending Cloud account share invite." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.unshare",
@@ -442,6 +425,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--user"), OptionSpec::text("--with")],
         forms: &[HelpForm { form: "pdd accounts unshare LABEL [--provider codex|claude] --user USER", description: "Revoke shared access to LABEL for USER." }, HelpForm { form: "pdd accounts unshare [LABEL] [--all] [--provider codex|claude] [--user USER] [--with USER|ORG/TEAM[,...]]", description: "Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.leave",
@@ -455,6 +439,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts leave LABEL [--provider codex|claude]", description: "Leave a shared Cloud account." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.remove",
@@ -468,6 +453,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
         forms: &[HelpForm { form: "pdd accounts remove LABEL [--provider codex|claude]", description: "Delete LABEL from PDD Cloud and revoke active leases." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "accounts.log",
@@ -481,6 +467,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts log LABEL [--provider codex|claude] [--json]", description: "Show the lease and sharing audit log for LABEL." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "product.status",
@@ -494,6 +481,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json"), OptionSpec::value("--through", CHOICES_7)],
         forms: &[HelpForm { form: "pdd product status [--json] [--through prompt-pr|code]", description: "Count Stories by part and slice from the product plan; --through prompt-pr|code selects the completion target; no interpreter calls." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "product.next",
@@ -507,6 +495,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--through", CHOICES_7)],
         forms: &[HelpForm { form: "pdd product next [--through prompt-pr|code]", description: "Show ready planned runs and their start commands; --through prompt-pr|code selects the completion target; no interpreter calls." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "product.start",
@@ -520,32 +509,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "run", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::flag("--no-run"), OptionSpec::text_with_choices("--agent", CHOICES_8), OptionSpec::value("--through", CHOICES_7), OptionSpec::text("--base")],
         forms: &[HelpForm { form: "pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]", description: "Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls." }],
-    },
-    RouteSpec {
-        id: "product.contracts",
-        prefix: &["product", "contracts"],
-        local: "contracts",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[],
-        forms: &[HelpForm { form: "pdd product contracts", description: "List shared product records, their users and Stories stale since their last check (alias: pdd contracts); local working files only." }],
-    },
-    RouteSpec {
-        id: "graph",
-        prefix: &["graph"],
-        local: "issue-dependency-graph",
-        quiet: &[],
-        removed: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::flag("--open"), OptionSpec::text("--issue"), OptionSpec::text("--repo")],
-        forms: &[HelpForm { form: "pdd graph", description: "Read native dependencies and saved reviews without AI." }, HelpForm { form: "pdd graph --open", description: "Open the local viewer." }, HelpForm { form: "pdd graph --issue N", description: "Select a root issue." }, HelpForm { form: "pdd graph --open --issue N --repo OWNER/REPO", description: "Open a selected issue in an explicit repository, including outside a checkout." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.start",
@@ -559,6 +523,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--mode", CHOICES_9), OptionSpec::text("--provider"), OptionSpec::flag("--once"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot start [--mode observe|auto] [--provider NAME] [--once] [--json]", description: "Start Autopilot for this repository using trusted WORKFLOW.md configuration; pass --once to run a single tick immediately." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.stop",
@@ -572,6 +537,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--clear-breaker"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot stop [--clear-breaker] [--json]", description: "Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.status",
@@ -585,6 +551,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot status [--json]", description: "Show Autopilot effective mode, runner state, circuit breaker status, and recent ledger entries for this repository." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.tick",
@@ -598,6 +565,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::text("--issue"), OptionSpec::value("--mode", CHOICES_9), OptionSpec::text("--provider"), OptionSpec::flag("--dry-run"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--dry-run] [--json]", description: "Run one bounded Autopilot tick using trusted base playbooks and WORKFLOW.md; defaults to observe mode without merging." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.cluster",
@@ -611,6 +579,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::flag("--apply"), OptionSpec::text("--provider"), OptionSpec::integer("--limit", 1, 200), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]", description: "Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links)." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.investigate",
@@ -624,6 +593,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::text("--provider"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot investigate [--provider NAME] [--json]", description: "Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "autopilot.eject",
@@ -637,6 +607,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "playbook", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::flag("--force"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd autopilot eject PLAYBOOK [--force] [--json]", description: "Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "metrics",
@@ -650,6 +621,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::repeatable_text("--repo"), OptionSpec::text("--tz"), OptionSpec::text("--day-start"), OptionSpec::text("--window"), OptionSpec::text("--since"), OptionSpec::text("--until"), OptionSpec::flag("--json"), OptionSpec::flag("--markdown"), OptionSpec::flag("--offline")],
         forms: &[HelpForm { form: "pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR|today|yesterday] [--since ISO] [--until ISO] [--markdown|--json] [--offline]", description: "Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "completion",
@@ -663,6 +635,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "shell", ty: OperandType::Choice(CHOICES_10), optional: false, repeat: false }],
         options: &[],
         forms: &[HelpForm { form: "pdd completion bash|zsh", description: "Print local shell completion." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "help",
@@ -675,7 +648,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &["prompting"],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd", description: "Show local commands." }, HelpForm { form: "pdd --help", description: "Show local commands." }, HelpForm { form: "pdd -h", description: "Show local commands." }, HelpForm { form: "pdd help", description: "Show local commands." }, HelpForm { form: "pdd help prompting", description: "Show how to write prompts, Stories and tests, and where the guide is." }],
+        forms: &[HelpForm { form: "pdd", description: "Show local commands." }, HelpForm { form: "pdd --help", description: "Show local commands." }, HelpForm { form: "pdd -h", description: "Show local commands." }, HelpForm { form: "pdd help", description: "Show local commands." }, HelpForm { form: "pdd help prompting", description: "Show how to write prompts, Stories and tests, and where the guide is." }, HelpForm { form: "pdd help all", description: "Show all commands, including advanced tools and compatibility options." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "version",
@@ -688,7 +662,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd --version", description: "Show this package version." }, HelpForm { form: "pdd -V", description: "Show this package version." }],
+        forms: &[HelpForm { form: "pdd --version", description: "Show CLI version." }],
+        hidden_forms: &[],
     },
     RouteSpec {
         id: "version.detailed",
@@ -700,7 +675,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[],
-        forms: &[HelpForm { form: "pdd -VV", description: "Show this package version and the interpreter build and supported formats; unknown when unavailable. Uses existing gh sign-in, with no AI call." }],
+        options: &[OptionSpec::flag("--verbose"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd -VV [--verbose] [--json]", description: "Show CLI version, interpreter build SHA (8 chars by default, full 40 chars with --verbose or --json), and supported formats; unknown when unavailable. Uses existing gh sign-in, with no AI call." }],
+        hidden_forms: &[],
     },
 ];

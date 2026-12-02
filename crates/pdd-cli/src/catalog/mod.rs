@@ -1,6 +1,13 @@
 //! Public CLI command catalog, help text, retired command guidance, and help renderer.
 
+mod help_data;
 mod routes;
+
+pub use help_data::{
+    focused_command_help, HELP_ADVANCED_GROUP, HELP_CLOSING_LINES, HELP_FOCUSED_LINES, HELP_GROUPS,
+    HELP_HEADING, HELP_LEARN_LINES, HELP_PROMPTING_LINES, HELP_QUICK_START, HELP_USAGE_LINE,
+    REMOVED_COMMANDS,
+};
 
 pub const NAME_TEST: &str = "test";
 pub const NAME_LINT: &str = "lint";
@@ -129,6 +136,15 @@ impl OptionSpec {
         }
     }
 
+    pub const fn hidden_integer(name: &'static str, min: i64, max: i64) -> Self {
+        Self {
+            name,
+            kind: OptionKind::Integer { min, max },
+            hidden: true,
+            completion_choices: None,
+        }
+    }
+
     pub const fn optional_integer(name: &'static str, min: i64, max: i64, default: i64) -> Self {
         Self {
             name,
@@ -191,6 +207,7 @@ pub struct RouteSpec {
     pub operands: &'static [OperandSpec],
     pub options: &'static [OptionSpec],
     pub forms: &'static [HelpForm],
+    pub hidden_forms: &'static [HelpForm],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,150 +216,13 @@ pub struct RemovedCommand {
     pub message: &'static str,
 }
 
-pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
-    RemovedCommand {
-        words: &["simulate"],
-        message: "pdd simulate was removed. Run pdd <PROMPT.md|STORY> instead.",
-    },
-    RemovedCommand {
-        words: &["sim"],
-        message: "pdd sim was removed. Run pdd <PROMPT.md|STORY> instead.",
-    },
-    RemovedCommand {
-        words: &["try"],
-        message: "pdd try was removed. Run pdd <PROMPT.md|STORY> instead.",
-    },
-    RemovedCommand {
-        words: &["workflow"],
-        message: "pdd workflow was removed. Use /pdd (or $pdd) in your coding agent, pdd prove for base-vs-head proof, or pdd autopilot for headless issue runs.",
-    },
-    RemovedCommand {
-        words: &["approve"],
-        message: "pdd approve was removed. Review and approve prompt changes directly in chat or GitHub PR review.",
-    },
-];
-
-pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding agent.";
-pub const HELP_USAGE_LINE: &str =
-    "Usage: pdd <PROMPT.md|STORY|.> [args...]  |  pdd <command> [options]";
-
-pub const HELP_QUICK_START: &[&str] = &[
-    "  1. pdd setup                   Install /pdd skill & MCP tools (once).",
-    "  2. pdd init                    Add the 4-line PDD block to this repo.",
-    "  3. /pdd <task>                 Ask Claude Code (/pdd) or Codex ($pdd).",
-    "  4. pdd prove                   Verify lint, tests, and real user paths.",
-];
-
 pub struct HelpGroup {
     pub title: &'static str,
     pub lines: &'static [&'static str],
 }
 
-pub const HELP_GROUPS: &[HelpGroup] = &[
-    HelpGroup {
-        title: "Core PDD workflow",
-        lines: &[
-            "  pdd <PROMPT.md|STORY|.>        Run prompts on the Prompt Interpreter.",
-            "  pdd status [--changed]         Offline prompts, Stories & Feature Map.",
-            "  pdd lint [STORY] [--diff]      Offline structural, SVG & diff lint.",
-            "  pdd lint --ai [STORY] [--diff] Advisory read-only AI prompt lint.",
-            "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-            "  pdd prove [--base REF]         Run lint, tests & Feature Map recipes.",
-            "  pdd test [STORY...]            Run Story tests on the PDD interpreter.",
-            "  pdd update [FILE...]           Check changed code vs owning prompts.",
-            "  pdd files [--json]             List prompts, Stories, tests & refusals.",
-            "  pdd owner PATH...              Show which prompt owns each file.",
-            "  pdd contracts [sync]           List or sync shared record schemas.",
-            "  pdd jobs                       List active local interpreter jobs.",
-            "  pdd mcp                        Serve repository Prompt Interpreter MCP.",
-            "  pdd upgrade [--main]           Update global pdd & installed /pdd skill.",
-            "  pdd doctor [--json]            Check CLI, PATH, skills, MCP & gh health.",
-        ],
-    },
-    HelpGroup {
-        title: "Product & graph (pdd product --help)",
-        lines: &[
-            "  pdd product status|next        Inspect multi-part plan & ready waves.",
-            "  pdd product start RUN          Prepare scoped run issue & /pdd handoff.",
-            "  pdd product contracts          List shared records and stale Stories.",
-            "  pdd graph [--open]             Inspect or open issue dependency graph.",
-        ],
-    },
-    HelpGroup {
-        title: "Autopilot (pdd autopilot --help)",
-        lines: &[
-            "  pdd autopilot start|stop       Start or stop Autopilot for this repo.",
-            "  pdd autopilot status           Show mode, runner, breaker & ledger.",
-            "  pdd autopilot tick [--issue N] Run one bounded issue or PR tick.",
-            "  pdd autopilot cluster          Plan backlog bundles & blocked-by links.",
-            "  pdd autopilot investigate      Audit post-merge health & circuit breaker.",
-            "  pdd autopilot eject PLAYBOOK   Copy a bundled playbook into this repo.",
-            "  pdd metrics [--window DUR]     Measure Autopilot PR quality & merge rate.",
-        ],
-    },
-    HelpGroup {
-        title: "Cloud accounts (pdd accounts --help)",
-        lines: &[
-            "  pdd accounts [list|status]     Show enrolled/shared Codex & Claude.",
-            "  pdd accounts add|import        Add or import a Codex or Claude login.",
-            "  pdd accounts use|next|sync     Switch or refresh active managed login.",
-            "  pdd accounts share|auto        Share logins or toggle auto-switch.",
-        ],
-    },
-    HelpGroup {
-        title: "Shell & help",
-        lines: &[
-            "  pdd completion bash|zsh        Print shell tab-completion script.",
-            "  pdd help prompting             Show the 6-step PDD authoring guide.",
-            "  pdd --version, pdd -V, pdd -VV Show CLI version & interpreter build.",
-        ],
-    },
-];
-
-pub const HELP_FOCUSED_LINES: &[&str] = &[
-    "Run pdd <command> --help for full options (for example, pdd test --help,",
-    "pdd prove --help, pdd . --help, or pdd autopilot --help).",
-];
-
-pub const HELP_CLOSING_LINES: &[&str] = &[
-    "Open Codex ($pdd) or Claude Code (/pdd) to plan products, build features,",
-    "fix bugs, or make small changes. pdd has no merge command; Autopilot auto",
-    "mode merges only after CI, review, tests, and evidence checks pass.",
-];
-
-pub const HELP_LEARN_LINES: &[&str] = &[
-    "Learn PDD: run pdd help prompting, or read the skill and prompting guide.",
-    "Skill: PACKAGE_ROOT/skills/pdd/SKILL.md",
-    "Prompting guide: PACKAGE_ROOT/skills/pdd/references/prompting.md",
-];
-
-pub const HELP_PROMPTING_LINES: &[&str] = &[
-    "In PDD, prompts are the source. Code follows the prompts.",
-    "1. Orient: run pdd status [--changed] for prompts, Stories, and Feature Map.",
-    "2. Prompt: prompts/NAME.prompt.md — plain English rules + ## Dependencies.",
-    "3. Story & Test: user_stories/STORY.md (## Acceptance criteria) +",
-    "   tests/STORY.json (or tests/runtime/ when native tests live in tests/).",
-    "4. Check: run pdd lint first (offline, 0 AI), then pdd test STORY.",
-    "5. Review: review each changed prompt in chat or GitHub PR review.",
-    "6. Build & Prove: code from approved prompts, then run pdd prove.",
-];
-
 pub fn public_command_routes() -> &'static [RouteSpec] {
     routes::PUBLIC_ROUTES
-}
-
-fn doc_learn_lines(docs: Option<(&str, &str)>) -> Vec<String> {
-    match docs {
-        Some((skill, guide)) => vec![
-            HELP_LEARN_LINES[0].to_string(),
-            format!("Skill: {skill}"),
-            format!("Prompting guide: {guide}"),
-        ],
-        None => vec![
-            "Learn PDD: run pdd help prompting, or run `pdd setup` to install the /pdd skill and prompting guide."
-                .to_string(),
-        ],
-    }
 }
 
 fn package_doc_paths(package_root: &str) -> Option<(String, String)> {
@@ -507,24 +387,47 @@ fn wrap_help_description(text: &str, width: usize, indent: &str) -> Vec<String> 
 }
 
 pub fn render_help(prefix: &[String], package_root: &str) -> String {
-    let paths = package_doc_paths(package_root);
-    let docs = paths.as_ref().map(|(s, g)| (s.as_str(), g.as_str()));
-    render_help_with_docs(prefix, docs)
+    render_help_with_options(prefix, package_root, false)
 }
 
-pub(crate) fn render_help_with_docs(prefix: &[String], docs: Option<(&str, &str)>) -> String {
+pub fn render_help_with_options(prefix: &[String], package_root: &str, show_all: bool) -> String {
+    let paths = package_doc_paths(package_root);
+    let docs = paths.as_ref().map(|(s, g)| (s.as_str(), g.as_str()));
+    render_help_with_docs_and_options(prefix, docs, show_all)
+}
+
+pub(crate) fn render_help_with_docs_and_options(
+    prefix: &[String],
+    _docs: Option<(&str, &str)>,
+    show_all: bool,
+) -> String {
+    let routes = public_command_routes();
     if !prefix.is_empty() {
-        let routes = public_command_routes();
+        let focused_key = prefix.join(" ");
+        if !show_all {
+            if let Some(template) = focused_command_help(&focused_key) {
+                return template.to_string();
+            }
+        }
         let rows: Vec<&HelpForm> = if prefix.len() == 1 && prefix[0] == "." {
             routes
                 .iter()
                 .find(|r| r.id == "try")
-                .map(|r| r.forms.iter().collect())
+                .map(|r| {
+                    let mut v: Vec<&HelpForm> = r.forms.iter().collect();
+                    if show_all {
+                        v.extend(r.hidden_forms.iter());
+                    }
+                    v
+                })
                 .unwrap_or_default()
         } else {
             routes
                 .iter()
-                .flat_map(|r| r.forms.iter())
+                .flat_map(|r| {
+                    let hidden_slice: &[HelpForm] = if show_all { r.hidden_forms } else { &[] };
+                    r.forms.iter().chain(hidden_slice.iter())
+                })
                 .filter(|f| {
                     let tokens: Vec<&str> = f
                         .form
@@ -550,6 +453,21 @@ pub(crate) fn render_help_with_docs(prefix: &[String], docs: Option<(&str, &str)
         return out.join("\n");
     }
 
+    let mut hidden_blocks = Vec::new();
+    if show_all {
+        let mut idx = 0usize;
+        for r in routes {
+            for f in r.hidden_forms {
+                if idx > 0 {
+                    hidden_blocks.push(String::new());
+                }
+                hidden_blocks.extend(wrap_help_form(f.form, 80));
+                hidden_blocks.extend(wrap_help_description(f.description, 76, "    "));
+                idx += 1;
+            }
+        }
+    }
+
     let mut out = vec![
         HELP_HEADING.to_string(),
         String::new(),
@@ -566,10 +484,21 @@ pub(crate) fn render_help_with_docs(prefix: &[String], docs: Option<(&str, &str)
         out.push(format!("{}:", group.title));
         out.extend(group.lines.iter().map(|s| (*s).to_string()));
     }
+    if show_all {
+        out.push(String::new());
+        out.push(format!("{}:", HELP_ADVANCED_GROUP.title));
+        out.extend(HELP_ADVANCED_GROUP.lines.iter().map(|s| (*s).to_string()));
+    }
+    if !hidden_blocks.is_empty() {
+        out.push(String::new());
+        out.push("Compatibility options (--all):".to_string());
+        out.extend(hidden_blocks);
+    }
     out.push(String::new());
     out.extend(HELP_FOCUSED_LINES.iter().map(|s| (*s).to_string()));
-    out.extend(doc_learn_lines(docs));
-    out.push(String::new());
-    out.extend(HELP_CLOSING_LINES.iter().map(|s| (*s).to_string()));
+    if !HELP_CLOSING_LINES.is_empty() {
+        out.push(String::new());
+        out.extend(HELP_CLOSING_LINES.iter().map(|s| (*s).to_string()));
+    }
     out.join("\n")
 }

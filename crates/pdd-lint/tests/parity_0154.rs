@@ -1,13 +1,5 @@
-use pdd_lint::rules::config::{
-    load_project_lint_config_from_value, merge_base_trusted_policy, BaseTrustedCommands,
-    BaseTrustedOverrides,
-};
-use pdd_lint::rules::scenario_hygiene::{
-    evaluate_scenario_hygiene, ScenarioHygieneConfig, DEFAULT_SCENARIO_MAX_STEPS,
-};
-use pdd_lint::rules::upstream_linters::{
-    detect_upstream_linters, format_upstream_linter_report, run_upstream_linters,
-};
+use pdd_lint::rules::config::load_project_lint_config_from_value;
+use pdd_lint::rules::scenario_hygiene::{evaluate_scenario_hygiene, ScenarioHygieneConfig};
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::vector_export::{
@@ -15,9 +7,7 @@ use pdd_lint::vector_export::{
     VectorExportRequest, FORMAL_VECTORS_SCHEMA,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -78,63 +68,7 @@ fn scenario_hygiene_warns_oversized_and_respects_config_and_base_trust() {
     }));
     assert!(wt_cfg.config_errors().is_empty());
     assert_eq!(wt_cfg.scenario_config().max_steps(), Some(50));
-    let merged = merge_base_trusted_policy(
-        &wt_cfg,
-        &BaseTrustedOverrides::default(),
-        &BaseTrustedCommands::default(),
-    );
-    assert_eq!(
-        merged.scenario_config.effective_max_steps(),
-        DEFAULT_SCENARIO_MAX_STEPS
-    );
-    assert!(merged
-        .untrusted_overrides
-        .contains(&"lint.scenario.max_steps".to_string()));
-    assert!(merged
-        .untrusted_overrides
-        .contains(&"lint.scenario.max_world_bytes".to_string()));
-}
-
-#[test]
-fn upstream_linters_detect_run_and_format() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
-    let bin_dir = root.join("mock_bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
-    fs::write(root.join("package.json"), r#"{"name":"demo"}"#).unwrap();
-
-    // Mock ruff binary that succeeds on --version and fails on `check .`
-    let ruff_bin = bin_dir.join("ruff");
-    fs::write(
-        &ruff_bin,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"ruff 0.9.0\"; exit 0; fi\necho \"E501 line too long\"\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&ruff_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut env = BTreeMap::new();
-    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
-
-    let specs = detect_upstream_linters(root, &env);
-    assert_eq!(specs.len(), 2);
-    assert_eq!(specs[0].tool(), "ruff");
-    assert_eq!(specs[1].tool(), "oxlint");
-    assert!(!specs[1].is_configured());
-
-    let run = run_upstream_linters(root, &env, 10_000);
-    assert!(!run.ok());
-    assert_eq!(run.results().len(), 2);
-    assert_eq!(run.results()[0].status(), "failed");
-    assert_eq!(run.results()[0].version(), Some("ruff 0.9.0"));
-    assert_eq!(run.results()[1].status(), "unconfigured");
-    assert_eq!(run.errors().len(), 1);
-    assert!(run.errors()[0].contains("[upstream-linter-failed:ruff]"));
-
-    let report = format_upstream_linter_report(run.results());
-    assert!(report.contains("Upstream linter [pyproject.toml]: ruff (ruff 0.9.0) — exit 1"));
-    assert!(report
-        .contains("Upstream linter [package.json]: oxlint — not run: no JS/TS linter configured"));
+    assert_eq!(wt_cfg.scenario_config().max_world_bytes(), Some(65536));
 }
 
 #[test]
@@ -372,15 +306,13 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
             cwd: root,
             words: &clean_words,
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
-        false,
         &mut clean_out,
         &mut clean_err,
     );
@@ -402,15 +334,13 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
             cwd: root,
             words: &broken_words,
             json: true,
-            diff: false,
+            diff: None,
             base_ref: None,
             run_commands: false,
             trust_working_tree: false,
             include_svg: true,
-            config: None,
-            workspace_policy: None,
+            include_upstream: false,
         },
-        false,
         &mut broken_out,
         &mut broken_err,
     );
@@ -422,7 +352,7 @@ fn scoped_local_lint_emits_single_clean_warning_for_compact_error_and_isolates_s
         s.contains("tests/broken-story.json")
             && s.contains("compact-scenario-compile")
             && s.contains("Fix:")
-            && s.contains("Rerun: pdd lint")
+            && s.contains("Rerun: `pdd lint`")
     }));
     let bogus_warnings: Vec<&str> = broken_json["warnings"]
         .as_array()
