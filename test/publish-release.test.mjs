@@ -890,16 +890,92 @@ test('#3594 checkRuntimeClientParity fails closed in live mode when pinned runti
     /Refusing live publish:.*1\.2\.0-alpha\.1, behind latest published 1\.2\.0/,
   );
 
+  // Same-major caret range (^1.1.0) is supported and verified against lockfile + latest npm version.
   writePinned('^1.1.0');
+  const caretMatched = checkRuntimeClientParity({
+    root: fixtureDir,
+    dryRun: false,
+    runCommand: () => ({ status: 0, stdout: '1.1.0\n', stderr: '' }),
+    log: () => {},
+  });
+  assert.equal(caretMatched.ok, true);
+  assert.equal(caretMatched.stale, false);
+  assert.equal(caretMatched.specKind, 'caret');
+  assert.equal(caretMatched.effectiveVersion, '1.1.0');
+
   assert.throws(
     () => checkRuntimeClientParity({
       root: fixtureDir,
       dryRun: false,
-      runCommand: () => ({ status: 0, stdout: '1.1.0\n', stderr: '' }),
+      runCommand: () => ({ status: 0, stdout: '1.2.0\n', stderr: '' }),
       log: () => {},
     }),
-    /Refusing live publish:.*non-exact version "\^1\.1\.0"/,
+    /Refusing live publish:.*spec "\^1\.1\.0" \(resolved 1\.1\.0\) is behind latest published 1\.2\.0/,
   );
+
+  // When package-lock.json resolves ^1.1.0 to 1.2.0, parity succeeds against 1.2.0 and refuses mismatch.
+  const lockPath = join(fixtureDir, 'package-lock.json');
+  writeFileSync(lockPath, `${JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { [RUNTIME_CLIENT_PKG]: '^1.1.0' } },
+      [`node_modules/${RUNTIME_CLIENT_PKG}`]: { version: '1.2.0' },
+    },
+  }, null, 2)}\n`);
+  const caretLocked = checkRuntimeClientParity({
+    root: fixtureDir,
+    dryRun: false,
+    runCommand: () => ({ status: 0, stdout: '1.2.0\n', stderr: '' }),
+    log: () => {},
+  });
+  assert.equal(caretLocked.ok, true);
+  assert.equal(caretLocked.stale, false);
+  assert.equal(caretLocked.lockedVersion, '1.2.0');
+  assert.equal(caretLocked.effectiveVersion, '1.2.0');
+
+  // Lockfile lagging behind npm latest (locked 1.2.0 vs latest 1.2.1) fails closed in live mode.
+  assert.throws(
+    () => checkRuntimeClientParity({
+      root: fixtureDir,
+      dryRun: false,
+      runCommand: () => ({ status: 0, stdout: '1.2.1\n', stderr: '' }),
+      log: () => {},
+    }),
+    /Refusing live publish:.*spec "\^1\.1\.0" \(resolved 1\.2\.0\) is behind latest published 1\.2\.1/,
+  );
+
+  // Lockfile out of sync with package.json fails closed in live mode.
+  writeFileSync(lockPath, `${JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { [RUNTIME_CLIENT_PKG]: '^1.1.0' } },
+      [`node_modules/${RUNTIME_CLIENT_PKG}`]: { version: '2.0.0' },
+    },
+  }, null, 2)}\n`);
+  assert.throws(
+    () => checkRuntimeClientParity({
+      root: fixtureDir,
+      dryRun: false,
+      runCommand: () => ({ status: 0, stdout: '2.0.0\n', stderr: '' }),
+      log: () => {},
+    }),
+    /Refusing live publish:.*package-lock\.json \(2\.0\.0\) does not satisfy package\.json spec "\^1\.1\.0"/,
+  );
+  rmSync(lockPath, { force: true });
+
+  // Unsafe/unbounded ranges (*, >=, ~, latest) still fail closed in live mode and warn in dry-run.
+  for (const unsafeRange of ['*', '>=1.1.0', '~1.1.0', 'latest', '^0.1.0']) {
+    writePinned(unsafeRange);
+    assert.throws(
+      () => checkRuntimeClientParity({
+        root: fixtureDir,
+        dryRun: false,
+        runCommand: () => ({ status: 0, stdout: '1.1.0\n', stderr: '' }),
+        log: () => {},
+      }),
+      /Refusing live publish:.*unsupported version range/,
+    );
+  }
   const dryRange = checkRuntimeClientParity({
     root: fixtureDir,
     dryRun: true,
