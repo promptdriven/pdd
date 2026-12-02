@@ -4,7 +4,6 @@
 import { lintRepoProject } from './core/lint/project-lint.mjs';
 export {
   lintRepoProject,
-  runConfiguredLintCommands,
 } from './core/lint/project-lint.mjs';
 export const lintRepoAntiPatterns = (opts = {}) => lintRepoProject(opts).warnings;
 export {
@@ -22,6 +21,7 @@ export {
 } from './core/lint/prompt-metadata.mjs';
 export {
   collectMarkdownIntegrityFindings,
+  collectConflictMarkerFindings,
   lintPromptStructure,
 } from './core/lint/prompt-rules.mjs';
 export {
@@ -34,6 +34,7 @@ export {
   collectScenarioHygieneFindings,
 } from './core/lint/scenario-hygiene.mjs';
 export {
+  runOfflineLintCore,
   runLocalLint,
 } from './core/lint/run-local-lint.mjs';
 export {
@@ -41,6 +42,7 @@ export {
 } from './core/lint/lint-scope.mjs';
 export {
   runDiffSpotlight,
+  resolveDiffBase,
   analyzeDiffEntries,
   findExecutableOnlyMarkers,
   findConflictMarkers,

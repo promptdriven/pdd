@@ -76,8 +76,6 @@ const NON_DISPATCH_FLAGS = [
   '--look',
   '--lint',
   '--local',
-  '--emit-v1',
-  '--write',
   '--bind-criteria',
   '--target',
 ];

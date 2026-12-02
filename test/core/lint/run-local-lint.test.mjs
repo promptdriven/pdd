@@ -51,7 +51,7 @@ test('runLocalLint runs 100% offline in <1s, writes 0 batch-state files, and emi
 
   assert.equal(exitCode, 0);
   assert.equal(stderr.text, '', 'clean repo must leave stderr completely empty');
-  assert.match(stdout.text, /^Lint OK: 1 prompt\(s\), 1 story\/scenario\(s\), 0 app-map\(s\), 0 drawing\(s\) validated offline \(0 errors, 0 warnings\)\n$/);
+  assert.equal(stdout.text, 'Lint OK: 1 prompt, 1 Story, 0 tests (0 errors, 0 warnings)\n');
   assert.deepEqual(readdirSync(stateDir), [], 'local lint must write 0 batch-state files');
   assert.ok(elapsedMs < 1000, `expected <1s offline run, took ${elapsedMs.toFixed(1)}ms`);
 
@@ -64,12 +64,12 @@ test('runLocalLint runs 100% offline in <1s, writes 0 batch-state files, and emi
   assert.equal(parsed.ok, true);
   assert.equal(parsed.exit_code, 0);
   assert.equal(parsed.local_only, true);
-  assert.deepEqual(parsed.counts, { prompts: 1, stories: 1, scenarios: 0, app_maps: 0, drawings: 0 });
+  assert.deepEqual(parsed.counts, { prompts: 1, stories: 1, tests: 0, drawings: 0, scenarios: 0 });
   assert.deepEqual(parsed.problems, []);
   assert.deepEqual(parsed.warnings, []);
 });
 
-test('runLocalLint supports --diff hard gates (conflict markers) and opt-in lint.commands delegation', t => {
+test('runLocalLint supports --diff hard gates (conflict markers), ignores removed lint.commands gracefully, and exits 2 on invalid explicit --diff ref', t => {
   const { repo } = initCleanRepo(t);
   mkdirSync(join(repo, 'test'), { recursive: true });
   writeFileSync(join(repo, 'test', 'price.test.mjs'), '<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> main\n');
@@ -83,24 +83,17 @@ test('runLocalLint supports --diff hard gates (conflict markers) and opt-in lint
   writeFileSync(join(repo, 'test', 'price.test.mjs'), "test('clean', () => {});\n");
   writeFileSync(
     join(repo, 'pdd.json'),
-    JSON.stringify({ lint: { commands: [`${JSON.stringify(process.execPath)} -e "console.error('custom linter failed'); process.exit(1)"`] } }, null, 2) + '\n',
+    JSON.stringify({ lint: { commands: [`${JSON.stringify(process.execPath)} -e "process.exit(1)"`] } }, null, 2) + '\n',
   );
   execFileSync('git', ['add', 'pdd.json'], { cwd: repo });
 
-  const untrustedOut = makeSink(), untrustedErr = makeSink();
-  const untrustedCode = runLocalLint({ cwd: repo, runCommands: true }, { stdout: untrustedOut, stderr: untrustedErr });
-  assert.equal(untrustedCode, 0, 'untrusted working-tree lint.commands must NOT execute by default');
-  assert.match(untrustedOut.text, /\[lint-commands-untrusted\]/);
+  const legacyOut = makeSink(), legacyErr = makeSink();
+  const legacyCode = runLocalLint({ cwd: repo }, { stdout: legacyOut, stderr: legacyErr });
+  assert.equal(legacyCode, 0, 'removed lint.commands must never execute or fail lint');
+  assert.match(legacyOut.text, /Note: pdd\.json: "lint\.commands" is ignored/);
 
-  const optInOut = makeSink(), optInErr = makeSink();
-  const optInCode = runLocalLint({ cwd: repo, runCommands: true, trustWorkingTree: true }, { stdout: optInOut, stderr: optInErr });
-  assert.equal(optInCode, 1);
-  assert.match(optInErr.text, /\[lint-command-failed(?::[^\]]+)?\]/);
-  assert.match(optInErr.text, /custom linter failed/);
-
-  execFileSync('git', ['commit', '-q', '-m', 'trust lint command on base'], { cwd: repo });
-  const baseOut = makeSink(), baseErr = makeSink();
-  const baseCode = runLocalLint({ cwd: repo, runCommands: true }, { stdout: baseOut, stderr: baseErr });
-  assert.equal(baseCode, 1);
-  assert.match(baseErr.text, /\[lint-command-failed(?::[^\]]+)?\]/);
+  const badRefOut = makeSink(), badRefErr = makeSink();
+  const badRefCode = runLocalLint({ cwd: repo, diff: 'does-not-exist-ref' }, { stdout: badRefOut, stderr: badRefErr });
+  assert.equal(badRefCode, 2);
+  assert.match(badRefErr.text, /does-not-exist-ref/);
 });

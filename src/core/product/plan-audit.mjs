@@ -3,7 +3,7 @@
 import {
   EXAMPLE_DIR_RE, PROMPT_PATH_COLS, SIMPLE_ID_RE, VERSION_RE, buildPartLookups, clean, csv,
   findSectionLines, hasPromptFilenameStem, isIdentChar, isSeparatorRow, matchPartMentionInHeading,
-  normalizeRepoPath, resolvePlanRelativePrompt, rowsWithMeta, scanMarkdownLinksLinear,
+  normalizeRepoPath, resolvePlanRelativePrompt, scanMarkdownLinksLinear,
   stripMarkdownLinkTargetsLinear, stripUrlsLinear, tableCells,
 } from './markdown-utils.mjs';
 
