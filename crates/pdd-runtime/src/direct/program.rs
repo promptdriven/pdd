@@ -1,0 +1,983 @@
+//! Direct standalone `.prompt.md` execution (`@promptdriven/runtime-client@2.0.0` parity).
+//!
+//! Legacy `run-program.mjs` / `runTypedTry` typed-operation offline help & scalar arg parsing
+//! were retired in `@promptdriven/runtime-client@2.0.0`. Direct `.prompt.md` invocations now:
+//! - Always send `lazy_interfaces: true` on `/v1/lint` and `/v1/try`.
+//! - Route CLI prompts (one `cli`-convention entry or plain-prose) via direct CLI execution
+//!   (`run_direct_program`), exiting `125` with `The entry prompt must declare exactly one
+//!   command-line program.` for embedded non-CLI prompts.
+//! - Route interactive standalone prompt targets via `run_program_try`.
+
+use crate::check::outcome::lint_fail_closed;
+use crate::client::archive::{capture_source, CaptureSourceOptions, CapturedSource};
+use crate::client::auth::{now_epoch_secs, resolve_runtime_state_dir, sha256_hex};
+use crate::client::{
+    append_source_provenance, capacity_has_feature, extract_try_session_id, CapacityInfo,
+    MultipartJobRequest, RuntimeClient, WaitRunOptions,
+};
+use crate::direct::{is_interface_html_screen_prompt, is_plain_prose_ui_prompt_text, TryOptions};
+use pdd_core::discovery::{discover_project, read_prompt};
+use pdd_core::ownership::normalize_candidate_rel;
+use pdd_core::prompt_meta::interface_blocks;
+use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::git_root;
+use pdd_infra::redact::redact_secrets;
+use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use regex::Regex;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const CLI_PROGRAM_REQUIRED_MSG: &str =
+    "The entry prompt must declare exactly one command-line program.";
+
+#[derive(Debug, Clone, Default)]
+pub struct ProgramOptions {
+    pub fresh: bool,
+    pub new_session: bool,
+    pub max_calls: Option<u64>,
+    pub data_file: Option<String>,
+    pub show_data: bool,
+    pub quiet: bool,
+    pub app_map: Option<String>,
+    pub tab: Option<String>,
+    pub page: bool,
+    pub no_open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectCliEntry {
+    pub operation: String,
+    pub plain_prose: bool,
+}
+
+fn direct_cli_hint_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:cli|argv|stdin|stdout|exit_code|command-line)\b").expect("re")
+    })
+}
+
+/// Port of `@promptdriven/runtime-client@2.0.0` `shouldUseDirectProgram`.
+pub fn should_use_direct_program(cwd: &Path, words: &[String], opts: &TryOptions) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if !first.ends_with(".prompt.md") {
+        return false;
+    }
+    if words.len() > 1 || opts.show_data || opts.quiet {
+        return true;
+    }
+    if opts.serve.is_some()
+        || opts.page
+        || opts.tab.is_some()
+        || opts.cli
+        || opts.shell
+        || opts.no_open
+        || opts.no_wait
+        || opts.new_session
+        || opts.stop
+        || opts.app_map.is_some()
+        || opts.max_calls.is_some()
+        || opts.agent.is_some()
+    {
+        return false;
+    }
+    match fs::read_to_string(cwd.join(first)) {
+        Ok(text) => direct_cli_hint_re().is_match(&text),
+        Err(_) => true,
+    }
+}
+
+/// Port of `try-doors.mjs::cliEntry` for standalone `.prompt.md` files (`runtime-client@2.0.0`).
+/// - Plain-prose prompts (`interface-missing`) are accepted lazily (`lazy_interfaces: true`).
+/// - Embedded-interface prompts must declare exactly one entry with `cli` conventions on both
+///   `input_schema` and `result_schema`; otherwise fail closed with exit code `125`.
+pub fn resolve_direct_cli_entry(prompt_text: &str) -> Result<DirectCliEntry, (i32, String)> {
+    let blocks = interface_blocks(prompt_text);
+    if blocks.is_empty() {
+        return Ok(DirectCliEntry {
+            operation: "main".to_string(),
+            plain_prose: true,
+        });
+    }
+    let mut cli_ops = Vec::new();
+    for blk in blocks {
+        let Ok(val) = serde_json::from_str::<Value>(&prompt_text[blk.json_start()..blk.json_end()])
+        else {
+            continue;
+        };
+        let conventions = val
+            .get("conventions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+            for (idx, entry) in entries.iter().enumerate() {
+                let Some(name) = entry.get("operation").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_cli = ["input_schema", "result_schema"].iter().all(|k| {
+                    let p = format!("/entries/{idx}/{k}");
+                    conventions.iter().any(|c| {
+                        c.get("path").and_then(Value::as_str) == Some(p.as_str())
+                            && c.get("convention").and_then(Value::as_str) == Some("cli")
+                    })
+                });
+                if is_cli {
+                    cli_ops.push(name.to_string());
+                }
+            }
+        }
+    }
+    if cli_ops.len() != 1 {
+        return Err((125, CLI_PROGRAM_REQUIRED_MSG.to_string()));
+    }
+    Ok(DirectCliEntry {
+        operation: cli_ops.remove(0),
+        plain_prose: false,
+    })
+}
+
+pub fn validate_standalone_cli_prompt(
+    cwd: &Path,
+    real_root: &Path,
+    prompt_operand: &str,
+) -> Result<DirectCliEntry, (i32, String)> {
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let abs = real_cwd.join(prompt_operand);
+    let Some(rel_path) = normalize_candidate_rel(real_root, &abs) else {
+        return Err((
+            2,
+            format!("Prompt path \"{prompt_operand}\" must be inside this repository."),
+        ));
+    };
+    let found =
+        discover_project(real_root, false).map_err(|e| (e.exit_code(), e.message().to_string()))?;
+    let prompt = read_prompt(real_root, found.visible_set(), &rel_path, found.workspace())
+        .map_err(|p| (2, p.message().to_string()))?;
+    resolve_direct_cli_entry(prompt.text())
+}
+
+pub fn program_meta_path(state_dir: &Path, real_root: &Path, rel_path: &str) -> PathBuf {
+    let key = format!("{}\0{rel_path}", real_root.to_string_lossy());
+    state_dir
+        .join("programs")
+        .join(format!("{}.json", sha256_hex(key.as_bytes())))
+}
+
+/// Fail-closed program lint admission (`runtime-client.mjs::inspectProgram`).
+/// Sends `/v1/lint` with `lazy_interfaces: true` for all captured `.prompt.md` files.
+pub fn inspect_program(
+    client: &RuntimeClient,
+    captured: &CapturedSource,
+    app_map: Option<&str>,
+    cap_info: Option<&CapacityInfo>,
+) -> Result<Value, (i32, String)> {
+    let mut prompt_paths: Vec<String> = captured
+        .sources()
+        .iter()
+        .filter(|s| s.path().ends_with(".prompt.md"))
+        .map(|s| s.path().to_string())
+        .collect();
+    prompt_paths.sort();
+    prompt_paths.dedup();
+
+    let req_id = Uuid::new_v4().to_string();
+    let mut req_obj = Map::new();
+    req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
+    req_obj.insert(
+        "source_sha256".to_string(),
+        Value::String(captured.sha256().to_string()),
+    );
+    req_obj.insert("complete".to_string(), Value::Bool(true));
+    req_obj.insert("tests".to_string(), Value::Array(Vec::new()));
+    req_obj.insert(
+        "app_maps".to_string(),
+        Value::Array(
+            app_map
+                .map(|m| vec![Value::String(m.to_string())])
+                .unwrap_or_default(),
+        ),
+    );
+    append_source_provenance(&mut req_obj, cap_info, captured);
+    req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
+    let req_val = Value::Object(req_obj);
+    let supports_blob_sync = capacity_has_feature(cap_info, "blob-sync-v1");
+    let reply = client
+        .post_job_synced(
+            &MultipartJobRequest {
+                command: "lint",
+                request_id: &req_id,
+                request_json: &req_val,
+                tar_bytes: captured.tar_bytes(),
+                prefer_wait_secs: Some(25),
+                accept_sse: false,
+            },
+            supports_blob_sync.then_some(captured.sources()),
+            false,
+            true,
+            |_| {},
+        )
+        .map_err(|e| (125, e.message().to_string()))?;
+
+    let doc = if matches!(reply.status(), 200 | 202)
+        && reply
+            .json()
+            .and_then(|v| v.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "queued" | "running"))
+    {
+        client
+            .wait_for_run_reply(
+                &req_id,
+                "lint",
+                &reply,
+                WaitRunOptions {
+                    deadline: Some(Instant::now() + Duration::from_secs(120)),
+                    poll_ms: None,
+                    use_wait_prefer: true,
+                    use_sse_events: false,
+                },
+                |_, _| {},
+            )
+            .map_err(|e| (125, e.message().to_string()))?
+    } else if reply.status() == 200 {
+        reply.json().cloned().ok_or_else(|| {
+            (
+                125,
+                "Program lint returned HTTP 200 without JSON.".to_string(),
+            )
+        })?
+    } else {
+        let msg = reply
+            .json()
+            .and_then(|v| v.get("error").and_then(|e| e.get("message")))
+            .and_then(Value::as_str)
+            .map(|s| redact_secrets(s, &[]))
+            .unwrap_or_else(|| {
+                format!(
+                    "Program lint was refused (HTTP {}). Fix the prompt and run again.",
+                    reply.status()
+                )
+            });
+        return Err((125, msg));
+    };
+
+    let state = doc.get("state").and_then(Value::as_str).unwrap_or("");
+    let res = doc.get("result");
+    let lint_complete = res
+        .and_then(|r| r.get("report"))
+        .and_then(|rep| rep.get("lint"))
+        .and_then(|l| l.get("complete"))
+        .and_then(Value::as_bool);
+    let problems_complete = res
+        .and_then(|r| r.get("problems_complete"))
+        .and_then(Value::as_bool);
+    let fail_closed = lint_fail_closed(&doc, &[], None);
+    let has_refused_prompts = res
+        .and_then(|r| r.get("report"))
+        .and_then(|rep| rep.get("program"))
+        .and_then(|p| p.get("refused_prompts"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_refusals = res
+        .and_then(|r| r.get("refusals"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+
+    if state != "passed"
+        || (lint_complete != Some(true) && problems_complete != Some(true))
+        || fail_closed.is_some()
+        || has_refused_prompts
+        || has_refusals
+    {
+        let msg = fail_closed
+            .map(|f| f.message)
+            .or_else(|| {
+                res.and_then(|r| r.get("refusals"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|i| i.get("message"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .or_else(|| {
+                res.and_then(|r| r.get("report"))
+                    .and_then(|rep| rep.get("program"))
+                    .and_then(|p| p.get("refused_prompts"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|i| i.get("message"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| {
+                "Program lint did not admit the captured prompts. Fix the prompt or read the saved lint result."
+                    .to_string()
+            });
+        return Err((125, redact_secrets(&msg, &[])));
+    }
+
+    if let Some(program_report) = res
+        .and_then(|r| r.get("report"))
+        .and_then(|rep| rep.get("program"))
+    {
+        let admitted_prompts = program_report.get("prompts").and_then(Value::as_array);
+        let all_admitted = admitted_prompts.is_some_and(|admitted| {
+            prompt_paths.iter().all(|p| {
+                admitted.iter().any(|item| {
+                    item.get("path").and_then(Value::as_str) == Some(p.as_str())
+                        && item
+                            .get("lint_refusal")
+                            .is_none_or(|lr| lr.is_null() || lr == &Value::Bool(false))
+                })
+            })
+        });
+        if !all_admitted {
+            return Err((
+                125,
+                "Program lint did not identify every captured prompt. Update the PDD interpreter or fix the captured source before running."
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(doc)
+}
+
+fn load_initial_world_from_data(opts: &ProgramOptions) -> Result<Option<Value>, (i32, String)> {
+    let Some(ref df) = opts.data_file else {
+        return Ok(None);
+    };
+    let path = Path::new(df);
+    if !path.exists() {
+        return Ok(Some(serde_json::json!({})));
+    }
+    let raw = read_bounded_utf8(path, DEFAULT_MAX_FILE_BYTES, true)
+        .map_err(|e| (2, format!("Could not read --data file {df}: {e}")))?;
+    let val = serde_json::from_str::<Value>(&raw)
+        .map_err(|e| (2, format!("Invalid JSON in --data file {df}: {e}")))?;
+    Ok(Some(val))
+}
+
+fn story_slug_for_prompt(found: &pdd_core::discovery::DiscoveredProject, rel_path: &str) -> String {
+    found
+        .tests()
+        .iter()
+        .find(|t| {
+            t.doc()
+                .and_then(|d| d.get("steps"))
+                .and_then(Value::as_array)
+                .is_some_and(|steps| {
+                    steps
+                        .iter()
+                        .any(|s| s.get("entry_path").and_then(Value::as_str) == Some(rel_path))
+                })
+        })
+        .map(|t| t.story().to_string())
+        .unwrap_or_else(|| "<STORY>".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_program_session(
+    client: &RuntimeClient,
+    captured: &CapturedSource,
+    found: &pdd_core::discovery::DiscoveredProject,
+    prompt_operand: &str,
+    rel_path: &str,
+    tab: &str,
+    opts: &ProgramOptions,
+    initial_world: Option<&Value>,
+    cap_info: Option<&CapacityInfo>,
+) -> Result<(String, Value), (i32, String)> {
+    let req_id = Uuid::new_v4().to_string();
+    let mut req_obj = Map::new();
+    req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
+    req_obj.insert(
+        "source_sha256".to_string(),
+        Value::String(captured.sha256().to_string()),
+    );
+    req_obj.insert("entry".to_string(), Value::String(rel_path.to_string()));
+    if let Some(mc) = opts.max_calls {
+        req_obj.insert("max_calls".to_string(), Value::Number(mc.into()));
+    }
+    req_obj.insert("tab".to_string(), Value::String(tab.to_string()));
+    if let Some(ref am) = opts.app_map {
+        req_obj.insert("app_map".to_string(), Value::String(am.clone()));
+    }
+    if opts.fresh {
+        req_obj.insert("fresh".to_string(), Value::Bool(true));
+    }
+    req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
+    append_source_provenance(&mut req_obj, cap_info, captured);
+    if let Some(w) = initial_world {
+        req_obj.insert("initial_world".to_string(), w.clone());
+    }
+    let req_body = Value::Object(req_obj);
+    let supports_blob_sync = capacity_has_feature(cap_info, "blob-sync-v1");
+    let reply = client
+        .post_job_synced(
+            &MultipartJobRequest {
+                command: "try",
+                request_id: &req_id,
+                request_json: &req_body,
+                tar_bytes: captured.tar_bytes(),
+                prefer_wait_secs: Some(25),
+                accept_sse: false,
+            },
+            supports_blob_sync.then_some(captured.sources()),
+            false,
+            true,
+            |_| {},
+        )
+        .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+
+    let open_doc = if matches!(reply.status(), 200 | 202)
+        && reply
+            .json()
+            .and_then(|v| v.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "queued" | "running"))
+    {
+        client
+            .wait_for_run_reply(
+                &req_id,
+                "try",
+                &reply,
+                WaitRunOptions {
+                    deadline: Some(Instant::now() + Duration::from_secs(120)),
+                    poll_ms: None,
+                    use_wait_prefer: true,
+                    use_sse_events: false,
+                },
+                |_, _| {},
+            )
+            .map_err(|e| (e.exit_code(), e.message().to_string()))?
+    } else if matches!(reply.status(), 400 | 413 | 415 | 422) {
+        let msg = reply
+            .json()
+            .and_then(|v| v.get("error").and_then(|e| e.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or("Prompt Interpreter refused Try open.");
+        return Err((4, redact_secrets(msg, &[])));
+    } else if reply.status() != 200 {
+        return Err((3, format!("Prompt open returned HTTP {}.", reply.status())));
+    } else {
+        reply
+            .json()
+            .cloned()
+            .ok_or_else(|| (3, "Prompt open returned HTTP 200 without JSON.".to_string()))?
+    };
+
+    if open_doc.get("state").and_then(Value::as_str) == Some("refused") {
+        let first_refusal = open_doc
+            .get("result")
+            .and_then(|r| r.get("refusals"))
+            .or_else(|| open_doc.get("refusals"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first());
+        let err_code = open_doc
+            .get("reason_code")
+            .or_else(|| open_doc.get("error").and_then(|e| e.get("code")))
+            .or_else(|| first_refusal.and_then(|i| i.get("code")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg = open_doc
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .or_else(|| open_doc.get("reason"))
+            .or_else(|| first_refusal.and_then(|i| i.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or("Prompt Interpreter refused Try open.");
+        if err_code == "admitted-interface-unavailable"
+            || msg.contains("admitted-interface-unavailable")
+        {
+            let story_slug = story_slug_for_prompt(found, rel_path);
+            let setup_id = open_doc
+                .get("id")
+                .or_else(|| open_doc.get("requestId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(req_id.as_str());
+            return Err((
+                125,
+                format!(
+                    "{}\nFix: Run pdd {story_slug} --cli (or pdd {prompt_operand} --cli) for this prompt. Read the setup result with: pdd test --read {setup_id}.",
+                    redact_secrets(msg, &[])
+                ),
+            ));
+        }
+        return Err((4, redact_secrets(msg, &[])));
+    }
+
+    let Some(sid) = extract_try_session_id(&open_doc, Some(&req_id)) else {
+        return Err((
+            3,
+            "Prompt Interpreter did not return a session ID.".to_string(),
+        ));
+    };
+    Ok((sid, open_doc))
+}
+
+/// Interactive standalone `.prompt.md` Try open (`runtime-client.mjs::runProgramTry`).
+pub fn run_program_try(
+    cwd: &Path,
+    prompt_operand: &str,
+    opts: &ProgramOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let Some(root) = git_root(cwd) else {
+        write_stderr_safe("No Git project root is available.\n");
+        return 2;
+    };
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let abs = real_cwd.join(prompt_operand);
+    let Some(rel_path) = normalize_candidate_rel(&real_root, &abs) else {
+        write_stderr_safe(&format!(
+            "Prompt path \"{prompt_operand}\" must be inside this repository.\n"
+        ));
+        return 2;
+    };
+    let found = match discover_project(&real_root, false) {
+        Ok(f) => f,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let prompt = match read_prompt(
+        &real_root,
+        found.visible_set(),
+        &rel_path,
+        found.workspace(),
+    ) {
+        Ok(p) => p,
+        Err(problem) => {
+            write_stderr_safe(&format!("{}\n", problem.message()));
+            return 2;
+        }
+    };
+    let initial_world = match load_initial_world_from_data(opts) {
+        Ok(w) => w,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let captured = match capture_source(
+        &real_root,
+        &CaptureSourceOptions {
+            tests: Some(&[]),
+            extra_paths: std::slice::from_ref(&rel_path),
+            extra_files: &[],
+            app_map: opts.app_map.as_deref(),
+            exclude_fixture_projects: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let client = match RuntimeClient::from_env(env) {
+        Ok(c) => c,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let state_dir = match resolve_runtime_state_dir(env, Some(&real_root), true, opts.quiet) {
+        Ok(d) => d,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let cap_info = client.check_capacity().ok().flatten();
+    if let Err((code, msg)) = inspect_program(
+        &client,
+        &captured,
+        opts.app_map.as_deref(),
+        cap_info.as_ref(),
+    ) {
+        write_stderr_safe(&format!("{msg}\n"));
+        if msg.contains("admitted-interface-unavailable") {
+            let story_slug = story_slug_for_prompt(&found, &rel_path);
+            write_stderr_safe(&format!(
+                "Fix: Run pdd {story_slug} --cli (or pdd {prompt_operand} --cli) for this prompt.\n"
+            ));
+        }
+        return code;
+    }
+    let default_tab = if is_interface_html_screen_prompt(prompt.text())
+        || is_plain_prose_ui_prompt_text(prompt.text())
+        || opts.app_map.is_some()
+    {
+        "screen"
+    } else {
+        "call"
+    };
+    let tab = opts.tab.as_deref().unwrap_or(default_tab);
+    let (sid, open_doc) = match open_program_session(
+        &client,
+        &captured,
+        &found,
+        prompt_operand,
+        &rel_path,
+        tab,
+        opts,
+        initial_world.as_ref(),
+        cap_info.as_ref(),
+    ) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let meta_path = program_meta_path(&state_dir, &real_root, &rel_path);
+    let meta = serde_json::json!({
+        "id": sid,
+        "prompt": rel_path,
+        "origin": client.origin(),
+        "source_sha256": captured.sha256(),
+        "updated_at": now_epoch_secs(),
+    });
+    let _ = write_atomic(
+        &meta_path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&meta).unwrap_or_default()
+        )
+        .as_bytes(),
+    );
+    let url = open_doc
+        .get("result")
+        .and_then(|r| r.get("url"))
+        .or_else(|| open_doc.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !url.is_empty() {
+        let _ = write_stdout_epipe_safe(&format!("Try: {url}\n"));
+    } else {
+        let _ = write_stdout_epipe_safe(&format!("Try session {sid} opened.\n"));
+    }
+    0
+}
+
+/// Direct standalone CLI `.prompt.md` execution (`runtime-client.mjs::runDirectProgram`).
+/// Rejects embedded non-CLI prompts offline with exit `125` (`must declare exactly one command-line program`).
+pub fn run_direct_program(
+    cwd: &Path,
+    prompt_operand: &str,
+    tail_args: &[String],
+    opts: &ProgramOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let Some(root) = git_root(cwd) else {
+        write_stderr_safe("No Git project root is available.\n");
+        return 2;
+    };
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let abs = real_cwd.join(prompt_operand);
+    let Some(rel_path) = normalize_candidate_rel(&real_root, &abs) else {
+        write_stderr_safe(&format!(
+            "Prompt path \"{prompt_operand}\" must be inside this repository.\n"
+        ));
+        return 2;
+    };
+    let found = match discover_project(&real_root, false) {
+        Ok(f) => f,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let prompt = match read_prompt(
+        &real_root,
+        found.visible_set(),
+        &rel_path,
+        found.workspace(),
+    ) {
+        Ok(p) => p,
+        Err(problem) => {
+            write_stderr_safe(&format!("{}\n", problem.message()));
+            return 2;
+        }
+    };
+
+    let cli_entry = match resolve_direct_cli_entry(prompt.text()) {
+        Ok(entry) => entry,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+
+    let mut stdin_str = String::new();
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let _ = std::io::stdin().read_to_string(&mut stdin_str);
+    }
+    let mut call_input_map = Map::new();
+    call_input_map.insert(
+        "argv".to_string(),
+        Value::Array(tail_args.iter().cloned().map(Value::String).collect()),
+    );
+    if !stdin_str.is_empty() {
+        call_input_map.insert("stdin".to_string(), Value::String(stdin_str));
+    }
+    let call_input = Value::Object(call_input_map);
+
+    let initial_world = match load_initial_world_from_data(opts) {
+        Ok(w) => w,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let captured = match capture_source(
+        &real_root,
+        &CaptureSourceOptions {
+            tests: Some(&[]),
+            extra_paths: std::slice::from_ref(&rel_path),
+            extra_files: &[],
+            app_map: None,
+            exclude_fixture_projects: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let client = match RuntimeClient::from_env(env) {
+        Ok(c) => c,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let state_dir = match resolve_runtime_state_dir(env, Some(&real_root), true, opts.quiet) {
+        Ok(d) => d,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+
+    let meta_path = program_meta_path(&state_dir, &real_root, &rel_path);
+    let mut session_id: Option<String> = if !opts.new_session && !opts.fresh {
+        fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| {
+                v.get("source_sha256").and_then(Value::as_str) == Some(captured.sha256())
+                    && v.get("origin").and_then(Value::as_str) == Some(client.origin())
+            })
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
+    } else {
+        None
+    };
+
+    if session_id.is_none() {
+        let cap_info = client.check_capacity().ok().flatten();
+        if let Err((code, msg)) = inspect_program(&client, &captured, None, cap_info.as_ref()) {
+            write_stderr_safe(&format!("{msg}\n"));
+            if msg.contains("admitted-interface-unavailable") {
+                let story_slug = story_slug_for_prompt(&found, &rel_path);
+                write_stderr_safe(&format!(
+                    "Fix: Run pdd {story_slug} --cli (or pdd {prompt_operand} --cli) for this prompt.\n"
+                ));
+            }
+            return code;
+        }
+        let (sid, _) = match open_program_session(
+            &client,
+            &captured,
+            &found,
+            prompt_operand,
+            &rel_path,
+            "terminal",
+            opts,
+            initial_world.as_ref(),
+            cap_info.as_ref(),
+        ) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                write_stderr_safe(&format!("{msg}\n"));
+                return code;
+            }
+        };
+        let meta = serde_json::json!({
+            "id": sid,
+            "prompt": rel_path,
+            "origin": client.origin(),
+            "source_sha256": captured.sha256(),
+            "updated_at": now_epoch_secs(),
+        });
+        let _ = write_atomic(
+            &meta_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&meta).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        session_id = Some(sid);
+    }
+
+    let sid = session_id.expect("session created");
+    let call_req_id = Uuid::new_v4().to_string();
+    let mut call_payload = serde_json::json!({
+        "requestId": call_req_id,
+        "prompt": rel_path,
+        "operation": cli_entry.operation,
+        "input": call_input,
+    });
+    if opts.fresh {
+        call_payload["fresh"] = Value::Bool(true);
+    }
+    let call_path = format!("/v1/try/{sid}/call");
+    let reply = match client.post_json_with_prefer(&call_path, Some(15), &call_payload) {
+        Ok(r) => r,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let doc = if matches!(reply.status(), 200 | 202)
+        && reply
+            .json()
+            .and_then(|v| v.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "queued" | "running"))
+    {
+        match client.wait_for_run_reply(
+            &call_req_id,
+            "call",
+            &reply,
+            WaitRunOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(180)),
+                poll_ms: None,
+                use_wait_prefer: true,
+                use_sse_events: false,
+            },
+            |_, _| {},
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        }
+    } else if matches!(reply.status(), 400 | 413 | 415 | 422) {
+        let msg = reply
+            .json()
+            .and_then(|v| v.get("error").and_then(|e| e.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or("Prompt call was refused.");
+        write_stderr_safe(&format!("{}\n", redact_secrets(msg, &[])));
+        return 4;
+    } else if reply.status() != 200 {
+        write_stderr_safe(&format!("Prompt call returned HTTP {}.\n", reply.status()));
+        return 3;
+    } else {
+        let Some(d) = reply.json().cloned() else {
+            write_stderr_safe(&format!(
+                "Prompt call returned HTTP {} without JSON.\n",
+                reply.status()
+            ));
+            return 3;
+        };
+        d
+    };
+
+    let res = doc.get("result").unwrap_or(&doc);
+    let report = res.get("report");
+    if let Some(ref df) = opts.data_file {
+        if let Some(world) = res
+            .get("world")
+            .or_else(|| report.and_then(|r| r.get("world")))
+        {
+            let _ = write_atomic(
+                Path::new(df),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(world).unwrap_or_default()
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    let prog_error = res
+        .get("program_error")
+        .or_else(|| res.get("error"))
+        .or_else(|| report.and_then(|r| r.get("program_error").or_else(|| r.get("error"))))
+        .or_else(|| doc.get("program_error"))
+        .filter(|v| !v.is_null());
+    if let Some(err_val) = prog_error {
+        let msg = err_val
+            .get("message")
+            .or_else(|| err_val.get("code"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| serde_json::to_string(err_val).unwrap_or_default());
+        write_stderr_safe(&format!("{}\n", redact_secrets(&msg, &[])));
+        return 1;
+    }
+    if matches!(
+        doc.get("state").and_then(Value::as_str),
+        Some("refused" | "failed")
+    ) {
+        let msg = doc
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .or_else(|| report.and_then(|r| r.get("error_code")))
+            .and_then(Value::as_str)
+            .unwrap_or("Prompt call failed.");
+        write_stderr_safe(&format!("{}\n", redact_secrets(msg, &[])));
+        return if doc.get("state").and_then(Value::as_str) == Some("refused") {
+            4
+        } else {
+            1
+        };
+    }
+
+    let prog_res = res
+        .get("program_result")
+        .or_else(|| res.get("output"))
+        .or_else(|| report.and_then(|r| r.get("program_result").or_else(|| r.get("output"))))
+        .unwrap_or(res);
+    if let Some(out) = prog_res.get("stdout").and_then(Value::as_str) {
+        let _ = write_stdout_epipe_safe(out);
+    }
+    if let Some(err) = prog_res.get("stderr").and_then(Value::as_str) {
+        write_stderr_safe(err);
+    }
+    let code = prog_res
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    if opts.show_data {
+        if let Some(world) = res.get("world") {
+            write_stderr_safe(&format!(
+                "Data: {}\n",
+                serde_json::to_string(world).unwrap_or_default()
+            ));
+        }
+    }
+    let _ = cli_entry.plain_prose;
+    code
+}

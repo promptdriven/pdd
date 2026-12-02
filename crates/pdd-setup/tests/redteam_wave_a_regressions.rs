@@ -1,0 +1,586 @@
+//! Permanent regression tests for Fix Wave A (`pdd-setup`):
+//! - [P0-02] Native Rust binary install detection (`"native-binary"`), safe `pdd upgrade` &
+//!   `check_cli_upgrade` (never invokes `npm install -g` to overwrite native binary!)
+//! - [P0-02] Preserves `npm-global`, `volta`, `pnpm`, `pypi`, `git-checkout` classification
+//! - [P1-9 / P2-1] `pdd doctor` probes real `node --version` when on PATH, reports
+//!   `node_version: null` (and `"native binary"`) when absent, and exits 0 with 0 issues
+
+use pdd_infra::subprocess::run_direct_command;
+use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
+use pdd_setup::install::kind::{classify_install_kind, detect_native_pdd_binary, is_native_binary};
+use pdd_setup::install::upgrade::{
+    check_cli_upgrade, find_native_release_asset, run_cli_upgrade, CliUpgradeOptions,
+};
+use pdd_setup::skills::BUNDLED_VERSION;
+use pdd_setup::{run_setup, RunSetupOptions};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::tempdir;
+
+fn write_fake_native_binary(path: &Path, magic: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut bytes = magic.to_vec();
+    bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn p0_02_classify_native_binary_standalone_and_in_npm_prefix_while_preserving_node_installs() {
+    let tmp = tempdir().unwrap();
+    let env = BTreeMap::new();
+
+    // 1. Standalone ELF binary in ~/.local/bin/pdd
+    let local_bin = tmp.path().join("local/bin");
+    write_fake_native_binary(&local_bin.join("pdd"), b"\x7fELF");
+    assert!(is_native_binary(&local_bin.join("pdd")));
+    assert_eq!(
+        detect_native_pdd_binary(&local_bin),
+        Some(fs::canonicalize(local_bin.join("pdd")).unwrap())
+    );
+    let c_elf = classify_install_kind(&local_bin, &env, None);
+    assert_eq!(c_elf.kind, "native-binary");
+    assert!(c_elf.hint.is_none());
+
+    // 2. Standalone Mach-O 64-bit arm64 binary
+    let mac_bin = tmp.path().join("mac/bin");
+    write_fake_native_binary(&mac_bin.join("pdd"), &[0xcf, 0xfa, 0xed, 0xfe]);
+    assert!(is_native_binary(&mac_bin.join("pdd")));
+    assert_eq!(
+        classify_install_kind(&mac_bin, &env, None).kind,
+        "native-binary"
+    );
+
+    // 3. Native binary placed inside an npm-global prefix layout must NEVER classify as npm-global!
+    let npm_native_pkg = tmp
+        .path()
+        .join("npm-native/lib/node_modules/@promptdriven/pdd");
+    write_fake_native_binary(&npm_native_pkg.join("bin/pdd"), b"\x7fELF");
+    fs::write(
+        npm_native_pkg.join("package.json"),
+        json!({ "name": "@promptdriven/pdd", "version": BUNDLED_VERSION, "bin": { "pdd": "bin/pdd" } })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        classify_install_kind(&npm_native_pkg, &env, None).kind,
+        "native-binary"
+    );
+
+    // 4. Genuine Node.js npm-global install (bin/pdd.mjs script) stays "npm-global"
+    let npm_node_pkg = tmp
+        .path()
+        .join("npm-node/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(npm_node_pkg.join("bin")).unwrap();
+    fs::write(npm_node_pkg.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
+    fs::write(
+        npm_node_pkg.join("package.json"),
+        json!({ "name": "@promptdriven/pdd", "version": "0.1.54", "bin": { "pdd": "bin/pdd.mjs" } })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        classify_install_kind(&npm_node_pkg, &env, None).kind,
+        "npm-global"
+    );
+
+    // 5. Genuine Node.js Volta install stays "volta"
+    let volta_home = tmp.path().join(".volta");
+    let volta_pkg = volta_home
+        .join("tools/image/packages/@promptdriven/pdd/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(volta_home.join("bin")).unwrap();
+    fs::create_dir_all(volta_pkg.join("bin")).unwrap();
+    fs::write(volta_pkg.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
+    fs::write(
+        volta_pkg.join("package.json"),
+        json!({ "name": "@promptdriven/pdd", "version": "0.1.54", "bin": { "pdd": "bin/pdd.mjs" } })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(classify_install_kind(&volta_pkg, &env, None).kind, "volta");
+}
+
+#[test]
+fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    write_fake_native_binary(&bin_dir.join("pdd"), b"\x7fELF");
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        format!("{}:/usr/bin:/bin", bin_dir.display()),
+    );
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    let spawn_count = AtomicUsize::new(0);
+    let spy_spawn =
+        |prog: &str, args: &[String], cwd: &Path, e: &BTreeMap<String, String>, t: u64| {
+            spawn_count.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(
+                prog, "npm",
+                "pdd upgrade on native binary MUST NEVER spawn npm!"
+            );
+            run_direct_command(prog, args, cwd, e, t)
+        };
+
+    // 1. Current == latest -> `run_cli_upgrade` exits 0, "already up to date", 0 npm calls
+    let same_tag = format!("v{BUNDLED_VERSION}");
+    let fetch_same = |_: &str| -> Result<Value, String> {
+        Ok(json!([{ "tag_name": same_tag, "draft": false, "prerelease": false }]))
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res = run_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &env,
+            main: false,
+            package_root: &bin_dir,
+            current_bin: None,
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state")),
+            uid_override: None,
+            fetch_override: Some(&fetch_same),
+            spawn_override: Some(&spy_spawn),
+            skip_host_warnings: true,
+            skip_delegated_setup: false,
+        },
+        &mut out,
+        &mut err,
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(res.exit_code, 0, "stderr={stderr}, stdout={stdout}");
+    assert!(
+        stdout.contains("is already up to date"),
+        "expected up-to-date message, got: {stdout}"
+    );
+    assert!(!stderr.contains("npm install -g"));
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+    // 2. `check_cli_upgrade` (`--check`) when newer release exists -> exits 0, zero npm advice
+    let fetch_newer = |_: &str| -> Result<Value, String> {
+        Ok(json!([{
+            "tag_name": "v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": format!("pdd-{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                "browser_download_url": format!("https://github.com/promptdriven/pdd/releases/download/v9.9.9/pdd-{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }]
+        }]))
+    };
+    let mut chk_out = Vec::new();
+    let mut chk_err = Vec::new();
+    let chk = check_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &env,
+            main: false,
+            package_root: &bin_dir,
+            current_bin: None,
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state")),
+            uid_override: None,
+            fetch_override: Some(&fetch_newer),
+            spawn_override: Some(&spy_spawn),
+            skip_host_warnings: true,
+            skip_delegated_setup: false,
+        },
+        &mut chk_out,
+        &mut chk_err,
+    );
+    let chk_stdout = String::from_utf8_lossy(&chk_out);
+    assert_eq!(
+        chk.exit_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&chk_err)
+    );
+    assert!(chk_stdout.contains("9.9.9"), "stdout={chk_stdout}");
+    assert!(!chk_stdout.contains("npm install -g"));
+
+    // 3. `run_cli_upgrade` on native binary placed inside npm prefix when newer version exists:
+    //    NEVER runs `npm`, NEVER suggests `npm install -g`!
+    let npm_native_pkg = tmp.path().join("prefix/lib/node_modules/@promptdriven/pdd");
+    write_fake_native_binary(&npm_native_pkg.join("bin/pdd"), b"\x7fELF");
+    fs::write(
+        npm_native_pkg.join("package.json"),
+        json!({ "name": "@promptdriven/pdd", "version": BUNDLED_VERSION, "bin": { "pdd": "bin/pdd" } })
+            .to_string(),
+    )
+    .unwrap();
+    let mut up_out = Vec::new();
+    let mut up_err = Vec::new();
+    let up_res = run_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &env,
+            main: false,
+            package_root: &npm_native_pkg,
+            current_bin: None,
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state")),
+            uid_override: None,
+            fetch_override: Some(&fetch_newer),
+            spawn_override: Some(&spy_spawn),
+            skip_host_warnings: true,
+            skip_delegated_setup: false,
+        },
+        &mut up_out,
+        &mut up_err,
+    );
+    let up_stderr = String::from_utf8_lossy(&up_err);
+    assert_eq!(up_res.exit_code, 1);
+    assert!(
+        up_stderr.contains("https://github.com/promptdriven/pdd/releases/tag/v9.9.9"),
+        "expected GitHub release URL, got: {up_stderr}"
+    );
+    assert!(
+        !up_stderr.contains("npm install -g"),
+        "native upgrade must NEVER suggest npm install -g: {up_stderr}"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+    // 4. Asset matching accepts trusted GitHub URL + sha256 and rejects untrusted URLs.
+    let trusted = json!({
+        "assets": [
+            {
+                "name": "pdd-darwin-arm64",
+                "browser_download_url": "https://evil.example.com/pdd-darwin-arm64",
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+                "name": "pdd-macos-aarch64",
+                "browser_download_url": "https://github.com/promptdriven/pdd/releases/download/v0.2.0/pdd-macos-aarch64",
+                "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        ]
+    });
+    let matched = find_native_release_asset(&trusted, "macos", "aarch64").unwrap();
+    assert_eq!(matched.name, "pdd-macos-aarch64");
+    assert!(matched.is_direct_binary);
+    assert_eq!(
+        matched.sha256.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+}
+
+#[test]
+fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("bin");
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let pdd_bin = bin_dir.join("pdd");
+    write_fake_native_binary(&pdd_bin, b"\x7fELF");
+
+    // Clean PATH containing ONLY our temp bin dir (NO `node` binary anywhere on PATH!).
+    let mut env_no_node = BTreeMap::new();
+    env_no_node.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env_no_node.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    env_no_node.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    // Install skills so doctor sees a clean healthy native setup.
+    let mut setup_out = Vec::new();
+    let mut setup_err = Vec::new();
+    let setup_rc = run_setup(
+        &RunSetupOptions {
+            package_root: None,
+            current_bin: Some(&pdd_bin),
+            cwd: &cwd,
+            env: &env_no_node,
+            yes: true,
+            upgrade: false,
+            interactive: false,
+            skills_dir: None,
+            skip_host_warnings: true,
+        },
+        Cursor::new(Vec::<u8>::new()),
+        &mut setup_out,
+        &mut setup_err,
+    );
+    assert_eq!(
+        setup_rc,
+        0,
+        "setup stderr={}",
+        String::from_utf8_lossy(&setup_err)
+    );
+
+    // 1. No `node` on PATH: node_version MUST be None (JSON null), never fabricated "22.16.0",
+    //    and doctor exits 0 with 0 actionable issues!
+    let report_no_node = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(&pdd_bin),
+        cwd: &cwd,
+        env: &env_no_node,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: None,
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(report_no_node.exit_code, 0, "{report_no_node:?}");
+    assert!(report_no_node.ok);
+    assert_eq!(report_no_node.summary.issues, 0);
+    assert_eq!(report_no_node.checks.runtime.install_kind, "native-binary");
+    assert_eq!(report_no_node.checks.runtime.node_version, None);
+    let json_val = serde_json::to_value(&report_no_node).unwrap();
+    assert!(json_val["checks"]["runtime"]["node_version"].is_null());
+    let text_no_node = format_doctor_report(&report_no_node, Some(&home.to_string_lossy()));
+    assert!(
+        text_no_node.contains("native binary"),
+        "expected 'native binary' in output: {text_no_node}"
+    );
+    assert!(
+        !text_no_node.contains("Node v22.16.0"),
+        "must not fabricate Node v22.16.0: {text_no_node}"
+    );
+
+    // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version!
+    let fake_node = bin_dir.join("node");
+    fs::write(&fake_node, "#!/bin/sh\necho v23.4.5\n").unwrap();
+    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env_with_node = env_no_node.clone();
+    env_with_node.insert(
+        "PATH".to_string(),
+        format!("{}:/usr/bin:/bin", bin_dir.display()),
+    );
+    let report_with_node = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(&pdd_bin),
+        cwd: &cwd,
+        env: &env_with_node,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: None,
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(report_with_node.exit_code, 0);
+    assert_eq!(report_with_node.summary.issues, 0);
+    assert_eq!(
+        report_with_node.checks.runtime.node_version.as_deref(),
+        Some("23.4.5")
+    );
+    let text_with_node = format_doctor_report(&report_with_node, Some(&home.to_string_lossy()));
+    assert!(text_with_node.contains("Node v23.4.5"));
+
+    // 3. Old `node` v18.19.0 on PATH does NOT break a healthy native Rust binary install!
+    fs::write(&fake_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
+    let report_old_node = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(&pdd_bin),
+        cwd: &cwd,
+        env: &env_with_node,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: None,
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(report_old_node.exit_code, 0);
+    assert_eq!(report_old_node.summary.issues, 0);
+    assert_eq!(
+        report_old_node.checks.runtime.node_version.as_deref(),
+        Some("18.19.0")
+    );
+    assert_eq!(report_old_node.checks.runtime.status, "ok");
+
+    // 4. Explicit incompatible node_version override (DI compatibility with doctor.test.mjs Test D)
+    let report_explicit_old = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: Some(&pdd_bin),
+        cwd: &cwd,
+        env: &env_no_node,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: Some("20.18.0"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(report_explicit_old.exit_code, 1);
+    assert_eq!(report_explicit_old.checks.runtime.status, "error");
+    assert!(!report_explicit_old.checks.runtime.node_compatible);
+    assert!(report_explicit_old
+        .findings
+        .iter()
+        .any(|f| f.code == "node-incompatible"));
+}
+
+#[test]
+fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_root_points_to_npm_prefix(
+) {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let native_dir = tmp.path().join("native-bin");
+    let fake_npm_pkg = tmp
+        .path()
+        .join("npm-prefix/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(fake_npm_pkg.join("bin")).unwrap();
+
+    let native_bin = native_dir.join("pdd");
+    write_fake_native_binary(&native_bin, b"\x7fELF");
+    // Fake npm-global JS package with `bin/pdd.mjs` + `package.json`
+    fs::write(
+        fake_npm_pkg.join("bin/pdd.mjs"),
+        "#!/usr/bin/env node\nconsole.log('legacy');\n",
+    )
+    .unwrap();
+    fs::write(
+        fake_npm_pkg.join("package.json"),
+        json!({
+            "name": "@promptdriven/pdd",
+            "version": BUNDLED_VERSION,
+            "bin": { "pdd": "bin/pdd.mjs" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        fake_npm_pkg.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    let spawn_count = AtomicUsize::new(0);
+    let spy_spawn =
+        |prog: &str, args: &[String], cwd: &Path, e: &BTreeMap<String, String>, t: u64| {
+            spawn_count.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(prog, "npm", "native binary must never invoke npm");
+            run_direct_command(prog, args, cwd, e, t)
+        };
+    let fetch_newer = |_: &str| -> Result<Value, String> {
+        Ok(json!([{ "tag_name": "v9.9.9", "draft": false, "prerelease": false }]))
+    };
+
+    // 1. `run_cli_upgrade` with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
+    let mut up_out = Vec::new();
+    let mut up_err = Vec::new();
+    let up_res = run_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &env,
+            main: false,
+            package_root: &fake_npm_pkg,
+            current_bin: Some(&native_bin),
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state")),
+            uid_override: None,
+            fetch_override: Some(&fetch_newer),
+            spawn_override: Some(&spy_spawn),
+            skip_host_warnings: true,
+            skip_delegated_setup: true,
+        },
+        &mut up_out,
+        &mut up_err,
+    );
+    let up_stderr = String::from_utf8_lossy(&up_err);
+    assert_eq!(up_res.exit_code, 1);
+    assert!(
+        !up_stderr.contains("npm install -g"),
+        "must not recommend npm install -g for native binary: {up_stderr}"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+    // 2. `check_cli_upgrade` (`--check`) with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
+    let mut chk_out = Vec::new();
+    let mut chk_err = Vec::new();
+    let chk_res = check_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &env,
+            main: false,
+            package_root: &fake_npm_pkg,
+            current_bin: Some(&native_bin),
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state")),
+            uid_override: None,
+            fetch_override: Some(&fetch_newer),
+            spawn_override: Some(&spy_spawn),
+            skip_host_warnings: true,
+            skip_delegated_setup: true,
+        },
+        &mut chk_out,
+        &mut chk_err,
+    );
+    let chk_stdout = String::from_utf8_lossy(&chk_out);
+    assert_eq!(chk_res.exit_code, 0);
+    assert!(chk_stdout.contains("9.9.9"), "stdout={chk_stdout}");
+    assert!(
+        chk_stdout.contains("https://github.com/promptdriven/pdd/releases/tag/v9.9.9"),
+        "expected native release URL in --check output, got: {chk_stdout}"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn wave_c_item4_version_metadata_enforces_single_total_deadline_across_headers_and_body() {
+    use pdd_setup::release::get_version_metadata_with_deadline;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            // Stall 300ms before headers + partial body, then 450ms before finishing body (750ms total > 500ms deadline).
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"engine_sha\":\"a\r\n",
+            );
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(450));
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let start = Instant::now();
+    let res = get_version_metadata_with_deadline(&origin, "tok", Duration::from_millis(500));
+    let elapsed = start.elapsed();
+    assert!(
+        res.is_none(),
+        "slow headers+body must abort at total deadline"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(680),
+        "expected abort near 500ms total deadline (not 750ms+), got {elapsed:?}"
+    );
+    let _ = srv_thread.join();
+}

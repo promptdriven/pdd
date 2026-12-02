@@ -1,0 +1,866 @@
+mod checks;
+
+pub use checks::{
+    DoctorFinding, DoctorMcpAgent, DoctorMcpCheck, DoctorSkillRoot, DoctorSkillsCheck,
+    DoctorStaleSkill,
+};
+
+use crate::install::path_diag::{
+    clean_diag_text, diagnose_host_installs, resolve_safe_home, shorten_home_path,
+    CurrentInstallInfo, DiagnoseHostOptions, HostInstallRecord, LoginShellProbe, PathSelectedInfo,
+    ProbeSpawnFn, UnscopedNpmInfo,
+};
+use crate::skills::executable_on_path;
+use checks::{check_mcp_health, check_skills_health, compare_semver, parse_semver};
+use pdd_infra::subprocess::{run_direct_command, ExecResult};
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const MIN_NODE_VERSION: &str = "22.16.0";
+const DEFAULT_TIMEOUT_MS: u64 = 1500;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorGhCheck {
+    pub status: String,
+    pub installed: bool,
+    pub authenticated: bool,
+    pub method: String,
+    pub advisory: Option<String>,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorRuntimeCheck {
+    pub status: String,
+    pub pdd_version: Option<String>,
+    pub node_version: Option<String>,
+    pub min_node_version: String,
+    pub node_compatible: bool,
+    pub install_kind: String,
+    pub current_bin: String,
+    pub package_root: String,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorInstallsCheck {
+    pub status: String,
+    pub current: CurrentInstallInfo,
+    pub installs: Vec<HostInstallRecord>,
+    pub duplicates: Vec<HostInstallRecord>,
+    pub path_selected: Option<PathSelectedInfo>,
+    pub shadowed_on_path: bool,
+    pub unscoped_npm: UnscopedNpmInfo,
+    pub login_shells: Vec<LoginShellProbe>,
+    pub shell_splits: Vec<LoginShellProbe>,
+    pub remediations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorChecks {
+    pub runtime: DoctorRuntimeCheck,
+    pub installs: DoctorInstallsCheck,
+    pub skills: DoctorSkillsCheck,
+    pub mcp: DoctorMcpCheck,
+    pub gh: DoctorGhCheck,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorSummary {
+    pub issues: usize,
+    pub advisories: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub schema_version: String,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub summary: DoctorSummary,
+    pub checks: DoctorChecks,
+    pub findings: Vec<DoctorFinding>,
+    pub remediations: Vec<String>,
+}
+
+pub(crate) fn has_gh_hosts_config(env: &BTreeMap<String, String>, home: &str) -> bool {
+    let mut dirs = Vec::new();
+    if let Some(d) = env
+        .get("GH_CONFIG_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        dirs.push(PathBuf::from(d));
+    } else if let Some(d) = env
+        .get("XDG_CONFIG_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        dirs.push(Path::new(d).join("gh"));
+    } else if !home.is_empty() {
+        dirs.push(Path::new(home).join(".config/gh"));
+    }
+    dirs.iter().any(|d| d.join("hosts.yml").exists())
+}
+
+fn default_spawn(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> ExecResult {
+    run_direct_command(program, args, cwd, env, timeout_ms)
+}
+
+fn check_gh_health(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    home: &str,
+    spawn_fn: ProbeSpawnFn<'_>,
+    timeout_ms: u64,
+) -> (DoctorGhCheck, Vec<DoctorFinding>) {
+    if env.get("GH_TOKEN").is_some_and(|s| !s.trim().is_empty())
+        || env
+            .get("GITHUB_TOKEN")
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return (
+            DoctorGhCheck {
+                status: "ok".to_string(),
+                installed: true,
+                authenticated: true,
+                method: "env-token".to_string(),
+                advisory: None,
+                remediation: None,
+            },
+            Vec::new(),
+        );
+    }
+    if !executable_on_path("gh", env) {
+        let advisory =
+            "gh CLI not installed (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+        let remediation = "Install GitHub CLI (https://cli.github.com) and run: gh auth login";
+        return (
+            DoctorGhCheck {
+                status: "advisory".to_string(),
+                installed: false,
+                authenticated: false,
+                method: "missing".to_string(),
+                advisory: Some(advisory.to_string()),
+                remediation: Some(remediation.to_string()),
+            },
+            vec![DoctorFinding {
+                check: "gh".to_string(),
+                severity: "advisory".to_string(),
+                code: "gh-missing".to_string(),
+                message: advisory.to_string(),
+                path: None,
+                remediation: Some(remediation.to_string()),
+            }],
+        );
+    }
+    if !has_gh_hosts_config(env, home) {
+        let advisory =
+            "not signed in (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+        return (
+            DoctorGhCheck {
+                status: "advisory".to_string(),
+                installed: true,
+                authenticated: false,
+                method: "signed-out".to_string(),
+                advisory: Some(advisory.to_string()),
+                remediation: Some("gh auth login".to_string()),
+            },
+            vec![DoctorFinding {
+                check: "gh".to_string(),
+                severity: "advisory".to_string(),
+                code: "gh-signed-out".to_string(),
+                message: advisory.to_string(),
+                path: None,
+                remediation: Some("gh auth login".to_string()),
+            }],
+        );
+    }
+
+    let mut child_env = env.clone();
+    if !home.is_empty() {
+        child_env.insert("HOME".to_string(), home.to_string());
+    }
+    child_env.insert("GH_NO_UPDATE_NOTIFIER".to_string(), "1".to_string());
+    let args = vec!["auth".to_string(), "token".to_string()];
+    let reply = spawn_fn("gh", &args, cwd, &child_env, timeout_ms);
+    if reply.timed_out() || matches!(reply.signal(), Some("SIGTERM" | "SIGKILL")) {
+        let advisory = "gh auth check timed out";
+        return (
+            DoctorGhCheck {
+                status: "advisory".to_string(),
+                installed: true,
+                authenticated: false,
+                method: "timeout".to_string(),
+                advisory: Some(advisory.to_string()),
+                remediation: Some("gh auth status".to_string()),
+            },
+            vec![DoctorFinding {
+                check: "gh".to_string(),
+                severity: "advisory".to_string(),
+                code: "gh-timeout".to_string(),
+                message: advisory.to_string(),
+                path: None,
+                remediation: Some("gh auth status".to_string()),
+            }],
+        );
+    }
+    if reply.spawn_error().is_none()
+        && reply.exit_code() == Some(0)
+        && !reply.stdout().trim().is_empty()
+    {
+        return (
+            DoctorGhCheck {
+                status: "ok".to_string(),
+                installed: true,
+                authenticated: true,
+                method: "gh-auth".to_string(),
+                advisory: None,
+                remediation: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    let advisory = "not signed in (optional; needed for hosted pdd test / pdd <PROMPT.md|STORY>)";
+    (
+        DoctorGhCheck {
+            status: "advisory".to_string(),
+            installed: true,
+            authenticated: false,
+            method: "signed-out".to_string(),
+            advisory: Some(advisory.to_string()),
+            remediation: Some("gh auth login".to_string()),
+        },
+        vec![DoctorFinding {
+            check: "gh".to_string(),
+            severity: "advisory".to_string(),
+            code: "gh-signed-out".to_string(),
+            message: advisory.to_string(),
+            path: None,
+            remediation: Some("gh auth login".to_string()),
+        }],
+    )
+}
+
+pub struct DoctorOptions<'a> {
+    pub package_root: Option<&'a Path>,
+    pub current_bin: Option<&'a Path>,
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub home: Option<&'a Path>,
+    pub json: bool,
+    pub check_login_shells: bool,
+    pub probe_timeout_ms: Option<u64>,
+    pub node_version: Option<&'a str>,
+    pub system_roots: Option<&'a [PathBuf]>,
+    pub login_shells: Option<&'a [String]>,
+    pub uid_override: Option<Option<u32>>,
+    pub spawn_override: Option<ProbeSpawnFn<'a>>,
+}
+
+fn probe_node_version(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    spawn_fn: ProbeSpawnFn<'_>,
+    timeout_ms: u64,
+) -> Option<String> {
+    if !executable_on_path("node", env) {
+        return None;
+    }
+    let args = vec!["--version".to_string()];
+    let reply = spawn_fn("node", &args, cwd, env, timeout_ms);
+    if reply.timed_out()
+        || reply.spawn_error().is_some()
+        || reply.signal().is_some()
+        || reply.exit_code() != Some(0)
+    {
+        return None;
+    }
+    let first = reply.stdout().lines().next().unwrap_or("").trim();
+    let stripped = first.trim_start_matches(['v', 'V']);
+    parse_semver(stripped).map(|_| stripped.to_string())
+}
+
+pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
+    let home = resolve_safe_home(opts.home, opts.env);
+    let timeout = opts
+        .probe_timeout_ms
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(100, 5000);
+    let spawn_fn: ProbeSpawnFn<'_> = opts.spawn_override.unwrap_or(&default_spawn);
+
+    let diag_opts = DiagnoseHostOptions {
+        package_root: opts.package_root,
+        current_bin: opts.current_bin,
+        cwd: opts.cwd,
+        env: opts.env,
+        home: (!home.is_empty()).then(|| Path::new(home.as_str())),
+        check_login_shells: opts.check_login_shells,
+        probe_timeout_ms: Some(timeout),
+        max_version_dirs: None,
+        max_probes: None,
+        system_roots: opts.system_roots,
+        login_shells: opts.login_shells,
+        uid_override: opts.uid_override,
+        spawn_override: opts.spawn_override,
+    };
+    let install_diag = diagnose_host_installs(&diag_opts);
+    let mut findings = Vec::new();
+
+    let is_native = install_diag.current.kind == "native-binary";
+    let node_version = match opts.node_version {
+        Some(v) => Some(v.trim().trim_start_matches(['v', 'V']).to_string()),
+        None => probe_node_version(opts.cwd, opts.env, spawn_fn, timeout),
+    };
+    let pdd_version = install_diag.current.version.clone();
+    let node_compatible = match node_version.as_deref() {
+        Some(ver) => {
+            compare_semver(ver, MIN_NODE_VERSION).is_some_and(|c| c != std::cmp::Ordering::Less)
+        }
+        None => is_native,
+    };
+    let enforce_node_compat = !is_native || opts.node_version.is_some();
+    let node_error = enforce_node_compat && !node_compatible;
+    let runtime_remediation = if node_error {
+        Some(format!(
+            "Install Node.js >= {MIN_NODE_VERSION} (https://nodejs.org)"
+        ))
+    } else if pdd_version.is_none() {
+        Some(if is_native {
+            "Reinstall the native pdd binary from https://github.com/promptdriven/pdd/releases and run: pdd setup".to_string()
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup".to_string()
+        })
+    } else {
+        None
+    };
+
+    if node_error {
+        let message = match node_version.as_deref() {
+            Some(ver) => format!(
+                "Node.js v{} is older than required >= {MIN_NODE_VERSION}",
+                clean_diag_text(ver)
+            ),
+            None => format!("Node.js not found on PATH (required >= {MIN_NODE_VERSION})"),
+        };
+        findings.push(DoctorFinding {
+            check: "runtime".to_string(),
+            severity: "error".to_string(),
+            code: "node-incompatible".to_string(),
+            message,
+            path: None,
+            remediation: runtime_remediation.clone(),
+        });
+    }
+    if pdd_version.is_none() {
+        findings.push(DoctorFinding {
+            check: "runtime".to_string(),
+            severity: "error".to_string(),
+            code: "cli-version-unreadable".to_string(),
+            message: format!(
+                "Could not read pdd package version at {}",
+                clean_diag_text(&shorten_home_path(
+                    &install_diag.current.package_root,
+                    Some(&home)
+                ))
+            ),
+            path: Some(install_diag.current.package_root.clone()),
+            remediation: runtime_remediation.clone(),
+        });
+    }
+
+    let runtime_check = DoctorRuntimeCheck {
+        status: if !node_error && pdd_version.is_some() {
+            "ok".to_string()
+        } else {
+            "error".to_string()
+        },
+        pdd_version: pdd_version.clone(),
+        node_version,
+        min_node_version: MIN_NODE_VERSION.to_string(),
+        node_compatible,
+        install_kind: install_diag.current.kind.clone(),
+        current_bin: install_diag.current.path.clone(),
+        package_root: install_diag.current.package_root.clone(),
+        remediation: runtime_remediation,
+    };
+
+    let mut install_rems = Vec::new();
+    let mut inst_seen = HashSet::new();
+    let mut push_inst_rem = |r: Option<&str>| {
+        if let Some(s) = r {
+            if inst_seen.insert(s.to_string()) {
+                install_rems.push(s.to_string());
+            }
+        }
+    };
+
+    for dup in &install_diag.duplicates {
+        push_inst_rem(dup.remediation.as_deref());
+        let ver_text = dup
+            .version
+            .as_deref()
+            .map(clean_diag_text)
+            .unwrap_or_else(|| {
+                if dup.version_timed_out {
+                    "version timed out".to_string()
+                } else {
+                    "version unknown".to_string()
+                }
+            });
+        findings.push(DoctorFinding {
+            check: "installs".to_string(),
+            severity: if dup.shadows_current { "error" } else { "warn" }.to_string(),
+            code: if dup.shadows_current {
+                "path-shadowed"
+            } else {
+                "duplicate-install"
+            }
+            .to_string(),
+            message: format!(
+                "{} {} ({ver_text}, {})",
+                if dup.shadows_current {
+                    "PATH shadowed by"
+                } else {
+                    "Duplicate pdd install:"
+                },
+                clean_diag_text(&shorten_home_path(&dup.path, Some(&home))),
+                clean_diag_text(&dup.kind)
+            ),
+            path: Some(dup.path.clone()),
+            remediation: dup.remediation.clone(),
+        });
+    }
+
+    for split in &install_diag.shell_splits {
+        push_inst_rem(split.remediation.as_deref());
+        let ver_text = split
+            .version
+            .as_deref()
+            .map(|v| format!(" ({})", clean_diag_text(v)))
+            .unwrap_or_default();
+        let curr_ver = pdd_version
+            .as_deref()
+            .map(|v| format!(" ({})", clean_diag_text(v)))
+            .unwrap_or_default();
+        let resolved = split.resolved_path.as_deref().unwrap_or("");
+        findings.push(DoctorFinding {
+            check: "installs".to_string(),
+            severity: "error".to_string(),
+            code: "login-shell-split".to_string(),
+            message: format!(
+                "{} -lc resolves {}{ver_text} instead of {}{curr_ver}",
+                clean_diag_text(&split.name),
+                clean_diag_text(&shorten_home_path(resolved, Some(&home))),
+                clean_diag_text(&shorten_home_path(&install_diag.current.path, Some(&home)))
+            ),
+            path: split.resolved_path.clone(),
+            remediation: split.remediation.clone(),
+        });
+    }
+
+    if let Some(ref f) = install_diag.unscoped_npm.foreign {
+        push_inst_rem(install_diag.unscoped_npm.remediation.as_deref());
+        findings.push(DoctorFinding {
+            check: "installs".to_string(),
+            severity: "error".to_string(),
+            code: "unscoped-npm-foreign".to_string(),
+            message: format!(
+                "Unrelated npm package \"pdd\" at {}",
+                clean_diag_text(&shorten_home_path(f, Some(&home)))
+            ),
+            path: Some(f.clone()),
+            remediation: install_diag.unscoped_npm.remediation.clone(),
+        });
+    }
+    if let Some(ref l) = install_diag.unscoped_npm.legacy {
+        push_inst_rem(install_diag.unscoped_npm.remediation.as_deref());
+        findings.push(DoctorFinding {
+            check: "installs".to_string(),
+            severity: "error".to_string(),
+            code: "unscoped-npm-legacy".to_string(),
+            message: format!(
+                "Legacy unscoped npm package \"pdd\" at {}",
+                clean_diag_text(&shorten_home_path(l, Some(&home)))
+            ),
+            path: Some(l.clone()),
+            remediation: install_diag.unscoped_npm.remediation.clone(),
+        });
+    }
+
+    let (skills_check, skills_findings) = check_skills_health(
+        opts.package_root,
+        opts.env,
+        &home,
+        pdd_version.as_deref().unwrap_or("0.0.0"),
+    );
+    findings.extend(skills_findings);
+
+    let (mcp_check, mcp_findings) = check_mcp_health(opts.cwd, opts.env, &home, &install_diag);
+    findings.extend(mcp_findings);
+
+    let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
+    findings.extend(gh_findings);
+
+    let installs_check = DoctorInstallsCheck {
+        status: if install_diag.has_conflict {
+            "warn"
+        } else {
+            "ok"
+        }
+        .to_string(),
+        current: install_diag.current,
+        installs: install_diag.installs,
+        duplicates: install_diag.duplicates,
+        path_selected: install_diag.path_selected,
+        shadowed_on_path: install_diag.shadowed_on_path,
+        unscoped_npm: install_diag.unscoped_npm,
+        login_shells: install_diag.login_shells,
+        shell_splits: install_diag.shell_splits,
+        remediations: install_rems,
+    };
+
+    let actionable_count = findings
+        .iter()
+        .filter(|f| f.severity == "error" || f.severity == "warn")
+        .count();
+    let advisory_count = findings.iter().filter(|f| f.severity == "advisory").count();
+    let exit_code = if actionable_count > 0 { 1 } else { 0 };
+
+    let mut all_remediations = Vec::new();
+    for f in &findings {
+        if f.severity == "error" || f.severity == "warn" {
+            if let Some(ref r) = f.remediation {
+                if !all_remediations.contains(r) {
+                    all_remediations.push(r.clone());
+                }
+            }
+        }
+    }
+
+    DoctorReport {
+        schema_version: "pdd.doctor.v1".to_string(),
+        ok: exit_code == 0,
+        exit_code,
+        summary: DoctorSummary {
+            issues: actionable_count,
+            advisories: advisory_count,
+        },
+        checks: DoctorChecks {
+            runtime: runtime_check,
+            installs: installs_check,
+            skills: skills_check,
+            mcp: mcp_check,
+            gh: gh_check,
+        },
+        findings,
+        remediations: all_remediations,
+    }
+}
+
+pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String {
+    static BARE_RE: OnceLock<Regex> = OnceLock::new();
+    let bare_re =
+        BARE_RE.get_or_init(|| Regex::new(r"(?i)^pdd(?:\.(?:cmd|exe))?$").expect("valid"));
+
+    let fmt = |p: &str| clean_diag_text(&shorten_home_path(p, home));
+    let runtime = &report.checks.runtime;
+    let installs = &report.checks.installs;
+    let skills = &report.checks.skills;
+    let mcp = &report.checks.mcp;
+    let gh = &report.checks.gh;
+
+    let safe_version = clean_diag_text(runtime.pdd_version.as_deref().unwrap_or("unknown"));
+    let mut lines = vec![format!("pdd doctor ({safe_version})"), String::new()];
+
+    let runtime_icon = if runtime.status == "ok" { "✓" } else { "⚠" };
+    let display_current_bin = installs
+        .installs
+        .iter()
+        .find(|i| i.is_current)
+        .map(|i| i.path.as_str())
+        .unwrap_or(&runtime.current_bin);
+    let is_native = runtime.install_kind == "native-binary";
+    let node_detail = match (
+        is_native && runtime.status == "ok",
+        runtime.node_version.as_deref(),
+    ) {
+        (true, Some(v)) => format!("native binary (Node v{} on PATH)", clean_diag_text(v)),
+        (true, None) => "native binary".to_string(),
+        (false, Some(v)) if runtime.node_compatible => format!("Node v{}", clean_diag_text(v)),
+        (false, Some(v)) => format!(
+            "Node v{} (requires >= {})",
+            clean_diag_text(v),
+            clean_diag_text(&runtime.min_node_version)
+        ),
+        (false, None) => format!(
+            "Node not found (requires >= {})",
+            clean_diag_text(&runtime.min_node_version)
+        ),
+    };
+    lines.push(format!(
+        "{runtime_icon} CLI & Node      pdd {safe_version} ({} · {}) · {node_detail}",
+        clean_diag_text(&runtime.install_kind),
+        fmt(display_current_bin)
+    ));
+    if let Some(ref rem) = runtime.remediation {
+        lines.push(format!("    fix: {}", clean_diag_text(rem)));
+    }
+
+    let install_icon = if installs.status == "ok" {
+        "✓"
+    } else {
+        "⚠"
+    };
+    if installs.status == "ok" {
+        let matched: Vec<String> = installs
+            .login_shells
+            .iter()
+            .filter(|s| s.status == "match")
+            .map(|s| format!("{} -lc", clean_diag_text(&s.name)))
+            .collect();
+        let shell_text = if matched.is_empty() {
+            "no conflicts detected".to_string()
+        } else {
+            format!("{} match", matched.join(" & "))
+        };
+        lines.push(format!(
+            "{install_icon} Installs & PATH single install · {shell_text}"
+        ));
+    } else {
+        let count = installs.installs.len();
+        let split_note = if installs.shell_splits.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = installs
+                .shell_splits
+                .iter()
+                .map(|s| format!("{} -lc", clean_diag_text(&s.name)))
+                .collect();
+            format!("; {} mismatch", names.join(", "))
+        };
+        lines.push(format!(
+            "{install_icon} Installs & PATH {count} pdd install{} detected{split_note}",
+            if count == 1 { "" } else { "s" }
+        ));
+        for dup in &installs.duplicates {
+            let ver = dup
+                .version
+                .as_deref()
+                .map(clean_diag_text)
+                .unwrap_or_else(|| {
+                    if dup.version_timed_out {
+                        "version timed out".to_string()
+                    } else {
+                        "version unknown".to_string()
+                    }
+                });
+            let label = if dup.shadows_current {
+                "shadowing PATH".to_string()
+            } else {
+                clean_diag_text(&dup.kind)
+            };
+            lines.push(format!("  • {} ({ver}, {label})", fmt(&dup.path)));
+            if let Some(ref rem) = dup.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        for split in &installs.shell_splits {
+            let ver = split
+                .version
+                .as_deref()
+                .map(|v| format!(" ({})", clean_diag_text(v)))
+                .unwrap_or_default();
+            let curr_ver = if runtime.pdd_version.is_some() {
+                format!(" ({safe_version})")
+            } else {
+                String::new()
+            };
+            let resolved = split.resolved_path.as_deref().unwrap_or("");
+            lines.push(format!(
+                "  • shell split: {} -lc resolves {}{ver} instead of {}{curr_ver}",
+                clean_diag_text(&split.name),
+                fmt(resolved),
+                fmt(display_current_bin)
+            ));
+            if let Some(ref rem) = split.remediation {
+                if !installs
+                    .duplicates
+                    .iter()
+                    .any(|d| d.remediation.as_deref() == Some(rem.as_str()))
+                {
+                    lines.push(format!("    fix: {}", clean_diag_text(rem)));
+                }
+            }
+        }
+        if let Some(ref f) = installs.unscoped_npm.foreign {
+            lines.push(format!("  • unrelated npm package \"pdd\" at {}", fmt(f)));
+            if let Some(ref rem) = installs.unscoped_npm.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+        if let Some(ref l) = installs.unscoped_npm.legacy {
+            lines.push(format!("  • unscoped npm package \"pdd\" at {}", fmt(l)));
+            if let Some(ref rem) = installs.unscoped_npm.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+    }
+
+    let skills_icon = if skills.status == "ok" { "✓" } else { "⚠" };
+    if skills.status == "ok" {
+        let ok_parts: Vec<String> = skills
+            .roots
+            .iter()
+            .filter(|r| r.status == "current" || r.status == "plugin-managed")
+            .map(|r| {
+                if r.status == "plugin-managed" {
+                    format!("{} (plugin)", clean_diag_text(&r.agent))
+                } else {
+                    fmt(&r.root)
+                }
+            })
+            .collect();
+        let summary = if ok_parts.is_empty() {
+            "none configured".to_string()
+        } else {
+            ok_parts.join(", ")
+        };
+        lines.push(format!(
+            "{skills_icon} Agent skills    {summary} ({safe_version})"
+        ));
+    } else {
+        let skill_findings: Vec<&DoctorFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == "skills")
+            .collect();
+        lines.push(format!(
+            "{skills_icon} Agent skills    {} issue{} found",
+            skill_findings.len(),
+            if skill_findings.len() == 1 { "" } else { "s" }
+        ));
+        for f in skill_findings {
+            lines.push(format!("  • {}", clean_diag_text(&f.message)));
+            if let Some(ref rem) = f.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+    }
+
+    let mcp_icon = if mcp.status == "ok" {
+        "✓"
+    } else if mcp.status == "advisory" {
+        "–"
+    } else {
+        "⚠"
+    };
+    if mcp.agents.is_empty() {
+        lines.push("✓ Agent MCP       no supported coding agents detected".to_string());
+    } else if mcp.status == "ok" {
+        let all_pinned = mcp.agents.iter().all(|a| {
+            a.configured_bin
+                .as_deref()
+                .is_some_and(|b| !bare_re.is_match(b))
+        });
+        let names = mcp
+            .agents
+            .iter()
+            .map(|a| clean_diag_text(&a.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = if all_pinned {
+            "pinned to current pdd"
+        } else {
+            "configured"
+        };
+        lines.push(format!("{mcp_icon} Agent MCP       {names} ({label})"));
+    } else {
+        let mcp_findings: Vec<&DoctorFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == "mcp")
+            .collect();
+        let issue_count = mcp_findings
+            .iter()
+            .filter(|f| f.severity != "advisory")
+            .count();
+        let summary_label = if mcp.status == "advisory" {
+            format!("{} advisory", mcp_findings.len())
+        } else {
+            format!(
+                "{issue_count} issue{} found",
+                if issue_count == 1 { "" } else { "s" }
+            )
+        };
+        lines.push(format!("{mcp_icon} Agent MCP       {summary_label}"));
+        for f in mcp_findings {
+            lines.push(format!("  • {}", clean_diag_text(&f.message)));
+            if let Some(ref rem) = f.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
+    }
+
+    let gh_icon = if gh.status == "ok" { "✓" } else { "–" };
+    if gh.status == "ok" {
+        lines.push(format!(
+            "{gh_icon} GitHub CLI      gh signed in (ready for hosted interpreter runs)"
+        ));
+    } else {
+        let hint = gh
+            .remediation
+            .as_deref()
+            .map(|r| format!(" — {}", clean_diag_text(r)))
+            .unwrap_or_default();
+        let adv = clean_diag_text(gh.advisory.as_deref().unwrap_or(""));
+        lines.push(format!("{gh_icon} GitHub CLI      {adv}{hint}"));
+    }
+
+    lines.push(String::new());
+    if report.ok {
+        lines.push("Healthy: no actionable issues found.".to_string());
+    } else {
+        lines.push(format!(
+            "Found {} actionable issue{}.",
+            report.summary.issues,
+            if report.summary.issues == 1 { "" } else { "s" }
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+pub struct DoctorRunOutcome {
+    pub exit_code: i32,
+    pub report: DoctorReport,
+    pub output: String,
+}
+
+pub fn run_doctor<WOut: Write>(opts: &DoctorOptions<'_>, stdout: &mut WOut) -> DoctorRunOutcome {
+    let home = resolve_safe_home(opts.home, opts.env);
+    let report = collect_doctor_report(opts);
+    let output = if opts.json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        )
+    } else {
+        format_doctor_report(&report, (!home.is_empty()).then_some(home.as_str()))
+    };
+    let _ = stdout.write_all(output.as_bytes());
+    DoctorRunOutcome {
+        exit_code: report.exit_code,
+        report,
+        output,
+    }
+}

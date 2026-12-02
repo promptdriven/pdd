@@ -1,0 +1,756 @@
+//! Local Codex/Claude credential reading, ANSI-wrapped token unwrapping, provider detection,
+//! symlink guards, and refresh_token scrubbing matching `src/accounts/import-auth.mjs`.
+
+use crate::cloud::state::{
+    local_claude_paths, local_codex_auth_path, local_codex_home, pdd_managed_codex_home,
+};
+use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
+use pdd_infra::fs_safe::metadata_uid;
+use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
+use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub fn strip_ansi_text(raw: &str) -> String {
+    static OSC_RE: OnceLock<Regex> = OnceLock::new();
+    static CSI_RE: OnceLock<Regex> = OnceLock::new();
+    static ESC_RE: OnceLock<Regex> = OnceLock::new();
+    let osc = OSC_RE.get_or_init(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").expect("re"));
+    let csi = CSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("re"));
+    let esc = ESC_RE.get_or_init(|| Regex::new(r"\x1b[@-Z\\-_]").expect("re"));
+    let s = osc.replace_all(raw, "");
+    let s = csi.replace_all(&s, "");
+    let s = esc.replace_all(&s, "");
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn unwrap_claude_token_lines(clean_text: &str) -> String {
+    static TAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static CONT_RE: OnceLock<Regex> = OnceLock::new();
+    let tail_re =
+        TAIL_RE.get_or_init(|| Regex::new(r"(sk-ant-oat[A-Za-z0-9_-]{8,})\s*$").expect("re"));
+    let cont_re = CONT_RE.get_or_init(|| Regex::new(r"^\s*([A-Za-z0-9_-]+)\s*$").expect("re"));
+
+    let lines: Vec<&str> = clean_text.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let mut cur = lines[i].to_string();
+        let tail_len = tail_re
+            .captures(&cur)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().len());
+        if let Some(mut tok_len) = tail_len {
+            if cur.trim_end().len() >= 50 || tok_len >= 45 {
+                cur = cur.trim_end().to_string();
+                while i + 1 < lines.len() {
+                    let Some(cont_caps) = cont_re.captures(lines[i + 1]) else {
+                        break;
+                    };
+                    let frag = cont_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    if tok_len >= 95
+                        && !frag
+                            .bytes()
+                            .any(|b| b.is_ascii_digit() || b == b'_' || b == b'-')
+                    {
+                        break;
+                    }
+                    cur.push_str(frag);
+                    tok_len += frag.len();
+                    i += 1;
+                }
+            }
+        }
+        out.push(cur);
+        i += 1;
+    }
+    out.join("\n")
+}
+
+pub fn extract_claude_token(text: &str) -> Option<String> {
+    static TOK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TOK_RE.get_or_init(|| Regex::new(r"\b(sk-ant-oat[A-Za-z0-9_-]{8,})\b").expect("re"));
+    let unwrapped = unwrap_claude_token_lines(&strip_ansi_text(text));
+    re.captures(&unwrapped)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn remember_codex_payload_secrets(raw: &Value) {
+    remember_secrets_from_json(raw);
+    if let Some(tokens) = raw.get("tokens").and_then(Value::as_object) {
+        for val in tokens.values() {
+            if let Some(s) = val.as_str() {
+                if s.len() >= 8 {
+                    remember_secret(s);
+                }
+            }
+        }
+    }
+}
+
+fn remember_claude_payload_secrets(parsed: &Value) {
+    static KEY_RE: OnceLock<Regex> = OnceLock::new();
+    remember_secrets_from_json(parsed);
+    if let Some(env_val) = parsed.get("env") {
+        remember_secrets_from_json(env_val);
+    }
+    for k in ["oauth_token", "claude_oauth_token"] {
+        if let Some(s) = parsed.get(k).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                remember_secret(s);
+                remember_secret(s.trim());
+            }
+        }
+    }
+    if let Some(oauth) = parsed.get("claudeAiOauth").and_then(Value::as_object) {
+        remember_secrets_from_json(&Value::Object(oauth.clone()));
+        let key_re =
+            KEY_RE.get_or_init(|| Regex::new(r"(?i)token|secret|key|credential").expect("re"));
+        for (k, v) in oauth {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && (key_re.is_match(k) || t.starts_with("sk-")) {
+                    remember_secret(s);
+                    remember_secret(t);
+                }
+            }
+        }
+    }
+}
+
+fn parse_claude_expires_at_ms(val: &Value) -> Option<i64> {
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    match val {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let num_re = NUM_RE.get_or_init(|| Regex::new(r"^-?\d+(?:\.\d+)?$").expect("re"));
+            if num_re.is_match(t) {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f as i64)
+            } else {
+                parse_iso_to_epoch_ms(t)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_claude_token_text(
+    raw_text: &str,
+    target: &str,
+    now_ms: i64,
+    allow_bare_token: bool,
+) -> Result<Option<String>, CloudAccountsError> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw_text) {
+        remember_claude_payload_secrets(&parsed);
+        if let Some(obj) = parsed.as_object() {
+            let candidate = obj
+                .get("env")
+                .and_then(|e| e.get("CLAUDE_CODE_OAUTH_TOKEN"))
+                .or_else(|| obj.get("oauth_token"))
+                .or_else(|| obj.get("claude_oauth_token"))
+                .and_then(Value::as_str);
+            if let Some(cand) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+                if !cand.chars().any(char::is_whitespace) {
+                    remember_secret(cand);
+                    return Ok(Some(cand.to_string()));
+                }
+            }
+            if let Some(oauth) = obj.get("claudeAiOauth").and_then(Value::as_object) {
+                if let Some(raw_exp) = oauth.get("expiresAt") {
+                    let is_empty_str = raw_exp.as_str().is_some_and(|s| s.trim().is_empty());
+                    if !raw_exp.is_null() && !is_empty_str {
+                        let exp_ms = parse_claude_expires_at_ms(raw_exp);
+                        if exp_ms.is_none_or(|ms| ms <= now_ms + 60_000) {
+                            return Err(CloudAccountsError::new(
+                                format!(
+                                    "{target} contains an expired short-lived Claude OAuth access token. Run pdd accounts add --provider claude or claude setup-token."
+                                ),
+                                "expired_local_login",
+                            ));
+                        }
+                    }
+                }
+                if let Some(tok) = oauth
+                    .get("accessToken")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+                {
+                    remember_secret(tok);
+                    return Ok(Some(tok.to_string()));
+                }
+                return Ok(None);
+            }
+            if let Some(ext) = extract_claude_token(raw_text) {
+                remember_secret(&ext);
+                return Ok(Some(ext));
+            }
+            return Ok(None);
+        }
+        if let Some(s) = parsed.as_str() {
+            let cand = extract_claude_token(s).or_else(|| {
+                allow_bare_token
+                    .then(|| s.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            });
+            if let Some(tok) = cand.filter(|t| !t.chars().any(char::is_whitespace)) {
+                remember_secret(&tok);
+                return Ok(Some(tok));
+            }
+        }
+        return Ok(None);
+    }
+
+    let cand = extract_claude_token(raw_text).or_else(|| {
+        allow_bare_token
+            .then(|| raw_text.trim().to_string())
+            .filter(|t| !t.is_empty())
+    });
+    if let Some(tok) = cand.filter(|t| !t.chars().any(char::is_whitespace)) {
+        remember_secret(&tok);
+        return Ok(Some(tok));
+    }
+    Ok(None)
+}
+
+fn has_claude_json_credentials(raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    if obj
+        .get("env")
+        .and_then(|e| e.get("CLAUDE_CODE_OAUTH_TOKEN"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if obj
+        .get("oauth_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get("claude_oauth_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(o) = obj.get("claudeAiOauth").and_then(Value::as_object) {
+        return o
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || o.contains_key("expiresAt")
+            || o.get("refreshToken")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+    }
+    false
+}
+
+pub struct CodexAuthBundle {
+    auth_path: PathBuf,
+    auth_json: Value,
+    bundle: Value,
+}
+
+impl CodexAuthBundle {
+    pub fn auth_path(&self) -> &Path {
+        &self.auth_path
+    }
+
+    pub fn auth_json(&self) -> &Value {
+        &self.auth_json
+    }
+
+    pub fn bundle(&self) -> &Value {
+        &self.bundle
+    }
+}
+
+pub fn read_codex_full_auth_bundle(
+    env: &BTreeMap<String, String>,
+    explicit_auth_path: Option<&Path>,
+) -> Result<CodexAuthBundle, CloudAccountsError> {
+    let auth_path = explicit_auth_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| local_codex_auth_path(env));
+    let raw_str = fs::read_to_string(&auth_path).map_err(|_| {
+        CloudAccountsError::new(
+            format!(
+                "No Codex login found at {}. Run codex login first.",
+                auth_path.display()
+            ),
+            "missing_local_login",
+        )
+    })?;
+    let raw: Value = serde_json::from_str(&raw_str).map_err(|_| {
+        CloudAccountsError::new(
+            format!(
+                "No Codex login found at {}. Run codex login first.",
+                auth_path.display()
+            ),
+            "missing_local_login",
+        )
+    })?;
+    remember_codex_payload_secrets(&raw);
+    let Some(tokens) = raw.get("tokens").and_then(Value::as_object) else {
+        return Err(CloudAccountsError::new(
+            "Local Codex auth.json is missing OAuth tokens (access_token, refresh_token, id_token, account_id). Run codex login first.",
+            "invalid_local_login",
+        ));
+    };
+    let has_access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_refresh = tokens
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_access && !has_refresh {
+        return Err(CloudAccountsError::new(
+            "Local Codex auth.json already has a stripped refresh token. Run pdd accounts add --provider codex to sign in fresh.",
+            "already_stripped",
+        ));
+    }
+    let missing: Vec<&str> = ["access_token", "refresh_token", "id_token", "account_id"]
+        .into_iter()
+        .filter(|k| {
+            !tokens
+                .get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    if !missing.is_empty() {
+        let plural = if missing.len() > 1 { "s" } else { "" };
+        return Err(CloudAccountsError::new(
+            format!(
+                "Local Codex auth.json is missing required OAuth token field{plural}: {}. Run codex login first.",
+                missing.join(", ")
+            ),
+            "invalid_local_login",
+        ));
+    }
+
+    let bundle = json!({
+        "auth_json": {
+            "OPENAI_API_KEY": raw.get("OPENAI_API_KEY").cloned().unwrap_or(Value::Null),
+            "tokens": {
+                "access_token": tokens["access_token"].as_str().unwrap_or("").trim(),
+                "refresh_token": tokens["refresh_token"].as_str().unwrap_or("").trim(),
+                "id_token": tokens["id_token"].as_str().unwrap_or("").trim(),
+                "account_id": tokens["account_id"].as_str().unwrap_or("").trim(),
+            }
+        }
+    });
+
+    Ok(CodexAuthBundle {
+        auth_path,
+        auth_json: raw,
+        bundle,
+    })
+}
+
+pub fn read_local_claude_token(
+    env: &BTreeMap<String, String>,
+    extra_text: &str,
+    now_ms: Option<i64>,
+) -> Result<String, CloudAccountsError> {
+    let now = now_ms.unwrap_or_else(now_epoch_ms);
+    if !extra_text.trim().is_empty() {
+        if let Some(tok) = parse_claude_token_text(extra_text, "stdin", now, false)? {
+            return Ok(tok);
+        }
+    }
+    if let Some(env_tok) = env
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        remember_secret(env_tok);
+        return Ok(env_tok.to_string());
+    }
+    let settings_path = local_claude_paths(env).settings_path().to_path_buf();
+    let creds_path = settings_path
+        .parent()
+        .map(|p| p.join(".credentials.json"))
+        .unwrap_or_else(|| PathBuf::from(".credentials.json"));
+    for cand in [settings_path, creds_path] {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            if let Some(tok) = parse_claude_token_text(&raw, &cand.to_string_lossy(), now, false)? {
+                return Ok(tok);
+            }
+        }
+    }
+    Err(CloudAccountsError::new(
+        "No Claude OAuth token found. Run pdd accounts add --provider claude or claude setup-token, or pass CLAUDE_CODE_OAUTH_TOKEN.",
+        "missing_local_login",
+    ))
+}
+
+pub fn read_claude_token_from_path(
+    from_path: &Path,
+    now_ms: Option<i64>,
+) -> Result<String, CloudAccountsError> {
+    let now = now_ms.unwrap_or_else(now_epoch_ms);
+    let is_dir = fs::metadata(from_path).is_ok_and(|m| m.file_type().is_dir());
+    if is_dir {
+        let settings_path = from_path.join("settings.json");
+        let creds_path = from_path.join(".credentials.json");
+        let mut found_any = false;
+        let mut last_path = settings_path.clone();
+        for p in [&settings_path, &creds_path] {
+            if let Ok(raw) = fs::read_to_string(p) {
+                found_any = true;
+                last_path = p.clone();
+                if let Some(tok) = parse_claude_token_text(&raw, &p.to_string_lossy(), now, false)?
+                {
+                    return Ok(tok);
+                }
+            }
+        }
+        if !found_any {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "No Claude token file found at {} or {}.",
+                    settings_path.display(),
+                    creds_path.display()
+                ),
+                "missing_local_login",
+            ));
+        }
+        return Err(CloudAccountsError::new(
+            format!(
+                "No valid Claude OAuth token found in {}.",
+                last_path.display()
+            ),
+            "invalid_local_login",
+        ));
+    }
+
+    let raw = fs::read_to_string(from_path).map_err(|_| {
+        CloudAccountsError::new(
+            format!("No Claude token file found at {}.", from_path.display()),
+            "missing_local_login",
+        )
+    })?;
+    if let Some(tok) = parse_claude_token_text(&raw, &from_path.to_string_lossy(), now, true)? {
+        return Ok(tok);
+    }
+    Err(CloudAccountsError::new(
+        format!(
+            "No valid Claude OAuth token found in {}.",
+            from_path.display()
+        ),
+        "invalid_local_login",
+    ))
+}
+
+fn resolve_allowed_import_auth_file(
+    auth_path: &Path,
+    env: &BTreeMap<String, String>,
+    action: &str,
+) -> Result<PathBuf, CloudAccountsError> {
+    let refuse = || {
+        CloudAccountsError::new(
+            format!(
+                "Refusing to {action} symlinked Codex credential file: {}",
+                auth_path.display()
+            ),
+            "symlink_refused",
+        )
+    };
+    let real_target = fs::canonicalize(auth_path).map_err(|_| refuse())?;
+    if !fs::metadata(&real_target).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(refuse());
+    }
+    if let Some(parent) = real_target.parent() {
+        let dir_ok = fs::symlink_metadata(parent)
+            .is_ok_and(|st| !st.file_type().is_symlink() && st.file_type().is_dir());
+        if !dir_ok {
+            return Err(refuse());
+        }
+    }
+    let managed_home = pdd_managed_codex_home(env);
+    if is_path_at_or_inside(&real_target, &managed_home) {
+        return Err(refuse());
+    }
+    if let Ok(real_managed) = fs::canonicalize(&managed_home) {
+        if is_path_at_or_inside(&real_target, &real_managed) {
+            return Err(refuse());
+        }
+    }
+    Ok(real_target)
+}
+
+pub struct ResolvedCodexImportSource {
+    auth_path: PathBuf,
+    probe_codex_home: Option<PathBuf>,
+}
+
+impl ResolvedCodexImportSource {
+    pub fn auth_path(&self) -> &Path {
+        &self.auth_path
+    }
+
+    pub fn probe_codex_home(&self) -> Option<&Path> {
+        self.probe_codex_home.as_deref()
+    }
+}
+
+pub fn resolve_codex_import_source(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    from_option: Option<&str>,
+) -> Result<ResolvedCodexImportSource, CloudAccountsError> {
+    let default_auth = local_codex_auth_path(env);
+    let Some(from_str) = from_option.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ResolvedCodexImportSource {
+            auth_path: default_auth,
+            probe_codex_home: Some(local_codex_home(env)),
+        });
+    };
+    let resolved = resolve_absolute(&cwd.join(from_str));
+    if let Ok(st) = fs::symlink_metadata(&resolved) {
+        if st.file_type().is_symlink() {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Refusing to import symlinked Codex credential path: {}",
+                    resolved.display()
+                ),
+                "symlink_refused",
+            ));
+        }
+        if st.file_type().is_dir() {
+            return Ok(ResolvedCodexImportSource {
+                auth_path: resolved.join("auth.json"),
+                probe_codex_home: Some(resolved),
+            });
+        }
+    }
+    Ok(ResolvedCodexImportSource {
+        auth_path: resolved,
+        probe_codex_home: None,
+    })
+}
+
+pub fn assert_non_symlink_import_file(
+    auth_path: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<PathBuf, CloudAccountsError> {
+    if let Some(parent) = auth_path.parent() {
+        if fs::symlink_metadata(parent).is_ok_and(|st| st.file_type().is_symlink()) {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Refusing to import Codex credential file from symlinked directory: {}",
+                    parent.display()
+                ),
+                "symlink_refused",
+            ));
+        }
+    }
+    match fs::symlink_metadata(auth_path) {
+        Ok(st) if st.file_type().is_symlink() => {
+            resolve_allowed_import_auth_file(auth_path, env, "import")
+        }
+        _ => Ok(auth_path.to_path_buf()),
+    }
+}
+
+pub fn scrub_imported_codex_source_refresh_token(
+    auth_path: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<bool, CloudAccountsError> {
+    if let Some(dir) = auth_path.parent() {
+        let Ok(dir_st) = fs::symlink_metadata(dir) else {
+            return Ok(false);
+        };
+        if dir_st.file_type().is_symlink() {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Refusing to rewrite Codex credential file in symlinked directory: {}",
+                    dir.display()
+                ),
+                "symlink_refused",
+            ));
+        }
+        if !dir_st.file_type().is_dir() {
+            return Ok(false);
+        }
+    }
+    let Ok(st) = fs::symlink_metadata(auth_path) else {
+        return Ok(false);
+    };
+    let target_file = if st.file_type().is_symlink() {
+        resolve_allowed_import_auth_file(auth_path, env, "rewrite")?
+    } else if st.file_type().is_file() {
+        auth_path.to_path_buf()
+    } else {
+        return Ok(false);
+    };
+
+    let Ok(raw_text) = fs::read_to_string(&target_file) else {
+        return Ok(false);
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text) else {
+        return Ok(false);
+    };
+    let has_refresh = parsed
+        .pointer("/tokens/refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_refresh {
+        return Ok(false);
+    }
+    remember_codex_payload_secrets(&parsed);
+    if let Some(tokens) = parsed.get_mut("tokens").and_then(Value::as_object_mut) {
+        tokens.insert("refresh_token".to_string(), Value::String(String::new()));
+    }
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "{}".to_string())
+    );
+    write_atomic_private(&target_file, text.as_bytes(), 0o700, 0o600)
+        .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+    Ok(true)
+}
+
+pub fn detect_import_provider(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    from_option: Option<&str>,
+    now_ms: Option<i64>,
+) -> Result<&'static str, CloudAccountsError> {
+    if let Some(from_str) = from_option.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_absolute(&cwd.join(from_str));
+        if let Some(parent) = resolved.parent() {
+            if let Ok(pst) = fs::symlink_metadata(parent) {
+                if pst.file_type().is_symlink() && metadata_uid(&pst) != 0 {
+                    return Err(CloudAccountsError::new(
+                        format!(
+                            "Refusing to import credential file from symlinked directory: {}. Pass a real non-symlinked credential directory or file to --from, then rerun.",
+                            parent.display()
+                        ),
+                        "symlink_refused",
+                    ));
+                }
+            }
+        }
+        let raw_st = fs::symlink_metadata(&resolved).ok();
+        if raw_st.as_ref().is_some_and(|s| s.file_type().is_symlink()) {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Refusing to import symlinked credential path: {}. Pass the real credential file or directory path to --from (not a symlink), then rerun.",
+                    resolved.display()
+                ),
+                "symlink_refused",
+            ));
+        }
+        let check_regular = |p: &Path| -> Result<bool, CloudAccountsError> {
+            match fs::symlink_metadata(p) {
+                Ok(st) if st.file_type().is_symlink() => Err(CloudAccountsError::new(
+                    format!(
+                        "Refusing to import symlinked credential file: {}. Pass a real non-symlinked credential file to --from, then rerun.",
+                        p.display()
+                    ),
+                    "symlink_refused",
+                )),
+                Ok(st) => Ok(st.file_type().is_file()),
+                Err(_) => Ok(false),
+            }
+        };
+
+        if raw_st.as_ref().is_some_and(|s| s.file_type().is_dir()) {
+            let auth_cand = resolved.join("auth.json");
+            if check_regular(&auth_cand)? {
+                if let Ok(raw_text) = fs::read_to_string(&auth_cand) {
+                    if let Ok(raw) = serde_json::from_str::<Value>(&raw_text) {
+                        remember_codex_payload_secrets(&raw);
+                        if raw.get("tokens").is_some_and(Value::is_object) {
+                            return Ok("codex");
+                        }
+                    }
+                }
+            }
+            for fname in ["settings.json", ".credentials.json"] {
+                let cand = resolved.join(fname);
+                if !check_regular(&cand)? {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&cand) {
+                    if let Ok(raw) = serde_json::from_str::<Value>(&txt) {
+                        remember_claude_payload_secrets(&raw);
+                        if has_claude_json_credentials(&raw) {
+                            return Ok("claude");
+                        }
+                    }
+                    if let Some(ext) = extract_claude_token(&txt) {
+                        remember_secret(&ext);
+                        return Ok("claude");
+                    }
+                }
+            }
+            return Ok("codex");
+        }
+
+        if !raw_st.as_ref().is_some_and(|s| s.file_type().is_file()) {
+            return Ok("codex");
+        }
+        if let Ok(txt) = fs::read_to_string(&resolved) {
+            if let Ok(raw) = serde_json::from_str::<Value>(&txt) {
+                remember_codex_payload_secrets(&raw);
+                remember_claude_payload_secrets(&raw);
+                if raw.get("tokens").is_some_and(Value::is_object) {
+                    return Ok("codex");
+                }
+                if has_claude_json_credentials(&raw) {
+                    return Ok("claude");
+                }
+            }
+            if let Some(ext) = extract_claude_token(&txt) {
+                remember_secret(&ext);
+                return Ok("claude");
+            }
+        }
+        return Ok("codex");
+    }
+
+    if let Ok(raw_text) = fs::read_to_string(local_codex_auth_path(env)) {
+        if let Ok(raw) = serde_json::from_str::<Value>(&raw_text) {
+            remember_codex_payload_secrets(&raw);
+            if let Some(t) = raw.get("tokens").and_then(Value::as_object) {
+                if ["access_token", "refresh_token", "id_token", "account_id"]
+                    .iter()
+                    .all(|k| {
+                        t.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                {
+                    return Ok("codex");
+                }
+            }
+        }
+    }
+    match read_local_claude_token(env, "", now_ms) {
+        Ok(_) => return Ok("claude"),
+        Err(err) if err.code() == "expired_local_login" => return Ok("claude"),
+        Err(_) => {}
+    }
+    Ok("codex")
+}

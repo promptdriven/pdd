@@ -1,0 +1,817 @@
+//! Local `accounts-state.json` persistence, managed/user path resolution,
+//! scrypt Claude token fingerprinting, and Codex auth bundle sanitization.
+
+use super::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+use crate::core::types::{
+    base64url_decode, iso_from_epoch_ms, now_epoch_ms, scrypt_derive, CLOUD_PROVIDERS,
+};
+use pdd_infra::fs_safe::{
+    is_path_at_or_inside, read_json_object_quiet, resolve_pdd_state_base, write_atomic_private,
+};
+use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub fn accounts_state_path(env: &BTreeMap<String, String>) -> PathBuf {
+    resolve_pdd_state_base(env).join("accounts-state.json")
+}
+
+pub fn pdd_managed_codex_home(env: &BTreeMap<String, String>) -> PathBuf {
+    resolve_pdd_state_base(env).join("codex-home")
+}
+
+pub fn managed_codex_auth_path(env: &BTreeMap<String, String>) -> PathBuf {
+    pdd_managed_codex_home(env).join("auth.json")
+}
+
+pub fn managed_codex_config_path(env: &BTreeMap<String, String>) -> PathBuf {
+    pdd_managed_codex_home(env).join("config.toml")
+}
+
+pub fn pdd_managed_claude_home(env: &BTreeMap<String, String>) -> PathBuf {
+    resolve_pdd_state_base(env).join("claude-home")
+}
+
+pub fn managed_claude_settings_path(env: &BTreeMap<String, String>) -> PathBuf {
+    pdd_managed_claude_home(env).join("settings.json")
+}
+
+pub fn resolve_home_dir(env: &BTreeMap<String, String>) -> PathBuf {
+    env.get("HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn claude_token_fingerprint(token: &str) -> String {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let derived = scrypt_derive(
+        clean.as_bytes(),
+        b"pdd-managed-claude-token-v1",
+        16_384,
+        8,
+        1,
+        32,
+    );
+    hex::encode(derived)
+}
+
+pub fn normalize_token_hashes(value: Option<&Value>) -> Vec<String> {
+    static HEX64_RE: OnceLock<Regex> = OnceLock::new();
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let re = HEX64_RE.get_or_init(|| Regex::new(r"^[a-fA-F0-9]{64}$").expect("re"));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim) {
+            if re.is_match(s) {
+                let lower = s.to_ascii_lowercase();
+                if seen.insert(lower.clone()) {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn opt_str_val(obj: &Map<String, Value>, key: &str) -> Value {
+    match obj.get(key).and_then(Value::as_str) {
+        Some(s) => Value::String(s.to_string()),
+        None => Value::Null,
+    }
+}
+
+fn opt_nonempty_str_val(obj: &Map<String, Value>, key: &str) -> Value {
+    match obj
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => Value::String(s.to_string()),
+        None => Value::Null,
+    }
+}
+
+fn opt_finite_num_val(obj: &Map<String, Value>, key: &str) -> Value {
+    match obj
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        Some(n) => obj.get(key).cloned().unwrap_or_else(|| json!(n)),
+        None => Value::Null,
+    }
+}
+
+fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
+    let account_id = entry
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = entry
+        .get("label")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| account_id.clone());
+    let state = entry
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ready")
+        .to_string();
+    let is_owner = entry
+        .get("is_owner")
+        .and_then(Value::as_bool)
+        .map(Value::Bool)
+        .unwrap_or(Value::Null);
+    let auto_rotate = entry
+        .get("auto_rotate")
+        .and_then(Value::as_bool)
+        .map(Value::Bool)
+        .unwrap_or(Value::Null);
+
+    json!({
+        "account_id": account_id,
+        "label": label,
+        "provider": provider,
+        "is_owner": is_owner,
+        "state": state,
+        "lease_id": opt_str_val(entry, "lease_id"),
+        "leased_at": opt_str_val(entry, "leased_at"),
+        "expires_at": opt_str_val(entry, "expires_at"),
+        "last_refresh_at": opt_str_val(entry, "last_refresh_at"),
+        "access_token_expires_at": opt_str_val(entry, "access_token_expires_at"),
+        "materialized_local": entry.get("materialized_local").and_then(Value::as_bool) == Some(true),
+        "delivery_mode": opt_str_val(entry, "delivery_mode"),
+        "anthropic_base_url": opt_str_val(entry, "anthropic_base_url"),
+        "managed_anthropic_base_url": entry.get("managed_anthropic_base_url").and_then(Value::as_bool) == Some(true),
+        "codex_gateway_url": opt_str_val(entry, "codex_gateway_url"),
+        "codex_backend_api_url": opt_str_val(entry, "codex_backend_api_url"),
+        "auto_rotate": auto_rotate,
+        "managed_codex_gateway": entry.get("managed_codex_gateway").and_then(Value::as_bool) == Some(true),
+        "previous_codex_model_provider": opt_nonempty_str_val(entry, "previous_codex_model_provider"),
+        "five_hour_used_percent": opt_finite_num_val(entry, "five_hour_used_percent"),
+        "five_hour_reset_at": opt_str_val(entry, "five_hour_reset_at"),
+        "weekly_used_percent": opt_finite_num_val(entry, "weekly_used_percent"),
+        "weekly_reset_at": opt_str_val(entry, "weekly_reset_at"),
+    })
+}
+
+fn normalize_reauth_map(source: Option<&Value>) -> Map<String, Value> {
+    let mut reauth = Map::new();
+    if let Some(obj) = source.and_then(Value::as_object) {
+        for (acc_id, meta) in obj {
+            if !acc_id.is_empty() {
+                if let Some(m) = meta.as_object() {
+                    let marked_at = m
+                        .get("marked_at")
+                        .and_then(Value::as_str)
+                        .map(|s| Value::String(s.to_string()))
+                        .unwrap_or(Value::Null);
+                    reauth.insert(acc_id.clone(), json!({ "marked_at": marked_at }));
+                }
+            }
+        }
+    }
+    reauth
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudAccountsState {
+    enrolled: bool,
+    providers: Vec<String>,
+    active: Map<String, Value>,
+    cooling: Map<String, Value>,
+    reauth: Map<String, Value>,
+    managed_claude_token_hashes: Vec<String>,
+    updated_at: Option<String>,
+}
+
+impl CloudAccountsState {
+    pub fn empty() -> Self {
+        Self {
+            enrolled: false,
+            providers: Vec::new(),
+            active: Map::new(),
+            cooling: Map::new(),
+            reauth: Map::new(),
+            managed_claude_token_hashes: Vec::new(),
+            updated_at: None,
+        }
+    }
+
+    pub fn enrolled(&self) -> bool {
+        self.enrolled
+    }
+
+    pub fn providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    pub fn active(&self) -> &Map<String, Value> {
+        &self.active
+    }
+
+    pub fn active_for(&self, provider: &str) -> Option<&Map<String, Value>> {
+        self.active.get(provider).and_then(Value::as_object)
+    }
+
+    pub fn cooling(&self) -> &Map<String, Value> {
+        &self.cooling
+    }
+
+    pub fn reauth(&self) -> &Map<String, Value> {
+        &self.reauth
+    }
+
+    pub fn managed_claude_token_hashes(&self) -> &[String] {
+        &self.managed_claude_token_hashes
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("enrolled".to_string(), Value::Bool(self.enrolled));
+        if let Some(ref ts) = self.updated_at {
+            obj.insert("updated_at".to_string(), Value::String(ts.clone()));
+        }
+        obj.insert(
+            "providers".to_string(),
+            Value::Array(self.providers.iter().cloned().map(Value::String).collect()),
+        );
+        obj.insert("active".to_string(), Value::Object(self.active.clone()));
+        obj.insert("cooling".to_string(), Value::Object(self.cooling.clone()));
+        if !self.reauth.is_empty() {
+            obj.insert("reauth".to_string(), Value::Object(self.reauth.clone()));
+        }
+        if !self.managed_claude_token_hashes.is_empty() {
+            obj.insert(
+                "managed_claude_token_hashes".to_string(),
+                Value::Array(
+                    self.managed_claude_token_hashes
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
+pub struct StateUpdate {
+    pub enrolled: bool,
+    pub providers: Vec<String>,
+    pub active: Map<String, Value>,
+    pub cooling: Map<String, Value>,
+    pub reauth: Option<Map<String, Value>>,
+    pub managed_claude_token_hashes: Option<Vec<String>>,
+}
+
+pub fn read_cloud_accounts_state(env: &BTreeMap<String, String>) -> CloudAccountsState {
+    let Some(raw) = read_json_object_quiet(&accounts_state_path(env)) else {
+        return CloudAccountsState::empty();
+    };
+    let mut active = Map::new();
+    if let Some(active_obj) = raw.get("active").and_then(Value::as_object) {
+        for provider in CLOUD_PROVIDERS {
+            if let Some(entry) = active_obj.get(*provider).and_then(Value::as_object) {
+                if entry
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    active.insert(
+                        (*provider).to_string(),
+                        normalize_active_entry(provider, entry),
+                    );
+                }
+            }
+        }
+    }
+    let mut provider_set: Vec<String> = Vec::new();
+    if let Some(arr) = raw.get("providers").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                if CLOUD_PROVIDERS.contains(&p) && !provider_set.iter().any(|x| x == p) {
+                    provider_set.push(p.to_string());
+                }
+            }
+        }
+    }
+    for k in active.keys() {
+        if !provider_set.iter().any(|x| x == k) {
+            provider_set.push(k.clone());
+        }
+    }
+    let cooling = raw
+        .get("cooling")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let reauth = normalize_reauth_map(raw.get("reauth"));
+    let managed_claude_token_hashes =
+        normalize_token_hashes(raw.get("managed_claude_token_hashes"));
+    CloudAccountsState {
+        enrolled: raw.get("enrolled").and_then(Value::as_bool) == Some(true),
+        providers: provider_set,
+        active,
+        cooling,
+        reauth,
+        managed_claude_token_hashes,
+        updated_at: raw
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(String::from),
+    }
+}
+
+pub fn write_cloud_accounts_state(
+    update: &StateUpdate,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+) -> Result<CloudAccountsState, String> {
+    let mut active = Map::new();
+    for provider in CLOUD_PROVIDERS {
+        if let Some(entry) = update.active.get(*provider).and_then(Value::as_object) {
+            if entry
+                .get("account_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                active.insert(
+                    (*provider).to_string(),
+                    normalize_active_entry(provider, entry),
+                );
+            }
+        }
+    }
+    let mut providers = Vec::new();
+    for p in &update.providers {
+        if CLOUD_PROVIDERS.contains(&p.as_str()) && !providers.iter().any(|x| x == p) {
+            providers.push(p.clone());
+        }
+    }
+    for k in active.keys() {
+        if !providers.iter().any(|x| x == k) {
+            providers.push(k.clone());
+        }
+    }
+
+    let existing = if update.reauth.is_none() || update.managed_claude_token_hashes.is_none() {
+        Some(read_cloud_accounts_state(env))
+    } else {
+        None
+    };
+
+    let reauth = match &update.reauth {
+        Some(r) => normalize_reauth_map(Some(&Value::Object(r.clone()))),
+        None => {
+            if update.enrolled || !providers.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|e| e.reauth.clone())
+                    .unwrap_or_default()
+            } else {
+                Map::new()
+            }
+        }
+    };
+
+    let hashes_raw = match &update.managed_claude_token_hashes {
+        Some(h) => Some(Value::Array(h.iter().cloned().map(Value::String).collect())),
+        None => existing.as_ref().map(|e| {
+            Value::Array(
+                e.managed_claude_token_hashes
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            )
+        }),
+    };
+    let managed_claude_token_hashes = normalize_token_hashes(hashes_raw.as_ref());
+
+    let state = CloudAccountsState {
+        enrolled: update.enrolled,
+        providers,
+        active,
+        cooling: update.cooling.clone(),
+        reauth,
+        managed_claude_token_hashes,
+        updated_at: Some(iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms))),
+    };
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&state.to_json_value()).map_err(|e| e.to_string())?
+    );
+    write_atomic_private(&accounts_state_path(env), text.as_bytes(), 0o700, 0o600)?;
+    Ok(state)
+}
+
+pub fn mark_local_account_reauth_required(
+    account_id: &str,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+) -> Option<CloudAccountsState> {
+    if account_id.is_empty() {
+        return None;
+    }
+    let now_iso = iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms));
+    let saved = read_cloud_accounts_state(env);
+    let mut next_active = saved.active.clone();
+    for entry in next_active.values_mut() {
+        if let Some(obj) = entry.as_object_mut() {
+            if obj.get("account_id").and_then(Value::as_str) == Some(account_id)
+                && obj.get("state").and_then(Value::as_str) != Some("reauth_required")
+            {
+                obj.insert(
+                    "state".to_string(),
+                    Value::String("reauth_required".to_string()),
+                );
+            }
+        }
+    }
+    let mut next_reauth = saved.reauth.clone();
+    next_reauth.insert(account_id.to_string(), json!({ "marked_at": now_iso }));
+    write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: saved.enrolled,
+            providers: saved.providers,
+            active: next_active,
+            cooling: saved.cooling,
+            reauth: Some(next_reauth),
+            managed_claude_token_hashes: Some(saved.managed_claude_token_hashes),
+        },
+        env,
+        now_ms,
+    )
+    .ok()
+}
+
+pub fn is_cloud_accounts_active(
+    env: &BTreeMap<String, String>,
+    pool_path: Option<&str>,
+    provider: Option<&str>,
+) -> bool {
+    if pool_path.is_some_and(|p| !p.trim().is_empty()) {
+        return false;
+    }
+    if let Some(prov) = provider {
+        if !CLOUD_PROVIDERS.contains(&prov) {
+            return false;
+        }
+    }
+    let saved = read_cloud_accounts_state(env);
+    if !saved.enrolled {
+        return false;
+    }
+    if let Some(prov) = provider {
+        return saved.providers.iter().any(|p| p == prov);
+    }
+    !saved.providers.is_empty() || !saved.active.is_empty()
+}
+
+pub fn strip_codex_auth_bundle(auth_json: &Value) -> Value {
+    remember_secrets_from_json(auth_json);
+    let tokens_obj = auth_json
+        .get("tokens")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for val in tokens_obj.values() {
+        if let Some(s) = val.as_str() {
+            if s.len() >= 8 {
+                remember_secret(s);
+            }
+        }
+    }
+    let has_oauth = tokens_obj
+        .get("access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || tokens_obj
+            .get("id_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let auth_mode = auth_json
+        .get("auth_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| has_oauth.then(|| "chatgpt".to_string()));
+
+    let mut stripped_tokens = tokens_obj;
+    let access_tok = stripped_tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let id_tok = stripped_tokens
+        .get("id_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let acc_id = stripped_tokens
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    stripped_tokens.insert("access_token".to_string(), Value::String(access_tok));
+    stripped_tokens.insert("refresh_token".to_string(), Value::String(String::new()));
+    stripped_tokens.insert("id_token".to_string(), Value::String(id_tok));
+    stripped_tokens.insert("account_id".to_string(), Value::String(acc_id));
+
+    let mut out = Map::new();
+    if let Some(m) = auth_mode {
+        out.insert("auth_mode".to_string(), Value::String(m));
+    }
+    out.insert(
+        "OPENAI_API_KEY".to_string(),
+        auth_json
+            .get("OPENAI_API_KEY")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert("tokens".to_string(), Value::Object(stripped_tokens));
+    if let Some(lr) = auth_json.get("last_refresh").and_then(Value::as_str) {
+        out.insert("last_refresh".to_string(), Value::String(lr.to_string()));
+    }
+    Value::Object(out)
+}
+
+pub fn local_codex_home(env: &BTreeMap<String, String>) -> PathBuf {
+    let default_home = resolve_home_dir(env).join(".codex");
+    let explicit = env
+        .get("CODEX_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let Some(exp) = explicit else {
+        return default_home;
+    };
+    let exp_path = Path::new(exp);
+    let mut managed_roots = vec![
+        pdd_managed_codex_home(env),
+        resolve_pdd_state_base(env).join("codex-runtime"),
+    ];
+    if let Some(rt) = env
+        .get("PDD_CODEX_RUNTIME_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        managed_roots.push(PathBuf::from(rt));
+    }
+    if managed_roots
+        .iter()
+        .any(|root| is_path_at_or_inside(exp_path, root))
+    {
+        default_home
+    } else {
+        PathBuf::from(exp)
+    }
+}
+
+pub fn local_codex_auth_path(env: &BTreeMap<String, String>) -> PathBuf {
+    local_codex_home(env).join("auth.json")
+}
+
+pub fn local_codex_config_path(env: &BTreeMap<String, String>) -> PathBuf {
+    local_codex_home(env).join("config.toml")
+}
+
+pub struct LocalClaudePaths {
+    settings_path: PathBuf,
+    onboarding_path: PathBuf,
+}
+
+impl LocalClaudePaths {
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn onboarding_path(&self) -> &Path {
+        &self.onboarding_path
+    }
+}
+
+pub fn local_claude_paths(env: &BTreeMap<String, String>) -> LocalClaudePaths {
+    let home = resolve_home_dir(env);
+    let claude_dir = env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    LocalClaudePaths {
+        settings_path: claude_dir.join("settings.json"),
+        onboarding_path: home.join(".claude.json"),
+    }
+}
+
+fn extract_jwt_expires_at_iso(jwt: Option<&str>) -> Option<String> {
+    let token = jwt?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let bytes = base64url_decode(payload_b64)?;
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = parsed.get("exp").and_then(Value::as_f64)?;
+    if exp.is_finite() && exp > 0.0 {
+        Some(iso_from_epoch_ms((exp * 1000.0) as i64))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct SaveLeaseMetadataOptions {
+    pub materialized_local: Option<bool>,
+    pub managed_base_url: Option<bool>,
+    pub managed_codex_gateway: Option<bool>,
+    pub codex_gateway_url: Option<Option<String>>,
+    pub previous_codex_model_provider: Option<Option<String>>,
+    pub now_ms: Option<i64>,
+}
+
+pub fn save_active_lease_metadata(
+    lease_reply: &Value,
+    env: &BTreeMap<String, String>,
+    opts: &SaveLeaseMetadataOptions,
+) -> Option<CloudAccountsState> {
+    let acc = lease_reply.get("account")?.as_object()?;
+    let lease = lease_reply.get("lease")?.as_object()?;
+    let provider = acc.get("provider")?.as_str()?;
+    let account_id = acc.get("account_id")?.as_str()?;
+    let current = read_cloud_accounts_state(env);
+    let prev = current.active_for(provider);
+    let now_iso = iso_from_epoch_ms(opts.now_ms.unwrap_or_else(now_epoch_ms));
+
+    let explicit_refresh_at = acc
+        .get("last_refresh_at")
+        .or_else(|| acc.get("refreshed_at"))
+        .or_else(|| lease.get("last_refresh_at"))
+        .or_else(|| {
+            lease
+                .get("codex_auth_json")
+                .and_then(|v| v.get("last_refresh"))
+        })
+        .and_then(Value::as_str);
+
+    let last_refresh_at = explicit_refresh_at
+        .or_else(|| {
+            prev.filter(|p| p.get("account_id").and_then(Value::as_str) == Some(account_id))
+                .and_then(|p| p.get("last_refresh_at").and_then(Value::as_str))
+        })
+        .map(String::from);
+
+    let access_token_expires_at = acc
+        .get("access_token_expires_at")
+        .or_else(|| lease.get("access_token_expires_at"))
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            let tok = lease
+                .get("codex_auth_json")
+                .and_then(|v| v.pointer("/tokens/access_token"))
+                .and_then(Value::as_str);
+            extract_jwt_expires_at_iso(tok)
+        });
+
+    let still_locally_revoked =
+        is_local_reauth_unresolved(Some(account_id), explicit_refresh_at, Some(&current.reauth));
+    let account_state =
+        if is_reauth_required_account(&Value::Object(acc.clone())) || still_locally_revoked {
+            "reauth_required".to_string()
+        } else {
+            acc.get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ready")
+                .to_string()
+        };
+
+    let lease_id_str = lease.get("lease_id").and_then(Value::as_str);
+    let is_materialized = opts.materialized_local.unwrap_or_else(|| {
+        prev.is_some_and(|p| {
+            p.get("account_id").and_then(Value::as_str) == Some(account_id)
+                && lease_id_str.is_some()
+                && p.get("lease_id").and_then(Value::as_str) == lease_id_str
+                && p.get("materialized_local").and_then(Value::as_bool) == Some(true)
+        })
+    });
+
+    let is_owner: Option<bool> = acc.get("is_owner").and_then(Value::as_bool).or_else(|| {
+        if acc.get("shared").and_then(Value::as_bool) == Some(true) {
+            Some(false)
+        } else {
+            prev.filter(|p| p.get("account_id").and_then(Value::as_str) == Some(account_id))
+                .and_then(|p| p.get("is_owner").and_then(Value::as_bool))
+        }
+    });
+
+    let managed_base = opts.managed_base_url.unwrap_or_else(|| {
+        prev.and_then(|p| p.get("managed_anthropic_base_url").and_then(Value::as_bool))
+            .unwrap_or(false)
+    });
+    let codex_gw_url = match &opts.codex_gateway_url {
+        Some(v) => v.clone(),
+        None => lease
+            .get("codex_gateway_url")
+            .and_then(Value::as_str)
+            .or_else(|| prev.and_then(|p| p.get("codex_gateway_url").and_then(Value::as_str)))
+            .map(String::from),
+    };
+    let codex_backend_url = lease
+        .get("codex_backend_api_url")
+        .and_then(Value::as_str)
+        .or_else(|| prev.and_then(|p| p.get("codex_backend_api_url").and_then(Value::as_str)))
+        .map(String::from);
+    let auto_rotate = lease
+        .get("auto_rotate")
+        .and_then(Value::as_bool)
+        .or_else(|| prev.and_then(|p| p.get("auto_rotate").and_then(Value::as_bool)));
+    let managed_codex_gw = opts.managed_codex_gateway.unwrap_or_else(|| {
+        prev.and_then(|p| p.get("managed_codex_gateway").and_then(Value::as_bool))
+            .unwrap_or(false)
+    });
+    let prev_model_provider = match &opts.previous_codex_model_provider {
+        Some(v) => v.clone(),
+        None => prev
+            .and_then(|p| {
+                p.get("previous_codex_model_provider")
+                    .and_then(Value::as_str)
+            })
+            .map(String::from),
+    };
+
+    let mut next_active = current.active.clone();
+    next_active.insert(
+        provider.to_string(),
+        json!({
+            "account_id": account_id,
+            "label": acc.get("label").and_then(Value::as_str).unwrap_or(account_id),
+            "provider": provider,
+            "is_owner": is_owner,
+            "state": account_state,
+            "lease_id": lease.get("lease_id").and_then(Value::as_str),
+            "leased_at": lease.get("leased_at").and_then(Value::as_str).unwrap_or(&now_iso),
+            "expires_at": lease.get("expires_at").and_then(Value::as_str),
+            "last_refresh_at": last_refresh_at,
+            "access_token_expires_at": access_token_expires_at,
+            "materialized_local": is_materialized,
+            "delivery_mode": lease.get("delivery_mode").and_then(Value::as_str),
+            "anthropic_base_url": lease.get("anthropic_base_url").and_then(Value::as_str),
+            "managed_anthropic_base_url": managed_base,
+            "codex_gateway_url": codex_gw_url,
+            "codex_backend_api_url": codex_backend_url,
+            "auto_rotate": auto_rotate,
+            "managed_codex_gateway": managed_codex_gw,
+            "previous_codex_model_provider": prev_model_provider,
+            "five_hour_used_percent": acc.get("five_hour_used_percent").filter(|v| v.is_number()),
+            "five_hour_reset_at": acc.get("five_hour_reset_at").and_then(Value::as_str),
+            "weekly_used_percent": acc.get("weekly_used_percent").filter(|v| v.is_number()),
+            "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
+        }),
+    );
+
+    let mut next_cooling = current.cooling.clone();
+    next_cooling.remove(provider);
+    let mut next_reauth = current.reauth.clone();
+    if account_state != "reauth_required" {
+        next_reauth.remove(account_id);
+    }
+    let mut next_providers = current.providers.clone();
+    if !next_providers.iter().any(|p| p == provider) {
+        next_providers.push(provider.to_string());
+    }
+
+    write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: true,
+            providers: next_providers,
+            active: next_active,
+            cooling: next_cooling,
+            reauth: Some(next_reauth),
+            managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
+        },
+        env,
+        opts.now_ms,
+    )
+    .ok()
+}

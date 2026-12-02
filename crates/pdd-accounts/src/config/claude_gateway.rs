@@ -1,0 +1,546 @@
+//! Claude gateway settings overlay, local cleanup, step environment, and active overlay
+//! cleanup registry matching `src/accounts/claude-config.mjs`.
+
+use crate::cloud::state::{
+    claude_token_fingerprint, local_claude_paths, managed_claude_settings_path,
+    normalize_token_hashes, pdd_managed_claude_home, read_cloud_accounts_state,
+};
+use crate::core::types::{is_managed_claude_gateway_url, CloudAccountsError};
+use pdd_infra::fs_safe::{
+    create_private_dir_atomic, is_path_at_or_inside, read_json_object_quiet,
+    resolve_pdd_state_base, write_atomic_private,
+};
+use pdd_infra::redact::remember_secret;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use url::Url;
+use uuid::Uuid;
+
+static NEXT_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn active_overlays() -> &'static Mutex<BTreeMap<u64, PathBuf>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<u64, PathBuf>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn register_overlay_dir(dir: PathBuf) -> u64 {
+    let id = NEXT_OVERLAY_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guard) = active_overlays().lock() {
+        guard.insert(id, dir);
+    }
+    id
+}
+
+pub fn unregister_overlay_dir(id: u64) {
+    if let Ok(mut guard) = active_overlays().lock() {
+        guard.remove(&id);
+    }
+}
+
+pub fn sweep_active_overlays() {
+    let dirs: Vec<PathBuf> = if let Ok(mut guard) = active_overlays().lock() {
+        std::mem::take(&mut *guard).into_values().collect()
+    } else {
+        Vec::new()
+    };
+    for dir in dirs {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+pub struct OverlayCleanupGuard {
+    id: Option<u64>,
+    dir: PathBuf,
+    cleaned: bool,
+}
+
+impl OverlayCleanupGuard {
+    pub fn new(dir: PathBuf, detached: bool) -> Self {
+        let id = if detached {
+            None
+        } else {
+            Some(register_overlay_dir(dir.clone()))
+        };
+        Self {
+            id,
+            dir,
+            cleaned: false,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        if let Some(id) = self.id.take() {
+            unregister_overlay_dir(id);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for OverlayCleanupGuard {
+    fn drop(&mut self) {
+        if self.id.is_some() {
+            self.cleanup();
+        }
+    }
+}
+
+pub fn validate_claude_gateway_url(raw_url: &str) -> Result<String, CloudAccountsError> {
+    let raw = raw_url.trim().trim_end_matches('/').to_string();
+    if raw.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Cloud lease returned no Claude gateway URL.",
+            "invalid_lease",
+        ));
+    }
+    let parsed = Url::parse(&raw).map_err(|_| {
+        CloudAccountsError::new(
+            "Invalid Claude gateway URL in Cloud lease.",
+            "invalid_lease",
+        )
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CloudAccountsError::new(
+            "Claude gateway URL must not include embedded credentials.",
+            "invalid_lease",
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        return Err(CloudAccountsError::new(
+            "Claude gateway URL requires https://.",
+            "invalid_lease",
+        ));
+    }
+    Ok(raw)
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeSettingsOverlay {
+    settings: Value,
+    managed_base_url: bool,
+}
+
+impl ClaudeSettingsOverlay {
+    pub fn settings(&self) -> &Value {
+        &self.settings
+    }
+
+    pub fn managed_base_url(&self) -> bool {
+        self.managed_base_url
+    }
+}
+
+pub fn build_claude_gateway_settings_overlay(
+    lease: &Value,
+    env: &BTreeMap<String, String>,
+    user_settings: Option<&Map<String, Value>>,
+) -> Result<ClaudeSettingsOverlay, CloudAccountsError> {
+    let token = lease
+        .get("claude_oauth_token")
+        .or_else(|| lease.get("gateway_bearer_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Cloud lease returned no Claude OAuth token.",
+            "invalid_lease",
+        ));
+    }
+    remember_secret(&token);
+
+    let mut base = user_settings.cloned().unwrap_or_default();
+    let mut merged_env = base
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    merged_env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Value::String(token));
+    merged_env.insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        Value::String(String::new()),
+    );
+    merged_env.insert(
+        "ANTHROPIC_AUTH_TOKEN".to_string(),
+        Value::String(String::new()),
+    );
+    merged_env.insert(
+        "CLAUDE_CODE_USE_BEDROCK".to_string(),
+        Value::String("0".to_string()),
+    );
+    merged_env.insert(
+        "CLAUDE_CODE_USE_VERTEX".to_string(),
+        Value::String("0".to_string()),
+    );
+    merged_env.insert(
+        "CLAUDE_CODE_USE_FOUNDRY".to_string(),
+        Value::String("0".to_string()),
+    );
+
+    let managed_base_url =
+        if lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant") {
+            let raw_url = lease
+                .get("anthropic_base_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let validated = validate_claude_gateway_url(raw_url)?;
+            merged_env.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(validated));
+            true
+        } else {
+            merged_env.remove("ANTHROPIC_BASE_URL");
+            let user_global = read_json_object_quiet(local_claude_paths(env).settings_path());
+            if user_global
+                .as_ref()
+                .and_then(|g| g.get("env"))
+                .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                merged_env.insert(
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    Value::String("https://api.anthropic.com".to_string()),
+                );
+            }
+            false
+        };
+
+    base.insert("apiKeyHelper".to_string(), Value::String(String::new()));
+    base.insert("env".to_string(), Value::Object(merged_env));
+    Ok(ClaudeSettingsOverlay {
+        settings: Value::Object(base),
+        managed_base_url,
+    })
+}
+
+pub struct ClaudeStepOverlay {
+    overlay_dir: PathBuf,
+    settings_path: PathBuf,
+    managed_base_url: bool,
+    guard: OverlayCleanupGuard,
+}
+
+impl ClaudeStepOverlay {
+    pub fn overlay_dir(&self) -> &Path {
+        &self.overlay_dir
+    }
+
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn managed_base_url(&self) -> bool {
+        self.managed_base_url
+    }
+
+    pub fn cleanup(&mut self) {
+        self.guard.cleanup();
+    }
+
+    pub fn into_parts(self) -> (PathBuf, PathBuf, OverlayCleanupGuard) {
+        (self.overlay_dir, self.settings_path, self.guard)
+    }
+}
+
+pub fn create_claude_step_settings_overlay(
+    lease: &Value,
+    env: &BTreeMap<String, String>,
+    tmp_root: Option<&Path>,
+    user_settings: Option<&Map<String, Value>>,
+    detached: bool,
+) -> Result<ClaudeStepOverlay, CloudAccountsError> {
+    let built = build_claude_gateway_settings_overlay(lease, env, user_settings)?;
+    let root_dir = match tmp_root {
+        Some(dir) => dir.to_path_buf(),
+        None => resolve_pdd_state_base(env).join("claude-runtime"),
+    };
+    if !root_dir.exists() {
+        create_private_dir_atomic(&root_dir, true).map_err(|e| {
+            CloudAccountsError::new(format!("mkdir {}: {e}", root_dir.display()), "io_error")
+        })?;
+    }
+
+    let unique = &Uuid::new_v4().simple().to_string()[..12];
+    let overlay_dir = root_dir.join(format!("pdd-cl-{unique}"));
+    create_private_dir_atomic(&overlay_dir, false).map_err(|e| {
+        CloudAccountsError::new(format!("mkdir {}: {e}", overlay_dir.display()), "io_error")
+    })?;
+
+    let mut guard = OverlayCleanupGuard::new(overlay_dir.clone(), detached);
+    let settings_path = overlay_dir.join("settings.json");
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(built.settings()).unwrap_or_else(|_| "{}".to_string())
+    );
+    if let Err(err) = write_atomic_private(&settings_path, text.as_bytes(), 0o700, 0o600) {
+        guard.cleanup();
+        return Err(CloudAccountsError::new(err, "io_error"));
+    }
+    Ok(ClaudeStepOverlay {
+        overlay_dir,
+        settings_path,
+        managed_base_url: built.managed_base_url(),
+        guard,
+    })
+}
+
+pub struct MaterializedClaudeOutcome {
+    claude_home: PathBuf,
+    settings_path: PathBuf,
+    managed_base_url: bool,
+}
+
+impl MaterializedClaudeOutcome {
+    pub fn claude_home(&self) -> &Path {
+        &self.claude_home
+    }
+
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn managed_base_url(&self) -> bool {
+        self.managed_base_url
+    }
+}
+
+pub fn materialize_local_claude_auth(
+    lease: &Value,
+    env: &BTreeMap<String, String>,
+) -> Result<MaterializedClaudeOutcome, CloudAccountsError> {
+    let built = build_claude_gateway_settings_overlay(lease, env, None)?;
+    let claude_home = pdd_managed_claude_home(env);
+    let settings_path = managed_claude_settings_path(env);
+    if !claude_home.exists() {
+        create_private_dir_atomic(&claude_home, true).map_err(|e| {
+            CloudAccountsError::new(format!("mkdir {}: {e}", claude_home.display()), "io_error")
+        })?;
+    }
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(built.settings()).unwrap_or_else(|_| "{}".to_string())
+    );
+    write_atomic_private(&settings_path, text.as_bytes(), 0o700, 0o600)
+        .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+    Ok(MaterializedClaudeOutcome {
+        claude_home,
+        settings_path,
+        managed_base_url: built.managed_base_url(),
+    })
+}
+
+pub struct RestoreClaudeOutcome {
+    settings_path: PathBuf,
+    managed_path: PathBuf,
+    removed_managed_settings: bool,
+    restored_settings: bool,
+}
+
+impl RestoreClaudeOutcome {
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn managed_path(&self) -> &Path {
+        &self.managed_path
+    }
+
+    pub fn removed_managed_settings(&self) -> bool {
+        self.removed_managed_settings
+    }
+
+    pub fn restored_settings(&self) -> bool {
+        self.restored_settings
+    }
+}
+
+pub fn restore_local_claude_gateway_config(
+    env: &BTreeMap<String, String>,
+    managed_token_hashes: Option<&[String]>,
+    remove_managed_file: bool,
+) -> Result<RestoreClaudeOutcome, CloudAccountsError> {
+    let managed_path = managed_claude_settings_path(env);
+    let mut removed_managed = false;
+    if remove_managed_file && fs::remove_file(&managed_path).is_ok() {
+        removed_managed = true;
+    }
+
+    let settings_path = local_claude_paths(env).settings_path().to_path_buf();
+    let Some(settings) = read_json_object_quiet(&settings_path) else {
+        return Ok(RestoreClaudeOutcome {
+            settings_path,
+            managed_path,
+            removed_managed_settings: removed_managed,
+            restored_settings: false,
+        });
+    };
+    let Some(settings_env_orig) = settings.get("env").and_then(Value::as_object) else {
+        return Ok(RestoreClaudeOutcome {
+            settings_path,
+            managed_path,
+            removed_managed_settings: removed_managed,
+            restored_settings: false,
+        });
+    };
+
+    let mut hash_set = BTreeSet::new();
+    if let Some(list) = managed_token_hashes {
+        let arr = Value::Array(list.iter().cloned().map(Value::String).collect());
+        for h in normalize_token_hashes(Some(&arr)) {
+            hash_set.insert(h);
+        }
+    }
+    let saved = read_cloud_accounts_state(env);
+    for h in saved.managed_claude_token_hashes() {
+        hash_set.insert(h.clone());
+    }
+
+    let mut settings_env = settings_env_orig.clone();
+    let mut changed = false;
+    if let Some(tok_str) = settings_env
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .and_then(Value::as_str)
+    {
+        let tok = tok_str.trim();
+        let is_managed = tok.starts_with("pddg_")
+            || (!tok.is_empty()
+                && !hash_set.is_empty()
+                && hash_set.contains(&claude_token_fingerprint(tok)));
+        if is_managed {
+            remember_secret(tok);
+            settings_env.remove("CLAUDE_CODE_OAUTH_TOKEN");
+            changed = true;
+        }
+    }
+    if settings_env
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(Value::as_str)
+        .is_some_and(|u| is_managed_claude_gateway_url(u.trim()))
+    {
+        settings_env.remove("ANTHROPIC_BASE_URL");
+        changed = true;
+    }
+
+    let mut restored = false;
+    if changed {
+        let mut next_settings = settings.clone();
+        if settings_env.is_empty() {
+            next_settings.remove("env");
+        } else {
+            next_settings.insert("env".to_string(), Value::Object(settings_env));
+        }
+        let mut write_target = settings_path.clone();
+        let managed_home = pdd_managed_claude_home(env);
+        if let Ok(st) = fs::symlink_metadata(&settings_path) {
+            if st.file_type().is_symlink() {
+                let resolved = fs::canonicalize(&settings_path).ok();
+                let safe = resolved.as_ref().is_some_and(|r| {
+                    fs::metadata(r).is_ok_and(|m| m.file_type().is_file())
+                        && !is_path_at_or_inside(r, &managed_home)
+                });
+                if !safe {
+                    return Err(CloudAccountsError::new(
+                        format!(
+                            "Refusing unsafe symlinked Claude settings path \"{}\". Ensure ~/.claude/settings.json is a regular file (or a symlink to a regular file outside PDD-managed directories), then rerun.",
+                            settings_path.display()
+                        ),
+                        "symlink_refused",
+                    ));
+                }
+                if let Some(r) = resolved {
+                    write_target = r;
+                }
+            }
+        }
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&Value::Object(next_settings))
+                .unwrap_or_else(|_| "{}".to_string())
+        );
+        match write_atomic_private(&write_target, text.as_bytes(), 0o700, 0o600) {
+            Ok(()) => restored = true,
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if !(lower.contains("permission denied")
+                    || lower.contains("read-only file system")
+                    || lower.contains("operation not permitted"))
+                {
+                    return Err(CloudAccountsError::new(err, "io_error"));
+                }
+            }
+        }
+    }
+
+    Ok(RestoreClaudeOutcome {
+        settings_path,
+        managed_path,
+        removed_managed_settings: removed_managed,
+        restored_settings: restored,
+    })
+}
+
+pub fn build_claude_step_env(
+    base_env: &BTreeMap<String, String>,
+    lease: &Value,
+) -> Result<BTreeMap<String, String>, CloudAccountsError> {
+    let mut out = base_env.clone();
+    for key in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        out.remove(key);
+    }
+    let token = lease
+        .get("claude_oauth_token")
+        .or_else(|| lease.get("gateway_bearer_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !token.is_empty() {
+        remember_secret(token);
+        out.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token.to_string());
+    }
+    if lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant") {
+        let raw_url = lease
+            .get("anthropic_base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.insert(
+            "ANTHROPIC_BASE_URL".to_string(),
+            validate_claude_gateway_url(raw_url)?,
+        );
+    } else {
+        out.remove("ANTHROPIC_BASE_URL");
+        let settings = read_json_object_quiet(local_claude_paths(base_env).settings_path());
+        if settings
+            .as_ref()
+            .and_then(|s| s.get("env"))
+            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            out.insert(
+                "ANTHROPIC_BASE_URL".to_string(),
+                "https://api.anthropic.com".to_string(),
+            );
+        }
+    }
+    Ok(out)
+}

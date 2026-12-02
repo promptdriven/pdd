@@ -1,0 +1,194 @@
+name: Rust 5-Platform Matrix
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - "bin/**"
+      - "src/shared/native-launcher.mjs"
+      - ".github/workflows/rust-matrix.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - "bin/**"
+      - "src/shared/native-launcher.mjs"
+      - ".github/workflows/rust-matrix.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-matrix-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-native:
+    name: build-native (${{ matrix.platform_key }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_key: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-14
+            ext: ""
+            static_musl: false
+            can_run_native: true
+          - platform_key: darwin-x64
+            target: x86_64-apple-darwin
+            runner: macos-14
+            ext: ""
+            static_musl: false
+            can_run_native: false
+          - platform_key: linux-x64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            ext: ""
+            static_musl: true
+            can_run_native: true
+          - platform_key: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            ext: ""
+            static_musl: true
+            can_run_native: true
+          - platform_key: win32-x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: ".exe"
+            static_musl: false
+            can_run_native: true
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform_key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install musl-tools (Linux static musl builds)
+        if: ${{ matrix.static_musl }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev
+
+      - name: Configure static musl C compiler and linker
+        if: ${{ matrix.static_musl }}
+        shell: bash
+        run: |
+          target_under="$(printf "%s" "${{ matrix.target }}" | tr "-" "_")"
+          target_upper="$(printf "%s" "${{ matrix.target }}" | tr "a-z-" "A-Z_")"
+          echo "CC_${target_under}=musl-gcc" >> "$GITHUB_ENV"
+          echo "AR_${target_under}=ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_upper}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
+      - name: Build release binaries (pdd, pdd-codex, pdd-claude)
+        shell: bash
+        run: |
+          cargo build --release --locked \
+            --target "${{ matrix.target }}" \
+            --bin pdd --bin pdd-codex --bin pdd-claude
+
+      - name: Verify zero glibc dependency on Linux musl binaries
+        if: ${{ matrix.static_musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in pdd pdd-codex pdd-claude; do
+            p="target/${{ matrix.target }}/release/$bin"
+            file "$p"
+            if readelf -d "$p" 2>/dev/null | grep -q "NEEDED.*libc\.so"; then
+              echo "FAIL: $bin links dynamically to libc.so" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify Mach-O x86_64 format (darwin-x64 cross-compile)
+        if: ${{ matrix.platform_key == 'darwin-x64' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in pdd pdd-codex pdd-claude; do
+            p="target/${{ matrix.target }}/release/$bin"
+            desc="$(file "$p")"
+            echo "$desc"
+            echo "$desc" | grep -q "Mach-O 64-bit executable x86_64"
+          done
+
+      - name: Native binary smoke tests
+        if: ${{ matrix.can_run_native }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="target/${{ matrix.target }}/release"
+          ext="${{ matrix.ext }}"
+          ver="$("$bin_dir/pdd${ext}" --version)"
+          echo "pdd --version => $ver"
+          test -n "$ver"
+          "$bin_dir/pdd${ext}" --help >/dev/null
+          "$bin_dir/pdd-codex${ext}" --pdd-help >/dev/null
+          "$bin_dir/pdd-claude${ext}" --pdd-help >/dev/null
+
+      - name: Set up Node for launcher and PDD_USE_JS=1 rollback smoke test
+        if: ${{ matrix.can_run_native }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Verify thin launcher native path and PDD_USE_JS=1 instant rollback
+        if: ${{ matrix.can_run_native }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_dir="$PWD/target/${{ matrix.target }}/release"
+          rust_ver="$(PDD_NATIVE_BIN_DIR="$native_dir" PDD_REQUIRE_RUST=1 node bin/pdd.mjs --version)"
+          js_ver="$(PDD_NATIVE_BIN_DIR="$native_dir" PDD_USE_JS=1 node bin/pdd.mjs --version)"
+          echo "launcher(rust)=$rust_ver launcher(PDD_USE_JS=1)=$js_ver"
+          test "$rust_ver" = "$js_ver"
+
+      - name: Stage binaries and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="dist/native/${{ matrix.platform_key }}"
+          mkdir -p "$out"
+          for bin in pdd pdd-codex pdd-claude; do
+            cp "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "$out/${bin}${{ matrix.ext }}"
+          done
+          (
+            cd "$out"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum pdd${{ matrix.ext }} pdd-codex${{ matrix.ext }} pdd-claude${{ matrix.ext }} > SHA256SUMS.txt
+            else
+              shasum -a 256 pdd${{ matrix.ext }} pdd-codex${{ matrix.ext }} pdd-claude${{ matrix.ext }} > SHA256SUMS.txt
+            fi
+          )
+          cat "$out/SHA256SUMS.txt"
+
+      - name: Upload platform binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdd-native-${{ matrix.platform_key }}
+          path: dist/native/${{ matrix.platform_key }}
+          if-no-files-found: error
+          retention-days: 7

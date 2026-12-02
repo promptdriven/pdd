@@ -1,0 +1,567 @@
+//! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
+//! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
+
+use super::session::parse_wrapper_leading_args;
+use crate::core::types::CloudAccountsError;
+use serde_json::{Map, Value};
+use std::fs;
+use std::path::Path;
+
+pub const CLAUDE_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--agents",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+    "--autocompact",
+    "--betas",
+    "--debug-file",
+    "--effort",
+    "--environment",
+    "--fallback-model",
+    "--file",
+    "--input-format",
+    "--json-schema",
+    "--max-budget-usd",
+    "--mcp-config",
+    "--model",
+    "-n",
+    "--name",
+    "--output-format",
+    "--permission-mode",
+    "--permission-prompts",
+    "--permission-prompt-tool",
+    "--plugin-dir",
+    "--plugin-url",
+    "--remote-control-session-name-prefix",
+    "--session-id",
+    "--setting-sources",
+    "--settings",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--system-prompt-snapshot",
+    "--tools",
+];
+
+pub const CLAUDE_VARIADIC_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--betas",
+    "--file",
+    "--mcp-config",
+    "--tools",
+];
+
+pub const CLAUDE_OPTIONAL_VALUE_FLAGS: &[&str] = &[
+    "--cloud",
+    "-d",
+    "--debug",
+    "--from-pr",
+    "--prompt-suggestions",
+    "-r",
+    "--remote-control",
+    "--resume",
+    "--teleport",
+    "-w",
+    "--worktree",
+];
+
+pub const CLAUDE_BOOL_FLAGS: &[&str] = &[
+    "--allow-dangerously-skip-permissions",
+    "--ax-screen-reader",
+    "--bare",
+    "--bg",
+    "--background",
+    "--brief",
+    "-c",
+    "--continue",
+    "--chrome",
+    "--no-chrome",
+    "--dangerously-skip-permissions",
+    "--desktop",
+    "--disable-slash-commands",
+    "--exclude-dynamic-system-prompt-sections",
+    "--fork-session",
+    "--forward-subagent-text",
+    "--ide",
+    "--no-ide",
+    "--include-hook-events",
+    "--include-partial-messages",
+    "--no-session-persistence",
+    "-p",
+    "--print",
+    "--replay-user-messages",
+    "--restricted",
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--tmux",
+    "--verbose",
+];
+
+pub const CLAUDE_SESSION_ONLY_FLAGS: &[&str] = &[
+    "--agent",
+    "--agents",
+    "--allow-dangerously-skip-permissions",
+    "--allowedTools",
+    "--allowed-tools",
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+    "--bare",
+    "--betas",
+    "--bg",
+    "--background",
+    "-c",
+    "--continue",
+    "--chrome",
+    "--no-chrome",
+    "--dangerously-skip-permissions",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--fallback-model",
+    "--file",
+    "--fork-session",
+    "--input-format",
+    "--json-schema",
+    "--max-budget-usd",
+    "--mcp-config",
+    "-n",
+    "--name",
+    "--no-session-persistence",
+    "--output-format",
+    "-p",
+    "--print",
+    "--permission-mode",
+    "--permission-prompts",
+    "--permission-prompt-tool",
+    "-r",
+    "--resume",
+    "--restricted",
+    "--safe-mode",
+    "--session-id",
+    "--strict-mcp-config",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--tools",
+    "-w",
+    "--worktree",
+];
+
+const NO_LEASE_TOP_FLAGS: &[&str] = &["--version", "-v", "--help", "-h"];
+const PASS_THROUGH_SUBCOMMANDS: &[&str] = &[
+    "mcp",
+    "plugin",
+    "plugins",
+    "doctor",
+    "auto-mode",
+    "update",
+    "upgrade",
+    "install",
+    "import",
+    "purge",
+    "agents",
+    "attach",
+    "logs",
+    "stop",
+    "kill",
+    "rm",
+    "respawn",
+    "gateway",
+];
+
+fn is_known_claude_or_wrapper_option(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token == "--"
+        || token == "--account"
+        || token.starts_with("--account=")
+        || token == "--pdd-help"
+    {
+        return true;
+    }
+    let flag_name = if token.starts_with("--") {
+        token.split('=').next().unwrap_or(token)
+    } else {
+        token
+    };
+    NO_LEASE_TOP_FLAGS.contains(&flag_name)
+        || CLAUDE_VALUE_FLAGS.contains(&flag_name)
+        || CLAUDE_OPTIONAL_VALUE_FLAGS.contains(&flag_name)
+        || CLAUDE_BOOL_FLAGS.contains(&flag_name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedClaudeArgs {
+    preferred_account: Option<String>,
+    show_pdd_help: bool,
+    claude_args: Vec<String>,
+}
+
+impl ParsedClaudeArgs {
+    pub fn preferred_account(&self) -> Option<&str> {
+        self.preferred_account.as_deref()
+    }
+
+    pub fn show_pdd_help(&self) -> bool {
+        self.show_pdd_help
+    }
+
+    pub fn claude_args(&self) -> &[String] {
+        &self.claude_args
+    }
+}
+
+pub fn parse_pdd_claude_args(argv: &[String]) -> Result<ParsedClaudeArgs, CloudAccountsError> {
+    let usage = "Missing value for --account. Usage: pdd-claude --account <label> [CLAUDE_ARGS...]";
+    let parsed = parse_wrapper_leading_args(
+        argv,
+        is_known_claude_or_wrapper_option,
+        usage,
+        usage,
+        "invalid_args",
+        2,
+    )?;
+    let (preferred_account, show_pdd_help, claude_args) = parsed.into_parts();
+    Ok(ParsedClaudeArgs {
+        preferred_account,
+        show_pdd_help,
+        claude_args,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeInvocation {
+    mode: &'static str,
+    subcommand: Option<String>,
+    subcommand_arg: Option<String>,
+    has_bare_flag: bool,
+    has_background_flag: bool,
+}
+
+impl ClaudeInvocation {
+    pub fn mode(&self) -> &'static str {
+        self.mode
+    }
+
+    pub fn subcommand(&self) -> Option<&str> {
+        self.subcommand.as_deref()
+    }
+
+    pub fn subcommand_arg(&self) -> Option<&str> {
+        self.subcommand_arg.as_deref()
+    }
+
+    pub fn has_bare_flag(&self) -> bool {
+        self.has_bare_flag
+    }
+
+    pub fn has_background_flag(&self) -> bool {
+        self.has_background_flag
+    }
+}
+
+fn is_reserved_subcommand(name: Option<&str>) -> bool {
+    let Some(s) = name else {
+        return false;
+    };
+    matches!(s, "logout" | "login" | "setup-token" | "auth")
+        || PASS_THROUGH_SUBCOMMANDS.contains(&s)
+}
+
+pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
+    let mut subcommand: Option<String> = None;
+    let mut subcommand_arg: Option<String> = None;
+    let mut has_help_or_version = false;
+    let mut has_bare_flag = false;
+    let mut has_background_flag = false;
+    let mut has_session_only_flag = false;
+
+    let mut i = 0usize;
+    while i < claude_args.len() {
+        let token = &claude_args[i];
+        if token == "--" {
+            break;
+        }
+        if NO_LEASE_TOP_FLAGS.contains(&token.as_str()) {
+            has_help_or_version = true;
+            i += 1;
+            continue;
+        }
+        if token == "--bare" {
+            if subcommand.is_none() {
+                has_session_only_flag = true;
+            }
+            if !is_reserved_subcommand(subcommand.as_deref()) {
+                has_bare_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token == "--bg" || token == "--background" {
+            if subcommand.is_none() {
+                has_session_only_flag = true;
+            }
+            if !is_reserved_subcommand(subcommand.as_deref()) {
+                has_background_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token.starts_with("--") && token.contains('=') {
+            let flag_name = token.split('=').next().unwrap_or(token);
+            if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
+                has_session_only_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&token.as_str()) {
+            has_session_only_flag = true;
+        }
+        if CLAUDE_VARIADIC_VALUE_FLAGS.contains(&token.as_str()) {
+            if i + 1 < claude_args.len() {
+                i += 1;
+                while i + 1 < claude_args.len()
+                    && claude_args[i + 1] != "--"
+                    && !claude_args[i + 1].starts_with('-')
+                {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            i += 2;
+            continue;
+        }
+        if CLAUDE_OPTIONAL_VALUE_FLAGS.contains(&token.as_str()) {
+            if let Some(next) = claude_args.get(i + 1) {
+                if next != "--" && !next.starts_with('-') {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if CLAUDE_BOOL_FLAGS.contains(&token.as_str()) || token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if subcommand.is_none() {
+            subcommand = Some(token.clone());
+        } else if subcommand_arg.is_none() {
+            subcommand_arg = Some(token.clone());
+        }
+        i += 1;
+    }
+
+    let mode = if has_help_or_version {
+        "pass_through"
+    } else if !has_session_only_flag && subcommand.as_deref() == Some("logout") {
+        "logout"
+    } else if !has_session_only_flag
+        && (matches!(subcommand.as_deref(), Some("login" | "setup-token"))
+            || (subcommand.as_deref() == Some("auth")
+                && matches!(subcommand_arg.as_deref(), Some("login" | "logout"))))
+    {
+        "login_hint"
+    } else if !has_session_only_flag
+        && (subcommand.as_deref() == Some("auth")
+            || subcommand
+                .as_deref()
+                .is_some_and(|s| PASS_THROUGH_SUBCOMMANDS.contains(&s)))
+    {
+        "pass_through"
+    } else {
+        "leased"
+    };
+
+    ClaudeInvocation {
+        mode,
+        subcommand,
+        subcommand_arg,
+        has_bare_flag,
+        has_background_flag,
+    }
+}
+
+pub fn find_claude_double_dash_index(claude_args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < claude_args.len() {
+        let token = &claude_args[i];
+        if token == "--" {
+            return Some(i);
+        }
+        if token.starts_with("--") && token.contains('=') {
+            i += 1;
+            continue;
+        }
+        if CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn splice_claude_extra_args(args: &[String], extra_args: &[String]) -> Vec<String> {
+    if extra_args.is_empty() {
+        return args.to_vec();
+    }
+    match find_claude_double_dash_index(args) {
+        None => {
+            let mut out = args.to_vec();
+            out.extend_from_slice(extra_args);
+            out
+        }
+        Some(dd) => {
+            let mut out = Vec::with_capacity(args.len() + extra_args.len());
+            out.extend_from_slice(&args[..dd]);
+            out.extend_from_slice(extra_args);
+            out.extend_from_slice(&args[dd..]);
+            out
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedClaudeSettings {
+    stripped_args: Vec<String>,
+    user_settings: Option<Map<String, Value>>,
+}
+
+impl ExtractedClaudeSettings {
+    pub fn stripped_args(&self) -> &[String] {
+        &self.stripped_args
+    }
+
+    pub fn user_settings(&self) -> Option<&Map<String, Value>> {
+        self.user_settings.as_ref()
+    }
+}
+
+pub fn extract_and_parse_user_claude_settings(
+    claude_args: &[String],
+    cwd: &Path,
+) -> Result<ExtractedClaudeSettings, CloudAccountsError> {
+    let mut stripped_args = Vec::with_capacity(claude_args.len());
+    let mut last_raw_settings: Option<String> = None;
+    let mut saw_double_dash = false;
+
+    let mut i = 0usize;
+    while i < claude_args.len() {
+        let token = &claude_args[i];
+        if saw_double_dash {
+            stripped_args.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if token == "--" {
+            saw_double_dash = true;
+            stripped_args.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if token == "--settings" {
+            let Some(next) = claude_args.get(i + 1) else {
+                return Err(CloudAccountsError::new(
+                    "Missing value for --settings.",
+                    "invalid_settings",
+                )
+                .with_exit_code(2));
+            };
+            last_raw_settings = Some(next.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("--settings=") {
+            last_raw_settings = Some(rest.to_string());
+            i += 1;
+            continue;
+        }
+        if !token.contains('=') && CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            stripped_args.push(token.clone());
+            if let Some(next) = claude_args.get(i + 1) {
+                stripped_args.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        stripped_args.push(token.clone());
+        i += 1;
+    }
+
+    let Some(raw_val) = last_raw_settings else {
+        return Ok(ExtractedClaudeSettings {
+            stripped_args,
+            user_settings: None,
+        });
+    };
+
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Empty value provided to --settings.",
+            "invalid_settings",
+        )
+        .with_exit_code(2));
+    }
+
+    let parsed: Value = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|err| {
+            CloudAccountsError::new(
+                format!("Invalid JSON passed to --settings: {err}"),
+                "invalid_settings",
+            )
+            .with_exit_code(2)
+        })?
+    } else {
+        let target_path = cwd.join(trimmed);
+        let raw_text = fs::read_to_string(&target_path).map_err(|err| {
+            CloudAccountsError::new(
+                format!("Could not read --settings file \"{trimmed}\": {err}"),
+                "invalid_settings",
+            )
+            .with_exit_code(2)
+        })?;
+        serde_json::from_str(&raw_text).map_err(|err| {
+            CloudAccountsError::new(
+                format!("Invalid JSON in --settings file \"{trimmed}\": {err}"),
+                "invalid_settings",
+            )
+            .with_exit_code(2)
+        })?
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        return Err(CloudAccountsError::new(
+            "--settings must resolve to a JSON object.",
+            "invalid_settings",
+        )
+        .with_exit_code(2));
+    };
+
+    Ok(ExtractedClaudeSettings {
+        stripped_args,
+        user_settings: Some(obj.clone()),
+    })
+}
+
+pub fn inject_claude_settings_arg(stripped_args: &[String], settings_path: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(stripped_args.len() + 2);
+    out.push("--settings".to_string());
+    out.push(settings_path.to_string_lossy().into_owned());
+    out.extend_from_slice(stripped_args);
+    out
+}

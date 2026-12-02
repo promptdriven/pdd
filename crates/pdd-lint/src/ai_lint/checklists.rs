@@ -1,0 +1,448 @@
+use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file};
+use crate::story::is_lintable_story_path;
+use pdd_core::prompt_meta::scan_markdown_lines_and_fences;
+use pdd_infra::glob_regex::sha256_hex;
+use pdd_infra::test_paths::is_test_scenario_json_path;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+pub const AI_LINT_MODES: &[&str] = &["adaptive", "single", "single-verify"];
+pub const REVIEW_CHECKLISTS: &[&str] = &["contract", "interfaces", "trace", "abuse", "design"];
+pub const MAX_AI_LINT_FINDINGS: usize = 7;
+pub const DESIGN_HUGE_LINES: usize = 350;
+
+pub const CHECKLIST_CONTRACT_MD: &str = r####"# Contract review checklist (`contract`)
+
+Check every target prompt and Story for internal soundness and clear, testable rules.
+
+## What to flag
+
+1. **Internal contradictions:** Prose, tables, diagrams, or examples inside the same file disagree on defaults, limits, status codes, ordering, or precedence.
+2. **Prose vs. table or schema mismatch:** A table, JSON schema, or example uses a different field name, type, unit, required flag, or value range than the surrounding rules.
+3. **Rollback vs. durable side effects:** An operation rolls back a transaction while also claiming an audit entry, counter, or event survives (or vice versa) without stating a separate durability boundary.
+4. **Missing boundary, null, or error outcomes:** An external port call, authorization check, write failure, or boundary input (`null`, missing, empty, `0`, negative, oversized) has no stated refusal code, output shape, or surviving state.
+5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
+6. **Leaked code or private internals:** A prompt pastes imperative implementation code or mandates private helper names or internal-only flags. A Story leaks internal file paths, SQL tables, private struct fields, or vague criteria ("works cleanly", "handles errors properly").
+
+## Reporting rules
+
+- Report only concrete, high-impact defects that can cause wrong behavior or broken builds.
+- Quote exact verbatim text from the target file and give its 1-based line number.
+- Ignore style preferences, naming taste, and harmless wording variations.
+- Return an empty `findings` array when the file is sound."####;
+pub const CHECKLIST_INTERFACES_MD: &str = r####"# Interfaces review checklist (`interfaces`)
+
+Check cross-file contracts between target files and their linked neighbors, shared contracts, and `kind: native-only` adapters.
+
+Read the linked files on disk before reporting any mismatch. Never guess what an unread neighbor says.
+
+## What to flag
+
+1. **Route, field, port, or error-code mismatch:** Caller and callee, prompt and shared contract, or `kind: native-only` adapter and checkable prompt disagree on operation name, `<port>.<op>` signature, HTTP route, field name, type, unit, or error code.
+2. **Sibling rule contradictions:** Two linked files disagree on boundary comparisons (`<` vs `<=`), default values, fail-open vs. fail-closed behavior, retry/timeout bounds, or state transitions.
+3. **Duplicate policy owners:** Two sibling prompts each define independent copies of the same rule table, classification, or invariant instead of calling one canonical owning prompt.
+4. **Adapter-to-prompt drift:** A `kind: native-only` prompt omits a required port error path, reverses argument order, adds an undocumented side effect, or contradicts the checkable prompt it binds.
+
+## Reporting rules
+
+- **Both-file quote rule:** Every `interfaces` finding MUST cite exact verbatim quotes from BOTH files: `file`, `line`, `quote` AND `cross_file`, `cross_file_line`, `cross_file_quote`.
+- Any finding missing either quote, pointing both quotes to the same file, or failing disk quote verification is dropped automatically.
+- Flag only real contract or behavior conflicts. Skip harmless prose differences."####;
+pub const CHECKLIST_TRACE_MD: &str = r####"# Traceability review checklist (`trace`)
+
+Check alignment across Stories, paired prompts, product maps or plans, and paired scenarios or tests.
+
+Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests on disk before reporting a gap.
+
+## What to flag
+
+1. **Story contradicting prompt:** A Story acceptance criterion or `## Rules to check` invariant conflicts with the paired prompt rules, defaults, error codes, or `## Domain decisions`.
+2. **Dropped requirements:** A Story acceptance criterion, `product/map.md` or `product/plan.md` obligation, or explicit contract promise has no supporting rule in the owning prompt.
+3. **Prompt rules with no test:** A material prompt rule, failure branch, or negative invariant has no check in paired scenarios or tests — especially refusal paths that lack an unchanged-state check.
+4. **Silent scope drift:** A Story or scenario depends on outputs, flags, or error codes that the owning prompt never defines, or silently weakens a required check.
+
+## Reporting rules
+
+- Quote exact verbatim text from the target file (`file`, `line`, `quote`).
+- When reporting a cross-file contradiction between a Story, prompt, scenario, or product doc, also include `cross_file`, `cross_file_line`, and `cross_file_quote` from the other file.
+- Focus on real missing coverage or behavior conflicts. Ignore minor phrasing differences that mean the same thing."####;
+pub const CHECKLIST_ABUSE_MD: &str = r####"# Abuse and adversary review checklist (`abuse`)
+
+Check prompts that touch ports, auth/trust, money/pricing, security, or `kind: native-only` boundaries for exploitable loopholes.
+
+## What to flag
+
+1. **Arbitrage and relabeling loopholes:** Splitting, reordering, replaying, rounding, negative or zero amounts, currency or unit confusion, or relabeling inputs to evade caps, fees, quotas, discounts, or idempotency.
+2. **Caller-trusted auth, identity, or clocks:** Accepting caller-supplied roles, tenant IDs, timestamps, signatures, or override flags without trusted port verification, or failing open when credentials expire or are missing.
+3. **Injection, coercion, and path or encoding tricks:** Symlink traversal, `.git` or case-sensitivity bypasses, command, SQL, header, or template injection, control characters, or type coercion (`"0"`, `null`, `NaN`, arrays) defeating a guard.
+4. **Cross-tenant or secret leaks:** Exposing another tenant data, leaking tokens or credentials in errors or logs, or mutating shared state before rejecting an unauthorized call.
+
+## Reporting rules
+
+- Report only concrete, exploitable flaws grounded in an exact verbatim quote from the target file.
+- **Executable test idea required:** Every `abuse` finding MUST include a concrete `test_idea` naming the exact adversarial input or call sequence and the expected refusal or invariant so `pdd prove` or a regression test can run it directly.
+- Skip generic security advice that does not expose a concrete bug in the quoted rule."####;
+pub const CHECKLIST_DESIGN_MD: &str = r####"# Design and readability review checklist (`design`)
+
+Run only on brand-new prompts or oversized prompts (`> 350` lines). Flag only major structural problems that hurt first-read comprehension or module boundaries.
+
+## What to flag
+
+1. **Unreadable walls of prose:** Four or more sequential guards, permission branches, or state transitions packed into dense narrative paragraphs instead of a compact Markdown table or `flowchart TD` Mermaid diagram.
+2. **Verbatim duplicated rule blocks:** Repeated rule paragraphs, guard lists, or tables copy-pasted across sections of the same prompt instead of stated once and referenced.
+3. **Empty pass-through wrappers:** A shallow prompt whose sole job is forwarding identical inputs to one downstream prompt with no meaningful domain decisions of its own.
+4. **Overstuffed multi-domain prompt:** One oversized prompt mixing unrelated domain responsibilities that belong split along a clear seam.
+
+## Reporting rules
+
+- Quote the exact offending heading or duplicated text with its 1-based line number.
+- Report only high-impact structural issues. Never nag normal edits, formatting style, or minor wording choices."####;
+
+pub fn pass1_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["findings"],
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["checklist", "severity", "file", "line", "quote", "message", "suggestion"],
+                    "properties": {
+                        "checklist": { "enum": ["contract", "interfaces", "trace", "abuse", "design"] },
+                        "severity": { "enum": ["high", "medium", "low"] },
+                        "file": { "type": "string", "minLength": 1 },
+                        "line": { "type": "integer", "minimum": 1 },
+                        "quote": { "type": "string", "minLength": 1 },
+                        "cross_file": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "cross_file_line": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
+                        "cross_file_quote": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "message": { "type": "string", "minLength": 1 },
+                        "suggestion": { "type": "string", "minLength": 1 },
+                        "test_idea": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+pub fn verifier_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["decisions"],
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["id", "verdict", "reason"],
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1 },
+                        "verdict": { "enum": ["keep", "drop"] },
+                        "reason": { "type": "string", "minLength": 1 }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistDoc {
+    name: String,
+    text: String,
+    sha256: String,
+}
+
+impl ChecklistDoc {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+pub fn builtin_checklist_text(name: &str) -> Option<&'static str> {
+    match name {
+        "contract" => Some(CHECKLIST_CONTRACT_MD),
+        "interfaces" => Some(CHECKLIST_INTERFACES_MD),
+        "trace" => Some(CHECKLIST_TRACE_MD),
+        "abuse" => Some(CHECKLIST_ABUSE_MD),
+        "design" => Some(CHECKLIST_DESIGN_MD),
+        _ => None,
+    }
+}
+
+pub fn load_checklist_docs(
+    checklists: &[String],
+    package_root: Option<&Path>,
+) -> Vec<ChecklistDoc> {
+    let mut docs = Vec::new();
+    for name in checklists {
+        let on_disk = package_root.and_then(|root| {
+            let p = root
+                .join("skills")
+                .join("pdd")
+                .join("references")
+                .join("review")
+                .join(format!("{name}.md"));
+            fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+        });
+        let text = match on_disk {
+            Some(t) if !t.is_empty() => t,
+            _ => match builtin_checklist_text(name) {
+                Some(t) => t.to_string(),
+                None => continue,
+            },
+        };
+        let sha256 = sha256_hex(text.as_bytes());
+        docs.push(ChecklistDoc {
+            name: name.clone(),
+            text,
+            sha256,
+        });
+    }
+    docs
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiLintTarget {
+    pub path: String,
+    pub kind: String,
+    pub raw: String,
+    pub lines: usize,
+    pub is_new: bool,
+    pub native_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkedManifest {
+    pub outgoing_links: Vec<String>,
+    pub incoming_links: Vec<String>,
+    pub contracts: Vec<String>,
+    pub paired_stories: Vec<String>,
+    pub paired_scenarios: Vec<String>,
+    pub paired_tests: Vec<String>,
+    pub all_linked: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GraphFacts {
+    pub cycles: Vec<Vec<String>>,
+    pub layering_violations: Vec<String>,
+    pub native_only_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedChecklists {
+    checklists: Vec<String>,
+    reasons: BTreeMap<String, Vec<String>>,
+}
+
+impl SelectedChecklists {
+    pub fn checklists(&self) -> &[String] {
+        &self.checklists
+    }
+
+    pub fn reasons(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.reasons
+    }
+}
+
+fn product_doc_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^product/(?:map|plan)\.md$").expect("re"))
+}
+
+fn auth_trust_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:auth(?:enticat[a-z]*|oriz[a-z]*)?|oauth|jwt|identity|identities|credential|credentials|password|passwd|rbac|acl|permission|permissions|caller[-_ ]?role|role[-_ ]?(?:based|check|guard|grant)|tenant|multi[-_ ]?tenant|trust[-_ ]?boundary|hmac|verify[-_ ]?token|bearer|api[-_ ]?key|csrf|cors)\b").expect("re")
+    })
+}
+
+fn money_pricing_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:money|price|pricing|billing|invoice|payment|payments|ledger|balance|balances|refund|refunds|payout|escrow|wallet|subscription|currency|cents|minor[-_ ]?units|arbitrage|exercise[-_ ]?price|strike[-_ ]?price)\b").expect("re")
+    })
+}
+
+fn security_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:security|crypto(?:graph[a-z]*)?|secret|secrets|sandbox|path[-_ ]?traversal|symlink[-_ ]?(?:attack|escape|traversal)|injection|sql[-_ ]?injection|xss|ssrf|rce|csp|content[-_ ]?security[-_ ]?policy|encrypt(?:ion|ed)?|decrypt(?:ion|ed)?|tls|ssl|certificate|privilege|cross[-_ ]?tenant)\b").expect("re")
+    })
+}
+
+pub fn select_review_checklists(
+    mode: &str,
+    targets: &[AiLintTarget],
+    manifest: &LinkedManifest,
+    graph_facts: &GraphFacts,
+    changed_support_files: &[String],
+) -> SelectedChecklists {
+    let mut reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    reasons.insert("contract".to_string(), vec!["always".to_string()]);
+    if mode != "adaptive" {
+        return SelectedChecklists {
+            checklists: vec!["contract".to_string()],
+            reasons,
+        };
+    }
+
+    let mut selected = vec!["contract".to_string()];
+    let mut add = |name: &str, why: String| {
+        let entry = reasons.entry(name.to_string()).or_insert_with(|| {
+            selected.push(name.to_string());
+            Vec::new()
+        });
+        if !entry.contains(&why) {
+            entry.push(why);
+        }
+    };
+
+    if !manifest.outgoing_links.is_empty() {
+        add(
+            "interfaces",
+            format!("outgoing_links({})", manifest.outgoing_links.len()),
+        );
+    }
+    if !manifest.incoming_links.is_empty() {
+        add(
+            "interfaces",
+            format!("incoming_links({})", manifest.incoming_links.len()),
+        );
+    }
+    if !manifest.contracts.is_empty() || targets.iter().any(|t| is_contract_doc_path(&t.path)) {
+        add("interfaces", "contracts".to_string());
+    }
+    if !graph_facts.native_only_targets.is_empty() || targets.iter().any(|t| t.native_only) {
+        add("interfaces", "native_only".to_string());
+    }
+    if targets.iter().any(|t| t.kind == "svg") {
+        add("interfaces", "target_svg".to_string());
+    }
+    if targets.iter().any(|t| t.kind == "app-map") {
+        add("interfaces", "target_app_map".to_string());
+    }
+    if targets.iter().any(|t| t.kind == "code") {
+        add("interfaces", "target_code".to_string());
+    }
+
+    if targets.iter().any(|t| t.kind == "story") {
+        add("trace", "target_story".to_string());
+    }
+    if targets.iter().any(|t| t.kind == "scenario") {
+        add("trace", "target_scenario".to_string());
+    }
+    if targets.iter().any(|t| t.kind == "test") {
+        add("trace", "target_test".to_string());
+    }
+    if targets.iter().any(|t| product_doc_re().is_match(&t.path)) {
+        add("trace", "product_doc".to_string());
+    }
+    if !manifest.paired_stories.is_empty() {
+        add(
+            "trace",
+            format!("paired_stories({})", manifest.paired_stories.len()),
+        );
+    }
+    if !manifest.paired_scenarios.is_empty() {
+        add(
+            "trace",
+            format!("paired_scenarios({})", manifest.paired_scenarios.len()),
+        );
+    }
+    if !manifest.paired_tests.is_empty() {
+        add(
+            "trace",
+            format!("paired_tests({})", manifest.paired_tests.len()),
+        );
+    }
+    for cf in changed_support_files {
+        if is_lintable_story_path(cf) {
+            add("trace", "changed_story".to_string());
+        } else if is_test_scenario_json_path(cf) {
+            add("trace", "changed_scenario".to_string());
+        } else if product_doc_re().is_match(cf) {
+            add("trace", "changed_product_doc".to_string());
+        } else if is_custom_rule_test_file(cf) {
+            add("trace", "changed_test".to_string());
+        }
+    }
+
+    static H2_RE: OnceLock<Regex> = OnceLock::new();
+    static DEPS_RE: OnceLock<Regex> = OnceLock::new();
+    let h2_re = H2_RE.get_or_init(|| Regex::new(r"^ {0,3}##\s+(.+)$").expect("re"));
+    let deps_re = DEPS_RE.get_or_init(|| Regex::new(r"(?i)^dependencies\b").expect("re"));
+
+    for t in targets {
+        if t.kind != "prompt" && t.kind != "code" {
+            continue;
+        }
+        if t.native_only {
+            add("abuse", "native_only".to_string());
+        }
+        let scan_text = if t.kind == "prompt" {
+            let scan = scan_markdown_lines_and_fences(&t.raw);
+            let mut in_deps = false;
+            let mut kept = Vec::new();
+            for item in scan.prose_lines() {
+                if let Some(cap) = h2_re.captures(item.text()) {
+                    in_deps = deps_re.is_match(cap[1].trim());
+                    continue;
+                }
+                if !in_deps {
+                    kept.push(item.text());
+                }
+            }
+            kept.join("\n")
+        } else {
+            t.raw.clone()
+        };
+        let combined = format!("{}\n{scan_text}", t.path);
+        if auth_trust_re().is_match(&combined) {
+            add("abuse", "auth_trust".to_string());
+        }
+        if money_pricing_re().is_match(&combined) {
+            add("abuse", "money_pricing".to_string());
+        }
+        if security_re().is_match(&combined) {
+            add("abuse", "security".to_string());
+        }
+    }
+
+    for t in targets {
+        if t.kind != "prompt" {
+            continue;
+        }
+        if t.is_new {
+            add("design", format!("new_prompt({})", t.path));
+        }
+        if t.lines > DESIGN_HUGE_LINES {
+            add("design", format!("huge_prompt({}:{})", t.path, t.lines));
+        }
+    }
+
+    SelectedChecklists {
+        checklists: selected,
+        reasons,
+    }
+}

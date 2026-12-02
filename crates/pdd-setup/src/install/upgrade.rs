@@ -1,0 +1,1470 @@
+use super::kind::{
+    canonical_dir, classify_install_kind, detect_native_pdd_binary, format_npm_install_command,
+    format_npm_uninstall_command, has_legacy_unscoped_pdd, is_native_binary,
+    is_native_binary_magic, npm_command_for_install, resolve_installed_bin_entry,
+    resolve_installed_root, scrub_volta_env, InstallClassification,
+};
+use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
+use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
+use crate::skills::{find_skills, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION};
+use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base, write_atomic_private};
+use pdd_infra::subprocess::{run_direct_command, ExecResult};
+use regex::Regex;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+fn skip_label(kind: &str) -> &'static str {
+    match kind {
+        "git-checkout" => "a Git checkout",
+        "pypi" => "a Python (PyPI) installation",
+        "pnpm" => "a pnpm-managed installation",
+        "npx" => "an ephemeral npx cache",
+        "local-project" => "a local project node_modules installation",
+        "unowned-prefix" => "a non-user-owned npm prefix",
+        _ => "this installation",
+    }
+}
+
+pub type GithubFetchFn<'a> = &'a dyn Fn(&str) -> Result<Value, String>;
+
+fn default_github_fetch(endpoint: &str) -> Result<Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(10000))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(format!("https://api.github.com/{endpoint}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "pdd-cli")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Value>().map_err(|e| e.to_string())
+}
+
+fn default_spawn(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> ExecResult {
+    run_direct_command(program, args, cwd, env, timeout_ms)
+}
+
+fn query_github_json(
+    endpoint: &str,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    fetch_override: Option<GithubFetchFn<'_>>,
+    spawn_override: Option<ProbeSpawnFn<'_>>,
+) -> Result<Value, String> {
+    let mut fetch_err: Option<String> = None;
+    let try_fetch = fetch_override.is_some() || spawn_override.is_none();
+    if try_fetch {
+        let res = match fetch_override {
+            Some(f) => f(endpoint),
+            None => default_github_fetch(endpoint),
+        };
+        match res {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                fetch_err = Some(err.clone());
+                if spawn_override.is_none() && fetch_override.is_some() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    let spawn = spawn_override.unwrap_or(&default_spawn);
+    let args = vec!["api".to_string(), endpoint.to_string()];
+    let reply = spawn("gh", &args, cwd, env, 10000);
+    if reply.signal().is_some() || reply.exit_code() != Some(0) || reply.spawn_error().is_some() {
+        let detail = [
+            reply.stderr().trim(),
+            reply.stdout().trim(),
+            reply.spawn_error().unwrap_or(""),
+            fetch_err.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("gh api failed");
+        let first = detail.lines().next().unwrap_or(detail);
+        return Err(first.to_string());
+    }
+    serde_json::from_str(if reply.stdout().trim().is_empty() {
+        "null"
+    } else {
+        reply.stdout()
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeTarget {
+    pub channel: String,
+    pub r#ref: String,
+    pub version: Option<String>,
+    pub sha: Option<String>,
+    pub npm_spec: Option<String>,
+    pub fallback_spec: Option<String>,
+    pub spec: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+    pub is_direct_binary: bool,
+}
+
+fn is_trusted_release_download_url(url: &str) -> bool {
+    url.starts_with("https://github.com/promptdriven/pdd/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn find_native_release_asset(
+    release: &Value,
+    os: &str,
+    arch: &str,
+) -> Option<NativeReleaseAsset> {
+    let assets = release.get("assets")?.as_array()?;
+    let os_tokens: &[&str] = match os {
+        "macos" | "darwin" => &["macos", "darwin", "apple"],
+        "linux" => &["linux"],
+        "windows" => &["windows", "win32", "win64"],
+        _ => return None,
+    };
+    let arch_tokens: &[&str] = match arch {
+        "aarch64" | "arm64" => &["aarch64", "arm64"],
+        "x86_64" | "amd64" => &["x86_64", "amd64", "x64"],
+        _ => return None,
+    };
+
+    let mut fallback_archive: Option<NativeReleaseAsset> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("pdd")
+            || lower.starts_with("pdd-codex")
+            || lower.starts_with("pdd-claude")
+            || lower.ends_with(".sha256")
+            || lower.ends_with(".sig")
+            || lower.ends_with(".asc")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".json")
+        {
+            continue;
+        }
+        if !os_tokens.iter().any(|t| lower.contains(t))
+            || !arch_tokens.iter().any(|t| lower.contains(t))
+        {
+            continue;
+        }
+        let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_trusted_release_download_url(url) {
+            continue;
+        }
+        let sha256 = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(parse_sha256_digest);
+        let is_direct_binary = !(lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".zip")
+            || lower.ends_with(".tar.xz"));
+        let candidate = NativeReleaseAsset {
+            name: name.to_string(),
+            url: url.to_string(),
+            sha256,
+            is_direct_binary,
+        };
+        if candidate.is_direct_binary && candidate.sha256.is_some() {
+            return Some(candidate);
+        }
+        if fallback_archive.is_none() {
+            fallback_archive = Some(candidate);
+        }
+    }
+    fallback_archive
+}
+
+fn find_picked_release_object(payload: &Value, tag: &str) -> Value {
+    match payload {
+        Value::Array(arr) => arr
+            .iter()
+            .find(|item| item.get("tag_name").and_then(Value::as_str).map(str::trim) == Some(tag))
+            .cloned()
+            .unwrap_or(Value::Null),
+        Value::Object(_) => payload.clone(),
+        _ => Value::Null,
+    }
+}
+
+fn resolve_release_upgrade_target_with_release(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    fetch_override: Option<GithubFetchFn<'_>>,
+    spawn_override: Option<ProbeSpawnFn<'_>>,
+) -> Result<(UpgradeTarget, Value), String> {
+    let payload = query_github_json(
+        "repos/promptdriven/pdd/releases?per_page=10",
+        env,
+        cwd,
+        fetch_override,
+        spawn_override,
+    )?;
+    let picked = pick_latest_release(&payload)
+        .ok_or_else(|| "Could not find a valid PDD release tag".to_string())?;
+    let release_obj = find_picked_release_object(&payload, &picked.tag);
+    let npm_spec = format!("@promptdriven/pdd@{}", picked.version);
+    let fallback_spec = format!("github:promptdriven/pdd#{}", picked.tag);
+    Ok((
+        UpgradeTarget {
+            channel: "release".to_string(),
+            r#ref: picked.tag,
+            version: Some(picked.version),
+            sha: None,
+            npm_spec: Some(npm_spec.clone()),
+            fallback_spec: Some(fallback_spec),
+            spec: npm_spec,
+        },
+        release_obj,
+    ))
+}
+
+pub fn resolve_release_upgrade_target(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    fetch_override: Option<GithubFetchFn<'_>>,
+    spawn_override: Option<ProbeSpawnFn<'_>>,
+) -> Result<UpgradeTarget, String> {
+    resolve_release_upgrade_target_with_release(env, cwd, fetch_override, spawn_override)
+        .map(|(target, _)| target)
+}
+
+pub fn resolve_main_commit_target(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    fetch_override: Option<GithubFetchFn<'_>>,
+    spawn_override: Option<ProbeSpawnFn<'_>>,
+) -> Result<UpgradeTarget, String> {
+    static SHA_RE: OnceLock<Regex> = OnceLock::new();
+    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("valid regex"));
+    let payload = query_github_json(
+        "repos/promptdriven/pdd/commits/main",
+        env,
+        cwd,
+        fetch_override,
+        spawn_override,
+    )?;
+    let sha = payload
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .filter(|s| sha_re.is_match(s))
+        .ok_or_else(|| "Could not read promptdriven/pdd main commit".to_string())?
+        .to_string();
+    let spec = format!("github:promptdriven/pdd#{sha}");
+    Ok(UpgradeTarget {
+        channel: "main".to_string(),
+        r#ref: sha.clone(),
+        version: None,
+        sha: Some(sha),
+        npm_spec: None,
+        fallback_spec: None,
+        spec,
+    })
+}
+
+struct NpmActionResult {
+    ok: bool,
+    raw: String,
+    detail: String,
+}
+
+fn run_npm_action(
+    spawn_fn: ProbeSpawnFn<'_>,
+    install: &InstallClassification,
+    action: &str,
+    spec: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> NpmActionResult {
+    let invocation = npm_command_for_install(install, action, spec, env);
+    let res = spawn_fn(
+        &invocation.command,
+        &invocation.args,
+        cwd,
+        &invocation.env,
+        timeout_ms,
+    );
+    let ok = res.exit_code() == Some(0) && res.spawn_error().is_none() && res.signal().is_none();
+    let sig_note = res
+        .signal()
+        .map(|s| format!("killed by {s}"))
+        .unwrap_or_default();
+    let err_msg = res.spawn_error().unwrap_or(&sig_note);
+    let raw = format!("{}\n{}\n{err_msg}", res.stderr(), res.stdout());
+    let first = [res.stderr().trim(), res.stdout().trim(), err_msg]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let detail = if first.is_empty() {
+        format!("npm {action} failed")
+    } else {
+        first.lines().next().unwrap_or(first).to_string()
+    };
+    NpmActionResult { ok, raw, detail }
+}
+
+#[derive(Debug, Clone)]
+pub struct SkippedSkillItem {
+    pub folder: String,
+    pub stale: String,
+    pub details: String,
+    pub recovery: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailedSkillItem {
+    pub folder: String,
+    pub reason: String,
+    pub recovery: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliUpgradeResult {
+    pub exit_code: i32,
+    pub cli_updated: bool,
+    pub from_version: Option<String>,
+    pub to_version: Option<String>,
+    pub updated_skills: Vec<String>,
+    pub skipped_skills: Vec<SkippedSkillItem>,
+    pub failed_skills: Vec<FailedSkillItem>,
+}
+
+struct ParsedSetupOutput {
+    lines: Vec<String>,
+    updated_skills: Vec<String>,
+    skipped_skills: Vec<SkippedSkillItem>,
+    updated_mcp: Vec<String>,
+}
+
+fn parse_setup_upgrade_output(raw_stdout: &str) -> ParsedSetupOutput {
+    static INSTALLED_RE: OnceLock<Regex> = OnceLock::new();
+    static REMOVED_RE: OnceLock<Regex> = OnceLock::new();
+    static STALE_RE: OnceLock<Regex> = OnceLock::new();
+    static RETIRED_RE: OnceLock<Regex> = OnceLock::new();
+    static MCP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let installed_re = INSTALLED_RE.get_or_init(|| {
+        Regex::new(r"^(?:Installed|Updated) \d+ PDD skills? (?:to|in) (.+): ").expect("valid regex")
+    });
+    let removed_re = REMOVED_RE.get_or_init(|| {
+        Regex::new(r"^Removed retired PDD skills from (.+): ").expect("valid regex")
+    });
+    let stale_re = STALE_RE.get_or_init(|| {
+        Regex::new(r"^PDD skills in (.+?) (are older than|differ from) ").expect("valid regex")
+    });
+    let retired_re = RETIRED_RE.get_or_init(|| {
+        Regex::new(r"^Retired PDD skills remain in (.+?) \(pdd ").expect("valid regex")
+    });
+    let mcp_re = MCP_RE.get_or_init(|| {
+        Regex::new(r"^Updated PDD (?:Simulator )?MCP tools ").expect("valid regex")
+    });
+
+    let lines: Vec<String> = raw_stdout
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut updated_set = Vec::new();
+    let mut seen_updated = HashSet::new();
+    let mut skipped_skills = Vec::new();
+    let mut updated_mcp = Vec::new();
+
+    for line in &lines {
+        if let Some(caps) = installed_re.captures(line) {
+            let folder = caps[1].to_string();
+            if seen_updated.insert(folder.clone()) {
+                updated_set.push(folder);
+            }
+            continue;
+        }
+        if let Some(caps) = removed_re.captures(line) {
+            let folder = caps[1].to_string();
+            if seen_updated.insert(folder.clone()) {
+                updated_set.push(folder);
+            }
+            continue;
+        }
+        if let Some(caps) = stale_re.captures(line) {
+            skipped_skills.push(SkippedSkillItem {
+                folder: caps[1].to_string(),
+                stale: if &caps[2] == "differ from" {
+                    "differs".to_string()
+                } else {
+                    "older".to_string()
+                },
+                details: line.clone(),
+                recovery: "pdd setup".to_string(),
+            });
+            continue;
+        }
+        if let Some(caps) = retired_re.captures(line) {
+            skipped_skills.push(SkippedSkillItem {
+                folder: caps[1].to_string(),
+                stale: "older".to_string(),
+                details: line.clone(),
+                recovery: "pdd setup".to_string(),
+            });
+            continue;
+        }
+        if mcp_re.is_match(line) {
+            updated_mcp.push(line.clone());
+        }
+    }
+
+    ParsedSetupOutput {
+        lines,
+        updated_skills: updated_set,
+        skipped_skills,
+        updated_mcp,
+    }
+}
+
+pub struct CliUpgradeOptions<'a> {
+    pub env: &'a BTreeMap<String, String>,
+    pub main: bool,
+    pub package_root: &'a Path,
+    pub current_bin: Option<&'a Path>,
+    pub home: Option<&'a Path>,
+    pub cwd: &'a Path,
+    pub state_home: Option<&'a Path>,
+    pub uid_override: Option<Option<u32>>,
+    pub fetch_override: Option<GithubFetchFn<'a>>,
+    pub spawn_override: Option<ProbeSpawnFn<'a>>,
+    pub skip_host_warnings: bool,
+    pub skip_delegated_setup: bool,
+}
+
+fn current_exe_if_pdd_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    if stem.eq_ignore_ascii_case("pdd") && is_native_binary(&exe) {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+/// Classify the active CLI install, checking the running native executable BEFORE
+/// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
+/// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
+fn resolve_upgrade_install(
+    opts: &CliUpgradeOptions<'_>,
+) -> (InstallClassification, Option<PathBuf>) {
+    let explicit_native = opts
+        .current_bin
+        .filter(|p| is_native_binary(p))
+        .map(Path::to_path_buf)
+        .or_else(current_exe_if_pdd_binary);
+    if let Some(native_bin) = explicit_native {
+        let real_root =
+            fs::canonicalize(opts.package_root).unwrap_or_else(|_| opts.package_root.to_path_buf());
+        let prefix = native_bin
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| Some(real_root.clone()));
+        return (
+            InstallClassification {
+                kind: "native-binary".to_string(),
+                prefix,
+                volta_home: None,
+                npm_bin: None,
+                package_name: None,
+                is_legacy_unscoped: false,
+                real_package_root: Some(real_root),
+                hint: None,
+            },
+            Some(native_bin),
+        );
+    }
+    let install = classify_install_kind(opts.package_root, opts.env, opts.uid_override);
+    let detected_bin = if install.kind == "native-binary" {
+        install
+            .real_package_root
+            .as_deref()
+            .and_then(detect_native_pdd_binary)
+            .or_else(|| detect_native_pdd_binary(opts.package_root))
+    } else {
+        None
+    };
+    (install, detected_bin)
+}
+
+fn resolve_native_current_version(real_pkg_root: &Path) -> String {
+    if detect_native_pdd_binary(real_pkg_root).is_none() {
+        return BUNDLED_VERSION.to_string();
+    }
+    read_json_object_quiet(&real_pkg_root.join("package.json"))
+        .and_then(|p| {
+            p.get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .filter(|v| parse_release_version(v).is_some())
+        .unwrap_or_else(|| BUNDLED_VERSION.to_string())
+}
+
+fn clear_release_check_cache(opts: &CliUpgradeOptions<'_>, state_root: &Path) {
+    let mut cache_paths = HashSet::new();
+    if !state_root.as_os_str().is_empty() {
+        cache_paths.insert(state_root.join("release-check.json"));
+    }
+    let env_state = resolve_pdd_state_base(opts.env);
+    if !env_state.as_os_str().is_empty() {
+        cache_paths.insert(env_state.join("release-check.json"));
+    }
+    for cp in cache_paths {
+        let _ = fs::remove_file(cp);
+    }
+}
+
+fn sync_user_skills_in_process(
+    skill_pkg_root: Option<&Path>,
+    opts: &CliUpgradeOptions<'_>,
+    resolved_home: &Path,
+    state_root: &Path,
+    updated_skills: &mut Vec<String>,
+    skipped_skills: &mut Vec<SkippedSkillItem>,
+    failed_skills: &mut Vec<FailedSkillItem>,
+) {
+    let claude_dir = opts
+        .env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let codex_home = opts
+        .env
+        .get("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let sync_res = sync_owned_user_skills(&SyncSkillsOptions {
+        package_root: skill_pkg_root,
+        home: resolved_home,
+        claude_config_dir: claude_dir.as_deref(),
+        codex_home: codex_home.as_deref(),
+        state_root: (!state_root.as_os_str().is_empty()).then_some(state_root),
+        env: opts.env,
+        force: true,
+    });
+    for p in sync_res.updated {
+        updated_skills.push(p.to_string_lossy().into_owned());
+    }
+    for (folder, err) in sync_res.errors {
+        failed_skills.push(FailedSkillItem {
+            folder: folder.to_string_lossy().into_owned(),
+            reason: err,
+            recovery: "pdd setup".to_string(),
+        });
+    }
+    let failed_canon: HashSet<PathBuf> = failed_skills
+        .iter()
+        .map(|f| canonical_dir(Path::new(&f.folder)))
+        .collect();
+    let mut seen_skip = HashSet::new();
+    if let Ok(rows) = find_skills(
+        skill_pkg_root,
+        opts.cwd,
+        resolved_home,
+        claude_dir.as_deref(),
+        codex_home.as_deref(),
+    ) {
+        for row in rows {
+            let Some(folder) = row.found.as_deref().or(row.root.as_deref()) else {
+                continue;
+            };
+            let has_stale = row.found.is_some() && row.stale.is_some();
+            let has_retired = !row.retired_skills.is_empty();
+            if !has_stale && !has_retired {
+                continue;
+            }
+            let key = canonical_dir(folder);
+            if failed_canon.contains(&key) || !seen_skip.insert(key) {
+                continue;
+            }
+            let mut detail_parts: Vec<String> = row
+                .stale_skills
+                .iter()
+                .map(|s| {
+                    let ver = s.version.as_deref().unwrap_or("unknown");
+                    if s.state == "older" {
+                        format!("{} is {ver}", s.name)
+                    } else {
+                        format!("{} differs (version {ver})", s.name)
+                    }
+                })
+                .collect();
+            for r in &row.retired_skills {
+                let ver = r
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                detail_parts.push(format!("retired {}{ver}", r.name));
+            }
+            let recovery = if row.scope.as_deref() == Some("project") {
+                "npx skills add promptdriven/pdd --skill '*'"
+            } else if has_retired && !has_stale {
+                "pdd setup"
+            } else {
+                "npx skills add promptdriven/pdd -g --skill '*'"
+            };
+            skipped_skills.push(SkippedSkillItem {
+                folder: folder.to_string_lossy().into_owned(),
+                stale: row.stale.unwrap_or_else(|| "older".to_string()),
+                details: detail_parts.join(", "),
+                recovery: recovery.to_string(),
+            });
+        }
+    }
+}
+
+fn download_and_replace_native_binary(
+    asset: &NativeReleaseAsset,
+    target_bin: &Path,
+) -> Result<(), String> {
+    const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+    let Some(expected_sha256) = asset.sha256.as_deref() else {
+        return Err("release asset has no SHA-256 digest".to_string());
+    };
+    if !is_trusted_release_download_url(&asset.url) {
+        return Err("refusing untrusted release asset URL".to_string());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&asset.url)
+        .header("Accept", "application/octet-stream")
+        .header("User-Agent", "pdd-cli")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    resp.take(MAX_BINARY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BINARY_BYTES {
+        return Err("release asset exceeded size limit".to_string());
+    }
+    if bytes.len() < 4 || !is_native_binary_magic(&[bytes[0], bytes[1], bytes[2], bytes[3]]) {
+        return Err("downloaded release asset is not a valid native executable".to_string());
+    }
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256})"
+        ));
+    }
+
+    let real_bin = fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
+    write_atomic_private(&real_bin, &bytes, 0o755, 0o755)
+}
+
+/// Read-only release check (`pdd upgrade --check`) that works cleanly for both native Rust
+/// binaries and global npm/Volta installs without ever modifying the installation or suggesting
+/// `npm install -g` for a native binary.
+pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
+    opts: &CliUpgradeOptions<'_>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpgradeResult {
+    let (install, _detected_bin) = resolve_upgrade_install(opts);
+    let real_pkg_root = install
+        .real_package_root
+        .as_deref()
+        .unwrap_or(opts.package_root);
+    let is_native = install.kind == "native-binary";
+
+    let current_version = if is_native {
+        resolve_native_current_version(real_pkg_root)
+    } else {
+        match read_json_object_quiet(&real_pkg_root.join("package.json"))
+            .and_then(|p| {
+                p.get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|v| parse_release_version(v).is_some())
+        {
+            Some(v) => v,
+            None => BUNDLED_VERSION.to_string(),
+        }
+    };
+
+    let target = if opts.main {
+        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
+            .map(|t| (t, Value::Null))
+    } else {
+        resolve_release_upgrade_target_with_release(
+            opts.env,
+            opts.cwd,
+            opts.fetch_override,
+            opts.spawn_override,
+        )
+    };
+    let (target, release_obj) = match target {
+        Ok(pair) => pair,
+        Err(err) => {
+            let detail = if err.is_empty() {
+                "lookup failed"
+            } else {
+                &err
+            };
+            if is_native {
+                let _ = writeln!(
+                    stderr,
+                    "pdd upgrade --check could not check releases ({detail}). Inspect releases at https://github.com/promptdriven/pdd/releases."
+                );
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "pdd upgrade --check could not check releases ({detail})."
+                );
+            }
+            return CliUpgradeResult {
+                exit_code: 1,
+                cli_updated: false,
+                from_version: Some(current_version.clone()),
+                to_version: Some(current_version),
+                updated_skills: Vec::new(),
+                skipped_skills: Vec::new(),
+                failed_skills: Vec::new(),
+            };
+        }
+    };
+
+    if opts.main {
+        let short_sha: String = target.r#ref.chars().take(12).collect();
+        let _ = writeln!(
+            stdout,
+            "Latest promptdriven/pdd main commit: {short_sha} (installed: pdd {current_version}, {}).",
+            install.kind
+        );
+        return CliUpgradeResult {
+            exit_code: 0,
+            cli_updated: false,
+            from_version: Some(current_version),
+            to_version: target.version.or(Some(target.r#ref)),
+            updated_skills: Vec::new(),
+            skipped_skills: Vec::new(),
+            failed_skills: Vec::new(),
+        };
+    }
+
+    let latest_version = target
+        .version
+        .clone()
+        .unwrap_or_else(|| current_version.clone());
+    if is_newer_release(&latest_version, &current_version) {
+        if is_native {
+            let asset_note = find_native_release_asset(
+                &release_obj,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .map(|a| format!(" Asset: {}.", a.url))
+            .unwrap_or_default();
+            let _ = writeln!(
+                stdout,
+                "Update available: pdd {current_version} -> {latest_version} ({}). Release: https://github.com/promptdriven/pdd/releases/tag/{}.{asset_note}",
+                target.r#ref, target.r#ref
+            );
+        } else {
+            let _ = writeln!(
+                stdout,
+                "Update available: pdd {current_version} -> {latest_version} ({}). Run `pdd upgrade`.",
+                target.r#ref
+            );
+        }
+    } else {
+        let _ = writeln!(stdout, "pdd {current_version} is already up to date.");
+    }
+
+    CliUpgradeResult {
+        exit_code: 0,
+        cli_updated: false,
+        from_version: Some(current_version),
+        to_version: Some(latest_version),
+        updated_skills: Vec::new(),
+        skipped_skills: Vec::new(),
+        failed_skills: Vec::new(),
+    }
+}
+
+fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
+    install: &InstallClassification,
+    detected_bin: Option<&Path>,
+    opts: &CliUpgradeOptions<'_>,
+    resolved_home: &Path,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpgradeResult {
+    let real_pkg_root = install
+        .real_package_root
+        .as_deref()
+        .unwrap_or(opts.package_root);
+    let native_bin = detected_bin
+        .map(Path::to_path_buf)
+        .or_else(|| detect_native_pdd_binary(real_pkg_root))
+        .or_else(|| std::env::current_exe().ok());
+    let bin_display = native_bin
+        .as_deref()
+        .unwrap_or(real_pkg_root)
+        .display()
+        .to_string();
+    let current_version = resolve_native_current_version(real_pkg_root);
+
+    let fail_native = |stderr: &mut WErr, msg: &str, to: Option<String>| {
+        let _ = writeln!(stderr, "{msg}");
+        CliUpgradeResult {
+            exit_code: 1,
+            cli_updated: false,
+            from_version: Some(current_version.clone()),
+            to_version: to,
+            updated_skills: Vec::new(),
+            skipped_skills: Vec::new(),
+            failed_skills: Vec::new(),
+        }
+    };
+
+    if opts.main {
+        let sha_note = resolve_main_commit_target(
+            opts.env,
+            opts.cwd,
+            opts.fetch_override,
+            opts.spawn_override,
+        )
+        .ok()
+        .map(|t| {
+            format!(
+                " (latest main commit: {})",
+                &t.r#ref[..t.r#ref.len().min(12)]
+            )
+        })
+        .unwrap_or_default();
+        let msg = format!(
+            "pdd upgrade --main is not supported for a native binary installation ({bin_display}){sha_note}.\n  Invariant: native Rust pdd binaries are never overwritten via npm.\n  Fix: Run `pdd upgrade` for the latest release, or build from https://github.com/promptdriven/pdd.\n  Rerun: pdd --version"
+        );
+        return fail_native(stderr, &msg, Some(current_version.clone()));
+    }
+
+    let (target, release_obj) = match resolve_release_upgrade_target_with_release(
+        opts.env,
+        opts.cwd,
+        opts.fetch_override,
+        opts.spawn_override,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let detail = if err.is_empty() {
+                "lookup failed"
+            } else {
+                &err
+            };
+            let msg = format!(
+                "pdd upgrade could not check releases ({detail}). To update manually, download the latest native release from https://github.com/promptdriven/pdd/releases and run: pdd setup"
+            );
+            return fail_native(stderr, &msg, Some(current_version.clone()));
+        }
+    };
+
+    let target_version = target
+        .version
+        .clone()
+        .unwrap_or_else(|| current_version.clone());
+    let needs_update = is_newer_release(&target_version, &current_version);
+    let mut cli_updated = false;
+    let mut to_version = current_version.clone();
+
+    if needs_update {
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let asset = find_native_release_asset(&release_obj, os, arch);
+        if let (Some(ref found_asset), Some(ref bin_path)) = (&asset, &native_bin) {
+            if found_asset.is_direct_binary
+                && found_asset.sha256.is_some()
+                && opts.fetch_override.is_none()
+            {
+                match download_and_replace_native_binary(found_asset, bin_path) {
+                    Ok(()) => {
+                        cli_updated = true;
+                        to_version = target_version.clone();
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "pdd upgrade failed to install native release {} ({err}).\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}\n  Fix: Download the native pdd binary for {os}/{arch} and replace {bin_display}, then run: pdd setup --upgrade",
+                            target.r#ref, target.r#ref
+                        );
+                        return fail_native(stderr, &msg, Some(target_version));
+                    }
+                }
+            }
+        }
+        if !cli_updated {
+            let asset_line = asset
+                .as_ref()
+                .map(|a| format!("\n  Asset: {}", a.url))
+                .unwrap_or_default();
+            let msg = format!(
+                "A newer PDD release is available ({current_version} -> {target_version}, {}), but no verified direct native binary asset for {os}/{arch} was installed automatically.\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}{asset_line}\n  Fix: Download the native pdd binary for {os}/{arch} (or build from source) and replace {bin_display}, then run: pdd setup --upgrade",
+                target.r#ref, target.r#ref
+            );
+            return fail_native(stderr, &msg, Some(target_version));
+        }
+    }
+
+    let state_root = opts
+        .state_home
+        .map(|s| s.join("pdd"))
+        .unwrap_or_else(|| resolve_pdd_state_base(opts.env));
+    clear_release_check_cache(opts, &state_root);
+
+    let skill_pkg_root = real_pkg_root
+        .join("skills/pdd/SKILL.md")
+        .is_file()
+        .then_some(real_pkg_root);
+    let mut updated_skills = Vec::new();
+    let mut skipped_skills = Vec::new();
+    let mut failed_skills = Vec::new();
+    sync_user_skills_in_process(
+        skill_pkg_root,
+        opts,
+        resolved_home,
+        &state_root,
+        &mut updated_skills,
+        &mut skipped_skills,
+        &mut failed_skills,
+    );
+
+    if cli_updated {
+        let _ = writeln!(
+            stdout,
+            "Upgraded pdd {current_version} -> {to_version} ({}).",
+            target.r#ref
+        );
+    } else if updated_skills.is_empty() && skipped_skills.is_empty() && failed_skills.is_empty() {
+        let _ = writeln!(
+            stdout,
+            "pdd {to_version} is already up to date. PDD skills are current."
+        );
+    } else {
+        let _ = writeln!(stdout, "pdd {to_version} is already up to date.");
+    }
+
+    if !updated_skills.is_empty() {
+        let _ = writeln!(
+            stdout,
+            "Updated PDD skills to {to_version} in: {}.",
+            updated_skills.join(", ")
+        );
+    }
+    for item in &skipped_skills {
+        let label = if item.stale == "differs" {
+            "customized"
+        } else {
+            "unmarked"
+        };
+        let detail = if item.details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", item.details)
+        };
+        let _ = writeln!(
+            stdout,
+            "Skipped {label} PDD skills in {}{detail} (preserved without overwriting). To update unmarked skills, run: {}",
+            item.folder, item.recovery
+        );
+    }
+    for item in &failed_skills {
+        let _ = writeln!(
+            stderr,
+            "Failed to update PDD skills in {} ({}). To recover, run: {}",
+            item.folder, item.reason, item.recovery
+        );
+    }
+
+    if !opts.skip_host_warnings {
+        let has_pkg_json = real_pkg_root.join("package.json").is_file();
+        let diag_opts = DiagnoseHostOptions {
+            package_root: has_pkg_json.then_some(real_pkg_root),
+            current_bin: native_bin.as_deref(),
+            cwd: opts.cwd,
+            env: opts.env,
+            home: (!resolved_home.as_os_str().is_empty()).then_some(resolved_home),
+            check_login_shells: true,
+            probe_timeout_ms: None,
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: None,
+            login_shells: None,
+            uid_override: opts.uid_override,
+            spawn_override: None,
+        };
+        for warning in format_host_install_warnings(&diag_opts) {
+            let _ = writeln!(stderr, "{warning}");
+        }
+    }
+
+    CliUpgradeResult {
+        exit_code: if failed_skills.is_empty() { 0 } else { 1 },
+        cli_updated,
+        from_version: Some(current_version),
+        to_version: Some(to_version),
+        updated_skills,
+        skipped_skills,
+        failed_skills,
+    }
+}
+
+pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
+    opts: &CliUpgradeOptions<'_>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpgradeResult {
+    static EEXIST_RE: OnceLock<Regex> = OnceLock::new();
+    let eexist_re = EEXIST_RE.get_or_init(|| Regex::new(r"\bEEXIST\b").expect("valid regex"));
+
+    let resolved_home = opts
+        .home
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            opts.env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(dirs::home_dir)
+        .unwrap_or_default();
+
+    let (install, detected_bin) = resolve_upgrade_install(opts);
+    if install.kind == "native-binary" {
+        return run_native_binary_upgrade(
+            &install,
+            detected_bin.as_deref(),
+            opts,
+            &resolved_home,
+            stdout,
+            stderr,
+        );
+    }
+    let fail = |stderr: &mut WErr, msg: &str, from: Option<String>, to: Option<String>| {
+        let _ = writeln!(stderr, "{msg}");
+        CliUpgradeResult {
+            exit_code: 1,
+            cli_updated: false,
+            from_version: from,
+            to_version: to,
+            updated_skills: Vec::new(),
+            skipped_skills: Vec::new(),
+            failed_skills: Vec::new(),
+        }
+    };
+
+    if install.kind != "npm-global" && install.kind != "volta" {
+        let hint = install
+            .hint
+            .as_deref()
+            .unwrap_or("npm install -g @promptdriven/pdd && pdd setup");
+        let msg = format!(
+            "pdd upgrade skips {} ({}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+            skip_label(&install.kind),
+            opts.package_root.display()
+        );
+        return fail(stderr, &msg, None, None);
+    }
+
+    let real_pkg_root = install
+        .real_package_root
+        .as_deref()
+        .unwrap_or(opts.package_root);
+    let current_version =
+        read_json_object_quiet(&real_pkg_root.join("package.json")).and_then(|p| {
+            p.get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    let Some(current_version) = current_version.filter(|v| parse_release_version(v).is_some())
+    else {
+        return fail(
+            stderr,
+            "pdd upgrade could not read the installed pdd version. To reinstall, run: npm install -g @promptdriven/pdd && pdd setup",
+            None,
+            None,
+        );
+    };
+
+    let target = if opts.main {
+        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
+    } else {
+        resolve_release_upgrade_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
+    };
+    let target = match target {
+        Ok(t) => t,
+        Err(err) => {
+            let msg = format!(
+                "pdd upgrade could not check releases ({}). To update manually, run: npm install -g @promptdriven/pdd && pdd setup",
+                if err.is_empty() { "lookup failed" } else { &err }
+            );
+            return fail(
+                stderr,
+                &msg,
+                Some(current_version.clone()),
+                Some(current_version),
+            );
+        }
+    };
+
+    let spawn_fn: ProbeSpawnFn<'_> = opts.spawn_override.unwrap_or(&default_spawn);
+    let is_volta = install.kind == "volta";
+    let legacy_volta_unscoped = is_volta
+        && (install.is_legacy_unscoped || has_legacy_unscoped_pdd(&install, opts.uid_override));
+    let mut cli_updated = false;
+    let should_install = opts.main
+        || legacy_volta_unscoped
+        || target
+            .version
+            .as_deref()
+            .is_some_and(|v| is_newer_release(v, &current_version));
+
+    if should_install {
+        if legacy_volta_unscoped {
+            let uninstall = run_npm_action(
+                spawn_fn,
+                &install,
+                "uninstall",
+                "pdd",
+                opts.cwd,
+                opts.env,
+                60000,
+            );
+            if !uninstall.ok {
+                let msg = format!(
+                    "pdd upgrade failed to remove the unscoped pdd package under Volta ({}). To migrate manually, run: {} && {} && pdd setup",
+                    uninstall.detail,
+                    format_npm_uninstall_command(&install),
+                    format_npm_install_command(&install, &target.spec)
+                );
+                return fail(
+                    stderr,
+                    &msg,
+                    Some(current_version.clone()),
+                    Some(current_version),
+                );
+            }
+        }
+        let mut spec = target.spec.clone();
+        let mut attempt = run_npm_action(
+            spawn_fn, &install, "install", &spec, opts.cwd, opts.env, 120000,
+        );
+        if !attempt.ok && !eexist_re.is_match(&attempt.raw) {
+            if let Some(ref fb) = target.fallback_spec {
+                spec = fb.clone();
+                attempt = run_npm_action(
+                    spawn_fn, &install, "install", &spec, opts.cwd, opts.env, 120000,
+                );
+            }
+        }
+        if !attempt.ok {
+            let retry_install = format_npm_install_command(&install, &spec);
+            if eexist_re.is_match(&attempt.raw) {
+                let prefix_bin = install
+                    .prefix
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join("bin/pdd");
+                let msg = format!(
+                    "pdd upgrade hit an existing bin/pdd collision at {} ({}).\n  Invariant: global npm refuses to overwrite an unscoped \"pdd\" or foreign bin/pdd binary.\n  Fix: Run `npm uninstall -g pdd` to remove the conflicting package.\n  Rerun: {retry_install} && pdd setup",
+                    prefix_bin.display(),
+                    attempt.detail
+                );
+                return fail(
+                    stderr,
+                    &msg,
+                    Some(current_version.clone()),
+                    Some(current_version),
+                );
+            }
+            let msg = format!(
+                "pdd upgrade failed to install {spec} ({}). To retry, run: {retry_install} && pdd setup",
+                attempt.detail
+            );
+            return fail(
+                stderr,
+                &msg,
+                Some(current_version.clone()),
+                Some(current_version),
+            );
+        }
+        cli_updated = true;
+    }
+
+    let base_dir = install.volta_home.as_deref().or(install.prefix.as_deref());
+    let target_pkg_root =
+        resolve_installed_root(Some(&install.kind), base_dir, Some(real_pkg_root))
+            .unwrap_or_else(|| real_pkg_root.to_path_buf());
+    let to_version = read_json_object_quiet(&target_pkg_root.join("package.json"))
+        .and_then(|p| {
+            p.get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if cli_updated {
+                target
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| current_version.clone())
+            } else {
+                current_version.clone()
+            }
+        });
+
+    let state_root = opts
+        .state_home
+        .map(|s| s.join("pdd"))
+        .unwrap_or_else(|| resolve_pdd_state_base(opts.env));
+    clear_release_check_cache(opts, &state_root);
+
+    let bin_entry = if opts.skip_delegated_setup {
+        None
+    } else {
+        resolve_installed_bin_entry(&target_pkg_root)
+    };
+    let mut used_delegated_setup = false;
+    let mut updated_skills = Vec::new();
+    let mut skipped_skills = Vec::new();
+    let mut failed_skills = Vec::new();
+    let mut updated_mcp = Vec::new();
+    let mut delegated_lines = Vec::new();
+    let mut delegated_err = String::new();
+
+    if let Some(ref entry) = bin_entry {
+        // Pure-native rule: never delegate `setup --upgrade` to `node` or `.mjs`/`.js` scripts;
+        // fall through to the native Rust skill sync implementation instead.
+        let is_js_script = entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mjs") || e.eq_ignore_ascii_case("js"));
+        if !is_js_script {
+            let mut child_env = if is_volta {
+                scrub_volta_env(opts.env, install.volta_home.as_deref())
+            } else {
+                opts.env.clone()
+            };
+            if !resolved_home.as_os_str().is_empty() {
+                child_env.insert(
+                    "HOME".to_string(),
+                    resolved_home.to_string_lossy().into_owned(),
+                );
+            }
+            if opts.state_home.is_some()
+                && !child_env.contains_key("PDD_STATE_DIR")
+                && !state_root.as_os_str().is_empty()
+            {
+                child_env.insert(
+                    "PDD_STATE_DIR".to_string(),
+                    state_root.to_string_lossy().into_owned(),
+                );
+            }
+            child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+            let cmd = entry.to_string_lossy().into_owned();
+            let args = vec!["setup".to_string(), "--upgrade".to_string()];
+            let setup_res = spawn_fn(&cmd, &args, opts.cwd, &child_env, 60000);
+            let setup_code = setup_res.exit_code().unwrap_or(1);
+            let unknown_flag = setup_code == 2 && setup_res.stderr().contains("--upgrade");
+            if !unknown_flag {
+                used_delegated_setup = true;
+                let parsed = parse_setup_upgrade_output(setup_res.stdout());
+                delegated_lines = parsed.lines;
+                updated_skills = parsed.updated_skills;
+                skipped_skills = parsed.skipped_skills;
+                updated_mcp = parsed.updated_mcp;
+                delegated_err = setup_res.stderr().trim().to_string();
+                if setup_code != 0
+                    || setup_res.spawn_error().is_some()
+                    || setup_res.signal().is_some()
+                {
+                    let sig_note = setup_res
+                        .signal()
+                        .map(|s| format!("killed by {s}"))
+                        .unwrap_or_default();
+                    let detail = [
+                        delegated_err.as_str(),
+                        setup_res.spawn_error().unwrap_or(""),
+                        sig_note.as_str(),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .map(|s| s.lines().next().unwrap_or(s).to_string())
+                    .unwrap_or_else(|| format!("pdd setup --upgrade exited {setup_code}"));
+                    let folder = if !resolved_home.as_os_str().is_empty() {
+                        resolved_home.to_string_lossy().into_owned()
+                    } else {
+                        target_pkg_root.to_string_lossy().into_owned()
+                    };
+                    failed_skills.push(FailedSkillItem {
+                        folder,
+                        reason: detail,
+                        recovery: "pdd setup".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !used_delegated_setup {
+        sync_user_skills_in_process(
+            Some(&target_pkg_root),
+            opts,
+            &resolved_home,
+            &state_root,
+            &mut updated_skills,
+            &mut skipped_skills,
+            &mut failed_skills,
+        );
+    }
+
+    if cli_updated {
+        let label = if opts.main { "main" } else { &target.r#ref };
+        let _ = writeln!(
+            stdout,
+            "Upgraded pdd {current_version} -> {to_version} ({label})."
+        );
+    } else if updated_skills.is_empty()
+        && updated_mcp.is_empty()
+        && skipped_skills.is_empty()
+        && failed_skills.is_empty()
+        && delegated_lines.is_empty()
+    {
+        let _ = writeln!(
+            stdout,
+            "pdd {to_version} is already up to date. PDD skills are current."
+        );
+    } else {
+        let _ = writeln!(stdout, "pdd {to_version} is already up to date.");
+    }
+
+    if used_delegated_setup {
+        for out_line in &delegated_lines {
+            let _ = writeln!(stdout, "{out_line}");
+        }
+        if !delegated_err.is_empty() {
+            for err_line in delegated_err.lines().filter(|l| !l.is_empty()) {
+                let _ = writeln!(stderr, "{err_line}");
+            }
+        } else {
+            for item in &failed_skills {
+                let _ = writeln!(
+                    stderr,
+                    "Failed to update PDD skills in {} ({}). To recover, run: {}",
+                    item.folder, item.reason, item.recovery
+                );
+            }
+        }
+    } else {
+        if !updated_skills.is_empty() {
+            let _ = writeln!(
+                stdout,
+                "Updated PDD skills to {to_version} in: {}.",
+                updated_skills.join(", ")
+            );
+        }
+        for item in &skipped_skills {
+            let label = if item.stale == "differs" {
+                "customized"
+            } else {
+                "unmarked"
+            };
+            let detail = if item.details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", item.details)
+            };
+            let _ = writeln!(
+                stdout,
+                "Skipped {label} PDD skills in {}{detail} (preserved without overwriting). To update unmarked skills, run: {}",
+                item.folder, item.recovery
+            );
+        }
+        for item in &failed_skills {
+            let _ = writeln!(
+                stderr,
+                "Failed to update PDD skills in {} ({}). To recover, run: {}",
+                item.folder, item.reason, item.recovery
+            );
+        }
+    }
+
+    if !opts.skip_host_warnings {
+        let diag_opts = DiagnoseHostOptions {
+            package_root: Some(&target_pkg_root),
+            current_bin: None,
+            cwd: opts.cwd,
+            env: opts.env,
+            home: (!resolved_home.as_os_str().is_empty()).then_some(resolved_home.as_path()),
+            check_login_shells: true,
+            probe_timeout_ms: None,
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: None,
+            login_shells: None,
+            uid_override: opts.uid_override,
+            spawn_override: None,
+        };
+        for warning in format_host_install_warnings(&diag_opts) {
+            let _ = writeln!(stderr, "{warning}");
+        }
+    }
+
+    CliUpgradeResult {
+        exit_code: if failed_skills.is_empty() { 0 } else { 1 },
+        cli_updated,
+        from_version: Some(current_version),
+        to_version: Some(to_version),
+        updated_skills,
+        skipped_skills,
+        failed_skills,
+    }
+}
