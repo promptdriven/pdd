@@ -215,7 +215,7 @@ export async function evaluateMachineHeadroom(rawOpts = {}) {
 const HEALTHY_MOCK_RESOURCES = Object.freeze({ cpuCount: 8, load: 0.5, memory: Object.freeze({ available: 64 * GIB, total: 64 * GIB }), disk: Object.freeze({ available: 256 * GIB, total: 512 * GIB }), pressure: Object.freeze({ io: 0, memory: 0, level: 0 }), cgroup: Object.freeze({ cpus: null, memoryMax: null, memoryFree: null }) });
 
 export function makeHeadroomEvaluator({ cwd = process.cwd(), stateRoot, repoKey, limits, env = process.env, deps = {} } = {}) {
-  const f = own(deps, 'fs') ?? nativeFs, readResources = own(deps, 'readResources') ?? (own(deps, 'runStage') || own(deps, 'spawnFn') ? (async () => HEALTHY_MOCK_RESOURCES) : undefined), worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
+  const f = own(deps, 'fs') ?? nativeFs, readResources = own(deps, 'readResources') ?? (own(deps, 'runStage') || own(deps, 'spawnFn') || own(deps, 'ghApi') || own(deps, 'ghGraphql') ? (async () => HEALTHY_MOCK_RESOURCES) : undefined), worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
   return (state = {}) => {
     const regPaths = repoKey ? readActiveWorkers({ stateRoot, repoKey, env, fs: f, isPidAlive: own(deps, 'isPidAlive') }).map(w => own(w, 'worktreePath')).filter(Boolean) : [];
     const activePaths = [...new Set([...(Array.isArray(own(state, 'activePaths')) ? own(state, 'activePaths') : []), ...regPaths])];
