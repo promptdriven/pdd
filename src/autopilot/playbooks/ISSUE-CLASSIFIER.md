@@ -30,7 +30,7 @@ Do not rely on hardcoded category lists. Route every issue with one universal te
 
 ## Classes
 Pick exactly one `class`:
-- `ready`: Clear problem, clear expected behavior, verifiable locally, no open blocker, and no unspecified repeat-pattern redesign needed. Ready for `SOLVE.md`.
+- `ready`: Clear problem, clear expected behavior, verifiable locally, no open blocker, and no unspecified repeat-pattern redesign needed. Multi-phase issues (`Phase`/`Stage`/`Milestone`/`Part`) or acceptance checklists are `ready` when all remaining phases fit cleanly in one bounded PR or have explicit phase boundaries; route to `needs-beef` if phase scope is vague, or `needs-person` only when splitting phases requires a human product decision. Ready for `SOLVE.md`.
 - `needs-beef`: Valid engineering issue in this repository, but missing exact file locations, repro steps, crisp acceptance criteria, or a general structural fix plan for a repeat/brittle pattern. Route to `ISSUE-BEEFER.md`.
 - `needs-person`: Repo-scoped PR task that requires a human product choice, breaking/multi-PR structural redesign decision, security/policy decision, or human clarification before work starts. Must set `question` to one concise plain string containing the question, 2–3 labeled options (`A: ...`, `B: ...`, optional `C: ...`), and a `Recommended: <letter>` line.
 - `out-of-scope`: Cannot be completed by a pull request changing files in this repository (quiet local skip with zero GitHub comment). Set `touched_files: []`, `question: null`, `duplicate_of: null`, and a concise 1-line `summary` explaining why no PR in this repository can complete it.

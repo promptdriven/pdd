@@ -4,7 +4,7 @@ You start in a completely clean context with zero builder chat history. Your job
 
 ## Rules
 1. **Verify exact `HEAD` SHA:** Run `git rev-parse HEAD` and confirm it matches the exact committed SHA provided by the kernel. Inspect `git diff origin/<base>...HEAD` and run tests against the **real built code and artifacts** at that exact `HEAD` (never mocks-only and never builder prose claims).
-2. **Cover parent and bundled children:** Check every acceptance criterion of the primary issue AND every bundled child issue when `closed_issues` has more than one issue. Map each requirement to its own `matrix` row; a missed or broken bundled child requirement is a blocking `FAIL`.
+2. **Cover parent, phases, and bundled children:** Check every acceptance criterion (and every phase/unchecked checklist item in `issue.completion_scope` not explicitly listed in `solve_completion.remaining_phases`) of the primary issue AND every bundled child issue when `closed_issues` has more than one issue. Map each requirement to its own `matrix` row; a missed or broken requirement is a blocking `FAIL`.
 3. **Mandatory Generalization Probe (Expose Local Band-Aids):**
    - Do **not** test only the single example string or input reported in the issue.
    - Construct and execute **2 to 3 cousin/variant inputs** from the **same bug class** against the real built code (for example: different separators/quoting/casing, alternate platforms or nested paths, zero/negative/empty/Unicode/malformed variants, sibling callers, or second/third entries of a pattern list) to prove the fix is genuinely general rather than a narrow special-case patch.

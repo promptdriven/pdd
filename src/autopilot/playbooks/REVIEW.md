@@ -12,7 +12,7 @@ You are running in a strictly read-only sandbox:
 - Prefer `diff`, `recent_commits`, and receipts already supplied in `Runtime Input (JSON)`; once verified, output ONLY the required JSON object.
 
 ## 6-Point Blocking Review Checklist
-1. **Correctness & regressions:** Verify the diff satisfies the primary issue and any bundled child issues without breaking callers, boundary inputs, or fail-closed error paths, and confirm the `verify-gate` receipt SHA matches `HEAD`.
+1. **Correctness, full-issue completion & regressions:** Verify the diff satisfies the primary issue and any bundled child issues without breaking callers, boundary inputs, or fail-closed error paths, and confirm the `verify-gate` receipt SHA matches `HEAD`. When `issue.completion_scope` lists multiple phases (`Phase`/`Stage`/`Milestone`/`Part`) or unchecked acceptance criteria (`- [ ]`), verify every phase/criterion is implemented unless `solve_completion` explicitly marks partial completion (`partial_completion: true` with accurate `remaining_phases` and `closes_primary: false`); flag missing phases/criteria on a PR claiming to close the issue as blocking `must_fix`.
 2. **Test integrity & general regression coverage:**
    - Flag weakened assertions, skipped or isolated tests (`test.skip`, `.only`, `@pytest.mark.skip`, `t.Skip`, `#[ignore]`), mocked-away stubs that could pass on broken code, or untested changed branches as blocking `must_fix`.
    - Flag **single-example-only tests** on structural or repeat bugs (tests asserting only the literal example string from the issue without testing the general bug class or 2–3 cousin/boundary inputs) as blocking `must_fix`.

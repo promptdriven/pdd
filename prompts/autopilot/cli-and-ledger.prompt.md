@@ -66,20 +66,20 @@ fail-closed safety enforcement and zero English-judgment regexes.
   avoidance, per-issue worktrees, and active-worker registry cleanup while processing all non-ready candidates cleanly.
   On `repair-exhausted`, workpad `Checks` includes a concise redacted `priorFindings` summary. Posts `specMarkdown` to the
   single workpad and returns `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, active-worker
-  registration, and worktree, aborts (`claim-lost`) on failed heartbeat, filters hydrated `bundledChildren`, normalizes
-  `"#N"` in `SOLVE` `closed_issues`, passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
-  and `recent_commits` to `SOLVE` (`base_branch`, `protected_paths`, `recent_commits` to `BREAK-IT`; `recent_commits` to
-  `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks Bucket-2 `outage` without burning `max_repair_rounds`, reads
-  changed files via `-z` diff (with `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND`
-  SHA changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort and includes it in the workpad;
-  feeds `BREAK-IT` diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing `must_fix === []`
-  and `<= 7` findings). Reviewer selection never collapses `availableProviders` to `[builderName]` merely because `--provider`
-  chose the builder: uses explicit `deps.availableProviders`, else all configured providers when `deps.runStage`/`deps.spawnFn`
-  is injected, else probes regular executables on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another
-  family is installed and falls back to single-provider `observe` otherwise. `openOrUpdatePr` builds mode-appropriate titles
-  (`Fix`/`Feat`/`Docs`/`Chore #N: ...`), trimmed before and after the 120-char slice, and redacted PR bodies (`+A/-D` across
-  `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW` verdict/family, choices, `Not proved:`, `Closes #N`)
-  and logs `mergeSha`. When `--issue` is omitted and no ready issue is solved, `tick` inspects open non-draft same-repo PRs
+  registration, and worktree, aborts (`claim-lost`) on failed heartbeat, filters hydrated `bundledChildren`, attaches
+  `completion_scope` (`analyzeIssueCompletionScope`) to `issue`, evaluates post-`SOLVE` completion (`evaluateIssueCompletion`,
+  normalizing `"#N"` in `closed_issues` and enforcing fail-closed multi-phase/partial-completion closure), passes `base_branch`,
+  `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`), and `recent_commits` to `SOLVE` (`base_branch`,
+  `protected_paths`, `recent_commits`, and `solve_completion` to `BREAK-IT`/`REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`,
+  parks Bucket-2 `outage` without burning `max_repair_rounds`, reads changed files via `-z` diff (with `\r?\n` fallback), shares
+  exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA changes (on `reviewBeforeExecRequired`, pushes `wt.branchName`
+  to `origin` best-effort into workpad; feeds `BREAK-IT` diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to
+  `REVIEW`, enforcing `must_fix === []` and `<= 7` findings). Reviewer selection never collapses `availableProviders` to `[builderName]`
+  merely because `--provider` chose the builder: uses explicit `deps.availableProviders`, else all configured providers when
+  `deps.runStage`/`deps.spawnFn` is injected, else probes regular executables on `PATH` (via `unwrapEnvArgv`) so cross-family review
+  runs whenever another family is installed and falls back to single-provider `observe` otherwise. `openOrUpdatePr` delegates PR
+  title/body assembly and partial-completion closing-keyword neutralization (`Part of #N` + `- **Remaining phases:**` when partial,
+  `Closes #N` when complete) to `buildPrMetadata` and logs `mergeSha`, `closedIssues`, and optional partial-completion metadata. When `--issue` is omitted and no ready issue is solved, `tick` inspects open non-draft same-repo PRs
   targeting `cfg.base` without `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is
   absent, queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation) and `check-runs`,
   strips untrusted comments across all surfaces (skipping handled/clean PRs), honors `--dry-run`, claims remotely (releasing
@@ -102,6 +102,7 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - `appendLedgerEntry({ stateRoot?, repoKey, entry, now = Date.now, fs?, env?, extraSecrets? } = {}) -> { ledgerPath: string, line: string, entry: object }`
 - `readLedger({ stateRoot?, repoKey, limit = 50, fs?, env? } = {}) -> Array<object>`
 - `runAutopilotCommand({ subcommand, args = [], flags = {}, cwd = process.cwd(), env = process.env, deps = {} } = {}) -> Promise<{ exitCode: number, stdout: string, stderr: string, json: object|null }>`
+- Re-exports `analyzeIssueCompletionScope`, `buildPrMetadata`, `evaluateIssueCompletion`, and `neutralizeClosingKeywords` from [Autopilot issue completion guard](./issue-completion.prompt.md).
 
 ## Dependencies
 
@@ -116,3 +117,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
 - [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
+- [Autopilot issue completion guard](./issue-completion.prompt.md)

@@ -39,15 +39,18 @@ You are an autonomous builder working in an isolated git worktree on a fresh top
   - **Deliberate-Break Probe:** On non-trivial code changes, temporarily flip 1–3 changed logic conditions or return values in a scratch edit, run the focused test to confirm at least 1 assertion fails (not a syntax crash), revert the scratch edit, verify `git status` is clean, and re-run tests green.
   - Commit all intended changes cleanly on your topic branch with a clear commit message.
 
-## Bundled Issues (`bundle_with`) & Escalation
+## Bundled Issues (`bundle_with`), Multi-Phase Scope & Escalation
 - When solving a parent issue with bundled tiny same-file child issue(s), satisfy every requirement cleanly in one PR, list all solved issue numbers in `closed_issues`, and include `Closes #N` for each. If inspection shows a bundled child is actually large or touches unrelated modules, unbundle it: solve the parent cleanly, omit the child from `closed_issues`, and explain why in `choices`.
+- **Multi-phase issues & acceptance checklists (`issue.completion_scope`):** Inspect every detected phase/stage/milestone/part (`Phase 1` / `Phase 2`, `Stage 1` / `Stage 2`, `Part 1` / `Part 2`) and unchecked acceptance checklist item (`- [ ] ...`) in the issue body before stopping:
+  - When all remaining phases and acceptance items are small and self-contained enough for one bounded PR, complete **ALL** of them in this PR, include the primary issue in `closed_issues`, and set `"partial_completion": false` and `"remaining_phases": []`.
+  - When later phases or acceptance criteria remain intentionally unfinished (for example, split across PRs or blocked on another repository/service), omit the primary issue number from `closed_issues`, set `"partial_completion": true`, list every unfinished phase or criterion in `"remaining_phases"`, and never write `Closes #N`, `Fixes #N`, or `Resolves #N` in `summary` (the kernel emits `Part of #N` and lists remaining scope so the issue stays open).
 - Stop with `outcome: "needs-person"` ONLY on a real blocker: breaking public contract or multi-PR structural redesign, protected-path/policy decision requiring human sign-off, missing external credentials/service, or failing the same root check 3 times. Supply a structured `question` (`{ "prompt": "...", "options": ["A: ...", "B: ..."], "recommended": "A" }`) when escalating, or `null` when `ready-for-verify`. Record anything unexecuted honestly in `not_proved`.
 
 ## Repair Rounds
 - **`verify-gate` failure:** Fix the true root cause; never silence checks, weaken assertions, or skip tests.
 - **`BREAK-IT` findings:** Reproduce the exact failing command (including failed Generalization Probe cousins) first, fix the general root cause, add permanent cousin regression tests, and confirm green.
 - **`REVIEW` `must_fix` findings:** Verify every cited `file:line`, replace any rejected band-aid/regex/workaround comment with a general structural fix, fix contract/test/safety defects cleanly, and re-run local checks.
-- **Whole-PR final JSON (every round, including repair rounds):** Always write `summary`, `changed_files`, `choices`, and `not_proved` covering the **entire PR branch relative to `origin/<base_branch>`** (never only the repair-round delta), because the kernel populates the pull request body from the final round's JSON. When repo-wide suites are skipped beyond focused local checks, describe them honestly in `not_proved` as `deferred to CI` (never `deferred to kernel verify-gate`).
+- **Whole-PR final JSON (every round, including repair rounds):** Always write `summary`, `changed_files`, `closed_issues`, `partial_completion`, `remaining_phases`, `choices`, and `not_proved` covering the **entire PR branch relative to `origin/<base_branch>`** (never only the repair-round delta), because the kernel populates the pull request body from the final round's JSON. When repo-wide suites are skipped beyond focused local checks, describe them honestly in `not_proved` as `deferred to CI` (never `deferred to kernel verify-gate`).
 
 ## Required JSON Output
 End your response with one valid JSON object covering the **entire PR branch relative to `origin/<base_branch>`** (including on repair rounds; describe skipped repo-wide suites as `deferred to CI`):
@@ -58,6 +61,8 @@ End your response with one valid JSON object covering the **entire PR branch rel
   "summary": "Replaced ad-hoc clamp guards with explicit nullish bounds and added cousin regression tests.",
   "changed_files": ["src/helpers.py", "tests/test_helpers.py"],
   "closed_issues": [2],
+  "partial_completion": false,
+  "remaining_phases": [],
   "commands_run": ["pytest tests/test_helpers.py"],
   "choices": ["Compared local special-case check (rejected: brittle) vs general nullish-bound contract (chosen: handles 0, -0, negative, and NaN cleanly)."],
   "not_proved": [],
