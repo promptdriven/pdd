@@ -96,13 +96,14 @@ test('launch exception is not run and later steps and Stories execute and are sa
 test('step simulation overrides cannot execute the CLI',()=>{
  const app="import {writeFileSync} from 'node:fs';writeFileSync('EXECUTED','yes');process.stdout.write('hello\\n');";
  const blocked=project({app,change:d=>{d.steps[0].simulation_overrides={anything:{action:'fixture'}};}});
- const out=selected(blocked,'demo'); assert.equal(out.status,1); assert.match(out.stdout,/not run/i); assert.match(out.stdout,/simulation/i); assert.equal(existsSync(join(blocked,'EXECUTED')),false);
+ const out=selected(blocked,'demo'); assert.equal(out.status,5); assert.match(out.stdout,/not run/i); assert.match(out.stdout,/simulation/i); assert.equal(existsSync(join(blocked,'EXECUTED')),false);
  const empty=project({change:d=>{d.steps[0].simulation_overrides={};}}); assert.equal(selected(empty,'demo').status,0);
 });
 test('directory selections include untested Stories once',()=>{
  const root=project(); mkdirSync(join(root,'user_stories/scope')); writeFileSync(join(root,'user_stories/scope/missing.md'),'# Missing\n\n## Acceptance criteria\n\n1. Missing.\n');
  for(const selectors of [['.'],['user_stories/'],['user_stories/scope'],['.','user_stories/','demo']]) {
-  const out=selected(root,...selectors); assert.equal(out.status,1, out.stderr); const report=JSON.parse(out.stdout); assert.equal(report.stories.filter(s=>s.story==='user_stories/scope/missing.md').length,1); assert.equal(report.stories.find(s=>s.story==='user_stories/scope/missing.md').status,'not run');
+  const expectedExit = selectors.length === 1 && selectors[0] === 'user_stories/scope' ? 5 : 1;
+  const out=selected(root,...selectors); assert.equal(out.status,expectedExit, out.stderr); const report=JSON.parse(out.stdout); assert.equal(report.stories.filter(s=>s.story==='user_stories/scope/missing.md').length,1); assert.equal(report.stories.find(s=>s.story==='user_stories/scope/missing.md').status,'not run');
  }
  assert.equal(selected(root,'user_stories/scope/missing.md').status,2);
 });
@@ -143,7 +144,7 @@ test('malformed world and simulation containers never execute or save a pass',()
   const root=project({app,change:d=>{if(field==='simulation_overrides') d.steps[0][field]=value; else d[field]=value;}});
   const promptPath=join(root,'prompts/app.prompt.md');
   writeFileSync(promptPath,readFileSync(promptPath,'utf8').replace('"status":"draft"','"status":"approved"'));
-  const out=selected(root,'demo'); assert.equal(out.status,1,`${field}=${JSON.stringify(value)}: ${out.stderr}`);
+  const out=selected(root,'demo'); assert.equal(out.status,5,`${field}=${JSON.stringify(value)}: ${out.stderr}`);
   const report=JSON.parse(out.stdout); assert.equal(report.stories[0].status,'not run',field);
   assert.ok(report.stories[0].steps.every(step=>step.status==='not run' && typeof step.reason==='string' && step.reason.trim()),field);
   assert.equal(existsSync(join(root,'EXECUTED')),false,field);
@@ -165,7 +166,7 @@ test('malformed CLI interfaces never launch or save a pass',()=>{
  ];
  for(const [label,interfaceChange] of cases){
   const root=project({app,interfaceChange:i=>{i.status='approved';interfaceChange(i);}}); const out=selected(root,'demo');
-  assert.equal(out.status,1,`${label}: ${out.stderr} ${out.stdout}`);
+  assert.equal(out.status,5,`${label}: ${out.stderr} ${out.stdout}`);
   const report=JSON.parse(out.stdout); assert.equal(report.stories[0].status,'not run',label);
   assert.ok(report.stories[0].steps.every(step=>step.status==='not run' && step.reason),label);
   assert.equal(existsSync(join(root,'EXECUTED')),false,label);
@@ -178,7 +179,7 @@ test('plain-text failure prints scenario, step, criterion, path and expected vs 
  const root=project({expected:'23.00\n',app:"process.stdout.write('20.15\\n');process.exitCode=2;\n"});
  const out=spawnSync(process.execPath,[bin,'test','--target','code','demo'],{cwd:root,encoding:'utf8',env:{...process.env,GH_TOKEN:'',GITHUB_TOKEN:'',PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
  assert.equal(out.status,1);
- assert.match(out.stdout,/^FAILED\s+user_stories\/demo\.md\s+[0-9a-f]{40}\s+clean/m);
+ assert.match(out.stdout,/^FAILED\s+user_stories\/demo\.md\s+[0-9a-f]{7}\s+clean/m);
  assert.match(out.stdout,/tests\/demo\.json · step one · AC1 \/stdout: expected "23\.00\\n", actual "20\.15\\n"/);
  assert.match(out.stdout,/tests\/demo\.json · step one · AC1 \/exit_code: expected 0, actual 2/);
 });
@@ -209,7 +210,7 @@ test('two consecutive runs in a clean repo without root .gitignore both report c
  assert.equal(second.data.dirty,false);
  const secondText=spawnSync(process.execPath,[bin,'test','--target','code','demo'],{cwd:root,encoding:'utf8',env:{...process.env,GH_TOKEN:'',GITHUB_TOKEN:'',PDD_RUNTIME_URL:'http://127.0.0.1:1'}});
  assert.equal(secondText.status,0,secondText.stderr);
- assert.match(secondText.stdout,/^PASSED\s+user_stories\/demo\.md\s+[0-9a-f]{40}\s+clean$/m);
+ assert.match(secondText.stdout,/^PASSED\s+user_stories\/demo\.md\s+[0-9a-f]{7}\s+clean$/m);
  const guard=join(root,'OUTSIDE_IGNORE'); writeFileSync(guard,'keep\n');
  unlinkSync(join(root,'.pdd/.gitignore'));
  symlinkSync(guard,join(root,'.pdd/.gitignore'));
@@ -261,7 +262,7 @@ test('3641 plain prompt without a Runtime interface runs from its steps with the
 test('3641 plain prompt without a command is not run and names the pdd.json setting',()=>{
  for (const options of [{commands:null},{commands:{'prompts/other.prompt.md':'node app.mjs'}},{config:'{not json'}]) {
   const {out,data}=outcome(plainProject(options));
-  assert.equal(out.status,1);
+  assert.equal(out.status,5);
   const step=data.stories[0].steps[0];
   assert.equal(step.status,'not run');
   assert.match(step.reason,/no Runtime interface/);

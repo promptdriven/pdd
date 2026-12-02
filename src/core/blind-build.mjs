@@ -8,7 +8,8 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { executeCodeTestReport, runCliStep, writeLocalReport } from '../compiled-test.mjs';
 import { captureSource, checkInput, exactValue, parseScenarioJson, stringifyScenarioJson } from '../runtime-seam.mjs';
-import { agentCommand, jobEnvironment } from '../shared/agent-process.mjs';
+import { agentCommand, executableMissing, jobEnvironment } from '../shared/agent-process.mjs';
+import { formatGitRequiredError, plural, pluralWord } from '../shared/cli-format.mjs';
 import { loadAgentDefinitions } from '../agent-config.mjs';
 import { buildHttpRequest, createHttpSession, isTransportOrHarnessError } from './code-transports.mjs';
 
@@ -379,11 +380,12 @@ function summary(report) {
   const parts = [`Blind build: ${report.builds.map(build => build.cases ? `${build.cases.passed}/${build.cases.total}` : 'not finished').join(', ')} cases`];
   if (report.comparison) {
     const inc = report.comparison.inconclusive?.length ? `, ${report.comparison.inconclusive.length} inconclusive` : '';
-    parts.push(`2 builds agree on ${report.comparison.agreed}/${report.comparison.inputs} inputs${inc}`);
+    parts.push(`2 builds agree on ${report.comparison.agreed}/${report.comparison.inputs} ${pluralWord(report.comparison.inputs, 'input')}${inc}`);
   } else if (report.builds.length === 2) parts.push('builds not compared');
   else parts.push('1 build');
   const decisionCount = report.decisions.reduce((sum, row) => sum + (row.list?.length ?? 0), 0);
-  parts.push(report.probes ? `${decisionCount} decisions, ${report.probes.list?.length ?? 0} probes` : `${decisionCount} decisions`);
+  const probeCount = report.probes?.list?.length ?? 0;
+  parts.push(report.probes ? `${plural(decisionCount, 'decision')}, ${plural(probeCount, 'probe')}` : plural(decisionCount, 'decision'));
   return parts.join(' · ');
 }
 
@@ -408,7 +410,7 @@ function textReport(report, paths) {
   if (dropped.length) {
     const counts = new Map();
     for (const row of dropped) counts.set(row.reason, (counts.get(row.reason) ?? 0) + 1);
-    out.push(`Dropped ${dropped.length} inputs, never run: ${[...counts].map(([reason, count]) => `${reason} (${count})`).join('; ')}`);
+    out.push(`Dropped ${plural(dropped.length, 'input')}, never run: ${[...counts].map(([reason, count]) => `${reason} (${count})`).join('; ')}`);
   }
   for (const difference of report.comparison?.differences ?? []) {
     out.push(`Differs (${difference.source}${difference.topic ? `: ${difference.topic}` : ''}): ${difference.entry_path} ${show(difference.input)}`);
@@ -438,11 +440,20 @@ function textReport(report, paths) {
   for (const [label, lines] of Object.entries(groups)) if (lines.length) out.push(`${label}:`, ...lines);
   for (const build of report.builds) {
     for (const story of build.stories) {
+      const skippedByReason = new Map();
       for (const step of story.steps) {
-        if (step.status === 'not run') out.push(`build-${build.build} ${story.story} ${step.step_id}: not run: ${step.reason}`);
+        if (step.status === 'not run') {
+          const reason = step.reason ?? 'not run';
+          if (!skippedByReason.has(reason)) skippedByReason.set(reason, []);
+          skippedByReason.get(reason).push(step.step_id);
+        }
         for (const check of step.checks ?? []) {
           if (check.status === 'failed') out.push(`build-${build.build} ${story.story} ${step.step_id} ${check.criterion_id} ${check.path}: expected ${show(check.expected)}, actual ${show(check.actual)}`);
         }
+      }
+      for (const [reason, stepIds] of skippedByReason) {
+        if (stepIds.length === 1) out.push(`build-${build.build} ${story.story} ${stepIds[0]}: not run: ${reason}`);
+        else out.push(`build-${build.build} ${story.story} (${plural(stepIds.length, 'step')}): not run: ${reason}`);
       }
     }
   }
@@ -464,7 +475,7 @@ export async function runBlindBuild({ root, words = [], builds = 1, agent = null
   // Resume reads the saved run; a fresh run picks the agent first so a bad name costs nothing.
   let state = null;
   const gitTop = spawn('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' });
-  if (gitTop.status !== 0 || !gitTop.stdout?.trim()) { stderr.write('No Git project root is available.\n'); return 2; }
+  if (gitTop.status !== 0 || !gitTop.stdout?.trim()) { stderr.write(`${formatGitRequiredError('pdd test --blind-build')}\n`); return 2; }
   const gitRoot = gitTop.stdout.trim();
   if (resume !== null) {
     if (resume === '.' || resume === '..' || !/^[A-Za-z0-9._-]+$/.test(resume)) { stderr.write(`Unknown blind build run: ${resume}\n`); return 2; }
@@ -492,11 +503,27 @@ export async function runBlindBuild({ root, words = [], builds = 1, agent = null
   const selection = await executeCodeTestReport({ root, words, dry: true }, { spawn });
   if (selection.error) { stderr.write(`${selection.error}\n`); return 2; }
   if (!selection.runs.length) {
-    const lines = selection.report.stories.flatMap(story =>
-      story.steps.filter(step => step.reason && step.reason !== 'Selection only.').map(step => `${story.story}: ${step.reason}`),
-    );
+    const lines = [];
+    for (const story of selection.report.stories) {
+      const byReason = new Map();
+      for (const step of story.steps) {
+        if (!step.reason || step.reason === 'Selection only.') continue;
+        byReason.set(step.reason, (byReason.get(step.reason) ?? 0) + 1);
+      }
+      for (const [reason, count] of byReason) {
+        lines.push(count > 1 ? `${story.story} (${plural(count, 'step')}): ${reason}` : `${story.story}: ${reason}`);
+      }
+    }
     stderr.write(`Blind build needs a Story with a CLI entry (or HTTP target): ${lines.length ? lines.join('; ') : 'no runnable step'}\n`);
     return 2;
+  }
+  if (!ports.runAgent || typeof ports.executableMissing === 'function') {
+    const { command: agentBin } = agentCommand(chosen);
+    const isMissing = (ports.executableMissing ?? executableMissing)(agentBin, { cwd: gitRoot, env: { ...env, ...chosen.env } });
+    if (isMissing) {
+      stderr.write(`Agent "${chosen.name}" executable "${agentBin}" was not found on PATH.\nFix: install ${chosen.name} or pick another agent with --agent <name>.\n`);
+      return 2;
+    }
   }
   const entries = entriesOf(selection.runs);
   const files = packetFiles(gitRoot, selection.selected, selection.found, ports);
@@ -533,14 +560,24 @@ export async function runBlindBuild({ root, words = [], builds = 1, agent = null
       }
     }
   }
-  const childEnv = { ...jobEnvironment(env, { stripGithubTokens: true }), ...chosen.env };
   const pending = agents.filter(item => !item.finished);
-  const results = await Promise.all(pending.map(item => {
-    const brief = (item.role === 'build' ? builderBrief : proberBrief)({ folder: item.folder, entries, checkpoint: item.checkpoint });
-    const log = join(recordDir, `${item.name}.log`);
-    return Promise.resolve(runAgent({ agent: chosen, cwd: item.folder, input: brief, env: childEnv, log, timeoutMs })).then(result => ({ item, log, result }));
-  }));
-  for (const { item, log, result } of results) Object.assign(item, outcomeOf(result ?? { code: 1 }, item.folder, log));
+  let seat = null;
+  try {
+    if (pending.length > 0 && typeof ports.acquireAgentSeat === 'function') {
+      seat = await ports.acquireAgentSeat({ agent: chosen, cwd: gitRoot, env });
+    }
+    const childEnv = jobEnvironment({ ...env, ...(seat?.env ?? {}), ...chosen.env }, { stripGithubTokens: true });
+    const results = await Promise.all(pending.map(item => {
+      const brief = (item.role === 'build' ? builderBrief : proberBrief)({ folder: item.folder, entries, checkpoint: item.checkpoint });
+      const log = join(recordDir, `${item.name}.log`);
+      return Promise.resolve(runAgent({ agent: chosen, cwd: item.folder, input: brief, env: childEnv, log, timeoutMs })).then(result => ({ item, log, result }));
+    }));
+    for (const { item, log, result } of results) Object.assign(item, outcomeOf(result ?? { code: 1 }, item.folder, log));
+  } finally {
+    if (typeof seat?.release === 'function') {
+      try { await seat.release(); } catch {}
+    }
+  }
 
   const buildAgents = agents.filter(item => item.role === 'build');
   // Only a finished build is checked and compared; an unfinished one keeps its folder and checkpoint.

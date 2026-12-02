@@ -90,10 +90,8 @@ test('quiet forms give the plan, help and usage error of the main name, and no p
       assert.deepEqual(result, await outcome([...head, ...main, ...tail]), [...head, ...quiet, ...tail].join(' '));
     }
   }
-  // `pdd test --lint` works like `pdd lint`: no new refusal.
-  for (const tail of [[], ['place-order', '--json', '--timeout', '4'], ['--local', '--json'], ['--help']]) {
-    assert.deepEqual(effect(parseArgv([TEST, '--lint', ...tail])), effect(parseArgv([LINT, ...tail])), tail.join(' '));
-  }
+  // Legacy hidden lint flags are not accepted on the `test` route.
+  assert.throws(() => parseArgv([TEST, '--lint']), error => error.exitCode === 2);
 });
 
 // The quiet form adds nothing: the same stdout, stderr, exit code and runner call as the main name.
@@ -106,30 +104,27 @@ async function sameRun(argvs, options) {
   return runs;
 }
 
-test('test --lint runs like lint in local modes, and direct stop refuses unknown open sessions cleanly', async t => {
+test('pdd lint runs offline cleanly, pdd test rejects --lint with exit 2, and direct stop refuses unknown open sessions cleanly', async t => {
   const setup = harbor(t);
   const options = () => ({ cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: 'http://127.0.0.1:9', PATH: '/usr/bin:/bin' } });
-  const offline = await sameRun([[LINT, '--json'], [TEST, '--lint', '--json']], options);
-  const offlineSummaries = offline.map(result => {
-    assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, '');
-    const summary = JSON.parse(result.stdout);
-    assert.equal(summary.schema_version, 'pdd.local-lint.v1');
-    assert.equal(summary.local_only, true);
-    assert.equal(summary.exit_code, 0);
-    return summary;
-  });
-  assert.deepEqual(offlineSummaries[0], offlineSummaries[1]);
+  const [offline] = await sameRun([[LINT, '--json']], options);
+  assert.equal(offline.code, 0, offline.stderr);
+  assert.equal(offline.stderr, '');
+  const summary = JSON.parse(offline.stdout);
+  assert.equal(summary.schema_version, 'pdd.local-lint.v1');
+  assert.equal(summary.local_only, true);
+  assert.equal(summary.exit_code, 0);
   assert.equal(existsSync(join(setup.state, 'batches')), false, 'default offline lint writes zero batch state');
-  const lint = await sameRun([[LINT, '--local', '--json'], [TEST, '--lint', '--local', '--json']], options);
-  const summaries = lint.map(result => {
-    assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, '');
-    const summary = JSON.parse(result.stdout);
-    assert.equal(summary.local_only, true);
-    assert.equal(summary.exit_code, 0);
-    return summary;
-  });
-  const stable = summaries.map(({ batch, ...fields }) => fields);
-  assert.deepEqual(stable[0], stable[1]);
+
+  const [localLint] = await sameRun([[LINT, '--local', '--json']], options);
+  assert.equal(localLint.code, 0, localLint.stderr);
+  assert.equal(localLint.stderr, '');
+  assert.equal(JSON.parse(localLint.stdout).local_only, true);
+
+  const [rejected] = await sameRun([[TEST, '--lint', '--json']], options);
+  assert.equal(rejected.code, 2);
+  assert.equal(rejected.stdout, '');
+
   const directStop = await sameRun([['--stop', 'no-such-story']], options);
   assert.equal(directStop[0].code, 2);
 });
@@ -166,7 +161,8 @@ test('shell completion offers only the main names', t => {
     const testOptions = choices(shell, [TEST]);
     assert.ok(testOptions.includes('--read') && testOptions.includes('--files'));
     for (const hidden of ['--lint', '--local', '--request', '--fill-hash', '--compact']) assert.ok(!testOptions.includes(hidden), `${shell} ${TEST} ${hidden}`);
-    assert.ok(choices(shell, [LINT]).includes('--local'));
+    const lintOptions = choices(shell, [LINT]);
+    assert.ok(lintOptions.includes('--ai') && lintOptions.includes('--diff') && lintOptions.includes('--json'));
     assert.deepEqual(choices(shell, ['prompts/app.prompt.md', '--tab']).sort(), ['call', 'screen', 'terminal', 'world']);
     assert.deepEqual(choices(shell, ['.', '--tab']).sort(), ['call', 'screen', 'terminal', 'world']);
     assert.deepEqual(choices(shell, ['product', 'start', 'r1', '--agent']).sort(), ['agy', 'claude', 'codex', 'gemini']);

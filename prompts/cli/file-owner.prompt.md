@@ -20,6 +20,7 @@ Own `src/file-owner.mjs`. Answer which `.prompt.md` owns a repository file using
   - Never suppress ordinary misplaced-owner diagnostics on a test file when that test file also carries a `isTestPromptPath` owner (mixed-owner bug fix).
   - `findTestPromptViolations` reports blocking `test-file-claim` errors strictly for explicit `binding` / `header` test ownership (never from prose mentions); `runOwner` may emit non-blocking stderr warnings for prose test mentions with exit `0`.
 - **Pure hash helpers retained for compatibility:** export `promptHeaderHash`, `headerHashState`, `moduleContentHash`, `updateHeaderHash`, and `promptClaims`.
+- **CLI behavior (`runOwner`):** keep fast, minimal 1-line text output (`<path>: <owner> (<source>)` or `<path>: no owner`) and `pdd.owner.v1` JSON untouched. Outside a Git repository, write `pdd owner needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to stderr and return exit code `2`. Reject paths outside the repository with exit code `2`.
 
 ## Public contract
 

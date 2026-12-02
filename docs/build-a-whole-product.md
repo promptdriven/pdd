@@ -49,9 +49,7 @@ and do not change `contracts/`. The final `all` / journey run composes every par
 Run `pdd product status` to parse the map and plan, audit `## Prompts` inventory
 drift and unwired `## Boundaries` operations, and report structural problems
 such as duplicate IDs or unknown references. It makes no interpreter calls,
-though it reads GitHub for issue and PR status. Run `pdd contracts` (also
-available as `pdd product contracts`) to inventory shared records and their
-users; unused records can have no users yet.
+though it reads GitHub for issue and PR status.
 
 Review the shared schemas and seed with the map and boundaries. Walk through
 normal, refusal and empty-world examples, and confirm that each required domain

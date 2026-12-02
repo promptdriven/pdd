@@ -5,7 +5,6 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { buildAiLintPrompt } from '../../../src/cli/ai-lint.mjs';
 import { gitFiles, runtimePreflightSlice, sharedSourceFiles } from '../../../src/runtime-seam.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -77,13 +76,14 @@ test('3642 Test A: domain-rich Story with macOS (Apple Silicon), draft => publis
       assert.deepEqual(doc.problems, []);
       assert.deepEqual(doc.warnings, []);
     } else {
-      assert.match(res.stdout, /Lint OK: .*validated offline \(0 errors, 0 warnings\)/);
+      assert.match(res.stdout, /Lint OK: 0 prompts, 1 Story, 0 tests \(0 errors, 0 warnings\)/);
     }
   }
 });
 
-test('3642 Test B: missing or empty ## Acceptance criteria fails offline pdd lint as hard error while structural warnings remain active', t => {
+test('3642 Test B: missing or empty ## Acceptance criteria warns on unpaired Story (story-no-criteria) and hard-fails scenario-paired Story (story-missing-criteria)', t => {
   const { repo, env } = makeTempGitRepo(t, 'pdd-3642-b-');
+  writeRepoFile(repo, 'prompts/checkout.prompt.md', '# Checkout\n\nSend receipt.\n');
   writeRepoFile(repo, 'user_stories/no-criteria.md', [
     '# Missing acceptance section',
     '',
@@ -91,11 +91,23 @@ test('3642 Test B: missing or empty ## Acceptance criteria fails offline pdd lin
   ].join('\n') + '\n');
   commitAll(repo, 'missing criteria');
 
+  // Unpaired Story warns with story-no-criteria (exit 0) so notes/drafts never hard-fail.
+  const unpairedRes = runCli(repo, env, ['lint', '--local']);
+  assert.equal(unpairedRes.status, 0, `expected exit 0 for unpaired Story: stdout=${unpairedRes.stdout} stderr=${unpairedRes.stderr}`);
+  assert.match(unpairedRes.stdout, /user_stories\/no-criteria\.md.*\[story-no-criteria\]/);
+
+  // Pairing a scenario JSON makes missing criteria a hard error (story-missing-criteria, exit 1).
+  writeRepoFile(repo, 'tests/no-criteria.json', JSON.stringify({
+    schema_version: 'pdd.scenario.short.v1',
+    story_path: 'user_stories/no-criteria.md',
+    entry_path: 'prompts/checkout.prompt.md',
+    steps: [{ id: 's1', op: 'checkout', input: {}, checks: { '1': [['result', '/ok', '=', true]] } }],
+  }, null, 2) + '\n');
   const missingRes = runCli(repo, env, ['lint', '--local']);
   assert.equal(missingRes.status, 1, `expected exit 1: stdout=${missingRes.stdout}`);
   assert.match(missingRes.stderr, /user_stories\/no-criteria\.md.*\[story-missing-criteria\]/);
 
-  // Empty ## Acceptance criteria (even with a fenced block inside) must also fail as hard error.
+  // Empty ## Acceptance criteria (even with a fenced block inside) must also fail as hard error when paired.
   writeRepoFile(repo, 'user_stories/no-criteria.md', [
     '# Empty acceptance section',
     '',
@@ -217,11 +229,7 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
   // Pre-existing untouched broken files
   writeRepoFile(repo, 'user_stories/broken.md', '# Broken untouched story\n\nAs a shopper, I forgot acceptance criteria.\n');
   writeRepoFile(repo, 'src/old.mjs', '// Prompt: prompts/never-existed.prompt.md\nexport const old = () => 0;\n');
-  writeRepoFile(repo, 'app-map.json', JSON.stringify({
-    schema_version: 'prompt-runtime.app-map.v1',
-    name: 'BrokenMap',
-    screens: [{ id: 'main', prompt_path: 'prompts/ghost-screen.prompt.md' }],
-  }, null, 2) + '\n');
+  writeRepoFile(repo, 'app-map.json', '{ "broken": json }\n');
   commitAll(repo, 'base commit with untouched broken files');
 
   // D1: Targeted `pdd lint --local user_stories/clean.md` and `pdd lint user_stories/clean.md` -> exit 0, 0 errors, 0 warnings!
@@ -229,15 +237,15 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
     const res = runCli(repo, env, args);
     assert.equal(res.status, 0, `${args.join(' ')} failed: stdout=${res.stdout} stderr=${res.stderr}`);
     assert.equal(res.stderr, '');
-    assert.match(res.stdout, /Lint OK: .*validated offline \(0 errors, 0 warnings\)/);
+    assert.match(res.stdout, /Lint OK: .* \(0 errors, 0 warnings\)/);
   }
 
   // D2: Bare `pdd lint --local` (full repo) STILL catches untouched broken files!
   const fullRes = runCli(repo, env, ['lint', '--local']);
   assert.equal(fullRes.status, 1);
-  assert.match(fullRes.stderr, /user_stories\/broken\.md.*\[story-missing-criteria\]/);
+  assert.match(fullRes.stdout, /user_stories\/broken\.md.*\[story-no-criteria\]/);
   assert.match(fullRes.stderr, /src\/old\.mjs.*\[broken-prompt-header\]/);
-  assert.match(fullRes.stdout, /app-map\.json.*ghost-screen\.prompt\.md/);
+  assert.match(fullRes.stderr, /app-map\.json.*\[invalid-json\]/);
 
   // D3: `pdd lint --diff HEAD~1` touching ONLY `user_stories/clean.md` -> exit 0, 0 errors, 0 warnings!
   writeRepoFile(repo, 'user_stories/clean.md', [
@@ -254,7 +262,7 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
   const diffClean = runCli(repo, env, ['lint', '--diff', 'HEAD~1']);
   assert.equal(diffClean.status, 0, `stdout=${diffClean.stdout} stderr=${diffClean.stderr}`);
   assert.equal(diffClean.stderr, '');
-  assert.match(diffClean.stdout, /Lint OK: .*validated offline \(0 errors, 0 warnings\)/);
+  assert.match(diffClean.stdout, /Lint OK: .* \(0 errors, 0 warnings\)/);
 
   // D4: Lookup index vs reporting scope: edit `prompts/target.prompt.md` (which links untouched `prompts/helper.prompt.md`)
   // and `src/caller.mjs` -> unchanged dependency resolves cleanly with 0 false missing-dependency errors and 0 noise from broken files!
@@ -264,7 +272,7 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
   const diffLookup = runCli(repo, env, ['lint', '--diff', 'HEAD~1']);
   assert.equal(diffLookup.status, 0, `lookup index failed: stdout=${diffLookup.stdout} stderr=${diffLookup.stderr}`);
   assert.equal(diffLookup.stderr, '');
-  assert.match(diffLookup.stdout, /Lint OK: .*validated offline \(0 errors, 0 warnings\)/);
+  assert.match(diffLookup.stdout, /Lint OK: .* \(0 errors, 0 warnings\)/);
 
   // D5: Deleting a prompt in a PR MUST catch untouched `src/caller.mjs` (`broken-prompt-header`) AND `prompts/dep-on-target.prompt.md` (`broken-dependency-link`)
   // while still omitting unrelated `src/old.mjs` and `user_stories/broken.md`!
@@ -277,7 +285,7 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
   assert.match(diffDeleted.stderr, /prompts\/dep-on-target\.prompt\.md.*\[broken-dependency-link\]/);
   assert.doesNotMatch(diffDeleted.stderr, /src\/old\.mjs/);
   assert.doesNotMatch(diffDeleted.stderr, /user_stories\/broken\.md/);
-  assert.doesNotMatch(diffDeleted.stdout, /app-map\.json/);
+  assert.doesNotMatch(diffDeleted.stderr, /app-map\.json/);
 
   // D6: Unstaged working-tree deletion (`rm`) ALSO catches `src/caller.mjs`!
   execFileSync('git', ['reset', '--hard', '-q', 'HEAD~1'], { cwd: repo });
@@ -303,25 +311,12 @@ test('3642 Test D: upfront target and --diff scoping isolates untouched broken f
   execFileSync('git', ['reset', '--hard', '-q', 'HEAD~1'], { cwd: repo });
   writeRepoFile(repo, 'user_stories/untracked-bad.md', '# New broken story\n\nAs a shopper, I forgot acceptance criteria.\n');
   const diffUntracked = runCli(repo, env, ['lint', '--diff', 'HEAD']);
-  assert.equal(diffUntracked.status, 1);
-  assert.match(diffUntracked.stderr, /user_stories\/untracked-bad\.md.*\[story-missing-criteria\]/);
-  assert.doesNotMatch(diffUntracked.stderr, /user_stories\/broken\.md/);
+  assert.equal(diffUntracked.status, 0);
+  assert.match(diffUntracked.stdout, /user_stories\/untracked-bad\.md.*\[story-no-criteria\]/);
+  assert.doesNotMatch(diffUntracked.stdout + diffUntracked.stderr, /user_stories\/broken\.md/);
 });
 
-test('3642 Test E: AI lint prompt and reviewer/skill guides explicitly inspect fenced code blocks for implementation code dumps while allowing user-visible examples', () => {
-  const prompt = buildAiLintPrompt([
-    {
-      path: 'user_stories/example.md',
-      kind: 'story',
-      text: '# Example\n\nAs a shopper, I want totals.\n\n## Acceptance criteria\n\n1. Prints total.\n\n```js\nexport function sum(a, b) { return a + b; }\n```\n',
-    },
-  ]);
-  assert.match(prompt, /ENTIRE Story, including all fenced code blocks/i);
-  assert.match(prompt, /implementation code/i);
-  assert.match(prompt, /owning \.prompt\.md/i);
-  assert.match(prompt, /tests\/ or fixtures\//i);
-  assert.match(prompt, /short examples/i);
-
+test('3642 Test E: reviewer and skill guides explicitly inspect fenced code blocks for implementation code dumps while allowing user-visible examples', () => {
   for (const rel of [
     'skills/pdd/references/stories.md',
     'skills/pdd/references/verification.md',
@@ -424,15 +419,15 @@ test('3642 Test F: targeted pdd lint --local in a scenario-bearing repo scopes c
     assert.equal(res.stderr, '');
   }
 
-  // 4. cwd-relative targets from a subdirectory catch hard errors deterministically.
+  // 4. cwd-relative targets from a subdirectory catch warnings/errors deterministically.
   const subBrokenStory = spawnSync(process.execPath, [PDD_BIN, 'lint', '--local', '../user_stories/broken.md'], {
     cwd: join(repo, 'sub'),
     env,
     encoding: 'utf8',
     timeout: 15_000,
   });
-  assert.equal(subBrokenStory.status, 1, `stdout=${subBrokenStory.stdout} stderr=${subBrokenStory.stderr}`);
-  assert.match(subBrokenStory.stderr, /user_stories\/broken\.md.*\[story-missing-criteria\]/);
+  assert.equal(subBrokenStory.status, 0, `stdout=${subBrokenStory.stdout} stderr=${subBrokenStory.stderr}`);
+  assert.match(subBrokenStory.stdout, /user_stories\/broken\.md.*\[story-no-criteria\]/);
 
   const subBrokenPrompt = spawnSync(process.execPath, [PDD_BIN, 'lint', '--local', '../prompts/broken.prompt.md'], {
     cwd: join(repo, 'sub'),
@@ -545,20 +540,14 @@ test('3642 Test G: adversarial scope edge cases — rename+replacement, inverted
   const midRes = runCli(repo, env, ['lint', 'prompts/mid.prompt.md', '--json']);
   assert.equal(midRes.status, 0, midRes.stderr);
   const midDoc = JSON.parse(midRes.stdout);
-  assert.ok(midDoc.warnings.some(w => /checkable prompt links kind: native-only prompt prompts\/db\.prompt\.md/.test(w)), JSON.stringify(midDoc.warnings));
+  assert.ok(midDoc.warnings.some(w => w.includes('[inverted-native-only-dependency]') && w.includes('prompts/db.prompt.md')), JSON.stringify(midDoc.warnings));
   assert.equal(midDoc.warnings.some(w => /app\/maps\/broken\.json|ui\/custom-map\.json/.test(w)), false, JSON.stringify(midDoc.warnings));
 
-  // G2 (P1 #4 & P2 #5): app/maps/good.json isolates broken.json (including CSS warnings on shared prompt!); tests/custom.json pulls custom ui/custom-map.json only!
+  // G2: valid app-map JSON stays quiet without legacy app-map rules.
   const goodMapRes = runCli(repo, env, ['lint', 'app/maps/good.json', '--json']);
   assert.equal(goodMapRes.status, 0, goodMapRes.stderr);
   const goodMapDoc = JSON.parse(goodMapRes.stdout);
   assert.deepEqual(goodMapDoc.warnings, [], JSON.stringify(goodMapDoc.warnings));
-
-  const customRes = runCli(repo, env, ['lint', 'tests/custom.json', '--json']);
-  assert.equal(customRes.status, 0, customRes.stderr);
-  const customDoc = JSON.parse(customRes.stdout);
-  assert.ok(customDoc.warnings.some(w => w.includes('ui/custom-map.json') && w.includes('missing-custom-screen.prompt.md')), JSON.stringify(customDoc.warnings));
-  assert.equal(customDoc.warnings.some(w => w.includes('app/maps/broken.json')), false, JSON.stringify(customDoc.warnings));
 
   // G3 (P2 #6): Trailing slash (`user_stories/`) and `.` from inside subdir work cleanly without unmatched-target exit 2.
   const trailingRes = runCli(repo, env, ['lint', 'user_stories/']);
@@ -577,7 +566,6 @@ test('3642 Test G: adversarial scope edge cases — rename+replacement, inverted
   assert.equal(svgDelRes.status, 1, svgDelRes.stderr);
   const svgDelDoc = JSON.parse(svgDelRes.stdout);
   assert.ok(svgDelDoc.problems.some(p => p.includes('prompts/ref-svg.prompt.md') && p.includes('screen.ui.svg') && p.includes('[broken-relative-link]')), JSON.stringify(svgDelDoc.problems));
-  assert.ok(svgDelDoc.warnings.some(w => w.includes('prompts/ref-svg.prompt.md') && w.includes('screen.ui.svg')), JSON.stringify(svgDelDoc.warnings));
   execFileSync('git', ['checkout', '--', 'prompts/screen.ui.svg'], { cwd: repo });
 
   // G5 (P2 #8): Combined `--diff HEAD src/caller.mjs` with unstaged delete of target.prompt.md STILL catches caller, and bad base ref fails closed (exit 2)!
@@ -587,8 +575,8 @@ test('3642 Test G: adversarial scope edge cases — rename+replacement, inverted
   assert.match(comboDelRes.stderr, /src\/caller\.mjs.*\[broken-prompt-header\]/);
 
   const badBaseRes = runCli(repo, env, ['lint', '--diff', 'nonexistent-ref-3642', 'src/caller.mjs']);
-  assert.equal(badBaseRes.status, 1, `expected exit 1 fail-closed on bad base ref: stdout=${badBaseRes.stdout} stderr=${badBaseRes.stderr}`);
-  assert.match(badBaseRes.stderr, /\[diff-base-unavailable\]/);
+  assert.equal(badBaseRes.status, 2, `expected exit 2 on invalid explicit base ref: stdout=${badBaseRes.stdout} stderr=${badBaseRes.stderr}`);
+  assert.match(badBaseRes.stderr, /nonexistent-ref-3642/);
 
   // G6 (P2 #9): Deleting prompts/target.prompt.md triggers product-prompt-inventory-drift in --diff!
   const driftRes = runCli(repo, env, ['lint', '--diff', 'HEAD', '--json']);
@@ -717,13 +705,11 @@ test('3642 Test H: Round 2 edge cases — non-runtime test JSONs, bare prompt sl
   assert.equal(alphaDoc.local_only, true);
   assert.deepEqual(alphaDoc.problems, []);
 
-  // H1b: Leading `./` in scenario app_maps normalizes identically across lint-scope and app-map-lint!
+  // H1b: Valid scenario JSON with ./ app_maps runs cleanly without legacy app-map rules.
   const dotMapRes = runCli(repo, env, ['lint', 'tests/dotmap-rel.json', '--json']);
   assert.equal(dotMapRes.status, 0, dotMapRes.stderr);
-  const dotMapDoc = JSON.parse(dotMapRes.stdout);
-  assert.ok((dotMapDoc.warnings ?? []).some(w => w.includes('ui/dot-map.json') && w.includes('missing-dot-screen.prompt.md')), JSON.stringify(dotMapDoc.warnings));
 
-  // H2: Transitive prompt hard error in targeted `pdd lint --local user_stories/trans.md` MUST fail with exit 1 via onProjectLintResult!
+  // H2: Transitive prompt hard error in targeted `pdd lint --local user_stories/trans.md` MUST fail with exit 1!
   const transRes = runCli(repo, env, ['lint', '--local', 'user_stories/trans.md']);
   assert.equal(transRes.status, 1, `expected transitive error exit 1: stdout=${transRes.stdout} stderr=${transRes.stderr}`);
   assert.match(transRes.stderr, /prompts\/dep-broken\.prompt\.md.*\[truncated-markdown-fence\]/);
@@ -734,16 +720,16 @@ test('3642 Test H: Round 2 edge cases — non-runtime test JSONs, bare prompt sl
     assert.equal(res.status, 0, `${target} failed: stdout=${res.stdout} stderr=${res.stderr}`);
   }
 
-  // H4: Bare prompt slug (`broken-slug.prompt.md`) falls back to runLocalLint and catches [broken-dependency-link] (exit 1, not exit 2!).
+  // H4: Bare prompt slug (`broken-slug.prompt.md`) catches [broken-dependency-link] (exit 1, not exit 2!).
   const bareSlugRes = runCli(repo, env, ['lint', '--local', 'broken-slug.prompt.md']);
   assert.equal(bareSlugRes.status, 1, `stdout=${bareSlugRes.stdout} stderr=${bareSlugRes.stderr}`);
   assert.match(bareSlugRes.stderr, /prompts\/broken-slug\.prompt\.md.*\[broken-dependency-link\]/);
 
-  // H5: Malformed scenario JSON paired by stem IS still reported when targeting `user_stories/badjson.md`!
+  // H5: Malformed scenario JSON paired by stem fails with invalid-json error (exit 1) when targeting `user_stories/badjson.md`!
   const badJsonRes = runCli(repo, env, ['lint', 'user_stories/badjson.md', '--json']);
-  assert.equal(badJsonRes.status, 0, badJsonRes.stderr);
+  assert.equal(badJsonRes.status, 1, badJsonRes.stderr);
   const badJsonDoc = JSON.parse(badJsonRes.stdout);
-  assert.ok(badJsonDoc.warnings.some(w => w.includes('tests/badjson.json') && /not valid JSON/i.test(w)), JSON.stringify(badJsonDoc.warnings));
+  assert.ok(badJsonDoc.problems.some(p => p.includes('tests/badjson.json') && p.includes('[invalid-json]')), JSON.stringify(badJsonDoc.problems));
 
   // H6: Nonexistent explicit filename (`only-story.prompt.md`) and empty operand (`""`) report unmatched (exit 2), no cross-kind mismatch!
   const crossKindRes = runCli(repo, env, ['lint', 'only-story.prompt.md']);
