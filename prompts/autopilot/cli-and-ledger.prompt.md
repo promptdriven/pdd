@@ -1,115 +1,56 @@
 # Autopilot CLI, workpad, and ledger
 
-Own `src/autopilot/cli-and-ledger.mjs`. It provides single persistent redacted
-GitHub workpad formatting, plain append-only redacted JSONL ledger storage with
-zero private database, and orchestration of all seven Autopilot subcommands
-(`eject`, `cluster`, `tick`, `status`, `start`, `stop`, `investigate`) with
-fail-closed safety enforcement and zero English-judgment regexes.
-
-## Domain decisions
-
-- **Single persistent redacted workpad (`formatWorkpadComment`).** Always starts with
-  `## PDD Autopilot Workpad`, renders structured fields (Issue, Stage, Mode, Status, Bundle,
-  Blocked-By, Protected-Hold, PR — `prUrl`, then non-empty string `pr`, then `prNumber`, HEAD,
-  Checks, Next, Updated, optional Question with prompt/options/recommended, and optional
-  `### Refined Spec` from `specMarkdown`/`spec_markdown` redacted via `redactOutbound` before
-  capping at 12,000 chars), passes all text through `redactOutbound` (fail-closed preserves
-  header + `FAIL_CLOSED_REDACTED`), and demotes any subsequent (optionally indented)
-  `## PDD Autopilot Workpad` line to `### PDD Autopilot Workpad` so strictly one workpad heading
-  exists. Updates PATCH in place and record newly POSTed IDs locally so updates never duplicate.
-- **Plain append-only redacted JSONL ledger (`appendLedgerEntry`, `readLedger`).** Validates
-  non-empty control-free `repoKey` and optional `stateRoot`, hashes lowercased `repoKey` via
-  `shortHash` under `<stateRoot|autopilotStateRoot()>/ledger/<hash>.jsonl`, enforces
-  `assertSafePrivateDir` (`0700`), `isPathAtOrInside`, symlink/non-regular refusal, and
-  `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (`0600`) writes strictly through `redactJsonLine`.
-  `readLedger` returns `[]` on `ENOENT`, refuses symlinks/non-files, skips blank or torn JSON
-  lines, and returns the last `limit` plain objects. Never uses SQLite or a private database.
-- **Unified GitHub and Git boundary.** Registers env secrets via `registerEnvSecrets(env)` before
-  work. Normalizes camelCase and kebab-case flags (`--dry-run`/`dryRun`, `--issue`, `--provider`/
-  `--agent`, `--mode`, `--apply`, `--limit`, `--force`, `--once`, `--json`). Uses `deps.ghApi` or
-  shared `createGhApi` (`purpose: 'autopilot'`, `timeout: 45_000`) / `unwrapEnvelope` from `claims-and-trust.mjs`,
-  bridging `ghGraphql` over `ghApi('POST', 'graphql', ...)` when `deps.ghGraphql` is omitted.
-- **Fail-closed subcommand safety and resource custody.** Never executes self-mutating commands
-  (`npm install -g`, `git pull --ff-only`). Loads `WORKFLOW.md` and playbooks strictly from
-  trusted `origin/<base>` with bundled fallback. Enforces mode precedence: non-dry-run
-  `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe
-  --dry-run` enforces `observe` without mutating disk; an active breaker forces `observe`;
-  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`,
-  `breaker`, `runner`, and `recentLedger`; `--mode auto` fails closed (exit `2`) when trusted
-  `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via `filterTrustedComments` before
-  prompt assembly on primary issues and bundled children. Default claim `machine` is
-  `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments;
-  `deps.machine` remains injectable). `cluster` skips comment fetches when own `comments === 0`,
-  passes `repo_files` (<=2,000), `repo_files_truncated`, `recent_commits` (<=30 redacted non-merge
-  subjects on `origin/<base>` else `HEAD`), and `protected_paths`, validates exact 5-bucket JSON
-  (positive `issue`, distinct `duplicate_of`, non-empty `children`, disjoint 6-slot placement),
-  runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
-  under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across
-  `[...acc, ...planned, ...bundleEdges]` before `linkBlockedBy`, and logs bundles. `tick` rejects
-  closed issues/PRs on `--issue N` with zero mutations/SOLVE calls, passes `open_issues_summary`
-  (<=50), `base_branch`, `repo_files` (<=2,000), `repo_files_truncated`, and `recent_commits` to
-  triage, and when `--issue` is omitted skips handled workpad statuses (`needs-person`, `duplicate`,
-  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`,
-  `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`,
-  `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on a newer trusted
-  non-claim/non-workpad comment. Validates `ISSUE-CLASSIFIER` (6 classes, 3 modes) and
-  `ISSUE-BEEFER` (`ready`/`needs-person`), posts `specMarkdown` to the single workpad and returns
-  `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, and worktree,
-  aborts (`claim-lost`) on failed heartbeat, skips bundled children and GraphQL-blocked issues,
-  filters hydrated `bundledChildren` (dropping closed/PR, `pdd:working`, externally blocked except
-  solely by parent, or untargeted handled children), normalizes `"#N"` in `SOLVE` `closed_issues`,
-  passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
-  and `recent_commits` to `SOLVE` (and `base_branch`, `protected_paths`, `recent_commits` to
-  `BREAK-IT`; `recent_commits` to `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks
-  Bucket-2 `outage` without burning `max_repair_rounds`, reads changed files via `-z` diff (with
-  `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA
-  changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort/non-fatally
-  and includes the pushed branch name in the workpad before removing the worktree; feeds `BREAK-IT`
-  diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing
-  `must_fix === []` and `<= 7` findings).
-  Reviewer selection never collapses `availableProviders` to `[builderName]` merely because
-  `--provider` chose the builder: uses explicit `deps.availableProviders`, else all configured
-  providers when `deps.runStage`/`deps.spawnFn` is injected, else probes regular executable files
-  on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another family is installed
-  and falls back to single-provider `observe` only when no other family is installed.
-  `openOrUpdatePr` builds mode-appropriate titles (`Fix`/`Feat`/`Docs`/`Chore #N: ...`), normalized
-  and trimmed before and after the 120-char slice so zero trailing whitespace remains, and redacted
-  PR bodies (`+A/-D` across `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW`
-  verdict/family, choices, `Not proved:`, `Closes #N`) and logs `mergeSha`. When `--issue` is omitted
-  and no issue is eligible, `tick` inspects open non-draft same-repo PRs targeting `cfg.base` without
-  `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is absent,
-  queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation)
-  and `check-runs`, strips untrusted comments across all surfaces (skipping handled/clean PRs), honors
-  `--dry-run`, claims remotely (releasing in `finally`) before running `LAND.md` in an isolated
-  `origin/<headRef>` worktree, and updates workpad/ledger. `investigate` maps watched merges via
-  `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`. Stage failures
-  surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` keeps redacted `stderr`.
-
-| Subcommand / API | Safety / custody invariant | Primary outcome |
-|---|---|---|
-| `formatWorkpadComment` | Header invariant + unconditional `redactOutbound` | Single persistent workpad body (PATCH in place) |
-| `appendLedgerEntry` / `readLedger` | `shortHash`, `0700`/`0600`, `O_NOFOLLOW`, `redactJsonLine` | Plain append-only JSONL; torn-line safe |
-| `eject` / `status` / `start` / `stop` | Trusted `WORKFLOW.md`, atomic runner JSON, zero self-update | Bounded local setup/control + ledger audit |
-| `cluster` | Read-only planner, cycle fail-closed, `--apply` gate | Validated 5-bucket plan + optional `addBlockedBy` |
-| `tick` | Nested lock/claim/worktree `finally`, `--dry-run` read-only | Full classify -> beef -> solve -> verify -> break -> review -> merge-gate |
-| `investigate` | Zero-LLM `checkPostMergeHealth` + read-only `INVESTIGATE.md` | Breaker trip on regression + redacted forensic brief |
-
-## Public contract
-
-- `formatWorkpadComment(state = {}, extraSecrets = [], options = {}) -> string`
-- `appendLedgerEntry({ stateRoot?, repoKey, entry, now = Date.now, fs?, env?, extraSecrets? } = {}) -> { ledgerPath: string, line: string, entry: object }`
-- `readLedger({ stateRoot?, repoKey, limit = 50, fs?, env? } = {}) -> Array<object>`
-- `runAutopilotCommand({ subcommand, args = [], flags = {}, cwd = process.cwd(), env = process.env, deps = {} } = {}) -> Promise<{ exitCode: number, stdout: string, stderr: string, json: object|null }>`
+Formats the single persistent redacted GitHub workpad, stores append-only redacted JSONL ledger entries with zero private database, and orchestrates all seven Autopilot subcommands (`eject`, `cluster`, `tick`, `status`, `start`, `stop`, `investigate`) under fail-closed safety rules and zero English-judgment regexes.
 
 ## Dependencies
 
-- Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`.
-- Layer-0 shared primitives: `src/shared/atomic-fs.mjs`, `src/shared/state-dir.mjs`.
-- [Autopilot workflow loader](./workflow-loader.prompt.md)
-- [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
-- [Autopilot claims, trust, and native backlog ordering](./claims-and-trust.prompt.md)
-- [Autopilot pluggable providers](./providers.prompt.md)
-- [Autopilot workspace runner](./workspace-runner.prompt.md)
-- [Autopilot external verification gate](./verify-gate.prompt.md)
-- [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
-- [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
+- Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`; Layer-0: `src/shared/atomic-fs.mjs`, `src/shared/state-dir.mjs`.
+- [Workflow loader](./workflow-loader.prompt.md), [Secret redaction](./secret-redaction.prompt.md), [Claims and trust](./claims-and-trust.prompt.md), [Providers](./providers.prompt.md).
+- [Workspace runner](./workspace-runner.prompt.md), [Verify gate](./verify-gate.prompt.md), [Merge gate](./merge-and-protected-gate.prompt.md), [Post-merge breaker](./post-merge-breaker.prompt.md).
+
+## Domain decisions
+
+The rules below govern `formatWorkpadComment`, `appendLedgerEntry`, `readLedger`, and `runAutopilotCommand`. Never execute self-mutating commands (`npm install -g`, `git pull --ff-only`) or use SQLite/private databases.
+
+### Workpad formatting and append-only JSONL ledger
+
+- **`formatWorkpadComment`:** Start with `## PDD Autopilot Workpad`, render structured fields (`Issue`, `Stage`, `Mode`, `Status`, `Bundle`, `Blocked-By`, `Protected-Hold`, `PR` — `prUrl`, then non-empty string `pr`, then `prNumber` — `HEAD`, `Checks`, `Next`, `Updated`, optional `Question` prompt/options/recommended).
+  - Include optional `### Refined Spec` from `specMarkdown`/`spec_markdown` redacted via `redactOutbound` before capping at `12,000` chars.
+  - Pass all text through `redactOutbound` (fail-closed preserves header + `FAIL_CLOSED_REDACTED`), demote any later optionally indented `## PDD Autopilot Workpad` to `### PDD Autopilot Workpad`, PATCH updates in place, and save newly POSTed IDs locally.
+- **`appendLedgerEntry` / `readLedger`:** Validate non-empty control-free `repoKey` and optional `stateRoot`; store at `<stateRoot or autopilotStateRoot()>/ledger/<shortHash(lowercased repoKey)>.jsonl` with `assertSafePrivateDir` (`0700`), `isPathAtOrInside`, symlink/non-file refusal, and `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (`0600`) writes via `redactJsonLine`.
+  - `readLedger` returns empty list on `ENOENT`, refuses symlinks/non-files, skips blank or torn JSON lines, and returns the last `limit` plain objects.
+
+### Boundary, flags, mode precedence, and trust
+
+- Register env secrets via `registerEnvSecrets(env)` before work; normalize camelCase/kebab-case flags (`--dry-run`/`dryRun`, `--issue`, `--provider`/`--agent`, `--mode`, `--apply`, `--limit`, `--force`, `--once`, `--json`).
+- Use `deps.ghApi` or shared `createGhApi` (`purpose: "autopilot"`, `timeout: 45_000`) and `unwrapEnvelope`, bridging `ghGraphql` over `ghApi` `POST graphql` when `deps.ghGraphql` is omitted.
+- Load `WORKFLOW.md` and playbooks strictly from trusted `origin/<base>` with bundled fallback; strip untrusted fork comments via `filterTrustedComments` before prompt assembly on primary issues, bundled children, and PRs.
+- Default claim `machine` to `m-<first 12 hex of shortHash(hostname())>` so raw hostnames never leak on public GitHub comments (`deps.machine` stays injectable).
+- **Mode precedence:** Non-dry-run `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe --dry-run` enforces `observe` without disk writes; an active breaker forces `observe`.
+  - `--mode auto` fails closed (exit `2`) unless trusted `WORKFLOW.md` sets `auto`; `status --json` reports `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`, `breaker`, `runner`, and `recentLedger`.
+- **Reviewer availability:** Never collapse `availableProviders` to `[builderName]` just because `--provider` chose the builder; use explicit `deps.availableProviders`, else all configured providers when `deps.runStage`/`deps.spawnFn` is injected.
+  - Otherwise probe regular executables on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever installed and falls back to single-provider `observe` only when no other family exists.
+
+### Subcommand workflows (`runAutopilotCommand`)
+
+| Subcommand | Core flow and fail-closed guards |
+|---|---|
+| `eject`, `status`, `start`, `stop` | Trusted `WORKFLOW.md`, atomic runner JSON state, zero self-update, bounded local control and ledger audit. |
+| `cluster` | Skip comment fetches when own `comments` is `0`; pass `repo_files` (<= `2,000`), `repo_files_truncated`, `recent_commits` (<= `30` redacted non-merge subjects on `origin/<base>` else `HEAD`), `protected_paths`. Validate exact 5-bucket JSON (positive `issue`, distinct `duplicate_of`, non-empty `children`, disjoint 6-slot placement) and run `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`). Under `--apply`, pre-query `fetchBlockedBy` for open batch issues, verify cycles across accumulated + planned + bundle edges before `linkBlockedBy`, and log bundles. |
+| `tick` (issue) | Reject closed issues/PRs on `--issue N` with zero mutations/SOLVE calls; pass `open_issues_summary` (<= `50`), `base_branch`, `repo_files` (<= `2,000`), `repo_files_truncated`, `recent_commits` to triage. When `--issue` omitted, skip handled workpad statuses (`needs-person`, `duplicate`, `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`, `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`, `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on a newer trusted non-claim/non-workpad comment. |
+| `tick` (execute) | Validate `ISSUE-CLASSIFIER` (6 classes, 3 modes) and `ISSUE-BEEFER` (`ready`/`needs-person`), post `specMarkdown` to workpad, return `beef` JSON. Enforce nested `try/finally` custody for lock, claim lease, and worktree; abort (`claim-lost`) on failed heartbeat; skip bundled children and GraphQL-blocked issues; filter hydrated `bundledChildren` (drop closed/PR, `pdd:working`, externally blocked except solely by parent, or untargeted handled children). Normalize `"#N"` in `SOLVE` `closed_issues`, pass `base_branch`, `protected_paths`, `untrusted_script_globs`, `recent_commits` to `SOLVE` (and `base_branch`, `protected_paths`, `recent_commits` to `BREAK-IT`; `recent_commits` to `REVIEW`), guard 0-commit `SOLVE`, honor `--dry-run`, park Bucket-2 `outage` without burning `max_repair_rounds`, read changed files via `-z` diff (LF/CRLF fallback), share exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA changes (on `reviewBeforeExecRequired`, push `wt.branchName` best-effort and record branch name in workpad before cleanup; feed `BREAK-IT` diagnostics; send 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, requiring empty `must_fix` and <= `7` findings). |
+| `tick` (PR / `LAND`) | Build mode-appropriate PR title (`Fix`/`Feat`/`Docs`/`Chore #N: ...`) normalized and trimmed before and after the `120`-char cap, plus redacted body (`+A/-D` across `F` files, `--focused` disclosure, `BREAK-IT` count, `REVIEW` verdict/family, choices, `Not proved:`, `Closes #N`) and log `mergeSha`. When `--issue` omitted and no issue is eligible, inspect open non-draft same-repo PRs targeting `cfg.base` without `pdd:working` (prioritizing `cfg.label`), hydrate `GET /pulls/{pr}` if mergeability absent, query GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation) and `check-runs`, strip untrusted comments, honor `--dry-run`, claim remotely (releasing in `finally`) before running `LAND.md` in an isolated `origin/<headRef>` worktree, and update workpad/ledger. |
+| `investigate` | Map watched merges via `mergeSha` fallback `headSha`, run zero-LLM `checkPostMergeHealth`, trip breaker on regression, and run optional read-only `INVESTIGATE.md`. |
+
+- Stage failures surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` preserves redacted `stderr`.
+
+## Operations
+
+Export `formatWorkpadComment`, `appendLedgerEntry`, `readLedger`, and `runAutopilotCommand` from `src/autopilot/cli-and-ledger.mjs`.
+
+| Operation | Input | Output | Calls |
+|---|---|---|---|
+| `formatWorkpadComment` | `state` (default `{}`), `extraSecrets` (default `[]`), `options` (default `{}`) | Redacted workpad markdown text | `redactOutbound` |
+| `appendLedgerEntry` | `{stateRoot?, repoKey, entry, now?, fs?, env?, extraSecrets?}` (`now` default `Date.now`) | `{ledgerPath, line, entry}` | `redactJsonLine`, `autopilotStateRoot`, `shortHash` |
+| `readLedger` | `{stateRoot?, repoKey, limit?, fs?, env?}` (`limit` default `50`) | List of plain ledger entries | `autopilotStateRoot`, `shortHash` |
+| `runAutopilotCommand` | `{subcommand, args?, flags?, cwd?, env?, deps?}` | Promise of `{exitCode, stdout, stderr, json}` | `loadWorkflow`, `loadPlaybook`, `ejectPlaybook`, `registerEnvSecrets`, `redactOutbound`, `createGhApi`, `unwrapEnvelope`, `resolvePinnedRepo`, `filterTrustedComments`, `claimIssue`, `heartbeatClaim`, `releaseClaim`, `acquireLocalTickLock`, `releaseLocalTickLock`, `fetchBlockedBy`, `detectDependencyCycles`, `linkBlockedBy`, `resolveBundleClaim`, `selectReviewerProvider`, `createIssueWorktree`, `removeIssueWorktree`, `runStageInWorktree`, `runVerifyGate`, `executeMergeGate`, `checkPostMergeHealth`, `tripCircuitBreaker`, `readBreakerState`, `clearBreakerState` |
