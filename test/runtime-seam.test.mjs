@@ -628,6 +628,7 @@ test('SEAM2: src/runtime-seam.mjs imports only @promptdriven/runtime-client root
     'projectCheckReconciliation',
     'reconcileCheckReceipt',
   ];
+  const retiredRuntimeClientExports = new Set(['contracts', 'runContracts']);
   const seamRetiredRuntimeExports = new Set([
     'fillHashes',
     'formatWarningLines',
@@ -641,11 +642,16 @@ test('SEAM2: src/runtime-seam.mjs imports only @promptdriven/runtime-client root
     'runtimeWorkspaceMigrationStore',
     'schemaKeywordWarningLines',
   ]);
-  const activeEntryKeys = Object.keys(entry).filter(key => !seamRetiredRuntimeExports.has(key));
+  const activeEntryKeys = Object.keys(entry).filter(
+    key => !retiredRuntimeClientExports.has(key) && !seamRetiredRuntimeExports.has(key),
+  );
   assert.deepEqual(
     Object.keys(seam).sort(),
     [...new Set([...activeEntryKeys, ...seamOnlyHostExports, ...seamForwardCompatExports])].sort(),
   );
+  for (const key of retiredRuntimeClientExports) {
+    assert.equal(Object.hasOwn(seam, key), false, `retired CLI export ${key} must not remain on src/runtime-seam.mjs`);
+  }
   for (const key of seamOnlyHostExports) {
     assert.equal(Object.hasOwn(entry, key), false, `cut host symbol ${key} must not remain on @promptdriven/runtime-client`);
   }
@@ -879,7 +885,7 @@ registerHooks({
   }
 
   const ASYNC_SEAM_BRIDGE_PROBES = new Set([
-    'cli:test', 'cli:lint', 'cli:direct-try', 'cli:contracts', 'cli:contracts-sync',
+    'cli:test', 'cli:lint', 'cli:direct-try',
     'cli:jobs', 'cli:mcp', 'child:try-doors-launcher',
   ]);
 
@@ -948,9 +954,8 @@ registerHooks({
 
   // Every route local in PUBLIC_COMMAND_ROUTES must map to a probed switch arm.
   const coveredLocals = new Set([
-    'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'project-files', 'file-owner', 'update-sync',
-    'runtime-check', 'runtime-try', 'contracts', 'contracts-sync', 'runtime-jobs', 'mcp',
-    'issue-dependency-graph',
+    'help', 'version', 'version-detailed', 'completion', 'setup', 'init', 'status', 'lint', 'vector-export', 'prove', 'file-owner',
+    'runtime-check', 'runtime-try', 'runtime-jobs', 'mcp',
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
     'metrics',
@@ -971,19 +976,16 @@ registerHooks({
     ['cli:doctor', [bin, 'doctor', '--json'], nonGit],
     ['cli:init', [bin, 'init'], repo],
     ['cli:status', [bin, 'status', '--json'], repo],
-    ['cli:files', [bin, 'files', '--json'], repo],
+    ['cli:status-files', [bin, 'status', '--files', '--json'], repo],
     ['cli:owner', [bin, 'owner', 'prompts/a.prompt.md', '--json'], repo],
-    ['cli:update', [bin, 'update', 'prompts/a.prompt.md', '--json'], repo],
+    ['cli:status-changed', [bin, 'status', '--changed', 'prompts/a.prompt.md', '--json'], repo],
     ['cli:test', [bin, 'test', 'a'], repo],
     ['cli:lint', [bin, 'lint', '--local'], repo],
     ['cli:vector-export', [bin, 'vector', 'export', '--json'], repo],
     ['cli:prove', [bin, 'prove', '--json'], repo],
     ['cli:direct-try', [bin, '--stop', 'a'], repo],
-    ['cli:contracts', [bin, 'contracts'], repo],
-    ['cli:contracts-sync', [bin, 'contracts', 'sync'], repo],
     ['cli:jobs', [bin, 'jobs'], repo],
     ['cli:mcp', [bin, 'mcp'], repo],
-    ['cli:graph', [bin, 'graph', '--issue', '1'], nonGit],
     ['cli:product-status', [bin, 'product', 'status'], repo],
     ['cli:product-next', [bin, 'product', 'next'], repo],
     ['cli:product-start', [bin, 'product', 'start', 'r1', '--no-run'], repo],
@@ -998,23 +1000,23 @@ registerHooks({
     ['child:try-doors-launcher', ['--input-type=commonjs', '-e', launcherScript, '--', pathToFileURL(join(root, 'src/try-doors.mjs')).href, join(scratch, 'missing.door.json')], nonGit],
     ['lib:svg-layout.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/svg-layout.mjs')).href)})`], nonGit],
     ['lib:file-owner.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/file-owner.mjs')).href)})`], nonGit],
-    ['lib:update-sync.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/update-sync.mjs')).href)})`], nonGit],
+    ['lib:changed-map.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/core/changed-map.mjs')).href)})`], nonGit],
     ['lib:shared/agent-process.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/shared/agent-process.mjs')).href)})`], nonGit],
     ['lib:product.mjs', ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(root, 'src/product.mjs')).href)})`], nonGit],
   ];
 
   const ACYCLIC_ENTRIES = new Set([
-    'cli:--help', 'cli:doctor', 'cli:owner', 'cli:update', 'cli:files', 'cli:vector-export',
+    'cli:--help', 'cli:doctor', 'cli:owner', 'cli:status-changed', 'cli:status-files', 'cli:vector-export',
     'lib:svg-layout.mjs',
-    'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
+    'lib:file-owner.mjs', 'lib:changed-map.mjs', 'lib:shared/agent-process.mjs',
   ]);
   const ZERO_SRC_ENTRIES = new Set();
   const LIGHT_ENTRIES = new Set([
     'cli:--help', 'cli:help-topic', 'cli:--version', 'cli:completion', 'cli:doctor',
-    'cli:files', 'cli:owner', 'cli:update', 'cli:vector-export',
-    'cli:jobs', 'cli:contracts', 'cli:contracts-sync', 'cli:direct-try', 'cli:mcp',
+    'cli:status-files', 'cli:owner', 'cli:status-changed', 'cli:vector-export',
+    'cli:jobs', 'cli:direct-try', 'cli:mcp',
     'child:try-doors-launcher',
-    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:update-sync.mjs', 'lib:shared/agent-process.mjs',
+    'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:changed-map.mjs', 'lib:shared/agent-process.mjs',
   ]);
   const HEAVY_ORCHESTRATORS = new Set([
     'src/autopilot/cli-and-ledger.mjs',
@@ -1089,11 +1091,6 @@ registerHooks({
   const jobsFail = runWithRejectedModule('/runtime-slots.mjs', [bin, 'jobs']);
   assert.equal(jobsFail.status, 5);
   assert.equal(jobsFail.stderr.trim(), 'Local interpreter jobs could not be read. Reason: REVIEW_LOAD_FAILURE');
-  for (const suffix of ['/runtime-client.mjs', '/test-selection.mjs']) {
-    const contractsFail = runWithRejectedModule(suffix, [bin, 'contracts']);
-    assert.equal(contractsFail.status, 5);
-    assert.equal(contractsFail.stderr.trim(), 'Local contracts could not be read. Reason: REVIEW_LOAD_FAILURE');
-  }
 
   const launcherFailScript = 'import(process.argv[1]).then(async ({ runShim }) => { process.exitCode = await runShim(process.argv[2], process.argv.slice(3)); }).catch(() => { process.stderr.write("pdd: The installed adapter could not load. Run pdd simulate STORY --cli again.\\n"); process.exitCode = 125; });';
   const launcherFail = runWithRejectedModule(
@@ -1290,7 +1287,7 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
   assert.equal(legacyEligibilityCalls, 1);
   assert.equal(typeof card.text, 'string');
 
-  // 2. Legacy readEvidenceEligibility & redactSecrets overrides win on createTryGuide; synchronous runContracts works.
+  // 2. Legacy readEvidenceEligibility & redactSecrets overrides win on createTryGuide.
   let guideLegacyCalls = 0;
   const customGuide = seam.createTryGuide({
     root: dstRoot,
@@ -1310,17 +1307,6 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
     },
   });
   assert.equal(customGuide.wire({ say: 'hi CUSTOM_SECRET_TOKEN', fill: null }).say, 'hi [custom-redacted]');
-  const syncCode = seam.runContracts(
-    { cwd: dstRoot, words: [], options: {} },
-    {
-      stdout: { write() {} },
-      stderr: { write() {} },
-      evidenceEligibility: undefined,
-      readEvidenceEligibility: () => ({ state: 'eligible', reason: null }),
-    },
-  );
-  assert.equal(typeof syncCode, 'number');
-  assert.equal(syncCode, 0);
 
   // 3. Own undefined port values never erase seam defaults (SVG --lint --local --json warning + headerPrompts + product + jobs + redaction).
   const svgRepo = join(tmp, 'svg-repo');
@@ -1571,7 +1557,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   let mutatedDuringStartup = false;
   let stderrRace = '';
   const raceCode = await seam.runCheck(
-    { cwd: repo, words: [], options: { '--cache-clear': true }, cache: true },
+    { cwd: repo, words: [], options: { '--cache-clear': true, '--verbose': true }, cache: true },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -1596,7 +1582,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   // 2. Explicit input.workflow snapshot wins even when on-disk run points to shaB.
   let stderrExplicitWorkflow = '';
   const explicitWorkflowCode = await seam.runCheck(
-    { cwd: repo, words: [], options: {}, workflow: { base_sha: shaA } },
+    { cwd: repo, words: [], options: { '--verbose': true }, workflow: { base_sha: shaA } },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -1612,7 +1598,7 @@ test('SEAM10 (R2-4): workflow base SHA is observed inside runBatch after discove
   // 3. Explicit ports.workflowBaseSha (string and function) overrides default lookup.
   let stderrPortString = '';
   await seam.runCheck(
-    { cwd: repo, words: [], options: {} },
+    { cwd: repo, words: [], options: { '--verbose': true } },
     {
       env: { HOME: home, PDD_STATE_DIR: stateDir, PDD_RUNTIME_URL: 'https://runtime.example.test' },
       stdout: { write() {} },
@@ -2507,7 +2493,7 @@ test('SEAM18 (M3-1, M3-2, M3-3): section 4.1 API keeps zero-static-import lazy l
   const seam = await import('../src/runtime-seam.mjs');
   const { redactSecrets } = await import('../src/secret-redaction.mjs');
 
-  for (const name of ['lint', 'check', 'read', 'retry', 'local', 'simulate', 'jobs', 'health', 'mcp', 'contracts', 'render']) {
+  for (const name of ['lint', 'check', 'read', 'retry', 'local', 'simulate', 'jobs', 'health', 'mcp', 'render']) {
     assert.equal(typeof seam[name], 'function', `seam.${name} must be a function`);
     assert.notEqual(seam[name], index[name], `seam.${name} must wrap host ports, not re-export index.${name}`);
   }
@@ -4323,14 +4309,17 @@ test('SEAM26 (#3444): every CLI option accepted by @promptdriven/runtime-client 
   const lintCatalogSet = new Set(lintRoute.options.map(option => option.name));
   const tryCatalogSet = new Set(tryRoute.options.map(option => option.name));
 
-  // Audited @promptdriven/runtime-client options that are intentionally NOT on the public pdd CLI:
+  // Audited @promptdriven/runtime-client options that are intentionally NOT on the public `pdd test` route:
   // - exclusion-list-only legacy flags (only referenced in --step / --samples incompatibility arrays)
   // - internal/unexposed probe/step and sampling flags
+  // - lint-only flags routed through `pdd lint` (verified against `lintCatalogSet` below)
   const EXCLUSION_LIST_STEP_CHECK_OPTIONS = ['--full', '--journey', '--parts'];
   const EXCLUSION_LIST_SAMPLE_CHECK_OPTIONS = ['--live', '--resource-mode'];
+  const LINT_ONLY_RUNTIME_CHECK_OPTIONS = ['--lint', '--local', '--write'];
   const NON_PUBLIC_RUNTIME_CHECK_OPTIONS = new Set([
     ...EXCLUSION_LIST_STEP_CHECK_OPTIONS,
     ...EXCLUSION_LIST_SAMPLE_CHECK_OPTIONS,
+    ...LINT_ONLY_RUNTIME_CHECK_OPTIONS,
     '--samples', '--step',
   ]);
   const NON_PUBLIC_RUNTIME_TRY_OPTIONS = new Set([]);
@@ -4395,8 +4384,12 @@ test('SEAM26 (#3444): every CLI option accepted by @promptdriven/runtime-client 
     }
     if (accepted) lintAcceptedAtRuntime.push(flag);
   }
-  assert.deepEqual(lintAcceptedAtRuntime.sort(), ['--json', '--local', '--max-calls', '--timeout']);
-  const missingLint = lintAcceptedAtRuntime.filter(flag => !lintCatalogSet.has(flag));
+  const sortedLintAccepted = lintAcceptedAtRuntime.sort();
+  assert.ok(
+    ['--json,--local,--max-calls,--timeout', '--json,--local,--max-calls,--timeout,--verbose'].includes(sortedLintAccepted.join(',')),
+    `unexpected runtime-client lint options: ${sortedLintAccepted.join(', ')}`,
+  );
+  const missingLint = sortedLintAccepted.filter(flag => !lintCatalogSet.has(flag));
   assert.deepEqual(missingLint, [], `src/command-catalog.mjs lint route is missing runtime-client lint options: ${missingLint.join(', ')}`);
 
   // Verify argument-parser accepts every declared option across test, lint, and direct Prompt Interpreter execution.

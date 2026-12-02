@@ -2,9 +2,14 @@
 import { spawnSync } from 'node:child_process';
 import { runtimeOrigin } from './runtime-seam.mjs';
 
-const formatList = value => Array.isArray(value) && value.length <= 32
+const validFormatIds = value => Array.isArray(value) && value.length <= 32
   && value.every(id => typeof id === 'string' && /^prompt-runtime\.[a-z0-9][a-z0-9._-]{0,127}$/.exec(id)?.[0] === id)
-  ? value.join(', ') || 'none' : 'unknown';
+  ? value : null;
+
+const formatList = value => {
+  const list = validFormatIds(value);
+  return list ? (list.join(', ') || 'none') : 'unknown';
+};
 
 function resolveOrigin({ env }) {
   try { return { valid: true, origin: runtimeOrigin(env) }; }
@@ -37,9 +42,12 @@ async function getMetadata({ origin, path, method, token, timeoutMs, redirect },
   } finally { clearTimeout(timer); }
 }
 
-export async function runDetailedVersion({ version, env = {} }, ports = {}) {
+export async function runDetailedVersion({ version, env = {}, verbose = false, json = false }, ports = {}) {
   const prefix = `PDD CLI: ${version}\n`;
-  const unknown = { exit_code: 0, stdout: `${prefix}PDD interpreter: unknown\n`, stderr: '' };
+  const unknown = json
+    ? { exit_code: 0, stdout: `${JSON.stringify({ cli_version: version, interpreter_sha: null }, null, 2)}\n`, stderr: '' }
+    : { exit_code: 0, stdout: `${prefix}PDD interpreter: unknown\n`, stderr: '' };
+  const formatSha = sha => verbose ? sha : sha.slice(0, 8);
   try {
     const addressEnv = Object.hasOwn(env, 'PDD_RUNTIME_URL') ? { PDD_RUNTIME_URL: env.PDD_RUNTIME_URL } : {};
     const address = await (ports.resolveOrigin ?? resolveOrigin)({ env: addressEnv });
@@ -54,10 +62,28 @@ export async function runDetailedVersion({ version, env = {} }, ports = {}) {
     const metadata = JSON.parse(answer.body);
     if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)
       || typeof metadata.engine_sha !== 'string' || metadata.engine_sha.length !== 40 || !/^[a-f0-9]{40}$/i.test(metadata.engine_sha)) return unknown;
-    const serviceLine = Object.hasOwn(metadata, 'service_sha')
-      ? `PDD service: ${typeof metadata.service_sha === 'string' && /^[a-f0-9]{40}$/i.test(metadata.service_sha) ? metadata.service_sha.toLowerCase() : 'unknown'}\n`
+    const engineSha = metadata.engine_sha.toLowerCase();
+    const hasService = Object.hasOwn(metadata, 'service_sha');
+    const serviceSha = hasService && typeof metadata.service_sha === 'string' && /^[a-f0-9]{40}$/i.test(metadata.service_sha)
+      ? metadata.service_sha.toLowerCase()
+      : null;
+    if (json) {
+      const payload = {
+        cli_version: version,
+        interpreter_sha: engineSha,
+        ...(hasService ? { service_sha: serviceSha } : {}),
+        formats: {
+          interface: validFormatIds(metadata.formats?.interface),
+          test: validFormatIds(metadata.formats?.test),
+          app_map: validFormatIds(metadata.formats?.app_map),
+        },
+      };
+      return { exit_code: 0, stderr: '', stdout: `${JSON.stringify(payload, null, 2)}\n` };
+    }
+    const serviceLine = hasService
+      ? `PDD service: ${serviceSha ? formatSha(serviceSha) : 'unknown'}\n`
       : '';
-    return { exit_code: 0, stderr: '', stdout: `${prefix}PDD interpreter: ${metadata.engine_sha.toLowerCase()}\n`
+    return { exit_code: 0, stderr: '', stdout: `${prefix}PDD interpreter: ${formatSha(engineSha)}\n`
       + serviceLine
       + `Interface formats: ${formatList(metadata.formats?.interface)}\n`
       + `Test formats: ${formatList(metadata.formats?.test)}\n`

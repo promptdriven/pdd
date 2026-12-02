@@ -2,7 +2,7 @@
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/help-teaches-pdd.md",
   "criteria": [
-    {"id": "AC1", "text": "`pdd`, `pdd --help`, `pdd -h` and `pdd help` each name `pdd help prompting` and the full paths of the installed skill (`skills/pdd/SKILL.md`) and Prompting guide (`skills/pdd/references/prompting.md`), print nothing to stderr and exit with code 0."},
+    {"id": "AC1", "text": "`pdd`, `pdd --help`, `pdd -h` and `pdd help` each name `pdd help prompting` and `pdd help all` without dumping raw local install paths in root help, print nothing to stderr and exit with code 0."},
     {"id": "AC2", "text": "`pdd help prompting` shows how to write a prompt file, `prompts/NAME.prompt.md`, with its `## Dependencies` section, prints nothing to stderr and exits with code 0."},
     {"id": "AC3", "text": "`pdd help prompting` shows how to write a Story file, `user_stories/STORY.md`, with its numbered acceptance criteria, and the Story's test file, `tests/STORY.json`, and exits with code 0."},
     {"id": "AC4", "text": "`pdd help prompting` names the commands `pdd test`, `pdd lint` and `pdd prove`, and exits with code 0."},
@@ -21,8 +21,8 @@
       "input": {"argv": []},
       "checks": [
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/references/prompting.md"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
@@ -34,8 +34,8 @@
       "input": {"argv": ["--help"]},
       "checks": [
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/references/prompting.md"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0},
         {"criterion_id": "AC7", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd check"},
@@ -52,8 +52,8 @@
       "input": {"argv": ["-h"]},
       "checks": [
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/references/prompting.md"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
@@ -65,8 +65,8 @@
       "input": {"argv": ["help"]},
       "checks": [
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help prompting"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/SKILL.md"},
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "/skills/pdd/references/prompting.md"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd help all"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "/skills/pdd/SKILL.md"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]

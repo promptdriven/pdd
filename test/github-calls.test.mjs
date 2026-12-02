@@ -5,69 +5,69 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { countGithubCalls, githubBudget, githubLedger, githubPurpose, githubReply, githubStateRoot, githubStatusLine, githubUsage, githubEtagCache, nativeGithubCounter } from '../src/github-calls.mjs';
-import { createDependencyReadPorts, readDependencySnapshot, saveDependencyReview } from '../src/issue-dependencies-github.mjs';
+import { countGithubCalls, githubBudget, githubEtagCache, githubFloorGuard, githubFullLastPage, githubLedger, githubPurpose, githubReply, githubStateRoot, githubStatusLine, githubUsage, nativeGithubCounter } from '../src/github-calls.mjs';
 
 // Issue #3046: Autopilot counts its GitHub calls, keeps a budget and reads less.
 const repo = 'owner/repo', minute = 60 * 1000, hour = 60 * minute;
 const NOW = Date.parse('2026-11-06T12:00:00.000Z');
-const at = ms => new Date(ms).toISOString();
-const key = n => `https://github.com/${repo}/issues/${n}`;
 const reset = () => Math.floor(NOW / 1000) + 3600;
 // A REST reply as `gh api --include` prints it, with GitHub's rate-limit headers.
 const reply = (status, body, { etag, remaining = 4000, resource = 'core', link } = {}) => [
   `HTTP/2.0 ${status} ${status === 304 ? 'Not Modified' : 'OK'}`, ...(etag ? [`Etag: ${etag}`] : []), ...(link ? [`Link: ${link}`] : []),
   'X-Ratelimit-Limit: 5000', `X-Ratelimit-Remaining: ${remaining}`, `X-Ratelimit-Reset: ${reset()}`, `X-Ratelimit-Resource: ${resource}`, `X-Ratelimit-Used: ${5000 - remaining}`,
   '', status === 304 ? '' : JSON.stringify(body)].join('\r\n');
-const endpointOf = args => args.find((word, index) => index > 0 && !String(word).startsWith('-') && !['GET', 'POST', 'PATCH'].includes(word) && !/^[A-Z][A-Za-z-]+: /.test(word) && args[index - 1] !== '--input');
 
-// The native dependency reader with a fake gh: one open issue and its pages.
-function readerWorld() {
-  const w = { calls: [], changed: false, entries: [] };
-  const issue = { id: 1007, number: 7, html_url: key(7), title: 'Issue 7', body: 'Fix it.', state: 'open', user: { login: 'owner' }, labels: [], assignees: [], created_at: at(NOW - hour), updated_at: at(NOW - hour) };
-  const bodies = { [`repos/${repo}/issues?state=open&per_page=100`]: [issue], [`repos/${repo}/issues/7`]: issue,
-    [`repos/${repo}/issues/7/comments?per_page=100`]: [], [`repos/${repo}/issues/7/dependencies/blocked_by?per_page=100`]: [],
-    [`repos/${repo}/issues/7/dependencies/blocking?per_page=100`]: [], [`repos/${repo}/issues/7/timeline?per_page=100`]: [] };
-  const fake = async (file, args) => {
-    assert.equal(file, 'gh');
-    const endpoint = endpointOf(args), sent = args.find(word => /^If-None-Match: /.test(word))?.slice(15);
-    w.calls.push({ endpoint, sent });
-    if (endpoint === 'graphql') return { code: 0, stdout: reply(200, { errors: [{ message: 'not in this fixture' }] }, { resource: 'graphql' }) };
-    const body = bodies[endpoint];
-    assert.ok(body, `unexpected endpoint ${endpoint}`);
-    const tag = `"${createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 12)}"`;
-    // Like gh: a 304 exits with 1 and prints the headers.
-    if (sent === tag) return { code: 1, stdout: reply(304), stderr: 'gh: HTTP 304\n' };
-    return { code: 0, stdout: reply(200, body, { etag: tag }) };
-  };
-  const ledger = { record: entry => w.entries.push(entry) };
-  w.ports = cache => ({ execFile: countGithubCalls(fake, { ledger, purpose: 'dependencies', now: () => NOW }), githubCache: cache,
-    authority: { read: async () => ({ authority: 'trusted' }) },
-    context: { read: async () => ({ json: JSON.stringify({ inputs: [], conditions: [], execution: [] }) }) },
-    owners: { read: async () => ({ json: JSON.stringify({ localOwner: '', claims: [], runs: [], runsKnown: true }) }) },
-    clock: { now: async () => ({ iso: at(NOW) }) } });
-  return w;
-}
-
-test('ETag: a second dependency read sends the saved ETags, reuses the bodies of 304 replies and makes no counted REST call', async t => {
+test('ETag cache persists saved ETags, reuses bodies on 304 replies, and counts zero REST calls on 304', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-github-etags-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w = readerWorld(), cache = () => githubEtagCache({ root: dir, repository: repo });
-  const first = cache(), one = await readDependencySnapshot({ repository: repo }, w.ports(first)); first.save();
-  assert.equal(one.snapshot.complete, true, one.snapshot.warnings.join('; '));
-  const rest = () => w.calls.filter(call => call.endpoint !== 'graphql');
-  assert.equal(rest().filter(call => call.sent).length, 0, 'the first read has no saved ETag');
-  const before = w.calls.length, counted = w.entries.length;
-  const second = cache(), two = await readDependencySnapshot({ repository: repo }, w.ports(second)); second.save();
-  const again = w.calls.slice(before).filter(call => call.endpoint !== 'graphql');
-  assert.ok(again.length >= 6);
-  assert.ok(again.every(call => call.sent), 'every REST read of the second tick is conditional');
-  assert.deepEqual(two.snapshot.issues, one.snapshot.issues, 'the 304 bodies give the same observation');
-  assert.equal(two.snapshot.complete, true, two.snapshot.warnings.join('; '));
-  const usage = githubUsage(w.entries.slice(counted), NOW);
-  assert.equal(usage.counted, 0, 'no REST call of the second read counts against the limit');
-  assert.equal(usage.notModified, again.length);
-  assert.ok(Object.keys(JSON.parse(readFileSync(second.file, 'utf8'))).length >= 6, 'the cache keeps the working set');
+  const endpoint = `repos/${repo}/issues?state=open&per_page=100`;
+  const payload = [{ id: 1007, number: 7, title: 'Issue 7' }];
+  const tag = `"${createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 12)}"`;
+  const entries = [];
+  const exec = countGithubCalls(async (_file, args) => {
+    const sent = args.find(word => /^If-None-Match: /.test(word))?.slice(15);
+    if (sent === tag) return { code: 1, stdout: reply(304), stderr: 'gh: HTTP 304\n' };
+    return { code: 0, stdout: reply(200, payload, { etag: tag }) };
+  }, { ledger: { record: entry => entries.push(entry) }, purpose: 'issues', now: () => NOW });
+
+  const firstCache = githubEtagCache({ root: dir, repository: repo, now: () => NOW });
+  assert.equal(firstCache.get(endpoint), undefined);
+  const firstRaw = await exec('gh', ['api', '--include', '--method', 'GET', endpoint]);
+  const firstParsed = githubReply(firstRaw.stdout);
+  assert.equal(firstParsed.status, 200);
+  firstCache.set(endpoint, { etag: firstParsed.etag, body: firstParsed.body, next: '' });
+  firstCache.save();
+  assert.ok(Object.keys(JSON.parse(readFileSync(firstCache.file, 'utf8'))).includes(endpoint));
+
+  const secondCache = githubEtagCache({ root: dir, repository: repo, now: () => NOW + minute });
+  const saved = secondCache.get(endpoint);
+  assert.equal(saved.etag, tag);
+  assert.deepEqual(JSON.parse(saved.body), payload);
+  const before = entries.length;
+  const secondRaw = await exec('gh', ['api', '--include', '--method', 'GET', endpoint, '-H', `If-None-Match: ${saved.etag}`]);
+  const secondParsed = githubReply(secondRaw.stdout);
+  assert.equal(secondParsed.status, 304);
+  secondCache.save();
+
+  const usage = githubUsage(entries.slice(before), NOW);
+  assert.equal(usage.counted, 0, '304 reply does not count against the REST limit');
+  assert.equal(usage.notModified, 1);
+  assert.equal(usage.conditional, 1);
+});
+
+test('githubFullLastPage and githubFloorGuard enforce full-page bypass and rate-limit floors', () => {
+  const full100 = Array.from({ length: 100 }, (_, i) => i);
+  const partial99 = Array.from({ length: 99 }, (_, i) => i);
+  assert.equal(githubFullLastPage(`repos/${repo}/issues/7/comments?per_page=100`, full100, ''), true);
+  assert.equal(githubFullLastPage(`repos/${repo}/issues/7/comments?per_page=100`, full100, 'page=2'), false);
+  assert.equal(githubFullLastPage(`repos/${repo}/issues/7/comments?per_page=100`, partial99, ''), false);
+  assert.equal(githubFullLastPage(`repos/${repo}/issues/7/comments`, Array.from({ length: 30 }), ''), true);
+
+  const guard = githubFloorGuard({ floor: 500, now: () => NOW });
+  assert.equal(guard.blocked('core'), false);
+  guard.observe(githubReply(reply(200, [], { remaining: 250, resource: 'core' })));
+  assert.equal(guard.blocked('core'), true);
+  assert.equal(guard.stopped, true);
 });
 
 test('one call: purposes, the reply headers of a real 304, the budget states and the status line', () => {
@@ -126,79 +126,6 @@ test('native counter: a pdd command records each gh call in the ledger of its re
     [['rest', 'dependencies', 200, 'owner/repo'], ['graphql', 'dependencies', 200, 'owner/repo'], ['rest', 'dependencies', 404, 'owner/repo']]);
   assert.deepEqual(readdirSync(join(dir, 'github')), [`${createHash('sha256').update('owner/repo').digest('hex').slice(0, 20)}.jsonl`],
     'gh api user names no repository and is not recorded');
-});
-
-// The native reader with a fake GitHub that pages lists by 100. As on GitHub (checked live), the ETag is a hash of the
-// body only, so a page keeps its ETag when a next page appears, and a 304 reply has no Link header.
-function pagedWorld() {
-  const w = { calls: [], posts: 0, comments: [], timeline: [] };
-  w.issue = { id: 1007, number: 7, html_url: key(7), title: 'Issue 7', body: 'Fix it.', state: 'open', user: { login: 'owner' }, labels: [], assignees: [], created_at: at(NOW - 3 * hour), updated_at: at(NOW - 3 * hour) };
-  w.comment = (n, body = `comment ${n}`) => ({ id: 5000 + n, body, user: { login: 'owner' }, created_at: at(NOW - 2 * hour + n * 1000), updated_at: at(NOW - 2 * hour + n * 1000), html_url: `${key(7)}#issuecomment-${5000 + n}` });
-  const lists = () => ({ 'issues/7/comments': w.comments, 'issues/7/timeline': w.timeline, 'issues/7/dependencies/blocked_by': [], 'issues/7/dependencies/blocking': [] });
-  const fake = async (file, args, options = {}) => {
-    if (file !== 'gh') throw Error(`no ${file} in this fixture`);
-    const endpoint = endpointOf(args), method = args[args.indexOf('--method') + 1], sent = args.find(word => /^If-None-Match: /.test(word))?.slice(15);
-    w.calls.push({ endpoint, method, sent });
-    if (endpoint === 'graphql') return { code: 0, stdout: reply(200, { errors: [{ message: 'not in this fixture' }] }, { resource: 'graphql' }) };
-    if (method === 'POST' && endpoint === `repos/${repo}/issues/7/comments`) {
-      w.posts++; const row = w.comment(w.comments.length + 1, JSON.parse(options.input).body); w.comments.push(row);
-      return { code: 0, stdout: reply(201, row) };
-    }
-    const [path, query = ''] = endpoint.split('?'), route = path.replace(`repos/${repo}/`, ''), page = Number(new URLSearchParams(query).get('page') ?? 1);
-    let body, link;
-    if (route === 'issues') body = [w.issue];
-    else if (route === 'issues/7') body = w.issue;
-    else if (/^issues\/comments\/[0-9]+$/.test(route)) body = w.comments.find(row => route === `issues/comments/${row.id}`);
-    else if (lists()[route]) {
-      const all = lists()[route]; body = all.slice((page - 1) * 100, page * 100);
-      if (all.length > page * 100) link = `<https://api.github.com/${path}?per_page=100&page=${page + 1}>; rel="next"`;
-    }
-    assert.ok(body !== undefined, `unexpected endpoint ${endpoint}`);
-    const tag = `"${createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 12)}"`;
-    if (sent === tag) return { code: 1, stdout: reply(304), stderr: 'gh: HTTP 304\n' };
-    return { code: 0, stdout: reply(200, body, { etag: tag, link }) };
-  };
-  w.ports = (cache, extra = {}) => ({ execFile: countGithubCalls(fake, { ledger: null }), ...(cache ? { githubCache: cache } : {}),
-    authority: { read: async () => ({ authority: 'trusted' }) },
-    context: { read: async () => ({ json: JSON.stringify({ inputs: [], conditions: [], execution: [] }) }) },
-    owners: { read: async () => ({ json: JSON.stringify({ localOwner: '', claims: [], runs: [], runsKnown: true }) }) },
-    clock: { now: async () => ({ iso: at(NOW) }) }, ...extra });
-  return w;
-}
-const etagDir = t => { const dir = mkdtempSync(join(tmpdir(), 'pdd-github-full-page-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
-// One read with the saved ETag cache of the last read, as one tick's intake does it.
-const cachedRead = async (dir, read) => { const cache = githubEtagCache({ root: dir, repository: repo }); try { return await read(cache); } finally { cache.save(); } };
-
-test('ETag: a full last page is read again, so comment 101 after exactly 100 comments is seen and the read stays complete', async t => {
-  const dir = etagDir(t), w = pagedWorld();
-  w.comments = Array.from({ length: 100 }, (_, i) => w.comment(i + 1));
-  const snapshot = cache => readDependencySnapshot({ repository: repo }, w.ports(cache)).then(result => result.snapshot);
-  const one = await cachedRead(dir, snapshot);
-  assert.equal(one.complete, true, one.warnings.join('; '));
-  w.comments.push(w.comment(101, 'A new trusted comment after a full page.'));
-  const before = w.calls.length;
-  const two = await cachedRead(dir, snapshot), second = w.calls.slice(before);
-  const fresh = await snapshot(null);
-  assert.ok(JSON.stringify(fresh).includes(`${key(7)}#issuecomment-5101`), 'the uncached read sees comment 101');
-  assert.deepEqual(two, fresh, 'the cached read sees comment 101 too and gives the same observation');
-  assert.equal(two.complete, true, two.warnings.join('; '));
-  const page = second.find(call => call.endpoint === `repos/${repo}/issues/7/comments?per_page=100`);
-  assert.equal(page.sent, undefined, 'the full first page with no next page is read without its ETag');
-  assert.ok(second.some(call => call.endpoint === `repos/${repo}/issues/7/comments?per_page=100&page=2`), 'and the new second page is read');
-  assert.ok(second.filter(call => call.endpoint.includes('/dependencies/') || call.endpoint.includes('/timeline')).every(call => call.sent), 'a page that is not full stays conditional');
-});
-
-test('ETag: a repeated record append through the cache finds its own comment after a full last page and posts no copy', async t => {
-  const dir = etagDir(t), w = pagedWorld();
-  w.comments = Array.from({ length: 100 }, (_, i) => w.comment(i + 1));
-  const row = { key: key(7), revision: createHash('sha256').update(JSON.stringify({ title: 'Issue 7', body: 'Fix it.' })).digest('hex') };
-  const review = { analysis: 'Checked for the full-page case.', base: [], continuation: '', issue: key(7), inputs: [row], candidates: [row], outcome: 'complete', dependencies: [], questions: [], effects: 'none' };
-  const save = cache => saveDependencyReview({ repository: repo, issue: key(7), review }, w.ports(cache));
-  const one = await cachedRead(dir, save);
-  assert.deepEqual([one.state, one.id, w.posts], ['saved', '5101', 1]);
-  const two = await cachedRead(dir, save);
-  assert.deepEqual([two.state, two.id], ['saved', '5101'], 'the retry finds comment 101');
-  assert.equal(w.posts, 1, 'no second copy of the record');
 });
 
 test('status line: in reserve the budget part names the calls left and the floor', () => {

@@ -348,8 +348,8 @@ test('Test D (Stale MCP + 0-byte/malformed/symlink MCP + stale/retired skills + 
 
   const byAgent = new Map(report.checks.mcp.agents.map(a => [a.name, a]));
   assert.equal(byAgent.get('Claude Code')?.status, 'stale');
-  assert.equal(byAgent.get('Gemini CLI')?.status, 'empty');
-  assert.equal(byAgent.get('Gemini CLI')?.remediation, 'pdd setup --yes');
+  assert.equal(byAgent.get('Gemini')?.status, 'empty');
+  assert.equal(byAgent.get('Gemini')?.remediation, 'pdd setup --yes');
   const emptyFinding = report.findings.find(f => f.code === 'mcp-empty');
   assert.equal(emptyFinding?.severity, 'warn');
   assert.equal(emptyFinding?.remediation, 'pdd setup --yes');
@@ -497,8 +497,8 @@ test('Adversarial hardening: ANSI/newline sanitization, broken MCP command/bare 
   const mcpByAgent = new Map(res.report.checks.mcp.agents.map(a => [a.name, a]));
   assert.equal(mcpByAgent.get('Codex')?.status, 'stale');
   assert.match(mcpByAgent.get('Codex')?.detail ?? '', /command binary missing/);
-  assert.equal(mcpByAgent.get('Gemini CLI')?.status, 'non-regular');
-  assert.match(mcpByAgent.get('Gemini CLI')?.remediation ?? '', /Move or remove non-regular/);
+  assert.equal(mcpByAgent.get('Gemini')?.status, 'non-regular');
+  assert.match(mcpByAgent.get('Gemini')?.remediation ?? '', /Move or remove non-regular/);
 
   const unmarkedRetired = res.report.findings.find(f => f.code === 'skills-retired' && f.message.includes('unmarked'));
   assert.ok(unmarkedRetired, JSON.stringify(res.report.findings, null, 2));
@@ -591,8 +591,8 @@ test('#3726 Bug 1: 0-byte, whitespace-only, and UTF-8 BOM-only JSON MCP configs 
   const byAgent = new Map(res.report.checks.mcp.agents.map(a => [a.name, a]));
   assert.equal(byAgent.get('Antigravity')?.status, 'empty');
   assert.equal(byAgent.get('Antigravity')?.remediation, 'pdd setup --yes');
-  assert.equal(byAgent.get('Gemini CLI')?.status, 'empty');
-  assert.equal(byAgent.get('Gemini CLI')?.remediation, 'pdd setup --yes');
+  assert.equal(byAgent.get('Gemini')?.status, 'empty');
+  assert.equal(byAgent.get('Gemini')?.remediation, 'pdd setup --yes');
   assert.equal(byAgent.get('Claude Code')?.status, 'missing');
 
   const emptyFindings = res.report.findings.filter(f => f.code === 'mcp-empty');

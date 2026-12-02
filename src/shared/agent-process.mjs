@@ -127,6 +127,16 @@ export async function discoverAgents({
         });
         continue;
       }
+      if (kind === 'agy') {
+        if (help.code !== 0) {
+          result.push({ id, name, state: 'error', detail: 'The agent help command failed.' });
+          continue;
+        }
+        const auth = await run(command, ['models'], { ...opts, maxBytes: 16_384 });
+        const state = agyStatus(auth);
+        result.push({ id, name, state: state === 'unavailable' ? 'error' : state });
+        continue;
+      }
       if (help.code !== 0) {
         result.push({ id, name, state: 'error', detail: 'The agent help command failed.' });
         continue;

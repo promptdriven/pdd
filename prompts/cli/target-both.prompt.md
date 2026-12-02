@@ -26,11 +26,11 @@ A Story is `disagree` when any check disagrees, otherwise `not compared` when an
 ## Public contract
 
 - `compareTargets(codeReport, interpreterReport)` compares exact-`BigInt` reports in memory and returns `{ stories, summary }`.
-- `runTargetBoth({root, words, options, json}, {stdout, stderr, env, check, codeTest, spawn})` is async and returns the exit code.
+- `runTargetBoth({root, words, options, json, verbose}, {stdout, stderr, env, check, codeTest, spawn})` is async and returns the exit code.
   - Forward `options['--ports']` to the code run when provided.
   - Exit `2` when the code run exits `2`; exit `3` when no code report is produced. When the interpreter run produces no rows and exits with neither `0` nor `1`, print the report and return the interpreter's exit code. Otherwise exit `0` only when `commit` is known, at least one check was compared, `disagree === 0`, `not_compared === 0`, and every Story passed on both targets; else exit `1`.
   - JSON output uses `stringifyScenarioJson` (preserving exact `BigInt`s) and preserves `target: "both"`, `commit`, `dirty`, `summary`, `interpreter`, and `stories` (each check carrying `scenario`, `step_id`, `criterion_id`, `target`, `path`, optional `op`/`json_path`, `expected`, `group`, `code`, `interpreter`).
-  - Text output preserves the summary header, per-Story line, per-disagreement line (displaying `as expected` for passed `equals` checks, `passed (ACTUAL)` or `passed` for passed non-`equals` checks, `missing` when actual is absent), and per-not-compared lines.
+  - Text output uses real singular/plural counts (`plural()` — e.g., `4 checks compared`, `2 interpreter calls`, never `check(s)`/`call(s)`), preserves the per-Story line and per-disagreement line (displaying `as expected` for passed `equals` checks, `passed (ACTUAL)` or `passed` for passed non-`equals` checks, `missing` when actual is absent), and groups repeated identical `(side, reason)` `not compared` items per Story unless `verbose` is `true`.
 
 ## Dependencies
 
