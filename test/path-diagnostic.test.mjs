@@ -26,19 +26,25 @@ function fixture(t) {
   return { root, old, alpha, nodeBin, cwd, env, run, legacy };
 }
 
-test('PATH1: setup and version identify the running Alpha, selected legacy version, all paths and activation order', t => {
+test('PATH1: version identifies the running Alpha and PATH order, while setup deduplicates competing-install warnings', t => {
   const f = fixture(t);
-  for (const args of [['setup'], ['--version']]) {
-    const r = f.run(...args);
-    assert.equal(r.status, 0, r.stderr);
-    if (args[0] === '--version') assert.equal(r.stdout, `${version}\n`);
-    assert.ok(r.stderr.includes(bin)); assert.ok(r.stderr.includes(`Running pdd ${version}`));
-    assert.ok(r.stderr.includes(join(f.old, 'pdd'))); assert.ok(r.stderr.includes(join(f.alpha, 'pdd')));
-    assert.match(r.stderr, /PATH selects:.*pdd, version 0\.0\.305\.dev214/);
-    assert.match(r.stderr, /conda/); assert.match(r.stderr, /after.*activat/i); assert.match(r.stderr, /shadow this pdd again/);
-    assert.ok(r.stderr.includes(process.execPath)); assert.match(r.stderr, /export PATH=.*hash -r/);
-    assert.equal(readFileSync(join(f.old, 'pdd'), 'utf8'), f.legacy);
-  }
+  const v = f.run('--version');
+  assert.equal(v.status, 0, v.stderr);
+  assert.equal(v.stdout, `${version}\n`);
+  assert.ok(v.stderr.includes(bin)); assert.ok(v.stderr.includes(`Running pdd ${version}`));
+  assert.ok(v.stderr.includes(join(f.old, 'pdd'))); assert.ok(v.stderr.includes(join(f.alpha, 'pdd')));
+  assert.match(v.stderr, /PATH selects:.*pdd, version 0\.0\.305\.dev214/);
+  assert.match(v.stderr, /conda/); assert.match(v.stderr, /after.*activat/i); assert.match(v.stderr, /shadow this pdd again/);
+  assert.ok(v.stderr.includes(process.execPath)); assert.match(v.stderr, /export PATH=.*hash -r/);
+  assert.equal(readFileSync(join(f.old, 'pdd'), 'utf8'), f.legacy);
+
+  // `pdd setup` emits one deduplicated conflict warning (not both pathDiagnostic and formatHostInstallWarnings).
+  const s = f.run('setup');
+  assert.equal(s.status, 0, s.stderr);
+  assert.match(s.stderr, /Competing pdd installs/);
+  assert.ok(s.stderr.includes(join(f.old, 'pdd')));
+  assert.equal(s.stderr.includes(`Running pdd ${version}`), false, 'setup must not print duplicate pathDiagnostic warning alongside host install warnings');
+  assert.equal(readFileSync(join(f.old, 'pdd'), 'utf8'), f.legacy);
 });
 
 test('PATH2: PATH correction selects Alpha and a second version check terminates without recursive probes', t => {

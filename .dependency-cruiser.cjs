@@ -8,11 +8,11 @@
 //   shared -> {shared}
 
 const CLI =
-  '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors|codex-lint)\\.mjs$)';
+  '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors)\\.mjs$)';
 const SETUP =
   '(?:^src/setup/|^src/(?:skills-install|agent-mcp-setup|project-setup|setup-interaction|cli-upgrade)\\.mjs$)';
 const CORE =
-  '(?:^src/core/|^src/(?:interpreter-version|project-files|file-owner|repo-hygiene-lint|story-lint|runtime-seam|scenario-compile|test-selection|compiled-test|svg-layout|screen-compare|screen-design-check|update-sync|product|product-documents|prompt-tests-words|approval-evidence)\\.mjs$|^src/(?:product|screen-|test-suite-|issue-)[^/]*\\.mjs$)';
+  '(?:^src/core/|^src/(?:interpreter-version|file-owner|repo-hygiene-lint|story-lint|runtime-seam|scenario-compile|test-selection|compiled-test|svg-layout|screen-compare|screen-design-check|product|product-documents|prompt-tests-words|approval-evidence)\\.mjs$|^src/(?:product|screen-|test-suite-)[^/]*\\.mjs$)';
 const ACCOUNTS =
   '(?:^bin/pdd-(?:codex|claude)\\.mjs$|^src/accounts/|^src/(?:accounts-cli|login-pool|pdd-codex|pdd-claude|codex-limits)\\.mjs$)';
 const AUTOPILOT = '(?:^src/autopilot/)';

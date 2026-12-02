@@ -423,7 +423,7 @@ test('#3703 AC2: single-scenario targeting runs only the targeted file across --
     stdout: uncoveredOut,
     stderr: uncoveredErr,
   });
-  assert.equal(uncoveredCodeExit, 1);
+  assert.equal(uncoveredCodeExit, 5);
   assert.equal(JSON.parse(uncoveredOut.text).stories[0].status, 'not run');
 
   const uncoveredPorts = portsFor({ HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: fake.origin });
@@ -990,8 +990,8 @@ test('#3703 AC1 & AC5: pdd test --affected --files dry-run, invalid option error
   assert.equal(nativeSliceExit, 5, 'native-only sibling must not satisfy targeted-slice coverage');
   assert.equal(JSON.parse(nativePorts.ports.stdout.text).rows[0].reason.code, 'criteria-not-checked');
 
-  // 4. Help and shell completions expose --retry-unresolved and --affected --files.
-  const helpRes = spawnSync(process.execPath, [BIN_PDD, 'test', '--help'], { cwd: setup.repo, env: offlineEnv, encoding: 'utf8' });
+  // 4. Help (`--help --all`) and shell completions expose --retry-unresolved and --affected --files.
+  const helpRes = spawnSync(process.execPath, [BIN_PDD, 'test', '--help', '--all'], { cwd: setup.repo, env: offlineEnv, encoding: 'utf8' });
   assert.equal(helpRes.status, 0, helpRes.stderr);
   assert.match(helpRes.stdout, /pdd test --affected --files \[--app-map PATH\] \[--json\]/);
   assert.match(helpRes.stdout, /pdd test --retry-unresolved BATCH/);

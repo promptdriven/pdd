@@ -4,7 +4,7 @@
     "paths": [
       {
         "id": "cli-surface",
-        "name": "CLI parser, help catalog, status, setup, init and update-sync",
+        "name": "CLI parser, help catalog, status, setup, init and changed-map",
         "when": [
           "bin/pdd.mjs",
           "src/pdd-cli.mjs",
@@ -16,7 +16,6 @@
           "src/shared/install-kind.mjs",
           "src/core/status.mjs",
           "src/core/changed-map.mjs",
-          "src/update-sync.mjs",
           "src/setup/**",
           "python/pdd_cli/**"
         ],
@@ -33,7 +32,6 @@
           "src/core/polyglot-runners.mjs",
           "src/core/blind-build.mjs",
           "src/cli/ai-lint*.mjs",
-          "src/codex-lint.mjs",
           "src/repo-hygiene-lint.mjs",
           "src/story-lint.mjs"
         ],

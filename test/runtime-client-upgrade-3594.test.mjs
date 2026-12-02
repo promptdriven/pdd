@@ -162,17 +162,25 @@ function makeReconciliationBody(requestId, overrides = {}) {
   };
 }
 
-test('#3431 / #3594: runtime-client >= 1.1.1 pins exact semver, accepts pdd-bindings.json without stories, and supports bounded pdd-workspace.json', async t => {
+test('#3431 / #3594: runtime-client >= 1.1.1 uses exact or same-major caret semver with verified lockfile, accepts pdd-bindings.json without stories, and supports bounded pdd-workspace.json', async t => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
   const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
   const locked = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`];
   assert.equal(typeof pinned, 'string');
-  assert.match(pinned, /^\d+\.\d+\.\d+$/, `expected exact semver pin, got ${JSON.stringify(pinned)}`);
-  assert.ok(compareExactSemver(pinned, '1.1.1') >= 0, `expected pinned version >= 1.1.1, got ${pinned}`);
+  assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver, got ${JSON.stringify(pinned)}`);
+  const floor = pinned.replace(/^\^/, '');
+  assert.ok(compareExactSemver(floor, '1.1.1') >= 0, `expected runtime-client floor >= 1.1.1, got ${pinned}`);
   assert.equal(lockfile.packages[''].dependencies[RUNTIME_CLIENT_PKG], pinned);
-  assert.equal(locked.version, pinned);
-  assert.equal(locked.resolved, `https://registry.npmjs.org/${RUNTIME_CLIENT_PKG}/-/runtime-client-${pinned}.tgz`);
+  assert.match(locked.version, /^\d+\.\d+\.\d+$/);
+  if (pinned.startsWith('^')) {
+    assert.equal(locked.version.split('.')[0], floor.split('.')[0], 'caret lockfile must stay on same major');
+    assert.ok(compareExactSemver(locked.version, floor) >= 0, `locked ${locked.version} must satisfy ${pinned}`);
+  } else {
+    assert.equal(locked.version, floor);
+  }
+  assert.equal(locked.resolved, `https://registry.npmjs.org/${RUNTIME_CLIENT_PKG}/-/runtime-client-${locked.version}.tgz`);
+  assert.match(String(locked.integrity ?? ''), /^sha512-/);
 
   // 1. pdd-bindings.json { module, prompt } without stories works on pdd test --files.
   const setup = harbor(t, repo => {
@@ -696,25 +704,29 @@ test('#3594: pdd test --reconcile exercises real >= 1.1.1 read-only HTTP reconci
   assert.equal(readFileSync(batchPath, 'utf8'), rawSaved, '--reconcile must remain strictly read-only');
 });
 
-test('#3594: checkRuntimeClientParity validates real repo package.json pinned at exact semver >= 1.1.1 cleanly offline', () => {
+test('#3594: checkRuntimeClientParity validates real repo package.json (exact or same-major caret >= 1.1.1) cleanly offline', () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
   const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
-  assert.match(pinned, /^\d+\.\d+\.\d+$/);
-  assert.ok(compareExactSemver(pinned, '1.1.1') >= 0);
-  const [major, minor] = pinned.split('.').map(Number);
+  const lockedVersion = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`].version;
+  assert.match(pinned, /^\^?\d+\.\d+\.\d+$/);
+  const floor = pinned.replace(/^\^/, '');
+  assert.ok(compareExactSemver(floor, '1.1.1') >= 0);
+  const [major, minor] = lockedVersion.split('.').map(Number);
   const newer = `${major}.${minor + 1}.0`;
 
   const matched = checkRuntimeClientParity({
     root: repoRoot,
     dryRun: false,
-    runCommand: () => ({ status: 0, stdout: `${pinned}\n`, stderr: '' }),
+    runCommand: () => ({ status: 0, stdout: `${lockedVersion}\n`, stderr: '' }),
     log: () => {},
   });
   assert.equal(matched.ok, true);
   assert.equal(matched.skipped, false);
   assert.equal(matched.stale, false);
   assert.equal(matched.pinned, pinned);
-  assert.equal(matched.latest, pinned);
+  assert.equal(matched.effectiveVersion, lockedVersion);
+  assert.equal(matched.latest, lockedVersion);
 
   assert.throws(
     () => checkRuntimeClientParity({
@@ -723,7 +735,7 @@ test('#3594: checkRuntimeClientParity validates real repo package.json pinned at
       runCommand: () => ({ status: 0, stdout: `${newer}\n`, stderr: '' }),
       log: () => {},
     }),
-    err => err instanceof Error && err.message.includes(`pinned to ${pinned}, behind latest published ${newer}`),
+    err => err instanceof Error && err.message.includes(`behind latest published ${newer}`),
   );
 });
 

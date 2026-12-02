@@ -16,7 +16,7 @@ Own `src/agent-mcp-setup.mjs`. Export async `setupAgentMcp({env, packageRoot}, {
   - If an existing `pdd` entry is an unrelated server, fail that agent cleanly without modifying it.
 - **Per-agent error & symlink isolation:**
   - Check symlinks strictly on the config file and its agent config directory (stopping before `$HOME` / OS roots so symlinked `/var` or home mounts never false-fail).
-  - A symlink on one agent emits `pdd setup: warning: ...` to stderr and skips only that agent (exit stays `0` if no hard error occurred).
+  - A symlink on one agent (discovered during planning OR during pre-write verification) emits `pdd setup: warning: ...` (with `~`-shortened path) to stderr and skips only that agent without aborting remaining healthy agent configs (exit stays `0` if no hard error occurred).
   - A malformed config or conflicting non-PDD entry on one agent emits a clear `pdd setup:` diagnostic to stderr, sets `hadError = true`, and still proceeds for healthy agents.
 - **Empty / whitespace-only / BOM JSON config handling (`#3646`):**
   - Treat existing 0-byte, whitespace-only, or UTF-8 BOM-prefixed JSON config files cleanly (`before.replace(/^\uFEFF/, '').trim() ? JSON.parse(...) : {}`) while leaving raw `before` untouched so the pre-write TOCTOU check (`read(change.file) !== change.before`) and `existingMode(change.file)` permission preservation stay exact. Non-empty malformed JSON still fails that agent cleanly during normal setup.

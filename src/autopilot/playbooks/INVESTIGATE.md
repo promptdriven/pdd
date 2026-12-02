@@ -14,8 +14,8 @@ You are running in a strictly read-only sandbox:
 ## Fix Hierarchy (`recommended_layer` Enum — Highest Leverage First)
 Group failures into concrete mistake classes across recent ledger entries and incidents, then select the highest level in this exact 4-value enum that prevents recurrence:
 1. `"architecture"` — **Architecture / Contract:** Simplify the module boundary or single source of truth so the mistake is structurally impossible.
-2. `"lint"` — **Deterministic Lint / Type / CI Check:** Add a fast automated check whose error message tells agents directly how to fix it.
-3. `"test"` — **Behavioral Test / Replay Eval:** Add a focused regression test or a frozen replay fixture in the repository's test suite.
+2. `"lint"` — **Structural / Contract Check:** Add a structural or contract check in the repo's existing verification gate (never brittle exact-wording or hash gates).
+3. `"test"` — **Behavioral Test / Replay Eval:** Add a focused behavioral regression test or a frozen replay fixture in the repository's test suite.
 4. `"playbook"` — **Playbook Prose (Last Resort):** Add one crisp line to the relevant `.md` playbook.
 
 ## Admission Rules & Kernel Guardrails

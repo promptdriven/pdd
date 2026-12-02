@@ -127,7 +127,7 @@ test('AC1 & AC2: pdd lint warns non-blocking on 16-step scenario and stays silen
   const rHealthy = runCli(['lint'], healthy.repo, healthy.home);
   assert.equal(rHealthy.status, 0, rHealthy.stderr);
   assert.doesNotMatch(rHealthy.stdout + rHealthy.stderr, /scenario-oversized/);
-  assert.match(rHealthy.stdout, /Lint OK: .*validated offline \(0 errors, 0 warnings\)/);
+  assert.match(rHealthy.stdout, /Lint OK: 1 prompt, 1 Story, 1 test \(0 errors, 0 warnings\)/);
 });
 
 test('AC3: pdd lint warns non-blocking when serialized initial_world + seeds exceed 16,384 bytes', t => {
@@ -184,12 +184,12 @@ test('AC4 & AC5: pdd.json configures lint.scenario limits, off suppression, erro
   assert.match(rBad.stderr, /\[lint-config-invalid\]/);
 });
 
-test('merge-base trust rejects untrusted working-tree relaxation of lint.scenario thresholds in --diff', t => {
+test('merge-base trust rejects untrusted working-tree relaxation under enforceBaseTrust (pdd prove) while everyday pdd lint --diff uses working-tree pdd.json', t => {
   const fx = initTempRepo(t, {
     steps: 12,
     pddConfig: { lint: { scenario: { max_steps: 10 }, rules: { 'scenario-oversized': 'error' } } },
   });
-  // Working-tree attempt to relax max_steps from 10 to 50 on a branch must be ignored and flagged.
+  // Working-tree attempt to relax max_steps from 10 to 50 on a branch.
   writeFileSync(
     join(fx.repo, 'pdd.json'),
     `${JSON.stringify({ lint: { scenario: { max_steps: 50 }, rules: { 'scenario-oversized': 'error' } } }, null, 2)}\n`,
@@ -198,10 +198,21 @@ test('merge-base trust rejects untrusted working-tree relaxation of lint.scenari
     join(fx.repo, 'tests', 'ledger.json'),
     `${JSON.stringify({ entry_path: 'prompts/ledger.prompt.md', initial_world: { balance: 101 }, steps: makeSteps(12) }, null, 2)}\n`,
   );
+  // Everyday pdd lint --diff (enforceBaseTrust: false) honors local pdd.json edits.
+  const localOut = [];
+  const localErr = [];
+  const localCode = runLocalLint(
+    { cwd: fx.repo, diff: 'main' },
+    { stdout: { write: s => localOut.push(s) }, stderr: { write: s => localErr.push(s) } },
+  );
+  assert.equal(localCode, 0);
+  assert.doesNotMatch(localOut.join(''), /\[lint-config-untrusted\]/);
+
+  // pdd prove (enforceBaseTrust: true) enforces base pdd.json and flags untrusted working-tree relaxation.
   const out = [];
   const err = [];
   const code = runLocalLint(
-    { cwd: fx.repo, diff: 'main' },
+    { cwd: fx.repo, diff: 'main', enforceBaseTrust: true },
     { stdout: { write: s => out.push(s) }, stderr: { write: s => err.push(s) } },
   );
   assert.equal(code, 1);

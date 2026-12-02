@@ -1,186 +1,133 @@
 // Generated from prompts/cli/svg-layout.prompt.md.
-// Structural .ui.svg link/XML/viewBox validator and app-map/scenario lint orchestrator (zero prose regex matching).
+// Structural .ui.svg link/XML/viewBox validator emitting coded findings (zero app-map/scenario or prose-regex policing).
 import { dirname, relative, resolve, sep } from 'node:path';
 import { workspace } from '../../shared/workspace-policy.mjs';
-import { discoverTestAndAppMaps, lintAppMaps } from './app-map-lint.mjs';
-import { lintScenarioFiles } from './scenario-lint.mjs';
-import { safeRead, stripComments, validateSvgXml } from './svg-xml.mjs';
+import {
+  scanMarkdownLinesAndFences,
+  stripInlineCodeSpansPreservingLines,
+  stripPromptMetadataPreservingLines,
+} from '../lint/prompt-metadata.mjs';
+import { safeRead, validateSvgXml } from './svg-xml.mjs';
 
-const ROOT_PLACEHOLDER = '/__pdd_root__';
 const normalizeKey = text => String(text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
-const REF_DEF_RE = /^\s*\[([^\]]+)\]:\s*<?([^\s>]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$/gm;
-const refDefs = text => new Map([...text.matchAll(REF_DEF_RE)].map(m => [normalizeKey(m[1]), m[2]]));
+const REF_DEF_RE = /^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s>#\r\n]+)(?:#[^\s>\r\n]*)?)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$/;
 
-function stripCodeFencesOnly(text) {
-  const out = [];
-  let fence = null;
-  for (const line of String(text ?? '').replace(/\r\n?/g, '\n').split('\n')) {
-    const fm = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (fm && fm[1][0] === fence.char && fm[1].length >= fence.len && /^ {0,3}(?:`+|~+)[ \t]*$/.test(line)) fence = null;
-      out.push('');
-      continue;
-    }
-    if (fm && !(fm[1][0] === '`' && fm[2].includes('`'))) {
-      fence = { char: fm[1][0], len: fm[1].length };
-      out.push('');
-      continue;
-    }
-    out.push(line);
-  }
-  return out.join('\n');
-}
-
-function stripCodeFencesAndComments(text) {
-  const out = [];
-  let fence = null;
-  let inComment = false;
-  for (let line of String(text ?? '').replace(/\r\n?/g, '\n').split('\n')) {
-    const fm = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (fm && fm[1][0] === fence.char && fm[1].length >= fence.len && /^ {0,3}(?:`+|~+)[ \t]*$/.test(line)) fence = null;
-      out.push('');
-      continue;
-    }
-    if (fm && !(fm[1][0] === '`' && fm[2].includes('`'))) {
-      fence = { char: fm[1][0], len: fm[1].length };
-      out.push('');
-      continue;
-    }
-    if (inComment) {
-      const endIdx = line.indexOf('-->');
-      if (endIdx < 0) { out.push(''); continue; }
-      inComment = false;
-      line = ' '.repeat(endIdx + 3) + line.slice(endIdx + 3);
-    }
-    while (true) {
-      const openIdx = line.indexOf('<!--');
-      if (openIdx < 0) break;
-      const closeIdx = line.indexOf('-->', openIdx + 4);
-      if (closeIdx < 0) { line = line.slice(0, openIdx); inComment = true; break; }
-      line = line.slice(0, openIdx) + ' '.repeat(closeIdx + 3 - openIdx) + line.slice(closeIdx + 3);
-    }
-    out.push(line);
-  }
-  return out.join('\n');
-}
-
-function maskInlineCodeSpans(text) {
-  if (!text.includes('`')) return text;
-  const lines = text.split('\n');
-  const out = [];
-  let activeTicks = 0;
+function findMalformedMarkdownComment(rawText) {
+  const cleaned = stripPromptMetadataPreservingLines(rawText);
+  const lines = String(cleaned ?? '').split(/\r?\n/);
+  let activeFence = null;
+  const outside = [];
   for (const line of lines) {
-    if (!line.trim() || /^ {0,3}#{1,6}[ \t]+/.test(line)) activeTicks = 0;
-    if (activeTicks === 0 && !line.includes('`')) { out.push(line); continue; }
-    if (activeTicks > 0 && !line.includes('`')) { out.push(' '.repeat(line.length)); continue; }
-    const parts = [];
-    let i = 0;
-    while (i < line.length) {
-      const next = line.indexOf('`', i);
-      if (next < 0) {
-        parts.push(activeTicks > 0 ? ' '.repeat(line.length - i) : line.slice(i));
-        break;
-      }
-      if (next > i) parts.push(activeTicks > 0 ? ' '.repeat(next - i) : line.slice(i, next));
-      let j = next + 1;
-      while (j < line.length && line[j] === '`') j++;
-      const run = j - next;
-      if (activeTicks === 0) activeTicks = run;
-      else if (run === activeTicks) activeTicks = 0;
-      parts.push(' '.repeat(run));
-      i = j;
+    if (activeFence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === activeFence.char && close[1].length >= activeFence.len) activeFence = null;
+      outside.push('');
+      continue;
     }
-    out.push(parts.join(''));
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      activeFence = { char: open[1][0], len: open[1].length };
+      outside.push('');
+      continue;
+    }
+    outside.push(line);
   }
-  return out.join('\n');
+  const text = outside.join('\n');
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('<!--', pos);
+    if (start < 0) break;
+    const end = text.indexOf('-->', start + 4);
+    if (end < 0) return 'unterminated HTML comment';
+    const body = text.slice(start + 4, end);
+    if (body.includes('<!--') || body.includes('--') || body.endsWith('-')) {
+      return 'malformed HTML comment';
+    }
+    pos = end + 3;
+  }
+  return null;
 }
 
-function links(text, refs = refDefs(text), imagesOnly = false) {
-  const inlineRe = imagesOnly
-    ? /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^)]*)?\)/g
-    : /!?\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^)]*)?\)/g;
-  const refRe = imagesOnly ? /!\[([^\]]*)\]\[([^\]]*)\]/g : /!?\[([^\]]*)\]\[([^\]]*)\]/g;
-  const shortRe = imagesOnly ? /!\[([^\]]+)\](?![\[(:])/g : /!?\[([^\]]+)\](?![\[(:])/g;
-  return [...new Set([
-    ...[...text.matchAll(inlineRe)].map(m => m[1] || m[2]),
-    ...[...text.matchAll(refRe)].map(m => refs.get(normalizeKey(m[2] || m[1]))),
-    ...[...text.matchAll(shortRe)].map(m => refs.get(normalizeKey(m[1]))),
-  ].filter(value => value && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(value) && /\.ui\.svg(?:#.*)?$/i.test(value)).map(value => value.split('#')[0]))];
-}
+function extractSvgLinkInfo(rawPrompt) {
+  const cleaned = stripPromptMetadataPreservingLines(rawPrompt);
+  const { proseLines } = scanMarkdownLinesAndFences(cleaned);
+  const maskedLines = stripInlineCodeSpansPreservingLines(proseLines);
 
-function uploadCapturedSvgLinks(text, refs = refDefs(text)) {
-  const depsBody = [...text.matchAll(/^##+[ \t]+Dependencies\b[^\n]*\n([\s\S]*?)(?=^##?[ \t]|$(?![\s\S]))/gim)].map(m => m[1]).join('\n');
-  return [...new Set([...links(text, refs, true), ...links(depsBody, refs, false)])];
+  const refs = new Map();
+  for (const { text } of maskedLines) {
+    const rm = REF_DEF_RE.exec(text);
+    if (rm) refs.set(normalizeKey(rm[1]), (rm[2] || rm[3]).trim());
+  }
+
+  const allLinks = new Map(); // rawTarget -> firstLine
+  const uploadCaptured = new Set();
+  const isLocalSvg = value => Boolean(value) && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(value) && /\.ui\.svg(?:#.*)?$/i.test(value);
+  const record = (rawValue, lineNo, isImage, inDeps) => {
+    if (!isLocalSvg(rawValue)) return;
+    const clean = rawValue.split('#')[0].split('?')[0].trim();
+    if (!clean) return;
+    if (!allLinks.has(clean)) allLinks.set(clean, lineNo);
+    if (isImage || inDeps) uploadCaptured.add(clean);
+  };
+
+  const inlineRe = /(!?)\[[^[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s)#\r\n]+)(?:#[^\s)\r\n]*)?)(?:\s+["'][^)\r\n]*)?\)/g;
+  const refUseRe = /(!?)\[([^[\]\r\n]*)\]\[([^[\]\r\n]*)\]/g;
+  const shortRefRe = /(!?)\[([^[\]\r\n]+)\](?![[(:])/g;
+
+  let inDeps = false;
+  for (const { lineNo, text: line } of maskedLines) {
+    const h2 = /^ {0,3}##+[ \t]+(.+)$/.exec(line);
+    if (h2) {
+      inDeps = /^dependencies\b/i.test(h2[1].trim());
+      continue;
+    }
+    if (REF_DEF_RE.test(line)) continue;
+    let m;
+    inlineRe.lastIndex = 0;
+    while ((m = inlineRe.exec(line)) !== null) record(m[2] || m[3], lineNo, m[1] === '!', inDeps);
+    if (refs.size > 0) {
+      refUseRe.lastIndex = 0;
+      while ((m = refUseRe.exec(line)) !== null) {
+        const target = refs.get(normalizeKey(m[3] || m[2]));
+        if (target) record(target, lineNo, m[1] === '!', inDeps);
+      }
+      shortRefRe.lastIndex = 0;
+      while ((m = shortRefRe.exec(line)) !== null) {
+        const target = refs.get(normalizeKey(m[2]));
+        if (target) record(target, lineNo, m[1] === '!', inDeps);
+      }
+    }
+  }
+  return { allLinks, uploadCaptured };
 }
 
 const resolveDrawing = (root, prompt, link) => {
   try { return relative(root, resolve(root, dirname(prompt), decodeURIComponent(link))).split(sep).join('/'); } catch { return link; }
 };
 
-const INTERFACE_SUMMARY_RE = /<details>\s*<summary>\s*Runtime interface\s*<\/summary>\s*```json\s*([\s\S]*?)```\s*<\/details>/gi;
-function parsePromptMeta(text) {
-  let fmKind = null, hasFrontmatter = false;
-  const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  if (fm) {
-    hasFrontmatter = true;
-    const km = fm[1].match(/^kind:\s*['"]?([A-Za-z0-9_-]+)['"]?\s*$/m);
-    if (km) fmKind = km[1];
-  }
-  const blocks = [...text.matchAll(INTERFACE_SUMMARY_RE)];
-  let iface = null;
-  if (blocks.length === 1) { try { iface = JSON.parse(blocks[0][1]); } catch { iface = null; } }
-  return { hasFrontmatter, hasEmbeddedInterface: blocks.length > 0, isNativeOnly: fmKind === 'native-only' || iface?.kind === 'native-only', iface, prose: text.replace(INTERFACE_SUMMARY_RE, '') };
-}
-
-function promptTargets(text, fromPrompt, visibleSet) {
-  const noFences = stripCodeFencesAndComments(text);
-  const noCode = maskInlineCodeSpans(noFences);
-  const refs = refDefs(noCode);
-  const depsNoFences = [...noFences.matchAll(/^##[ \t]+Dependencies[ \t]*\n([\s\S]*?)(?=^#{1,2}[ \t]+|$(?![\s\S]))/gim)].map(m => m[1]).join('\n');
-  const depsNoCode = maskInlineCodeSpans(depsNoFences);
-  const candidates = [
-    ...[...depsNoCode.matchAll(/!?\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^)]*)?\)/g)].map(m => m[1] || m[2]),
-    ...[...depsNoCode.matchAll(/!?\[([^\]]*)\]\[([^\]]*)\]/g)].map(m => refs.get(normalizeKey(m[2] || m[1]))),
-    ...[...depsNoFences.matchAll(/^ {0,3}(?:[-+*]|[0-9]+[.)])[ \t]+`([^`\n]+)`(?=[ \t:]|$)/gm)].map(m => m[1]),
-  ];
-  const out = [];
-  for (const raw of candidates) {
-    if (!raw || /^(?:[a-z][a-z0-9+.-]*:|#|\/)/i.test(raw)) continue;
-    const pathPart = raw.split('#')[0].split('?')[0];
-    if (!pathPart || !pathPart.endsWith('.prompt.md')) continue;
-    const rel = relative(ROOT_PLACEHOLDER, resolve(dirname(resolve(ROOT_PLACEHOLDER, fromPrompt)), pathPart)).split(sep).join('/');
-    if (visibleSet.has(rel)) out.push(rel);
-  }
-  return [...new Set(out)];
-}
-
-export function lintSvgLayouts({
+/**
+ * Collect coded structural `.ui.svg` findings for prompts in scope.
+ * Emits `svg-invalid-xml` (error), `svg-unsafe-content` (error), `svg-invalid-viewbox` (warn),
+ * and `svg-link-syntax` (warn). Populates `statsOut.drawings`.
+ */
+export function collectSvgLayoutFindings({
   root,
-  files,
+  files = [],
   promptPaths,
-  appMapPaths,
-  scenarioPaths,
-  tests,
-  includeShortDiagnostics = false,
   readCache = null,
   statsOut = null,
-}) {
-  if (
-    Array.isArray(promptPaths) && promptPaths.length === 0
-    && Array.isArray(appMapPaths) && appMapPaths.length === 0
-    && Array.isArray(scenarioPaths) && scenarioPaths.length === 0
-    && (!Array.isArray(tests) || tests.length === 0)
-  ) {
-    if (statsOut && typeof statsOut === 'object') { statsOut.appMaps = 0; statsOut.drawings = 0; }
+  skipMissingDrawing = false,
+} = {}) {
+  if (Array.isArray(promptPaths) && promptPaths.length === 0) {
+    if (statsOut && typeof statsOut === 'object') statsOut.drawings = 0;
     return [];
   }
   const policy = workspace.policy({ root });
   const allowedFiles = files.filter(path => workspace.allows(policy, path));
-  const allowedSet = new Set(allowedFiles);
+  const allowedSet = new Set(allowedFiles.map(f => f.normalize('NFC')));
   const lowerAllowedMap = new Map();
   for (const f of allowedFiles) {
-    const low = f.toLowerCase();
+    const low = f.normalize('NFC').toLowerCase();
     if (!lowerAllowedMap.has(low)) lowerAllowedMap.set(low, f);
   }
   const dirCache = new Map();
@@ -193,25 +140,23 @@ export function lintSvgLayouts({
     if (readCache) readCache.set(p, content);
     return content;
   };
-  const warnings = [];
-  const validatedDrawings = new Set();
-  const drawingsByPrompt = new Map();
-  const add = (prompt, drawing, part, reason) =>
-    warnings.push({ key: `${prompt}\0${drawing}\0${part}\0${reason}`, text: `Warning: SVG layout ${prompt} -> ${drawing}: ${part}: ${reason}.` });
 
-  const rawPromptCache = new Map();
-  const readPromptCached = p => {
-    if (!rawPromptCache.has(p)) rawPromptCache.set(p, readRepoFile(root, p));
-    return rawPromptCache.get(p);
-  };
+  const validatedDrawings = new Set();
   const drawingCheckCache = new Map();
   const checkDrawing = drawing => {
     if (!drawingCheckCache.has(drawing)) {
       try {
-        if (allowedSet.size > 0 && !allowedSet.has(drawing)) {
-          const ci = lowerAllowedMap.get(drawing.toLowerCase());
-          if (ci && ci !== drawing) {
-            drawingCheckCache.set(drawing, { ok: false, part: 'drawing', message: `case mismatch: linked as "${drawing}" but Git-visible file is "${ci}" (fails on case-sensitive Linux CI)` });
+        const drawingNfc = drawing.normalize('NFC');
+        if (allowedSet.size > 0 && !allowedSet.has(drawingNfc)) {
+          const ci = lowerAllowedMap.get(drawingNfc.toLowerCase());
+          if (ci && ci.normalize('NFC') !== drawingNfc) {
+            drawingCheckCache.set(drawing, {
+              ok: false,
+              missingOrCase: true,
+              code: 'svg-invalid-xml',
+              part: 'drawing',
+              message: `case mismatch: linked as "${drawing}" but Git-visible file is "${ci}" (fails on case-sensitive Linux CI)`,
+            });
             return drawingCheckCache.get(drawing);
           }
         }
@@ -219,125 +164,119 @@ export function lintSvgLayouts({
         validateSvgXml(raw);
         drawingCheckCache.set(drawing, { ok: true });
       } catch (error) {
-        drawingCheckCache.set(drawing, { ok: false, part: error?.part || 'drawing', message: error.message });
+        const isMissing = error?.code === 'ENOENT' || /case mismatch/i.test(String(error?.message ?? ''));
+        const code = error?.code && String(error.code).startsWith('svg-')
+          ? error.code
+          : (error?.part === 'viewBox' ? 'svg-invalid-viewbox' : 'svg-invalid-xml');
+        drawingCheckCache.set(drawing, {
+          ok: false,
+          missingOrCase: isMissing,
+          code,
+          part: error?.part || 'drawing',
+          message: error?.message || String(error),
+        });
       }
     }
     return drawingCheckCache.get(drawing);
   };
 
-  for (const prompt of [...new Set(promptPaths ?? allowedFiles.filter(path => path.endsWith('.prompt.md')))].sort()) {
+  const findings = [];
+  const targetPrompts = [...new Set(promptPaths ?? allowedFiles.filter(path => path.endsWith('.prompt.md')))].sort();
+  for (const prompt of targetPrompts) {
     let rawPrompt;
-    try { rawPrompt = readPromptCached(prompt); }
-    catch (error) { add(prompt, '(unread)', 'source', error.message); continue; }
+    try { rawPrompt = readRepoFile(root, prompt); }
+    catch { continue; }
     if (!/\.ui\.svg/i.test(rawPrompt)) continue;
-    const noMeta = rawPrompt
-      .replace(/<details\b[^>]*>\s*<summary[^>]*>[^\n]*Runtime interface[^\n]*<\/summary>[\s\S]*?<\/details>/gi, '')
-      .replace(/(^##+ Runtime interface[^\n]*\n)[\s\S]*?(?=^##+ |$(?![\s\S]))/gmi, '');
-    const noFences = stripCodeFencesOnly(noMeta);
-    let commentFree;
-    try { commentFree = stripComments(noFences); }
-    catch (error) { add(prompt, '(comment)', 'source', error.message); continue; }
-    const cleanSource = maskInlineCodeSpans(commentFree);
-    const promptRefs = refDefs(cleanSource);
-    const resolvedLinks = [...new Set(links(cleanSource, promptRefs).sort().map(link => resolveDrawing(root, prompt, link)))].sort();
-    const capturedSet = new Set(uploadCapturedSvgLinks(cleanSource, promptRefs).map(link => resolveDrawing(root, prompt, link)));
-    for (const drawing of resolvedLinks) {
-      if (drawing && drawing !== '..' && !drawing.startsWith('../')) {
+    const badComment = findMalformedMarkdownComment(rawPrompt);
+    if (badComment) {
+      findings.push({
+        filePath: prompt,
+        line: 1,
+        order: 5,
+        code: 'svg-invalid-xml',
+        category: 'svg layout',
+        defaultSeverity: 'warn',
+        prompt,
+        drawing: prompt,
+        part: 'source',
+        detail: `SVG layout ${prompt}: source: ${badComment}`,
+        fix: `Fix the HTML comment syntax in ${prompt}`,
+        rerun: 'pdd lint',
+      });
+    }
+    const { allLinks, uploadCaptured } = extractSvgLinkInfo(rawPrompt);
+    const resolvedByDrawing = new Map();
+    const capturedDrawings = new Set();
+    for (const [rawLink, lineNo] of allLinks.entries()) {
+      const drawing = resolveDrawing(root, prompt, rawLink);
+      if (!resolvedByDrawing.has(drawing)) resolvedByDrawing.set(drawing, lineNo);
+      if (uploadCaptured.has(rawLink)) capturedDrawings.add(drawing);
+    }
+
+    for (const drawing of [...resolvedByDrawing.keys()].sort()) {
+      const lineNo = resolvedByDrawing.get(drawing) ?? 1;
+      const inRepo = Boolean(drawing && drawing !== '..' && !drawing.startsWith('../'));
+      if (inRepo) {
         validatedDrawings.add(drawing);
-        if (!drawingsByPrompt.has(prompt)) drawingsByPrompt.set(prompt, []);
-        drawingsByPrompt.get(prompt).push(drawing);
-        if (!capturedSet.has(drawing)) {
-          add(prompt, drawing, 'link syntax', 'plain Markdown link outside "## Dependencies" is skipped by scoped uploads (causes dependency-file-unreadable); use image syntax ![label](...) or link it under "## Dependencies"');
+        if (!capturedDrawings.has(drawing)) {
+          findings.push({
+            filePath: prompt,
+            line: lineNo,
+            order: 6,
+            code: 'svg-link-syntax',
+            category: 'svg layout',
+            defaultSeverity: 'warn',
+            drawing,
+            part: 'link syntax',
+            detail: `SVG drawing "${drawing}" is linked from ${prompt} only via plain Markdown link outside "## Dependencies" (skipped by scoped uploads)`,
+            fix: `Link "${drawing}" with image syntax \`![label](...)\` or list it under \`## Dependencies\` in ${prompt}`,
+            rerun: 'pdd lint',
+          });
         }
       }
       const checked = checkDrawing(drawing);
-      if (!checked.ok) add(prompt, drawing, checked.part, checked.message);
+      if (!checked.ok) {
+        if (skipMissingDrawing && checked.missingOrCase) continue;
+        const severity = checked.code === 'svg-invalid-viewbox' ? 'warn' : 'error';
+        const targetPath = inRepo && !checked.missingOrCase ? drawing : prompt;
+        const targetLine = targetPath === prompt ? lineNo : 1;
+        findings.push({
+          filePath: targetPath,
+          line: targetLine,
+          order: severity === 'error' ? 4 : 5,
+          code: checked.code,
+          category: 'svg layout',
+          defaultSeverity: severity,
+          prompt,
+          drawing,
+          part: checked.part,
+          detail: `SVG layout ${prompt} -> ${drawing}: ${checked.part}: ${checked.message}`,
+          fix: checked.code === 'svg-unsafe-content'
+            ? `Remove active scripts, event handlers, unsafe DOCTYPE/entities, or external URLs from ${drawing}`
+            : (checked.code === 'svg-invalid-viewbox'
+              ? `Set a valid finite positive viewBox (e.g. viewBox="0 0 800 600") on the root <svg> in ${drawing}`
+              : `Fix the XML syntax or drawing path in ${drawing}`),
+          rerun: 'pdd lint',
+        });
+      }
     }
   }
-
-  const visiblePromptSet = new Set(allowedFiles.filter(f => f.endsWith('.prompt.md')));
-  const metaCache = new Map();
-  const getMeta = p => {
-    if (metaCache.has(p)) return metaCache.get(p);
-    try { const meta = parsePromptMeta(readPromptCached(p)); metaCache.set(p, meta); return meta; }
-    catch { metaCache.set(p, null); return null; }
-  };
-  const collectClosure = startPrompt => {
-    const visited = new Set(), queue = [startPrompt];
-    while (queue.length) {
-      const cur = queue.shift();
-      if (!cur || visited.has(cur) || !visiblePromptSet.has(cur)) continue;
-      visited.add(cur);
-      const meta = getMeta(cur);
-      if (!meta) continue;
-      for (const call of Array.isArray(meta.iface?.calls) ? meta.iface.calls : []) if (typeof call?.target === 'string') queue.push(call.target);
-      if (!meta.hasEmbeddedInterface || meta.hasFrontmatter) for (const target of promptTargets(meta.prose, cur, visiblePromptSet)) queue.push(target);
-    }
-    return visited;
-  };
-  const promptFilter = promptPaths ? new Set(promptPaths) : null;
-  const appMapFilter = appMapPaths !== undefined ? new Set(appMapPaths) : null;
-  const scenarioFilter = scenarioPaths !== undefined ? new Set(scenarioPaths) : null;
-  const testFilter = tests ? new Set(tests) : null;
-  const promptExists = promptPath => {
-    if (typeof promptPath !== 'string' || !promptPath.endsWith('.prompt.md')) return false;
-    if (visiblePromptSet.size > 0) return visiblePromptSet.has(promptPath);
-    try { readPromptCached(promptPath); return true; } catch { return false; }
-  };
-  // Check embedded Runtime interface JSON entries only — never regex-scrape plain-Markdown prose.
-  const promptDeclaresOp = (promptPath, op) => {
-    if (typeof op !== 'string' || !op.trim()) return false;
-    const meta = getMeta(promptPath);
-    if (!meta) return false;
-    if (meta.hasEmbeddedInterface && Array.isArray(meta.iface?.entries)) {
-      return meta.iface.entries.some(entry => entry?.operation === op);
-    }
-    return true;
-  };
-
-  const { testJsonPaths, parsedTests, mapPaths, parsedAppMaps, appMapParseErrors } = discoverTestAndAppMaps({
-    root,
-    files: allowedFiles,
-    policy,
-    safeRead: readRepoFile,
-  });
-
-  const inspectedAppMaps = lintAppMaps({
-    root,
-    safeRead: readRepoFile,
-    promptFilter,
-    appMapFilter,
-    parsedAppMaps,
-    appMapParseErrors,
-    mapPaths,
-    promptExists,
-    promptDeclaresOp,
-    drawingsByPrompt,
-    warnings,
-  });
-
-  lintScenarioFiles({
-    root,
-    files: allowedFiles,
-    policy,
-    promptFilter,
-    scenarioFilter,
-    testFilter,
-    includeShortDiagnostics,
-    visiblePromptSet,
-    testJsonPaths,
-    parsedTests,
-    parsedAppMaps,
-    safeRead: readRepoFile,
-    getMeta,
-    collectClosure,
-    warnings,
-  });
 
   if (statsOut && typeof statsOut === 'object') {
-    statsOut.appMaps = inspectedAppMaps;
     statsOut.drawings = validatedDrawings.size;
   }
+  return findings;
+}
 
-  return [...new Map(warnings.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map(w => [w.text, w.text])).values()];
+export function lintSvgLayouts(args = {}) {
+  const findings = collectSvgLayoutFindings({ ...args, skipMissingDrawing: false });
+  const lines = findings.map(f => {
+    const prompt = f.prompt ?? f.filePath;
+    const drawing = f.drawing ?? '(drawing)';
+    if (f.code === 'svg-link-syntax') {
+      return `Warning: SVG layout ${prompt} -> ${drawing}: link syntax: plain Markdown link outside "## Dependencies" is skipped by scoped uploads (causes dependency-file-unreadable); use image syntax ![label](...) or link it under "## Dependencies".`;
+    }
+    return `Warning: ${f.detail}.`;
+  });
+  return [...new Set(lines)].sort();
 }

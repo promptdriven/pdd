@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdd-cli"
-version = "0.1.57"
+version = "0.1.59"
 description = "Prompt Driven Development (PDD) CLI — test and run Markdown prompts before coding, then prove real code with your coding agent"
 readme = "README.md"
 license = "MIT"

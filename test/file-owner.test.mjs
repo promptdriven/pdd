@@ -231,7 +231,7 @@ test('3200/S2 pdd owner prints honest text and JSON answers and refuses paths ou
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-owner-none-')));
   t.after(() => rmSync(outside, { recursive: true, force: true }));
   const none = await run(['owner', 'x.mjs'], outside);
-  assert.deepEqual([none.code, none.out, none.err], [2, '', 'pdd owner works inside a Git repository.\n']);
+  assert.deepEqual([none.code, none.out, none.err], [2, '', 'pdd owner needs a Git repository.\nFix: run it inside your project, or run `git init`.\n']);
 });
 
 test('3200 header hash: approval metadata and JSON spacing do not count; prose and interface declarations do', () => {

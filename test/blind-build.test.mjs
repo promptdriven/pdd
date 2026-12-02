@@ -69,7 +69,7 @@ test('a builder gets only the prompts and their dependencies, outside the reposi
   const root = project(), agents = fakeAgents();
   const {code, out, report} = await blind(root, {}, {runAgent:agents.runAgent, id:() => 'one'});
   assert.equal(code, 0, out);
-  assert.match(out, /^Blind build: 1\/1 cases · 1 build · 1 decisions$/m);
+  assert.match(out, /^Blind build: 1\/1 cases · 1 build · 1 decision$/m);
   assert.equal(agents.calls.length, 1);
   const [call] = agents.calls;
   assert.deepEqual(call.seen, ['prompts', 'prompts/shout.prompt.md', 'prompts/style.prompt.md']);
@@ -101,7 +101,7 @@ test('two builds that read the prompt differently are caught, and decisions and 
   assert.equal(agents.calls.length, 3);
   const probeCall = agents.calls.find(call => call.input.includes('Do not write code'));
   assert.ok(probeCall && !probeCall.input.includes('pdd-decisions.json'));
-  assert.match(out, /^Blind build: 1\/1, 1\/1 cases · 2 builds agree on 2\/3 inputs · 2 decisions, 1 probes$/m);
+  assert.match(out, /^Blind build: 1\/1, 1\/1 cases · 2 builds agree on 2\/3 inputs · 2 decisions, 1 probe$/m);
   assert.equal(report.comparison.differences.length, 1);
   const [difference] = report.comparison.differences;
   assert.equal(difference.source, 'probe'); assert.deepEqual(difference.input, {argv:['-0']});
@@ -137,7 +137,7 @@ test('a build that did not finish is neither checked nor compared, and its last 
   assert.equal(report.builds[1].cases, null); assert.deepEqual(report.builds[1].stories, []);
   assert.equal(report.builds[0].cases.passed, 1);
   assert.equal(report.comparison, null); assert.equal(report.comparison_skipped, 'build-2 not finished');
-  assert.match(out, /^Blind build: 1\/1, not finished cases · builds not compared · 1 decisions, 1 probes$/m);
+  assert.match(out, /^Blind build: 1\/1, not finished cases · builds not compared · 1 decision, 1 probe$/m);
   assert.match(out, /build-2 not finished \(exit 1\): doing unknown; stuck on nothing reported\n  last log line: .*model is not supported/);
   assert.match(out, /Builds not compared: build-2 not finished/);
   assert.doesNotMatch(out, /^Differs/m);
@@ -299,7 +299,7 @@ test('--blind-build accepts --target code and rejects incompatible --target valu
   assert.doesNotMatch(otherTarget.stderr, /Unknown agent|Check plan:/);
   const lintMix = run(['--lint', '--blind-build']);
   assert.equal(lintMix.status, 2);
-  assert.match(lintMix.stderr, /do(?:es)? not work together|mix of options/i);
+  assert.match(lintMix.stderr, /unknown option "--lint"/i);
   const liveMix = run(['--live-local', '--command-manifest', 'manifest.json', '--blind-build']);
   assert.equal(liveMix.status, 2);
   assert.match(liveMix.stderr, /unavailable with --live-local/);

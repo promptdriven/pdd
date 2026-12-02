@@ -366,7 +366,7 @@ export function stripInlineCodeSpansPreservingLines(proseLines) {
   return out;
 }
 
-const REF_LINK_DEF_RE = /^ {0,3}\[([^\]]+)\]:\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$/;
+const REF_LINK_DEF_RE = /^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$/;
 
 /**
  * Extract relative CommonMark links across a prompt (both inline and reference-style, outside
@@ -380,7 +380,7 @@ export function extractRelativeMarkdownLinks(raw, promptPath) {
   const refMap = new Map();
   for (const { text } of maskedLines) {
     const rm = REF_LINK_DEF_RE.exec(text);
-    if (rm) refMap.set(normalizeRefLabel(rm[1]), rm[2].trim());
+    if (rm) refMap.set(normalizeRefLabel(rm[1]), (rm[2] || rm[3]).trim());
   }
 
   let inDeps = false;
@@ -388,7 +388,7 @@ export function extractRelativeMarkdownLinks(raw, promptPath) {
   const seen = new Set();
   const links = [];
   const baseDir = posix.dirname(promptPath);
-  const inlineRe = /!?\[[^[\]\r\n]*\]\(\s*<?([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?>?(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
+  const inlineRe = /!?\[[^[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
   const refUseRe = /!?\[([^[\]\r\n]*)\]\[([^[\]\r\n]*)\]/g;
 
   const pushTarget = (rawTarget, lineNo) => {
@@ -416,7 +416,7 @@ export function extractRelativeMarkdownLinks(raw, promptPath) {
     if (REF_LINK_DEF_RE.test(line)) continue;
     let m;
     inlineRe.lastIndex = 0;
-    while ((m = inlineRe.exec(line)) !== null) pushTarget(m[1], lineNo);
+    while ((m = inlineRe.exec(line)) !== null) pushTarget(m[1] || m[2], lineNo);
     refUseRe.lastIndex = 0;
     while ((m = refUseRe.exec(line)) !== null) {
       const label = normalizeRefLabel(m[2] || m[1]);

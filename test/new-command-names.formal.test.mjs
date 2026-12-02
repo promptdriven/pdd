@@ -74,8 +74,8 @@ test('removed: every check, try, simulate, or sim argv, also after help, is one 
   t.diagnostic(`bounds: ${SAMPLES.length} option samples; ${count} removed argv (check, try, simulate, sim + help prefixes)`);
 });
 
-test('quiet: -V parses like --version and test --lint parses like lint, with no notice', async t => {
-  let good = 0, bad = 0, lintSame = 0;
+test('quiet: -V parses like --version with no notice, and test --lint refuses cleanly', async t => {
+  let good = 0, bad = 0;
   for (const { quiet, main } of QUIET) for (const tail of tails(HEADS[words(main)], false)) {
     const short = parse([...quiet, ...tail]), current = parse([...main, ...tail]), argv = label([...quiet, ...tail]);
     assert.equal(!!short.plan, !!current.plan, `${argv}: the quiet and the main name accept the same input`);
@@ -89,17 +89,10 @@ test('quiet: -V parses like --version and test --lint parses like lint, with no 
       assert.doesNotMatch(short.error, /was removed|Unknown command/, argv);
     }
   }
-  // `pdd test --lint` works like `pdd lint`: no new refusal.
-  for (const tail of tails([[], ['place-order']], false)) {
-    const lint = parse(['lint', ...tail]);
-    if (!lint.plan) continue;
-    const same = parse(['test', '--lint', ...tail]);
-    assert.ok(same.plan, `test --lint ${tail.join(' ')}: ${same.error}`);
-    assert.deepEqual(effect(same.plan), effect(lint.plan), `test --lint ${tail.join(' ')}`);
-    lintSame++;
-  }
-  assert.ok(good > 0 && bad > 100 && lintSame > 10, 'the range reaches good and bad parses');
-  t.diagnostic(`bounds: ${good + bad} quiet/main argv pairs (${good} good parses, ${bad} usage errors); ${lintSame} test --lint = lint argv`);
+  const testLint = parse(['test', '--lint']);
+  assert.equal(testLint.input, true);
+  assert.ok(good > 0 && bad > 100, 'the range reaches good and bad parses');
+  t.diagnostic(`bounds: ${good + bad} quiet/main argv pairs (${good} good parses, ${bad} usage errors)`);
 });
 
 // Run the public entry for each removed argv: no stdout, one stderr line, no runner call, no fetch, no gh, no saved state.
@@ -148,7 +141,7 @@ test('help shows only the main names, for every help argv', async t => {
   for (const argv of list) {
     const stdout = sink(), stderr = sink();
     assert.equal(await runPdd(argv, { stdout, stderr }), 0, label(argv)); assert.equal(stderr.text, '', label(argv));
-    assert.ok(stdout.text.includes('  pdd '), `${label(argv)}: help has forms`);
+    assert.ok(/(?:^Usage: pdd |^  pdd )/m.test(stdout.text), `${label(argv)}: help has forms`);
     for (const pattern of OLD_IN_HELP) assert.doesNotMatch(stdout.text, pattern, label(argv));
   }
   t.diagnostic(`bounds: ${list.length} help argv`);
@@ -218,7 +211,8 @@ test('the new words are data in one place', async t => {
   for (const [before, after] of [[['check'], 'exam'], [['check', '--lint'], 'sweep'], [['try'], '<PROMPT.md|STORY>'], [['simulate'], '<PROMPT.md|STORY>'], [['sim'], '<PROMPT.md|STORY>']]) {
     assert.throws(() => parser.parseArgv([...before, '--help']), error => error.message.includes(`pdd ${words(before)}`) && error.message.includes(`pdd ${after}`));
   }
-  assert.deepEqual(effect(parser.parseArgv(['exam', '--lint', '--local'])), effect(parser.parseArgv(['sweep', '--local'])));
+  assert.equal(parser.parseArgv(['sweep', '--local']).local, 'lint');
+  assert.throws(() => parser.parseArgv(['exam', '--lint', '--local']), error => error.exitCode === 2);
   for (const shell of SHELLS) {
     const [rootChoices] = completionChoices(t, completion.renderCompletion(shell), shell, [[]]);
     for (const word of ['exam', 'sweep']) assert.ok(rootChoices.includes(word), `${shell} ${word}`);

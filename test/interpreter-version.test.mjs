@@ -14,11 +14,13 @@ const exec = promisify(execFile);
 const cli = resolve('bin/pdd.mjs');
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
 const sha = '0123456789abcdef0123456789abcdef01234567';
+const shortSha = sha.slice(0, 8);
 const token = 'fictional-diagnostic-token';
 const unknown = `PDD CLI: ${version}\nPDD interpreter: unknown\n`;
 const metadata = { engine_sha: sha.toUpperCase(), formats: { interface: ['prompt-runtime.interface.v4', 'prompt-runtime.interface.v2'],
   test: ['prompt-runtime.program-scenario.v1'], app_map: [] }, message: 'PRIVATE-REMOTE\u001b[31m', model: 'PRIVATE-MODEL' };
-const known = `PDD CLI: ${version}\nPDD interpreter: ${sha}\nInterface formats: prompt-runtime.interface.v4, prompt-runtime.interface.v2\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n`;
+const known = `PDD CLI: ${version}\nPDD interpreter: ${shortSha}\nInterface formats: prompt-runtime.interface.v4, prompt-runtime.interface.v2\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n`;
+const knownVerbose = `PDD CLI: ${version}\nPDD interpreter: ${sha}\nInterface formats: prompt-runtime.interface.v4, prompt-runtime.interface.v2\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: none\n`;
 const capture = () => ({ text: '', write(value) { this.text += value; } });
 
 function fixture(t) {
@@ -126,7 +128,7 @@ test('real help, ordinary versions, invalid syntax and invalid origin never read
   }
   for (const args of [['-VV', '--help'], ['help', '-VV'], ['-V', '--help'], ['--help']]) {
     const result = await f.run(args, { PDD_RUNTIME_URL: s.origin }); assert.equal(result.code, 0);
-    assert.match(result.stdout, args[0] === '-V' ? /pdd --version/ : /pdd -VV/);
+    assert.match(result.stdout, args[0] === '-V' || args[0] === '--help' ? /pdd --version/ : /pdd -VV/);
   }
   for (const args of [['-VV', 'extra'], ['-V', '-V'], ['-VVV'], ['--version', '--verbose'], ['--version', '-VV'], ['-VV', '--help', 'extra']]) {
     const result = await f.run(args, { PDD_RUNTIME_URL: s.origin }); assert.equal(result.code, 2); assert.equal(result.stdout, '');
@@ -168,7 +170,7 @@ test('helper rejects unsafe build bytes and treats unsafe format lists per line'
   }
   for (const value of [['prompt-runtime.interface.v4\n'], ['prompt-runtime.a\u001b'], Array(33).fill('prompt-runtime.a'), ['prompt-runtime.' + 'a'.repeat(129)], ['wrong-prefix.v1'], [1], {}, null]) {
     const result = await get({ engine_sha: sha, formats: { interface: value, test: [], app_map: ['prompt-runtime.app-map.v1'] } });
-    assert.equal(result.stdout, `PDD CLI: ${version}\nPDD interpreter: ${sha}\nInterface formats: unknown\nTest formats: none\nApp-map formats: prompt-runtime.app-map.v1\n`);
+    assert.equal(result.stdout, `PDD CLI: ${version}\nPDD interpreter: ${shortSha}\nInterface formats: unknown\nTest formats: none\nApp-map formats: prompt-runtime.app-map.v1\n`);
   }
 });
 
@@ -180,15 +182,26 @@ test('default fetch transport is injectable and its failures disclose no excepti
   assert.equal(requests, 1); assert.deepEqual(result, { exit_code: 0, stdout: unknown, stderr: '' });
 });
 
-test('service_sha prints lowercased 40-hex when present, unknown when malformed, and omits when absent', async () => {
+test('service_sha prints 8-hex by default, full 40-hex with --verbose/--json, unknown when malformed, and omits when absent', async () => {
   const serviceSha = 'fedcba0987654321fedcba0987654321fedcba09';
-  const get = body => runDetailedVersion({ version }, { resolveOrigin: () => ({ valid: true, origin: 'https://fixture.invalid' }),
+  const get = (body, extra = {}) => runDetailedVersion({ version, ...extra }, { resolveOrigin: () => ({ valid: true, origin: 'https://fixture.invalid' }),
     readToken: () => ({ token }), getMetadata: () => ({ status: 200, body: JSON.stringify(body) }) });
-  const withKnownService = await get({ engine_sha: sha, service_sha: serviceSha.toUpperCase(),
-    formats: { interface: ['prompt-runtime.interface.v4'], test: ['prompt-runtime.program-scenario.v1'], app_map: ['prompt-runtime.app-map.v1'] } });
-  assert.equal(withKnownService.stdout, `PDD CLI: ${version}\nPDD interpreter: ${sha}\nPDD service: ${serviceSha}\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: prompt-runtime.app-map.v1\n`);
+  const payload = { engine_sha: sha, service_sha: serviceSha.toUpperCase(),
+    formats: { interface: ['prompt-runtime.interface.v4'], test: ['prompt-runtime.program-scenario.v1'], app_map: ['prompt-runtime.app-map.v1'] } };
+  const withKnownService = await get(payload);
+  assert.equal(withKnownService.stdout, `PDD CLI: ${version}\nPDD interpreter: ${shortSha}\nPDD service: ${serviceSha.slice(0, 8)}\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: prompt-runtime.app-map.v1\n`);
+  const withVerbose = await get(payload, { verbose: true });
+  assert.equal(withVerbose.stdout, `PDD CLI: ${version}\nPDD interpreter: ${sha}\nPDD service: ${serviceSha}\nInterface formats: prompt-runtime.interface.v4\nTest formats: prompt-runtime.program-scenario.v1\nApp-map formats: prompt-runtime.app-map.v1\n`);
+  const withJson = await get(payload, { json: true });
+  assert.deepEqual(JSON.parse(withJson.stdout), {
+    cli_version: version,
+    interpreter_sha: sha,
+    service_sha: serviceSha,
+    formats: { interface: ['prompt-runtime.interface.v4'], test: ['prompt-runtime.program-scenario.v1'], app_map: ['prompt-runtime.app-map.v1'] },
+  });
   for (const bad of ['unknown', '', 'fedcba09', `${serviceSha}\n`, `\u001b[2J${serviceSha}`, null, 42, {}]) {
     const res = await get({ engine_sha: sha, service_sha: bad, formats: { interface: [], test: [], app_map: [] } });
-    assert.equal(res.stdout, `PDD CLI: ${version}\nPDD interpreter: ${sha}\nPDD service: unknown\nInterface formats: none\nTest formats: none\nApp-map formats: none\n`);
+    assert.equal(res.stdout, `PDD CLI: ${version}\nPDD interpreter: ${shortSha}\nPDD service: unknown\nInterface formats: none\nTest formats: none\nApp-map formats: none\n`);
   }
+  assert.ok(knownVerbose.includes(sha));
 });

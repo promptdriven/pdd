@@ -536,10 +536,10 @@ test('INSTALL15: #3424 syncOwnedUserSkills and post-upgrade CLI auto-sync write 
   const env = { HOME: home, CLAUDE_CONFIG_DIR: claudeConfig, CODEX_HOME: customCodex, PDD_STATE_DIR: stateRoot, PDD_NO_UPDATE_CHECK: '1', PATH: '' };
   const capture = (isTTY = false) => ({ text: '', isTTY, write(s) { this.text += s; } });
 
-  // 4. Discovery, completion, files/owner and --json routes skip auto-sync completely.
-  for (const argv of [['--help'], ['--version'], ['completion', 'bash'], ['help', 'prompting'], ['accounts', 'status', '--json'], ['files'], ['owner', 'AGENTS.md']]) {
+  // 4. Discovery, completion, status/owner and --json routes skip auto-sync completely.
+  for (const argv of [['--help'], ['--version'], ['completion', 'bash'], ['help', 'prompting'], ['accounts', 'status', '--json'], ['status', '--files'], ['owner', 'AGENTS.md']]) {
     const out = capture(true), err = capture(true);
-    const useRepo = argv[0] === 'files' || argv[0] === 'owner';
+    const useRepo = argv[0] === 'status' || argv[0] === 'owner';
     const code = await runPdd(argv, {
       cwd: useRepo ? root : project,
       packageRoot: pkg,
