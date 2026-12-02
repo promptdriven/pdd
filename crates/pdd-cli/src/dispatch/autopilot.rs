@@ -88,10 +88,18 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     });
 
     if !reply.stdout.is_empty() {
-        let _ = write_stdout_epipe_safe(&reply.stdout);
+        if reply.stdout.ends_with('\n') {
+            let _ = write_stdout_epipe_safe(&reply.stdout);
+        } else {
+            let _ = write_stdout_epipe_safe(&format!("{}\n", reply.stdout));
+        }
     }
     if !reply.stderr.is_empty() {
-        write_stderr_safe(&reply.stderr);
+        if reply.stderr.ends_with('\n') {
+            write_stderr_safe(&reply.stderr);
+        } else {
+            write_stderr_safe(&format!("{}\n", reply.stderr));
+        }
     }
     reply.exit_code
 }

@@ -106,6 +106,14 @@ struct ConfigAccumulator {
 }
 
 impl ConfigAccumulator {
+    fn push_config_error(&mut self, finding: RawFinding) {
+        self.config_errors.push(finding);
+    }
+
+    fn push_json_error(&mut self, finding: RawFinding) {
+        self.json_errors.push(finding);
+    }
+
     fn add_config_error(&mut self, source_path: &str, detail: String) {
         self.config_errors.push(RawFinding::new(
             source_path,
@@ -269,7 +277,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
     match fs::symlink_metadata(real_root.join("pdd.json")) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                acc.config_errors.push(RawFinding::new(
+                acc.push_config_error(RawFinding::new(
                     "pdd.json",
                     1,
                     0,
@@ -294,7 +302,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
     let parsed: Value = match serde_json::from_str(&raw_text) {
         Ok(v) => v,
         Err(_) => {
-            acc.json_errors.push(RawFinding::new(
+            acc.push_json_error(RawFinding::new(
                 "pdd.json",
                 1,
                 0,
