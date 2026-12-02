@@ -30,6 +30,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
    - [`skills/pdd/references/design-craft.md`](../skills/pdd/references/design-craft.md): visual hierarchy, typography, CSS design tokens, multi-view navigation, realistic seed data, charts, and UI states.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps and shared contracts.
    - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, `pdd prove`, and independent review.
+   - [`skills/pdd/references/debugging.md`](../skills/pdd/references/debugging.md): CLI trace stepping, Sim API breakpoints/watchpoints, live state inspector, and rollback.
    - [`skills/pdd/references/formal.md`](../skills/pdd/references/formal.md): code-bound formal verification and mutation control (loaded only for invariant-heavy work).
 3. **Author prompt space first (`feature` and prompt-level `bug`):**
    - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), skip prompt edits and proceed straight to Red→Green TDD.
