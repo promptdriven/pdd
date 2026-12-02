@@ -251,18 +251,29 @@ fn p1_4_fail_open_passthrough_survives_interactive_ctrl_c_when_child_traps_sigin
             r#"#!/usr/bin/env bash
 trap 'echo "TRAPPED_SIGINT_ALIVE"' INT
 echo "AGENT_READY"
+buf=""
 while true; do
-  if ! IFS= read -t 0.1 -r line; then
+  line=""
+  if IFS= read -t 0.2 -r line; then
+    buf="${buf}${line}"
+    buf=$(printf '%s' "$buf" | tr -d '\r')
+    if [ "$buf" = "quit" ]; then
+      echo "CLEAN_EXIT_AFTER_INT"
+      exit 0
+    fi
+    buf=""
+  else
     rc=$?
+    buf="${buf}${line}"
+    buf=$(printf '%s' "$buf" | tr -d '\r')
+    if [ "$buf" = "quit" ]; then
+      echo "CLEAN_EXIT_AFTER_INT"
+      exit 0
+    fi
     if [ "$rc" -gt 128 ]; then
       continue
     fi
     break
-  fi
-  line=$(printf '%s' "$line" | tr -d '\r')
-  if [ "$line" = "quit" ]; then
-    echo "CLEAN_EXIT_AFTER_INT"
-    exit 0
   fi
 done
 exit 0
