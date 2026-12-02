@@ -1,0 +1,109 @@
+import '../../helpers/test-home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runLocalLint, runOfflineLintCore } from '../../../src/core/lint/run-local-lint.mjs';
+
+const PDD_BIN = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'bin', 'pdd.mjs');
+
+function makeRepo(t, files, { git = true } = {}) {
+  const scratch = mkdtempSync(join(tmpdir(), 'pdd-facts-lint-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const repo = join(scratch, 'repo');
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(repo, rel)), { recursive: true });
+    writeFileSync(join(repo, rel), typeof text === 'string' ? text : `${JSON.stringify(text, null, 2)}\n`);
+  }
+  mkdirSync(repo, { recursive: true });
+  if (git) {
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+  }
+  return { repo, home: join(scratch, 'home') };
+}
+
+const lintJson = (repo, home) => {
+  const res = spawnSync(process.execPath, [PDD_BIN, 'lint', '--json'], { cwd: repo, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 });
+  return { status: res.status, doc: JSON.parse(res.stdout) };
+};
+const codes = (doc, code) => doc.findings.filter(f => f.code === code);
+const sink = () => { let text = ''; return { write(s) { text += String(s); }, get text() { return text; } }; };
+
+const greetStory = '# Greet\n\nAs a user, I want a greeting.\n\n## Acceptance criteria\n\n1. Greeting Ada returns "Hello, Ada".\n';
+const greetStep = id => ({
+  step_id: id,
+  entry_path: 'prompts/greet.prompt.md',
+  operation: 'greet',
+  input: { name: 'Ada' },
+  checks: [{ criterion_id: 'AC1', target: 'result', path: '', op: 'equals', value: 'Hello, Ada' }],
+});
+const greetTest = (steps = 1) => ({
+  schema_version: 'prompt-runtime.program-scenario.v1',
+  story_path: 'user_stories/greet.md',
+  criteria: [{ id: 'AC1', text: 'Greeting Ada returns "Hello, Ada".' }],
+  initial_world: {},
+  steps: Array.from({ length: steps }, (_, i) => greetStep(`s${i + 1}`)),
+});
+const greetPrompt = '# Greet\n\nReturn "Hello, <name>" for the given name.\n\n## Dependencies\n\nNone.\n';
+
+test('pdd lint reports the runtime refusal that pdd test makes locally, with the runtime code', t => {
+  const { repo, home } = makeRepo(t, { 'user_stories/greet.md': greetStory, 'tests/greet.json': greetTest() });
+  const broken = lintJson(repo, home);
+  assert.equal(broken.status, 1);
+  assert.equal(codes(broken.doc, 'entry-missing').length, 1);
+  assert.equal(codes(broken.doc, 'entry-missing')[0].severity, 'error');
+
+  mkdirSync(join(repo, 'prompts'));
+  writeFileSync(join(repo, 'prompts', 'greet.prompt.md'), greetPrompt);
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  const fixed = lintJson(repo, home);
+  assert.equal(fixed.status, 0);
+  assert.equal(fixed.doc.findings.filter(f => f.category === 'runtime preflight').length, 0);
+});
+
+test('runtime preflight port: one finding per cause, warnings stay warnings, fixtures and config are respected', t => {
+  const { repo } = makeRepo(t, { 'prompts/greet.prompt.md': greetPrompt });
+  const calls = [];
+  const stale = { code: 'interface-stale', section: 'interface', message: 'prompts/greet.prompt.md changed after its interface was approved.' };
+  const port = {
+    findTests: () => ({
+      visible: new Set(['prompts/greet.prompt.md']),
+      tests: [{ path: 'tests/a.json' }, { path: 'tests/b.json' }, { path: 'fixtures/demo/tests/c.json' }],
+    }),
+    preflight: input => {
+      calls.push(input);
+      return {
+        rows: [
+          { test: 'tests/a.json', refusals: [stale], warnings: ['Warning: tests/a.json reads as a Number.'] },
+          { test: 'tests/b.json', refusals: [stale], warnings: [] },
+        ],
+        warnings: ['Warning: oversized Story: user_stories/a.md (tests/a.json) has 16 scenario steps (limit: 15).'],
+      };
+    },
+  };
+
+  const core = runOfflineLintCore({ cwd: repo }, { runtimePreflight: port });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].selected.map(x => x.path), ['tests/a.json', 'tests/b.json']);
+  assert.equal(calls[0].allowMissingInterfaces, true);
+  assert.equal(core.exitCode, 1);
+  assert.equal(core.problems.length, 1);
+  const refused = core.findings.filter(f => f.code === 'interface-stale');
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].path, 'prompts/greet.prompt.md');
+  assert.equal(core.findings.filter(f => f.code === 'runtime-warning' && f.severity === 'warn').length, 2);
+
+  writeFileSync(join(repo, 'pdd.json'), `${JSON.stringify({ lint: { rules: { 'interface-stale': 'warn' } } })}\n`);
+  const relaxed = runOfflineLintCore({ cwd: repo }, { runtimePreflight: port });
+  assert.equal(relaxed.exitCode, 0);
+  assert.equal(relaxed.findings.filter(f => f.code === 'interface-stale' && f.severity === 'warn').length, 1);
+
+  const out = sink(), err = sink();
+  const broken = { findTests: () => { throw new Error('boom'); }, preflight: () => ({ rows: [] }) };
+  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: err, runtimePreflight: broken }), 0);
+  assert.equal(JSON.parse(out.text).notes.length, 1);
+});

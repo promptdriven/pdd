@@ -1,11 +1,12 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
-// Unified 100% offline (<1s) lint core (`runOfflineLintCore`) and CLI handler (`runLocalLint`)
+// Unified offline lint core (`runOfflineLintCore`) and CLI handler (`runLocalLint`)
 // shared by `pdd lint`, `pdd lint --ai`, and `pdd prove` (0 AI, 0 network, 0 repo writes).
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { gitFiles } from '../../shared/git-context.mjs';
-import { resolveLintScope } from './lint-scope.mjs';
+import { formatDiagnosticLine } from './diagnostics.mjs';
+import { FIXTURE_DIR, resolveLintScope } from './lint-scope.mjs';
 import { lintRepoProject } from './project-lint.mjs';
 import { runDiffSpotlight } from './test-inventory.mjs';
 
@@ -24,6 +25,44 @@ function resolveGitRoot(cwd) {
 }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+// Runtime preflight parity: run the injected Runtime client preflight (what `pdd test` refuses locally) and
+// map refusals to errors (runtime codes kept) and warnings to `runtime-warning`, one finding per cause.
+function collectRuntimePreflightFindings({ root, files, scope, port }) {
+  const found = port.findTests({ root, files, excludeFixtureProjects: true });
+  const selected = (found?.tests ?? []).filter(test => !FIXTURE_DIR.test(test.path)
+    && (scope.fullRepo || scope.scenarios.has(test.path) || scope.stories.has(test.storyPath)));
+  if (!selected.length) return [];
+  const checked = port.preflight({ root, found, selected, allowMissingInterfaces: true });
+  const visible = found.visible instanceof Set ? found.visible : new Set(files);
+  const causes = new Map();
+  const add = (code, severity, text, testPath, fix) => {
+    const filePath = text.split(/[\s(),;:]+/).find(word => visible.has(word)) ?? testPath ?? '.';
+    const key = [severity, code, filePath, text].join('\0');
+    if (!causes.has(key)) causes.set(key, { filePath, code, severity, text, fix, tests: new Set() });
+    if (testPath) causes.get(key).tests.add(testPath);
+  };
+  for (const row of checked?.rows ?? []) {
+    for (const r of row.refusals ?? []) add(r.code || 'preflight-refused', 'error', String(r.message ?? ''), row.test, r.hint);
+    for (const w of row.warnings ?? []) add('runtime-warning', 'warn', String(w).replace(/^Warning:\s*/, ''), row.test);
+  }
+  for (const w of checked?.warnings ?? []) add('runtime-warning', 'warn', String(w).replace(/^Warning:\s*/, ''), null);
+  return [...causes.values()].map(c => {
+    const tests = [...c.tests].sort();
+    const stops = c.severity === 'error' && tests.length
+      ? ` pdd test refuses ${tests.length === 1 ? tests[0] : `${tests.length} tests (${tests[0]}, ...)`} before it sends anything.`
+      : '';
+    return {
+      filePath: c.filePath,
+      line: 1,
+      code: c.code,
+      category: 'runtime preflight',
+      defaultSeverity: c.severity,
+      detail: `${c.text}${stops}`,
+      ...(c.severity === 'error' ? { fix: c.fix || 'Fix the cause named above, then rerun pdd lint' } : {}),
+    };
+  });
+}
 
 export function formatOfflineSummary({ ok, counts, errorCount, warningCount }) {
   const status = ok ? 'Lint OK' : 'Lint FAILED';
@@ -214,9 +253,9 @@ export function runOfflineLintCore(
       .filter(f => f.code === 'conflict-marker')
       .map(f => `${f.path}:${f.line}`),
   );
-  const diffProblems = [];
-  const diffWarnings = [];
-  const diffFindings = [];
+  const extraProblems = [];
+  const extraWarnings = [];
+  const extraFindings = [];
   for (const err of diffResult?.errors ?? []) {
     if (err.code === 'diff-conflict-marker' && conflictLocs.has(`${err.path}:${err.line}`)) continue;
     if (disabled.has(err.code) || (err.code === 'diff-conflict-marker' && disabled.has('conflict-marker'))) continue;
@@ -225,7 +264,7 @@ export function runOfflineLintCore(
       ?? 'error';
     if (sev === 'off') continue;
     const formatted = sev === 'warn' ? err.formatted.replace(/^Error:/, 'Warning:') : err.formatted;
-    diffFindings.push({
+    extraFindings.push({
       path: err.path,
       line: err.line,
       code: err.code,
@@ -234,16 +273,37 @@ export function runOfflineLintCore(
       message: formatted,
       formatted,
     });
-    if (sev === 'error') diffProblems.push(formatted);
-    else diffWarnings.push(formatted);
+    if (sev === 'error') extraProblems.push(formatted);
+    else extraWarnings.push(formatted);
   }
 
-  const problems = [...project.errors, ...diffProblems];
-  const warnings = [...new Set([...project.warnings, ...diffWarnings])];
-  const findings = [...project.findings, ...diffFindings];
+  // 5. Runtime preflight parity through the injected port (only plain `pdd lint` supplies it).
+  const preflightNotes = [];
+  if (ports.runtimePreflight) {
+    let raw = [];
+    try {
+      raw = collectRuntimePreflightFindings({ root, files: repoFiles, scope, port: ports.runtimePreflight });
+    } catch (err) {
+      preflightNotes.push(`Note: runtime preflight unavailable: ${err?.message || String(err)}`);
+    }
+    for (const item of raw) {
+      if (disabled.has(item.code)) continue;
+      const sev = severities.get(item.code) ?? item.defaultSeverity;
+      if (sev === 'off') continue;
+      const formatted = formatDiagnosticLine(item, sev);
+      extraFindings.push({ path: item.filePath, line: item.line, code: item.code, category: item.category, severity: sev, message: item.detail, formatted });
+      if (sev === 'error') extraProblems.push(formatted);
+      else extraWarnings.push(formatted);
+    }
+  }
+
+  const problems = [...project.errors, ...extraProblems];
+  const warnings = [...new Set([...project.warnings, ...extraWarnings])];
+  const findings = [...project.findings, ...extraFindings];
   const notes = [
     ...(project.notes ?? []),
     ...(diffResult?.note ? [diffResult.note] : []),
+    ...preflightNotes,
   ];
   const exitCode = problems.length > 0 ? 1 : 0;
   const ok = exitCode === 0;

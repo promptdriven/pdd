@@ -822,6 +822,9 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       // Plain `pdd lint` and its 1-release silent alias `pdd lint --local` both run the unified offline core.
       try {
         const mod = localLint ?? await import('./core/lint/run-local-lint.mjs');
+        // Runtime preflight parity: the local check `pdd test` runs before it sends anything (no network).
+        const seam = await import('./runtime-seam.mjs');
+        const runtimePreflight = { findTests: seam.findTests, preflight: seam.preflight };
         const diffOpt = plan.options['--diff'];
         return await mod.runLocalLint({
           cwd,
@@ -830,7 +833,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           ...(diffOpt !== undefined ? { diff: diffOpt } : {}),
           ...(plan.options['--base'] !== undefined ? { baseRef: plan.options['--base'] } : {}),
           env,
-        }, { stdout, stderr, ...localLintPorts });
+        }, { stdout, stderr, runtimePreflight, ...localLintPorts });
       } catch (error) {
         line(stderr, `Local lint failed.${reason(error)}`);
         return 2;
