@@ -1137,16 +1137,14 @@ fn single_scenario_targeting_retry_unresolved_and_auto_reconcile_3720() {
     fs::create_dir_all(tmp.path().join("user_stories")).unwrap();
     fs::create_dir_all(tmp.path().join("tests")).unwrap();
 
-    fs::write(
-        tmp.path().join("prompts/echo_split.prompt.md"),
-        r#"# Echo Split
+    let raw_split_prompt = r#"# Echo Split
 
 <details><summary>Runtime interface</summary>
 
 ```json
 {
-  "schema_version": "prompt-runtime.interface.v1",
   "status": "approved",
+  "prose_sha256": "__SHA__",
   "entries": [
     {
       "operation": "main",
@@ -1158,8 +1156,11 @@ fn single_scenario_targeting_retry_unresolved_and_auto_reconcile_3720() {
       },
       "result_schema": {
         "type": "object",
-        "properties": { "stdout": { "type": "string" }, "stderr": { "type": "string" }, "exit_code": { "type": "integer" } }
+        "properties": { "stdout": { "type": "string" }, "stderr": { "type": "string" }, "exit_code": { "type": "integer" } },
+        "required": ["stdout", "stderr", "exit_code"],
+        "additionalProperties": false
       },
+      "errors": [],
       "implementation": { "kind": "cli", "command": "printf %s" }
     }
   ],
@@ -1168,11 +1169,16 @@ fn single_scenario_targeting_retry_unresolved_and_auto_reconcile_3720() {
     { "path": "/entries/0/result_schema", "convention": "cli" }
   ],
   "resources": [],
-  "calls": []
+  "calls": [],
+  "limits": { "max_steps": 4, "max_model_calls": 2 }
 }
 ```
 </details>
-"#,
+"#;
+    let split_sha = pdd_core::prompt_meta::prose_sha256(raw_split_prompt);
+    fs::write(
+        tmp.path().join("prompts/echo_split.prompt.md"),
+        raw_split_prompt.replace("__SHA__", &split_sha),
     )
     .unwrap();
     fs::write(

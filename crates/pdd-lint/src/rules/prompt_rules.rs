@@ -533,7 +533,8 @@ where
         }
     }
 
-    // `prompt-dependency-cycle` over `## Dependencies` edges only.
+    // `prompt-dependency-cycle` over `## Dependencies` edges only (matches src/core/lint/prompt-rules.mjs).
+    let target_set: HashSet<&str> = target_prompts.iter().map(String::as_str).collect();
     let mut state: HashMap<String, u8> = HashMap::new();
     let mut stack: Vec<String> = Vec::new();
     let mut reported: HashSet<String> = HashSet::new();
@@ -547,6 +548,7 @@ where
         adj: &mut HashMap<String, Vec<String>>,
         edge_line: &mut HashMap<(String, String), usize>,
         file_set: &HashSet<&str>,
+        target_set: &HashSet<&str>,
         getter: &mut F,
         findings: &mut Vec<RawFinding>,
     ) where
@@ -582,46 +584,55 @@ where
         for v in neighbors {
             let st = state.get(&v).copied().unwrap_or(0);
             if st == 1 {
-                if let Some(idx) = stack.iter().position(|n| n == &v) {
-                    let cyc: Vec<String> = stack[idx..].to_vec();
-                    if let Some((min_idx, _)) = cyc.iter().enumerate().min_by(|a, b| a.1.cmp(b.1)) {
-                        let mut rotated = Vec::with_capacity(cyc.len());
-                        rotated.extend_from_slice(&cyc[min_idx..]);
-                        rotated.extend_from_slice(&cyc[..min_idx]);
-                        let sig = rotated.join(" -> ");
-                        if reported.insert(sig) {
-                            let owner = rotated[0].clone();
-                            let next_in_cycle =
-                                rotated.get(1).cloned().unwrap_or_else(|| owner.clone());
-                            let line = edge_line
-                                .get(&(owner.clone(), next_in_cycle))
-                                .copied()
-                                .unwrap_or(1);
-                            let mut full_chain = rotated.clone();
-                            full_chain.push(owner.clone());
-                            let detail = format_teaching_detail(
-                                &format!("Prompt dependency cycle detected: {}", full_chain.join(" -> ")),
-                                &format!(
-                                    "Break the cycle involving {owner} by extracting shared rules into a lower-layer prompt or injecting a port"
-                                ),
-                                "pdd lint",
-                            );
-                            findings.push(RawFinding::new(
-                                owner,
-                                line,
-                                3,
-                                "prompt-dependency-cycle",
-                                "prompt dependency",
-                                "error",
-                                detail,
-                                None,
-                            ));
+                if let Some(pos) = stack.iter().position(|n| n == &v) {
+                    let mut cycle_path: Vec<String> = stack[pos..].to_vec();
+                    cycle_path.push(v.clone());
+                    if !cycle_path.iter().any(|n| target_set.contains(n.as_str())) {
+                        continue;
+                    }
+                    let mut report_from = u.to_string();
+                    let mut report_to = v.clone();
+                    if !target_set.contains(report_from.as_str()) {
+                        if let Some(idx) = cycle_path
+                            .iter()
+                            .position(|n| target_set.contains(n.as_str()))
+                        {
+                            report_from = cycle_path[idx].clone();
+                            report_to = cycle_path
+                                .get(idx + 1)
+                                .cloned()
+                                .unwrap_or_else(|| v.clone());
                         }
+                    }
+                    let key = format!("{report_from}->{report_to}");
+                    if reported.insert(key) {
+                        let line = edge_line
+                            .get(&(report_from.clone(), report_to.clone()))
+                            .copied()
+                            .unwrap_or(1);
+                        let detail = format!(
+                            "Prompt dependency cycle detected ({}). Break the cycle by extracting a shared contract or inverting the dependency over an injected port.",
+                            cycle_path.join(" -> ")
+                        );
+                        let fix = format!(
+                            "Break the dependency cycle \"{report_from} -> {report_to}\" by extracting a shared contract or injecting a <port>.<op> interface"
+                        );
+                        findings.push(RawFinding::with_fix(
+                            report_from,
+                            line,
+                            4,
+                            "prompt-dependency-cycle",
+                            "prompt dependency",
+                            "warn",
+                            detail,
+                            fix,
+                        ));
                     }
                 }
             } else if st == 0 {
                 dfs(
-                    &v, state, stack, reported, adj, edge_line, file_set, getter, findings,
+                    &v, state, stack, reported, adj, edge_line, file_set, target_set, getter,
+                    findings,
                 );
             }
         }
@@ -639,6 +650,7 @@ where
                 &mut adj,
                 &mut edge_line,
                 &file_set,
+                &target_set,
                 &mut get_prompt_text,
                 &mut findings,
             );

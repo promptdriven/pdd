@@ -702,7 +702,7 @@ pub fn evaluate_machine_headroom(
             free_disk_gb,
             cpu_load,
             cpu_count,
-            pressure_level: Some(0),
+            pressure_level: None,
             active_workers,
         },
         pruned_worktrees: Vec::new(),

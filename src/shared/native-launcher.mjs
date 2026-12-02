@@ -215,7 +215,7 @@ function spawnNative(binaryPath, args, env) {
         ...env,
         PDD_LAUNCHER: env.PDD_LAUNCHER || 'npm-native',
         PDD_PACKAGE_ROOT: env.PDD_PACKAGE_ROOT || resolvePackageRoot(),
-        PDD_PATH_DIAG_DONE: env.PDD_PATH_DIAG_DONE || '1',
+        ...(process.execPath ? { PDD_NODE_EXEC_PATH: env.PDD_NODE_EXEC_PATH || process.execPath } : {}),
       },
     });
 

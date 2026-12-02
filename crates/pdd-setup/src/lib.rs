@@ -6,7 +6,7 @@ pub mod release;
 pub mod skills;
 
 use doctor::has_gh_hosts_config;
-use install::path_diag::{format_host_install_warnings, DiagnoseHostOptions};
+use install::path_diag::{format_host_install_warnings, path_diagnostic, DiagnoseHostOptions};
 use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
@@ -438,8 +438,20 @@ where
             uid_override: None,
             spawn_override: None,
         };
-        for warning in format_host_install_warnings(&diag_opts) {
+        let host_warnings = format_host_install_warnings(&diag_opts);
+        for warning in &host_warnings {
             let _ = writeln!(stderr, "{warning}");
+        }
+        if host_warnings.is_empty() {
+            for message in path_diagnostic(
+                opts.package_root,
+                opts.current_bin,
+                opts.cwd,
+                opts.env,
+                "setup",
+            ) {
+                let _ = writeln!(stderr, "{message}");
+            }
         }
     }
 

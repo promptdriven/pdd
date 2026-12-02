@@ -529,11 +529,14 @@ pub(crate) fn run_read_mode(
         let cur_root = std::fs::canonicalize(real_root).unwrap_or_else(|_| real_root.to_path_buf());
         if rec_root != cur_root {
             write_stderr_safe(&format!(
-                "Batch {batch_id} belongs to another repository ({}).\n",
+                "Batch {batch_id} belongs to a different repository ({}).\n",
                 record.root
             ));
             return 2;
         }
+    }
+    if let Some(code) = verify_batch_owner(record.login.as_deref(), env) {
+        return code;
     }
 
     let has_open = record
@@ -976,4 +979,83 @@ pub(crate) fn collect_captured_simulated_resources(captured: &CapturedSource) ->
         }
     }
     resources.into_iter().collect()
+}
+
+pub(crate) fn verify_batch_owner(
+    saved_login: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Option<i32> {
+    let saved = saved_login?;
+    if saved.is_empty() || saved == "unknown" {
+        return None;
+    }
+    if let Ok(identity) = crate::client::auth::authenticate(env) {
+        if !identity.login().is_empty()
+            && identity.login() != "unknown"
+            && identity.login() != saved
+        {
+            write_stderr_safe(&format!(
+                "These runs belong to {saved}. Run: gh auth switch -u {saved}\n"
+            ));
+            return Some(5);
+        }
+    }
+    None
+}
+
+pub(crate) fn validate_check_mode_mix(opts: &CheckOptions, words: &[String]) -> Option<i32> {
+    let mut modes: Vec<&str> = Vec::new();
+    if opts.read.is_some() {
+        modes.push("--read");
+    }
+    if opts.retry.is_some() {
+        modes.push("--retry");
+    }
+    if opts.reconcile.is_some() {
+        modes.push("--reconcile");
+    }
+    if opts.reconcile_stale {
+        modes.push("--reconcile-stale");
+    }
+    if opts.files {
+        modes.push("--files");
+    }
+    if opts.explain_bindings {
+        modes.push("--explain-bindings");
+    }
+    if opts.lint_only {
+        modes.push("--lint");
+    }
+    if modes.len() > 1 {
+        write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
+        return Some(2);
+    }
+    if let Some(&mode) = modes.first() {
+        let disallowed_other = opts.last_failed
+            || opts.fresh
+            || opts.cache_clear
+            || opts.no_restart_replacement
+            || opts.max_total_calls.is_some()
+            || (opts.affected && mode != "--files")
+            || (opts.journeys.is_some() && mode != "--files")
+            || (opts.max_calls.is_some() && mode != "--lint")
+            || (opts.app_map.is_some() && mode != "--files")
+            || (opts.details && !matches!(mode, "--read" | "--retry"))
+            || ((opts.timeout_secs.is_some() || opts.batch_timeout_secs.is_some())
+                && !matches!(mode, "--read" | "--retry")
+                && !(opts.timeout_secs.is_some()
+                    && opts.batch_timeout_secs.is_none()
+                    && mode == "--lint"))
+            || (matches!(mode, "--retry" | "--reconcile" | "--reconcile-stale")
+                && !words.is_empty())
+            || (mode == "--read" && words.len() > 1);
+        if disallowed_other {
+            write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
+            return Some(2);
+        }
+    } else if opts.fresh && opts.local_only {
+        write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
+        return Some(2);
+    }
+    None
 }

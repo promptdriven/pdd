@@ -211,7 +211,7 @@ fn write_plain_calc_repo(root: &Path) {
     write_file(
         root,
         "user_stories/calc.md",
-        "# Calculator\n\n## Acceptance criteria\n- AC1: Adding 2 and 3 prints 5.\n",
+        "# Calculator\n\n## Acceptance criteria\n1. Adding 2 and 3 prints 5.\n",
     );
     write_file(
         root,
@@ -219,6 +219,7 @@ fn write_plain_calc_repo(root: &Path) {
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/calc.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "s1",
@@ -565,7 +566,7 @@ fn target_code_exact_bigint_9007199254740993_pass_and_planted_bug_catch() {
     write_file(
         repo.path(),
         "user_stories/bigint.md",
-        "# BigInt Adder\n\n## Acceptance criteria\n- AC1: Adds 9007199254740992 and 1 to produce 9007199254740993.\n- AC2: Adds 30-digit integers exactly.\n",
+        "# BigInt Adder\n\n## Acceptance criteria\n1. Adds 9007199254740992 and 1 to produce 9007199254740993.\n2. Adds 30-digit integers exactly.\n",
     );
     write_file(
         repo.path(),
@@ -597,6 +598,7 @@ print(json.dumps({"total": a + b, "left": a, "right": b}))
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/bigint.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "s1",
@@ -675,7 +677,7 @@ fn target_code_http_mcp_and_ports_real() {
     write_file(
         repo.path(),
         "user_stories/api.md",
-        "# Items API\n\n## Acceptance criteria\n- AC1: Returns item by id.\n",
+        "# Items API\n\n## Acceptance criteria\n1. Returns item by id.\n",
     );
     write_file(
         repo.path(),
@@ -705,7 +707,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     write_file(
         repo.path(),
         "user_stories/tool.md",
-        "# Echo Tool\n\n## Acceptance criteria\n- AC1: MCP tool receives 0.1.57 clientInfo.version.\n",
+        "# Echo Tool\n\n## Acceptance criteria\n1. MCP tool receives 0.1.57 clientInfo.version.\n",
     );
     write_file(
         repo.path(),
@@ -756,6 +758,7 @@ for line in sys.stdin:
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/api.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "get_item",
@@ -777,6 +780,7 @@ for line in sys.stdin:
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/tool.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "call_echo",
@@ -830,7 +834,7 @@ fn target_both_exact_bigint_agreement_and_disagreement() {
     write_file(
         repo.path(),
         "user_stories/bigint.md",
-        "# BigInt\n\n## Acceptance criteria\n- AC1: Returns 9007199254740993.\n",
+        "# BigInt\n\n## Acceptance criteria\n1. Returns 9007199254740993.\n",
     );
     write_file(
         repo.path(),
@@ -848,6 +852,7 @@ fn target_both_exact_bigint_agreement_and_disagreement() {
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/bigint.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "s1",
@@ -1080,7 +1085,7 @@ fn blind_build_packet_isolation_and_two_build_comparison() {
     write_file(
         repo.path(),
         "user_stories/echo.md",
-        "# Echo\n\n## Acceptance criteria\n- AC1: Echoes text.\n",
+        "# Echo\n\n## Acceptance criteria\n1. Echoes text.\n",
     );
     write_file(
         repo.path(),
@@ -1088,6 +1093,7 @@ fn blind_build_packet_isolation_and_two_build_comparison() {
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/echo.md",
+  "initial_world": {},
   "steps": [
     {
       "step_id": "s1",

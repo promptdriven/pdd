@@ -515,9 +515,7 @@ fn compiled_code_test_runs_cli_with_zero_ai_calls_and_saves_latest_json() {
     fs::create_dir_all(tmp.path().join("user_stories")).unwrap();
     fs::create_dir_all(tmp.path().join("tests")).unwrap();
 
-    fs::write(
-        tmp.path().join("prompts/echo_cli.prompt.md"),
-        r#"# Echo CLI
+    let raw_prompt = r#"# Echo CLI
 
 Echoes arguments.
 
@@ -525,8 +523,8 @@ Echoes arguments.
 
 ```json
 {
-  "schema_version": "prompt-runtime.interface.v1",
   "status": "approved",
+  "prose_sha256": "__SHA__",
   "entries": [
     {
       "operation": "main",
@@ -545,8 +543,11 @@ Echoes arguments.
           "stdout": { "type": "string" },
           "stderr": { "type": "string" },
           "exit_code": { "type": "integer" }
-        }
+        },
+        "required": ["stdout", "stderr", "exit_code"],
+        "additionalProperties": false
       },
+      "errors": [],
       "implementation": {
         "kind": "cli",
         "command": "printf %s"
@@ -558,11 +559,16 @@ Echoes arguments.
     { "path": "/entries/0/result_schema", "convention": "cli" }
   ],
   "resources": [],
-  "calls": []
+  "calls": [],
+  "limits": { "max_steps": 4, "max_model_calls": 2 }
 }
 ```
 </details>
-"#,
+"#;
+    let sha = pdd_core::prompt_meta::prose_sha256(raw_prompt);
+    fs::write(
+        tmp.path().join("prompts/echo_cli.prompt.md"),
+        raw_prompt.replace("__SHA__", &sha),
     )
     .unwrap();
 

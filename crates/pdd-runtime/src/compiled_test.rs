@@ -305,6 +305,24 @@ fn validate_step_plan(
                 "Scenario world and port simulation are not supported.",
             ));
         }
+        if !plain {
+            let has_res = prompt
+                .interface_obj()
+                .and_then(|i| i.get("resources"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_calls = prompt
+                .interface_obj()
+                .and_then(|i| i.get("calls"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_res || has_calls {
+                return Err(unrun_step(
+                    step_id,
+                    "Entry resources or calls cannot be supplied to code.",
+                ));
+            }
+        }
         if has_world_or_calls_check(step_checks) {
             return Err(unrun_step(
                 step_id,
@@ -542,42 +560,36 @@ impl ActiveSession {
 
 pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> bool {
     let pdd_dir = repo_root.join(".pdd");
+    let gi = pdd_dir.join(".gitignore");
+    let mut check_paths = vec![gi.clone(), pdd_dir.clone()];
+    let mut target = pdd_dir.clone();
+    for part in rel_parts {
+        target = target.join(part);
+        check_paths.push(target.clone());
+    }
+    for path in &check_paths {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                write_stderr_safe("Code test result path is a symbolic link.\n");
+                return false;
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(&pdd_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if !meta.is_dir() {
             write_stderr_safe("Refusing to write local report through unsafe .pdd path.\n");
             return false;
         }
     }
-    if fs::create_dir_all(&pdd_dir).is_err() {
-        write_stderr_safe("Could not create .pdd directory.\n");
-        return false;
-    }
-    let gi = pdd_dir.join(".gitignore");
-    if fs::symlink_metadata(&gi).is_err() {
-        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&gi) {
-            let _ = f.write_all(b"*\n");
-        }
-    }
-    let mut target = pdd_dir;
-    for part in rel_parts {
-        target = target.join(part);
-    }
     if let Some(parent) = target.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                write_stderr_safe("Refusing to write local report into symlink directory.\n");
-                return false;
-            }
-        }
         if fs::create_dir_all(parent).is_err() {
             write_stderr_safe("Could not create local report directory.\n");
             return false;
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            write_stderr_safe("Refusing to overwrite symlink report file.\n");
-            return false;
+    if fs::symlink_metadata(&gi).is_err() {
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&gi) {
+            let _ = f.write_all(b"*\n");
         }
     }
     if let Err(e) = fs::write(&target, body) {
@@ -878,6 +890,89 @@ pub fn execute_code_test_report(
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
+
+        // Native-only check precedes general admission refusal (matches src/compiled-test.mjs).
+        let mut native_reasons: Vec<String> = Vec::new();
+        let mut seen_entries: HashSet<String> = HashSet::new();
+        for step in doc
+            .get("steps")
+            .and_then(ExactValue::as_array)
+            .unwrap_or(&[])
+        {
+            if let Some(ep) = step.get("entry_path").and_then(ExactValue::as_str) {
+                if seen_entries.insert(ep.to_string()) {
+                    if let Ok(pr) =
+                        read_prompt(&real_root, found.visible_set(), ep, found.workspace())
+                    {
+                        if pr.native_only() {
+                            let reason = pr
+                                .interface_obj()
+                                .and_then(|o| o.get("reason"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Native-only prompt.")
+                                .to_string();
+                            native_reasons.push(reason);
+                        }
+                    }
+                }
+            }
+        }
+        if !native_reasons.is_empty() {
+            steps_out.push((
+                Some(test.path().to_string()),
+                unrun_step(
+                    test.path(),
+                    &format!("Native-only interface: {}", native_reasons.join("; ")),
+                ),
+            ));
+            continue;
+        }
+
+        // Admission preflight: reject partial coverage, wrong story_path, stale/invalid Runtime interfaces, or mismatched criteria.
+        let mut preflight_refused = false;
+        if let Some(raw_doc_sp) = doc.get("story_path").and_then(ExactValue::as_str) {
+            if raw_doc_sp != story_path {
+                preflight_refused = true;
+            }
+        }
+        if doc.get("criteria_scope").is_some()
+            || doc
+                .get("check_exemptions")
+                .and_then(ExactValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            preflight_refused = true;
+        }
+        let mut doc_crit_texts: Vec<String> = doc
+            .get("criteria")
+            .and_then(ExactValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.get("text").and_then(ExactValue::as_str).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut story_crit_sorted = story_criteria_list.clone();
+        doc_crit_texts.sort();
+        story_crit_sorted.sort();
+        if story_crit_sorted.is_empty() || doc_crit_texts != story_crit_sorted {
+            preflight_refused = true;
+        }
+        if !preflight_refused {
+            let (refusals, _warns) = pdd_core::discovery::preflight_test_problems_with_options(
+                &found, test, true, false,
+            );
+            if !refusals.is_empty() {
+                preflight_refused = true;
+            }
+        }
+        if preflight_refused {
+            steps_out.push((
+                Some(test.path().to_string()),
+                unrun_step(test.path(), "Scenario is invalid or unavailable."),
+            ));
+            continue;
+        }
 
         // Check criterion coverage (including targeted sibling slice support).
         let is_targeted_slice = explicit_scenario_paths.contains(test.path())

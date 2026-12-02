@@ -584,7 +584,7 @@ pub fn run_blind_build(
             .join(resume_id)
             .join("state.json");
         let Ok(raw) = fs::read_to_string(&state_path) else {
-            write_stderr_safe(&format!("Blind build {resume_id} not found.\n"));
+            write_stderr_safe(&format!("Unknown blind build run: {resume_id}\n"));
             return 2;
         };
         let Ok(st) = serde_json::from_str::<SavedBlindState>(&raw) else {

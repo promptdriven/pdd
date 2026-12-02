@@ -27,7 +27,8 @@ use crate::check::ergonomics::{
 };
 use crate::check::modes::{
     collect_captured_simulated_resources, run_files_preview, run_local_scenario_lint,
-    run_read_mode, run_reconcile_mode, run_reconcile_stale_mode,
+    run_read_mode, run_reconcile_mode, run_reconcile_stale_mode, validate_check_mode_mix,
+    verify_batch_owner,
 };
 use crate::check::outcome::{
     client_advice_for_test, lint_fail_closed, render_remote_lint_outcome_with_cap,
@@ -261,17 +262,8 @@ pub fn run_check_ext(
             }
         };
 
-    if opts.fresh
-        && (opts.read.is_some()
-            || opts.retry.is_some()
-            || opts.reconcile.is_some()
-            || opts.reconcile_stale
-            || opts.files
-            || opts.explain_bindings
-            || opts.local_only)
-    {
-        write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
-        return 2;
+    if let Some(code) = validate_check_mode_mix(opts, words) {
+        return code;
     }
 
     if opts.affected
@@ -477,6 +469,55 @@ pub fn run_check_ext(
                 return 2;
             }
         };
+        if !prev.root.is_empty() {
+            let rec_root = std::fs::canonicalize(Path::new(&prev.root))
+                .unwrap_or_else(|_| Path::new(&prev.root).to_path_buf());
+            if rec_root != real_root {
+                write_stderr_safe(&format!(
+                    "Batch {retry_batch} belongs to a different repository ({}).\n",
+                    prev.root
+                ));
+                return 2;
+            }
+        }
+        if let Some(code) = verify_batch_owner(prev.login.as_deref(), env) {
+            return code;
+        }
+        let all_prev_paths: HashSet<String> = prev.rows.iter().map(|r| r.test.clone()).collect();
+        let prev_tests: Vec<MatchedTest> = found
+            .tests()
+            .iter()
+            .filter(|t| all_prev_paths.contains(t.path()))
+            .cloned()
+            .collect();
+        let mut preflight_errs = Vec::new();
+        for t in &prev_tests {
+            let (refs, _) =
+                pdd_core::discovery::preflight_test_problems_with_options(&found, t, true, false);
+            for r in refs {
+                preflight_errs.push(r.message().to_string());
+            }
+        }
+        if !preflight_errs.is_empty() {
+            if opts.json {
+                let payload = serde_json::json!({
+                    "schema_version": "pdd.check.v1",
+                    "batch": retry_batch,
+                    "exit_code": 4,
+                    "rows": [],
+                    "problems": preflight_errs,
+                });
+                let _ = write_stdout_epipe_safe(&format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                ));
+            } else {
+                for msg in &preflight_errs {
+                    write_stderr_safe(&format!("{msg}\n"));
+                }
+            }
+            return 4;
+        }
         let failed_paths: HashSet<String> = prev
             .rows
             .iter()
@@ -484,9 +525,25 @@ pub fn run_check_ext(
             .map(|r| r.test.clone())
             .collect();
         if failed_paths.is_empty() {
-            let _ = write_stdout_epipe_safe(&format!(
-                "Batch {retry_batch} has no failed or incomplete tests to retry.\n"
-            ));
+            if opts.json {
+                let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
+                let raw = render_json(&prev.rows, Some(retry_batch), first_url, &[]);
+                let with_u = uncited::attach_uncited_to_json(&raw, 0, &state_dir, &real_root);
+                let _ = write_stdout_epipe_safe(&format!("{with_u}\n"));
+            } else {
+                let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
+                let base_text =
+                    render_text(&prev.rows, Some(retry_batch), first_url, opts.details, &[]);
+                let out_text = uncited::append_uncited_to_text(
+                    &base_text,
+                    0,
+                    &state_dir,
+                    retry_batch,
+                    &real_root,
+                    opts.details,
+                );
+                let _ = write_stdout_epipe_safe(&out_text);
+            }
             return 0;
         }
         found

@@ -132,6 +132,23 @@ pub(super) fn clamp_timeout(value: Option<u64>) -> u64 {
         .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub(super) fn path_list(env: &BTreeMap<String, String>, cwd: &Path) -> Vec<PathBuf> {
     let Some(raw) = env.get("PATH").filter(|s| !s.is_empty()) else {
         return Vec::new();
@@ -139,11 +156,11 @@ pub(super) fn path_list(env: &BTreeMap<String, String>, cwd: &Path) -> Vec<PathB
     raw.split(':')
         .map(|entry| {
             if entry.is_empty() {
-                cwd.to_path_buf()
+                normalize_lexical(cwd)
             } else if Path::new(entry).is_absolute() {
-                PathBuf::from(entry)
+                normalize_lexical(Path::new(entry))
             } else {
-                cwd.join(entry)
+                normalize_lexical(&cwd.join(entry))
             }
         })
         .collect()

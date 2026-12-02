@@ -721,9 +721,12 @@ pub fn path_diagnostic(
         else {
             return Vec::new();
         };
-        let bin = current_bin
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.join("bin/pdd.mjs"));
+        let js_bin = root.join("bin/pdd.mjs");
+        let bin = if is_executable_file(&js_bin) {
+            js_bin
+        } else {
+            current_bin.map(Path::to_path_buf).unwrap_or(js_bin)
+        };
         if !is_executable_file(&bin) {
             return Vec::new();
         }
@@ -814,7 +817,19 @@ pub fn path_diagnostic(
     }
 
     let running_str = running.to_string_lossy();
-    let absolute = safe_quote_shell_path(&running_str);
+    let absolute = if running_str.ends_with(".mjs") {
+        if let Some(node_bin) = env.get("PDD_NODE_EXEC_PATH").filter(|s| !s.is_empty()) {
+            format!(
+                "{} {}",
+                safe_quote_shell_path(node_bin),
+                safe_quote_shell_path(&running_str)
+            )
+        } else {
+            safe_quote_shell_path(&running_str)
+        }
+    } else {
+        safe_quote_shell_path(&running_str)
+    };
     let selection = match selected {
         Some(sel) => format!(
             "PATH selects: {} ({selected_version}).",
