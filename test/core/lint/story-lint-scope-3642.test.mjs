@@ -443,7 +443,7 @@ test('3642 Test G: adversarial scope edge cases — rename+replacement, inverted
   const { repo, env } = makeTempGitRepo(t, 'pdd-3642-g-');
 
   // 1. Inverted native-only chain: tests/order.json -> prompts/order.prompt.md -> prompts/mid.prompt.md -> prompts/db.prompt.md (native-only)
-  writeRepoFile(repo, 'prompts/db.prompt.md', '---\nkind: native-only\n---\n\n# DB\n\nHandles storage.\n\n## Dependencies\n\nNone.\n');
+  writeRepoFile(repo, 'prompts/db.prompt.md', '---\nkind: native-only\nreason: Opens the SQLite database file.\n---\n\n# DB\n\nHandles storage.\n\n## Dependencies\n\nNone.\n');
   writeRepoFile(repo, 'prompts/mid.prompt.md', '# Mid\n\nCalls db.\n\n## Dependencies\n\n- [DB](db.prompt.md)\n');
   writeRepoFile(repo, 'prompts/order.prompt.md', '# Order\n\nCalls mid.\n\n## Dependencies\n\n- [Mid](mid.prompt.md)\n');
   writeRepoFile(repo, 'user_stories/order.md', [

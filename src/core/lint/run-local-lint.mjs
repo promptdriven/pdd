@@ -57,7 +57,7 @@ function collectRuntimePreflightFindings({ root, files, scope, port }) {
   const causes = new Map();
   const add = (code, severity, text, testPath, fix) => {
     const filePath = text.split(/[\s(),;:]+/).find(word => visible.has(word)) ?? testPath ?? '.';
-    const key = [severity, code, filePath, text].join('\0');
+    const key = severity === 'error' ? `error\0${code}\0${filePath}` : `warn\0${text}`;
     if (!causes.has(key)) causes.set(key, { filePath, code, severity, text, fix, tests: new Set() });
     if (testPath) causes.get(key).tests.add(testPath);
   };
@@ -292,8 +292,9 @@ export function runOfflineLintCore(
     } catch (err) {
       preflightNotes.push(`Note: runtime preflight unavailable: ${err?.message || String(err)}`);
     }
+    const offlineErrorPaths = new Set(project.findings.filter(f => f.severity === 'error').map(f => f.path));
     for (const item of raw) {
-      if (disabled.has(item.code)) continue;
+      if (disabled.has(item.code) || (item.defaultSeverity === 'error' && offlineErrorPaths.has(item.filePath))) continue;
       const sev = severities.get(item.code) ?? item.defaultSeverity;
       if (sev === 'off') continue;
       const formatted = formatDiagnosticLine(item, sev);

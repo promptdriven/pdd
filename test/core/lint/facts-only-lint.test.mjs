@@ -78,7 +78,7 @@ test('runtime preflight port: one finding per cause, warnings stay warnings, fix
       calls.push(input);
       return {
         rows: [
-          { test: 'tests/a.json', refusals: [stale], warnings: ['Warning: tests/a.json reads as a Number.'] },
+          { test: 'tests/a.json', refusals: [stale, { ...stale, message: 'prompts/greet.prompt.md has a prose_sha256 that is not current.' }], warnings: ['Warning: tests/a.json reads as a Number.'] },
           { test: 'tests/b.json', refusals: [stale], warnings: [] },
         ],
         warnings: ['Warning: oversized Story: user_stories/a.md (tests/a.json) has 16 scenario steps (limit: 15).'],
