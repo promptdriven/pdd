@@ -69,43 +69,64 @@ test('runtime preflight port: one finding per cause, warnings stay warnings, fix
   const { repo } = makeRepo(t, { 'prompts/greet.prompt.md': greetPrompt });
   const calls = [];
   const stale = { code: 'interface-stale', section: 'interface', message: 'prompts/greet.prompt.md changed after its interface was approved.' };
+  const unknown = op => ({ code: 'unknown-target-operation', section: 'calls', message: `prompts/greet.prompt.md Calls: Unknown target operation "${op}".` });
+  const closure = (story, size) => `Warning: large Story closure: user_stories/${story}.md (tests/${story}.json) reaches ${size} KiB of referenced contracts (limit: 48 KiB).`;
   const port = {
     findTests: () => ({
-      visible: new Set(['prompts/greet.prompt.md']),
-      tests: [{ path: 'tests/a.json' }, { path: 'tests/b.json' }, { path: 'fixtures/demo/tests/c.json' }],
+      visible: new Set(['prompts/greet.prompt.md', 'user_stories/a.md', 'user_stories/b.md', 'user_stories/c.md']),
+      tests: ['a', 'b', 'c'].map(name => ({ path: `tests/${name}.json`, storyPath: `user_stories/${name}.md` }))
+        .concat([{ path: 'fixtures/demo/tests/d.json', storyPath: 'fixtures/demo/user_stories/d.md' }]),
     }),
     preflight: input => {
       calls.push(input);
       return {
         rows: [
-          { test: 'tests/a.json', refusals: [stale, { ...stale, message: 'prompts/greet.prompt.md has a prose_sha256 that is not current.' }], warnings: ['Warning: tests/a.json reads as a Number.'] },
+          { test: 'tests/a.json', refusals: [stale, { ...stale, section: 'steps[0]' }], warnings: ['Warning: tests/a.json reads as a Number.'] },
           { test: 'tests/b.json', refusals: [stale], warnings: [] },
+          { test: 'tests/c.json', refusals: [unknown('records.list'), unknown('records.get')], warnings: [] },
         ],
-        warnings: ['Warning: oversized Story: user_stories/a.md (tests/a.json) has 16 scenario steps (limit: 15).'],
+        warnings: [closure('a', '153.1'), closure('b', '153.1'), closure('c', '60.2')],
       };
     },
   };
 
   const core = runOfflineLintCore({ cwd: repo }, { runtimePreflight: port });
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].selected.map(x => x.path), ['tests/a.json', 'tests/b.json']);
+  assert.deepEqual(calls[0].selected.map(x => x.path), ['tests/a.json', 'tests/b.json', 'tests/c.json']);
   assert.equal(calls[0].allowMissingInterfaces, true);
   assert.equal(core.exitCode, 1);
-  assert.equal(core.problems.length, 1);
-  const refused = core.findings.filter(f => f.code === 'interface-stale');
-  assert.equal(refused.length, 1);
-  assert.equal(refused[0].path, 'prompts/greet.prompt.md');
-  assert.equal(core.findings.filter(f => f.code === 'runtime-warning' && f.severity === 'warn').length, 2);
+  assert.equal(core.problems.length, 3);
+  assert.equal(core.findings.filter(f => f.code === 'interface-stale' && f.path === 'prompts/greet.prompt.md').length, 1);
+  assert.equal(core.findings.filter(f => f.code === 'unknown-target-operation').length, 2);
+  assert.equal(core.findings.filter(f => f.code === 'runtime-warning' && f.severity === 'warn').length, 3);
 
   writeFileSync(join(repo, 'pdd.json'), `${JSON.stringify({ lint: { rules: { 'interface-stale': 'warn' } } })}\n`);
   const relaxed = runOfflineLintCore({ cwd: repo }, { runtimePreflight: port });
-  assert.equal(relaxed.exitCode, 0);
+  assert.equal(relaxed.problems.length, 2);
   assert.equal(relaxed.findings.filter(f => f.code === 'interface-stale' && f.severity === 'warn').length, 1);
 
   const out = sink(), err = sink();
   const broken = { findTests: () => { throw new Error('boom'); }, preflight: () => ({ rows: [] }) };
   assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: err, runtimePreflight: broken }), 0);
   assert.equal(JSON.parse(out.text).notes.length, 1);
+});
+
+test('a runtime refusal on a prompt still shows when offline lint also has an error on that prompt', t => {
+  const iface = { kind: 'full', status: 'draft', prose_sha256: '0'.repeat(64), entries: [{ operation: 'greet', input_schema: { type: 'object' }, output_schema: { type: 'string' } }] };
+  const prompt = `# Greet\n\nReturn a greeting.\n\n<details>\n<summary>Runtime interface</summary>\n\n\`\`\`json\n${JSON.stringify(iface)}\n\`\`\`\n\n</details>\n\n## Dependencies\n\n- [Gone](gone.prompt.md)\n`;
+  const { repo, home } = makeRepo(t, { 'prompts/greet.prompt.md': prompt, 'user_stories/greet.md': greetStory, 'tests/greet.json': greetTest() });
+  const { status, doc } = lintJson(repo, home);
+  assert.equal(status, 1);
+  assert.equal(codes(doc, 'broken-dependency-link').length, 1);
+  assert.equal(codes(doc, 'interface-stale').length, 1);
+});
+
+test('pdd lint keeps its offline result and adds a note when the runtime seam cannot load', t => {
+  const { repo, home } = makeRepo(t, { 'prompts/greet.prompt.md': greetPrompt });
+  const hook = "import { registerHooks } from 'node:module'; registerHooks({ resolve(s, c, n) { const r = n(s, c); if (r.url && r.url.endsWith('/runtime-seam.mjs')) throw new Error('SEAM_LOAD_FAILURE'); return r; } });";
+  const res = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, PDD_BIN, 'lint', '--json'], { cwd: repo, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).notes.length, 1);
 });
 
 test('graph rules report one finding per real cause: direct native-only links and cycle groups', t => {
@@ -155,12 +176,13 @@ test('scenario size comes from the runtime warning only; old lint.scenario confi
   assert.equal(doc.notes.length, 1);
 });
 
-test('pdd lint works without .git: it walks the files on disk and skips node_modules', t => {
+test('pdd lint works without .git: it walks the files on disk and skips node_modules and dot-folders', t => {
   const { repo, home } = makeRepo(t, {
     'prompts/greet.prompt.md': greetPrompt,
     'user_stories/greet.md': greetStory,
     'tests/greet.json': greetTest(),
     'node_modules/pkg/prompts/broken.prompt.md': '# Broken\n\n## Dependencies\n\n- [Gone](gone.prompt.md)\n',
+    '.venv/lib/prompts/broken.prompt.md': '# Broken\n\n## Dependencies\n\n- [Gone](gone.prompt.md)\n',
   }, { git: false });
   const { status, doc } = lintJson(repo, home);
   assert.equal(status, 0, JSON.stringify(doc.problems));
@@ -169,11 +191,14 @@ test('pdd lint works without .git: it walks the files on disk and skips node_mod
   assert.equal(doc.notes.length, 1, JSON.stringify(doc.notes));
 });
 
-test('--json lists prompt size as information only (bytes and lines, no finding)', t => {
+test('--json --metrics lists prompt size as information only (bytes and lines, no finding); plain --json has no metrics', t => {
   const big = `# Big\n\n${'Say café.\n'.repeat(600)}\n## Dependencies\n\nNone.\n`;
   const { repo } = makeRepo(t, { 'prompts/big.prompt.md': big, 'prompts/small.prompt.md': greetPrompt });
+  const plain = sink();
+  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: plain, stderr: sink() }), 0);
+  assert.equal('metrics' in JSON.parse(plain.text), false);
   const out = sink();
-  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: sink() }), 0);
+  assert.equal(runLocalLint({ cwd: repo, json: true, metrics: true }, { stdout: out, stderr: sink() }), 0);
   const doc = JSON.parse(out.text);
   assert.deepEqual(doc.metrics.prompts, [
     { path: 'prompts/big.prompt.md', bytes: Buffer.byteLength(big), lines: big.trimEnd().split('\n').length },

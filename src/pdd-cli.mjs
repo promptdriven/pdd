@@ -823,13 +823,19 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       try {
         const mod = localLint ?? await import('./core/lint/run-local-lint.mjs');
         // Runtime preflight parity: the local check `pdd test` runs before it sends anything (no network).
-        const seam = await import('./runtime-seam.mjs');
-        const runtimePreflight = { findTests: seam.findTests, preflight: seam.preflight };
+        let runtimePreflight;
+        try {
+          const seam = await import('./runtime-seam.mjs');
+          runtimePreflight = { findTests: seam.findTests, preflight: seam.preflight };
+        } catch (error) {
+          runtimePreflight = { findTests: () => { throw error; }, preflight: () => ({ rows: [], warnings: [] }) };
+        }
         const diffOpt = plan.options['--diff'];
         return await mod.runLocalLint({
           cwd,
           words: [...plan.operands],
           json: plan.options['--json'] === true,
+          metrics: plan.options['--metrics'] === true,
           ...(diffOpt !== undefined ? { diff: diffOpt } : {}),
           ...(plan.options['--base'] !== undefined ? { baseRef: plan.options['--base'] } : {}),
           env,

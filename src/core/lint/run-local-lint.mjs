@@ -27,9 +27,9 @@ function resolveGitRoot(cwd) {
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-const WALK_SKIP_DIRS = new Set(['.git', 'node_modules', 'build', 'dist', '__pycache__']);
+const WALK_SKIP_DIRS = new Set(['node_modules', 'build', 'dist', '__pycache__']);
 
-// No-Git fallback (#3826): list regular files on disk, skipping build/vendor folders and symlinks.
+// No-Git fallback (#3826): list regular files on disk, skipping dot-folders, build/vendor folders and symlinks.
 function walkFiles(root) {
   const out = [];
   const walk = rel => {
@@ -37,7 +37,7 @@ function walkFiles(root) {
     try { entries = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const path = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) { if (!WALK_SKIP_DIRS.has(entry.name)) walk(path); }
+      if (entry.isDirectory()) { if (!entry.name.startsWith('.') && !WALK_SKIP_DIRS.has(entry.name)) walk(path); }
       else if (entry.isFile()) out.push(path);
     }
   };
@@ -54,10 +54,17 @@ function collectRuntimePreflightFindings({ root, files, scope, port }) {
   if (!selected.length) return [];
   const checked = port.preflight({ root, found, selected, allowMissingInterfaces: true });
   const visible = found.visible instanceof Set ? found.visible : new Set(files);
+  const storyOf = new Map(selected.map(test => [test.path, test.storyPath]));
   const causes = new Map();
-  const add = (code, severity, text, testPath, fix) => {
-    const filePath = text.split(/[\s(),;:]+/).find(word => visible.has(word)) ?? testPath ?? '.';
-    const key = severity === 'error' ? `error\0${code}\0${filePath}` : `warn\0${text}`;
+  const add = (code, severity, text, rowTest, fix) => {
+    // The subject is the test (and its Story); a cause is the message without its subject.
+    const words = text.split(/[\s(),;:]+/);
+    const testPath = rowTest ?? words.find(word => storyOf.has(word)) ?? null;
+    const subjects = [testPath, storyOf.get(testPath)].filter(Boolean);
+    const named = words.find(word => visible.has(word));
+    const filePath = named ?? testPath ?? '.';
+    const cause = subjects.reduce((rest, subject) => rest.split(subject).join('<subject>'), text);
+    const key = [code, named && !subjects.includes(named) ? named : '', cause].join('\0');
     if (!causes.has(key)) causes.set(key, { filePath, code, severity, text, fix, tests: new Set() });
     if (testPath) causes.get(key).tests.add(testPath);
   };
@@ -68,9 +75,9 @@ function collectRuntimePreflightFindings({ root, files, scope, port }) {
   for (const w of checked?.warnings ?? []) add('runtime-warning', 'warn', String(w).replace(/^Warning:\s*/, ''), null);
   return [...causes.values()].map(c => {
     const tests = [...c.tests].sort();
-    const stops = c.severity === 'error' && tests.length
-      ? ` pdd test refuses ${tests.length === 1 ? tests[0] : `${tests.length} tests (${tests[0]}, ...)`} before it sends anything.`
-      : '';
+    const which = tests.length === 1 ? tests[0] : `${tests.length} tests (${tests[0]}, ...)`;
+    const stops = c.severity === 'error' && tests.length ? ` pdd test refuses ${which} before it sends anything.`
+      : (tests.length > 1 ? ` The same warning applies to ${which}.` : '');
     return {
       filePath: c.filePath,
       line: 1,
@@ -78,6 +85,7 @@ function collectRuntimePreflightFindings({ root, files, scope, port }) {
       category: 'runtime preflight',
       defaultSeverity: c.severity,
       detail: `${c.text}${stops}`,
+      ownTest: c.tests.has(c.filePath),
       ...(c.severity === 'error' ? { fix: c.fix || 'Fix the cause named above, then rerun pdd lint' } : {}),
     };
   });
@@ -294,7 +302,7 @@ export function runOfflineLintCore(
     }
     const offlineErrorPaths = new Set(project.findings.filter(f => f.severity === 'error').map(f => f.path));
     for (const item of raw) {
-      if (disabled.has(item.code) || (item.defaultSeverity === 'error' && offlineErrorPaths.has(item.filePath))) continue;
+      if (disabled.has(item.code) || (item.ownTest && item.defaultSeverity === 'error' && offlineErrorPaths.has(item.filePath))) continue;
       const sev = severities.get(item.code) ?? item.defaultSeverity;
       if (sev === 'off') continue;
       const formatted = formatDiagnosticLine(item, sev);
@@ -349,6 +357,7 @@ export function runLocalLint(
     cwd = process.cwd(),
     words = [],
     json = false,
+    metrics = false,
     diff = undefined,
     baseRef = undefined,
     includeSvg = true,
@@ -404,7 +413,7 @@ export function runLocalLint(
     local_only: true,
     summary_line: core.summaryLine,
     counts: core.counts,
-    metrics: { prompts: core.project?.promptMetrics ?? [] },
+    ...(metrics ? { metrics: { prompts: core.project?.promptMetrics ?? [] } } : {}),
     problems: core.problems,
     warnings: core.warnings,
     findings: core.findings,

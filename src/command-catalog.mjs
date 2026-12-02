@@ -256,6 +256,7 @@ const routes = [
       { name: '--ai-emit-verify', kind: 'text', hidden: true },
       { name: '--ai-apply', kind: 'text', hidden: true },
       { name: '--json', kind: 'flag' },
+      { name: '--metrics', kind: 'flag', hidden: true },
       { name: '--local', kind: 'flag', hidden: true },
       { name: '--remote', kind: 'flag', hidden: true },
       { name: '--verbose', kind: 'flag', hidden: true },
