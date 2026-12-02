@@ -154,3 +154,17 @@ test('scenario size comes from the runtime warning only; old lint.scenario confi
   assert.equal(codes(doc, 'runtime-warning').length, 1);
   assert.equal(doc.notes.length, 1);
 });
+
+test('pdd lint works without .git: it walks the files on disk and skips node_modules', t => {
+  const { repo, home } = makeRepo(t, {
+    'prompts/greet.prompt.md': greetPrompt,
+    'user_stories/greet.md': greetStory,
+    'tests/greet.json': greetTest(),
+    'node_modules/pkg/prompts/broken.prompt.md': '# Broken\n\n## Dependencies\n\n- [Gone](gone.prompt.md)\n',
+  }, { git: false });
+  const { status, doc } = lintJson(repo, home);
+  assert.equal(status, 0, JSON.stringify(doc.problems));
+  assert.equal(doc.counts.prompts, 1);
+  assert.equal(doc.counts.tests, 1);
+  assert.equal(doc.notes.length, 1, JSON.stringify(doc.notes));
+});
