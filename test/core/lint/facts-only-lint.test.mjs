@@ -128,3 +128,14 @@ test('graph rules report one finding per real cause: direct native-only links an
   const cycles = core.findings.filter(f => f.code === 'prompt-dependency-cycle');
   assert.deepEqual(cycles.map(f => f.path).sort(), ['prompts/a.prompt.md', 'prompts/d.prompt.md']);
 });
+
+test('SVG prompt comment check skips inline code spans but still flags a real broken comment', t => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text x="1" y="20">OK</text></svg>\n';
+  const promptText = extra => `# Screen\n\n![Screen](screen.ui.svg)\n\nA comment starts with \`<!--\` and ends with \`-->\`; \`\`<!-- x\`\` is code too.\n${extra}\n## Dependencies\n\nNone.\n`;
+  const { repo } = makeRepo(t, { 'prompts/screen.ui.svg': svg, 'prompts/screen.prompt.md': promptText('') });
+  const svgXml = core => core.findings.filter(f => f.code === 'svg-invalid-xml');
+  assert.equal(svgXml(runOfflineLintCore({ cwd: repo })).length, 0);
+
+  writeFileSync(join(repo, 'prompts/screen.prompt.md'), promptText('\n<!-- never closed\n'));
+  assert.equal(svgXml(runOfflineLintCore({ cwd: repo })).length, 1);
+});

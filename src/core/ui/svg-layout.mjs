@@ -37,6 +37,17 @@ function findMalformedMarkdownComment(rawText) {
   while (pos < text.length) {
     const start = text.indexOf('<!--', pos);
     if (start < 0) break;
+    // An inline code span that opens first hides the comment (CommonMark): skip to its closing backtick run.
+    const tick = text.indexOf('`', pos);
+    if (tick >= 0 && tick < start) {
+      let open = tick;
+      while (text[open] === '`') open++;
+      const run = open - tick;
+      const paragraphEnd = text.slice(open).search(/\n[ \t]*\n/);
+      const close = text.slice(open, paragraphEnd < 0 ? undefined : open + paragraphEnd).search(new RegExp(`(?<!\`)\`{${run}}(?!\`)`));
+      pos = close < 0 ? open : open + close + run;
+      continue;
+    }
     const end = text.indexOf('-->', start + 4);
     if (end < 0) return 'unterminated HTML comment';
     const body = text.slice(start + 4, end);
