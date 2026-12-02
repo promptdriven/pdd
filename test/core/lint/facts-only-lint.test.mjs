@@ -107,3 +107,24 @@ test('runtime preflight port: one finding per cause, warnings stay warnings, fix
   assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: err, runtimePreflight: broken }), 0);
   assert.equal(JSON.parse(out.text).notes.length, 1);
 });
+
+test('graph rules report one finding per real cause: direct native-only links and cycle groups', t => {
+  const prompt = (title, deps = []) => `# ${title}\n\nDo ${title}.\n\n## Dependencies\n\n${deps.length ? deps.map(d => `- [${d}](${d}.prompt.md)`).join('\n') : 'None.'}\n`;
+  const native = '---\nkind: native-only\nreason: Opens a SQLite file.\n---\n\n# Store\n\nStore rows.\n\n## Dependencies\n\nNone.\n';
+  const { repo } = makeRepo(t, {
+    'prompts/store.prompt.md': native,
+    'prompts/repo.prompt.md': prompt('repo', ['store']),
+    'prompts/service.prompt.md': prompt('service', ['repo']),
+    'prompts/api.prompt.md': prompt('api', ['service', 'store']),
+    'prompts/a.prompt.md': prompt('a', ['b', 'c']),
+    'prompts/b.prompt.md': prompt('b', ['a', 'c']),
+    'prompts/c.prompt.md': prompt('c', ['a', 'b']),
+    'prompts/d.prompt.md': prompt('d', ['e']),
+    'prompts/e.prompt.md': prompt('e', ['d']),
+  });
+  const core = runOfflineLintCore({ cwd: repo });
+  const inverted = core.findings.filter(f => f.code === 'inverted-native-only-dependency');
+  assert.deepEqual(inverted.map(f => f.path).sort(), ['prompts/api.prompt.md', 'prompts/repo.prompt.md']);
+  const cycles = core.findings.filter(f => f.code === 'prompt-dependency-cycle');
+  assert.deepEqual(cycles.map(f => f.path).sort(), ['prompts/a.prompt.md', 'prompts/d.prompt.md']);
+});
