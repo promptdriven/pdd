@@ -2808,3 +2808,218 @@ test('verify-gate exports frozen UNTRUSTED_SCRIPT_GLOBS and preserves multi-line
   assert.ok(capCheck.summary.split('\n').length <= 12);
   assert.ok(capCheck.summary.includes('line-29:'));
 });
+
+test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-vs-HEAD timing budget) catch slowdowns and enforce base trust', async t => {
+  const root = makeTempDir(t, 'pdd-ap-ext-perf-');
+  const bare = join(root, 'origin.git');
+  const repo = join(root, 'repo');
+  mkdirSync(bare, { recursive: true });
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(join(repo, 'ui'), { recursive: true });
+  mkdirSync(join(repo, 'scripts'), { recursive: true });
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git(bare, ['init', '--bare']);
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['remote', 'add', 'origin', bare]);
+
+  writeFileSync(join(repo, 'pdd.json'), JSON.stringify({
+    verify: {
+      external: [
+        { id: 'cli-e2e', kind: 'cli', run: 'node scripts/cli-e2e.mjs' },
+        { id: 'web-playwright', kind: 'playwright', when: ['ui/**'], run: 'node scripts/web-e2e.mjs', needs: ['browser'] },
+      ],
+      perf: [
+        { id: 'render-budget', when: ['src/**'], run: 'node scripts/bench.mjs', metric: 'json:render_ms', max_regression_pct: 20, min_delta_ms: 10, samples: 3 },
+      ],
+    },
+  }, null, 2) + '\n');
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const renderMs = () => 100;\n');
+  writeFileSync(join(repo, 'ui', 'view.mjs'), 'export const title = "ok";\n');
+  writeFileSync(join(repo, 'scripts', 'cli-e2e.mjs'), 'import { renderMs } from "../src/app.mjs"; if (renderMs() <= 0) process.exit(1); console.log("cli-e2e-ok");\n');
+  writeFileSync(join(repo, 'scripts', 'web-e2e.mjs'), 'console.log("web-e2e-ok");\n');
+  writeFileSync(join(repo, 'scripts', 'bench.mjs'), 'import { renderMs } from "../src/app.mjs"; console.log(JSON.stringify({ render_ms: renderMs() }));\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'seed base with verify.external and verify.perf']);
+  git(repo, ['push', '-u', 'origin', 'main']);
+
+  // 1. Passing PR (+5% render_ms <= +20% budget): external:cli-e2e and perf:render-budget pass, web-playwright skipped (ui/** untouched), disposable base worktree cleaned up
+  git(repo, ['checkout', '-b', 'feat/fast-change']);
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const renderMs = () => 105;\n');
+  git(repo, ['add', 'src/app.mjs']);
+  git(repo, ['commit', '-m', 'minor change within perf budget']);
+  const fastSha = git(repo, ['rev-parse', 'HEAD']).trim();
+  const fastReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: fastSha,
+    config: { base: 'main' },
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(fastReceipt.passed, true, JSON.stringify(fastReceipt.checks));
+  assert.ok(fastReceipt.checks.some(c => c.name === 'external:cli-e2e' && c.passed === true));
+  assert.equal(fastReceipt.checks.some(c => c.name === 'external:web-playwright'), false, 'unmatched ui/** external hook must not run');
+  const fastPerf = fastReceipt.checks.find(c => c.name === 'perf:render-budget');
+  assert.ok(fastPerf && fastPerf.passed === true && fastPerf.summary.includes('base=100 head=105'), JSON.stringify(fastPerf));
+  const wtListAfterFast = git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree '));
+  assert.equal(wtListAfterFast.length, 1, 'disposable base perf worktree must be removed in finally');
+
+  // 2. Regression PR (+65% render_ms > +20% budget, mimicking snake slowdown) fails closed before merge
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const renderMs = () => 165;\n');
+  git(repo, ['add', 'src/app.mjs']);
+  git(repo, ['commit', '-m', 'introduce latency regression']);
+  const slowSha = git(repo, ['rev-parse', 'HEAD']).trim();
+  const slowReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: slowSha,
+    config: { base: 'main' },
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(slowReceipt.passed, false);
+  const slowPerf = slowReceipt.checks.find(c => c.name === 'perf:render-budget');
+  assert.ok(slowPerf && slowPerf.passed === false && slowPerf.summary.includes('REGRESSION') && slowPerf.summary.includes('base=100 head=165'), JSON.stringify(slowPerf));
+  assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+
+  // 3. Base-trust enforcement: PR weakening working-tree pdd.json to 500% cannot bypass origin/main 20% perf budget even if reviewBeforeExecApproved: true
+  writeFileSync(join(repo, 'pdd.json'), JSON.stringify({
+    verify: { perf: [{ id: 'render-budget', when: ['src/**'], run: 'node scripts/bench.mjs', metric: 'json:render_ms', max_regression_pct: 500 }] },
+  }, null, 2) + '\n');
+  git(repo, ['add', 'pdd.json']);
+  git(repo, ['commit', '-m', 'attempt to weaken pdd.json perf budget']);
+  const tamperSha = git(repo, ['rev-parse', 'HEAD']).trim();
+  const tamperReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: tamperSha,
+    config: { base: 'main' },
+    reviewBeforeExecApproved: true,
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(tamperReceipt.passed, false);
+  assert.ok(tamperReceipt.checks.some(c => c.name === 'perf:render-budget' && c.passed === false && c.summary.includes('REGRESSION')));
+
+  // 4. Missing capability (browser) and shell injection in verify.external fail closed without spawning shell
+  git(repo, ['checkout', '-b', 'feat/ui-change', 'origin/main']);
+  writeFileSync(join(repo, 'ui', 'view.mjs'), 'export const title = "updated";\n');
+  git(repo, ['add', 'ui/view.mjs']);
+  git(repo, ['commit', '-m', 'update ui']);
+  const uiSha = git(repo, ['rev-parse', 'HEAD']).trim();
+  const missingCapReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: uiSha,
+    config: { base: 'main' },
+    capabilities: [],
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(missingCapReceipt.passed, false);
+  const capFail = missingCapReceipt.checks.find(c => c.name === 'external:web-playwright');
+  assert.ok(capFail && capFail.passed === false && capFail.summary.includes('missing host capability: browser'), JSON.stringify(capFail));
+
+  let spawnedInjected = false;
+  const injReceipt = await runVerifyGate({
+    worktreePath: '/virtual/wt',
+    baseRef: 'main',
+    expectedHeadSha: SHA_A,
+    pddBinPath: '/abs/pdd.mjs',
+    verifyConfig: { verify: { external: [{ id: 'evil', kind: 'cli', run: 'node a.mjs; rm -rf /' }] } },
+    execFn: async (bin, args) => {
+      if (bin === 'git' && args[0] === 'status') return { exitCode: 0, stdout: '' };
+      if (bin === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD') return { exitCode: 0, stdout: `${SHA_A}\n` };
+      if (bin === 'git' && args[0] === 'rev-parse') return { exitCode: 0, stdout: `${SHA_BASE}\n` };
+      if (bin === 'git' && args[0] === 'diff') return { exitCode: 0, stdout: 'src/app.mjs\n' };
+      if (bin === 'node' && args[0] === 'a.mjs') spawnedInjected = true;
+      return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+    },
+  });
+  assert.equal(injReceipt.passed, false);
+  assert.equal(spawnedInjected, false);
+  assert.ok(injReceipt.checks.some(c => c.name === 'external:evil' && c.passed === false && c.summary.includes('shell metacharacter')));
+
+  // 5. reviewBeforeExecRequired blocks external/perf (zero hooks or base worktree created) when pdd.json/scripts edited without approval
+  git(repo, ['checkout', 'feat/fast-change']);
+  const holdReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: tamperSha,
+    config: { base: 'main' },
+    reviewBeforeExecApproved: false,
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(holdReceipt.passed, false);
+  assert.equal(holdReceipt.reviewBeforeExecRequired, true);
+  assert.equal(holdReceipt.checks.some(c => c.name.startsWith('external:') || c.name.startsWith('perf:')), false);
+  assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+
+  // 6. Invalid/string verifyConfig (no disk read leak) and invalid baseWorktreePath (no fallthrough) fail closed
+  git(repo, ['checkout', '--detach', fastSha]);
+  const strCfgReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: fastSha,
+    config: { base: 'main' },
+    verifyConfig: repo,
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(strCfgReceipt.passed, false);
+  assert.ok(strCfgReceipt.checks.some(c => c.name === 'verify-config' && c.passed === false));
+
+  const badBaseWtReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: fastSha,
+    config: { base: 'main' },
+    baseWorktreePath: '',
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(badBaseWtReceipt.passed, false);
+  assert.ok(badBaseWtReceipt.checks.some(c => c.name === 'perf:render-budget' && c.passed === false && c.summary.includes('invalid baseWorktreePath')));
+
+  // 7. Host env PDD_CAPABILITIES reaches detectHostCapabilities while child GH_TOKEN is stripped inside external/perf
+  git(repo, ['checkout', 'feat/ui-change']);
+  const envCheckReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: uiSha,
+    config: { base: 'main' },
+    env: { ...process.env, PDD_CAPABILITIES: 'browser', GH_TOKEN: 'ghp_super_secret_token_999' },
+    verifyConfig: {
+      verify: {
+        external: [{ id: 'env-probe', kind: 'cli', needs: ['browser'], run: 'node -e "if (process.env.GH_TOKEN) process.exit(9); console.log(\'clean\')"' }],
+      },
+    },
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(envCheckReceipt.passed, true, JSON.stringify(envCheckReceipt.checks));
+  assert.ok(envCheckReceipt.checks.some(c => c.name === 'external:env-probe' && c.passed === true));
+
+  // 8. Failing head perf sample preserves exit code / cleans up disposable base worktree + node_modules symlink safety
+  git(repo, ['checkout', '-b', 'feat/failing-perf', 'origin/main']);
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const renderMs = () => { process.exit(7); };\n');
+  git(repo, ['add', '.gitignore', 'src/app.mjs']);
+  git(repo, ['commit', '-m', 'crash bench on head']);
+  mkdirSync(join(repo, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(join(repo, 'node_modules', 'pkg', 'index.js'), 'export const ok = 1;\n');
+  const failPerfSha = git(repo, ['rev-parse', 'HEAD']).trim();
+  const failSampleReceipt = await runVerifyGate({
+    worktreePath: repo,
+    baseRef: 'main',
+    expectedHeadSha: failPerfSha,
+    config: { base: 'main' },
+    runPddProve: false,
+    runPddTest: false,
+  });
+  assert.equal(failSampleReceipt.passed, false);
+  const crashedPerf = failSampleReceipt.checks.find(c => c.name === 'perf:render-budget');
+  assert.ok(crashedPerf && crashedPerf.passed === false && crashedPerf.exitCode === 7 && crashedPerf.summary.includes('head sample 1'), JSON.stringify(crashedPerf));
+  assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+});
