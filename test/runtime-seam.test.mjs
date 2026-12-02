@@ -2870,18 +2870,25 @@ function compareExactSemver(a, b) {
   return 0;
 }
 
-test('SEAM25: runtime client uses the exact public npm release', () => {
+test('SEAM25: runtime client uses exact or same-major caret public npm release with verified lockfile', () => {
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
   const name = '@promptdriven/runtime-client';
   const pinned = manifest.dependencies[name];
   const locked = lockfile.packages[`node_modules/${name}`];
   assert.equal(typeof pinned, 'string');
-  assert.match(pinned, /^\d+\.\d+\.\d+$/, `expected exact semver pin for ${name}, got ${JSON.stringify(pinned)}`);
-  assert.ok(compareExactSemver(pinned, '1.1.1') >= 0, `expected ${name} >= 1.1.1, got ${pinned}`);
+  assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver for ${name}, got ${JSON.stringify(pinned)}`);
+  const floor = pinned.replace(/^\^/, '');
+  assert.ok(compareExactSemver(floor, '1.1.1') >= 0, `expected ${name} >= 1.1.1, got ${pinned}`);
   assert.equal(lockfile.packages[''].dependencies[name], pinned);
-  assert.equal(locked.version, pinned);
-  assert.equal(locked.resolved, `https://registry.npmjs.org/${name}/-/runtime-client-${pinned}.tgz`);
+  assert.match(locked.version, /^\d+\.\d+\.\d+$/);
+  if (pinned.startsWith('^')) {
+    assert.equal(locked.version.split('.')[0], floor.split('.')[0], `caret lockfile must stay on same major for ${name}`);
+    assert.ok(compareExactSemver(locked.version, floor) >= 0, `locked ${locked.version} must satisfy ${pinned}`);
+  } else {
+    assert.equal(locked.version, floor);
+  }
+  assert.equal(locked.resolved, `https://registry.npmjs.org/${name}/-/runtime-client-${locked.version}.tgz`);
   assert.match(locked.integrity, /^sha512-/);
   assert.doesNotMatch(locked.resolved, /^(?:github:|git\+)/);
 });

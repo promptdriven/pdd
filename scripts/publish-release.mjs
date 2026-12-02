@@ -358,7 +358,21 @@ function compareSemver(leftRaw, rightRaw) {
   return 0;
 }
 
-/** Verify pinned runtime-client dependency in package.json is not behind latest published npm version. */
+function parseRuntimeClientSpec(raw) {
+  const trimmed = String(raw ?? '').trim();
+  const caret = /^\^([1-9]\d*)\.(\d+)\.(\d+)$/.exec(trimmed);
+  if (caret) {
+    const floor = `${caret[1]}.${caret[2]}.${caret[3]}`;
+    return { kind: 'caret', raw: trimmed, floor, major: Number(caret[1]) };
+  }
+  const exact = parseSemver(trimmed);
+  if (exact && !trimmed.startsWith('v')) {
+    return { kind: 'exact', raw: trimmed, floor: trimmed, major: exact.major };
+  }
+  return null;
+}
+
+/** Verify runtime-client dependency in package.json (exact or ^major range) and lockfile are not behind latest npm version. */
 export function checkRuntimeClientParity({
   root = DEFAULT_ROOT,
   packageName = RUNTIME_CLIENT_PACKAGE,
@@ -390,25 +404,64 @@ export function checkRuntimeClientParity({
     }
     throw new Error(`Refusing live publish: ${warning} Pass --allow-stale-runtime-client to override.`);
   }
-  const cmp = compareSemver(pinned, latest);
-  if (cmp === null) {
-    const warning = `${packageName} in package.json uses non-exact version "${pinned}" (latest on ${npmRegistry}: ${latest}).`;
+  const spec = parseRuntimeClientSpec(pinned);
+  if (!spec) {
+    const warning = `${packageName} in package.json uses unsupported version range "${pinned}" (latest on ${npmRegistry}: ${latest}).`;
     if (dryRun || allowStale) {
       log(`  Warning: ${warning}`);
       return { ok: true, skipped: false, stale: true, warning, packageName, pinned, latest };
     }
-    throw new Error(`Refusing live publish: ${warning} Pin an exact version or pass --allow-stale-runtime-client.`);
+    throw new Error(`Refusing live publish: ${warning} Pin an exact version (X.Y.Z) or same-major caret range (^X.Y.Z), or pass --allow-stale-runtime-client.`);
   }
-  if (cmp < 0) {
-    const message = `${packageName} in package.json is pinned to ${pinned}, behind latest published ${latest} on ${npmRegistry}. Update package.json and package-lock.json before releasing (or pass --allow-stale-runtime-client to override).`;
+
+  let lockedVersion = null;
+  const lockPath = join(root, 'package-lock.json');
+  if (existsSync(lockPath)) {
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const rootLockSpec = lock?.packages?.['']?.dependencies?.[packageName];
+    const lockEntry = lock?.packages?.[`node_modules/${packageName}`];
+    if (typeof rootLockSpec === 'string' && rootLockSpec !== pinned) {
+      const warning = `${packageName} in package-lock.json (${rootLockSpec}) does not match package.json (${pinned}). Run npm install --package-lock-only --ignore-scripts.`;
+      if (dryRun || allowStale) {
+        log(`  Warning: ${warning}`);
+        return { ok: true, skipped: false, stale: true, warning, packageName, pinned, specKind: spec.kind, lockedVersion: lockEntry?.version ?? null, latest };
+      }
+      throw new Error(`Refusing live publish: ${warning}`);
+    }
+    if (lockEntry && typeof lockEntry.version === 'string') {
+      lockedVersion = lockEntry.version;
+      const parsedLocked = parseSemver(lockedVersion);
+      const lockSatisfies = Boolean(parsedLocked) && (
+        spec.kind === 'exact'
+          ? lockedVersion === spec.floor
+          : parsedLocked.prerelease.length === 0 && parsedLocked.major === spec.major && compareSemver(lockedVersion, spec.floor) >= 0
+      );
+      if (!lockSatisfies) {
+        const warning = `${packageName} in package-lock.json (${lockedVersion}) does not satisfy package.json spec "${pinned}". Run npm install --package-lock-only --ignore-scripts.`;
+        if (dryRun || allowStale) {
+          log(`  Warning: ${warning}`);
+          return { ok: true, skipped: false, stale: true, warning, packageName, pinned, specKind: spec.kind, lockedVersion, latest };
+        }
+        throw new Error(`Refusing live publish: ${warning}`);
+      }
+    }
+  }
+
+  const effectiveVersion = lockedVersion ?? spec.floor;
+  const cmp = compareSemver(effectiveVersion, latest);
+  if (cmp === null || cmp < 0) {
+    const label = spec.kind === 'caret'
+      ? `spec "${pinned}" (resolved ${effectiveVersion}) is behind`
+      : `is pinned to ${effectiveVersion}, behind`;
+    const message = `${packageName} in package.json ${label} latest published ${latest} on ${npmRegistry}. Update package.json and package-lock.json before releasing (or pass --allow-stale-runtime-client to override).`;
     if (dryRun || allowStale) {
       log(`  Warning: ${message}`);
-      return { ok: true, skipped: false, stale: true, warning: message, packageName, pinned, latest };
+      return { ok: true, skipped: false, stale: true, warning: message, packageName, pinned, specKind: spec.kind, lockedVersion, effectiveVersion, latest };
     }
     throw new Error(`Refusing live publish: ${message}`);
   }
-  log(`  Verified ${packageName} parity: pinned ${pinned} (latest on npm: ${latest}).`);
-  return { ok: true, skipped: false, stale: false, packageName, pinned, latest };
+  log(`  Verified ${packageName} parity: ${spec.kind === 'caret' ? `${pinned} (resolved ${effectiveVersion})` : `pinned ${effectiveVersion}`} (latest on npm: ${latest}).`);
+  return { ok: true, skipped: false, stale: false, packageName, pinned, specKind: spec.kind, lockedVersion, effectiveVersion, latest };
 }
 
 function buildAndSmokeTestNpm({ root, scratchDir, version, packageName, npmRegistry, env, runCommand, log }) {
