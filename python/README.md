@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <strong>Try your prompts before code exists.</strong><br>
-  <code>pdd-cli</code> brings Prompt-Driven Development to Claude Code, Codex, and Antigravity.
+  <strong>Run your prompts before code exists.</strong><br>
+  <code>pdd-cli</code> runs inside Claude Code, Codex, and Antigravity — program and verify behavior in plain English prompts before generating code.
 </p>
 
 <p align="center">
@@ -35,19 +35,19 @@
   <img src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-steps-light.png" alt="Step 1: ask your agent. Step 2: try a working preview before coding. Step 3: ship verified code." width="890">
 </p>
 
-- **You talk, your agent runs PDD:** No new CLI workflow to memorize.
-- **Try before you commit to code:** Click through the preview and adjust your prompts until it feels right.
-- **Ship verified code:** Once your prompts feel right, your agent builds, tests, and opens one PR.
+- **Runs inside your coding agent:** Keep working in Claude Code or Codex — no new harness or CLI workflow to memorize.
+- **Test behavior before writing code:** Click through the live preview and adjust your prompts until it feels right.
+- **Ship verified code:** Once your prompts feel right, your agent builds the code, verifies it against your prompts, and can open a PR when you're ready.
 
 ## Quick start
 
-1. **Paste this into Codex or Claude Code:**
+1. **Paste this into Claude Code or Codex:**
 
    ```text
    Install and set up pdd-cli
    ```
 
-   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code></sub>
+   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Requires Node.js 22.16+.</sub>
 
 2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
 
