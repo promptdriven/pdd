@@ -21,9 +21,8 @@ You are running in a strictly read-only sandbox:
    - Check `recent_commits`, `open_issues_summary`, and neighboring modules for repeat occurrences (`>= 2` times) of the same failure class or brittle design red flags (**English-judgment regex swamps**, **hand-synced lists**, **duplicated code paths / two ways to do one task**, **split ownership**, **shallow wrappers**, **excuse/workaround comments**).
    - Never specify another local band-aid on a repeat or structural defect. Apply the Fix Hierarchy from strongest to weakest:
      1. **Architecture / single source of truth** (make the mistake structurally impossible; derive lists from one owner; delete duplicated or dead paths in scope).
-     2. **Deterministic type / lint / CI check** (error message names the right API or file).
-     3. **General behavioral / property test** covering the bug class and cousin inputs.
-     4. **Docs / prose** (last resort only).
+     2. **General behavioral / property test** covering the bug class, real user path, and cousin inputs (never specify brittle hash or exact-wording prose gates).
+     3. **Docs / prose** (last resort only).
 4. When the behavior is clear from the codebase, return `outcome: "ready"` with `question: null` and a concise four-section `spec_markdown`:
    - `### Root Cause` — exact `file:line` references, verified current behavior, whether this is a repeat/structural pattern (`>= 2` occurrences or design red flag), and the general structural fix approach (comparing narrow patch vs general fix when non-trivial).
    - `### Acceptance Criteria` — 2 to 5 concrete, measurable checks with exact inputs and expected outputs covering the **general bug class plus 2–3 cousin/boundary inputs** (never just the single example string in the issue!) and caller/neighbor preservation. When touching parsers/validators, auth/trust, state machines, locking/scheduling, or explicit domain invariants, include a deterministic property or boundary check.

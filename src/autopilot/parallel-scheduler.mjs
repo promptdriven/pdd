@@ -12,14 +12,11 @@ import { redactJsonLine } from './secret-redaction.mjs';
 const GIB = 1024 ** 3;
 const PROFILE_NAMES = new Set(['laptop', 'vm', 'custom']);
 const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/+-]{0,199}$/;
-const PDD_RES_KEYS = new Set([
-  'profile', 'maxParallel', 'max_parallel', 'minFreeRamGb', 'min_free_ram_gb',
-  'minFreeDiskGb', 'min_free_disk_gb', 'maxCpuLoad', 'max_cpu_load', 'quotaBackoffMs', 'quota_backoff_ms',
-]);
+const PDD_RES_KEYS = new Set(['profile', 'maxParallel', 'max_parallel', 'minFreeRamGb', 'min_free_ram_gb', 'minFreeDiskGb', 'min_free_disk_gb', 'maxCpuLoad', 'max_cpu_load', 'quotaBackoffMs', 'quota_backoff_ms']);
 
 export const RESOURCE_PROFILES = Object.freeze({
-  laptop: Object.freeze({ maxParallel: 2, minFreeRamGb: 4, minFreeDiskGb: 10, maxCpuLoadRatio: 0.75, minCpuLoadFloor: 2, quotaBackoffMs: 60_000 }),
-  vm: Object.freeze({ maxParallel: 4, minFreeRamGb: 4, minFreeDiskGb: 15, maxCpuLoadRatio: 0.9, minCpuLoadFloor: 4, quotaBackoffMs: 60_000 }),
+  laptop: Object.freeze({ maxParallel: 2, minFreeRamGb: 4, minFreeDiskGb: 5, maxCpuLoadRatio: 0.75, minCpuLoadFloor: 2, quotaBackoffMs: 60_000 }),
+  vm: Object.freeze({ maxParallel: 6, minFreeRamGb: 4, minFreeDiskGb: 15, maxCpuLoadRatio: 0.9, minCpuLoadFloor: 4, quotaBackoffMs: 60_000 }),
 });
 
 const own = (o, k) => (o !== null && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined);
@@ -50,10 +47,7 @@ function parseNumOpt(raw, { min, max, integer = false, allowNull = false, name }
 
 function readFlag(flags, ...keys) {
   const f = ownOpts(flags);
-  for (const k of keys) {
-    if (own(f, k) !== undefined) return own(f, k);
-    if (own(f, `--${k}`) !== undefined) return own(f, `--${k}`);
-  }
+  for (const k of keys) { if (own(f, k) !== undefined) return own(f, k); if (own(f, `--${k}`) !== undefined) return own(f, `--${k}`); }
   return undefined;
 }
 
@@ -90,17 +84,8 @@ export function loadPddAutopilotResources({ cwd = process.cwd(), baseRef = 'main
 }
 
 export function extractExplicitCliResources(flags = {}) {
-  const out = {};
-  const p = readFlag(flags, 'profile');
-  if (p !== undefined) out.profile = p;
-  const c = readFlag(flags, 'concurrency', 'maxParallel', 'max-parallel');
-  if (c !== undefined) out.maxParallel = c;
-  const r = readFlag(flags, 'minFreeRamGb', 'min-free-ram-gb');
-  if (r !== undefined) out.minFreeRamGb = r;
-  const d = readFlag(flags, 'minFreeDiskGb', 'min-free-disk-gb');
-  if (d !== undefined) out.minFreeDiskGb = d;
-  const cpu = readFlag(flags, 'maxCpuLoad', 'max-cpu-load');
-  if (cpu !== undefined) out.maxCpuLoad = cpu;
+  const out = {}, p = readFlag(flags, 'profile'), c = readFlag(flags, 'concurrency', 'maxParallel', 'max-parallel'), r = readFlag(flags, 'minFreeRamGb', 'min-free-ram-gb'), d = readFlag(flags, 'minFreeDiskGb', 'min-free-disk-gb'), cpu = readFlag(flags, 'maxCpuLoad', 'max-cpu-load');
+  if (p !== undefined) out.profile = p; if (c !== undefined) out.maxParallel = c; if (r !== undefined) out.minFreeRamGb = r; if (d !== undefined) out.minFreeDiskGb = d; if (cpu !== undefined) out.maxCpuLoad = cpu;
   return out;
 }
 
@@ -171,26 +156,14 @@ export function pruneStaleWorktrees({ repoRoot, worktreeRoot, activePaths = [], 
   try { realRepo = fs.realpathSync(repoRoot); realRoot = fs.realpathSync(worktreeRoot); } catch { return { pruned, errors }; }
   if (realRoot === '/' || realRoot === realRepo || realRepo.startsWith(realRoot + sep)) return { pruned, errors };
   const activeSet = new Set();
-  if (Array.isArray(activePaths)) {
-    for (let i = 0; i < activePaths.length; i += 1) {
-      const p = own(activePaths, i);
-      if (typeof p !== 'string' || !p) continue;
-      activeSet.add(resolve(p));
-      try { activeSet.add(fs.realpathSync(p)); } catch {}
-    }
-  }
+  if (Array.isArray(activePaths)) for (let i = 0; i < activePaths.length; i += 1) { const p = own(activePaths, i); if (typeof p !== 'string' || !p) continue; activeSet.add(resolve(p)); try { activeSet.add(fs.realpathSync(p)); } catch {} }
   const runGit = gitExec ?? ((args, opts) => execFileSync('git', args, { encoding: 'utf8', shell: false, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 2 * 1024 * 1024, env: { ...env, GIT_TERMINAL_PROMPT: '0' }, ...opts }));
   let porcelain = '';
   try { porcelain = String(runGit(['worktree', 'list', '--porcelain'], { cwd: realRepo }) ?? ''); } catch (e) { errors.push(e?.message || 'worktree list failed'); return { pruned, errors }; }
   for (const line of porcelain.split(/\r?\n/)) {
     if (!line.startsWith('worktree ')) continue;
-    const raw = line.slice(9).trim();
-    if (!raw) continue;
-    let st;
-    try { st = fs.lstatSync(raw); } catch { continue; }
-    if (st.isSymbolicLink() || !st.isDirectory()) continue;
-    let canon;
-    try { canon = fs.realpathSync(raw); } catch { continue; }
+    const raw = line.slice(9).trim(); if (!raw) continue;
+    let st, canon; try { st = fs.lstatSync(raw); if (st.isSymbolicLink() || !st.isDirectory()) continue; canon = fs.realpathSync(raw); } catch { continue; }
     if (canon === realRepo || !canon.startsWith(realRoot + sep) || activeSet.has(canon) || activeSet.has(resolve(raw))) continue;
     try { runGit(['worktree', 'remove', '--force', '--', canon], { cwd: realRepo }); pruned.push(canon); } catch (e) { errors.push(e?.message || `remove failed: ${canon}`); }
   }
@@ -239,42 +212,20 @@ export async function evaluateMachineHeadroom(rawOpts = {}) {
   return { canSpawn, effectiveLimit, allowedNew, reasons, live: { freeRamGb, freeDiskGb, cpuLoad, cpuCount, pressureLevel, activeWorkers }, prunedWorktrees, summary };
 }
 
-const HEALTHY_MOCK_RESOURCES = Object.freeze({
-  cpuCount: 8, load: 0.5,
-  memory: Object.freeze({ available: 64 * GIB, total: 64 * GIB }),
-  disk: Object.freeze({ available: 256 * GIB, total: 512 * GIB }),
-  pressure: Object.freeze({ io: 0, memory: 0, level: 0 }),
-  cgroup: Object.freeze({ cpus: null, memoryMax: null, memoryFree: null }),
-});
+const HEALTHY_MOCK_RESOURCES = Object.freeze({ cpuCount: 8, load: 0.5, memory: Object.freeze({ available: 64 * GIB, total: 64 * GIB }), disk: Object.freeze({ available: 256 * GIB, total: 512 * GIB }), pressure: Object.freeze({ io: 0, memory: 0, level: 0 }), cgroup: Object.freeze({ cpus: null, memoryMax: null, memoryFree: null }) });
 
 export function makeHeadroomEvaluator({ cwd = process.cwd(), stateRoot, repoKey, limits, env = process.env, deps = {} } = {}) {
-  const f = own(deps, 'fs') ?? nativeFs, mockedStage = Boolean(own(deps, 'runStage') || own(deps, 'spawnFn'));
-  const readResources = own(deps, 'readResources') ?? (mockedStage ? (async () => HEALTHY_MOCK_RESOURCES) : undefined);
-  const worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
+  const f = own(deps, 'fs') ?? nativeFs, readResources = own(deps, 'readResources') ?? (own(deps, 'runStage') || own(deps, 'spawnFn') ? (async () => HEALTHY_MOCK_RESOURCES) : undefined), worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
   return (state = {}) => {
     const regPaths = repoKey ? readActiveWorkers({ stateRoot, repoKey, env, fs: f, isPidAlive: own(deps, 'isPidAlive') }).map(w => own(w, 'worktreePath')).filter(Boolean) : [];
     const activePaths = [...new Set([...(Array.isArray(own(state, 'activePaths')) ? own(state, 'activePaths') : []), ...regPaths])];
-    return evaluateMachineHeadroom({
-      cwd, worktreeRoot, allowPrune: own(state, 'allowPrune') !== false, limits,
-      activeWorkers: own(state, 'activeWorkers') ?? 0, activePaths,
-      quotaBackoffUntilMs: own(state, 'quotaBackoffUntilMs') ?? 0,
-      now: own(deps, 'now'), readResources, pruneStale: own(deps, 'pruneStale'),
-      gitExec: own(deps, 'gitExec'), env, fs: f,
-    });
+    return evaluateMachineHeadroom({ cwd, worktreeRoot, allowPrune: own(state, 'allowPrune') !== false, limits, activeWorkers: own(state, 'activeWorkers') ?? 0, activePaths, quotaBackoffUntilMs: own(state, 'quotaBackoffUntilMs') ?? 0, now: own(deps, 'now'), readResources, pruneStale: own(deps, 'pruneStale'), gitExec: own(deps, 'gitExec'), env, fs: f });
   };
 }
 
 export async function computeStatusCapacity({ cwd = process.cwd(), stateRoot, repoKey, baseRef, cfg, runner, env = process.env, deps = {} } = {}) {
-  const f = own(deps, 'fs') ?? nativeFs;
-  const limits = resolveLimitsForRepo({ cwd, baseRef, cfg, runner, env, deps });
-  const workers = readActiveWorkers({ stateRoot, repoKey, env, fs: f, isPidAlive: own(deps, 'isPidAlive') });
-  const worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
-  const hr = await evaluateMachineHeadroom({
-    cwd, worktreeRoot, allowPrune: false, limits, activeWorkers: workers.length,
-    activePaths: workers.map(w => own(w, 'worktreePath')).filter(Boolean),
-    now: own(deps, 'now'), readResources: own(deps, 'readResources'),
-    gitExec: own(deps, 'gitExec'), env, fs: f,
-  });
+  const f = own(deps, 'fs') ?? nativeFs, limits = resolveLimitsForRepo({ cwd, baseRef, cfg, runner, env, deps }), workers = readActiveWorkers({ stateRoot, repoKey, env, fs: f, isPidAlive: own(deps, 'isPidAlive') }), worktreeRoot = own(deps, 'worktreeRoot') ?? defaultWorktreeRoot(cwd, env, f);
+  const hr = await evaluateMachineHeadroom({ cwd, worktreeRoot, allowPrune: false, limits, activeWorkers: workers.length, activePaths: workers.map(w => own(w, 'worktreePath')).filter(Boolean), now: own(deps, 'now'), readResources: own(deps, 'readResources'), gitExec: own(deps, 'gitExec'), env, fs: f });
   return { limits, activeWorkers: workers, ...hr };
 }
 
@@ -305,10 +256,7 @@ export function readActiveWorkers({ stateRoot, repoKey, env, fs = nativeFs, isPi
   let data = null;
   try { data = JSON.parse(raw); } catch { return []; }
   const list = isPlainObj(data) && Array.isArray(own(data, 'workers')) ? own(data, 'workers') : [], live = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const w = own(list, i);
-    if (isPlainObj(w) && posInt(own(w, 'issue')) && posInt(own(w, 'pid')) && isPidAlive(own(w, 'pid'))) live.push(w);
-  }
+  for (let i = 0; i < list.length; i += 1) { const w = own(list, i); if (isPlainObj(w) && posInt(own(w, 'issue')) && posInt(own(w, 'pid')) && isPidAlive(own(w, 'pid'))) live.push(w); }
   return live;
 }
 
@@ -326,12 +274,7 @@ export function registerActiveWorker({ stateRoot, repoKey, worker, env, fs = nat
   if (!posInt(issue)) fail('worker.issue must be a positive safe integer', 'invalid_worker');
   if (!posInt(pid)) fail('worker.pid must be a positive safe integer', 'invalid_worker');
   const rawTouched = own(worker, 'touchedFiles'), touchedFiles = [];
-  if (Array.isArray(rawTouched)) {
-    for (let i = 0; i < rawTouched.length; i += 1) {
-      const f = own(rawTouched, i);
-      if (typeof f === 'string' && f.trim() && !hasCtrl(f)) touchedFiles.push(f.trim());
-    }
-  }
+  if (Array.isArray(rawTouched)) for (let i = 0; i < rawTouched.length; i += 1) { const f = own(rawTouched, i); if (typeof f === 'string' && f.trim() && !hasCtrl(f)) touchedFiles.push(f.trim()); }
   const live = readActiveWorkers({ stateRoot, repoKey, env, fs, isPidAlive }).filter(w => own(w, 'issue') !== issue);
   const entry = { issue, pid, startedAt: typeof own(worker, 'startedAt') === 'string' ? own(worker, 'startedAt') : new Date().toISOString(), worktreePath: typeof own(worker, 'worktreePath') === 'string' ? own(worker, 'worktreePath') : null, touchedFiles };
   return saveActiveWorkers({ stateRoot, repoKey, workers: [...live, entry], env, fs });
@@ -344,15 +287,7 @@ export function unregisterActiveWorker({ stateRoot, repoKey, issue, pid, env, fs
 
 export function extractTouchedFiles(classification, beef = null) {
   const out = [];
-  for (const src of [classification, beef]) {
-    const raw = isPlainObj(src) ? own(src, 'touched_files') : null;
-    if (Array.isArray(raw)) {
-      for (let i = 0; i < raw.length; i += 1) {
-        const s = own(raw, i);
-        if (typeof s === 'string' && s.trim() && !hasCtrl(s)) out.push(s.trim());
-      }
-    }
-  }
+  for (const src of [classification, beef]) { const raw = isPlainObj(src) ? own(src, 'touched_files') : null; if (Array.isArray(raw)) for (let i = 0; i < raw.length; i += 1) { const s = own(raw, i); if (typeof s === 'string' && s.trim() && !hasCtrl(s)) out.push(s.trim()); } }
   return [...new Set(out)];
 }
 
@@ -368,11 +303,7 @@ function normalizePathAndStem(raw) {
 
 function densePaths(arr) {
   const out = [];
-  if (!Array.isArray(arr)) return out;
-  for (let i = 0; i < arr.length; i += 1) {
-    const e = normalizePathAndStem(own(arr, i));
-    if (e) out.push(e);
-  }
+  if (Array.isArray(arr)) for (let i = 0; i < arr.length; i += 1) { const e = normalizePathAndStem(own(arr, i)); if (e) out.push(e); }
   return out;
 }
 
@@ -413,29 +344,12 @@ export async function runParallelPool({ items = [], limits, evaluateHeadroom, de
       const activePaths = activeList.map(m => m.worktreePath).filter(Boolean);
       const hr = await evaluateHeadroom({ activeWorkers: active.size, activePaths, quotaBackoffUntilMs, limits });
       finalHeadroom = hr;
-      if (!hr.canSpawn) {
-        if (active.size === 0) {
-          for (const rem of queue.splice(0)) { throttled.push({ item: rem, reasons: hr.reasons }); onThrottle?.(rem, hr); }
-        }
-        break;
-      }
+      if (!hr.canSpawn) { if (active.size === 0) for (const rem of queue.splice(0)) { throttled.push({ item: rem, reasons: hr.reasons }); onThrottle?.(rem, hr); } break; }
       const nextIdx = queue.findIndex(it => !hasFileConflict(own(it, 'touchedFiles') ?? [], scopeList).conflict);
       if (nextIdx < 0) {
-        if (deferConflicts) {
-          for (const rem of queue.splice(0)) {
-            const c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList);
-            deferred.push({ item: rem, conflict: c }); onConflictSkip?.(rem, c);
-          }
-        } else if (active.size === 0) {
-          const rem = queue.shift(), c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList);
-          deferred.push({ item: rem, conflict: c }); onConflictSkip?.(rem, c);
-        } else {
-          for (const rem of queue) {
-            if (notified.has(rem)) continue;
-            const c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList);
-            if (c.conflict) { notified.add(rem); onConflictSkip?.(rem, c); }
-          }
-        }
+        if (deferConflicts) for (const rem of queue.splice(0)) { const c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList); deferred.push({ item: rem, conflict: c }); onConflictSkip?.(rem, c); }
+        else if (active.size === 0) { const rem = queue.shift(), c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList); deferred.push({ item: rem, conflict: c }); onConflictSkip?.(rem, c); }
+        else for (const rem of queue) { if (notified.has(rem)) continue; const c = hasFileConflict(own(rem, 'touchedFiles') ?? [], scopeList); if (c.conflict) { notified.add(rem); onConflictSkip?.(rem, c); } }
         break;
       }
       const [item] = queue.splice(nextIdx, 1), key = Symbol('job');
@@ -443,10 +357,7 @@ export async function runParallelPool({ items = [], limits, evaluateHeadroom, de
       const setWorktreePath = p => { if (typeof p === 'string' && p) meta.worktreePath = p; };
       let started;
       try { started = Promise.resolve(workerFn(item, { headroom: hr, setWorktreePath })); } catch (err) { started = Promise.reject(err); }
-      const p = started.then(
-        res => ({ key, item, meta, res, err: null }),
-        err => ({ key, item, meta, res: null, err }),
-      );
+      const p = started.then(res => ({ key, item, meta, res, err: null }), err => ({ key, item, meta, res: null, err }));
       active.set(key, { promise: p, meta });
     }
     if (active.size === 0) break;
@@ -462,7 +373,7 @@ export async function runParallelPool({ items = [], limits, evaluateHeadroom, de
   return { results, deferred, throttled, quotaBackoffs, finalHeadroom };
 }
 
-export async function executeParallelTick({ eligible = [], classifyEntry, processCandidate, limits, evalHr, repoFullName, effectiveMode, log, now = Date.now } = {}) {
+export async function executeParallelTick({ eligible = [], classifyEntry, processCandidate, limits, evalHr, repoFullName, effectiveMode, log, now = Date.now, triaged: triagedOut = null } = {}) {
   const resolveNow = () => (typeof now === 'function' ? now() : now);
   if (!Array.isArray(eligible) || eligible.length === 0) {
     return { exitCode: 0, message: `Idle: no eligible unblocked issue for ${repoFullName}.`, json: { ok: true, subcommand: 'tick', status: 'idle', mode: effectiveMode } };
@@ -477,12 +388,27 @@ export async function executeParallelTick({ eligible = [], classifyEntry, proces
     if (clsRes?.ok && (cls === 'ready' || cls === 'needs-beef')) readyItems.push(entry);
     else { otherItems.push(entry); if (!clsRes?.ok && clsRes?.failure?.bucket === 'outage') { preflightOutage = true; break; } }
   }
-  if (readyItems.length === 0) return { delegate: await processCandidate(otherItems[0]) };
   const otherOutcomes = [];
+  let lastOtherReply = null;
   for (const entry of otherItems) {
     const r = await processCandidate(entry);
+    lastOtherReply = r;
+    if (entry._triageItem) triagedOut?.push(entry._triageItem);
     if (r?.json) otherOutcomes.push(r.json);
+    else if (r) otherOutcomes.push({ ok: r.exitCode === 0, issue: own(entry, 'issue') });
   }
+  if (readyItems.length === 0) {
+    if (otherItems.length === 1 && lastOtherReply) return { delegate: lastOtherReply };
+    const allFailed = otherOutcomes.length > 0 && otherOutcomes.every(o => o.ok === false);
+    const triaged = otherOutcomes.map(o => ({ issue: own(o, 'issue') ?? null, status: own(o, 'status') ?? (o.ok === false ? 'failed' : 'triaged'), ...(own(o, 'reason') ? { reason: own(o, 'reason') } : own(o, 'summary') ? { summary: own(o, 'summary') } : {}) }));
+    log?.({ event: 'tick-parallel', mode: effectiveMode, limits, completed: otherOutcomes.length, deferred: 0, throttled: 0, quotaBackoffs: preflightOutage ? 1 : 0 });
+    return {
+      exitCode: allFailed ? 1 : 0, noReady: true,
+      message: `Triaged ${otherOutcomes.length} issue(s); no ready issue found.`,
+      json: { ok: !allFailed, subcommand: 'tick', parallel: true, status: 'triaged-batch', mode: effectiveMode, limits, results: otherOutcomes, triaged, deferred: [], throttled: [], quotaBackoffs: preflightOutage ? 1 : 0 },
+    };
+  }
+  if (readyItems.length === 1 && !preflightOutage) return { delegate: await processCandidate(readyItems[0]) };
   const initialQuotaBackoffUntilMs = preflightOutage && limits?.quotaBackoffMs > 0 ? resolveNow() + limits.quotaBackoffMs : 0;
   const pool = await runParallelPool({
     items: readyItems, limits, evaluateHeadroom: evalHr, deferConflicts: true,
@@ -494,9 +420,69 @@ export async function executeParallelTick({ eligible = [], classifyEntry, proces
   const throttled = pool.throttled.map(t => ({ issue: own(t.item, 'issue'), reasons: t.reasons }));
   log?.({ event: 'tick-parallel', mode: effectiveMode, limits, completed: outcomes.length, deferred: deferred.length, throttled: throttled.length, quotaBackoffs: pool.quotaBackoffs });
   const allFailed = outcomes.length > 0 && outcomes.every(o => o.ok === false);
-  return {
-    exitCode: allFailed ? 1 : 0,
-    message: `Parallel tick (${repoFullName}): processed ${outcomes.length} issue(s), deferred ${deferred.length}, throttled ${throttled.length}.`,
-    json: { ok: !allFailed, subcommand: 'tick', parallel: true, mode: effectiveMode, limits, capacity: pool.finalHeadroom, results: outcomes, deferred, throttled, quotaBackoffs: pool.quotaBackoffs },
-  };
+  return { exitCode: allFailed ? 1 : 0, message: `Parallel tick (${repoFullName}): processed ${outcomes.length} issue(s), deferred ${deferred.length}, throttled ${throttled.length}.`, json: { ok: !allFailed, subcommand: 'tick', parallel: true, mode: effectiveMode, limits, capacity: pool.finalHeadroom, results: outcomes, deferred, throttled, quotaBackoffs: pool.quotaBackoffs } };
+}
+
+const ownItems = a => { const out = []; for (let i = 0; i < a.length; i += 1) out.push(own(a, i)); return out; };
+export function extractOpenPrIssues(pulls, gql, repoFull) {
+  const s = new Set(), lo = String(repoFull ?? '').toLowerCase(), add = n => { if (posInt(n)) s.add(n); };
+  const scanRefs = arr => { if (!Array.isArray(arr)) return; for (const x of ownItems(arr)) { if (isPlainObj(x)) { const rObj = own(x, 'repository'); if (rObj !== undefined && String(own(rObj, 'nameWithOwner') ?? '').toLowerCase() !== lo) continue; add(own(x, 'number')); } else add(x); } };
+  for (const p of Array.isArray(pulls) ? ownItems(pulls) : []) {
+    if (!isPlainObj(p) || String(own(p, 'state') ?? 'open').toLowerCase() !== 'open' || own(p, 'merged') === true || own(p, 'merged_at') != null) continue;
+    const title = String(own(p, 'title') ?? ''), text = `${title}\n${String(own(p, 'body') ?? '')}`, ref = String(own(own(p, 'head'), 'ref') ?? '');
+    for (const m of text.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:#([1-9]\d*)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9]\d*)|https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9]\d*))\b/gi)) {
+      if (m[1]) add(Number(m[1])); else if (m[2] && m[3] && m[2].toLowerCase() === lo) add(Number(m[3])); else if (m[4] && m[5] && m[4].toLowerCase() === lo) add(Number(m[5]));
+    }
+    const tm = /^(?:Fix|Feat|Docs|Chore)\s+#([1-9]\d*)\b/i.exec(title.trim()); if (tm) add(Number(tm[1]));
+    const bm = /(?:^|[/-])issue-([1-9]\d*)(?:$|[/-])/i.exec(ref); if (bm) add(Number(bm[1]));
+    scanRefs(own(own(p, 'closingIssuesReferences'), 'nodes') ?? own(p, 'closing_issues'));
+  }
+  const gNodes = own(own(own(own(gql, 'data'), 'repository'), 'pullRequests'), 'nodes');
+  if (Array.isArray(gNodes)) for (const n of ownItems(gNodes)) if (isPlainObj(n)) scanRefs(own(own(n, 'closingIssuesReferences'), 'nodes'));
+  return s;
+}
+export function selectTickCandidates({ openIssues = [], openPulls = null, gqlPulls = null, repoFullName = '', cfg = {}, ledgerRows = [], hasLbl } = {}) {
+  const latestCluster = [...ledgerRows].reverse().find(e => own(e, 'event') === 'cluster' && Array.isArray(own(e, 'bundles')));
+  const plannerRank = new Map(), quietSkips = new Map(), cfgLbl = String(cfg.label ?? '').toLowerCase(), exclSet = new Set((cfg.exclude_labels ?? []).map(s => s.toLowerCase()));
+  if (latestCluster) {
+    for (const x of Array.isArray(own(latestCluster, 'independent')) ? ownItems(own(latestCluster, 'independent')) : []) { const n = isPlainObj(x) ? own(x, 'issue') : x; if (posInt(n) && !plannerRank.has(n)) plannerRank.set(n, plannerRank.size); }
+    for (const b of Array.isArray(own(latestCluster, 'bundles')) ? ownItems(own(latestCluster, 'bundles')) : []) { const p = isPlainObj(b) ? own(b, 'parent') : null; if (posInt(p) && !plannerRank.has(p)) plannerRank.set(p, plannerRank.size); }
+  }
+  for (const e of ledgerRows) { const n = own(e, 'event') === 'tick' ? own(e, 'issue') : null; if (!posInt(n)) continue; if (own(e, 'status') === 'out-of-scope') quietSkips.set(n, { updatedAt: String(own(e, 'issueUpdatedAt') ?? ''), hadLabel: own(e, 'hadLabel') === true }); else quietSkips.delete(n); }
+  const openPrSet = extractOpenPrIssues(openPulls, gqlPulls, repoFullName);
+  const candidates = openIssues.filter(it => {
+    const n = own(it, 'number'), sk = quietSkips.get(n), hasCfg = hasLbl(it, cfgLbl);
+    if (hasLbl(it, 'pdd:working') || openPrSet.has(n) || (cfg.require_label && !hasCfg)) return false;
+    if (exclSet.size && Array.isArray(own(it, 'labels')) && ownItems(own(it, 'labels')).some(l => exclSet.has(String(typeof l === 'string' ? l : own(l, 'name') ?? '').toLowerCase()))) return false;
+    return !(sk && String(own(it, 'updated_at') ?? '') === sk.updatedAt && !(hasCfg && !sk.hadLabel));
+  }).sort((a, b) => (Number(hasLbl(b, cfgLbl)) - Number(hasLbl(a, cfgLbl))) || ((plannerRank.get(own(a, 'number')) ?? plannerRank.size) - (plannerRank.get(own(b, 'number')) ?? plannerRank.size)));
+  return { candidates, latestCluster };
+}
+
+export async function executeTickBatch({ candidates = [], reqIssue = null, dryRun = false, maxTriage = 10, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr, evalHr, repoFullName, effectiveMode, log, makeReply, asJson, now = Date.now, triaged = [] } = {}) {
+  if (reqIssue === null && !dryRun && limits.maxParallel > 1) {
+    const wantMax = maxTriage, eligible = [];
+    for (const cand of candidates) { const r = await nextEligible(cand); if (r.entry) eligible.push(r.entry); if (eligible.length >= wantMax) break; }
+    if (eligible.length >= 2) {
+      const pt = await executeParallelTick({ eligible, classifyEntry, processCandidate, limits, evalHr, repoFullName, effectiveMode, log, now, triaged });
+      if (pt.noReady || (pt.delegate && eligible[0]?._triageItem)) { const prReply = await shepherdOpenPr(); if (prReply) return prReply; }
+      return pt.delegate ?? makeReply(pt.exitCode, pt.message, pt.json, asJson);
+    }
+    if (eligible.length === 1) { const r = await processCandidate(eligible[0]); if (eligible[0]._triageItem) triaged.push(eligible[0]._triageItem); else if (!eligible[0]._claimSkipped) return r; }
+  } else {
+    let triagedCount = 0;
+    for (const cand of candidates) {
+      if (triagedCount >= maxTriage) break;
+      const r = await nextEligible(cand); if (!r.entry) { if (r.skip) return r.skip; continue; }
+      triagedCount += 1; const res = await processCandidate(r.entry);
+      if (r.entry._claimSkipped) { if (reqIssue !== null) return res; continue; }
+      if (r.entry._triageItem) { if (reqIssue !== null) return res; triaged.push(r.entry._triageItem); continue; }
+      return res;
+    }
+  }
+  const prReply = reqIssue === null ? await shepherdOpenPr() : null;
+  if (prReply) return prReply;
+  if (triaged.length > 0) return makeReply(0, `Triaged ${triaged.length} issue(s); no ready issue found.`, { ok: true, subcommand: 'tick', ...(dryRun ? { dryRun: true } : {}), mode: effectiveMode, status: 'triaged-batch', triaged }, asJson);
+  if (!dryRun) log({ event: 'tick', status: 'idle', mode: effectiveMode });
+  return makeReply(0, `Idle: no eligible unblocked issue for ${repoFullName}.`, { ok: true, subcommand: 'tick', status: 'idle', mode: effectiveMode }, asJson);
 }

@@ -3,7 +3,10 @@ mode: observe
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot
+require_label: false
+exclude_labels: []
 max_concurrent: 2
+max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
 max_cost_usd: 15
@@ -70,10 +73,10 @@ This file controls how Autopilot runs on this repository. Edit the YAML settings
 | State | Playbook | Purpose |
 |---|---|---|
 | Backlog batch | `BACKLOG-PLANNER.md` | Cluster open issues, spot repeat-pattern classes & file overlap, set `blocked-by` and `bundle-with` |
-| New issue | `ISSUE-CLASSIFIER.md` | Fast read-only triage (`class`: `ready`, `needs-beef`, `needs-person`, `duplicate`, `already-fixed`, `cross-repo`; `mode`: `bug`, `feature`, `small-change`) |
+| New issue | `ISSUE-CLASSIFIER.md` | Fast read-only triage (`class`: `ready`, `needs-beef`, `needs-person`, `out-of-scope`, `duplicate`, `already-fixed`, `cross-repo`; `mode`: `bug`, `feature`, `small-change`) |
 | Thin issue | `ISSUE-BEEFER.md` | Read-only codebase & git-history inspection to write general root-cause specs and acceptance criteria |
 | Ready issue | `SOLVE.md` | Rule-of-Two general fix (2 candidates, Fix Hierarchy), update owning prompt/Story when repo uses PDD, add cousin regression tests |
-| Built PR | Kernel `verify-gate` | Deterministic lint, repo tests, and `pdd prove` (when configured) outside the builder |
+| Built PR | Kernel `verify-gate` | External verification gate: repo tests, structural checks, and `pdd prove` (when configured) outside the builder |
 | Verified PR | `BREAK-IT.md` | Clean-context adversarial break-test + Generalization Probe on the exact committed `HEAD` SHA |
 | Tested PR | `REVIEW.md` | Blind cross-family read-only review rejecting band-aids, workaround comments, test weakening, and contract drift |
 | Open PR | `LAND.md` | Rebase conflicts, reply to trusted review threads, fix real CI failures |

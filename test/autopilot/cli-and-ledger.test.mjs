@@ -3051,11 +3051,11 @@ test('PR C: status capacity headroom, start resource persistence, parallel multi
   const stLap = await runAutopilotCommand({ subcommand: 'start', flags: { mode: 'observe', provider: 'agy', profile: 'laptop', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
   assert.equal(stLap.exitCode, 0);
   assert.equal(stLap.json.resources.maxParallel, 2);
-  assert.equal(stLap.json.resources.minFreeDiskGb, 10);
+  assert.equal(stLap.json.resources.minFreeDiskGb, 5);
   const stVm = await runAutopilotCommand({ subcommand: 'start', flags: { mode: 'observe', provider: 'agy', profile: 'vm', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
   assert.equal(stVm.exitCode, 0);
   assert.equal(stVm.json.resources.profile, 'vm');
-  assert.equal(stVm.json.resources.maxParallel, 4);
+  assert.equal(stVm.json.resources.maxParallel, 6);
   assert.equal(stVm.json.resources.minFreeDiskGb, 15);
 
   // 6. Low-RAM throttle also protects open-PR shepherding (0 LAND worktrees/LLM calls when eligible issues === 0)
@@ -3125,4 +3125,318 @@ test('PR C: status capacity headroom, start resource persistence, parallel multi
   assert.equal(seenBundledInClassify.length, 1, 'parallel preflight ISSUE-CLASSIFIER must receive hydrated bundled_child_issues');
   assert.equal(seenBundledInClassify[0].number, 31);
   assert.equal(bunRes.json.quotaBackoffs, 1, 'preflight classifier outage must propagate into quotaBackoffs');
+});
+
+test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded multi-skip loop, open-PR/label pre-filters, planner ordering, and workpad summaries', async t => {
+  const dir = makeTempDir(t, 'pdd-ap-triage-batch-');
+  const bundledWf = readFileSync(join(REPO_ROOT, 'src/autopilot/playbooks/WORKFLOW.md'), 'utf8');
+  const customWf = patch => {
+    let text = bundledWf;
+    for (const [k, v] of Object.entries(patch)) text = text.replace(new RegExp(`^${k}:.*$`, 'm'), `${k}: ${v}`);
+    return text;
+  };
+
+  // 1. Quiet out-of-scope skip: zero GitHub mutations, cached at zero AI cost, re-triggered by updated_at edit OR newly added pdd:autopilot label (without infinite loop)
+  const state1 = makeTempDir(t, 'pdd-ap-oos-state-');
+  let oosIssue = { number: 101, node_id: 'I_101', title: 'Schedule Q4 AWS review', body: 'Ops meeting', labels: [], updated_at: '2026-12-01T00:00:00Z' };
+  const ghOos = makeMockGh({ issues: [oosIssue], commentsByIssue: { 101: [] } });
+  let classifyCalls = 0;
+  const runOosTick = () => runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', mode: 'observe', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: state1,
+      gitExec: makeGitExec(),
+      ghApi: async req => {
+        const clean = String(req.path ?? '').replace(/^\/+/, '');
+        if ((req.method ?? 'GET') === 'GET' && clean.includes('/issues?state=open')) return [oosIssue];
+        return ghOos.ghApi(req);
+      },
+      ghGraphql: ghOos.ghGraphql,
+      runStage: async () => {
+        classifyCalls += 1;
+        return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'Hosted ops task cannot be completed by a git PR.', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+      },
+    },
+  });
+
+  const t1 = await runOosTick();
+  assert.equal(t1.exitCode, 0, t1.stderr);
+  assert.equal(t1.json.status, 'triaged-batch');
+  assert.equal(t1.json.triaged[0].status, 'out-of-scope');
+  assert.equal(classifyCalls, 1);
+  assert.equal(ghOos.mutations.length, 0, 'out-of-scope quiet skip must make ZERO GitHub comments or label mutations');
+  const led1 = readLedger({ stateRoot: state1, repoKey: 'acme-oss/ledger-cli', limit: 10 });
+  assert.equal(led1.at(-1).status, 'out-of-scope');
+  assert.equal(led1.at(-1).issueUpdatedAt, '2026-12-01T00:00:00Z');
+  assert.equal(led1.at(-1).hadLabel, false);
+
+  // Tick 2: unchanged issue skipped at 0 AI cost
+  const t2 = await runOosTick();
+  assert.equal(t2.exitCode, 0, t2.stderr);
+  assert.equal(t2.json.status, 'idle');
+  assert.equal(classifyCalls, 1, 'unchanged out-of-scope issue must skip at 0 AI calls');
+
+  // Tick 3: editing issue (updated_at changes) re-triggers triage
+  oosIssue = { ...oosIssue, updated_at: '2026-12-01T01:00:00Z' };
+  const t3 = await runOosTick();
+  assert.equal(t3.exitCode, 0, t3.stderr);
+  assert.equal(classifyCalls, 2, 'updated_at change must re-trigger out-of-scope issue');
+
+  // Tick 4: adding pdd:autopilot label (even without updated_at change) re-triggers triage once
+  oosIssue = { ...oosIssue, labels: [{ name: 'pdd:autopilot' }] };
+  const t4 = await runOosTick();
+  assert.equal(t4.exitCode, 0, t4.stderr);
+  assert.equal(classifyCalls, 3, 'newly added pdd:autopilot label must re-trigger out-of-scope issue');
+
+  // Tick 5: stays skipped (no infinite loop when already labeled and unchanged)
+  const t5 = await runOosTick();
+  assert.equal(t5.exitCode, 0, t5.stderr);
+  assert.equal(t5.json.status, 'idle');
+  assert.equal(classifyCalls, 3, 'already-labeled unchanged out-of-scope issue must not loop infinitely');
+
+  // 2. Bounded multi-skip loop: skips out-of-scope, needs-person, cross-repo, releases claims, posts summary on workpad, and builds #4 in same tick
+  const state2 = makeTempDir(t, 'pdd-ap-batch-state-');
+  const ghBatch = makeMockGh({
+    issues: [
+      { number: 1, node_id: 'I_1', title: 'Meeting notes', body: 'Non-code', labels: [], updated_at: '2026-12-01T00:00:00Z' },
+      { number: 2, node_id: 'I_2', title: 'Choose UX', body: 'Fork', labels: [], updated_at: '2026-12-01T00:00:00Z' },
+      { number: 3, node_id: 'I_3', title: 'Other repo bug', body: 'External', labels: [], updated_at: '2026-12-01T00:00:00Z' },
+      { number: 4, node_id: 'I_4', title: 'Fix null crash', body: 'Real bug', labels: [], updated_at: '2026-12-01T00:00:00Z' },
+    ],
+    commentsByIssue: { 1: [], 2: [], 3: [], 4: [] },
+  });
+  const classifiedOrder = [];
+  const batchRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', mode: 'observe', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: state2,
+      gitExec: makeGitExec({ workflowRaw: customWf({ max_triage_per_tick: 5 }) }),
+      ghApi: ghBatch.ghApi,
+      ghGraphql: ghBatch.ghGraphql,
+      createWorktree: async () => ({ worktreePath: dir, branchName: 'pdd/issue-4', baseSha: BASE_SHA }),
+      removeWorktree: async () => ({ removed: true }),
+      getHeadSha: async () => HEAD_SHA,
+      getChangedFiles: async () => ['src/app.mjs'],
+      runVerifyGate: async ({ expectedHeadSha }) => makeVerifyReceipt(expectedHeadSha),
+      openOrUpdatePr: async () => ({ number: 404, url: 'https://github.com/acme-oss/ledger-cli/pull/404' }),
+      executeMergeGate: async ({ expectedHeadSha }) => ({ action: 'held-observe', executed: false, reason: 'observe-mode-hold', matchedProtectedPaths: [], headSha: expectedHeadSha }),
+      runStage: async ({ stage, payload }) => {
+        if (stage === 'classify') {
+          const n = payload.issue.number;
+          classifiedOrder.push(n);
+          if (n === 1) return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'Admin meeting task', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+          if (n === 2) return { ok: true, json: { class: 'needs-person', mode: 'feature', summary: 'Needs UX choice on flag name', touched_files: ['src/app.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: 'Pick flag:\nA: --fast\nB: --quick\nRecommended: A' } };
+          if (n === 3) return { ok: true, json: { class: 'cross-repo', mode: 'bug', summary: 'Belongs in hosted cloud repo', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+          return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'Clear null dereference', touched_files: ['src/app.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+        }
+        if (stage === 'solve') return { ok: true, json: { outcome: 'ready-for-verify', summary: 'Fixed null crash', changed_files: ['src/app.mjs'], closed_issues: [4], commands_run: [], choices: [], not_proved: [], question: null } };
+        if (stage === 'break-it') return { ok: true, json: { verdict: 'PASS', matrix: [], findings: [], not_proved: [] } };
+        return { ok: true, json: { verdict: 'PASS', summary: 'clean', must_fix: [], advisory: [] } };
+      },
+    },
+  });
+  assert.equal(batchRes.exitCode, 0, batchRes.stderr);
+  assert.deepEqual(classifiedOrder, [1, 2, 3, 4], 'tick must continue past non-ready issues to reach ready #4');
+  assert.equal(batchRes.json.issue, 4);
+  assert.equal(batchRes.json.status, 'held-observe');
+  assert.deepEqual(batchRes.json.triaged.map(x => [x.issue, x.status]), [[1, 'out-of-scope'], [2, 'needs-person'], [3, 'cross-repo']]);
+  assert.equal(ghBatch.postedComments.some(c => c.issue === 1), false, 'quiet out-of-scope #1 must have 0 GitHub comments');
+  const wp2 = ghBatch.postedComments.find(c => c.issue === 2 && c.body.startsWith('## PDD Autopilot Workpad'))?.body ?? '';
+  const wp3 = ghBatch.postedComments.find(c => c.issue === 3 && c.body.startsWith('## PDD Autopilot Workpad'))?.body ?? '';
+  assert.match(wp2, /Needs UX choice on flag name/, 'workpad on triage stop must include concise classification.summary');
+  assert.match(wp3, /Belongs in hosted cloud repo/, 'workpad on cross-repo stop must include concise classification.summary');
+  assert.ok(ghBatch.mutations.some(m => m.method === 'DELETE' && m.path.includes('/issues/2/labels/pdd%3Aworking')), 'claim on #2 must be released before continuing');
+  assert.ok(ghBatch.mutations.some(m => m.method === 'DELETE' && m.path.includes('/issues/3/labels/pdd%3Aworking')), 'claim on #3 must be released before continuing');
+
+  // 3. Batch cap enforcement (max_triage_per_tick = 2 stops after 2 non-ready issues)
+  const stateCap = makeTempDir(t, 'pdd-ap-cap-state-');
+  const ghCap = makeMockGh({
+    issues: [10, 11, 12, 13].map(n => ({ number: n, node_id: `I_${n}`, title: `Ops ${n}`, body: 'ops', labels: [], updated_at: '2026-12-01T00:00:00Z' })),
+    commentsByIssue: { 10: [], 11: [], 12: [], 13: [] },
+  });
+  const capSeen = [];
+  const capRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', mode: 'observe', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: stateCap,
+      gitExec: makeGitExec({ workflowRaw: customWf({ max_triage_per_tick: 2 }) }),
+      ghApi: ghCap.ghApi,
+      ghGraphql: ghCap.ghGraphql,
+      runStage: async ({ payload }) => {
+        capSeen.push(payload.issue.number);
+        return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'External ops', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+      },
+    },
+  });
+  assert.equal(capRes.exitCode, 0, capRes.stderr);
+  assert.equal(capRes.json.status, 'triaged-batch');
+  assert.deepEqual(capSeen, [10, 11], 'max_triage_per_tick=2 must strictly cap triage calls per tick');
+
+  // 4. Open-PR skip (REST closing keyword, same-repo URL, issue-N branch, Autopilot title, GraphQL closingIssuesReferences; negative control: Refs #N & foreign URL NOT skipped), exclude_labels, require_label, and planner ordering
+  const statePre = makeTempDir(t, 'pdd-ap-prefilt-state-');
+  appendLedgerEntry({
+    stateRoot: statePre,
+    repoKey: 'acme-oss/ledger-cli',
+    entry: {
+      event: 'cluster',
+      applied: false,
+      independent: [{ issue: 207 }, { issue: 206 }],
+      bundles: [{ parent: 208, children: [209] }],
+      dependencies: [],
+    },
+  });
+  const preIssues = [
+    { number: 201, node_id: 'I_201', title: 'Has Closes PR', body: 'b', labels: [] },
+    { number: 202, node_id: 'I_202', title: 'Has URL Fixes PR', body: 'b', labels: [] },
+    { number: 203, node_id: 'I_203', title: 'Has branch PR', body: 'b', labels: [] },
+    { number: 204, node_id: 'I_204', title: 'Has title PR', body: 'b', labels: [] },
+    { number: 205, node_id: 'I_205', title: 'Has GraphQL closing PR', body: 'b', labels: [] },
+    { number: 206, node_id: 'I_206', title: 'Only Refs and foreign URL/GraphQL', body: 'b', labels: [] },
+    { number: 207, node_id: 'I_207', title: 'First independent in planner', body: 'b', labels: [] },
+    { number: 208, node_id: 'I_208', title: 'Bundle parent', body: 'b', labels: [] },
+    { number: 209, node_id: 'I_209', title: 'Bundle child', body: 'b', labels: [] },
+    { number: 210, node_id: 'I_210', title: 'Excluded by label', body: 'b', labels: [{ name: 'HOLD' }] },
+    { number: 211, node_id: 'I_211', title: 'Has same-repo owner/repo#N PR', body: 'b', labels: [] },
+    { number: 212, node_id: 'I_212', title: 'Unranked labeled priority', body: 'b', labels: [{ name: 'pdd:autopilot' }] },
+    { number: 213, node_id: 'I_213', title: 'Unranked fallback', body: 'b', labels: [] },
+  ];
+  const openPullsFixture = [
+    { number: 901, state: 'open', title: 'Update', body: 'Closes #201', head: { ref: 'feat/a' } },
+    { number: 902, state: 'open', title: 'Update', body: 'Fixes https://github.com/acme-oss/ledger-cli/issues/202', head: { ref: 'feat/b' } },
+    { number: 903, state: 'open', title: 'Work', body: 'wip', head: { ref: 'autopilot/issue-203' } },
+    { number: 904, state: 'open', title: 'Feat #204: add thing', body: '', head: { ref: 'feat/d' } },
+    { number: 905, state: 'open', title: 'Partial', body: 'Refs #206\nFixes https://github.com/other-org/other-repo/issues/206\nResolves acme-oss/ledger-cli#211', head: { ref: 'feat/e' } },
+  ];
+  const ghPre = makeMockGh({ issues: preIssues, commentsByIssue: Object.fromEntries(preIssues.map(i => [i.number, []])) });
+  const preSeen = [];
+  const preRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { 'dry-run': true, provider: 'agy', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: statePre,
+      gitExec: makeGitExec({ workflowRaw: customWf({ exclude_labels: '["hold"]' }) }),
+      ghApi: async req => {
+        const clean = String(req.path ?? '').replace(/^\/+/, '');
+        if ((req.method ?? 'GET') === 'GET' && clean.startsWith('repos/acme-oss/ledger-cli/pulls?state=open')) return openPullsFixture;
+        return ghPre.ghApi(req);
+      },
+      ghGraphql: async req => {
+        if (String(req.query).includes('closingIssuesReferences')) {
+          return {
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: [
+                    { number: 906, closingIssuesReferences: { nodes: [{ number: 205, repository: { nameWithOwner: 'acme-oss/ledger-cli' } }] } },
+                    { number: 907, closingIssuesReferences: { nodes: [{ number: 206, repository: { nameWithOwner: 'other-org/other-repo' } }] } },
+                  ],
+                },
+              },
+            },
+          };
+        }
+        return ghPre.ghGraphql(req);
+      },
+      runStage: async ({ payload }) => {
+        preSeen.push(payload.issue.number);
+        return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'skip', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+      },
+    },
+  });
+  assert.equal(preRes.exitCode, 0, preRes.stderr);
+  assert.deepEqual(preSeen, [212, 207, 206, 208, 213], 'must skip open-PR #201-#205/#211, excluded #210, bundled child #209, NOT skip cross-repo GraphQL/Refs #206, and order by cfg.label (#212) > planner independent (#207,#206) > bundle parent (#208) > remaining (#213)');
+
+  // Best-effort GraphQL open-PR fetch survives non-2xx resolved envelope ({ ok: false, status: 502 }) without aborting tick
+  const gqlFailSeen = [];
+  const gqlFailRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { 'dry-run': true, provider: 'agy', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: makeTempDir(t, 'pdd-ap-gqlfail-'),
+      gitExec: makeGitExec(),
+      ghApi: async req => {
+        const clean = String(req.path ?? '').replace(/^\/+/, '');
+        if ((req.method ?? 'GET') === 'GET' && clean.startsWith('repos/acme-oss/ledger-cli/pulls?state=open')) return [{ number: 990, state: 'open', title: 'Update', body: 'Closes #401', head: { ref: 'feat/x' } }];
+        return makeMockGh({ issues: [{ number: 401, node_id: 'I_401', title: 'Linked', body: 'b', labels: [] }, { number: 402, node_id: 'I_402', title: 'Open', body: 'b', labels: [] }], commentsByIssue: { 401: [], 402: [] } }).ghApi(req);
+      },
+      ghGraphql: async req => {
+        if (String(req.query).includes('closingIssuesReferences')) return { ok: false, status: 502, body: 'Bad Gateway' };
+        return ghPre.ghGraphql(req);
+      },
+      runStage: async ({ payload }) => {
+        gqlFailSeen.push(payload.issue.number);
+        return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'ok', touched_files: ['src/app.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+      },
+    },
+  });
+  assert.equal(gqlFailRes.exitCode, 0, gqlFailRes.stderr);
+  assert.deepEqual(gqlFailSeen, [402], 'non-2xx GraphQL envelope must degrade cleanly to REST open-PR detection');
+
+  // require_label: true filters out unlabeled issues at zero AI cost
+  const reqSeen = [];
+  const reqRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { 'dry-run': true, provider: 'agy', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot: makeTempDir(t, 'pdd-ap-reqlbl-'),
+      gitExec: makeGitExec({ workflowRaw: customWf({ require_label: 'true' }) }),
+      ghApi: makeMockGh({
+        issues: [
+          { number: 301, node_id: 'I_301', title: 'Unlabeled', body: 'b', labels: [] },
+          { number: 302, node_id: 'I_302', title: 'Labeled', body: 'b', labels: [{ name: 'pdd:autopilot' }] },
+        ],
+        commentsByIssue: { 301: [], 302: [] },
+      }).ghApi,
+      ghGraphql: ghPre.ghGraphql,
+      runStage: async ({ payload }) => {
+        reqSeen.push(payload.issue.number);
+        return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'ok', touched_files: ['src/app.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+      },
+    },
+  });
+  assert.equal(reqRes.exitCode, 0, reqRes.stderr);
+  assert.deepEqual(reqSeen, [302]);
+
+  // 5. repair-exhausted workpad includes concise redacted priorFindings summary (including straddling-boundary secrets and newlines)
+  const ghExh = makeMockGh({ issues: [{ number: 55, node_id: 'I_55', title: 'Hard bug', body: 'b', labels: [] }], commentsByIssue: { 55: [] } });
+  const straddleEnvSecret = 'STRADDLE_ENV_SECRET_9876543210';
+  const straddleIssue = `Missing guard\n${'x'.repeat(114)} ${straddleEnvSecret} tail`;
+  const exhRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { issue: '55', provider: 'agy', mode: 'observe', json: true },
+    cwd: dir,
+    env: { ...process.env, DEPLOY_SECRET: straddleEnvSecret },
+    deps: {
+      stateRoot: makeTempDir(t, 'pdd-ap-exh-state-'),
+      gitExec: makeGitExec({ workflowRaw: customWf({ max_repair_rounds: 0 }) }),
+      ghApi: ghExh.ghApi,
+      ghGraphql: ghExh.ghGraphql,
+      createWorktree: async () => ({ worktreePath: dir, branchName: 'pdd/issue-55', baseSha: BASE_SHA }),
+      removeWorktree: async () => ({ removed: true }),
+      getHeadSha: async () => HEAD_SHA,
+      getChangedFiles: async () => ['src/app.mjs'],
+      runVerifyGate: async ({ expectedHeadSha }) => makeVerifyReceipt(expectedHeadSha),
+      runStage: async ({ stage }) => {
+        if (stage === 'classify') return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'bug', touched_files: ['src/app.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+        if (stage === 'solve') return { ok: true, json: { outcome: 'ready-for-verify', summary: 'tried', changed_files: ['src/app.mjs'], closed_issues: [55], commands_run: [], choices: [], not_proved: [], question: null } };
+        if (stage === 'break-it') return { ok: true, json: { verdict: 'PASS', matrix: [], findings: [], not_proved: [] } };
+        return { ok: true, json: { verdict: 'FAIL', summary: 'bad', must_fix: [{ file: 'src/app.mjs', line: 3, quote: 'x', issue: straddleIssue, fix: 'check null' }], advisory: [] } };
+      },
+    },
+  });
+  assert.equal(exhRes.exitCode, 0, exhRes.stderr);
+  assert.equal(exhRes.json.status, 'repair-exhausted');
+  const exhWp = ghExh.postedComments.find(c => c.issue === 55 && c.body.startsWith('## PDD Autopilot Workpad'))?.body ?? '';
+  assert.match(exhWp, /- \*\*Checks:\*\* failed after 1 round\(s\) — review: 1 must_fix \(Missing guard x+/);
+  assert.equal(exhWp.includes(straddleEnvSecret.slice(0, 10)), false, 'secret straddling 140-char slice boundary must be redacted BEFORE slicing');
+  assert.equal(exhWp.includes('[redacted]'), true, 'redacted marker must be present after pre-slice redaction');
 });

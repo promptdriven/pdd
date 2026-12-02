@@ -1673,3 +1673,54 @@ test('validateWorkflowConfig supports optional resources mapping and rejects inv
     );
   }
 });
+
+test('validateWorkflowConfig validates max_triage_per_tick, exclude_labels, and require_label with fail-closed bounds', () => {
+  const defaults = validateWorkflowConfig(validRawConfig());
+  assert.equal(defaults.max_triage_per_tick, 10);
+  assert.equal(defaults.require_label, false);
+  assert.deepEqual(defaults.exclude_labels, []);
+  assert.equal(Object.isFrozen(defaults.exclude_labels), true);
+
+  const custom = validateWorkflowConfig(validRawConfig({
+    max_triage_per_tick: 1,
+    require_label: true,
+    exclude_labels: ['hold', 'ops', 'hold'],
+  }));
+  assert.equal(custom.max_triage_per_tick, 1);
+  assert.equal(custom.require_label, true);
+  assert.deepEqual(custom.exclude_labels, ['hold', 'ops']);
+
+  assert.equal(validateWorkflowConfig(validRawConfig({ max_triage_per_tick: 50 })).max_triage_per_tick, 50);
+
+  const badCases = [
+    ['max_triage_per_tick 0', { max_triage_per_tick: 0 }, 'max_triage_per_tick'],
+    ['max_triage_per_tick 51', { max_triage_per_tick: 51 }, 'max_triage_per_tick'],
+    ['max_triage_per_tick float', { max_triage_per_tick: 2.5 }, 'max_triage_per_tick'],
+    ['max_triage_per_tick string', { max_triage_per_tick: '10' }, 'max_triage_per_tick'],
+    ['require_label string', { require_label: 'true' }, 'require_label'],
+    ['require_label number', { require_label: 1 }, 'require_label'],
+    ['exclude_labels string', { exclude_labels: 'hold' }, 'exclude_labels'],
+    ['exclude_labels empty string', { exclude_labels: [''] }, 'exclude_labels'],
+    ['exclude_labels untrimmed', { exclude_labels: [' hold '] }, 'exclude_labels'],
+    ['exclude_labels control char', { exclude_labels: ['bad\nlabel'] }, 'exclude_labels'],
+    ['exclude_labels sparse hole', { exclude_labels: new Array(1) }, 'exclude_labels'],
+    ['exclude_labels null entry', { exclude_labels: ['hold', null] }, 'exclude_labels'],
+  ];
+  for (const [desc, patch, field] of badCases) {
+    assert.throws(
+      () => validateWorkflowConfig(validRawConfig(patch)),
+      err => err instanceof WorkflowValidationError && err.field === field,
+      `expected rejection for ${desc}`,
+    );
+  }
+  Object.defineProperty(Array.prototype, '0', { value: 'smuggled', configurable: true, writable: true });
+  try {
+    assert.throws(
+      () => validateWorkflowConfig(validRawConfig({ exclude_labels: new Array(1) })),
+      err => err instanceof WorkflowValidationError && err.field === 'exclude_labels',
+      'inherited Array.prototype[0] must not satisfy sparse exclude_labels',
+    );
+  } finally {
+    delete Array.prototype[0];
+  }
+});

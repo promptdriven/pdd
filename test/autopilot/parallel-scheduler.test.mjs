@@ -9,6 +9,7 @@ import {
   RESOURCE_PROFILES,
   computeStatusCapacity,
   evaluateMachineHeadroom,
+  executeParallelTick,
   extractTouchedFiles,
   hasFileConflict,
   loadPddAutopilotResources,
@@ -42,14 +43,15 @@ function makeResources({ ramGb = 16, diskGb = 50, load = 1.0, cpuCount = 8, pres
 test('RESOURCE_PROFILES and resolveResourceLimits enforce laptop/vm presets, precedence, and fail-closed bounds', () => {
   assert.equal(Object.isFrozen(RESOURCE_PROFILES), true);
   assert.equal(RESOURCE_PROFILES.laptop.maxParallel, 2);
-  assert.equal(RESOURCE_PROFILES.vm.maxParallel, 4);
+  assert.equal(RESOURCE_PROFILES.laptop.minFreeDiskGb, 5);
+  assert.equal(RESOURCE_PROFILES.vm.maxParallel, 6);
 
   // Default laptop preset
   const def = resolveResourceLimits({ cpuCount: 8 });
   assert.equal(def.profile, 'laptop');
   assert.equal(def.maxParallel, 2);
   assert.equal(def.minFreeRamGb, 4);
-  assert.equal(def.minFreeDiskGb, 10);
+  assert.equal(def.minFreeDiskGb, 5);
   assert.equal(def.maxCpuLoad, 6);
   assert.equal(def.quotaBackoffMs, 60_000);
   assert.equal(Object.isFrozen(def), true);
@@ -57,7 +59,7 @@ test('RESOURCE_PROFILES and resolveResourceLimits enforce laptop/vm presets, pre
   // Explicit --profile vm overrides workflow default max_concurrent=2
   const vm = resolveResourceLimits({ cliFlags: { '--profile': 'vm' }, workflowMaxConcurrent: 2, cpuCount: 16 });
   assert.equal(vm.profile, 'vm');
-  assert.equal(vm.maxParallel, 4);
+  assert.equal(vm.maxParallel, 6);
   assert.equal(vm.minFreeDiskGb, 15);
   assert.equal(vm.maxCpuLoad, 14.4);
 
@@ -117,7 +119,7 @@ test('RESOURCE_PROFILES and resolveResourceLimits enforce laptop/vm presets, pre
     cpuCount: 8,
   });
   assert.equal(switched.profile, 'vm');
-  assert.equal(switched.maxParallel, 4);
+  assert.equal(switched.maxParallel, 6);
   assert.equal(switched.minFreeDiskGb, 15);
   assert.equal(switched.maxCpuLoad, 7.2);
 });
@@ -155,20 +157,20 @@ test('loadPddAutopilotResources reads strictly from origin/<base>:pdd.json, igno
 });
 
 test('evaluateMachineHeadroom enforces RAM, cgroup v2, disk (+ stale worktree prune recovery), CPU load, OS pressure, unreadable RAM, and quota backoff', async t => {
-  const vmLimits = resolveResourceLimits({ profile: 'vm', cpuCount: 8 }); // maxParallel=4, minFreeRamGb=4, minFreeDiskGb=15, maxCpuLoad=7.2
+  const vmLimits = resolveResourceLimits({ profile: 'vm', cpuCount: 8 }); // maxParallel=6, minFreeRamGb=4, minFreeDiskGb=15, maxCpuLoad=7.2
 
   // 1. Healthy host
   const healthy = await evaluateMachineHeadroom({ limits: vmLimits, activeWorkers: 1, readResources: makeResources({ ramGb: 12, diskGb: 40, load: 2.0 }) });
   assert.equal(healthy.canSpawn, true);
-  assert.equal(healthy.effectiveLimit, 4);
-  assert.equal(healthy.allowedNew, 3);
-  assert.equal(healthy.summary, 'workers=1/4');
+  assert.equal(healthy.effectiveLimit, 6);
+  assert.equal(healthy.allowedNew, 5);
+  assert.equal(healthy.summary, 'workers=1/6');
 
   // 2. Low RAM message matches user-visible format
   const lowRam = await evaluateMachineHeadroom({ limits: vmLimits, activeWorkers: 2, readResources: makeResources({ ramGb: 3.8, diskGb: 40, load: 1.0 }) });
   assert.equal(lowRam.canSpawn, false);
   assert.equal(lowRam.effectiveLimit, 2);
-  assert.equal(lowRam.summary, 'workers=2/4 (capped by free RAM: 3.8 GB < 4.0 GB min)');
+  assert.equal(lowRam.summary, 'workers=2/6 (capped by free RAM: 3.8 GB < 4.0 GB min)');
 
   // 3. Linux cgroup v2 tighter than host RAM
   const cgroupTight = await evaluateMachineHeadroom({ limits: vmLimits, activeWorkers: 0, readResources: makeResources({ ramGb: 32, cgroupRamGb: 2.5, diskGb: 40, load: 1.0 }) });
@@ -306,7 +308,7 @@ test('active-worker registry tracks live workers, prunes dead PIDs, redacts secr
   assert.equal(cap.live.activeWorkers, 1);
   assert.equal(cap.canSpawn, false);
   assert.deepEqual(cap.prunedWorktrees, [], 'read-only status must never prune worktrees');
-  assert.match(cap.summary, /workers=1\/4 \(capped by free RAM: 3\.5 GB < 4\.0 GB min/);
+  assert.match(cap.summary, /workers=1\/6 \(capped by free RAM: 3\.5 GB < 4\.0 GB min/);
 
   unregisterActiveWorker({ stateRoot, repoKey, issue: 10, pid: 1001, isPidAlive: () => true });
   assert.deepEqual(readActiveWorkers({ stateRoot, repoKey, isPidAlive: p => p === 1001 }).map(w => w.issue), []);
@@ -480,4 +482,82 @@ test('runParallelPool proves true concurrent overlap on disjoint issues, defers 
   } finally {
     rmSync(wtRoot, { recursive: true, force: true });
   }
+});
+
+test('laptop preset allows 6-9 GB free disk without throttling to 0 workers while still throttling below 5 GB', async () => {
+  const laptopLimits = resolveResourceLimits({ profile: 'laptop', cpuCount: 8 });
+  assert.equal(laptopLimits.minFreeDiskGb, 5);
+  const okAt7Gb = await evaluateMachineHeadroom({ limits: laptopLimits, activeWorkers: 0, readResources: makeResources({ ramGb: 12, diskGb: 7.0, load: 1.0 }) });
+  assert.equal(okAt7Gb.canSpawn, true, 'laptop with 7.0 GB free disk must not be throttled to 0 workers');
+  assert.equal(okAt7Gb.effectiveLimit, 2);
+  const throttledAt4Gb = await evaluateMachineHeadroom({ limits: laptopLimits, activeWorkers: 0, readResources: makeResources({ ramGb: 12, diskGb: 4.5, load: 1.0 }) });
+  assert.equal(throttledAt4Gb.canSpawn, false, 'laptop below 5.0 GB free disk must still throttle');
+  assert.match(throttledAt4Gb.reasons[0], /capped by free disk: 4\.5 GB < 5\.0 GB min/);
+});
+
+test('executeParallelTick processes ALL non-ready candidates when readyItems is empty instead of dropping otherItems[1..]', async () => {
+  const limits = resolveResourceLimits({ profile: 'vm', cpuCount: 8 });
+  const processed = [];
+  const logged = [];
+  const res = await executeParallelTick({
+    eligible: [
+      { issue: 101, cand: { number: 101 } },
+      { issue: 102, cand: { number: 102 } },
+      { issue: 103, cand: { number: 103 } },
+    ],
+    classifyEntry: async e => {
+      if (e.issue === 101) return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'Ops task' } };
+      if (e.issue === 102) return { ok: true, json: { class: 'duplicate', mode: 'bug', summary: 'Dup of #99' } };
+      return { ok: true, json: { class: 'needs-person', mode: 'feature', summary: 'Needs UX choice' } };
+    },
+    processCandidate: async e => {
+      processed.push(e.issue);
+      const cls = e.preClsRes.json.class;
+      return { exitCode: 0, json: { ok: true, issue: e.issue, status: cls, summary: e.preClsRes.json.summary } };
+    },
+    limits,
+    evalHr: async () => { throw new Error('pool must not run when readyItems is empty'); },
+    repoFullName: 'acme/demo',
+    effectiveMode: 'observe',
+    log: entry => logged.push(entry),
+  });
+  assert.deepEqual(processed, [101, 102, 103], 'all non-ready candidates must be triaged without silently dropping otherItems[1..]');
+  assert.equal(res.delegate, undefined);
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.noReady, true);
+  assert.equal(res.json.status, 'triaged-batch');
+  assert.equal(res.json.results.length, 3);
+  assert.deepEqual(res.json.triaged.map(t => [t.issue, t.status]), [[101, 'out-of-scope'], [102, 'duplicate'], [103, 'needs-person']]);
+  assert.equal(logged.length, 1);
+
+  // Mid-batch preflight outage still processes both earlier non-ready item and the outage item, recording quotaBackoffs=1
+  const processedOutage = [];
+  const resOut = await executeParallelTick({
+    eligible: [{ issue: 201 }, { issue: 202 }, { issue: 203 }],
+    classifyEntry: async e => (e.issue === 201
+      ? { ok: true, json: { class: 'duplicate', mode: 'bug', summary: 'Dup' } }
+      : { ok: false, failure: { bucket: 'outage', reason: 'rate_limited' } }),
+    processCandidate: async e => {
+      processedOutage.push(e.issue);
+      return { exitCode: 0, json: { ok: true, issue: e.issue, status: e.preClsRes.ok ? 'duplicate' : 'parked' } };
+    },
+    limits,
+    evalHr: async () => { throw new Error('pool must not run'); },
+    repoFullName: 'acme/demo',
+    effectiveMode: 'observe',
+  });
+  assert.deepEqual(processedOutage, [201, 202]);
+  assert.equal(resOut.json.quotaBackoffs, 1);
+
+  // Single non-ready item still delegates cleanly
+  const single = await executeParallelTick({
+    eligible: [{ issue: 301 }],
+    classifyEntry: async () => ({ ok: true, json: { class: 'needs-person', mode: 'bug', summary: 'Clarify' } }),
+    processCandidate: async e => ({ exitCode: 0, json: { ok: true, issue: e.issue, status: 'needs-person' } }),
+    limits,
+    evalHr: async () => { throw new Error('pool must not run'); },
+    repoFullName: 'acme/demo',
+    effectiveMode: 'observe',
+  });
+  assert.deepEqual(single.delegate, { exitCode: 0, json: { ok: true, issue: 301, status: 'needs-person' } });
 });
