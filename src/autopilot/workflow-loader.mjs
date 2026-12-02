@@ -20,10 +20,12 @@ const PLAYBOOK_SET = new Set(PLAYBOOK_NAMES);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', '<<']);
 const TOP_KEYS = new Set([
   'mode', 'allow_same_family_in_observe', 'base', 'label', 'require_label', 'exclude_labels', 'max_concurrent', 'max_triage_per_tick', 'max_turns', 'timeout_minutes',
-  'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'metrics', 'providers',
+  'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'metrics', 'resources', 'providers',
 ]);
 const HOOK_KEYS = new Set(['after_create', 'before_remove']);
 const METRICS_KEYS = new Set(['timezone', 'day_start', 'window']);
+const RESOURCES_KEYS = new Set(['profile', 'max_parallel', 'min_free_ram_gb', 'min_free_disk_gb', 'max_cpu_load', 'quota_backoff_ms']);
+const RESOURCE_PROFILES = new Set(['laptop', 'vm', 'custom']);
 const METRICS_DAY_START_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const METRICS_WINDOW_RE = /^(?:today|yesterday|([1-9]\d{0,3})([hd]))$/i;
 const PROVIDER_KEYS = new Set(['family', 'cmd', 'read_only_cmd', 'prompt_via', 'model', 'account_pool']);
@@ -339,6 +341,14 @@ export function validateWorkflowConfig(raw) {
   const mWinMatch = typeof mWin === 'string' && mWin ? METRICS_WINDOW_RE.exec(mWin) : null;
   if (typeof mWin !== 'string' || (mWin && (!mWinMatch || (mWinMatch[2] && Number(mWinMatch[1]) > (mWinMatch[2].toLowerCase() === 'h' ? 8760 : 365))))) fail('metrics.window is invalid', 'invalid_field', 'metrics.window');
   const metrics = { timezone: mTz, day_start: mDay, window: mWin };
+  const rawResVal = own(raw, 'resources'), rawRes = rawResVal === undefined ? {} : rawResVal;
+  if (!isPlainObj(rawRes)) fail('resources must be a mapping', 'invalid_field', 'resources');
+  checkKeys(rawRes, RESOURCES_KEYS, 'resources.');
+  const resources = {}, reqNum = (k, lo, hi, allowNull = false) => { const v = own(rawRes, k); if (v === undefined) return; if (v === null && allowNull) { resources[k] = null; return; } if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) fail(`resources.${k} must be ${allowNull ? 'null or ' : ''}${lo}..${hi}`, 'invalid_field', `resources.${k}`); resources[k] = v; };
+  if (own(rawRes, 'profile') !== undefined) { const p = own(rawRes, 'profile'); if (typeof p !== 'string' || !RESOURCE_PROFILES.has(p.trim().toLowerCase())) fail('resources.profile must be laptop, vm, or custom', 'invalid_field', 'resources.profile'); resources.profile = p.trim().toLowerCase(); }
+  if (own(rawRes, 'max_parallel') !== undefined) resources.max_parallel = reqInt(own(rawRes, 'max_parallel'), 1, 16, 'resources.max_parallel');
+  reqNum('min_free_ram_gb', 0.25, 512); reqNum('min_free_disk_gb', 0.5, 4096); reqNum('max_cpu_load', 0.1, 256, true);
+  if (own(rawRes, 'quota_backoff_ms') !== undefined) resources.quota_backoff_ms = reqInt(own(rawRes, 'quota_backoff_ms'), 0, 3_600_000, 'resources.quota_backoff_ms');
   const rawProviders = own(raw, 'providers'), defaultProvider = isPlainObj(rawProviders) ? own(rawProviders, 'default') : undefined;
   if (!isPlainObj(rawProviders) || typeof defaultProvider !== 'string' || !defaultProvider) fail('providers.default is required', 'invalid_field', 'providers.default');
   const rawReviewer = own(rawProviders, 'reviewer'), reviewer = rawReviewer === undefined ? '' : rawReviewer;
@@ -353,7 +363,7 @@ export function validateWorkflowConfig(raw) {
     timeout_minutes: reqInt(own(raw, 'timeout_minutes'), 1, 240, 'timeout_minutes'), max_cost_usd: maxCost,
     max_repair_rounds: reqInt(own(raw, 'max_repair_rounds'), 0, 5, 'max_repair_rounds'), verify_command: verifyCmd,
     merge_strategy: mergeStrategy, trusted_users: [...new Set(rawUsers)],
-    protected_paths: [...new Set([...IMMUTABLE_PROTECTED_PATHS, ...rawProtected])], hooks, metrics, providers,
+    protected_paths: [...new Set([...IMMUTABLE_PROTECTED_PATHS, ...rawProtected])], hooks, metrics, resources, providers,
   });
 }
 

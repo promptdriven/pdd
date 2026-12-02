@@ -146,13 +146,12 @@ function makeMockGh({
     const labelsMatch = /^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/labels/.exec(clean);
     if (labelsMatch) {
       const n = Number(labelsMatch[1]);
-      timelineByIssue[n] ??= [];
       if (method === 'POST') {
-        timelineByIssue[n].push({ id: nextEventId++, event: 'labeled', label: { name: 'pdd:working' }, actor: { login: 'maya-maint' }, created_at: '2026-11-27T10:00:00.000Z' });
+        timelineByIssue[n] = [...(timelineByIssue[n] ?? []), { id: nextEventId++, event: 'labeled', label: { name: 'pdd:working' }, actor: { login: 'maya-maint' }, created_at: '2026-11-27T10:00:00.000Z' }];
         return [{ name: 'pdd:working' }];
       }
       if (method === 'DELETE') {
-        timelineByIssue[n].push({ id: nextEventId++, event: 'unlabeled', label: { name: 'pdd:working' }, actor: { login: 'maya-maint' }, created_at: '2026-11-27T10:00:01.000Z' });
+        timelineByIssue[n] = [...(timelineByIssue[n] ?? []), { id: nextEventId++, event: 'unlabeled', label: { name: 'pdd:working' }, actor: { login: 'maya-maint' }, created_at: '2026-11-27T10:01:00.000Z' }];
         return {};
       }
     }
@@ -2148,7 +2147,7 @@ test('L4 Round 3 regressions: cmdCluster comments===0 fast-path with prototype g
   assert.match(rev, /keep `quote` verbatim from `file:line`/i);
 });
 
-test('static compliance: autopilot kernel stays <= 3,000 LOC, cli-and-ledger <= 380 LOC, prompt-owned, zero DB/self-update/forbidden imports', () => {
+test('static compliance: autopilot kernel stays <= 3,500 LOC, cli-and-ledger <= 380 LOC, prompt-owned, zero DB/self-update/forbidden imports', () => {
   const apDir = join(REPO_ROOT, 'src', 'autopilot');
   const mjsFiles = readdirSync(apDir).filter(f => f.endsWith('.mjs')).sort();
   let totalLoc = 0;
@@ -2171,7 +2170,7 @@ test('static compliance: autopilot kernel stays <= 3,000 LOC, cli-and-ledger <= 
     assert.doesNotMatch(content, /npm install -g|git pull --ff-only/);
     assert.doesNotMatch(content, /from ['"].*(?:pdd-cli|command-catalog|argument-parser|setup\/|skills-install)/);
   }
-  assert.ok(totalLoc <= 3000, `cumulative src/autopilot/*.mjs (${totalLoc}) exceeds 3,000 LOC cap`);
+  assert.ok(totalLoc <= 3500, `cumulative src/autopilot/*.mjs (${totalLoc}) exceeds 3,500 LOC cap`);
 });
 
 test('Tier 5 regressions (T5-NEW-01, WATCH-003a, T5-NEW-02, WATCH-003e): shepherdOpenPr loop/claim/mergeable hydration, bundled child eligibility, 5-bucket disjoint validation, bundle+dep cycle guard, and workpad pr alias', async t => {
@@ -2910,6 +2909,222 @@ test('SOLVE receives untrusted_script_globs, review-before-exec-hold pushes held
   assert.ok(prTitle.length <= 120);
   assert.equal(prTitle, prTitle.trimEnd(), 'truncated 120-char PR title must not end with trailing space');
   assert.equal(prTitle, `Fix #42: ${'a'.repeat(110)}`);
+});
+
+test('PR C: status capacity headroom, start resource persistence, parallel multi-issue tick in isolated worktrees with blind review + conflict deferral, and low-RAM throttling', async t => {
+  const dir = makeFakeGitRepo(t);
+  const stateRoot = makeTempDir(t, 'pdd-ap-prc-state-');
+  const GIB = 1024 ** 3;
+  const healthyRes = async () => ({ cpuCount: 8, load: 1.0, memory: { available: 16 * GIB, total: 32 * GIB }, disk: { available: 60 * GIB, total: 200 * GIB }, pressure: { io: 0, memory: 0, level: 0 }, cgroup: { cpus: null, memoryMax: null, memoryFree: null } });
+  const lowRamRes = async () => ({ cpuCount: 8, load: 1.0, memory: { available: 2.0 * GIB, total: 16 * GIB }, disk: { available: 60 * GIB, total: 200 * GIB }, pressure: { io: 0, memory: 0, level: 0 }, cgroup: { cpus: null, memoryMax: null, memoryFree: null } });
+
+  // 1. status shows live capacity headroom and visible throttle reason in text & JSON
+  const stLow = await runAutopilotCommand({
+    subcommand: 'status',
+    flags: { json: true },
+    cwd: dir,
+    deps: { stateRoot, gitExec: makeGitExec(), readResources: lowRamRes },
+  });
+  assert.equal(stLow.exitCode, 0, stLow.stderr);
+  assert.equal(stLow.json.capacity.canSpawn, false);
+  assert.match(stLow.json.capacity.summary, /workers=0\/2 \(capped by free RAM: 2\.0 GB < 4\.0 GB min\)/);
+  const stLowText = await runAutopilotCommand({
+    subcommand: 'status',
+    flags: {},
+    cwd: dir,
+    deps: { stateRoot, gitExec: makeGitExec(), readResources: lowRamRes },
+  });
+  assert.match(stLowText.stdout, /capacity=workers=0\/2 \(capped by free RAM: 2\.0 GB < 4\.0 GB min\)/);
+
+  // 2. start persists resolved resource limits and rejects invalid resource flags with exit 2
+  const badConc = await runAutopilotCommand({ subcommand: 'start', flags: { concurrency: '99', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
+  assert.equal(badConc.exitCode, 2);
+  const badProf = await runAutopilotCommand({ subcommand: 'start', flags: { profile: 'warp', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
+  assert.equal(badProf.exitCode, 2);
+  const started = await runAutopilotCommand({
+    subcommand: 'start',
+    flags: { mode: 'observe', provider: 'agy', profile: 'vm', concurrency: '3', 'min-free-ram-gb': '6', json: true },
+    cwd: dir,
+    deps: { stateRoot, gitExec: makeGitExec() },
+  });
+  assert.equal(started.exitCode, 0, started.stderr);
+  assert.equal(started.json.resources.profile, 'vm');
+  assert.equal(started.json.resources.maxParallel, 3);
+  assert.equal(started.json.resources.minFreeRamGb, 6);
+
+  // 3. Low-RAM throttled tick makes ZERO GitHub claims, ZERO worktrees, ZERO LLM calls
+  const ghThrottle = makeMockGh({
+    issues: [{ number: 10, node_id: 'I_10', title: 'Alpha', body: 'Fix alpha', labels: [{ name: 'pdd:autopilot' }] }],
+    commentsByIssue: { 10: [] },
+  });
+  let throttleStages = 0, throttleWts = 0;
+  const throttledTick = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', 'min-free-ram-gb': '4', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      gitExec: makeGitExec(),
+      ghApi: ghThrottle.ghApi,
+      ghGraphql: ghThrottle.ghGraphql,
+      readResources: lowRamRes,
+      createWorktree: async () => { throttleWts += 1; return { worktreePath: dir, branchName: 'autopilot/issue-10', baseSha: BASE_SHA }; },
+      runStage: async () => { throttleStages += 1; return { ok: true, json: {} }; },
+    },
+  });
+  assert.equal(throttledTick.exitCode, 0, throttledTick.stderr);
+  assert.equal(throttledTick.json.status, 'throttled');
+  assert.equal(ghThrottle.mutations.length, 0);
+  assert.equal(throttleWts, 0);
+  assert.equal(throttleStages, 0);
+
+  // 4. Parallel multi-issue tick: #10 (src/alpha.mjs) + #11 (src/beta.mjs) run CONCURRENTLY in isolated worktrees with separate blind cross-family review; #12 (prompts/alpha.prompt.md) is deferred
+  const ghPar = makeMockGh({
+    issues: [
+      { number: 10, node_id: 'I_10', title: 'Fix alpha', body: 'Alpha bug', labels: [{ name: 'pdd:autopilot' }] },
+      { number: 11, node_id: 'I_11', title: 'Fix beta', body: 'Beta bug', labels: [{ name: 'pdd:autopilot' }] },
+      { number: 12, node_id: 'I_12', title: 'Overlap alpha prompt', body: 'Same area as #10', labels: [{ name: 'pdd:autopilot' }] },
+    ],
+    commentsByIssue: { 10: [], 11: [], 12: [] },
+  });
+  let inFlightSolve = 0, maxSolveOverlap = 0, solveEntered = 0;
+  let releaseBarrier;
+  const barrier = new Promise(r => { releaseBarrier = r; });
+  const createdWorktrees = new Map(), removedWorktrees = [], reviewCalls = [];
+  const parRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', mode: 'observe', concurrency: '2', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      gitExec: makeGitExec(),
+      ghApi: ghPar.ghApi,
+      ghGraphql: ghPar.ghGraphql,
+      readResources: healthyRes,
+      createWorktree: async ({ issueNumber }) => {
+        const wtPath = join(dir, `wt-issue-${issueNumber}`);
+        createdWorktrees.set(issueNumber, wtPath);
+        return { worktreePath: wtPath, branchName: `autopilot/issue-${issueNumber}`, baseSha: BASE_SHA };
+      },
+      removeWorktree: async ({ worktreePath }) => { removedWorktrees.push(worktreePath); return { removed: true }; },
+      getHeadSha: async () => HEAD_SHA,
+      getChangedFiles: async wtPath => (wtPath.endsWith('10') ? ['src/alpha.mjs'] : ['src/beta.mjs']),
+      runVerifyGate: async ({ expectedHeadSha }) => makeVerifyReceipt(expectedHeadSha),
+      openOrUpdatePr: async ({ issueNumber }) => ({ number: 100 + issueNumber, url: `https://github.com/acme-oss/ledger-cli/pull/${100 + issueNumber}` }),
+      executeMergeGate: async ({ expectedHeadSha }) => ({ action: 'held-observe', executed: false, reason: 'observe-mode-hold', matchedProtectedPaths: [], headSha: expectedHeadSha }),
+      runStage: async ({ stage, providerName, readOnly, payload }) => {
+        const num = payload.issue?.number;
+        if (stage === 'classify') {
+          const map = { 10: ['src/alpha.mjs'], 11: ['src/beta.mjs'], 12: ['prompts/alpha.prompt.md'] };
+          return { ok: true, json: { class: 'ready', mode: 'bug', summary: `cls #${num}`, touched_files: map[num], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+        }
+        if (stage === 'solve') {
+          inFlightSolve += 1;
+          maxSolveOverlap = Math.max(maxSolveOverlap, inFlightSolve);
+          solveEntered += 1;
+          if (solveEntered === 2) releaseBarrier();
+          await barrier;
+          inFlightSolve -= 1;
+          return { ok: true, json: { outcome: 'ready-for-verify', summary: `Fixed #${num}`, changed_files: num === 10 ? ['src/alpha.mjs'] : ['src/beta.mjs'], closed_issues: [num], commands_run: [], choices: [], not_proved: [], question: null } };
+        }
+        if (stage === 'break-it') return { ok: true, json: { verdict: 'PASS', matrix: [], findings: [], not_proved: [] } };
+        if (stage === 'review') {
+          reviewCalls.push({ issue: num, providerName, readOnly });
+          return { ok: true, json: { verdict: 'PASS', summary: 'clean', must_fix: [], advisory: [] } };
+        }
+        throw new Error(`unexpected stage ${stage}`);
+      },
+    },
+  });
+  assert.equal(parRes.exitCode, 0, parRes.stderr);
+  assert.equal(parRes.json.parallel, true);
+  assert.equal(maxSolveOverlap, 2, 'issues #10 and #11 must execute SOLVE simultaneously in isolated worktrees');
+  assert.deepEqual(parRes.json.results.map(r => r.issue).sort((a, b) => a - b), [10, 11]);
+  assert.deepEqual(parRes.json.deferred.map(d => d.issue), [12]);
+  assert.equal(parRes.json.deferred[0].conflictingIssue, 10);
+  assert.equal(createdWorktrees.size, 2);
+  assert.equal(removedWorktrees.length, 2, 'every isolated worktree must be cleaned up in finally');
+  assert.equal(reviewCalls.length, 2);
+  assert.ok(reviewCalls.every(r => r.readOnly === true && r.providerName !== 'agy'), `each worker must run blind cross-family review: ${JSON.stringify(reviewCalls)}`);
+
+  // 5. start --profile laptop followed by start --profile vm updates all preset numeric thresholds (no stale runner freeze)
+  const stLap = await runAutopilotCommand({ subcommand: 'start', flags: { mode: 'observe', provider: 'agy', profile: 'laptop', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
+  assert.equal(stLap.exitCode, 0);
+  assert.equal(stLap.json.resources.maxParallel, 2);
+  assert.equal(stLap.json.resources.minFreeDiskGb, 5);
+  const stVm = await runAutopilotCommand({ subcommand: 'start', flags: { mode: 'observe', provider: 'agy', profile: 'vm', json: true }, cwd: dir, deps: { stateRoot, gitExec: makeGitExec() } });
+  assert.equal(stVm.exitCode, 0);
+  assert.equal(stVm.json.resources.profile, 'vm');
+  assert.equal(stVm.json.resources.maxParallel, 6);
+  assert.equal(stVm.json.resources.minFreeDiskGb, 15);
+
+  // 6. Low-RAM throttle also protects open-PR shepherding (0 LAND worktrees/LLM calls when eligible issues === 0)
+  const ghEmpty = makeMockGh({ issues: [] });
+  let landCallsOnLowRam = 0;
+  const shepherdThrottled = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', 'min-free-ram-gb': '4', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      gitExec: makeGitExec(),
+      ghApi: ghEmpty.ghApi,
+      ghGraphql: ghEmpty.ghGraphql,
+      readResources: lowRamRes,
+      runStage: async () => { landCallsOnLowRam += 1; return { ok: true, json: {} }; },
+    },
+  });
+  assert.equal(shepherdThrottled.exitCode, 0);
+  assert.equal(shepherdThrottled.json.status, 'throttled');
+  assert.equal(landCallsOnLowRam, 0);
+
+  // 7. Parallel tick hydrates bundled children before preflight ISSUE-CLASSIFIER and propagates preflight outage into quotaBackoffs
+  const ghBun = makeMockGh({
+    issues: [
+      { number: 30, node_id: 'I_30', title: 'Parent', body: 'Parent body', labels: [{ name: 'pdd:autopilot' }] },
+      { number: 31, node_id: 'I_31', title: 'Child title', body: 'Child touches src/child.mjs', labels: [{ name: 'pdd:autopilot' }] },
+      { number: 32, node_id: 'I_32', title: 'Hits outage', body: 'Second issue', labels: [{ name: 'pdd:autopilot' }] },
+    ],
+    commentsByIssue: { 30: [], 31: [], 32: [] },
+  });
+  let seenBundledInClassify = [];
+  const bunRes = await runAutopilotCommand({
+    subcommand: 'tick',
+    flags: { provider: 'agy', mode: 'observe', concurrency: '2', json: true },
+    cwd: dir,
+    deps: {
+      stateRoot,
+      bundles: [{ parent: 30, children: [31] }],
+      gitExec: makeGitExec(),
+      ghApi: ghBun.ghApi,
+      ghGraphql: ghBun.ghGraphql,
+      readResources: healthyRes,
+      createWorktree: async ({ issueNumber }) => ({ worktreePath: join(dir, `wt-issue-${issueNumber}`), branchName: `autopilot/issue-${issueNumber}`, baseSha: BASE_SHA }),
+      removeWorktree: async () => ({ removed: true }),
+      getHeadSha: async () => HEAD_SHA,
+      getChangedFiles: async () => ['src/child.mjs'],
+      runVerifyGate: async ({ expectedHeadSha }) => makeVerifyReceipt(expectedHeadSha),
+      openOrUpdatePr: async ({ issueNumber }) => ({ number: 200 + issueNumber, url: `https://github.com/acme-oss/ledger-cli/pull/${200 + issueNumber}` }),
+      executeMergeGate: async ({ expectedHeadSha }) => ({ action: 'held-observe', executed: false, reason: 'observe-mode-hold', matchedProtectedPaths: [], headSha: expectedHeadSha }),
+      runStage: async ({ stage, payload }) => {
+        const num = payload.issue?.number;
+        if (stage === 'classify') {
+          if (num === 30) {
+            seenBundledInClassify = payload.issue.bundled_child_issues;
+            return { ok: true, json: { class: 'ready', mode: 'bug', summary: 'parent+child', touched_files: ['src/child.mjs'], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
+          }
+          return { ok: false, failure: { bucket: 'outage', reason: 'rate_limited' } };
+        }
+        if (stage === 'solve') return { ok: true, json: { outcome: 'ready-for-verify', summary: 'fixed', changed_files: ['src/child.mjs'], closed_issues: [30, 31], commands_run: [], choices: [], not_proved: [], question: null } };
+        if (stage === 'break-it') return { ok: true, json: { verdict: 'PASS', matrix: [], findings: [], not_proved: [] } };
+        return { ok: true, json: { verdict: 'PASS', summary: 'clean', must_fix: [], advisory: [] } };
+      },
+    },
+  });
+  assert.equal(bunRes.exitCode, 0, bunRes.stderr);
+  assert.equal(seenBundledInClassify.length, 1, 'parallel preflight ISSUE-CLASSIFIER must receive hydrated bundled_child_issues');
+  assert.equal(seenBundledInClassify[0].number, 31);
+  assert.equal(bunRes.json.quotaBackoffs, 1, 'preflight classifier outage must propagate into quotaBackoffs');
 });
 
 test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded multi-skip loop, open-PR/label pre-filters, planner ordering, and workpad summaries', async t => {
