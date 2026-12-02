@@ -713,7 +713,68 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         &mut runner,
     );
     if as_json {
-        if let Ok(encoded) = serde_json::to_string_pretty(&res) {
+        let (manifest_val, graph_facts_val) =
+            collect_linked_manifest(&real_root, &allowed_files, &targets);
+        let selected_info =
+            select_review_checklists(mode, &targets, &manifest_val, &graph_facts_val, &[]);
+        let ai_status = if res.error.is_some() {
+            "unavailable"
+        } else {
+            "ok"
+        };
+        let summary_line = if res.findings.is_empty() {
+            format!(
+                "AI lint OK ({}, {} checklist(s), 0 findings).",
+                res.provider,
+                res.checklists.len()
+            )
+        } else {
+            format!(
+                "AI lint: {} finding(s) ({}, {} checklist(s)).",
+                res.findings.len(),
+                res.provider,
+                res.checklists.len()
+            )
+        };
+        let payload = serde_json::json!({
+            "schema_version": "pdd.ai-lint.v2",
+            "ok": res.ok,
+            "exit_code": res.exit_code,
+            "advisory_only": true,
+            "ai_status": ai_status,
+            "ai_warning": res.error,
+            "cached": res.cache_hit,
+            "cache_key": res.cache_key,
+            "mode": res.mode,
+            "provider": res.provider,
+            "provider_mode": "local",
+            "model": model,
+            "checklists": res.checklists,
+            "checklist_reasons": selected_info.reasons(),
+            "targets": targets.iter().map(|t| serde_json::json!({
+                "path": t.path,
+                "kind": t.kind,
+                "lines": t.lines,
+                "is_new": t.is_new,
+                "native_only": t.native_only,
+            })).collect::<Vec<_>>(),
+            "manifest": manifest_val,
+            "graph_facts": graph_facts_val,
+            "tier0_errors": [],
+            "findings": res.findings,
+            "funnel": {
+                "raw_candidates": res.raw_candidates,
+                "quote_verified": res.quote_verified,
+                "quote_dropped": res.quote_dropped,
+                "verifier_ran": res.verifier_ran,
+                "verifier_kept": res.verifier_kept,
+                "verifier_dropped": res.verifier_dropped,
+                "cap7_dropped": res.cap7_dropped,
+            },
+            "warnings": [],
+            "summary_line": summary_line,
+        });
+        if let Ok(encoded) = serde_json::to_string_pretty(&payload) {
             let _ = write_stdout_epipe_safe(&format!("{encoded}\n"));
         }
     } else if let Some(ref err) = res.error {

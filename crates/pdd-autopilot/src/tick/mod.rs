@@ -1744,6 +1744,10 @@ fn cmd_tick_locked(
             )? {
                 ParallelTickResult::Reply(rep) => return Ok(rep),
                 ParallelTickResult::NoReady(rep) => {
+                    let shepherd_hr = || {
+                        let active_now = read_active_workers(state_root, &repo.full_name);
+                        eval_tick_headroom(&ctx, active_now.len(), &[], 0)
+                    };
                     if let Some(pr_reply) = shepherd_open_pr(
                         input,
                         gh,
@@ -1754,6 +1758,7 @@ fn cmd_tick_locked(
                         dry_run,
                         state_root,
                         as_json,
+                        &shepherd_hr,
                     ) {
                         return pr_reply;
                     }
@@ -1817,6 +1822,10 @@ fn cmd_tick_locked(
     }
 
     if req_issue.is_none() {
+        let shepherd_hr = || {
+            let active_now = read_active_workers(state_root, &repo.full_name);
+            eval_tick_headroom(&ctx, active_now.len(), &[], 0)
+        };
         if let Some(pr_reply) = shepherd_open_pr(
             input,
             gh,
@@ -1827,6 +1836,7 @@ fn cmd_tick_locked(
             dry_run,
             state_root,
             as_json,
+            &shepherd_hr,
         ) {
             return pr_reply;
         }

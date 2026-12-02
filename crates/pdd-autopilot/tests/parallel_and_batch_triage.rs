@@ -94,6 +94,7 @@ fn init_test_repo(max_triage: u32, max_concurrent: u32) -> (TempDir, PathBuf) {
 
 struct ParallelGh {
     issues: Mutex<Vec<Value>>,
+    open_pulls: Mutex<Vec<Value>>,
     comments: Mutex<BTreeMap<u64, Vec<Value>>>,
     timeline: Mutex<BTreeMap<u64, Vec<Value>>>,
     next_id: Mutex<u64>,
@@ -104,6 +105,7 @@ impl ParallelGh {
     fn new(issues: Vec<Value>) -> Self {
         Self {
             issues: Mutex::new(issues),
+            open_pulls: Mutex::new(Vec::new()),
             comments: Mutex::new(BTreeMap::new()),
             timeline: Mutex::new(BTreeMap::new()),
             next_id: Mutex::new(500),
@@ -124,6 +126,12 @@ impl GhClient for ParallelGh {
             return Ok(Value::Array(self.issues.lock().unwrap().clone()));
         }
         if path.starts_with("repos/org/repo/pulls?state=open") {
+            return Ok(Value::Array(self.open_pulls.lock().unwrap().clone()));
+        }
+        if path.contains("/check-runs") {
+            return Ok(json!({ "check_runs": [] }));
+        }
+        if path.contains("/pulls/") && path.contains("/comments") {
             return Ok(json!([]));
         }
         if method == "POST" && path == "repos/org/repo/pulls" {
@@ -280,6 +288,11 @@ impl GhClient for ParallelGh {
         if query.contains("closingIssuesReferences") {
             return Ok(json!({
                 "data": { "repository": { "pullRequests": { "nodes": [] } } }
+            }));
+        }
+        if query.contains("reviewThreads") {
+            return Ok(json!({
+                "data": { "repository": { "pullRequest": { "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": [] } } } }
             }));
         }
         Ok(json!({ "data": {} }))
@@ -865,5 +878,125 @@ fn tick_parallel_pool_runs_disjoint_issues_concurrently_and_defers_stem_and_unkn
     assert!(
         read_active_workers(&state_root, "org/repo").is_empty(),
         "all active workers must be unregistered after pool finishes"
+    );
+}
+
+#[test]
+fn tick_shepherd_throttles_on_low_ram_and_disk_before_claiming_pr() {
+    let (_tmp, repo) = init_test_repo(5, 1);
+    let state_root = _tmp.path().join("state");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    );
+    let head_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+
+    let gh = ParallelGh::new(vec![]);
+    gh.open_pulls.lock().unwrap().push(json!({
+        "number": 77,
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "merged_at": null,
+        "title": "Failing PR needing shepherd",
+        "labels": [{"name": "pdd:auto"}],
+        "head": {
+            "ref": "autopilot/issue-77",
+            "sha": head_sha,
+            "repo": {"full_name": "org/repo"}
+        },
+        "base": {"ref": "main"},
+        "mergeable": false,
+        "mergeable_state": "dirty"
+    }));
+
+    let wt_root = default_worktree_root_for(&state_root, &repo);
+    fs::create_dir_all(&wt_root).unwrap();
+    let stale_wt = wt_root.join("issue-999");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            stale_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let stage_calls = Arc::new(Mutex::new(0usize));
+    let sc = Arc::clone(&stage_calls);
+    let runner: Box<StageRunnerFn> = Box::new(move |_, _, _, _, _, _| {
+        *sc.lock().unwrap() += 1;
+        ok_stage(json!({"outcome": "landed"}))
+    });
+
+    // 1. Low RAM triggers shepherd throttle before claiming PR #77 (0 mutations, 0 stage runs).
+    let mut ram_flags = BTreeMap::new();
+    ram_flags.insert("json".to_string(), AutopilotFlag::Bool(true));
+    ram_flags.insert(
+        "min-free-ram-gb".to_string(),
+        AutopilotFlag::Text("512".to_string()),
+    );
+    let rep_ram = run_autopilot_command(&AutopilotCommandInput {
+        subcommand: "tick",
+        args: &[],
+        flags: &ram_flags,
+        cwd: &repo,
+        env: &env,
+        state_root: Some(&state_root),
+        base_ref: Some("main"),
+        now_override_ms: Some(1_700_000_000_000),
+        gh: Some(&gh),
+        stage_runner: Some(runner.as_ref()),
+        pdd_bin: None,
+        available_providers: Some(&["codex".to_string(), "claude".to_string()]),
+        skip_live_health: true,
+    });
+    assert_eq!(rep_ram.exit_code, 0, "stderr={}", rep_ram.stderr);
+    let rj = rep_ram.json.as_ref().unwrap();
+    assert_eq!(rj["status"].as_str(), Some("throttled"), "rj={rj}");
+    assert_eq!(rj["stage"].as_str(), Some("land"), "rj={rj}");
+    assert_eq!(rj["prNumber"].as_u64(), Some(77), "rj={rj}");
+    assert_eq!(*stage_calls.lock().unwrap(), 0, "must not spawn LAND stage");
+    assert!(
+        gh.mutations.lock().unwrap().is_empty(),
+        "must make 0 GitHub mutations when throttled"
+    );
+
+    // 2. Low disk triggers shepherd throttle AND prunes stale worktree!
+    let mut disk_flags = BTreeMap::new();
+    disk_flags.insert("json".to_string(), AutopilotFlag::Bool(true));
+    disk_flags.insert(
+        "min-free-disk-gb".to_string(),
+        AutopilotFlag::Text("4095".to_string()),
+    );
+    let rep_disk = run_autopilot_command(&AutopilotCommandInput {
+        subcommand: "tick",
+        args: &[],
+        flags: &disk_flags,
+        cwd: &repo,
+        env: &env,
+        state_root: Some(&state_root),
+        base_ref: Some("main"),
+        now_override_ms: Some(1_700_000_010_000),
+        gh: Some(&gh),
+        stage_runner: Some(runner.as_ref()),
+        pdd_bin: None,
+        available_providers: Some(&["codex".to_string(), "claude".to_string()]),
+        skip_live_health: true,
+    });
+    assert_eq!(rep_disk.exit_code, 0, "stderr={}", rep_disk.stderr);
+    let dj = rep_disk.json.as_ref().unwrap();
+    assert_eq!(dj["status"].as_str(), Some("throttled"), "dj={dj}");
+    assert_eq!(dj["stage"].as_str(), Some("land"), "dj={dj}");
+    assert!(
+        !stale_wt.exists(),
+        "stale worktree must be pruned on low disk"
+    );
+    assert!(
+        gh.mutations.lock().unwrap().is_empty(),
+        "must make 0 GitHub mutations when throttled"
     );
 }

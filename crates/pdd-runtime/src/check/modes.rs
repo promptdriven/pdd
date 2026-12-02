@@ -12,7 +12,7 @@ use crate::client::archive::{
     capture_source, compute_story_dependency_closure, CaptureSourceOptions, CapturedSource,
 };
 use crate::client::auth::resolve_runtime_state_dir;
-use crate::client::state::{load_batch, load_repo_state, save_batch, BatchRow};
+use crate::client::state::{load_batch, load_batch_summary, load_repo_state, save_batch, BatchRow};
 use crate::client::{is_terminal_job_state, RuntimeClient};
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
 use pdd_core::discovery::{discover_project, select_tests, DiscoveredProject, MatchedTest};
@@ -597,13 +597,32 @@ pub(crate) fn run_read_mode(
                 }
             }
         }
-        let raw_json = render_json(
-            &record.rows,
-            Some(&record.batch),
-            record.report_url.as_deref(),
-            &read_warnings,
-        );
-        crate::check::uncited::attach_uncited_to_json(&raw_json, exit_code, &state_dir, real_root)
+        if let Some(mut saved) = load_batch_summary(&state_dir, &record.batch) {
+            if let Some(obj) = saved.as_object_mut() {
+                obj.insert("exit_code".to_string(), Value::Number(exit_code.into()));
+            }
+            let raw_saved = serde_json::to_string(&saved).unwrap_or_else(|_| {
+                render_json(
+                    &record.rows,
+                    Some(&record.batch),
+                    record.report_url.as_deref(),
+                    &read_warnings,
+                )
+            });
+            crate::check::uncited::attach_uncited_to_json(
+                &raw_saved, exit_code, &state_dir, real_root,
+            )
+        } else {
+            let raw_json = render_json(
+                &record.rows,
+                Some(&record.batch),
+                record.report_url.as_deref(),
+                &read_warnings,
+            );
+            crate::check::uncited::attach_uncited_to_json(
+                &raw_json, exit_code, &state_dir, real_root,
+            )
+        }
     } else {
         let base_text = render_text(
             &record.rows,
@@ -664,10 +683,15 @@ pub(crate) fn run_reconcile_mode(
             let result = serde_json::json!({
                 "schema_version": "pdd-runtime.batch-reconciliation.v1",
                 "batch": trimmed,
+                "repo": record.root,
                 "status": "already-resolved",
+                "reconciled_at": crate::check::reconcile::now_iso_utc(),
+                "ttl_hours": crate::check::reconcile::default_reconcile_ttl_hours(),
                 "settled_count": 0,
                 "terminated_count": 0,
                 "expired_count": 0,
+                "active_count": 0,
+                "unavailable_count": 0,
                 "cleared_count": 0,
                 "remaining_unresolved_count": 0,
                 "rows": []
@@ -774,7 +798,11 @@ pub(crate) fn run_reconcile_stale_mode(
     if !any_unresolved {
         let result = serde_json::json!({
             "schema_version": "pdd-runtime.stale-reconciliation.v1",
+            "repo": real_root.to_string_lossy(),
+            "reconciled_at": crate::check::reconcile::now_iso_utc(),
+            "ttl_hours": crate::check::reconcile::default_reconcile_ttl_hours(),
             "batches_inspected": 0,
+            "batches_cleared": 0,
             "cleared_count": 0,
             "remaining_unresolved_count": 0,
             "batches": []

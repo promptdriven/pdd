@@ -489,11 +489,20 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 fn resolve_upgrade_install(
     opts: &CliUpgradeOptions<'_>,
 ) -> (InstallClassification, Option<PathBuf>) {
-    let explicit_native = opts
-        .current_bin
-        .filter(|p| is_native_binary(p))
-        .map(Path::to_path_buf)
-        .or_else(current_exe_if_pdd_binary);
+    // When invoked through the npm/Node wrapper (`bin/pdd.mjs`), `PDD_LAUNCHER=npm-native`
+    // is set so `pdd upgrade` classifies the wrapper package root (e.g. `git-checkout` or
+    // `npm-global`). Standalone native binaries never set `PDD_LAUNCHER=npm-native` and
+    // always resolve as `native-binary` first (preserving wave-C item 3).
+    let launched_via_npm_wrapper =
+        opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native");
+    let explicit_native = if launched_via_npm_wrapper {
+        None
+    } else {
+        opts.current_bin
+            .filter(|p| is_native_binary(p))
+            .map(Path::to_path_buf)
+            .or_else(current_exe_if_pdd_binary)
+    };
     if let Some(native_bin) = explicit_native {
         let real_root =
             fs::canonicalize(opts.package_root).unwrap_or_else(|_| opts.package_root.to_path_buf());

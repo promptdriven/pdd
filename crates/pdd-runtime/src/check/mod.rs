@@ -23,7 +23,7 @@ use crate::check::concurrency::{
 };
 use crate::check::ergonomics::{
     auto_reconcile_stale_if_needed, compute_eligible_targeted_slices, load_repo_check_batch,
-    select_unresolved_batch_tests, TargetedScenarioClassification,
+    select_unresolved_batch_tests,
 };
 use crate::check::modes::{
     collect_captured_simulated_resources, run_files_preview, run_local_scenario_lint,
@@ -31,8 +31,9 @@ use crate::check::modes::{
     verify_batch_owner,
 };
 use crate::check::outcome::{
-    client_advice_for_test, lint_fail_closed, render_remote_lint_outcome_with_cap,
-    selected_compatibility_for_test,
+    client_advice_for_test, emit_unreachable_runtime_outcome, format_sse_stage_progress,
+    is_clause_table_invalid_request, lint_fail_closed, maybe_promote_targeted_slice,
+    post_error_batch_row, render_remote_lint_outcome_with_cap, selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
 use crate::check::reconcile::reconcile_check_batch;
@@ -52,10 +53,10 @@ use crate::client::auth::{
 use crate::client::clauses::index_clause_table;
 use crate::client::state::{
     acquire_slot, ci_disables_cache, clear_test_cache, generate_batch_id, load_batch,
-    load_repo_state, prune_expired_batches, read_cached_lint, read_cached_pass_opt_checked,
-    read_last_failed, save_batch, save_batch_summary, save_repo_state, save_run_receipt,
-    write_cached_lint, write_cached_pass, write_last_failed, BatchRecord, BatchRow,
-    CachedLintReceipt, CachedPassEntry,
+    load_batch_summary, load_repo_state, prune_expired_batches, read_cached_lint,
+    read_cached_pass_opt_checked, read_last_failed, save_batch, save_batch_summary,
+    save_repo_state, save_run_receipt, write_cached_lint, write_cached_pass, write_last_failed,
+    BatchRecord, BatchRow, CachedLintReceipt, CachedPassEntry,
 };
 use crate::client::{
     append_source_provenance, capacity_has_feature, engine_mismatch_warning, CapacityInfo,
@@ -121,89 +122,6 @@ pub struct CheckOptionsExt {
     pub live_local: LiveLocalOptions,
     pub skip_auto_reconcile: bool,
     pub suppress_stdout: bool,
-}
-
-fn maybe_promote_targeted_slice(
-    row: &mut BatchRow,
-    job: &Value,
-    eligible_slices: &HashMap<String, TargetedScenarioClassification>,
-) -> bool {
-    let Some(cls) = eligible_slices.get(&row.test) else {
-        return false;
-    };
-    let not_checked_downgrade = (row.state == "not_run" || row.state == "not run")
-        && row.reason_code.as_deref() == Some("criteria-not-checked")
-        && row.failed_checks.as_ref().is_none_or(Vec::is_empty)
-        && row.refusals.as_ref().is_none_or(Vec::is_empty);
-    if !not_checked_downgrade {
-        return false;
-    }
-    let allowed: HashSet<&str> = cls.sibling_covered_ids.iter().map(String::as_str).collect();
-    let not_checked = job
-        .get("result")
-        .and_then(|r| r.get("not_checked"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !not_checked.is_empty()
-        && !not_checked.iter().all(|item| {
-            item.get("criterion_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| allowed.contains(id))
-        })
-    {
-        return false;
-    }
-    row.state = "passed".to_string();
-    row.reason_code = None;
-    row.reason = None;
-    row.targeted_scenario = Some(true);
-    let sibling_vals: Vec<Value> = if !not_checked.is_empty() {
-        not_checked
-    } else {
-        cls.sibling_covered_ids
-            .iter()
-            .map(|id| serde_json::json!({ "criterion_id": id }))
-            .collect()
-    };
-    row.sibling_covered_criteria = Some(sibling_vals);
-    true
-}
-
-fn emit_unreachable_runtime_outcome(
-    selected_tests: &[MatchedTest],
-    opts: &CheckOptions,
-    code: &str,
-    message: &str,
-    warnings: &[String],
-) -> i32 {
-    let clean_msg = normalize_runtime_hints(message, true);
-    write_stderr_safe(&format!("{clean_msg}\n"));
-    if opts.json {
-        let rows: Vec<BatchRow> = selected_tests
-            .iter()
-            .map(|t| {
-                let mut row = empty_batch_row(t, "not_run", opts.max_calls);
-                row.reason_code = Some(code.to_string());
-                row.reason = Some(clean_msg.clone());
-                row.calls = Some(Value::Number(0.into()));
-                row.accounting_complete = Some(true);
-                row.note = Some(serde_json::json!({ "code": Value::Null, "message": clean_msg }));
-                row
-            })
-            .collect();
-        let raw_json = render_json(&rows, None, None, warnings);
-        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw_json) {
-            if let Some(obj) = doc.as_object_mut() {
-                obj.insert("exit_code".to_string(), Value::Number(4.into()));
-            }
-            let _ = write_stdout_epipe_safe(&format!("{doc}\n"));
-        } else {
-            let _ = write_stdout_epipe_safe(&raw_json);
-        }
-        return 4;
-    }
-    4
 }
 
 pub fn run_check(
@@ -526,8 +444,15 @@ pub fn run_check_ext(
             .collect();
         if failed_paths.is_empty() {
             if opts.json {
-                let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
-                let raw = render_json(&prev.rows, Some(retry_batch), first_url, &[]);
+                let raw = if let Some(saved) = load_batch_summary(&state_dir, retry_batch) {
+                    serde_json::to_string(&saved).unwrap_or_else(|_| {
+                        let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
+                        render_json(&prev.rows, Some(retry_batch), first_url, &[])
+                    })
+                } else {
+                    let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
+                    render_json(&prev.rows, Some(retry_batch), first_url, &[])
+                };
                 let with_u = uncited::attach_uncited_to_json(&raw, 0, &state_dir, &real_root);
                 let _ = write_stdout_epipe_safe(&format!("{with_u}\n"));
             } else {
@@ -590,7 +515,14 @@ pub fn run_check_ext(
             }
         }
     } else if opts.affected {
-        select_affected_stories(&real_root, &found)
+        let affected = select_affected_stories(&real_root, &found);
+        if affected.is_empty() && !opts.files {
+            // Matches JS conservative selection: when no changed prompt/story/test paths are
+            // detected in `--affected` check mode, select all repo Story tests conservatively.
+            select_tests(&found, &[]).selected().to_vec()
+        } else {
+            affected
+        }
     } else {
         let prompt_args = opts.lint_only
             && !norm_words.is_empty()
@@ -882,7 +814,8 @@ pub fn run_check_ext(
                 if opts.json && e.code() == "transport-error" {
                     return emit_unreachable_runtime_outcome(
                         &selected_tests,
-                        opts,
+                        opts.max_calls,
+                        opts.json,
                         e.code(),
                         e.message(),
                         captured.warnings(),
@@ -1024,7 +957,8 @@ pub fn run_check_ext(
                 if e.code() == "transport-error" {
                     return emit_unreachable_runtime_outcome(
                         &selected_tests,
-                        opts,
+                        opts.max_calls,
+                        opts.json,
                         e.code(),
                         e.message(),
                         captured.warnings(),
@@ -1725,12 +1659,26 @@ pub fn run_check_ext(
         explicit_selection: !words.is_empty(),
         row_meta: &row_meta_map,
     };
-    let json_rendered = uncited::attach_uncited_to_json(
-        &render_json_with_meta(&rows, Some(&batch_id), &json_warnings, &check_meta),
-        exit_code,
-        &state_dir,
-        &real_root,
-    );
+    let mut base_json = render_json_with_meta(&rows, Some(&batch_id), &json_warnings, &check_meta);
+    if opts.affected {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&base_json) {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.entry("check_selection".to_string()).or_insert_with(|| {
+                    serde_json::json!({
+                        "mode": "affected",
+                        "selected": selected_tests.iter().map(|t| t.path()).collect::<Vec<_>>(),
+                    })
+                });
+                obj.entry("baseline_report".to_string())
+                    .or_insert(Value::Null);
+            }
+            if let Ok(encoded) = serde_json::to_string(&parsed) {
+                base_json = encoded;
+            }
+        }
+    }
+    let json_rendered =
+        uncited::attach_uncited_to_json(&base_json, exit_code, &state_dir, &real_root);
     if let Ok(sum_val) = serde_json::from_str::<Value>(&json_rendered) {
         let _ = save_batch_summary(&state_dir, &batch_id, &sum_val);
     }
@@ -1754,99 +1702,24 @@ pub fn run_check_ext(
             opts.details,
         )
     };
+    let live_bridge_fatal = live_local_enabled
+        && exit_code == 5
+        && !rows.is_empty()
+        && rows.iter().all(|r| {
+            r.reason_code
+                .as_deref()
+                .is_some_and(|c| c.starts_with("live-local-"))
+        });
+    if live_bridge_fatal {
+        if let Some(msg) = rows.first().and_then(|r| r.reason.as_deref()) {
+            write_stderr_safe(&format!("{msg}\n"));
+        }
+        return 5;
+    }
     if !ext.suppress_stdout {
         let _ = write_stdout_epipe_safe(&output);
     }
     exit_code
-}
-
-fn is_clause_table_invalid_request(reply: &crate::client::HttpReply) -> bool {
-    if reply.status() != 400 {
-        return false;
-    }
-    let Some(doc) = reply.json() else {
-        return false;
-    };
-    let err_code = doc
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .or_else(|| doc.get("code"))
-        .and_then(Value::as_str);
-    if err_code == Some("invalid-request") {
-        return true;
-    }
-    doc.get("state").and_then(Value::as_str) == Some("refused")
-        && doc.to_string().contains("invalid-request")
-}
-
-fn format_sse_stage_progress(test_path: &str, doc: &Value) -> Option<(String, String)> {
-    let state = doc.get("state").and_then(Value::as_str).unwrap_or("");
-    let prog = doc.get("progress").and_then(Value::as_object);
-    let stage = doc
-        .get("stage")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| prog.and_then(|p| p.get("stage")).and_then(Value::as_str))
-        .unwrap_or(state);
-    let steps_done = prog
-        .and_then(|p| p.get("steps_done"))
-        .and_then(Value::as_u64);
-    let steps_total = prog
-        .and_then(|p| p.get("steps_total"))
-        .and_then(Value::as_u64)
-        .filter(|&t| t > 0);
-    let step_name = prog
-        .and_then(|p| p.get("step"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let step_part = match (steps_done, steps_total) {
-        (Some(done), Some(total)) => {
-            let idx = (done + 1).min(total);
-            if let Some(name) = step_name {
-                format!("step {idx}/{total} ({name})")
-            } else {
-                format!("step {idx}/{total}")
-            }
-        }
-        _ => step_name.unwrap_or(stage).to_string(),
-    };
-    if step_part.is_empty() {
-        return None;
-    }
-    let key = format!(
-        "{state}|{}|{}|{}",
-        doc.get("stage").and_then(Value::as_str).unwrap_or(""),
-        steps_done.map(|n| n.to_string()).unwrap_or_default(),
-        step_name.unwrap_or("")
-    );
-    Some((key, format!("{test_path}: {step_part}")))
-}
-
-fn post_error_batch_row(
-    test: &MatchedTest,
-    cap: Option<u64>,
-    err: &crate::client::RuntimeHttpError,
-    all_req_ids: &[String],
-    seconds: f64,
-    restarted_once: bool,
-) -> BatchRow {
-    let mut row = empty_batch_row(
-        test,
-        if err.exit_code() == 5 {
-            "not_run"
-        } else {
-            "unknown"
-        },
-        cap,
-    );
-    row.reason_code = Some(err.code().to_string());
-    row.reason = Some(err.message().to_string());
-    row.request_ids = all_req_ids.to_vec();
-    row.calls = Some(Value::String("unknown".to_string()));
-    row.accounting_complete = Some(false);
-    row.seconds = Some(seconds);
-    row.restarted_once = restarted_once.then_some(true);
-    row
 }
 
 fn run_retry_unresolved_mode(

@@ -2,9 +2,15 @@
 //! Exact pure-Rust port of `@promptdriven/runtime-client@1.1.4/src/runtime/runtime-outcome.mjs`
 //! (`lintFailClosed` + `isLazyPendingOnlyCapabilities`).
 
+use crate::check::ergonomics::TargetedScenarioClassification;
+use crate::check::parse::empty_batch_row;
+use crate::check::render::{normalize_runtime_hints, render_json};
+use crate::client::state::BatchRow;
+use pdd_core::discovery::MatchedTest;
+use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1049,4 +1055,177 @@ pub fn render_remote_lint_outcome_with_cap(
         let _ = write_stdout_epipe_safe(&format!("{summary_line}\n"));
     }
     exit_code
+}
+
+pub(crate) fn maybe_promote_targeted_slice(
+    row: &mut BatchRow,
+    job: &Value,
+    eligible_slices: &HashMap<String, TargetedScenarioClassification>,
+) -> bool {
+    let Some(cls) = eligible_slices.get(&row.test) else {
+        return false;
+    };
+    let not_checked_downgrade = (row.state == "not_run" || row.state == "not run")
+        && row.reason_code.as_deref() == Some("criteria-not-checked")
+        && row.failed_checks.as_ref().is_none_or(Vec::is_empty)
+        && row.refusals.as_ref().is_none_or(Vec::is_empty);
+    if !not_checked_downgrade {
+        return false;
+    }
+    let allowed: HashSet<&str> = cls.sibling_covered_ids.iter().map(String::as_str).collect();
+    let not_checked = job
+        .get("result")
+        .and_then(|r| r.get("not_checked"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !not_checked.is_empty()
+        && !not_checked.iter().all(|item| {
+            item.get("criterion_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| allowed.contains(id))
+        })
+    {
+        return false;
+    }
+    row.state = "passed".to_string();
+    row.reason_code = None;
+    row.reason = None;
+    row.targeted_scenario = Some(true);
+    let sibling_vals: Vec<Value> = if !not_checked.is_empty() {
+        not_checked
+    } else {
+        cls.sibling_covered_ids
+            .iter()
+            .map(|id| serde_json::json!({ "criterion_id": id }))
+            .collect()
+    };
+    row.sibling_covered_criteria = Some(sibling_vals);
+    true
+}
+
+pub(crate) fn emit_unreachable_runtime_outcome(
+    selected_tests: &[MatchedTest],
+    max_calls: Option<u64>,
+    json: bool,
+    code: &str,
+    message: &str,
+    warnings: &[String],
+) -> i32 {
+    let clean_msg = normalize_runtime_hints(message, true);
+    write_stderr_safe(&format!("{clean_msg}\n"));
+    if json {
+        let rows: Vec<BatchRow> = selected_tests
+            .iter()
+            .map(|t| {
+                let mut row = empty_batch_row(t, "not_run", max_calls);
+                row.reason_code = Some(code.to_string());
+                row.reason = Some(clean_msg.clone());
+                row.calls = Some(Value::Number(0.into()));
+                row.accounting_complete = Some(true);
+                row.note = Some(serde_json::json!({ "code": Value::Null, "message": clean_msg }));
+                row
+            })
+            .collect();
+        let raw_json = render_json(&rows, None, None, warnings);
+        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw_json) {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("exit_code".to_string(), Value::Number(4.into()));
+            }
+            let _ = write_stdout_epipe_safe(&format!("{doc}\n"));
+        } else {
+            let _ = write_stdout_epipe_safe(&raw_json);
+        }
+        return 4;
+    }
+    4
+}
+
+pub(crate) fn is_clause_table_invalid_request(reply: &crate::client::HttpReply) -> bool {
+    if reply.status() != 400 {
+        return false;
+    }
+    let Some(doc) = reply.json() else {
+        return false;
+    };
+    let err_code = doc
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| doc.get("code"))
+        .and_then(Value::as_str);
+    if err_code == Some("invalid-request") {
+        return true;
+    }
+    doc.get("state").and_then(Value::as_str) == Some("refused")
+        && doc.to_string().contains("invalid-request")
+}
+
+pub(crate) fn format_sse_stage_progress(test_path: &str, doc: &Value) -> Option<(String, String)> {
+    let state = doc.get("state").and_then(Value::as_str).unwrap_or("");
+    let prog = doc.get("progress").and_then(Value::as_object);
+    let stage = doc
+        .get("stage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prog.and_then(|p| p.get("stage")).and_then(Value::as_str))
+        .unwrap_or(state);
+    let steps_done = prog
+        .and_then(|p| p.get("steps_done"))
+        .and_then(Value::as_u64);
+    let steps_total = prog
+        .and_then(|p| p.get("steps_total"))
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0);
+    let step_name = prog
+        .and_then(|p| p.get("step"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let step_part = match (steps_done, steps_total) {
+        (Some(done), Some(total)) => {
+            let idx = (done + 1).min(total);
+            if let Some(name) = step_name {
+                format!("step {idx}/{total} ({name})")
+            } else {
+                format!("step {idx}/{total}")
+            }
+        }
+        _ => step_name.unwrap_or(stage).to_string(),
+    };
+    if step_part.is_empty() {
+        return None;
+    }
+    let key = format!(
+        "{state}|{}|{}|{}",
+        doc.get("stage").and_then(Value::as_str).unwrap_or(""),
+        steps_done.map(|n| n.to_string()).unwrap_or_default(),
+        step_name.unwrap_or("")
+    );
+    Some((key, format!("{test_path}: {step_part}")))
+}
+
+pub(crate) fn post_error_batch_row(
+    test: &MatchedTest,
+    cap: Option<u64>,
+    err: &crate::client::RuntimeHttpError,
+    all_req_ids: &[String],
+    seconds: f64,
+    restarted_once: bool,
+) -> BatchRow {
+    let mut row = empty_batch_row(
+        test,
+        if err.exit_code() == 5 {
+            "not_run"
+        } else {
+            "unknown"
+        },
+        cap,
+    );
+    row.reason_code = Some(err.code().to_string());
+    row.reason = Some(err.message().to_string());
+    row.request_ids = all_req_ids.to_vec();
+    row.calls = Some(Value::String("unknown".to_string()));
+    row.accounting_complete = Some(false);
+    row.seconds = Some(seconds);
+    row.restarted_once = restarted_once.then_some(true);
+    row
 }

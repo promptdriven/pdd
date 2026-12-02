@@ -793,57 +793,130 @@ pub fn run_try_ext(
         }
     };
 
-    // Handle `--save-last`.
+    // Handle `--save-last` (parity with JS `try-doors.mjs::saveLast`).
     if opts.save_last {
         let repo_state = load_repo_state(&state_dir, &real_root);
-        let Some(rec) = repo_state.tries.get(&try_key).or_else(|| {
-            if repo_state.tries.len() == 1 {
-                repo_state.tries.values().next()
-            } else {
-                None
-            }
-        }) else {
-            write_stderr_safe("No active Try session to save from.\n");
-            return 2;
+        let pointer = if primary_test.is_some() {
+            None
+        } else {
+            repo_state.last_door.as_ref()
         };
-        let Some(sid) = rec.get("id").and_then(Value::as_str) else {
-            write_stderr_safe("Saved Try record has no session ID.\n");
-            return 2;
+        if primary_test.is_none() && pointer.is_none() {
+            write_stderr_safe(
+                "pdd: No last command is available. Run a command through the Try command first.\n",
+            );
+            return 125;
+        }
+        let last_doc: Option<Value> = if primary_test.is_some() {
+            repo_state.last_run.clone()
+        } else {
+            pointer
+                .and_then(|p| p.get("last").and_then(Value::as_str))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         };
-        let state_reply = match client.get_json(&format!("/v1/try/{sid}/state"), None) {
-            Ok(r) => r,
-            Err(e) => {
-                write_stderr_safe(&format!("{}\n", e.message()));
-                return e.exit_code();
-            }
+        let Some(last_val) = last_doc else {
+            write_stderr_safe(
+                "pdd: The last command result is unknown; there is no confirmed output to save.\n",
+            );
+            return 125;
         };
-        let Some(last_step) = state_reply
-            .json()
-            .and_then(|v| v.get("last_call").or_else(|| v.get("last_step")))
-        else {
-            write_stderr_safe("No recorded call was found on the active Try session.\n");
-            return 2;
+        if last_val.get("state").and_then(Value::as_str) != Some("confirmed") {
+            write_stderr_safe(
+                "pdd: The last command result is unknown; there is no confirmed output to save.\n",
+            );
+            return 125;
+        }
+        let descriptor: Option<Value> = if primary_test.is_some() {
+            last_val.get("descriptor").cloned()
+        } else {
+            pointer
+                .and_then(|p| p.get("descriptor").and_then(Value::as_str))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         };
         let target_test_path = primary_test
-            .map(|t| t.path())
-            .or_else(|| rec.get("test").and_then(Value::as_str))
-            .unwrap_or(&try_key);
+            .map(|t| t.path().to_string())
+            .or_else(|| {
+                descriptor
+                    .as_ref()
+                    .and_then(|d| d.get("originalPath").and_then(Value::as_str))
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| try_key.clone());
         let target_story_path = primary_test
-            .and_then(|t| t.story_path())
-            .or_else(|| rec.get("story_path").and_then(Value::as_str));
+            .and_then(|t| t.story_path().map(String::from))
+            .or_else(|| {
+                descriptor
+                    .as_ref()
+                    .and_then(|d| d.get("storyPath").and_then(Value::as_str))
+                    .map(String::from)
+            });
+        let input_val = last_val.get("input").cloned().unwrap_or(Value::Null);
+        let input_world = last_val.get("inputWorld").cloned().unwrap_or(Value::Null);
+        let result_val = last_val.get("result").cloned().unwrap_or(Value::Null);
+        let manual = format!(
+            "Nothing added. To write the right expected value by hand, edit {target_test_path}: add the input to steps and the expected value to checks (target: \"result\", op: \"equals\", value: your correct answer).\n"
+        );
+        let _ = write_stdout_epipe_safe(&format!(
+            "Input:\n{}\nData before:\n{}\nOutput:\n{}\n",
+            serde_json::to_string_pretty(&input_val).unwrap_or_else(|_| "null".into()),
+            serde_json::to_string_pretty(&input_world).unwrap_or_else(|_| "null".into()),
+            serde_json::to_string_pretty(&result_val).unwrap_or_else(|_| "null".into()),
+        ));
+        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout());
+        if !is_tty {
+            write_stderr_safe(&format!(
+                "A person must answer \"Is this answer right? [y/N]\" in a terminal. {manual}"
+            ));
+            return 125;
+        }
+        let _ = write_stdout_epipe_safe("Is this answer right? [y/N]\n");
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            let _ = write_stdout_epipe_safe(&manual);
+            return 0;
+        }
+        let step_id = format!(
+            "try-{}",
+            last_val.get("id").and_then(Value::as_str).unwrap_or("last")
+        );
+        let entry_path = descriptor
+            .as_ref()
+            .and_then(|d| d.get("prompt").and_then(Value::as_str))
+            .unwrap_or("");
+        let operation = descriptor
+            .as_ref()
+            .and_then(|d| d.get("operation").and_then(Value::as_str))
+            .unwrap_or("");
+        let new_step = serde_json::json!({
+            "step_id": step_id,
+            "entry_path": entry_path,
+            "operation": operation,
+            "input": input_val,
+            "checks": [{
+                "criterion_id": descriptor.as_ref().and_then(|d| d.get("criterion").and_then(Value::as_str)).unwrap_or("ac-1"),
+                "target": "result",
+                "path": "",
+                "op": "equals",
+                "value": result_val,
+            }],
+        });
         return match save_door_case_to_repo(
             &real_root,
-            target_test_path,
-            target_story_path,
-            last_step,
+            &target_test_path,
+            target_story_path.as_deref(),
+            &new_step,
         ) {
             Ok(msg) => {
                 let _ = write_stdout_epipe_safe(&format!("{msg}\n"));
                 0
             }
             Err(msg) => {
-                write_stderr_safe(&format!("{msg}\n"));
-                2
+                write_stderr_safe(&format!("pdd: {msg}\n"));
+                125
             }
         };
     }
@@ -1162,6 +1235,30 @@ pub fn run_try_ext(
             .and_then(|s| s.get("operation"))
             .and_then(Value::as_str)
             .unwrap_or("main");
+        if !entry_path.is_empty() {
+            if let Ok(pr) = read_prompt(
+                &real_root,
+                found.visible_set(),
+                entry_path,
+                found.workspace(),
+            ) {
+                if let Err((code, _)) = crate::direct::program::resolve_direct_cli_entry(pr.text())
+                {
+                    if let Some(ref b) = live_bridge {
+                        b.close(&client, Some(&session_id));
+                    }
+                    let _ = client.delete_path(
+                        &format!("/v1/try/{session_id}"),
+                        &Uuid::new_v4().to_string(),
+                    );
+                    write_stderr_safe(
+                        "pdd: This Story is not a command-line program.
+",
+                    );
+                    return code;
+                }
+            }
+        }
         let cmd_name = primary_test.map(|t| t.story()).unwrap_or("app");
         let code = match open_cli_door(&CliDoorSpec {
             real_root: &real_root,
@@ -1293,6 +1390,33 @@ fn open_new_try(
     opts: &TryOptions,
 ) -> Result<OpenedTry, (i32, String)> {
     if opts.product {
+        let mut selected_parts: Vec<String> = opts
+            .parts
+            .as_deref()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if selected_parts.is_empty() {
+            selected_parts.push("app".to_string());
+        }
+        let has_part_map = captured.sources().iter().any(|f| {
+            let p = f.path();
+            selected_parts
+                .iter()
+                .any(|part| p == format!("app/maps/{part}.json"))
+        });
+        if !has_part_map {
+            return Err((
+                4,
+                "invalid-product-map: No screen is available: the selected product parts have no app map; Runtime v1 requires an initial screen."
+                    .to_string(),
+            ));
+        }
         client.check_product_parts_support()?;
     }
     let req_id = Uuid::new_v4().to_string();
@@ -1424,6 +1548,17 @@ fn open_new_try(
         .to_string();
     let cap = sess.get("max_calls").and_then(Value::as_u64);
     let rem = sess.get("remaining_calls").and_then(Value::as_u64);
+    if let (Some(req_cap), Some(got_cap)) = (opts.max_calls, cap) {
+        if got_cap != req_cap {
+            let _ = client.delete_path(&format!("/v1/try/{sid}"), &Uuid::new_v4().to_string());
+            return Err((
+                5,
+                format!(
+                    "The interpreter confirmed a budget of {got_cap} calls instead of {req_cap}. Stopping the Try."
+                ),
+            ));
+        }
+    }
     Ok(OpenedTry {
         session_id: sid,
         url,

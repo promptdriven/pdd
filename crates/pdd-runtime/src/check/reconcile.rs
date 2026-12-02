@@ -939,13 +939,31 @@ pub fn reconcile_check_batch(
         "partial"
     };
 
+    let active_count = row_reports
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("active"))
+        .count() as u64;
+    let unavailable_count = row_reports
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.get("status").and_then(Value::as_str),
+                Some("unresolved" | "unavailable")
+            )
+        })
+        .count() as u64;
     Ok(serde_json::json!({
         "schema_version": "pdd-runtime.batch-reconciliation.v1",
         "batch": batch_id,
+        "repo": record.root,
+        "reconciled_at": now_iso_utc(),
+        "ttl_hours": default_reconcile_ttl_hours(),
         "status": batch_status,
+        "active_count": active_count,
         "settled_count": settled_count,
         "terminated_count": terminated_count,
         "expired_count": expired_count,
+        "unavailable_count": unavailable_count,
         "cleared_count": cleared_count,
         "remaining_unresolved_count": remaining_unresolved_count,
         "rows": row_reports
@@ -999,9 +1017,17 @@ pub fn reconcile_stale_reservations(
         }
     }
 
+    let batches_cleared = reports
+        .iter()
+        .filter(|r| r.get("cleared_count").and_then(Value::as_u64).unwrap_or(0) > 0)
+        .count() as u64;
     Ok(serde_json::json!({
         "schema_version": "pdd-runtime.stale-reconciliation.v1",
+        "repo": real_root.to_string_lossy(),
+        "reconciled_at": now_iso_utc(),
+        "ttl_hours": default_reconcile_ttl_hours(),
         "batches_inspected": inspected,
+        "batches_cleared": batches_cleared,
         "cleared_count": total_cleared,
         "remaining_unresolved_count": total_remaining,
         "batches": reports
@@ -1293,4 +1319,36 @@ pub fn format_stale_reconciliation(record: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+pub(crate) fn now_iso_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3_600;
+    let m = (rem % 3_600) / 60;
+    let s = rem % 60;
+    // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000Z")
+}
+
+pub(crate) fn default_reconcile_ttl_hours() -> u64 {
+    std::env::var("PDD_PRIOR_RESERVATION_TTL_HOURS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&h| h > 0)
+        .unwrap_or(24)
 }

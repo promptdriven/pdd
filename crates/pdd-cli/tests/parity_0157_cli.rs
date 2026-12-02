@@ -659,3 +659,197 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     stop44.store(1, Ordering::Relaxed);
     handle44.join().unwrap();
 }
+
+#[test]
+fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
+    let pdd = env!("CARGO_BIN_EXE_pdd");
+    let home = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+
+    // Minimal repo with one prompt (<pdd-interface> without cli convention), one story, one test.
+    let _ = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status();
+    fs::create_dir_all(repo.path().join("prompts")).unwrap();
+    fs::create_dir_all(repo.path().join("user_stories")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("prompts/calc.prompt.md"),
+        "% calc\n\n<pdd-interface>\n{\"type\":\"module\",\"module\":{\"functions\":[{\"name\":\"add\",\"signature\":\"(a, b)\",\"returns\":\"number\"}]}}\n</pdd-interface>\n\nReturn a + b.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("user_stories/calc.md"),
+        "# Calc\n\n## Acceptance Criteria\n\n1. Adds two numbers.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/calc.json"),
+        r#"{"story_path":"user_stories/calc.md","entry_path":"prompts/calc.prompt.md","criteria":[{"id":"AC1","text":"Adds two numbers."}],"steps":[{"id":"s1","operation":"add","input":{"a":2,"b":3},"checks":[["AC1","result","/sum","equals",5]]}]}"#,
+    )
+    .unwrap();
+    let fake_bin = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gh_path = fake_bin.path().join("gh");
+        fs::write(
+            &gh_path,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo gho_matrix_tok; exit 0; fi\nif [ \"$1\" = \"api\" ] && [ \"$2\" = \"user\" ]; then echo \"octocat 12345\"; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let codex_path = fake_bin.path().join("codex");
+        fs::write(
+            &codex_path,
+            "#!/bin/sh\necho '{\"findings\":[],\"summary\":\"ok\"}'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let full_path = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. `pdd test --reconcile-stale --json` emits all 9 canonical JS keys.
+    let rec_stale = Command::new(pdd)
+        .args(["test", "--reconcile-stale", "--json"])
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &full_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        rec_stale.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rec_stale.stderr)
+    );
+    let j_stale: Value = serde_json::from_slice(&rec_stale.stdout).unwrap();
+    let stale_keys: Vec<&str> = {
+        let mut ks: Vec<&str> = j_stale
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        ks.sort_unstable();
+        ks
+    };
+    assert_eq!(
+        stale_keys,
+        vec![
+            "batches",
+            "batches_cleared",
+            "batches_inspected",
+            "cleared_count",
+            "reconciled_at",
+            "remaining_unresolved_count",
+            "repo",
+            "schema_version",
+            "ttl_hours",
+        ]
+    );
+
+    // 2. `pdd lint --ai --json` emits all 22 canonical JS `pdd.ai-lint.v2` keys.
+    let lint_ai = Command::new(pdd)
+        .args([
+            "lint",
+            "--ai",
+            "prompts/calc.prompt.md",
+            "--provider",
+            "codex",
+            "--json",
+        ])
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &full_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        lint_ai.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&lint_ai.stderr)
+    );
+    let j_lint: Value = serde_json::from_slice(&lint_ai.stdout).unwrap();
+    let lint_keys: Vec<&str> = {
+        let mut ks: Vec<&str> = j_lint
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        ks.sort_unstable();
+        ks
+    };
+    assert_eq!(
+        lint_keys,
+        vec![
+            "advisory_only",
+            "ai_status",
+            "ai_warning",
+            "cache_key",
+            "cached",
+            "checklist_reasons",
+            "checklists",
+            "exit_code",
+            "findings",
+            "funnel",
+            "graph_facts",
+            "manifest",
+            "mode",
+            "model",
+            "ok",
+            "provider",
+            "provider_mode",
+            "schema_version",
+            "summary_line",
+            "targets",
+            "tier0_errors",
+            "warnings",
+        ]
+    );
+
+    // 3. Direct prompt with `<pdd-interface>` (no `cli` convention) fails closed with exit 125.
+    let direct_non_cli = Command::new(pdd)
+        .args(["prompts/calc.prompt.md", "2", "3"])
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &full_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        direct_non_cli.status.code(),
+        Some(125),
+        "expected exit 125 for non-CLI <pdd-interface> prompt, stderr={}",
+        String::from_utf8_lossy(&direct_non_cli.stderr)
+    );
+
+    // 4. `pdd --save-last` without any confirmed command fails closed with exit 125.
+    let save_last = Command::new(pdd)
+        .args(["--save-last", "calc"])
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", state.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &full_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        save_last.status.code(),
+        Some(125),
+        "expected exit 125 for --save-last without confirmed run, stderr={}",
+        String::from_utf8_lossy(&save_last.stderr)
+    );
+}

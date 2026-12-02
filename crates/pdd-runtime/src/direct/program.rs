@@ -102,6 +102,47 @@ pub fn should_use_direct_program(cwd: &Path, words: &[String], opts: &TryOptions
 pub fn resolve_direct_cli_entry(prompt_text: &str) -> Result<DirectCliEntry, (i32, String)> {
     let blocks = interface_blocks(prompt_text);
     if blocks.is_empty() {
+        // Explicit `<pdd-interface>...</pdd-interface>` blocks are NOT plain-prose CLI prompts;
+        // require an explicit `entries` CLI convention declaration matching JS runtime-client 2.0.
+        if let Some(start) = prompt_text.find("<pdd-interface>") {
+            let after = &prompt_text[start + "<pdd-interface>".len()..];
+            if let Some(end) = after.find("</pdd-interface>") {
+                let raw = after[..end].trim();
+                let mut cli_ops = Vec::new();
+                if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                    let conventions = val
+                        .get("conventions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+                        for (idx, entry) in entries.iter().enumerate() {
+                            let Some(name) = entry.get("operation").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let is_cli = ["input_schema", "result_schema"].iter().all(|k| {
+                                let p = format!("/entries/{idx}/{k}");
+                                conventions.iter().any(|c| {
+                                    c.get("path").and_then(Value::as_str) == Some(p.as_str())
+                                        && c.get("convention").and_then(Value::as_str)
+                                            == Some("cli")
+                                })
+                            });
+                            if is_cli {
+                                cli_ops.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                if cli_ops.len() == 1 {
+                    return Ok(DirectCliEntry {
+                        operation: cli_ops.remove(0),
+                        plain_prose: false,
+                    });
+                }
+            }
+            return Err((125, CLI_PROGRAM_REQUIRED_MSG.to_string()));
+        }
         return Ok(DirectCliEntry {
             operation: "main".to_string(),
             plain_prose: true,

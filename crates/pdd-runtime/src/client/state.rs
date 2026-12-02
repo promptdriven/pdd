@@ -291,6 +291,12 @@ pub struct RepoState {
     pub last_batch: Option<String>,
     #[serde(default)]
     pub tries: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_door: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -684,8 +690,7 @@ pub fn load_repo_state(state_dir: &Path, real_root: &Path) -> RepoState {
     }
     RepoState {
         root: real_root.to_string_lossy().into_owned(),
-        last_batch: None,
-        tries: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

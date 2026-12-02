@@ -8,6 +8,7 @@ use crate::cli_helpers::{
     AutopilotCommandInput, AutopilotCommandReply,
 };
 use crate::ledger::{append_ledger_entry, should_skip_handled_issue};
+use crate::parallel::HeadroomReport;
 use crate::runner::{create_issue_worktree, remove_issue_worktree};
 use crate::verify_gate::is_sha40;
 use crate::workflow::WorkflowConfig;
@@ -35,6 +36,7 @@ pub(super) fn shepherd_open_pr(
     dry_run: bool,
     state_root: &Path,
     as_json: bool,
+    eval_headroom: &dyn Fn() -> HeadroomReport,
 ) -> Option<Result<AutopilotCommandReply, (i32, String, String)>> {
     let raw_pulls = gh
         .rest(
@@ -291,6 +293,41 @@ pub(super) fn shepherd_open_pr(
                     "prNumber": pr_num,
                     "headSha": pr_sha,
                     "strippedUntrustedComments": stripped,
+                }),
+                as_json,
+            )));
+        }
+
+        let hr = eval_headroom();
+        if !hr.can_spawn {
+            let mut m = Map::new();
+            m.insert("event".to_string(), json!("tick"));
+            m.insert("stage".to_string(), json!("land"));
+            m.insert("prNumber".to_string(), json!(pr_num));
+            m.insert("status".to_string(), json!("throttled"));
+            m.insert("mode".to_string(), json!(effective_mode));
+            m.insert("reasons".to_string(), json!(hr.reasons));
+            m.insert("prunedWorktrees".to_string(), json!(hr.pruned_worktrees));
+            let _ = append_ledger_entry(
+                Some(state_root),
+                &repo.full_name,
+                &m,
+                input.now_override_ms,
+                input.env,
+                &[],
+            );
+            return Some(Ok(make_reply(
+                0,
+                &format!("Throttled LAND PR #{pr_num}: {}.", hr.reasons.join("; ")),
+                json!({
+                    "ok": true,
+                    "subcommand": "tick",
+                    "stage": "land",
+                    "prNumber": pr_num,
+                    "mode": effective_mode,
+                    "status": "throttled",
+                    "reasons": hr.reasons,
+                    "prunedWorktrees": hr.pruned_worktrees,
                 }),
                 as_json,
             )));

@@ -584,3 +584,91 @@ fn wave_c_item4_version_metadata_enforces_single_total_deadline_across_headers_a
     );
     let _ = srv_thread.join();
 }
+
+#[test]
+fn npm_native_launcher_skips_git_checkout_upgrade_while_standalone_stays_native_binary() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("pdd-git-checkout");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        format!(r#"{{"name":"@promptdriven/pdd","version":"{BUNDLED_VERSION}"}}"#),
+    )
+    .unwrap();
+    let native_bin = tmp.path().join("pdd");
+    fs::write(&native_bin, b"\x7fELFmocknative").unwrap();
+    fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fetch_same = |_url: &str| {
+        Ok(json!({
+            "tag_name": format!("v{BUNDLED_VERSION}"),
+            "assets": []
+        }))
+    };
+
+    // 1. Standalone native binary (no PDD_LAUNCHER=npm-native) classifies as native-binary
+    // and never skips as a git checkout.
+    let mut standalone_env = BTreeMap::new();
+    standalone_env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        repo.to_string_lossy().into_owned(),
+    );
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let standalone_res = run_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &standalone_env,
+            main: false,
+            package_root: &repo,
+            current_bin: Some(&native_bin),
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state1")),
+            uid_override: None,
+            fetch_override: Some(&fetch_same),
+            spawn_override: None,
+            skip_host_warnings: true,
+            skip_delegated_setup: true,
+        },
+        &mut out1,
+        &mut err1,
+    );
+    let err1_str = String::from_utf8_lossy(&err1);
+    assert_eq!(standalone_res.exit_code, 0, "stderr={err1_str}");
+    assert!(
+        !err1_str.contains("skips a Git checkout"),
+        "standalone native binary must not classify as git-checkout: {err1_str}"
+    );
+
+    // 2. When launched via bin/pdd.mjs (PDD_LAUNCHER=npm-native) inside a Git checkout,
+    // upgrade skips the Git checkout with exit 1 matching JS `pdd upgrade`.
+    let mut launcher_env = standalone_env.clone();
+    launcher_env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let launcher_res = run_cli_upgrade(
+        &CliUpgradeOptions {
+            env: &launcher_env,
+            main: false,
+            package_root: &repo,
+            current_bin: Some(&native_bin),
+            home: Some(&home),
+            cwd: tmp.path(),
+            state_home: Some(&tmp.path().join("state2")),
+            uid_override: None,
+            fetch_override: Some(&fetch_same),
+            spawn_override: None,
+            skip_host_warnings: true,
+            skip_delegated_setup: true,
+        },
+        &mut out2,
+        &mut err2,
+    );
+    let err2_str = String::from_utf8_lossy(&err2);
+    assert_eq!(launcher_res.exit_code, 1);
+    assert!(
+        err2_str.contains("skips a Git checkout"),
+        "expected git-checkout skip message, got: {err2_str}"
+    );
+}
