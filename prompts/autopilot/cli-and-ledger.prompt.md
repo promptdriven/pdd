@@ -34,56 +34,58 @@ fail-closed safety enforcement and zero English-judgment regexes.
   trusted `origin/<base>` with bundled fallback. Enforces mode precedence: non-dry-run
   `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe
   --dry-run` enforces `observe` without mutating disk; an active breaker forces `observe`;
-  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`,
-  `breaker`, `runner`, and `recentLedger`; `--mode auto` fails closed (exit `2`) when trusted
-  `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via `filterTrustedComments` before
-  prompt assembly on primary issues and bundled children. Default claim `machine` is
-  `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments;
-  `deps.machine` remains injectable). `cluster` skips comment fetches when own `comments === 0`,
-  passes `repo_files` (<=2,000), `repo_files_truncated`, `recent_commits` (<=30 redacted non-merge
-  subjects on `origin/<base>` else `HEAD`), and `protected_paths`, validates exact 5-bucket JSON
-  (positive `issue`, distinct `duplicate_of`, non-empty `children`, disjoint 6-slot placement),
-  runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
-  under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across
-  `[...acc, ...planned, ...bundleEdges]` before `linkBlockedBy`, and logs bundles. `tick` rejects
-  closed issues/PRs on `--issue N` with zero mutations/SOLVE calls, passes `open_issues_summary`
-  (<=50), `base_branch`, `repo_files` (<=2,000), `repo_files_truncated`, and `recent_commits` to
-  triage, and when `--issue` is omitted skips handled workpad statuses (`needs-person`, `duplicate`,
-  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`,
-  `review-before-exec-hold`, `blocked`, `enqueue-mq`, `merge-squash`, `merge-commit`,
-  `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on a newer trusted
-  non-claim/non-workpad comment. Validates `ISSUE-CLASSIFIER` (6 classes, 3 modes) and
-  `ISSUE-BEEFER` (`ready`/`needs-person`), posts `specMarkdown` to the single workpad and returns
-  `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, and worktree,
-  aborts (`claim-lost`) on failed heartbeat, skips bundled children and GraphQL-blocked issues,
-  filters hydrated `bundledChildren` (dropping closed/PR, `pdd:working`, externally blocked except
-  solely by parent, or untargeted handled children), normalizes `"#N"` in `SOLVE` `closed_issues`,
-  passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
-  and `recent_commits` to `SOLVE` (and `base_branch`, `protected_paths`, `recent_commits` to
-  `BREAK-IT`; `recent_commits` to `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks
-  Bucket-2 `outage` without burning `max_repair_rounds`, reads changed files via `-z` diff (with
-  `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND` SHA
-  changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort/non-fatally
-  and includes the pushed branch name in the workpad before removing the worktree; feeds `BREAK-IT`
-  diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing
-  `must_fix === []` and `<= 7` findings).
-  Reviewer selection never collapses `availableProviders` to `[builderName]` merely because
-  `--provider` chose the builder: uses explicit `deps.availableProviders`, else all configured
-  providers when `deps.runStage`/`deps.spawnFn` is injected, else probes regular executable files
-  on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another family is installed
-  and falls back to single-provider `observe` only when no other family is installed.
-  `openOrUpdatePr` builds mode-appropriate titles (`Fix`/`Feat`/`Docs`/`Chore #N: ...`), normalized
-  and trimmed before and after the 120-char slice so zero trailing whitespace remains, and redacted
-  PR bodies (`+A/-D` across `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW`
-  verdict/family, choices, `Not proved:`, `Closes #N`) and logs `mergeSha`. When `--issue` is omitted
-  and no issue is eligible, `tick` inspects open non-draft same-repo PRs targeting `cfg.base` without
-  `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is absent,
-  queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation)
-  and `check-runs`, strips untrusted comments across all surfaces (skipping handled/clean PRs), honors
-  `--dry-run`, claims remotely (releasing in `finally`) before running `LAND.md` in an isolated
-  `origin/<headRef>` worktree, and updates workpad/ledger. `investigate` maps watched merges via
-  `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`. Stage failures
-  surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` keeps redacted `stderr`.
+  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`, `breaker`, `runner`,
+  `capacity` (live machine headroom & throttle reasons via `parallel-scheduler.mjs`), and `recentLedger`; `start` persists
+  resolved resource limits (`--profile`, `--concurrency`, `--min-free-ram-gb`, `--min-free-disk-gb`, `--max-cpu-load`);
+  `--mode auto` fails closed (exit `2`) when trusted `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via
+  `filterTrustedComments` before prompt assembly on primary issues and bundled children. Default claim `machine` is
+  `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments; `deps.machine` remains
+  injectable). `cluster` skips comment fetches when own `comments === 0`, passes `repo_files` (<=2,000),
+  `repo_files_truncated`, `recent_commits` (<=30 redacted non-merge subjects on `origin/<base>` else `HEAD`), and
+  `protected_paths`, validates exact 5-bucket JSON (positive `issue`, distinct `duplicate_of`, non-empty `children`,
+  disjoint 6-slot placement), runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
+  under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across `[...acc, ...planned, ...bundleEdges]`
+  before `linkBlockedBy`, and logs `independent`, `bundles`, and `dependencies`. `tick` rejects closed issues/PRs on
+  `--issue N` with zero mutations/SOLVE calls, honors machine-constraint flags (throttling non-dry-run ticks when live
+  RAM/disk/CPU/pressure headroom is insufficient), passes `open_issues_summary` (<=50), `base_branch`, `repo_files` (<=2,000),
+  `repo_files_truncated`, and `recent_commits` to triage, and when `--issue` is omitted delegates zero-cost pre-filtering
+  and ordering (`selectTickCandidates`) to `parallel-scheduler.mjs`: skips `pdd:working`, `exclude_labels`, missing
+  `cfg.label` when `require_label` is true, open-PR-linked issues (closing keywords, Autopilot title/branch `issue-N`, or
+  best-effort GraphQL `closingIssuesReferences`), ledger quiet `out-of-scope` skips unless `updated_at` changed or `cfg.label`
+  was newly added, bundled children, GraphQL-blocked issues, and handled workpad statuses (`needs-person`, `duplicate`,
+  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`, `review-before-exec-hold`, `blocked`,
+  `enqueue-mq`, `merge-squash`, `merge-commit`, `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on
+  a newer trusted non-claim/non-workpad comment. Orders candidates by `cfg.label` first then latest `cluster` `independent`
+  and `bundles` parents, and scans a bounded triage batch (`max_triage_per_tick`, default `10`): runs read-only
+  `ISSUE-CLASSIFIER` (7 classes including `out-of-scope`, 3 modes) before claiming so `out-of-scope` records a quiet ledger
+  skip (`issueUpdatedAt`, `hadLabel`, `reason`) with zero GitHub comments or labels; claims remaining candidates for
+  `ISSUE-BEEFER` (`ready`/`needs-person`), workpad updates (with concise `classification.summary`), and `SOLVE`, releasing
+  each non-ready claim and continuing until ready work is found or the batch exhausts (`triaged-batch` when no PR needs
+  `LAND`). When untargeted non-dry-run `maxParallel > 1` with multiple eligible issues, `executeParallelTick` schedules
+  disjoint ready issues concurrently via `runParallelPool` with live RAM/disk/CPU/quota guards, file/area conflict
+  avoidance, per-issue worktrees, and active-worker registry cleanup while processing all non-ready candidates cleanly.
+  On `repair-exhausted`, workpad `Checks` includes a concise redacted `priorFindings` summary. Posts `specMarkdown` to the
+  single workpad and returns `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, active-worker
+  registration, and worktree, aborts (`claim-lost`) on failed heartbeat, filters hydrated `bundledChildren`, normalizes
+  `"#N"` in `SOLVE` `closed_issues`, passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
+  and `recent_commits` to `SOLVE` (`base_branch`, `protected_paths`, `recent_commits` to `BREAK-IT`; `recent_commits` to
+  `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks Bucket-2 `outage` without burning `max_repair_rounds`, reads
+  changed files via `-z` diff (with `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND`
+  SHA changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort and includes it in the workpad;
+  feeds `BREAK-IT` diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing `must_fix === []`
+  and `<= 7` findings). Reviewer selection never collapses `availableProviders` to `[builderName]` merely because `--provider`
+  chose the builder: uses explicit `deps.availableProviders`, else all configured providers when `deps.runStage`/`deps.spawnFn`
+  is injected, else probes regular executables on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another
+  family is installed and falls back to single-provider `observe` otherwise. `openOrUpdatePr` builds mode-appropriate titles
+  (`Fix`/`Feat`/`Docs`/`Chore #N: ...`), trimmed before and after the 120-char slice, and redacted PR bodies (`+A/-D` across
+  `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW` verdict/family, choices, `Not proved:`, `Closes #N`)
+  and logs `mergeSha`. When `--issue` is omitted and no ready issue is solved, `tick` inspects open non-draft same-repo PRs
+  targeting `cfg.base` without `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is
+  absent, queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation) and `check-runs`,
+  strips untrusted comments across all surfaces (skipping handled/clean PRs), honors `--dry-run`, claims remotely (releasing
+  in `finally`) before running `LAND.md` in an isolated `origin/<headRef>` worktree, and updates workpad/ledger.
+  `investigate` maps watched merges via `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`.
+  Stage failures surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` keeps redacted `stderr`.
 
 | Subcommand / API | Safety / custody invariant | Primary outcome |
 |---|---|---|
@@ -113,3 +115,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot external verification gate](./verify-gate.prompt.md)
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
+- [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)

@@ -489,7 +489,7 @@ export async function createMcpSession(binding, { cwd, env = process.env, spawn 
       {
         protocolVersion: '2025-03-26',
         capabilities: {},
-        clientInfo: { name: 'pdd', version: '0.1.57' },
+        clientInfo: { name: 'pdd', version: '0.1.59' },
       },
       Math.min(timeoutMs, DEFAULT_READY_TIMEOUT_MS),
     );

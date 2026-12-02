@@ -1,7 +1,8 @@
 // Prompt: prompts/cli/project-setup.prompt.md
-import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { resolveRepoRoot } from './shared/git-context.mjs';
 
 const START = '<!-- pdd:start -->';
@@ -10,7 +11,7 @@ const END = '<!-- pdd:end -->';
 export const PDD_BLOCK = [
   START,
   'This project uses PDD — edit the owning `.prompt.md` before changing owned code, and verify with `pdd status`, `pdd lint`, `pdd test`, and `pdd prove`.',
-  'Invoke `/pdd` in Claude Code or `$pdd` in Codex (first time? `npm i -g @promptdriven/pdd && pdd setup`).',
+  'Use `/pdd` in Claude Code, Antigravity, or Gemini, or `$pdd` in Codex (first time? `npm i -g @promptdriven/pdd && pdd setup`).',
   END,
 ].join('\n');
 
@@ -102,12 +103,41 @@ function writeAtomicRegular(file, content, mode = 0o644) {
   }
 }
 
-export function setupProject({ cwd }) {
-  const claude = join(cwd, 'CLAUDE.md');
-  let claudePresent = false;
-  try { lstatSync(claude); claudePresent = true; } catch {}
-  const chosen = claudePresent ? claude : join(cwd, 'AGENTS.md');
-  const { target: file, stat: existingStat } = resolveWritableTarget(chosen, resolve(cwd));
+function hasExecutable(name, env) {
+  return (env?.PATH ?? '').split(delimiter).filter(Boolean).some(folder => {
+    try {
+      const full = join(folder, name);
+      accessSync(full, constants.X_OK);
+      const st = lstatSync(full);
+      return st.isFile() || st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function detectClaudeCode(env = process.env) {
+  let home = env?.HOME;
+  if (home === undefined) {
+    try { home = homedir(); } catch { home = ''; }
+  }
+  const claudeDir = env?.CLAUDE_CONFIG_DIR ? resolve(env.CLAUDE_CONFIG_DIR) : (home ? join(home, '.claude') : '');
+  const claudeFile = env?.CLAUDE_CONFIG_DIR ? join(claudeDir, '.claude.json') : (home ? join(home, '.claude.json') : '');
+  if (claudeFile && existsSync(claudeFile)) return true;
+  if (claudeDir && (existsSync(join(claudeDir, 'settings.json')) || existsSync(join(claudeDir, 'plugins')))) return true;
+  return hasExecutable('claude', env);
+}
+
+function canonicalKey(file, stat) {
+  try {
+    if (stat) return realpathSync(file);
+    return join(realpathSync(dirname(file)), basename(file));
+  } catch {
+    return resolve(file);
+  }
+}
+
+function planInstructionContent(file, existingStat) {
   const old = existingStat ? readFileSync(file, 'utf8') : null;
   const eol = old?.includes('\r\n') ? '\r\n' : '\n';
   const wanted = eol === '\r\n' ? PDD_BLOCK.replaceAll('\n', '\r\n') : PDD_BLOCK;
@@ -144,17 +174,50 @@ export function setupProject({ cwd }) {
       );
     }
   }
-
-  if (text === old) return { file, changed: false };
-  const mode = existingStat && (existingStat.mode & 0o777) ? (existingStat.mode & 0o777) : 0o644;
-  writeAtomicRegular(file, text, mode);
-  return { file, changed: true };
+  return { old, text, changed: text !== old };
 }
 
-export async function initProject({ cwd = process.cwd(), packageRoot } = {}, ports = {}) {
+export function setupProject({ cwd, env = process.env }) {
+  const root = resolve(cwd);
+  const agents = join(cwd, 'AGENTS.md');
+  const claude = join(cwd, 'CLAUDE.md');
+  let claudePresent = false;
+  try { lstatSync(claude); claudePresent = true; } catch {}
+
+  const candidates = [agents];
+  if (claudePresent || detectClaudeCode(env)) candidates.push(claude);
+
+  const resolvedTargets = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const resolvedTarget = resolveWritableTarget(candidate, root);
+    const key = canonicalKey(resolvedTarget.target, resolvedTarget.stat);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolvedTargets.push(resolvedTarget);
+  }
+
+  const uniquePlans = resolvedTargets.map(resolvedTarget => ({
+    ...resolvedTarget,
+    ...planInstructionContent(resolvedTarget.target, resolvedTarget.stat),
+  }));
+
+  const updatedFiles = [];
+  for (const item of uniquePlans) {
+    if (!item.changed) continue;
+    const mode = item.stat && (item.stat.mode & 0o777) ? (item.stat.mode & 0o777) : 0o644;
+    writeAtomicRegular(item.target, item.text, mode);
+    updatedFiles.push(item.target);
+  }
+
+  const files = uniquePlans.map(item => item.target);
+  return { file: files[0], files, updatedFiles, changed: updatedFiles.length > 0 };
+}
+
+export async function initProject({ cwd = process.cwd(), packageRoot, env = process.env } = {}, ports = {}) {
   const repoRoot = await resolveRepoRoot(cwd, ports);
   const root = repoRoot ?? cwd;
-  const { file, changed } = setupProject({ cwd: root, packageRoot });
+  const { file, files, updatedFiles, changed } = setupProject({ cwd: root, packageRoot, env });
   const { language, testCommand } = detectProjectStack(root);
-  return { root, inGit: Boolean(repoRoot), file, changed, language, testCommand };
+  return { root, inGit: Boolean(repoRoot), file, files, updatedFiles, changed, language, testCommand };
 }

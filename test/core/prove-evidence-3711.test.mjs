@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseVerifyConfig, matchVerifyPaths } from '../../src/core/verify-paths.mjs';
+import { parseVerifyConfig, matchVerifyPaths, matchVerifyEvidence, matchExternalChecks, matchPerfChecks } from '../../src/core/verify-paths.mjs';
 import { EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED, runProve } from '../../src/core/prove.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -252,4 +252,63 @@ test('#3711: scripts/evidence-run.mjs CLI wrapper stays backwards compatible via
   assert.equal(report.verdict, 'pass');
   assert.equal(report.counts.pass, 2);
   assert.equal(report.counts.fail, 0);
+});
+
+test('#3711 + #3812: verify.evidence, verify.required_tiers, verify.external, and verify.perf coexist cleanly and human output reports executed evidence suites', async t => {
+  const combined = parseVerifyConfig({
+    verify: {
+      test: 'node --test',
+      required_tiers: ['adversarial'],
+      evidence: {
+        id: 'ev-cli',
+        tier: 'adversarial',
+        when: ['src/**'],
+        targets: [{ id: 't1', from: 'fixtures/sample' }],
+        probes: [{ id: 'p1', run: ['node', '-e', '0'], judge: 'expect', expect: { exit: 0 } }],
+      },
+      external: [{ id: 'e2e-cli', kind: 'cli', when: ['src/**'], run: 'node scripts/e2e.mjs' }],
+      perf: [{ id: 'perf-cli', when: ['src/**'], run: 'node scripts/bench.mjs', metric: 'duration_ms', max_regression_pct: 15 }],
+    },
+  });
+  assert.deepEqual(combined.errors, []);
+  assert.equal(combined.evidence.length, 1);
+  assert.equal(combined.external.length, 1);
+  assert.equal(combined.perf.length, 1);
+  assert.deepEqual(combined.requiredTiers, ['adversarial']);
+  assert.equal(matchVerifyEvidence(combined, ['src/app.mjs']).length, 1);
+  assert.equal(matchExternalChecks(combined, ['src/app.mjs']).length, 1);
+  assert.equal(matchPerfChecks(combined, ['src/app.mjs']).length, 1);
+
+  const dir = initGitRepo(t, 'pdd-3711-human-');
+  const nodeBin = process.execPath;
+  writeFiles(dir, {
+    'package.json': `${JSON.stringify({ name: 'ev-human', type: 'module', scripts: { test: `${JSON.stringify(nodeBin)} -e "process.exit(1)"` } }, null, 2)}\n`,
+    'pdd.json': `${JSON.stringify({
+      verify: {
+        test: `${JSON.stringify(nodeBin)} -e "process.exit(1)"`,
+        evidence: {
+          id: 'ev-smoke',
+          tier: 'adversarial',
+          when: ['src/**'],
+          targets: [{ id: 'sample', from: 'fixtures/sample' }],
+          probes: [{ id: 'p1', run: [nodeBin, '-e', 'console.log("OK")'], on: ['sample'], judge: 'expect', expect: { exit: 0, contains: 'OK' } }],
+        },
+      },
+    }, null, 2)}\n`,
+    'src/app.mjs': 'export const ok = true;\n',
+    'fixtures/sample/readme.txt': 'hi\n',
+  });
+  commitAll(dir, 'base');
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/human'], { cwd: dir });
+  writeFiles(dir, { 'src/app.mjs': 'export const ok = 2;\n' });
+  commitAll(dir, 'change');
+
+  // --focused with verify.evidence skips failing repo-wide verify.test and prints calm Evidence step line
+  const textOut = makeSink();
+  const res = await runProve({ cwd: dir, base: 'main', focused: true, verbose: true, json: false }, { stdout: textOut, stderr: makeSink() });
+  assert.equal(res.exitCode, EXIT_PROVED, textOut.text);
+  assert.match(textOut.text, /– Tests skipped \(--focused\)/);
+  assert.match(textOut.text, /✓ Evidence 1 suite passed/);
+  assert.match(textOut.text, /Proof tiers:.*adversarial run=Proved/);
+  assert.match(textOut.text, /^Proved\.$/m);
 });

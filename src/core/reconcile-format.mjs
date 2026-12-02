@@ -56,7 +56,8 @@ export function formatCheckReconciliation(record) {
   const provParts = [];
   if (prov.source_sha256) provParts.push(`source=${cleanText(prov.source_sha256, 64).slice(0, 12)}`);
   if (prov.engine_sha) provParts.push(`engine=${cleanText(prov.engine_sha, 64).slice(0, 12)}`);
-  if (prov.server_commit) provParts.push(`server=${cleanText(prov.server_commit, 64).slice(0, 12)}`);
+  const snapshotCommit = cleanText(prov.snapshot_commit ?? '', 64) || cleanText(prov.server_commit ?? '', 64);
+  if (snapshotCommit) provParts.push(`snapshot=${snapshotCommit.slice(0, 12)}`);
   if (Array.isArray(prov.sources_consulted) && prov.sources_consulted.length) {
     provParts.push(`sources=${prov.sources_consulted.map(item => cleanText(item, 64)).join(',')}`);
   }

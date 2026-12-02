@@ -2,7 +2,7 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.1.57
+  pdd-skills: 0.1.59
 ---
 
 # PDD
@@ -11,7 +11,7 @@ In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned mo
 
 ## Step 0 — Orient first and pick mode
 
-1. Run `pdd status --json` to inspect prompts, Stories, ownership, and the Feature Map (`pdd.json` `verify.paths`). If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
+1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
 2. Pick mode in strict fail-safe order (`product` → `bug` → `feature` → `small-change`):
    - **`product`** — Multi-part roadmap, shared contracts, or `product/plan.md`. Load [references/product.md](references/product.md).
    - **`bug`** — Defect, stack trace, or broken existing product behavior/code.
@@ -32,7 +32,7 @@ In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned mo
 - **Pure code bugs:** Check ownership first and state `Defect:` and `Not caught because:`. If the owning prompt is already right (a pure code bug), skip Step 3's pre-code pause and go straight to Red→Green TDD (failing regression test on unpatched code → fix → pass).
 - **Features and prompt bugs:** Load [references/prompting.md](references/prompting.md) and [references/stories.md](references/stories.md) on demand (plus [references/ports-and-cli.md](references/ports-and-cli.md) for external ports/CLIs, and [references/ui-and-screens.md](references/ui-and-screens.md) with [references/design-craft.md](references/design-craft.md) for UI screens).
 - Keep **100% Truth**: an owned file's `.prompt.md` covers 100% of that file with a top-of-file `// Prompt: <path>` header (first 4 KiB, followed by a blank line). Hybrid brownfield PRs may pair clean PDD modules with surgical unowned legacy wiring verified natively.
-- Run offline `pdd lint` first (blocking structural facts), optional advisory `pdd lint --ai` (inside `/pdd`, run `--ai-emit-pack` / `--ai-emit-verify` / `--ai-apply` with a native fresh read-only subagent instead of spawning nested CLIs), then `pdd test` (inspect receipts with `pdd test --read --details`). Expected values come from the Story and the person — never weaken a criterion or test to force a pass.
+- Run offline `pdd lint` first (blocking structural facts), then **recommended** advisory `pdd lint --ai` (exits `0` on AI warnings; inside `/pdd`, run `--ai-emit-pack` / `--ai-emit-verify` / `--ai-apply` with a native fresh read-only subagent instead of spawning nested CLIs), then `pdd test` (inspect receipts with `pdd test --read --details`). Expected values come from the Story and the person — never weaken a criterion or test to force a pass.
 - **Two-strike non-prompt/service stop rule:** If `pdd test` fails twice for a non-prompt/service reason (exit `5` service/auth/quota/maintenance/network unavailable, unfixable server-side exit `4`, or unresolved exit `3` after `--read`), stop retrying and stop debugging the PDD runtime; report the exact command, exit code, and sanitized error line cleanly (disclosing `Not proved` for prompt checks). Keep normal repair loops for real behavior check failures (exit `1`) and locally fixable scenario/lint refusals (such as invalid compact scenario JSON or `impossible-result-value-pointer`).
 
 ## Step 3 — Pre-code check, prompt approval, and 1 PR

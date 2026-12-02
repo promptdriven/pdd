@@ -114,7 +114,7 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /test ! -s "\$smoke_dir\/ver\.err"/);
   assert.match(workflow, /pdd-codex" --pdd-help/);
   assert.match(workflow, /pdd-claude" --pdd-help/);
-  assert.match(workflow, /lint --local/);
+  assert.match(workflow, /lint --json/);
   // Separate `publish-npm` (automatic after verify) and `publish-pypi` (behind `environment: pypi-publish`), both using exact tested artifacts.
   assert.match(workflow, /^\s*publish-npm:\s*\n/m);
   assert.match(workflow, /^\s*publish-pypi:\s*\n[\s\S]*?environment:\s*pypi-publish/m);
@@ -381,7 +381,7 @@ test('#3498 stagePypiBundle + Python pdd_cli wrapper run offline with empty stde
   const lintRun = spawnSync(pyWrapperBin, ['lint', '--local'], { cwd: harborDir, env: baseOfflineEnv, encoding: 'utf8' });
   assert.equal(lintRun.status, 0, lintRun.stderr);
   assert.equal(lintRun.stderr, '');
-  assert.match(lintRun.stdout, /0 warnings\./);
+  assert.match(lintRun.stdout, /0 warnings\)/);
 
   // 4. Real PATH shadowing ahead of `pyBinDir` is NOT hidden — BOTH for a foreign `pdd` binary AND for a competing stale `pdd_cli` install in another prefix (e.g. pipx)!
   const fakeOldBinDir = join(sandbox, 'fake-old-bin');

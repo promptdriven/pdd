@@ -3,6 +3,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { exactValue, parseScenarioJson, stringifyScenarioJson } from '../runtime-seam.mjs';
 import { executeCodeTestReport, writeLocalReport } from '../compiled-test.mjs';
+import { plural } from '../shared/cli-format.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const capture = () => ({ text: '', write(value) { this.text += String(value); return true; } });
@@ -262,10 +263,20 @@ const show = value => {
   return text === undefined ? 'missing' : text.length > 200 ? `${text.slice(0, 200)}…` : text;
 };
 
-function textReport(report) {
+function formatNotComparedItem(item) {
+  const targetPrefix = item.target && item.target !== 'result' ? `${item.target}:` : '';
+  const where = [
+    item.scenario,
+    item.step_id !== null && item.step_id !== item.scenario ? `step ${item.step_id}` : null,
+    item.criterion_id ? `${item.criterion_id} ${targetPrefix}${item.path}` : null,
+  ].filter(Boolean).join(' · ');
+  return `  ${where}: not compared: ${item.side} not run: ${item.reason}`;
+}
+
+function textReport(report, { verbose = false } = {}) {
   const { summary } = report;
-  const calls = report.interpreter.calls === null ? 'interpreter calls unknown' : `${report.interpreter.calls} interpreter call(s)`;
-  const lines = [`Target both: ${summary.compared} check(s) compared · ${summary.disagree} disagree · ${summary.agree} agree · ${summary.not_compared} not compared · ${calls}`];
+  const calls = report.interpreter.calls === null ? 'interpreter calls unknown' : plural(report.interpreter.calls, 'interpreter call');
+  const lines = [`Target both: ${plural(summary.compared, 'check')} compared · ${summary.disagree} disagree · ${summary.agree} agree · ${summary.not_compared} not compared · ${calls}`];
   for (const story of report.stories) {
     lines.push(`${story.status.toUpperCase().padEnd(12)}  ${story.story ?? '(interpreter only)'}  (interpreter ${story.interpreter_status}, code ${story.code_status})`);
     for (const check of story.checks.filter(check => check.group === 'disagree')) {
@@ -279,14 +290,23 @@ function textReport(report) {
       const expectedLabel = op === 'equals' ? `expected ${show(check.expected)}` : `expected (${op}) ${show(check.expected)}`;
       lines.push(`  ${check.scenario} · step ${check.step_id} · ${check.criterion_id} ${targetPrefix}${check.path}: ${expectedLabel}, interpreter ${side(check.interpreter)}, code ${side(check.code)}`);
     }
-    for (const item of story.not_compared) {
-      const targetPrefix = item.target && item.target !== 'result' ? `${item.target}:` : '';
-      const where = [
-        item.scenario,
-        item.step_id !== null && item.step_id !== item.scenario ? `step ${item.step_id}` : null,
-        item.criterion_id ? `${item.criterion_id} ${targetPrefix}${item.path}` : null,
-      ].filter(Boolean).join(' · ');
-      lines.push(`  ${where}: not compared: ${item.side} not run: ${item.reason}`);
+    if (verbose) {
+      for (const item of story.not_compared) lines.push(formatNotComparedItem(item));
+    } else {
+      const grouped = new Map();
+      for (const item of story.not_compared) {
+        const key = `${item.side}\0${item.reason}`;
+        if (!grouped.has(key)) grouped.set(key, { side: item.side, reason: item.reason, items: [] });
+        grouped.get(key).items.push(item);
+      }
+      for (const group of grouped.values()) {
+        if (group.items.length === 1) {
+          lines.push(formatNotComparedItem(group.items[0]));
+        } else {
+          const unit = group.items.every(item => item.criterion_id) ? 'check' : 'step';
+          lines.push(`  ${plural(group.items.length, unit)} not compared: ${group.side} not run: ${group.reason}`);
+        }
+      }
     }
   }
   if (report.interpreter.exit_code !== 0 && !report.interpreter.rows) {
@@ -297,7 +317,7 @@ function textReport(report) {
 
 const INTERPRETER_OPTIONS = ['--fresh', '--max-calls', '--timeout'];
 
-export async function runTargetBoth({ root, words = [], options = {}, json = false }, { stdout, stderr, env = process.env, check, codeTest, spawn } = {}) {
+export async function runTargetBoth({ root, words = [], options = {}, json = false, verbose = false }, { stdout, stderr, env = process.env, check, codeTest, spawn } = {}) {
   const portsMode = options['--ports'] ?? null;
   let codeReport;
 
@@ -345,7 +365,7 @@ export async function runTargetBoth({ root, words = [], options = {}, json = fal
     interpreter: { exit_code: interpreterExit, batch: interpreterReport?.batch ?? null, calls, rows: rows ? rows.length : null },
     stories: compared.stories,
   };
-  stdout.write(json ? stringifyScenarioJson(report) + '\n' : textReport(report));
+  stdout.write(json ? stringifyScenarioJson(report) + '\n' : textReport(report, { verbose }));
   if (!rows?.length && ![0, 1].includes(interpreterExit)) return interpreterExit;
   const passed = report.commit
     && compared.summary.disagree === 0

@@ -350,7 +350,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set +e
-          node bin/pdd.mjs prove --base "origin/${BASE_REF}" --focused --json > "$RUNNER_TEMP/prove-signal.json"
+          node bin/pdd.mjs prove --base "origin/${BASE_REF}" --focused --timeout 4 --json > "$RUNNER_TEMP/prove-signal.json"
           code=$?
           node --input-type=module - "$RUNNER_TEMP/prove-signal.json" "$code" >> "$GITHUB_STEP_SUMMARY" <<'NODE'
           import { readFileSync } from 'node:fs';

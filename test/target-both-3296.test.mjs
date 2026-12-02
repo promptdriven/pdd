@@ -84,7 +84,7 @@ test('3296: code that fails where the interpreter passes is a disagreement, and 
   const root = project({ app: "process.stdout.write(process.argv[2].replace(/[0-9]/g,'').toUpperCase()+'\\n');\n" });
   const { code, out } = await both(root, fakeInterpreter([row('passed')]), { json: false });
   assert.equal(code, 1);
-  assert.match(out, /^Target both: 4 check\(s\) compared · 1 disagree · 3 agree · 0 not compared · 2 interpreter call\(s\)$/m);
+  assert.match(out, /^Target both: 4 checks compared · 1 disagree · 3 agree · 0 not compared · 2 interpreter calls$/m);
   assert.match(out, /^DISAGREE +user_stories\/demo\.md +\(interpreter passed, code failed\)$/m);
   assert.match(out, /tests\/demo\.json · step digits · AC2 \/stdout: expected "A1\\n", interpreter as expected, code "A\\n"/);
 });
@@ -165,7 +165,7 @@ test('3296: the CLI accepts --target both and rejects options the comparison can
   const bad = spawnSync(process.execPath, [bin, 'test', '--target', 'both', '--lf', 'demo'], { cwd: root, encoding: 'utf8', env });
   assert.equal(bad.status, 2, bad.stderr);
   assert.match(bad.stderr, /--target both accepts only --fresh, --max-calls, --timeout, --json/);
-  const help = spawnSync(process.execPath, [bin, 'test', '--help'], { cwd: root, encoding: 'utf8', env });
+  const help = spawnSync(process.execPath, [bin, 'test', '--help', '--all'], { cwd: root, encoding: 'utf8', env });
   assert.match(help.stdout + help.stderr, /--target both \[STORY\.\.\.\]/);
 });
 

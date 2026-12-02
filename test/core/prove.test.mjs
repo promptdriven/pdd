@@ -7,13 +7,16 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
   detectHostCapabilities,
+  evaluatePerfBudget,
+  extractPerfMetric,
   isProductionSurfaceFile,
   matchCapabilities,
+  matchExternalChecks,
+  matchPerfChecks,
   matchVerifyPaths,
   parseVerifyConfig,
 } from '../../src/core/verify-paths.mjs';
 import { resolveDefaultBaseRef } from '../../src/core/lint/diagnostics.mjs';
-import { loadBaseTrustedLintCommands } from '../../src/core/lint/project-config.mjs';
 import {
   EXIT_FAILED,
   EXIT_NOT_PROVED,
@@ -585,31 +588,27 @@ test('Astra R2 #1-#6 regressions: no HEAD default base, merge-base required on o
   assert.equal(isProductionSurfaceFile('README.md'), false);
   assert.equal(isProductionSurfaceFile('LICENSE'), false);
 
-  // R2 #1: Repo without main/master/origin/* -> resolveDefaultBaseRef returns null; prove returns Not proved; loadBaseTrustedLintCommands refuses working-tree commands!
+  // R2 #1: Repo without main/master/origin/* -> resolveDefaultBaseRef returns null; prove returns Not proved!
   const noMainRepo = mkdtempSync(join(tmpdir(), 'pdd-prove-nomain-'));
   t.after(() => rmSync(noMainRepo, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', '-b', 'custom-dev'], { cwd: noMainRepo });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: noMainRepo });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: noMainRepo });
-  writeFileSync(join(noMainRepo, 'pdd.json'), JSON.stringify({ lint: { commands: ['echo untrusted'] }, verify: { test: `${nodeBin} -e "process.exit(0)"` } }) + '\n');
+  writeFileSync(join(noMainRepo, 'pdd.json'), JSON.stringify({ verify: { test: `${nodeBin} -e "process.exit(0)"` } }) + '\n');
   commitAll(noMainRepo, 'only custom-dev');
   assert.equal(resolveDefaultBaseRef(noMainRepo), null);
   assert.equal((await runProve({ cwd: noMainRepo, json: true }, { stdout: makeSink(), stderr: makeSink() })).exitCode, EXIT_NOT_PROVED);
-  const untrustedNoBase = loadBaseTrustedLintCommands(noMainRepo);
-  assert.deepEqual(untrustedNoBase.commands, []);
-  assert.equal(untrustedNoBase.skippedUntrusted, true);
 
-  // R2 #1b: Unrelated orphan branch -> merge-base fails -> prove & loadBaseTrustedLintCommands both fail closed!
+  // R2 #1b: Unrelated orphan branch -> merge-base fails -> prove fails closed!
   const orphanRepo = initGitRepo(t, 'pdd-prove-orphan-');
   writeFileSync(join(orphanRepo, 'a.mjs'), 'export const a = 1;\n');
   commitAll(orphanRepo, 'main commit');
   execFileSync('git', ['checkout', '-q', '--orphan', 'unrelated-base'], { cwd: orphanRepo });
   execFileSync('git', ['rm', '-rf', '-q', '.'], { cwd: orphanRepo });
-  writeFileSync(join(orphanRepo, 'pdd.json'), JSON.stringify({ lint: { commands: ['echo unrelated'] } }) + '\n');
+  writeFileSync(join(orphanRepo, 'pdd.json'), JSON.stringify({}) + '\n');
   commitAll(orphanRepo, 'unrelated root');
   execFileSync('git', ['checkout', '-q', 'main'], { cwd: orphanRepo });
   assert.equal((await runProve({ cwd: orphanRepo, base: 'unrelated-base', json: true }, { stdout: makeSink(), stderr: makeSink() })).exitCode, EXIT_NOT_PROVED);
-  assert.deepEqual(loadBaseTrustedLintCommands(orphanRepo, { baseRef: 'unrelated-base' }).commands, []);
 
   // R2 #3: Renamed test file uses --no-renames (old path deleted from baseWorktree!) + executable script preserves +x mode bits + R2 #5 extra env scrubs!
   const renameRepo = initGitRepo(t, 'pdd-prove-rename-exec-');
@@ -946,8 +945,14 @@ test('#3633 honest proof-tier labels: pdd prove surfaces simulated, real-host ru
   writeFileSync(join(repo, 'test/app.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { greet } from "../src/app.mjs"; test("greet", () => assert.equal(greet("a"), "hello a"));\n');
   commitAll(repo, 'update greeting');
 
+  const defaultOut = makeSink();
+  const resDefault = await runProve({ cwd: repo, json: false }, { stdout: defaultOut, stderr: makeSink() });
+  assert.equal(resDefault.exitCode, 0, defaultOut.text);
+  assert.doesNotMatch(defaultOut.text, /Proof tiers:/);
+  assert.match(defaultOut.text, /^Proved\.$/m);
+
   const textOut = makeSink();
-  const resText = await runProve({ cwd: repo, json: false }, { stdout: textOut, stderr: makeSink() });
+  const resText = await runProve({ cwd: repo, json: false, verbose: true }, { stdout: textOut, stderr: makeSink() });
   assert.equal(resText.exitCode, 0, textOut.text);
   assert.match(textOut.text, /Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved/);
   assert.equal(resText.receipt.proofTiers.simulated.status, 'Proved');
@@ -1001,7 +1006,7 @@ test('#3633 honest proof-tier labels: pdd prove surfaces simulated, real-host ru
   commitAll(repoFail, 'touch app');
 
   const failErr = makeSink();
-  const resFail = await runProve({ cwd: repoFail, json: false }, { stdout: makeSink(), stderr: failErr });
+  const resFail = await runProve({ cwd: repoFail, json: false, verbose: true }, { stdout: makeSink(), stderr: failErr });
   assert.equal(resFail.exitCode, 1);
   assert.equal(resFail.receipt.proofTiers.simulated.status, 'Proved');
   assert.equal(resFail.receipt.proofTiers.realHost.status, 'Not proved');
@@ -1129,7 +1134,7 @@ test('REG-002 regression: detectRepoTestCommand auto-detects Ruby (run-test.rb /
   assert.equal(detectRepoTestCommand(empty), null);
 });
 
-test('REG-004 regression: pdd prove --focused skips repo-wide verify.test only when verify.paths covers all changed surfaces (or docs-only), while running verify.test for unmapped surfaces', async t => {
+test('REG-004 regression: pdd prove --focused skips repo-wide verify.test when verify.paths is configured (failing closed on unmapped surfaces without running full suite), while full prove runs verify.test', async t => {
   const repo = initGitRepo(t, 'pdd-prove-reg004-');
   mkdirSync(join(repo, 'src'), { recursive: true });
   mkdirSync(join(repo, 'other'), { recursive: true });
@@ -1157,14 +1162,40 @@ test('REG-004 regression: pdd prove --focused skips repo-wide verify.test only w
   assert.equal(focusedMapped.receipt.paths.length, 1);
   assert.equal(existsSync(canary), false, '--focused must skip repo-wide verify.test when verify.paths covers all changed surfaces');
 
-  // 2. Unmapped surface + --focused -> still runs verify.test AND returns Not proved (3)
+  // 2. Unmapped surface + --focused (with verify.paths configured) -> skips repo-wide verify.test AND still fails closed as Not proved (3)
   execFileSync('git', ['checkout', '-q', '-b', 'feat/unmapped', 'main'], { cwd: repo });
+  writeFileSync(join(repo, 'src', 'app.mjs'), 'export const v = 3;\n');
   writeFileSync(join(repo, 'other', 'unmapped.mjs'), 'export const u = 2;\n');
-  commitAll(repo, 'update unmapped');
+  commitAll(repo, 'update mapped and unmapped');
   const focusedUnmapped = await runProve({ cwd: repo, base: 'main', focused: true, json: true }, { stdout: makeSink(), stderr: makeSink() });
   assert.equal(focusedUnmapped.exitCode, EXIT_NOT_PROVED, JSON.stringify(focusedUnmapped.receipt));
-  assert.ok(focusedUnmapped.receipt.test !== null);
-  assert.equal(existsSync(canary), true, '--focused must still run verify.test when an unmapped surface changes');
+  assert.equal(focusedUnmapped.receipt.test, null, '--focused must not fall back to repo-wide verify.test when verify.paths is configured');
+  assert.equal(focusedUnmapped.receipt.paths.length, 1, '--focused must still run matched verify.paths recipes');
+  assert.equal(existsSync(canary), false, '--focused must not spawn full verify.test on unmapped surfaces');
+  assert.ok(focusedUnmapped.receipt.notProvedReasons.some(r => r.includes('other/unmapped.mjs')));
+
+  // 3. Same unmapped surface WITHOUT --focused -> runs repo-wide verify.test AND still returns Not proved (3)
+  const fullUnmapped = await runProve({ cwd: repo, base: 'main', focused: false, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(fullUnmapped.exitCode, EXIT_NOT_PROVED, JSON.stringify(fullUnmapped.receipt));
+  assert.ok(fullUnmapped.receipt.test !== null);
+  assert.equal(existsSync(canary), true, 'zero-flag prove must still run verify.test when --focused is omitted');
+
+  // 4. Repo with NO verify.paths and NO verify.evidence + --focused on changed surface -> still runs verify.test
+  const noPathsRepo = initGitRepo(t, 'pdd-prove-reg004-nopaths-');
+  mkdirSync(join(noPathsRepo, 'src'), { recursive: true });
+  const noPathsCanary = join(noPathsRepo, '.full-suite-ran');
+  writeFileSync(join(noPathsRepo, 'pdd.json'), JSON.stringify({
+    verify: { test: `${nodeBin} -e "require('node:fs').writeFileSync('.full-suite-ran', 'ran')"` },
+  }, null, 2) + '\n');
+  writeFileSync(join(noPathsRepo, 'src', 'app.mjs'), 'export const a = 1;\n');
+  commitAll(noPathsRepo, 'base');
+  execFileSync('git', ['checkout', '-q', '-b', 'feat/edit'], { cwd: noPathsRepo });
+  writeFileSync(join(noPathsRepo, 'src', 'app.mjs'), 'export const a = 2;\n');
+  commitAll(noPathsRepo, 'edit');
+  const noPathsRes = await runProve({ cwd: noPathsRepo, base: 'main', focused: true, json: true }, { stdout: makeSink(), stderr: makeSink() });
+  assert.equal(noPathsRes.exitCode, EXIT_NOT_PROVED, JSON.stringify(noPathsRes.receipt));
+  assert.ok(noPathsRes.receipt.test !== null);
+  assert.equal(existsSync(noPathsCanary), true, '--focused must still run verify.test when repo defines neither verify.paths nor verify.evidence');
 });
 
 test('#3723 universal environment-aware runner discovery prefers repo-local environments and supports polyglot fallbacks', t => {
@@ -1709,4 +1740,122 @@ test('#3760 pdd prove diff-shadow-bin reports actual .venv/bin/ or venv/bin/ pre
   assert.deepEqual(trackedFixed.receipt.changedSurfaces, []);
   assert.deepEqual(trackedFixed.receipt.notProvedReasons, []);
   assert.equal(existsSync(trackedMarker), true, 'untracked and gitignored .venv/bin/pytest should run cleanly');
+});
+
+test('verify.external and verify.perf schema parsing, matching, metric extraction, and base-vs-HEAD budget evaluation', () => {
+  const parsed = parseVerifyConfig({
+    verify: {
+      external: [
+        { id: 'cli-smoke', name: 'CLI E2E', kind: 'cli', run: 'node scripts/cli-smoke.mjs', timeout_ms: 15000 },
+        { id: 'web-e2e', kind: 'playwright', when: ['ui/**'], run: 'npx playwright test', needs: ['browser'] },
+      ],
+      perf: [
+        { id: 'snake-author', when: ['skills/**', 'src/**'], run: 'node scripts/bench.mjs', metric: 'json:timing.author_ms', max_regression_pct: 15, max_absolute_ms: 2000, min_delta_ms: 10, samples: 3 },
+        { id: 'cli-wall', run: 'node bin/pdd.mjs --version' },
+      ],
+    },
+  });
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.configured, true);
+  assert.equal(parsed.external.length, 2);
+  assert.equal(parsed.external[0].kind, 'cli');
+  assert.equal(parsed.external[0].timeoutMs, 15000);
+  assert.deepEqual(parsed.external[1].needs, ['browser']);
+  assert.equal(parsed.perf.length, 2);
+  assert.equal(parsed.perf[0].metric, 'json:timing.author_ms');
+  assert.equal(parsed.perf[0].maxRegressionPct, 15);
+  assert.equal(parsed.perf[0].maxAbsoluteMs, 2000);
+  assert.equal(parsed.perf[0].minDeltaMs, 10);
+  assert.equal(parsed.perf[0].samples, 3);
+  assert.equal(parsed.perf[1].metric, 'duration_ms');
+  assert.equal(parsed.perf[1].maxRegressionPct, 20);
+  assert.equal(parsed.perf[1].minDeltaMs, 50);
+  assert.equal(parsed.perf[1].samples, 1);
+
+  // Matching: omitted `when` always matches; scoped `when` filters accurately
+  assert.deepEqual(matchExternalChecks(parsed, ['src/a.mjs']).map(x => x.id), ['cli-smoke']);
+  assert.deepEqual(matchExternalChecks(parsed, ['ui/app.tsx']).map(x => x.id), ['cli-smoke', 'web-e2e']);
+  assert.deepEqual(matchPerfChecks(parsed, ['README.md']).map(x => x.id), ['cli-wall']);
+  assert.deepEqual(matchPerfChecks(parsed, ['skills/pdd/references/design-craft.md']).map(x => x.id), ['snake-author', 'cli-wall']);
+
+  // Invalid external/perf entries fail closed
+  const bad = parseVerifyConfig({
+    verify: {
+      external: [
+        { id: 'dup', kind: 'cli', run: 'node a.mjs' },
+        { id: 'dup', kind: 'cli', run: 'node b.mjs' },
+        { id: 'bad-kind', kind: 'ftp', run: 'node a.mjs' },
+        { id: 'bad-when', when: new Array(1), run: 'node a.mjs' },
+        { id: 'bad-needs', needs: new Array(1), run: 'node a.mjs' },
+        { id: 'bad-timeout', timeout_ms: 50, run: 'node a.mjs' },
+      ],
+      perf: [
+        { id: 'bad-metric', run: 'node a.mjs', metric: 'json:__proto__.x' },
+        { id: 'bad-pct', run: 'node a.mjs', max_regression_pct: 600 },
+        { id: 'bad-abs', run: 'node a.mjs', max_absolute_ms: 0 },
+        { id: 'bad-samples', run: 'node a.mjs', samples: 11 },
+      ],
+    },
+  });
+  assert.ok(bad.errors.length >= 9, JSON.stringify(bad.errors));
+
+  // Metric extraction: duration_ms, nested JSON, noisy stdout, and prototype rejection
+  assert.deepEqual(extractPerfMetric('duration_ms', { durationMs: 123 }), { ok: true, value: 123, reason: 'ok' });
+  assert.equal(extractPerfMetric('duration_ms', { durationMs: -1 }).ok, false);
+  assert.deepEqual(
+    extractPerfMetric('json:timing.author_ms', { stdout: 'warmup log\n{"timing":{"author_ms":141.5}}\n' }),
+    { ok: true, value: 141.5, reason: 'ok' },
+  );
+  assert.equal(extractPerfMetric('json:timing.missing', { stdout: '{"timing":{"author_ms":10}}' }).ok, false);
+  assert.equal(extractPerfMetric('json:toString', { stdout: '{"a":1}' }).ok, false);
+  assert.equal(extractPerfMetric('json:__proto__.polluted', { stdout: '{"a":1}' }).ok, false);
+
+  // Median-of-N budget evaluation: noise floor, regression catch, and absolute ceiling
+  const passWithinPct = evaluatePerfBudget({ baseSamples: [100, 110, 120], headSamples: [115, 120, 130], maxRegressionPct: 20, minDeltaMs: 5 });
+  assert.equal(passWithinPct.passed, true);
+  assert.equal(passWithinPct.baseMedian, 110);
+  assert.equal(passWithinPct.headMedian, 120);
+
+  const passUnderNoise = evaluatePerfBudget({ baseSamples: [10, 10], headSamples: [30, 30], maxRegressionPct: 20, minDeltaMs: 50 });
+  assert.equal(passUnderNoise.passed, true, 'delta 20ms <= minDeltaMs 50ms must not false-fail');
+
+  const failRegression = evaluatePerfBudget({ baseSamples: [135, 139, 145], headSamples: [170, 177.5, 180], maxRegressionPct: 20, minDeltaMs: 10 });
+  assert.equal(failRegression.passed, false);
+  assert.equal(failRegression.reason, 'exceeded_regression_budget');
+  assert.match(failRegression.summary, /REGRESSION/);
+
+  const failAbsolute = evaluatePerfBudget({ baseSamples: [1900], headSamples: [2050], maxRegressionPct: 20, maxAbsoluteMs: 2000, minDeltaMs: 10 });
+  assert.equal(failAbsolute.passed, false);
+  assert.equal(failAbsolute.reason, 'exceeded_absolute_budget');
+
+  // Hardening edge cases: json:* default min_delta_ms === 0, strict last-JSON-object extraction, array traversal refusal, baseMedian === 0, sparse/NaN samples, NaN/invalid budget params
+  const jsonDefault = parseVerifyConfig({ verify: { perf: [{ id: 'j', run: 'node a.mjs', metric: 'json:bytes', min_delta_ms: undefined }] } });
+  assert.deepEqual(jsonDefault.errors, []);
+  assert.equal(jsonDefault.perf[0].minDeltaMs, 0);
+  const badNullAbs = parseVerifyConfig({ verify: { perf: [{ id: 'n', run: 'node a.mjs', max_absolute_ms: null }] } });
+  assert.ok(badNullAbs.errors.length >= 1);
+
+  assert.equal(extractPerfMetric('json:a..b', { stdout: '{"a":{"b":1}}' }).ok, false);
+  assert.equal(extractPerfMetric('json:items.0', { stdout: '{"items":[10]}' }).ok, false);
+  assert.equal(extractPerfMetric('json:items.length', { stdout: '{"items":[10]}' }).ok, false);
+  assert.equal(
+    extractPerfMetric('json:ms', { stdout: '{"ms":50}\n{"ms":-5}\n' }).ok,
+    false,
+    'must inspect strictly the last JSON object line rather than falling back to earlier line',
+  );
+  assert.equal(evaluatePerfBudget(null).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0, 0], headSamples: [0, 0], minDeltaMs: 5 }).passed, true);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0], headSamples: [4], minDeltaMs: 5 }).passed, true);
+  assert.equal(evaluatePerfBudget({ baseSamples: [0], headSamples: [6], minDeltaMs: 5 }).passed, false);
+  // Sparse arrays & NaN/negative samples must fail closed
+  const sparse = new Array(2);
+  sparse[0] = 100;
+  assert.equal(evaluatePerfBudget({ baseSamples: sparse, headSamples: [100] }).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [Number.NaN] }).passed, false);
+  assert.equal(evaluatePerfBudget({ baseSamples: [-1], headSamples: [10] }).passed, false);
+  // Invalid budget params must fail closed (never fail open via NaN comparisons)
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxRegressionPct: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], minDeltaMs: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxAbsoluteMs: Number.NaN }).reason, 'invalid_budget');
+  assert.equal(evaluatePerfBudget({ baseSamples: [100], headSamples: [500], maxAbsoluteMs: '2000' }).reason, 'invalid_budget');
 });

@@ -1,6 +1,6 @@
-// Prompt: prompts/cli/update-sync.prompt.md
+// Prompt: prompts/cli/changed-map.prompt.md
 
-// Read-only polyglot diff -> owning prompt -> changed-symbols extractor for `pdd status --changed` and `pdd update`.
+// Read-only polyglot diff -> owning prompt -> changed-symbols extractor for `pdd status --changed`.
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -488,7 +488,7 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       return { ok: true, exitCode: 0, error: null, root, report: { schema_version: 'pdd.changed-map.v1', ok: true, scope, prompts: [], modules: [], unowned: [] } };
     }
 
-    const touchedPrompts = touchedEntries.filter(e => e.path.endsWith('.prompt.md'));
+    const touchedPrompts = touchedEntries.filter(e => e.path.endsWith('.prompt.md') && (scopeKind === 'files' || !FIXTURE_EXAMPLE_DIR.test(e.path)));
     for (const entry of touchedPrompts) {
       if (!entry.deleted && isTestPromptPath(entry.path)) throw new ChangedMapStop(1, `Error: misplaced test prompt: ${entry.path}. Prompts own production modules, not test files.`);
     }
@@ -522,8 +522,17 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       return decodeUtf8(bytes);
     };
 
-    const nonPromptMap = new Map(touchedEntries.filter(e => !e.path.endsWith('.prompt.md')).map(e => [e.path, e]));
-    const touchedPromptTargets = new Set([...touchedPrompts.map(e => e.path), ...touchedEntries.filter(e => e.renamedFrom?.endsWith('.prompt.md')).map(e => e.renamedFrom)]);
+    const nonPromptMap = new Map(
+      touchedEntries
+        .filter(e => !e.path.endsWith('.prompt.md') && (scopeKind === 'files' || boundModules.has(e.path) || !FIXTURE_EXAMPLE_DIR.test(e.path)))
+        .map(e => [e.path, e]),
+    );
+    const touchedPromptTargets = new Set([
+      ...touchedPrompts.map(e => e.path),
+      ...touchedEntries
+        .filter(e => e.renamedFrom?.endsWith('.prompt.md') && (scopeKind === 'files' || !FIXTURE_EXAMPLE_DIR.test(e.renamedFrom)))
+        .map(e => e.renamedFrom),
+    ]);
     const promptTextMap = new Map();
     for (const entry of touchedPrompts.filter(e => !e.deleted)) {
       promptTextMap.set(entry.path, readTextOrStop(entry.path, { missingCode: 1, missingMsg: `Owning prompt is missing or unreadable: ${entry.path}.` }));
@@ -576,7 +585,7 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
 
     const candidateEntries = [...nonPromptMap.values()].sort((a, b) => cmpPath(a.path, b.path));
     const ownerByPath = new Map((candidateEntries.length ? findOwners({ root, paths: candidateEntries.map(e => e.path) }, ownerPorts).files : []).map(r => [r.path, r]));
-    const ownedPairs = [], neededPrompts = new Set(), activeNeededPrompts = new Set(), codeTextMap = new Map();
+    const ownedPairs = [], neededPrompts = new Set(), codeTextMap = new Map();
 
     for (const entry of candidateEntries) {
       const ownerRow = ownerByPath.get(entry.path) ?? { path: entry.path, owner: null, owners: [], source: null, certain: true, note: '', headers: [] };
@@ -595,14 +604,14 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
         if (isTestPromptPath(owner)) throw new ChangedMapStop(1, `Error: misplaced test prompt: ${entry.path} is claimed by ${owner}. Prompts own production modules, not test files.`);
       }
       if (!entry.deleted) codeTextMap.set(entry.path, readTextOrStop(entry.path));
-      for (const owner of ownerRow.owners) { neededPrompts.add(owner); if (!entry.deleted) activeNeededPrompts.add(owner); ownedPairs.push({ entry, ownerRow, owner }); }
+      for (const owner of ownerRow.owners) { neededPrompts.add(owner); ownedPairs.push({ entry, ownerRow, owner }); }
     }
 
     for (const promptPath of [...neededPrompts].sort(cmpPath)) {
       if (promptTextMap.has(promptPath)) continue;
       if (!canonicalPath(promptPath) || !promptPath.endsWith('.prompt.md')) throw new ChangedMapStop(1, `Owning prompt path is invalid: ${sanitizeOneLine(promptPath)}.`);
       if (isBlockedSecretPath(promptPath)) throw new ChangedMapStop(2, `Secret-looking path is not allowed: ${promptPath}.`);
-      const text = readTextOrStop(promptPath, { missingCode: 1, missingMsg: `Owning prompt is missing or unreadable: ${promptPath}.`, allowMissing: !activeNeededPrompts.has(promptPath) });
+      const text = readTextOrStop(promptPath, { missingCode: 1, missingMsg: `Owning prompt is missing or unreadable: ${promptPath}.`, allowMissing: true });
       if (text !== null) promptTextMap.set(promptPath, text);
     }
 
@@ -651,15 +660,17 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       const promptChanged = changedPromptTargets.has(owner);
       const status = entry.deleted
         ? 'deleted'
-        : headerState === 'stale'
-          ? 'prompt-stale'
-          : codeChanged
-            ? (promptChanged ? 'reconciled' : 'changed')
-            : promptChanged
-              ? 'prompt-changed'
-              : 'current';
+        : promptText === null
+          ? 'prompt-missing'
+          : headerState === 'stale'
+            ? 'prompt-stale'
+            : codeChanged
+              ? (promptChanged ? 'reconciled' : 'changed')
+              : promptChanged
+                ? 'prompt-changed'
+                : 'current';
       const row = {
-        path: entry.path, owner, owners: ownerRow.owners, source: ownerRow.source, certain: ownerRow.certain, status,
+        path: entry.path, owner, owners: ownerRow.owners, source: ownerRow.source, certain: promptText === null ? false : ownerRow.certain, status,
         prompt_sha256, header_state: headerState, diff_stats: { added: diff.added, removed: diff.removed },
         changed_symbols: diff.changed_symbols, deleted: entry.deleted, renamed_from: entry.renamedFrom ?? null, note: ownerRow.note ?? '',
       };
@@ -675,17 +686,19 @@ export function analyzeChangedMap({ cwd = process.cwd(), files = [], from, all =
       const symMap = new Map();
       for (const r of rows) for (const sym of r.changed_symbols) symMap.set(sym.symbol, symMap.has(sym.symbol) && symMap.get(sym.symbol) !== sym.kind ? 'updated' : sym.kind);
       const statuses = new Set(rows.map(r => r.status));
-      const status = statuses.has('prompt-stale')
-        ? 'prompt-stale'
-        : statuses.has('deleted')
-          ? 'deleted'
-          : statuses.has('changed')
-            ? 'changed'
-            : statuses.has('prompt-changed')
-              ? 'prompt-changed'
-              : statuses.has('reconciled')
-                ? 'reconciled'
-                : 'current';
+      const status = statuses.has('prompt-missing')
+        ? 'prompt-missing'
+        : statuses.has('prompt-stale')
+          ? 'prompt-stale'
+          : statuses.has('deleted')
+            ? 'deleted'
+            : statuses.has('changed')
+              ? 'changed'
+              : statuses.has('prompt-changed')
+                ? 'prompt-changed'
+                : statuses.has('reconciled')
+                  ? 'reconciled'
+                  : 'current';
       return {
         prompt, status, prompt_changed: changedPromptTargets.has(prompt), prompt_sha256: rows[0]?.prompt_sha256 ?? null, owner_certain: rows.every(r => r.certain),
         modules: rows.map(r => r.path), diff_stats: { added, removed },
@@ -714,21 +727,118 @@ export function reminderForModule(mod) {
   return null;
 }
 
+const FAILING_STATUSES = new Set(['prompt-missing', 'prompt-stale', 'deleted']);
+
+export function evaluateChangedMap({ cwd = process.cwd(), files = [], from, all = false, branch = false, check = false } = {}, ports = {}) {
+  const mode = check ? 'check' : 'plan';
+  const isDefaultScope = files.length === 0 && from === undefined && !all && !branch;
+  let analyzed = analyzeChangedMap({ cwd, files, from, all, branch }, ports);
+  if (analyzed.error !== null) {
+    return { ok: false, exitCode: analyzed.exitCode, error: analyzed.error, report: null, root: null };
+  }
+  if (
+    check
+    && isDefaultScope
+    && analyzed.report.modules.length === 0
+    && analyzed.report.prompts.length === 0
+  ) {
+    const widened = analyzeChangedMap({ cwd, all: true }, ports);
+    if (widened.error !== null) {
+      return { ok: false, exitCode: widened.exitCode, error: widened.error, report: null, root: null };
+    }
+    analyzed = {
+      ...widened,
+      report: {
+        ...widened.report,
+        scope: { ...widened.report.scope, widened_from: 'working-tree' },
+      },
+    };
+  }
+
+  const base = analyzed.report;
+  const drifted = base.modules
+    .filter(mod => FAILING_STATUSES.has(mod.status))
+    .map(mod => ({ path: mod.path, owner: mod.owner, status: mod.status }));
+  const reminders = base.modules.flatMap(mod => {
+    const message = reminderForModule(mod);
+    return message ? [{ path: mod.path, owner: mod.owner, status: mod.status, message }] : [];
+  });
+  const ok = mode === 'check' ? drifted.length === 0 : true;
+  const exitCode = mode === 'check' && drifted.length > 0 ? 1 : 0;
+
+  const modsByPrompt = new Map();
+  for (const mod of base.modules) {
+    if (!modsByPrompt.has(mod.owner)) modsByPrompt.set(mod.owner, []);
+    modsByPrompt.get(mod.owner).push(mod);
+  }
+  const instructionsFor = group => {
+    const rows = modsByPrompt.get(group.prompt) ?? [];
+    const out = [];
+    const missing = rows.filter(r => r.status === 'prompt-missing').map(r => r.path);
+    if (missing.length) {
+      out.push(`Owning prompt is missing or unreadable: ${group.prompt} (referenced by ${missing.join(', ')}); restore the prompt or update the // Prompt: header / pdd-bindings.json entry.`);
+    }
+    const stale = rows.filter(r => r.status === 'prompt-stale').map(r => r.path);
+    if (stale.length) {
+      out.push(`Legacy header hash disagrees with ${group.prompt} for ${stale.join(', ')}; verify behavior and update or remove the legacy sha256 header.`);
+    }
+    const deleted = rows.filter(r => r.status === 'deleted').map(r => r.path);
+    if (deleted.length) {
+      out.push(`Bound module(s) missing on disk (${deleted.join(', ')}); remove stale entries from pdd-bindings.json or restore the file.`);
+    }
+    for (const mod of rows) {
+      const reminder = reminderForModule(mod);
+      if (reminder) out.push(reminder);
+    }
+    if (out.length) return out;
+    if (group.status === 'reconciled') return [`Co-changed with ${group.prompt}; reconciled.`];
+    return ['In sync; no action needed.'];
+  };
+
+  return {
+    ok,
+    exitCode,
+    error: null,
+    root: analyzed.root,
+    report: {
+      schema_version: 'pdd.changed-map.v1',
+      ok,
+      mode,
+      scope: base.scope,
+      prompts: base.prompts.map(group => ({
+        ...group,
+        instructions: instructionsFor(group),
+      })),
+      modules: base.modules,
+      unowned: base.unowned,
+      drifted,
+      reminders,
+    },
+  };
+}
+
 export function formatChangedMapJson(report) { return `${JSON.stringify(report)}\n`; }
 
 export function formatChangedMapText(report, heading = 'pdd status --changed') {
-  if (!report.prompts.length && !report.unowned.length) return `${heading}: no touched files in scope.\n`;
+  if (!report.prompts.length && !report.unowned.length) {
+    const touchedCount = report.scope?.files?.length ?? 0;
+    if (!touchedCount) return `${heading}: no touched files in scope.\n`;
+    return `${heading}: 0 prompt(s), 0 owned module(s), 0 unowned (${touchedCount} non-module file${touchedCount === 1 ? '' : 's'} touched).\n`;
+  }
   const lines = [`${heading}: ${report.prompts.length} prompt(s), ${report.modules.length} owned module(s), ${report.unowned.length} unowned`];
   const byPrompt = new Map();
   for (const mod of report.modules) { if (!byPrompt.has(mod.owner)) byPrompt.set(mod.owner, []); byPrompt.get(mod.owner).push(mod); }
   for (const group of report.prompts) {
-    lines.push(`${group.prompt} [${group.status}] (prompt_sha256: ${group.prompt_sha256 ? group.prompt_sha256.slice(0, 12) : 'deleted'})`);
+    const shaLabel = group.prompt_sha256 ? group.prompt_sha256.slice(0, 12) : (group.status === 'prompt-missing' ? 'missing' : 'deleted');
+    lines.push(`${group.prompt} [${group.status}] (prompt_sha256: ${shaLabel})`);
     for (const mod of byPrompt.get(group.prompt) ?? []) {
       const renamed = mod.renamed_from ? ` (renamed from ${mod.renamed_from})` : '';
       lines.push(`  - ${mod.path} [${mod.status}] (+${mod.diff_stats.added}/-${mod.diff_stats.removed})${formatSymbols(mod.changed_symbols)}${renamed}`);
       const reminder = reminderForModule(mod);
       if (reminder) {
         lines.push(`    reminder: ${reminder}`);
+      } else if (mod.status === 'prompt-missing') {
+        lines.push(`    error: Owning prompt is missing or unreadable: ${mod.owner}.`);
       } else if (mod.status === 'prompt-stale') {
         lines.push(`    error: Legacy header hash disagrees with ${mod.owner}; verify behavior and update or remove the legacy sha256 header.`);
       } else if (mod.status === 'deleted') {
