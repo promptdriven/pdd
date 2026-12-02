@@ -866,9 +866,7 @@ fn collect_step_ref_ids(value: &Value, out: &mut HashSet<String>) {
                             }
                         }
                         Value::Array(arr) => {
-                            if let Some(id) =
-                                arr.first().and_then(Value::as_str).map(str::trim)
-                            {
+                            if let Some(id) = arr.first().and_then(Value::as_str).map(str::trim) {
                                 if !id.is_empty() {
                                     out.insert(id.to_string());
                                 }
@@ -1321,7 +1319,9 @@ pub fn export_formal_vectors(
             || spec.get("kind").and_then(Value::as_str) == Some("stateful")
             || spec.get("stateful").and_then(Value::as_bool) == Some(true)
             || step_values.iter().any(step_has_world_check);
-        let has_step_edges = step_values.iter().any(|s| !step_referenced_ids(s).is_empty());
+        let has_step_edges = step_values
+            .iter()
+            .any(|s| !step_referenced_ids(s).is_empty());
         if is_stateful && step_values.len() > 1 && !has_step_edges {
             all_warnings.push(format!(
                 "{chunk_path}: Stateful multi-step vector export has 0 $step dependency edges; add {{\"$step\": \"<prev-id>#/<field>\"}} in step inputs where later steps depend on earlier step outputs or world mutations."

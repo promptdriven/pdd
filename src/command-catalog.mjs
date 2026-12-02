@@ -181,7 +181,8 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "run `pdd . --help --all`.",
     ].join('\n'),
     'vector export': [
-      "Usage: pdd vector export [INPUT] [options]",
+      "Usage: pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH]",
+      "      [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]",
       "",
       "Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces",
       "into pdd lint-clean Short JSON companion vectors offline (dry-run default).",

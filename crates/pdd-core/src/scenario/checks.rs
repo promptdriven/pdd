@@ -186,7 +186,9 @@ pub fn validate_integer_relation_value(
         .filter(|k| !matches!(*k, "left" | "compare" | "right"))
         .collect();
     if !missing.is_empty() || !extra_keys.is_empty() {
-        let mut msg = "integer_relation value must have exact keys \"left\", \"compare\", and \"right\"".to_string();
+        let mut msg =
+            "integer_relation value must have exact keys \"left\", \"compare\", and \"right\""
+                .to_string();
         if !missing.is_empty() {
             msg.push_str(&format!(" (missing: {})", missing.join(", ")));
         }
@@ -194,7 +196,13 @@ pub fn validate_integer_relation_value(
             msg.push_str(&format!(" (unexpected: {})", extra_keys.join(", ")));
         }
         msg.push('.');
-        return Err(ScenarioRefusal::new("invalid-predicate", section, msg, None, step));
+        return Err(ScenarioRefusal::new(
+            "invalid-predicate",
+            section,
+            msg,
+            None,
+            step,
+        ));
     }
     match obj.get("compare").and_then(Value::as_str) {
         Some("eq" | "le" | "ge") => {}
@@ -232,7 +240,9 @@ pub fn validate_integer_relation_value(
             return Err(ScenarioRefusal::new(
                 "invalid-predicate",
                 expr_sec,
-                format!("integer_relation expression exceeds maximum of {INT_REL_MAX_NODES} AST nodes."),
+                format!(
+                    "integer_relation expression exceeds maximum of {INT_REL_MAX_NODES} AST nodes."
+                ),
                 None,
                 step,
             ));
@@ -317,7 +327,13 @@ pub fn validate_integer_relation_value(
                         ));
                     }
                     for (i, item) in items.iter().enumerate() {
-                        check_expr(item, &format!("{expr_sec}.{op_key}[{i}]"), depth + 1, nodes, step)?;
+                        check_expr(
+                            item,
+                            &format!("{expr_sec}.{op_key}[{i}]"),
+                            depth + 1,
+                            nodes,
+                            step,
+                        )?;
                     }
                     return Ok(());
                 }
@@ -333,7 +349,10 @@ pub fn validate_integer_relation_value(
                 return Err(ScenarioRefusal::new(
                     "invalid-predicate",
                     expr_sec,
-                    format!("integer_relation ref operand has unexpected keys: {}.", bad.join(", ")),
+                    format!(
+                        "integer_relation ref operand has unexpected keys: {}.",
+                        bad.join(", ")
+                    ),
                     None,
                     step,
                 ));
@@ -396,15 +415,31 @@ pub fn validate_integer_relation_value(
     }
 
     let mut nodes = 0usize;
-    check_expr(&obj["left"], &format!("{section}.left"), 1, &mut nodes, step)?;
-    check_expr(&obj["right"], &format!("{section}.right"), 1, &mut nodes, step)?;
+    check_expr(
+        &obj["left"],
+        &format!("{section}.left"),
+        1,
+        &mut nodes,
+        step,
+    )?;
+    check_expr(
+        &obj["right"],
+        &format!("{section}.right"),
+        1,
+        &mut nodes,
+        step,
+    )?;
     Ok(())
 }
 
 pub fn validate_scenario_integer_relations(doc: &Value) -> Option<ScenarioRefusal> {
     let steps = doc.as_object()?.get("steps")?.as_array()?;
     for (si, step) in steps.iter().enumerate() {
-        let Some(checks) = step.as_object().and_then(|s| s.get("checks")).and_then(Value::as_array) else {
+        let Some(checks) = step
+            .as_object()
+            .and_then(|s| s.get("checks"))
+            .and_then(Value::as_array)
+        else {
             continue;
         };
         for (ci, chk) in checks.iter().enumerate() {

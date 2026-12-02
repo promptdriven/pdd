@@ -152,7 +152,10 @@ fn item1_3826_lint_non_git_fallback_gitignore_and_no_git_guards() {
     );
 
     let (code, stdout, stderr) = run_pdd(&dir, &["lint", "--json"], &[]);
-    assert_eq!(code, 0, "expected exit 0 outside git: out={stdout} err={stderr}");
+    assert_eq!(
+        code, 0,
+        "expected exit 0 outside git: out={stdout} err={stderr}"
+    );
     let rep: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(rep["ok"], Value::Bool(true));
 
@@ -163,7 +166,10 @@ fn item1_3826_lint_non_git_fallback_gitignore_and_no_git_guards() {
         "# Broken\n\n## Dependencies\n- [missing](./missing.prompt.md)\n",
     );
     let (code2, stdout2, _) = run_pdd(&dir, &["lint", "--json"], &[]);
-    assert_eq!(code2, 1, "expected exit 1 on broken link outside git: {stdout2}");
+    assert_eq!(
+        code2, 1,
+        "expected exit 1 on broken link outside git: {stdout2}"
+    );
     assert!(stdout2.contains("missing.prompt.md"), "{stdout2}");
 
     fs::remove_file(dir.join("prompts/broken.prompt.md")).unwrap();
@@ -172,7 +178,10 @@ fn item1_3826_lint_non_git_fallback_gitignore_and_no_git_guards() {
 
     let (code_diff, _, err_diff) = run_pdd(&dir, &["lint", "--no-git", "--diff"], &[]);
     assert_eq!(code_diff, 2);
-    assert!(err_diff.contains("--no-git") && err_diff.contains("--diff"), "{err_diff}");
+    assert!(
+        err_diff.contains("--no-git") && err_diff.contains("--diff"),
+        "{err_diff}"
+    );
 
     let (code_rem, _, err_rem) = run_pdd(&dir, &["lint", "--remote", "--no-git"], &[]);
     assert_eq!(code_rem, 2);
@@ -226,7 +235,9 @@ fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_part
     let doc: Value = serde_json::from_str(&stdout).unwrap();
     let surfaces = doc["changedSurfaces"].as_array().unwrap();
     assert!(
-        !surfaces.iter().any(|s| s.as_str() == Some("verify/helper.sh")),
+        !surfaces
+            .iter()
+            .any(|s| s.as_str() == Some("verify/helper.sh")),
         "verify/helper.sh leaked into changedSurfaces: {surfaces:?}"
     );
     assert_eq!(doc["notProvedReasons"].as_array().unwrap().len(), 0);
@@ -248,7 +259,10 @@ fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_part
     commit_all(&repo, "no-int");
     write_file(&repo, "web/src/app.sh", "#!/bin/sh\necho ui2\n");
     let (code_wired, stdout_wired, _) = run_pdd(&repo, &["prove", "--base", "HEAD", "--json"], &[]);
-    assert_eq!(code_wired, 3, "expected Not proved for wired part: {stdout_wired}");
+    assert_eq!(
+        code_wired, 3,
+        "expected Not proved for wired part: {stdout_wired}"
+    );
 
     // ...until `verify.integration_exclude_parts: ["web"]` is trusted on base.
     write_file(
@@ -269,7 +283,10 @@ fn item2_3827_prove_excludes_verify_scripts_and_honors_unwired_and_excluded_part
     write_file(&repo, "web/src/app.sh", "#!/bin/sh\necho ui3\n");
     let (code_excl, stdout_excl, stderr_excl) =
         run_pdd(&repo, &["prove", "--base", "HEAD", "--json"], &[]);
-    assert_eq!(code_excl, 0, "expected Proved when excluded: out={stdout_excl} err={stderr_excl}");
+    assert_eq!(
+        code_excl, 0,
+        "expected Proved when excluded: out={stdout_excl} err={stderr_excl}"
+    );
 }
 
 #[test]
@@ -278,7 +295,11 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
     let repo = fs::canonicalize(tmp.path()).unwrap();
 
     write_file(&repo, "src/calc/__init__.py", "");
-    write_file(&repo, "src/calc/core.py", "def add(a, b):\n    return a + b\n");
+    write_file(
+        &repo,
+        "src/calc/core.py",
+        "def add(a, b):\n    return a + b\n",
+    );
     write_file(
         &repo,
         "tests/test_multiline_formal.py",
@@ -320,7 +341,8 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         let b = inspect_formal_file_binding_with_declared(&repo, f, &[], Some(&all_files), None);
         assert!(b.code_bound, "expected code_bound for {f}: {b:?}");
         assert!(
-            b.imported_production_modules.contains(&"src/calc/core.py".to_string()),
+            b.imported_production_modules
+                .contains(&"src/calc/core.py".to_string()),
             "missing src/calc/core.py for {f}: {:?}",
             b.imported_production_modules
         );
@@ -334,7 +356,10 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         Some(&all_files),
         Some(&declared),
     );
-    assert!(b_decl.code_bound, "expected code_bound for declared target: {b_decl:?}");
+    assert!(
+        b_decl.code_bound,
+        "expected code_bound for declared target: {b_decl:?}"
+    );
     assert!(b_decl
         .imported_production_modules
         .contains(&"src/calc/core.py".to_string()));
@@ -347,14 +372,21 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
 #[test]
 fn item3_3825_vector_export_help_visibility_and_step_chain_preservation() {
     let root_help = render_help(&[], "/pkg");
-    assert!(root_help.contains("pdd vector export"), "root help missing pdd vector export");
+    assert!(
+        root_help.contains("pdd vector export"),
+        "root help missing pdd vector export"
+    );
 
     let vec_help = render_help(&["vector".to_string(), "export".to_string()], "/pkg");
     assert!(vec_help.contains("pdd.formal-vectors.v1"), "{vec_help}");
     assert!(vec_help.contains("initial_world"), "{vec_help}");
     assert!(vec_help.contains("$step"), "{vec_help}");
     for line in vec_help.lines() {
-        assert!(line.len() <= 80, "line exceeds 80 cols ({}): {line}", line.len());
+        assert!(
+            line.len() <= 80,
+            "line exceeds 80 cols ({}): {line}",
+            line.len()
+        );
     }
 
     let story_src = "# Cart\n\n## Acceptance criteria\n\n1. Cart tracks items.\n";
@@ -486,7 +518,11 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
     };
     let real_sha = prose_sha256(&make_prompt(&"0".repeat(64)));
 
-    write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&"a".repeat(64)));
+    write_file(
+        &dir,
+        "prompts/invoice.prompt.md",
+        &make_prompt(&"a".repeat(64)),
+    );
     write_file(
         &dir,
         "user_stories/invoice.md",
@@ -599,7 +635,10 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
     );
 
     let (code_ok, out_ok, err_ok) = run_pdd(&dir, &["lint", "--json"], &[]);
-    assert_eq!(code_ok, 0, "expected exit 0 after fixes: out={out_ok} err={err_ok}");
+    assert_eq!(
+        code_ok, 0,
+        "expected exit 0 after fixes: out={out_ok} err={err_ok}"
+    );
 }
 
 #[test]
@@ -660,12 +699,19 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 
-    assert_eq!(code_ok, 0, "expected --full-page pass: out={out_ok} err={err_ok}");
+    assert_eq!(
+        code_ok, 0,
+        "expected --full-page pass: out={out_ok} err={err_ok}"
+    );
     let rep: Value = serde_json::from_str(&out_ok).unwrap();
     assert_eq!(rep["passed"], Value::Bool(true));
     let rows = rep["rows"].as_array().unwrap();
-    assert!(rows.iter().any(|r| r["part"] == "#divider" && r["status"] == "pass"));
-    assert!(rows.iter().any(|r| r["part"] == "#footer" && r["status"] == "pass"));
+    assert!(rows
+        .iter()
+        .any(|r| r["part"] == "#divider" && r["status"] == "pass"));
+    assert!(rows
+        .iter()
+        .any(|r| r["part"] == "#footer" && r["status"] == "pass"));
 }
 
 // ---------------------------------------------------------------------------
@@ -686,14 +732,24 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     )
     .unwrap();
     assert_eq!(
-        p_test.options.get("--maintenance-timeout").and_then(|v| v.as_str()),
+        p_test
+            .options
+            .get("--maintenance-timeout")
+            .and_then(|v| v.as_str()),
         Some("30")
     );
     assert!(p_test.options.contains_key("--fail-fast"));
 
-    let p_zero = parse_argv(&["test".into(), "--maintenance-timeout".into(), "0".into()], |_| None).unwrap();
+    let p_zero = parse_argv(
+        &["test".into(), "--maintenance-timeout".into(), "0".into()],
+        |_| None,
+    )
+    .unwrap();
     assert_eq!(
-        p_zero.options.get("--maintenance-timeout").and_then(|v| v.as_str()),
+        p_zero
+            .options
+            .get("--maintenance-timeout")
+            .and_then(|v| v.as_str()),
         Some("0")
     );
 
@@ -704,7 +760,10 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         &["test", "--fail-fast=yes"][..],
     ] {
         let argv: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
-        assert!(parse_argv(&argv, |_| None).is_err(), "expected error for {bad:?}");
+        assert!(
+            parse_argv(&argv, |_| None).is_err(),
+            "expected error for {bad:?}"
+        );
     }
 
     // 2) Help surface exposes both flags in --help --all
@@ -717,7 +776,10 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     ] {
         let (code, out, err) = run_pdd(&dir, argv, &[]);
         assert_eq!(code, 0, "help failed for {argv:?}: {err}");
-        assert!(out.contains("--maintenance-timeout"), "{argv:?} missing --maintenance-timeout");
+        assert!(
+            out.contains("--maintenance-timeout"),
+            "{argv:?} missing --maintenance-timeout"
+        );
         assert!(out.contains("--fail-fast"), "{argv:?} missing --fail-fast");
     }
 
@@ -737,7 +799,11 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     let state_tmp = tempdir().unwrap();
     let state_dir = fs::canonicalize(state_tmp.path()).unwrap();
     init_git(&repo);
-    write_file(&repo, "prompts/calc.prompt.md", "# Calc\n\nAdds two numbers.\n\n## Dependencies\nNone.\n");
+    write_file(
+        &repo,
+        "prompts/calc.prompt.md",
+        "# Calc\n\nAdds two numbers.\n\n## Dependencies\nNone.\n",
+    );
     write_file(
         &repo,
         "user_stories/calc.md",
@@ -795,10 +861,15 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
             elapsed < Duration::from_secs(3),
             "{argv:?} took too long ({elapsed:?}); should stop immediately on maintenance"
         );
-        assert_eq!(code, 5, "expected exit 5 on maintenance for {argv:?}: out={out} err={err}");
+        assert_eq!(
+            code, 5,
+            "expected exit 5 on maintenance for {argv:?}: out={out} err={err}"
+        );
         let combined = format!("{out}\n{err}");
         assert!(
-            combined.contains("maintenance") || combined.contains("--fail-fast") || combined.contains("--maintenance-timeout"),
+            combined.contains("maintenance")
+                || combined.contains("--fail-fast")
+                || combined.contains("--maintenance-timeout"),
             "expected maintenance diagnostic for {argv:?}: {combined}"
         );
     }

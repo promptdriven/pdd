@@ -278,12 +278,18 @@ pub fn collect_interface_staleness_findings(text: &str, path: &str) -> Vec<RawFi
         let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) else {
             continue;
         };
-        let Some(actual_sha) = parsed.get("prose_sha256").and_then(serde_json::Value::as_str)
+        let Some(actual_sha) = parsed
+            .get("prose_sha256")
+            .and_then(serde_json::Value::as_str)
         else {
             continue;
         };
         if actual_sha != expected_digest {
-            let line = text[..blk.full_start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line = text[..blk.full_start()]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1;
             let detail = format_teaching_detail(
                 &format!(
                     "{path} has an embedded Runtime interface block with stale prose_sha256 (\"{actual_sha}\" !== \"{expected_digest}\")"

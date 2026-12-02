@@ -22,9 +22,7 @@ use pdd_lint::ai_lint::{
     resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_review_checklists,
     AdaptiveAiLintRequest, AiLintModelRunner,
 };
-use pdd_lint::runner::{
-    run_local_lint_buffered, run_local_lint_with_no_git, LocalLintRequest,
-};
+use pdd_lint::runner::{run_local_lint_buffered, run_local_lint_with_no_git, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -901,7 +899,8 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     }
-    if (plan.options.contains_key("--maintenance-timeout") || has_flag(&plan.options, "--fail-fast"))
+    if (plan.options.contains_key("--maintenance-timeout")
+        || has_flag(&plan.options, "--fail-fast"))
         && !is_remote
     {
         write_stderr_safe(&format!(
