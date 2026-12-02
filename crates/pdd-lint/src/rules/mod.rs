@@ -11,8 +11,9 @@ use crate::rules::config::{
     load_project_lint_config_from_value, merge_base_trusted_policy,
 };
 use crate::rules::prompt_rules::{
-    collect_conflict_marker_findings, collect_markdown_integrity_findings,
-    collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
+    collect_conflict_marker_findings, collect_interface_staleness_findings,
+    collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
+    collect_prompt_structure_findings,
 };
 use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
 use crate::rules::scenario_hygiene::collect_scenario_hygiene_findings;
@@ -30,7 +31,7 @@ use pdd_core::ownership::{
 };
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::{git_exec, git_files, split_null_tokens};
+use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
 use pdd_infra::path::{is_canonical_repo_path, is_secret_path, posix_basename};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
@@ -583,7 +584,7 @@ pub fn lint_repo_project_with_svg(
     } else if let Some(ref sc) = req.scope {
         sc.effective_files().to_vec()
     } else {
-        match git_files(&real_root) {
+        match git_files(&real_root).or_else(|_| walk_workspace_files(&real_root)) {
             Ok(f) => f,
             Err(_) => {
                 return ProjectLintResult {
@@ -1083,6 +1084,7 @@ pub fn lint_repo_project_with_svg(
                     prompt_path,
                     false,
                 ));
+                raw_findings.extend(collect_interface_staleness_findings(&content, prompt_path));
             }
         }
     }

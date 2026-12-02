@@ -116,6 +116,313 @@ pub(crate) fn is_op_alias(op: &str) -> bool {
     )
 }
 
+const INT_REL_MAX_DEPTH: usize = 8;
+const INT_REL_MAX_NODES: usize = 64;
+
+fn is_valid_rfc6901_pointer(ptr: &str) -> bool {
+    if !ptr.starts_with('/') {
+        return false;
+    }
+    let bytes = ptr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            match bytes.get(i + 1) {
+                Some(b'0' | b'1') => i += 2,
+                _ => return false,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn is_canonical_base10_int64(s: &str) -> Result<(), &'static str> {
+    if s == "0" {
+        return Ok(());
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let bytes = digits.as_bytes();
+    if bytes.is_empty()
+        || !(b'1'..=b'9').contains(&bytes[0])
+        || !bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return Err("format");
+    }
+    s.parse::<i64>().map(|_| ()).map_err(|_| "bounds")
+}
+
+pub(crate) fn validate_integer_relation_exact(
+    val: &ExactJson,
+    section: &str,
+    step: Option<usize>,
+) -> Result<(), ScenarioRefusal> {
+    let json_val = crate::scenario::exact_json::to_serde_value(val);
+    validate_integer_relation_value(&json_val, section, step)
+}
+
+pub fn validate_integer_relation_value(
+    val: &Value,
+    section: &str,
+    step: Option<usize>,
+) -> Result<(), ScenarioRefusal> {
+    let Some(obj) = val.as_object() else {
+        return Err(ScenarioRefusal::new(
+            "invalid-predicate",
+            section,
+            "integer_relation check value must be a JSON object with exact keys \"left\", \"compare\", and \"right\".",
+            None,
+            step,
+        ));
+    };
+    let missing: Vec<&str> = ["left", "compare", "right"]
+        .into_iter()
+        .filter(|k| !obj.contains_key(*k))
+        .collect();
+    let extra_keys: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "left" | "compare" | "right"))
+        .collect();
+    if !missing.is_empty() || !extra_keys.is_empty() {
+        let mut msg = "integer_relation value must have exact keys \"left\", \"compare\", and \"right\"".to_string();
+        if !missing.is_empty() {
+            msg.push_str(&format!(" (missing: {})", missing.join(", ")));
+        }
+        if !extra_keys.is_empty() {
+            msg.push_str(&format!(" (unexpected: {})", extra_keys.join(", ")));
+        }
+        msg.push('.');
+        return Err(ScenarioRefusal::new("invalid-predicate", section, msg, None, step));
+    }
+    match obj.get("compare").and_then(Value::as_str) {
+        Some("eq" | "le" | "ge") => {}
+        _ => {
+            return Err(ScenarioRefusal::new(
+                "invalid-predicate",
+                format!("{section}.compare"),
+                format!(
+                    "integer_relation \"compare\" must be one of \"eq\", \"le\", or \"ge\", got {}.",
+                    obj.get("compare").map(Value::to_string).unwrap_or_else(|| "null".into())
+                ),
+                None,
+                step,
+            ));
+        }
+    }
+    fn check_expr(
+        expr: &Value,
+        expr_sec: &str,
+        depth: usize,
+        nodes: &mut usize,
+        step: Option<usize>,
+    ) -> Result<(), ScenarioRefusal> {
+        if depth > INT_REL_MAX_DEPTH {
+            return Err(ScenarioRefusal::new(
+                "invalid-predicate",
+                expr_sec,
+                format!("integer_relation expression exceeds maximum nesting depth of {INT_REL_MAX_DEPTH}."),
+                None,
+                step,
+            ));
+        }
+        *nodes += 1;
+        if *nodes > INT_REL_MAX_NODES {
+            return Err(ScenarioRefusal::new(
+                "invalid-predicate",
+                expr_sec,
+                format!("integer_relation expression exceeds maximum of {INT_REL_MAX_NODES} AST nodes."),
+                None,
+                step,
+            ));
+        }
+        let Some(eobj) = expr.as_object() else {
+            return Err(ScenarioRefusal::new(
+                "invalid-predicate",
+                expr_sec,
+                "integer_relation operand must be a JSON object ({\"field\": \"/ptr\"}, {\"integer\": \"123\"}, {\"ref_target\": \"...\", \"ref_path\": \"/ptr\"}, {\"sum\": [...]}, or {\"product\": [...]}).",
+                None,
+                step,
+            ));
+        };
+        if eobj.len() == 1 {
+            if let Some(fv) = eobj.get("field") {
+                if !fv.as_str().is_some_and(is_valid_rfc6901_pointer) {
+                    let sample = fv.as_str().unwrap_or("count").trim_start_matches('/');
+                    return Err(ScenarioRefusal::new(
+                        "invalid-predicate",
+                        format!("{expr_sec}.field"),
+                        format!(
+                            "integer_relation \"field\" operand {fv} must be an RFC 6901 JSON Pointer starting with \"/\" (for example \"/{sample}\")."
+                        ),
+                        None,
+                        step,
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(iv) = eobj.get("integer") {
+                let Some(s) = iv.as_str() else {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-predicate",
+                        format!("{expr_sec}.integer"),
+                        format!(
+                            "integer_relation \"integer\" operand must be a base-10 string (for example \"{iv}\"), not a JSON number or other type."
+                        ),
+                        None,
+                        step,
+                    ));
+                };
+                match is_canonical_base10_int64(s) {
+                    Ok(()) => return Ok(()),
+                    Err("bounds") => {
+                        return Err(ScenarioRefusal::new(
+                            "invalid-predicate",
+                            format!("{expr_sec}.integer"),
+                            format!("integer_relation \"integer\" operand \"{s}\" is outside signed 64-bit integer bounds."),
+                            None,
+                            step,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(ScenarioRefusal::new(
+                            "invalid-predicate",
+                            format!("{expr_sec}.integer"),
+                            format!("integer_relation \"integer\" operand \"{s}\" must be a canonical base-10 integer string (matching 0 or -?[1-9][0-9]*)."),
+                            None,
+                            step,
+                        ));
+                    }
+                }
+            }
+            for op_key in ["sum", "product"] {
+                if let Some(arr_val) = eobj.get(op_key) {
+                    let Some(items) = arr_val.as_array() else {
+                        return Err(ScenarioRefusal::new(
+                            "invalid-predicate",
+                            format!("{expr_sec}.{op_key}"),
+                            format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
+                            None,
+                            step,
+                        ));
+                    };
+                    if !(2..=8).contains(&items.len()) {
+                        return Err(ScenarioRefusal::new(
+                            "invalid-predicate",
+                            format!("{expr_sec}.{op_key}"),
+                            format!("integer_relation \"{op_key}\" operand must be an array of 2 to 8 expressions."),
+                            None,
+                            step,
+                        ));
+                    }
+                    for (i, item) in items.iter().enumerate() {
+                        check_expr(item, &format!("{expr_sec}.{op_key}[{i}]"), depth + 1, nodes, step)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if eobj.contains_key("ref_target") && eobj.contains_key("ref_path") {
+            let bad: Vec<&str> = eobj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "ref_target" | "ref_path" | "ref_json_path"))
+                .collect();
+            if !bad.is_empty() {
+                return Err(ScenarioRefusal::new(
+                    "invalid-predicate",
+                    expr_sec,
+                    format!("integer_relation ref operand has unexpected keys: {}.", bad.join(", ")),
+                    None,
+                    step,
+                ));
+            }
+            if !matches!(
+                eobj.get("ref_target").and_then(Value::as_str),
+                Some("result" | "input" | "world")
+            ) {
+                return Err(ScenarioRefusal::new(
+                    "invalid-predicate",
+                    format!("{expr_sec}.ref_target"),
+                    format!(
+                        "integer_relation \"ref_target\" must be \"result\", \"input\", or \"world\", got {}.",
+                        eobj.get("ref_target").map(Value::to_string).unwrap_or_else(|| "null".into())
+                    ),
+                    None,
+                    step,
+                ));
+            }
+            if !eobj
+                .get("ref_path")
+                .and_then(Value::as_str)
+                .is_some_and(is_valid_rfc6901_pointer)
+            {
+                return Err(ScenarioRefusal::new(
+                    "invalid-predicate",
+                    format!("{expr_sec}.ref_path"),
+                    format!(
+                        "integer_relation \"ref_path\" {} must be an RFC 6901 JSON Pointer starting with \"/\".",
+                        eobj.get("ref_path").map(Value::to_string).unwrap_or_else(|| "null".into())
+                    ),
+                    None,
+                    step,
+                ));
+            }
+            if let Some(jp) = eobj.get("ref_json_path") {
+                if !jp.as_str().is_some_and(is_valid_rfc6901_pointer) {
+                    return Err(ScenarioRefusal::new(
+                        "invalid-predicate",
+                        format!("{expr_sec}.ref_json_path"),
+                        format!("integer_relation \"ref_json_path\" {jp} must be an RFC 6901 JSON Pointer starting with \"/\"."),
+                        None,
+                        step,
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let keys_desc: Vec<&str> = eobj.keys().map(String::as_str).collect();
+        Err(ScenarioRefusal::new(
+            "invalid-predicate",
+            expr_sec,
+            format!(
+                "Invalid integer_relation expression keys ({}). Use one of: {{\"field\": \"/ptr\"}}, {{\"integer\": \"123\"}}, {{\"ref_target\": \"result\"|\"input\"|\"world\", \"ref_path\": \"/ptr\"}}, {{\"sum\": [...]}}, or {{\"product\": [...]}}.",
+                if keys_desc.is_empty() { "none".to_string() } else { keys_desc.join(", ") }
+            ),
+            None,
+            step,
+        ))
+    }
+
+    let mut nodes = 0usize;
+    check_expr(&obj["left"], &format!("{section}.left"), 1, &mut nodes, step)?;
+    check_expr(&obj["right"], &format!("{section}.right"), 1, &mut nodes, step)?;
+    Ok(())
+}
+
+pub fn validate_scenario_integer_relations(doc: &Value) -> Option<ScenarioRefusal> {
+    let steps = doc.as_object()?.get("steps")?.as_array()?;
+    for (si, step) in steps.iter().enumerate() {
+        let Some(checks) = step.as_object().and_then(|s| s.get("checks")).and_then(Value::as_array) else {
+            continue;
+        };
+        for (ci, chk) in checks.iter().enumerate() {
+            if chk.get("op").and_then(Value::as_str) == Some("integer_relation") {
+                let val = chk.get("value").unwrap_or(&Value::Null);
+                if let Err(refusal) = validate_integer_relation_value(
+                    val,
+                    &format!("steps[{si}].checks[{ci}].value"),
+                    Some(si + 1),
+                ) {
+                    return Some(refusal);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn normalize_op(
     raw_op: &ExactJson,
     section: &str,
@@ -1261,6 +1568,9 @@ where
         ));
     }
     let val = expand_val(&tuple[3], &format!("{section}[3]"))?;
+    if norm.op == "integer_relation" {
+        validate_integer_relation_exact(&val, &format!("{section}[3]"), step)?;
+    }
     let mut obj = ExactObj::new();
     obj.insert("criterion_id".into(), ExactJson::Str(criterion_id.into()));
     obj.insert("target".into(), ExactJson::Str(head.into()));

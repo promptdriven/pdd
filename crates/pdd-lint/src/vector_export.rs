@@ -24,6 +24,8 @@ const ALLOWED_SPEC_KEYS: &[&str] = &[
     "entry_path",
     "default_op",
     "default_criterion",
+    "kind",
+    "stateful",
     "initial_world",
     "simulation",
     "seeds",
@@ -846,6 +848,158 @@ fn build_step_from_case(
     })
 }
 
+fn collect_step_ref_ids(value: &Value, out: &mut HashSet<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_step_ref_ids(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(spec) = map.get("$step") {
+                    match spec {
+                        Value::String(s) => {
+                            let id = s.split('#').next().unwrap_or(s).trim();
+                            if !id.is_empty() {
+                                out.insert(id.to_string());
+                            }
+                        }
+                        Value::Array(arr) => {
+                            if let Some(id) =
+                                arr.first().and_then(Value::as_str).map(str::trim)
+                            {
+                                if !id.is_empty() {
+                                    out.insert(id.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if let Some(Value::Object(sr)) = map.get("$step_result") {
+                    if let Some(id) = sr.get("step_id").and_then(Value::as_str).map(str::trim) {
+                        if !id.is_empty() {
+                            out.insert(id.to_string());
+                        }
+                    }
+                    return;
+                }
+            }
+            for v in map.values() {
+                collect_step_ref_ids(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_referenced_ids(step: &Value) -> HashSet<String> {
+    let mut refs = HashSet::new();
+    if let Some(obj) = step.as_object() {
+        for key in ["input", "patch", "set"] {
+            if let Some(v) = obj.get(key) {
+                collect_step_ref_ids(v, &mut refs);
+            }
+        }
+    }
+    refs
+}
+
+fn step_has_world_check(step: &Value) -> bool {
+    let Some(checks) = step.get("checks").and_then(Value::as_object) else {
+        return false;
+    };
+    checks.values().any(|val| {
+        val.as_array().is_some_and(|tuples| {
+            tuples.iter().any(|t| {
+                t.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    == Some("world")
+            })
+        })
+    })
+}
+
+fn partition_into_chain_aware_chunks(
+    built_steps: Vec<BuiltStep>,
+    max_steps: usize,
+) -> Result<Vec<Vec<BuiltStep>>, VectorExportRefusal> {
+    let mut id_to_index = std::collections::HashMap::with_capacity(built_steps.len());
+    for (i, item) in built_steps.iter().enumerate() {
+        if let Some(id) = item.step.get("id").and_then(Value::as_str) {
+            id_to_index.insert(id.to_string(), i);
+        }
+    }
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (i, item) in built_steps.iter().enumerate() {
+        let mut start = i;
+        for ref_id in step_referenced_ids(&item.step) {
+            if let Some(&dep_idx) = id_to_index.get(&ref_id) {
+                if dep_idx < start {
+                    start = dep_idx;
+                }
+            }
+        }
+        let mut cur_start = start;
+        let mut cur_end = i;
+        while let Some(&(prev_s, prev_e)) = merged.last() {
+            if cur_start <= prev_e {
+                merged.pop();
+                cur_start = cur_start.min(prev_s);
+                cur_end = cur_end.max(prev_e);
+            } else {
+                break;
+            }
+        }
+        merged.push((cur_start, cur_end));
+    }
+
+    let mut step_slots: Vec<Option<BuiltStep>> = built_steps.into_iter().map(Some).collect();
+    let mut chunks: Vec<Vec<BuiltStep>> = Vec::new();
+    let mut current: Vec<BuiltStep> = Vec::new();
+    for (start, end) in merged {
+        let group_len = end - start + 1;
+        if group_len > max_steps {
+            let first_id = step_slots[start]
+                .as_ref()
+                .and_then(|s| s.step.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("case");
+            let last_id = step_slots[end]
+                .as_ref()
+                .and_then(|s| s.step.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("case");
+            return Err(VectorExportRefusal::new(
+                "step-chain-exceeds-max-steps",
+                "cases",
+                format!(
+                    "Connected $step chain \"{first_id}\"..=\"{last_id}\" has {group_len} steps, exceeding --max-steps {max_steps}."
+                ),
+                Some(format!(
+                    "Increase --max-steps to at least {group_len} or break the $step chain into smaller independent chains."
+                )),
+            ));
+        }
+        if !current.is_empty() && current.len() + group_len > max_steps {
+            chunks.push(current);
+            current = Vec::new();
+        }
+        for slot in &mut step_slots[start..=end] {
+            if let Some(item) = slot.take() {
+                current.push(item);
+            }
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    Ok(chunks)
+}
+
 pub fn export_formal_vectors(
     input_doc: &Value,
     opts: &VectorExportOptions<'_>,
@@ -1125,12 +1279,13 @@ pub fn export_formal_vectors(
         )?);
     }
 
-    let chunk_count = built_steps.len().div_ceil(opts.max_steps);
+    let chunks = partition_into_chain_aware_chunks(built_steps, opts.max_steps)?;
+    let chunk_count = chunks.len();
     let output_paths = format_companion_output_paths(opts.output_base_path, chunk_count);
     let mut files = Vec::with_capacity(chunk_count);
     let mut all_warnings = Vec::new();
 
-    for (ci, chunk) in built_steps.chunks(opts.max_steps).enumerate() {
+    for (ci, chunk) in chunks.into_iter().enumerate() {
         let chunk_path = &output_paths[ci];
         let mut doc_map = Map::new();
         if let Some(sp) = eff_story_path {
@@ -1162,6 +1317,16 @@ pub fn export_formal_vectors(
             doc_map.insert("simulation".into(), Value::Object(sim.clone()));
         }
         let step_values: Vec<Value> = chunk.iter().map(|b| b.step.clone()).collect();
+        let is_stateful = doc_map.contains_key("initial_world")
+            || spec.get("kind").and_then(Value::as_str) == Some("stateful")
+            || spec.get("stateful").and_then(Value::as_bool) == Some(true)
+            || step_values.iter().any(step_has_world_check);
+        let has_step_edges = step_values.iter().any(|s| !step_referenced_ids(s).is_empty());
+        if is_stateful && step_values.len() > 1 && !has_step_edges {
+            all_warnings.push(format!(
+                "{chunk_path}: Stateful multi-step vector export has 0 $step dependency edges; add {{\"$step\": \"<prev-id>#/<field>\"}} in step inputs where later steps depend on earlier step outputs or world mutations."
+            ));
+        }
         doc_map.insert("steps".into(), Value::Array(step_values));
         let doc = Value::Object(doc_map);
 

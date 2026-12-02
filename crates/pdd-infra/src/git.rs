@@ -1,7 +1,21 @@
+use crate::glob_regex::{compile_glob_matcher, GlobMatcher};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "build",
+    "dist",
+    "__pycache__",
+    ".pytest_cache",
+    ".venv",
+    "venv",
+    "target",
+];
+const MAX_GITIGNORE_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct GitOutput {
@@ -198,4 +212,185 @@ fn split_null_sorted(text: &str) -> Vec<String> {
         .map(String::from)
         .collect();
     set.into_iter().collect()
+}
+
+#[derive(Clone)]
+struct GitignoreRule {
+    negated: bool,
+    dir_only: bool,
+    matcher: Option<GlobMatcher>,
+    direct_matcher: Option<GlobMatcher>,
+}
+
+fn trim_trailing_unescaped_ws(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t' || bytes[end - 1] == b'\r')
+    {
+        if end >= 2 && bytes[end - 2] == b'\\' {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+fn parse_gitignore_file(abs_path: &Path, base_rel_dir: &str) -> Vec<GitignoreRule> {
+    let Ok(meta) = fs::symlink_metadata(abs_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GITIGNORE_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(abs_path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw_line in raw.split('\n') {
+        let line = trim_trailing_unescaped_ws(raw_line.strip_suffix('\r').unwrap_or(raw_line));
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut pattern = line;
+        let mut negated = false;
+        if let Some(rest) = pattern.strip_prefix('!') {
+            negated = true;
+            pattern = rest;
+        } else if let Some(rest) = pattern.strip_prefix("\\#") {
+            pattern = &line[1..];
+            let _ = rest;
+        } else if let Some(rest) = pattern.strip_prefix("\\!") {
+            pattern = &line[1..];
+            let _ = rest;
+        }
+        if pattern.is_empty() {
+            continue;
+        }
+        let mut dir_only = false;
+        if pattern.ends_with('/') {
+            dir_only = true;
+            pattern = pattern.trim_end_matches('/');
+        }
+        if pattern.is_empty() {
+            continue;
+        }
+        let leading_slash = pattern.starts_with('/');
+        if leading_slash {
+            pattern = pattern.trim_start_matches('/');
+        }
+        if pattern.is_empty() {
+            continue;
+        }
+        let anchored = leading_slash || pattern.contains('/');
+        let glob_spec = if anchored {
+            if base_rel_dir.is_empty() {
+                pattern.to_string()
+            } else {
+                format!("{base_rel_dir}/{pattern}")
+            }
+        } else if base_rel_dir.is_empty() {
+            format!("**/{pattern}")
+        } else {
+            format!("{base_rel_dir}/**/{pattern}")
+        };
+        let matcher = compile_glob_matcher(&glob_spec);
+        let direct_matcher = if !anchored {
+            let direct_spec = if base_rel_dir.is_empty() {
+                pattern.to_string()
+            } else {
+                format!("{base_rel_dir}/{pattern}")
+            };
+            compile_glob_matcher(&direct_spec)
+        } else {
+            None
+        };
+        if matcher.is_none() && direct_matcher.is_none() {
+            continue;
+        }
+        rules.push(GitignoreRule {
+            negated,
+            dir_only,
+            matcher,
+            direct_matcher,
+        });
+    }
+    rules
+}
+
+fn is_ignored_by_rules(rel_path: &str, is_dir: bool, rules: &[GitignoreRule]) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let matched = rule.matcher.as_ref().is_some_and(|m| m.matches(rel_path))
+            || rule
+                .direct_matcher
+                .as_ref()
+                .is_some_and(|m| m.matches(rel_path));
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn walk_dir_recursive(
+    abs_dir: &Path,
+    rel_dir: &str,
+    inherited: &[GitignoreRule],
+    out: &mut BTreeSet<String>,
+) {
+    let local = parse_gitignore_file(&abs_dir.join(".gitignore"), rel_dir);
+    let merged: Vec<GitignoreRule>;
+    let rules: &[GitignoreRule] = if local.is_empty() {
+        inherited
+    } else {
+        merged = inherited.iter().cloned().chain(local).collect();
+        &merged
+    };
+    let Ok(rd) = fs::read_dir(abs_dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf, fs::FileType)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            let name = e.file_name().into_string().ok()?;
+            Some((name, e.path(), ft))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path, ft) in entries {
+        if ft.is_symlink() {
+            continue;
+        }
+        let rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        if ft.is_dir() {
+            if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if is_ignored_by_rules(&rel, true, rules) {
+                continue;
+            }
+            walk_dir_recursive(&path, &rel, rules, out);
+        } else if ft.is_file() {
+            if name != ".gitignore" && is_ignored_by_rules(&rel, false, rules) {
+                continue;
+            }
+            out.insert(rel);
+        }
+    }
+}
+
+/// Symlink-safe, `.gitignore`-aware filesystem walk fallback for non-`.git` / air-gapped workspaces.
+pub fn walk_workspace_files(root: &Path) -> Result<Vec<String>, String> {
+    let real_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut out = BTreeSet::new();
+    walk_dir_recursive(&real_root, "", &[], &mut out);
+    Ok(out.into_iter().collect())
 }

@@ -3,6 +3,7 @@
 // Pure structural & graph rules for prompts and Stories:
 // # Title, exact-case relative CommonMark links (with NFC + <...> spaces), dependency cycles (inDependencies only),
 // deduplicated transitive inverted-native-only-dependency, truncated fences/tables, and complete conflict-marker blocks.
+import { createHash } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { formatTeachingDetail } from './diagnostics.mjs';
@@ -168,6 +169,47 @@ export function collectPromptStructureFindings(text, { path = 'prompts/module.pr
       fix: `Add a top-level "# <Title>" heading to line 1 of ${path}`,
       warning: `Warning: prompt structure: ${path}:1 [prompt-missing-title] ${detail}`,
     });
+  }
+  return findings;
+}
+
+const RUNTIME_INTERFACE_BLOCK_RE = /<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:<\/strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*<\/summary\s*>\s*```json\b\s*([\s\S]*?)\s*```\s*<\/details\s*>/gi;
+
+export function collectInterfaceStalenessFindings(text, { path = 'prompts/module.prompt.md' } = {}) {
+  const raw = String(text ?? '');
+  if (!/<details\b/i.test(raw) || !/Runtime\s+interface/i.test(raw)) return [];
+  const matches = [...raw.matchAll(RUNTIME_INTERFACE_BLOCK_RE)];
+  if (!matches.length) return [];
+  const expectedDigest = createHash('sha256')
+    .update(Buffer.from(raw.replace(RUNTIME_INTERFACE_BLOCK_RE, ''), 'utf8'))
+    .digest('hex');
+  const findings = [];
+  for (const m of matches) {
+    let parsed;
+    try {
+      parsed = JSON.parse(m[1]);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    if (typeof parsed.prose_sha256 !== 'string') continue;
+    if (parsed.prose_sha256 !== expectedDigest) {
+      const idx = m.index ?? 0;
+      const line = raw.slice(0, idx).split('\n').length;
+      findings.push({
+        filePath: path,
+        line,
+        order: 1,
+        code: 'interface-stale',
+        category: 'runtime interface',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${path} has an embedded Runtime interface block with stale prose_sha256 ("${parsed.prose_sha256}" !== "${expectedDigest}")`,
+          fix: `Refresh prose_sha256 in ${path} to "${expectedDigest}" or remove the legacy embedded Runtime interface block to use plain-prose mode`,
+          rerun: 'pdd lint',
+        }),
+      });
+    }
   }
   return findings;
 }

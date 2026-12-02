@@ -1158,6 +1158,7 @@ impl CdpPipe {
         abs_drawing: &str,
         fallback_viewport: ScreenViewport,
         look: bool,
+        full_page: bool,
     ) -> Result<ScreenCompareReport, ScreenCompareError> {
         // First reply includes cold Chrome startup; bounded only by the 60s overall guard.
         let target = self.send_with_timeout(
@@ -1256,6 +1257,7 @@ impl CdpPipe {
             viewport.width,
             viewport.height,
             look,
+            full_page,
         ))?;
         if let Some(not_ready_report) = parse_not_ready_payload(&actual, abs_drawing, valid_url) {
             return Ok(not_ready_report);
@@ -1329,6 +1331,18 @@ pub fn run_screen_compare(
     url: &str,
     drawing_path: &str,
     look: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<ScreenCompareReport, ScreenCompareError> {
+    run_screen_compare_with_options(url, drawing_path, look, false, cwd, env)
+}
+
+#[cfg(unix)]
+pub fn run_screen_compare_with_options(
+    url: &str,
+    drawing_path: &str,
+    look: bool,
+    full_page: bool,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<ScreenCompareReport, ScreenCompareError> {
@@ -1416,6 +1430,7 @@ pub fn run_screen_compare(
         &drawing_str,
         viewport,
         look,
+        full_page,
     );
     cleanup_chrome_process(&mut child, &mut pipe, profile.path());
     outcome.map_err(format_cli_screen_error)
@@ -1425,7 +1440,19 @@ pub fn run_screen_compare(
 pub fn run_screen_compare(
     url: &str,
     drawing_path: &str,
+    look: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<ScreenCompareReport, ScreenCompareError> {
+    run_screen_compare_with_options(url, drawing_path, look, false, cwd, env)
+}
+
+#[cfg(not(unix))]
+pub fn run_screen_compare_with_options(
+    url: &str,
+    drawing_path: &str,
     _look: bool,
+    _full_page: bool,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<ScreenCompareReport, ScreenCompareError> {

@@ -777,24 +777,27 @@ for line in sys.stdin:
     write_file(
         repo.path(),
         "tests/tool.json",
-        r#"{
+        &format!(
+            r#"{{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/tool.md",
-  "initial_world": {},
+  "initial_world": {{}},
   "steps": [
-    {
+    {{
       "step_id": "call_echo",
       "entry_path": "prompts/tool.prompt.md",
       "operation": "echo",
-      "input": { "msg": "hello" },
+      "input": {{ "msg": "hello" }},
       "checks": [
-        { "criterion_id": "AC1", "target": "result", "path": "/structuredContent/seen_version", "op": "equals", "value": "0.1.58" },
-        { "criterion_id": "AC1", "target": "result", "path": "/structuredContent/echo", "op": "equals", "value": "hello" }
+        {{ "criterion_id": "AC1", "target": "result", "path": "/structuredContent/seen_version", "op": "equals", "value": "{}" }},
+        {{ "criterion_id": "AC1", "target": "result", "path": "/structuredContent/echo", "op": "equals", "value": "hello" }}
       ]
-    }
+    }}
   ]
-}
+}}
 "#,
+            env!("CARGO_PKG_VERSION")
+        ),
     );
     commit_all(repo.path());
 

@@ -683,6 +683,104 @@ fn resolve_python_module_candidates(
     matches.into_iter().collect()
 }
 
+fn join_python_logical_lines(code_only: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut acc = String::new();
+    let mut paren_depth: usize = 0;
+    for raw in code_only.lines() {
+        let line = raw.trim_end();
+        let (piece, cont_backslash) = match line.strip_suffix('\\') {
+            Some(p) => (p.trim_end(), true),
+            None => (line, false),
+        };
+        let trimmed = piece.trim();
+        if !trimmed.is_empty() {
+            if !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push_str(trimmed);
+        }
+        for ch in piece.chars() {
+            match ch {
+                '(' | '[' | '{' => paren_depth += 1,
+                ')' | ']' | '}' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if !cont_backslash && paren_depth == 0 {
+            let final_line = acc.trim();
+            if !final_line.is_empty() {
+                logical.push(final_line.to_string());
+            }
+            acc.clear();
+        }
+    }
+    let rem = acc.trim();
+    if !rem.is_empty() {
+        logical.push(rem.to_string());
+    }
+    logical
+}
+
+pub(super) fn resolve_subprocess_production_targets(
+    file_path: &str,
+    lexed: &LexedSource,
+    repo_set: &HashSet<String>,
+) -> Vec<String> {
+    static SUBPROC_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SUBPROC_RE.get_or_init(|| {
+        Regex::new(r"\b(?:subprocess\.(?:run|Popen|check_output|check_call|call)|os\.system|execFileSync|execFile|spawnSync|spawn|execSync|exec\.Command(?:Context)?)\b|\bCommand::new\b").expect("re")
+    });
+    if !re.is_match(&lexed.code_only) {
+        return Vec::new();
+    }
+    let mut prod = BTreeSet::new();
+    let base_dir = posix_dirname(file_path);
+    let mut try_candidate = |raw: &str| {
+        let cleaned = raw.trim().replace('\\', "/");
+        if cleaned.is_empty() || cleaned.contains('\0') || cleaned.contains("://") {
+            return;
+        }
+        let norm = normalize_posix_path(&cleaned);
+        if is_canonical_repo_path(&norm)
+            && repo_set.contains(&norm)
+            && is_production_code_file(&norm)
+        {
+            prod.insert(norm);
+        }
+        if !base_dir.is_empty() && base_dir != "." {
+            let rel_joined = normalize_posix_path(&format!("{base_dir}/{cleaned}"));
+            if is_canonical_repo_path(&rel_joined)
+                && repo_set.contains(&rel_joined)
+                && is_production_code_file(&rel_joined)
+            {
+                prod.insert(rel_joined);
+            }
+        }
+    };
+    let vals = &lexed.strings;
+    for i in 0..vals.len() {
+        try_candidate(&vals[i]);
+        let first = vals[i].trim().replace('\\', "/");
+        let first_trimmed = first.trim_matches('/');
+        if first_trimmed.is_empty() || first_trimmed.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let mut joined = first_trimmed.to_string();
+        for seg_raw in vals.iter().skip(i + 1).take(3) {
+            let seg = seg_raw.trim().replace('\\', "/");
+            let seg_trimmed = seg.trim_matches('/');
+            if seg_trimmed.is_empty() || seg_trimmed.chars().any(char::is_whitespace) {
+                break;
+            }
+            joined.push('/');
+            joined.push_str(seg_trimmed);
+            try_candidate(&joined);
+        }
+    }
+    prod.into_iter().collect()
+}
+
 pub(super) fn resolve_python_production_imports(
     real_root: &Path,
     file_path: &str,
@@ -728,8 +826,8 @@ pub(super) fn resolve_python_production_imports(
         raw_mod_re: &Regex,
     ) {
         let mut candidates = BTreeSet::new();
-        for raw_line in cur_lexed.code_only.lines() {
-            let line = raw_line.trim();
+        for logical_line in join_python_logical_lines(&cur_lexed.code_only) {
+            let line = logical_line.trim();
             if line.is_empty() {
                 continue;
             }

@@ -3,12 +3,12 @@ use crate::rules::scope::{resolve_lint_scope, LintScopeRequest};
 use crate::rules::{
     lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
 };
-use pdd_infra::git::{git_files, git_root};
+use pdd_infra::git::{git_files, git_root, walk_workspace_files};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct LocalLintRequest<'a> {
@@ -58,13 +58,6 @@ struct LocalLintPayload<'a> {
     diff: Option<&'a DiffSpotlightResult>,
 }
 
-fn resolve_git_or_cwd(cwd: &Path) -> PathBuf {
-    if let Some(root) = git_root(cwd) {
-        return fs::canonicalize(&root).unwrap_or(root);
-    }
-    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
-}
-
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -93,13 +86,13 @@ pub fn format_offline_summary(
 }
 
 pub fn run_local_lint(req: &LocalLintRequest<'_>) -> i32 {
-    run_local_lint_with_mode(req, false)
+    run_local_lint_with_no_git(req, false)
 }
 
-pub fn run_local_lint_with_mode(req: &LocalLintRequest<'_>, _explicit_local: bool) -> i32 {
+pub fn run_local_lint_with_no_git(req: &LocalLintRequest<'_>, no_git: bool) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_local_lint_buffered(req, &mut out, &mut err);
+    let code = run_local_lint_buffered_with_no_git(req, false, false, no_git, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -109,23 +102,96 @@ pub fn run_local_lint_with_mode(req: &LocalLintRequest<'_>, _explicit_local: boo
     code
 }
 
+pub fn run_local_lint_with_mode(req: &LocalLintRequest<'_>, _explicit_local: bool) -> i32 {
+    run_local_lint_with_no_git(req, false)
+}
+
 pub fn run_local_lint_buffered(
     req: &LocalLintRequest<'_>,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    run_local_lint_buffered_with_mode(req, false, false, stdout_buf, stderr_buf)
+    run_local_lint_buffered_with_no_git(req, false, false, false, stdout_buf, stderr_buf)
 }
 
 pub fn run_local_lint_buffered_with_mode(
     req: &LocalLintRequest<'_>,
-    _include_upstream: bool,
-    _explicit_local: bool,
+    include_upstream: bool,
+    explicit_local: bool,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
-    let root = resolve_git_or_cwd(req.cwd);
-    let Ok(repo_files) = git_files(&root) else {
+    run_local_lint_buffered_with_no_git(
+        req,
+        include_upstream,
+        explicit_local,
+        false,
+        stdout_buf,
+        stderr_buf,
+    )
+}
+
+pub fn run_local_lint_buffered_with_no_git(
+    req: &LocalLintRequest<'_>,
+    _include_upstream: bool,
+    _explicit_local: bool,
+    no_git: bool,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
+    let is_diff_requested = req.diff.is_some();
+    if no_git && is_diff_requested {
+        let msg = "pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.";
+        if req.json {
+            let payload = LocalLintPayload {
+                schema_version: "pdd.local-lint.v1",
+                ok: false,
+                exit_code: 2,
+                local_only: true,
+                summary_line: msg.to_string(),
+                counts: ProjectLintCounts::default(),
+                problems: vec![msg.to_string()],
+                unmatched: None,
+                warnings: Vec::new(),
+                findings: Vec::new(),
+                notes: Vec::new(),
+                diff: None,
+            };
+            stdout_buf.push_str(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            ));
+        } else {
+            stderr_buf.push_str(&format!("{msg}\n"));
+        }
+        return 2;
+    }
+
+    let (root, is_git_repo) = if no_git {
+        (
+            fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()),
+            false,
+        )
+    } else if let Some(gr) = git_root(req.cwd) {
+        (fs::canonicalize(&gr).unwrap_or(gr), true)
+    } else {
+        (
+            fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf()),
+            false,
+        )
+    };
+    let listed_files = if no_git || !is_git_repo {
+        walk_workspace_files(&root)
+    } else {
+        git_files(&root).or_else(|err| {
+            if git_root(&root).is_none() {
+                walk_workspace_files(&root)
+            } else {
+                Err(err)
+            }
+        })
+    };
+    let Ok(repo_files) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
         if req.json {
             let payload = LocalLintPayload {
@@ -151,8 +217,6 @@ pub fn run_local_lint_buffered_with_mode(
         }
         return 2;
     };
-
-    let is_diff_requested = req.diff.is_some();
     let resolved_diff_base: Option<&str> = req
         .diff
         .and_then(|inner| inner)

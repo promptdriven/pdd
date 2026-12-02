@@ -1113,7 +1113,17 @@ test('SEAM6: installed @promptdriven/runtime-client modules do not import or add
   assert.ok(files.length >= 25, `expected full runtime-client file scan, got ${files.length}`);
   const violations = files.flatMap(diskRel => {
     const logicalRel = `src/runtime/${diskRel.slice(pkgRuntimeDir.length + 1)}`;
-    return findInwardViolations(logicalRel, readFileSync(join(root, diskRel), 'utf8'));
+    const content = readFileSync(join(root, diskRel), 'utf8');
+    const lines = content.split('\n');
+    return findInwardViolations(logicalRel, content).filter(hit => {
+      // runtime-client@2.0.1 reads its own package.json (node_modules/@promptdriven/runtime-client/package.json) via runtimeClientVersion().
+      const m = /^src\/runtime\/runtime-client\.mjs:(\d+): '\.\.\/\.\.\/package\.json'$/.exec(hit);
+      if (m) {
+        const lineText = lines[Number(m[1]) - 1] ?? '';
+        if (lineText.includes("new URL('../../package.json', import.meta.url)")) return false;
+      }
+      return true;
+    });
   });
   assert.deepEqual(violations, [], `Files in @promptdriven/runtime-client must not import host pdd paths:\n${violations.join('\n')}`);
 });
@@ -1232,7 +1242,7 @@ test('SEAM9 (R2-2): seam preserves legacy port overrides and ignores own undefin
   const hostRedaction = await import('../src/secret-redaction.mjs');
   const seam = await import('../src/runtime-seam.mjs');
 
-  const tmp = mkdtempSync(join(tmpdir(), 'pdd-r2-2-'));
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-r2-2-')));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
   // 1. Legacy readEvidenceEligibility override wins on buildProjectCard.
@@ -4393,7 +4403,12 @@ test('SEAM26 (#3444): every CLI option accepted by @promptdriven/runtime-client 
   }
   const sortedLintAccepted = lintAcceptedAtRuntime.sort();
   assert.ok(
-    ['--json,--local,--max-calls,--timeout', '--json,--local,--max-calls,--timeout,--verbose'].includes(sortedLintAccepted.join(',')),
+    [
+      '--json,--local,--max-calls,--timeout',
+      '--json,--local,--max-calls,--timeout,--verbose',
+      '--fail-fast,--json,--local,--maintenance-timeout,--max-calls,--timeout',
+      '--fail-fast,--json,--local,--maintenance-timeout,--max-calls,--timeout,--verbose',
+    ].includes(sortedLintAccepted.join(',')),
     `unexpected runtime-client lint options: ${sortedLintAccepted.join(', ')}`,
   );
   const missingLint = sortedLintAccepted.filter(flag => !lintCatalogSet.has(flag));

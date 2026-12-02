@@ -61,6 +61,8 @@ pub struct TryOptions {
     pub journey: Option<String>,
     pub app_map: Option<String>,
     pub max_calls: Option<u64>,
+    pub maintenance_timeout_secs: Option<u64>,
+    pub fail_fast: bool,
     pub no_open: bool,
     pub no_wait: bool,
     pub agent: Option<String>,
@@ -532,6 +534,21 @@ pub fn run_try_ext(
     env: &BTreeMap<String, String>,
 ) -> i32 {
     let opts = &ext.base;
+    if opts.stop
+        && (opts.tab.is_some()
+            || opts.new_session
+            || opts.fresh
+            || opts.no_open
+            || opts.no_wait
+            || opts.app_map.is_some()
+            || opts.maintenance_timeout_secs.is_some()
+            || opts.fail_fast
+            || opts.product
+            || opts.max_calls.is_some())
+    {
+        write_stderr_safe("pdd --stop takes only a STORY. Run pdd . --help.\n");
+        return 2;
+    }
     let has_live_forbidden = opts.stop || opts.save_last || opts.no_wait || opts.agent.is_some();
     let live_local_enabled =
         match validate_live_local_cli_options(&ext.live_local, "try", has_live_forbidden) {
@@ -947,14 +964,32 @@ pub fn run_try_ext(
         }
     };
 
-    let (cap_info, cap_definitive): (Option<CapacityInfo>, bool) = match client.check_capacity() {
-        Ok(Some(c)) => (Some(c), true),
-        Ok(None) => (None, false),
-        Err(e) => {
-            write_stderr_safe(&format!("{}\n", e.message()));
-            return e.exit_code();
+    let (maint_fail_fast, maint_timeout_secs) = match crate::check::resolve_maintenance_policy(
+        opts.fail_fast,
+        opts.maintenance_timeout_secs,
+        env,
+    ) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
         }
     };
+
+    let (cap_info, cap_definitive): (Option<CapacityInfo>, bool) =
+        match crate::check::check_capacity_with_maintenance(
+            &client,
+            maint_fail_fast,
+            maint_timeout_secs,
+            500,
+            "try",
+        ) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                write_stderr_safe(&format!("{msg}\n"));
+                return code;
+            }
+        };
 
     let live_bridge: Option<LocalCommandBridge> = if live_local_enabled {
         let wait_ms = match LocalCommandBridge::check_capacity_support(cap_info.as_ref(), "try") {

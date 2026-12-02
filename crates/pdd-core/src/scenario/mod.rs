@@ -6,10 +6,12 @@ mod macros;
 use checks::{
     apply_pointer_set_in_place, expand_tuple_checks, is_numeric_or_labeled_id,
     is_numeric_or_labeled_id_exact, is_op_alias, merge_patch_in_place, normalize_op,
-    parse_criterion_spec, positional_index, PatchNullWarning, ScenarioRefusal,
+    parse_criterion_spec, positional_index, validate_integer_relation_exact, PatchNullWarning,
+    ScenarioRefusal,
 };
 pub use checks::{
-    extract_story_criteria, has_acceptance_heading, normalize_line_endings, numbered_story_criteria,
+    extract_story_criteria, has_acceptance_heading, normalize_line_endings,
+    numbered_story_criteria, validate_integer_relation_value, validate_scenario_integer_relations,
 };
 use exact_json::{
     from_serde_value, parse_exact_json, stringify_exact_json, to_serde_value, ExactJson, ExactObj,
@@ -1471,6 +1473,14 @@ fn compile_short_scenario_inner(
                         "measure".into(),
                         ExactJson::Str(norm.measure.unwrap_or_else(|| "value".to_string())),
                     );
+                }
+                if op_name == "integer_relation" {
+                    let val_ref = out_check.get("value").unwrap_or(&ExactJson::Null);
+                    validate_integer_relation_exact(
+                        val_ref,
+                        &format!("{check_sec}.value"),
+                        step_num,
+                    )?;
                 }
             }
             Ok(vec![ExactJson::Object(out_check)])

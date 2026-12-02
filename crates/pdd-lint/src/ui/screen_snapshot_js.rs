@@ -37,14 +37,17 @@ pub(crate) const PREPARE_REFERENCE_JS: &str = r###"function prepareReference(sou
 
 /// Browser DOM/SVG snapshot evaluator supporting app-local iframe/shadow
 /// viewports, visibility/clip/effect checks, and optional `--look` inspection.
-pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = globalThis.document, referenceViewport, selected, captureLook = false) {
+pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = globalThis.document, referenceViewport, selected, captureLook = false, fullPage = false) {
   const document = scope.ownerDocument || scope, win = document.defaultView;
   const getComputedStyle = element => win.getComputedStyle(element);
   const host = selected?.host, shadow = scope.nodeType === Node.DOCUMENT_FRAGMENT_NODE;
   const hostBox = shadow ? host.getBoundingClientRect() : null;
   const sx = shadow ? hostBox.width / host.offsetWidth : 1, sy = shadow ? hostBox.height / host.offsetHeight : 1;
   const left = shadow ? hostBox.left + host.clientLeft * sx : 0, top = shadow ? hostBox.top + host.clientTop * sy : 0;
-  const width = selected?.width || win.innerWidth, height = selected?.height || win.innerHeight;
+  const docScrollHeight = !reference && fullPage && !selected
+    ? Math.max(win.innerHeight || 0, document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0)
+    : 0;
+  const width = selected?.width || win.innerWidth, height = selected?.height || (docScrollHeight > win.innerHeight ? docScrollHeight : win.innerHeight);
   const right = left + width * sx, bottom = top + height * sy;
   const normalize = text => text.replace(/\s+/g, ' ').trim();
   const elements = [...scope.querySelectorAll('*')], indexes = new Map(elements.map((el, i) => [el, i])), parts = [];
@@ -118,6 +121,48 @@ pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = g
       || !['none', 'hidden'].includes(style.outlineStyle) && parseFloat(style.outlineWidth) > 0 && !transparent(style.outlineColor)
       || ['input', 'textarea', 'select'].includes(el.localName) && (style.appearance !== 'none' || !!controlValue(el) && textPaint(style));
   };
+  const hasVisibleStroke = style => {
+    if (!(parseFloat(style.strokeWidth) > 0)) return false;
+    const saved = unsupported;
+    const ok = painted(style.stroke, style.strokeOpacity);
+    unsupported = saved;
+    return ok;
+  };
+  const expandAxisAlignedLineBox = (el, box, style) => {
+    if (!(el.namespaceURI === 'http://www.w3.org/2000/svg' && el.localName === 'line' && !(box.width > 0 && box.height > 0))) return null;
+    const strokeW = parseFloat(style.strokeWidth);
+    if (!(strokeW > 0) || !hasVisibleStroke(style)) return null;
+    const matrix = el.getScreenCTM?.();
+    const halfStroke = strokeW / 2;
+    const sxLine = matrix ? Math.hypot(matrix.a, matrix.c) : 1;
+    const syLine = matrix ? Math.hypot(matrix.b, matrix.d) : 1;
+    const expandX = box.width > 0 ? 0 : halfStroke * (sxLine || 1);
+    const expandY = box.height > 0 ? 0 : halfStroke * (syLine || 1);
+    const expanded = {
+      left: box.left - expandX,
+      right: box.right + expandX,
+      top: box.top - expandY,
+      bottom: box.bottom + expandY,
+      x: box.left - expandX,
+      y: box.top - expandY,
+      width: box.width + 2 * expandX,
+      height: box.height + 2 * expandY,
+    };
+    return expanded.width > 0 && expanded.height > 0 ? expanded : null;
+  };
+  const expandSvgContainerBox = (el, box) => {
+    if (!(el.namespaceURI === 'http://www.w3.org/2000/svg' && svgContainer.has(el.localName) && !(box.width > 0 && box.height > 0))) return null;
+    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    for (const child of el.querySelectorAll('*')) {
+      if (excluded(child)) continue;
+      const cBox = child.getBoundingClientRect();
+      const cEff = expandAxisAlignedLineBox(child, cBox, getComputedStyle(child)) || (cBox.width > 0 && cBox.height > 0 ? cBox : null);
+      if (!cEff) continue;
+      l = Math.min(l, cEff.left); t = Math.min(t, cEff.top); r = Math.max(r, cEff.right); b = Math.max(b, cEff.bottom);
+    }
+    return r > l && b > t ? { left: l, top: t, right: r, bottom: b, x: l, y: t, width: r - l, height: b - t } : null;
+  };
+  const effectiveBox = (el, box, style) => expandAxisAlignedLineBox(el, box, style) || expandSvgContainerBox(el, box);
   const visible = (el, box, kind) => {
     const effects = [];
     if (selected && !shadow) for (let outer = host; outer; outer = outer.parentElement) {
@@ -126,11 +171,13 @@ pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = g
       if (style.clipPath !== 'none' || !['auto', 'rect(auto, auto, auto, auto)'].includes(style.clip) || style.maskImage !== 'none' || style.filter !== 'none') effects.push(outer);
     }
     const style = getComputedStyle(el), svg = el.namespaceURI === 'http://www.w3.org/2000/svg';
-    const degenerate = svg && svgPaint.has(el.localName) && !(box.width > 0 && box.height > 0);
+    const expandedBox = effectiveBox(el, box, style);
+    const effBox = expandedBox || box;
+    const degenerate = !expandedBox && svg && svgPaint.has(el.localName) && !(effBox.width > 0 && effBox.height > 0);
     const matrix = degenerate && el.getScreenCTM?.();
     const stroke = degenerate ? parseFloat(style.strokeWidth) * Math.max(1, parseFloat(style.strokeMiterlimit) || 1) : 0;
     const margin = matrix ? stroke * Math.max(1, Math.abs(matrix.a) + Math.abs(matrix.c), Math.abs(matrix.b) + Math.abs(matrix.d)) : stroke;
-    const probe = degenerate ? { left: box.left - margin, right: box.right + margin, top: box.top - margin, bottom: box.bottom + margin, width: box.width + 2 * margin, height: box.height + 2 * margin } : box;
+    const probe = degenerate ? { left: effBox.left - margin, right: effBox.right + margin, top: effBox.top - margin, bottom: effBox.bottom + margin, width: effBox.width + 2 * margin, height: effBox.height + 2 * margin } : effBox;
     if (!(probe.width > 0 && probe.height > 0 && probe.right > left && probe.bottom > top && probe.left < right && probe.top < bottom)) return false;
     const intersection = { left: Math.max(left, probe.left), top: Math.max(top, probe.top), right: Math.min(right, probe.right), bottom: Math.min(bottom, probe.bottom) };
     for (let parent = el; parent; parent = parent.parentElement || (shadow && parent.getRootNode() === scope ? host : null)) {
@@ -185,10 +232,12 @@ pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = g
     return true;
   };
   const item = (el, kind, value, bounds) => {
-    const box = bounds || el.getBoundingClientRect(), ancestors = [];
+    const rawBox = bounds || el.getBoundingClientRect();
+    const box = effectiveBox(el, rawBox, getComputedStyle(el)) || rawBox;
+    const ancestors = [];
     for (let parent = el.parentElement; parent; parent = parent.parentElement) ancestors.push(indexes.get(parent));
     const region = el.parentElement?.closest('[id]')?.id || null;
-    return { kind, value, node: indexes.get(el), ancestors, region, visible: visible(el, box, kind), box: referenceViewport ? {
+    return { kind, value, node: indexes.get(el), ancestors, region, visible: visible(el, rawBox, kind), box: referenceViewport ? {
         x: (box.x - left) / sx * referenceViewport.width / width,
         y: (box.y - top) / sy * referenceViewport.height / height,
         width: box.width / sx * referenceViewport.width / width,
@@ -397,7 +446,7 @@ pub(crate) const SNAPSHOT_JS: &str = r###"function snapshot(reference, scope = g
 
 /// Prompt Interpreter Screen door readiness evaluator executed in the loaded page.
 /// Read-only: never clicks controls or dispatches action requests.
-pub(crate) const CAPTURE_PAGE_JS: &str = r###"async function capturePage(snapshotFn, referenceViewport, captureLook = false) {
+pub(crate) const CAPTURE_PAGE_JS: &str = r###"async function capturePage(snapshotFn, referenceViewport, captureLook = false, fullPage = false) {
   const root = document.documentElement, version = root.getAttribute('data-pdd-screen-door');
   const legacy = root.hasAttribute('data-try-session') && [...document.querySelectorAll('base[href]')].some(base => {
     try { return new URL(base.href).pathname === '/__pdd/screen/'; } catch { return false; }
@@ -411,7 +460,7 @@ pub(crate) const CAPTURE_PAGE_JS: &str = r###"async function capturePage(snapsho
       const ready = async () => { try { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); clearTimeout(deadline); resolve(); } catch (error) { clearTimeout(deadline); reject(error); } };
       if (document.readyState === 'complete') ready(); else addEventListener('load', ready, { once: true });
     });
-    return snapshotFn(false, undefined, undefined, undefined, captureLook);
+    return snapshotFn(false, undefined, fullPage ? referenceViewport : undefined, undefined, captureLook, fullPage);
   }
   const started = performance.now(), expired = () => performance.now() - started >= 10000;
   const observe = () => {
@@ -484,8 +533,14 @@ pub(crate) fn build_reference_snapshot_expr(look: bool) -> String {
     format!("({SNAPSHOT_JS})(true, undefined, undefined, undefined, {look_lit})")
 }
 
-pub(crate) fn build_capture_page_expr(width: f64, height: f64, look: bool) -> String {
+pub(crate) fn build_capture_page_expr(
+    width: f64,
+    height: f64,
+    look: bool,
+    full_page: bool,
+) -> String {
     let vp_json = serde_json::json!({ "width": width, "height": height }).to_string();
     let look_lit = if look { "true" } else { "false" };
-    format!("({CAPTURE_PAGE_JS})({SNAPSHOT_JS}, {vp_json}, {look_lit})")
+    let fp_lit = if full_page { "true" } else { "false" };
+    format!("({CAPTURE_PAGE_JS})({SNAPSHOT_JS}, {vp_json}, {look_lit}, {fp_lit})")
 }

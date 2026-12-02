@@ -7,6 +7,7 @@ import {
   compileScenario,
   needsScenarioCompile,
   parseExactScenarioJson,
+  validateScenarioIntegerRelations,
 } from '../../scenario-compile.mjs';
 import { isLintableStoryPath } from '../../story-lint.mjs';
 import { isCandidateScenarioJsonPath } from '../../shared/test-paths.mjs';
@@ -51,7 +52,16 @@ export function collectScenarioCompileFindings({
       || String(doc.schema_version ?? '').startsWith('pdd.native-cases.');
     if (isNativeCases) continue;
 
-    const pairedStoryPath = storyByStem.get(baseStem) ?? storyByStem.get(primaryStem) ?? null;
+    const parentTestsPrefix = (() => {
+      const m = /^(.+?)\/tests?\//.exec(relPath);
+      return m ? `${m[1]}/` : '';
+    })();
+    const siblingStory = parentTestsPrefix
+      ? [baseStem, primaryStem]
+        .flatMap(s => [`${parentTestsPrefix}user_stories/journeys/${s}.md`, `${parentTestsPrefix}user_stories/${s}.md`])
+        .find(cand => scopedSet.has(cand)) ?? null
+      : null;
+    const pairedStoryPath = siblingStory ?? storyByStem.get(baseStem) ?? storyByStem.get(primaryStem) ?? null;
     const isCandidateShort = pairedStoryPath !== null
       || typeof doc.story_path === 'string'
       || doc.schema_version === SHORT_SCENARIO_SCHEMA
@@ -65,7 +75,39 @@ export function collectScenarioCompileFindings({
         || typeof s.call === 'string'
         || (s.checks !== undefined && s.checks !== null)
       )));
-    if (!isCandidateShort || !needsScenarioCompile(doc)) continue;
+    if (!isCandidateShort) continue;
+    const hasExplicitStoryPath = typeof doc.story_path === 'string' && doc.story_path.trim().length > 0;
+    if (!needsScenarioCompile(doc)) {
+      const intRelRefusal = validateScenarioIntegerRelations(doc);
+      if (intRelRefusal) {
+        const loc = intRelRefusal.section ? `(${intRelRefusal.section}) ` : '';
+        findings.push({
+          filePath: relPath,
+          line: 1,
+          order: 10,
+          code: 'compact-scenario-compile',
+          category: 'scenario',
+          defaultSeverity: 'error',
+          detail: `${loc}compact scenario compile failed [${intRelRefusal.code}]: ${intRelRefusal.message}`,
+          fix: intRelRefusal.hint || `Fix the integer_relation expression in ${relPath} (use {"field": "/ptr"} with leading "/" and string {"integer": "123"})`,
+          rerun: 'pdd lint',
+        });
+      }
+      if (parentTestsPrefix && !hasExplicitStoryPath && pairedStoryPath && !pairedStoryPath.startsWith('user_stories/')) {
+        findings.push({
+          filePath: relPath,
+          line: 1,
+          order: 10,
+          code: 'pdd-no-story',
+          category: 'scenario',
+          defaultSeverity: 'error',
+          detail: `${relPath} is in a nested test directory and omits "story_path", so runtime preflight cannot pair it with "${pairedStoryPath}"`,
+          fix: `Add "story_path": "${pairedStoryPath}" to ${relPath}`,
+          rerun: 'pdd lint',
+        });
+      }
+      continue;
+    }
 
     const targetStoryPath = typeof doc.story_path === 'string' && doc.story_path.trim()
       ? doc.story_path.trim().replace(/^\.\//, '')

@@ -118,6 +118,7 @@ import {
   runtimeAgentPacketSlice,
   runtimeCheckPlanSlice,
   runtimeClientSlice as rawRuntimeClientSlice,
+  runtimeClientVersion,
   runtimeOrigin,
   runtimeOutcomeSlice as rawRuntimeOutcomeSlice,
   runtimeOutputSlice as rawRuntimeOutputSlice,
@@ -461,7 +462,7 @@ function seamRedaction(ports = {}) {
 const LIVE_LOCAL_INCOMPATIBLE_CHECK_FLAGS = [
   '--lint', '--local', '--remote', '--target',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
-  '--screen', '--drawing', '--look', '--bind-criteria',
+  '--screen', '--drawing', '--look', '--full-page', '--bind-criteria',
   '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
@@ -2479,7 +2480,13 @@ export function composeProductTry(input, ports = {}) {
           for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
             stems.push(base.slice(0, at));
           }
-          for (const cand of stems.flatMap(stem => [`user_stories/journeys/${stem}.md`, `user_stories/${stem}.md`])) {
+          const normTestPath = String(input.testPath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+          const nestedMatch = /^(.+?)\/tests?\//.exec(normTestPath);
+          const nestedPrefix = nestedMatch ? `${nestedMatch[1]}/` : '';
+          const candidateDirs = nestedPrefix
+            ? [`${nestedPrefix}user_stories/journeys`, `${nestedPrefix}user_stories`, 'user_stories/journeys', 'user_stories']
+            : ['user_stories/journeys', 'user_stories'];
+          for (const cand of stems.flatMap(stem => candidateDirs.map(dir => `${dir}/${stem}.md`))) {
             try {
               if (typeof baseStat === 'function' && baseStat(join(input.root, cand), { presenceOnly: true })?.exists) {
                 pairedStoryPath = cand;
@@ -2578,15 +2585,16 @@ export async function loadRuntimeClient() {
 
 const NON_EXEC_CHECK_FLAGS = [
   '--lint', '--local', '--files', '--explain-bindings',
-  '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--request', '--screen', '--drawing', '--look', '--bind-criteria',
+  '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--request', '--screen', '--drawing', '--look', '--full-page', '--bind-criteria',
 ];
 const FRESH_INCOMPATIBLE_CHECK_FLAGS = [
   '--read', '--retry', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings',
-  '--request', '--lint', '--local', '--screen', '--drawing', '--look',
+  '--request', '--lint', '--local', '--screen', '--drawing', '--look', '--full-page',
   '--bind-criteria',
 ];
 const AFFECTED_ALLOWED_EXEC_FLAGS = new Set([
   '--affected', '--json', '--details', '--verbose', '--timeout', '--batch-timeout',
+  '--maintenance-timeout', '--fail-fast',
   '--max-calls', '--max-total-calls', '--no-restart-replacement', '--cache-clear', '--fresh',
 ]);
 let cachedRuntimeClientSupportsVerbose = null;
@@ -3787,6 +3795,11 @@ export async function runCheck(input = {}, ports = {}) {
   if (rawOptions['--bind-criteria']) {
     return runBindCriteria(normalizedInput, ports);
   }
+  if (rawOptions['--full-page'] === true && rawOptions['--screen'] === undefined) {
+    (ports.stderr ?? process.stderr).write('Use pdd test --screen URL --drawing PATH [--look] [--full-page] [--json].\n');
+    return 2;
+  }
+  const fullPageScreen = rawOptions['--full-page'] === true;
   const needsRuntimeStateWrite = !(
     rawOptions['--files'] === true ||
     rawOptions['--explain-bindings'] === true ||
@@ -3982,7 +3995,9 @@ export async function runCheck(input = {}, ports = {}) {
         ...(defaultLintSvgLayouts ? { lintSvgLayouts: defaultLintSvgLayouts } : {}),
         ...(screenMod
           ? {
-              compareScreen: screenMod.compareScreen,
+              compareScreen: fullPageScreen
+                ? (args, p) => screenMod.compareScreen({ ...args, fullPage: true }, p)
+                : screenMod.compareScreen,
               formatScreenComparison: screenMod.formatScreenComparison,
             }
           : {}),
@@ -4035,7 +4050,11 @@ export async function runCheck(input = {}, ports = {}) {
       }
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
-    const adaptedCheckOpts = adaptVerboseOptionsForRuntime(effectiveInput.options, 'check');
+    let adaptedCheckOpts = adaptVerboseOptionsForRuntime(effectiveInput.options, 'check');
+    if (fullPageScreen && adaptedCheckOpts && Object.hasOwn(adaptedCheckOpts, '--full-page')) {
+      const { '--full-page': _fp, ...restOpts } = adaptedCheckOpts;
+      adaptedCheckOpts = restOpts;
+    }
     const dispatchInput = adaptedCheckOpts === effectiveInput.options
       ? effectiveInput
       : { ...effectiveInput, options: adaptedCheckOpts };
@@ -6099,6 +6118,7 @@ export {
   roundedNumberTokens,
   runtimeAgentPacketSlice,
   runtimeCheckPlanSlice,
+  runtimeClientVersion,
   runtimeOrigin,
   runtimePromptClausesSlice,
   runtimeScenarioJsonSlice,

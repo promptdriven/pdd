@@ -635,6 +635,158 @@ function parseHtmlSelector(spec, section, extra) {
   return Object.keys(attributes).length ? { tag, attributes } : { tag };
 }
 
+const INT_REL_COMPARE_OPS = new Set(['eq', 'le', 'ge']);
+const INT_REL_REF_TARGETS = new Set(['result', 'input', 'world']);
+const INT_REL_INT_STR_RE = /^(?:0|-?[1-9][0-9]*)$/;
+const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+const INT_REL_MAX_DEPTH = 8;
+const INT_REL_MAX_NODES = 64;
+
+function isValidRfc6901Pointer(ptr) {
+  return typeof ptr === 'string' && ptr.startsWith('/') && !/~(?![01])/.test(ptr);
+}
+
+export function validateIntegerRelationValue(val, section, extra = {}) {
+  if (!isPlainObject(val)) {
+    fail('invalid-predicate', section, 'integer_relation check value must be a JSON object with exact keys "left", "compare", and "right".', extra);
+  }
+  const keys = Object.keys(val);
+  const allowedTop = new Set(['left', 'compare', 'right']);
+  const missing = ['left', 'compare', 'right'].filter(k => !Object.hasOwn(val, k));
+  const extraKeys = keys.filter(k => !allowedTop.has(k));
+  if (missing.length || extraKeys.length) {
+    fail(
+      'invalid-predicate',
+      section,
+      `integer_relation value must have exact keys "left", "compare", and "right"${missing.length ? ` (missing: ${missing.join(', ')})` : ''}${extraKeys.length ? ` (unexpected: ${extraKeys.join(', ')})` : ''}.`,
+      extra,
+    );
+  }
+  if (typeof val.compare !== 'string' || !INT_REL_COMPARE_OPS.has(val.compare)) {
+    fail(
+      'invalid-predicate',
+      `${section}.compare`,
+      `integer_relation "compare" must be one of "eq", "le", or "ge", got ${JSON.stringify(val.compare)}.`,
+      extra,
+    );
+  }
+  const state = { nodes: 0 };
+  const checkExpr = (expr, exprSec, depth) => {
+    if (depth > INT_REL_MAX_DEPTH) {
+      fail('invalid-predicate', exprSec, `integer_relation expression exceeds maximum nesting depth of ${INT_REL_MAX_DEPTH}.`, extra);
+    }
+    state.nodes += 1;
+    if (state.nodes > INT_REL_MAX_NODES) {
+      fail('invalid-predicate', exprSec, `integer_relation expression exceeds maximum of ${INT_REL_MAX_NODES} AST nodes.`, extra);
+    }
+    if (!isPlainObject(expr)) {
+      fail('invalid-predicate', exprSec, 'integer_relation operand must be a JSON object ({"field": "/ptr"}, {"integer": "123"}, {"ref_target": "...", "ref_path": "/ptr"}, {"sum": [...]}, or {"product": [...]}).', extra);
+    }
+    const eKeys = Object.keys(expr);
+    if (eKeys.length === 1 && eKeys[0] === 'field') {
+      if (!isValidRfc6901Pointer(expr.field)) {
+        fail(
+          'invalid-predicate',
+          `${exprSec}.field`,
+          `integer_relation "field" operand ${JSON.stringify(expr.field)} must be an RFC 6901 JSON Pointer starting with "/" (for example "/${String(expr.field ?? 'count').replace(/^\/+/, '')}").`,
+          extra,
+        );
+      }
+      return;
+    }
+    if (eKeys.length === 1 && eKeys[0] === 'integer') {
+      if (typeof expr.integer !== 'string') {
+        fail(
+          'invalid-predicate',
+          `${exprSec}.integer`,
+          `integer_relation "integer" operand must be a base-10 string (for example "${String(expr.integer)}"), not a JSON ${typeof expr.integer}.`,
+          extra,
+        );
+      }
+      if (!INT_REL_INT_STR_RE.test(expr.integer)) {
+        fail(
+          'invalid-predicate',
+          `${exprSec}.integer`,
+          `integer_relation "integer" operand "${expr.integer}" must be a canonical base-10 integer string (matching 0 or -?[1-9][0-9]*).`,
+          extra,
+        );
+      }
+      const parsed = BigInt(expr.integer);
+      if (parsed < INT64_MIN || parsed > INT64_MAX) {
+        fail(
+          'invalid-predicate',
+          `${exprSec}.integer`,
+          `integer_relation "integer" operand "${expr.integer}" is outside signed 64-bit integer bounds.`,
+          extra,
+        );
+      }
+      return;
+    }
+    if (eKeys.length === 1 && (eKeys[0] === 'sum' || eKeys[0] === 'product')) {
+      const opKey = eKeys[0];
+      const items = expr[opKey];
+      if (!Array.isArray(items) || items.length < 2 || items.length > 8) {
+        fail(
+          'invalid-predicate',
+          `${exprSec}.${opKey}`,
+          `integer_relation "${opKey}" operand must be an array of 2 to 8 expressions.`,
+          extra,
+        );
+      }
+      for (let i = 0; i < items.length; i += 1) {
+        checkExpr(items[i], `${exprSec}.${opKey}[${i}]`, depth + 1);
+      }
+      return;
+    }
+    if (Object.hasOwn(expr, 'ref_target') && Object.hasOwn(expr, 'ref_path')) {
+      const allowedRef = new Set(['ref_target', 'ref_path', 'ref_json_path']);
+      const badRef = eKeys.filter(k => !allowedRef.has(k));
+      if (badRef.length) {
+        fail('invalid-predicate', exprSec, `integer_relation ref operand has unexpected keys: ${badRef.join(', ')}.`, extra);
+      }
+      if (typeof expr.ref_target !== 'string' || !INT_REL_REF_TARGETS.has(expr.ref_target)) {
+        fail('invalid-predicate', `${exprSec}.ref_target`, `integer_relation "ref_target" must be "result", "input", or "world", got ${JSON.stringify(expr.ref_target)}.`, extra);
+      }
+      if (!isValidRfc6901Pointer(expr.ref_path)) {
+        fail('invalid-predicate', `${exprSec}.ref_path`, `integer_relation "ref_path" ${JSON.stringify(expr.ref_path)} must be an RFC 6901 JSON Pointer starting with "/".`, extra);
+      }
+      if (Object.hasOwn(expr, 'ref_json_path') && !isValidRfc6901Pointer(expr.ref_json_path)) {
+        fail('invalid-predicate', `${exprSec}.ref_json_path`, `integer_relation "ref_json_path" ${JSON.stringify(expr.ref_json_path)} must be an RFC 6901 JSON Pointer starting with "/".`, extra);
+      }
+      return;
+    }
+    fail(
+      'invalid-predicate',
+      exprSec,
+      `Invalid integer_relation expression keys (${eKeys.join(', ') || 'none'}). Use one of: {"field": "/ptr"}, {"integer": "123"}, {"ref_target": "result"|"input"|"world", "ref_path": "/ptr"}, {"sum": [...]}, or {"product": [...]}.`,
+      extra,
+    );
+  };
+  checkExpr(val.left, `${section}.left`, 1);
+  checkExpr(val.right, `${section}.right`, 1);
+}
+
+export function validateScenarioIntegerRelations(doc) {
+  if (!isPlainObject(doc) || !Array.isArray(doc.steps)) return null;
+  try {
+    for (let si = 0; si < doc.steps.length; si += 1) {
+      const step = doc.steps[si];
+      if (!isPlainObject(step) || !Array.isArray(step.checks)) continue;
+      for (let ci = 0; ci < step.checks.length; ci += 1) {
+        const chk = step.checks[ci];
+        if (isPlainObject(chk) && chk.op === 'integer_relation') {
+          validateIntegerRelationValue(chk.value, `steps[${si}].checks[${ci}].value`, { step: si + 1 });
+        }
+      }
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof CompileAbort) return err.issue;
+    throw err;
+  }
+}
+
 function normalizeOp(rawOp, section, extra) {
   if (typeof rawOp !== 'string' || !rawOp) {
     fail('invalid-check', section, `Check operator must be a nonblank string, got ${JSON.stringify(rawOp)}.`, extra);
@@ -838,6 +990,9 @@ function expandTupleChecks(tuple, criterionId, entryPath, section, extra, expand
     fail('invalid-check', section, `Operator "${op}" requires a 4th expected value in check tuple.`, extra);
   }
   const value = expandVal(tuple[3], `${section}[3]`);
+  if (op === 'integer_relation') {
+    validateIntegerRelationValue(value, `${section}[3]`, extra);
+  }
   return [{
     criterion_id: criterionId,
     target: head,
@@ -1183,6 +1338,9 @@ export function compileScenario(doc, { path = 'tests/story.json', storyPath = nu
         const outCheck = { ...checkValue(item, checkSection), criterion_id: normCid, op: norm.op };
         if ((outCheck.op === 'at_least' || outCheck.op === 'at_most') && !Object.hasOwn(outCheck, 'measure')) {
           outCheck.measure = norm.measure ?? 'value';
+        }
+        if (outCheck.op === 'integer_relation') {
+          validateIntegerRelationValue(outCheck.value, `${checkSection}.value`, at);
         }
         return [outCheck];
       };

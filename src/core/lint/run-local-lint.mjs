@@ -4,12 +4,12 @@
 // shared by `pdd lint`, `pdd lint --ai`, and `pdd prove` (0 AI, 0 network, 0 repo writes).
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { gitFiles } from '../../shared/git-context.mjs';
+import { gitFiles, walkWorkspaceFiles } from '../../shared/git-context.mjs';
 import { resolveLintScope } from './lint-scope.mjs';
 import { lintRepoProject } from './project-lint.mjs';
 import { runDiffSpotlight } from './test-inventory.mjs';
 
-function resolveGitRoot(cwd) {
+function resolveGitRootInfo(cwd) {
   try {
     const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd,
@@ -17,9 +17,9 @@ function resolveGitRoot(cwd) {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 10_000,
     }).trim();
-    return out ? realpathSync(out) : realpathSync(cwd);
+    return out ? { root: realpathSync(out), isGitRepo: true } : { root: realpathSync(cwd), isGitRepo: false };
   } catch {
-    return realpathSync(cwd);
+    return { root: realpathSync(cwd), isGitRepo: false };
   }
 }
 
@@ -48,6 +48,7 @@ export function runOfflineLintCore(
     words = [],
     diff = undefined,
     baseRef = undefined,
+    noGit = false,
     includeSvg = true,
     enforceBaseTrust = false,
     requireFullStoryCriteria = false,
@@ -58,10 +59,47 @@ export function runOfflineLintCore(
   } = {},
   ports = {},
 ) {
-  const root = resolveGitRoot(cwd);
+  const isDiffRequested = diff !== undefined && diff !== false;
+  if (noGit && isDiffRequested) {
+    const msg = 'pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.';
+    return {
+      ok: false,
+      exitCode: 2,
+      usageError: msg,
+      root: realpathSync(cwd),
+      scope: null,
+      diff: null,
+      project: null,
+      counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+      problems: [msg],
+      warnings: [],
+      findings: [],
+      notes: [],
+      summaryLine: msg,
+    };
+  }
+  const gitInfo = noGit ? { root: realpathSync(cwd), isGitRepo: false } : resolveGitRootInfo(cwd);
+  const root = gitInfo.root;
+  const walkFn = ports.walkWorkspaceFiles ?? walkWorkspaceFiles;
   let repoFiles = [];
   try {
-    repoFiles = Array.isArray(ports.files) ? ports.files : (ports.gitFiles ?? gitFiles)(root);
+    if (Array.isArray(ports.files)) {
+      repoFiles = ports.files;
+    } else if (noGit) {
+      repoFiles = walkFn(root);
+    } else if (!gitInfo.isGitRepo && typeof ports.gitFiles !== 'function') {
+      repoFiles = walkFn(root);
+    } else {
+      try {
+        repoFiles = (ports.gitFiles ?? gitFiles)(root);
+      } catch (gitErr) {
+        if (!gitInfo.isGitRepo && typeof ports.gitFiles !== 'function') {
+          repoFiles = walkFn(root);
+        } else {
+          throw gitErr;
+        }
+      }
+    }
   } catch (err) {
     const msg = `Local lint failed to list repository files: ${err?.message || String(err)}. Run inside a Git repository.`;
     return {
@@ -81,7 +119,6 @@ export function runOfflineLintCore(
     };
   }
 
-  const isDiffRequested = diff !== undefined && diff !== false;
   const resolvedDiffBase = typeof diff === 'string' && diff.trim()
     ? diff.trim()
     : (typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : undefined);
@@ -283,6 +320,7 @@ export function runLocalLint(
     json = false,
     diff = undefined,
     baseRef = undefined,
+    noGit = false,
     includeSvg = true,
     enforceBaseTrust = false,
     config,
@@ -300,6 +338,7 @@ export function runLocalLint(
       words,
       diff,
       baseRef,
+      noGit,
       includeSvg,
       enforceBaseTrust,
       config,

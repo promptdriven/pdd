@@ -110,6 +110,8 @@ pub struct VerifyConfig {
     report: Option<String>,
     formal_command: Option<String>,
     mutation_command: Option<String>,
+    integration_exclude_parts: Vec<String>,
+    formal_targets: Vec<String>,
     paths: Vec<VerifyPathRecipe>,
     external: Vec<VerifyExternalCheck>,
     perf: Vec<VerifyPerfCheck>,
@@ -126,6 +128,8 @@ impl VerifyConfig {
             report: None,
             formal_command: None,
             mutation_command: None,
+            integration_exclude_parts: Vec::new(),
+            formal_targets: Vec::new(),
             paths: Vec::new(),
             external: Vec::new(),
             perf: Vec::new(),
@@ -156,6 +160,14 @@ impl VerifyConfig {
 
     pub fn mutation_command(&self) -> Option<&str> {
         self.mutation_command.as_deref()
+    }
+
+    pub fn integration_exclude_parts(&self) -> &[String] {
+        &self.integration_exclude_parts
+    }
+
+    pub fn formal_targets(&self) -> &[String] {
+        &self.formal_targets
     }
 
     pub fn paths(&self) -> &[VerifyPathRecipe] {
@@ -256,10 +268,35 @@ pub fn is_production_surface_file(file_path: &str) -> bool {
         return false;
     }
     let re = NON_SURFACE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:docs|prompts|user_stories|pdd/stories|contracts)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
+        Regex::new(r"(?i)^(?:docs|prompts|user_stories|pdd/stories|contracts|verify)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
             .expect("valid regex")
     });
     !re.is_match(file_path)
+}
+
+fn extract_verify_harness_scripts(paths: &[VerifyPathRecipe]) -> HashSet<String> {
+    static SCRIPT_EXT_RE: OnceLock<Regex> = OnceLock::new();
+    let ext_re = SCRIPT_EXT_RE
+        .get_or_init(|| Regex::new(r"(?i)\.(?:sh|bash|zsh|py|mjs|js|cjs|rb|pl)$").expect("re"));
+    let mut scripts = HashSet::new();
+    for recipe in paths {
+        for raw_tok in recipe
+            .run()
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        {
+            let tok = raw_tok
+                .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+                .strip_prefix("./")
+                .unwrap_or_else(|| raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | '`')));
+            if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
+                continue;
+            }
+            if is_canonical_repo_path(tok) && ext_re.is_match(tok) {
+                scripts.insert(tok.to_string());
+            }
+        }
+    }
+    scripts
 }
 
 pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConfig {
@@ -357,6 +394,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
                 paths,
                 external: Vec::new(),
                 perf: Vec::new(),
+                integration_exclude_parts: Vec::new(),
+                formal_targets: Vec::new(),
                 errors,
                 load_status: VerifyLoadStatus::Invalid,
             };
@@ -764,10 +803,100 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         }
     }
 
+    let mut integration_exclude_parts = Vec::new();
+    if let Some(raw_excl) = sec_obj.get("integration_exclude_parts") {
+        let Some(arr) = raw_excl.as_array() else {
+            errors.push(format!(
+                "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
+            ));
+            return VerifyConfig {
+                configured: true,
+                source: Some(source_path.to_string()),
+                test,
+                report,
+                formal_command,
+                mutation_command,
+                integration_exclude_parts,
+                formal_targets: Vec::new(),
+                paths,
+                external,
+                perf,
+                errors,
+                load_status: VerifyLoadStatus::Invalid,
+            };
+        };
+        let mut seen_excl = HashSet::new();
+        let mut bad = false;
+        for item in arr {
+            match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    let low = s.to_ascii_lowercase();
+                    if seen_excl.insert(low.clone()) {
+                        integration_exclude_parts.push(low);
+                    }
+                }
+                None => {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if bad {
+            integration_exclude_parts.clear();
+            errors.push(format!(
+                "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
+            ));
+        }
+    }
+
+    let mut formal_targets = Vec::new();
+    let mut collect_targets = |raw_val: &Value, label: &str| {
+        let Some(arr) = raw_val.as_array() else {
+            errors.push(format!(
+                "{source_path}: \"{label}\" must be an array of repository-relative file paths."
+            ));
+            return;
+        };
+        let mut parsed_list = Vec::new();
+        for item in arr {
+            match item
+                .as_str()
+                .map(|s| s.trim().strip_prefix("./").unwrap_or(s.trim()))
+                .filter(|s| is_canonical_repo_path(s))
+            {
+                Some(s) => parsed_list.push(s.to_string()),
+                None => {
+                    errors.push(format!(
+                        "{source_path}: \"{label}\" must be an array of repository-relative file paths."
+                    ));
+                    return;
+                }
+            }
+        }
+        for t in parsed_list {
+            if !formal_targets.contains(&t) {
+                formal_targets.push(t);
+            }
+        }
+    };
+    if let Some(raw_ft) = sec_obj.get("formal_targets") {
+        collect_targets(raw_ft, "verify.formal_targets");
+    }
+    if let Some(top_ft) = val
+        .as_object()
+        .and_then(|o| o.get("formal"))
+        .and_then(Value::as_object)
+        .and_then(|f| f.get("target_files"))
+    {
+        collect_targets(top_ft, "formal.target_files");
+    }
+
     let configured = test.is_some()
         || report.is_some()
         || formal_command.is_some()
         || mutation_command.is_some()
+        || !integration_exclude_parts.is_empty()
+        || !formal_targets.is_empty()
         || !paths.is_empty()
         || !external.is_empty()
         || !perf.is_empty()
@@ -787,6 +916,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         report,
         formal_command,
         mutation_command,
+        integration_exclude_parts,
+        formal_targets,
         paths,
         external,
         perf,
@@ -933,12 +1064,14 @@ pub fn match_verify_paths_with_context(
         is_non_production_pyproject_edit(base_raw.as_deref(), head_raw.as_deref())
     };
 
+    let harness_scripts = extract_verify_harness_scripts(verify_config.paths());
     let changed_surfaces: Vec<String> = clean_files
         .into_iter()
         .filter(|f| {
             is_production_surface_file(f)
                 && !is_configured_test_path(f, &extra_test_dirs)
                 && !is_exempt_manifest(f)
+                && !harness_scripts.contains(f)
         })
         .collect();
     let unmapped_surfaces: Vec<String> = changed_surfaces
@@ -1359,6 +1492,110 @@ fn recipe_covers_cross_part_integration(
     covered_parts.len() >= 2
 }
 
+fn extract_wired_boundary_parts(plan_text: &str, map_text: &str) -> HashSet<String> {
+    let mut wired = HashSet::new();
+    for text in [plan_text, map_text] {
+        if text.is_empty() {
+            continue;
+        }
+        let (heading_opt, rows, _) = parse_section_table_rows(text, "Boundaries", true);
+        if let Some(heading) = heading_opt {
+            let from_idx = heading
+                .iter()
+                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "from" | "consumer"));
+            let to_idx = heading
+                .iter()
+                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "to" | "provider"));
+            for cells in &rows {
+                if let Some(idx) = from_idx {
+                    if let Some(cell) = cells.get(idx) {
+                        for tok in csv(cell) {
+                            let name = clean(&tok).to_ascii_lowercase();
+                            if !name.is_empty() && !matches!(name.as_str(), "-" | "*" | "all") {
+                                wired.insert(name);
+                            }
+                        }
+                    }
+                }
+                if let Some(idx) = to_idx {
+                    if let Some(cell) = cells.get(idx) {
+                        for tok in csv(cell) {
+                            let name = clean(&tok).to_ascii_lowercase();
+                            if !name.is_empty() && !matches!(name.as_str(), "-" | "*" | "all") {
+                                wired.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    wired
+}
+
+fn surface_matching_parts(
+    surface: &str,
+    parts: &[String],
+    folder_by_part: &HashMap<String, String>,
+) -> Vec<String> {
+    let clean_surf = surface.trim().strip_prefix("./").unwrap_or(surface.trim());
+    let low_surf = clean_surf.to_ascii_lowercase();
+    let mut matched = Vec::new();
+    for part in parts {
+        let low_part = part.to_ascii_lowercase();
+        let seg_match = low_surf.split('/').any(|seg| seg == low_part);
+        let folder_match = folder_by_part.get(part).is_some_and(|folder| {
+            let lf = folder.to_ascii_lowercase();
+            !lf.is_empty() && (low_surf == lf || low_surf.starts_with(&format!("{lf}/")))
+        });
+        if folder_match || seg_match {
+            matched.push(low_part);
+        }
+    }
+    matched
+}
+
+fn surfaces_exempt_from_integration(
+    changed_surfaces: &[String],
+    parts: &[String],
+    folder_by_part: &HashMap<String, String>,
+    wired_parts: &HashSet<String>,
+    integration_recipes: &[&VerifyPathRecipe],
+    exclude_parts: &[String],
+) -> bool {
+    let exclude_set: HashSet<String> = exclude_parts
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut touched_parts = HashSet::new();
+    for surf in changed_surfaces {
+        if integration_recipes.iter().any(|r| r.matches_file(surf)) {
+            return false;
+        }
+        let surf_parts = surface_matching_parts(surf, parts, folder_by_part);
+        if surf_parts.is_empty() {
+            return false;
+        }
+        for p in surf_parts {
+            touched_parts.insert(p);
+        }
+    }
+    if touched_parts.is_empty() {
+        return false;
+    }
+    if touched_parts.iter().all(|p| exclude_set.contains(p)) {
+        return true;
+    }
+    if touched_parts.len() == 1 && !wired_parts.is_empty() {
+        let only = touched_parts.iter().next().expect("len 1");
+        if !wired_parts.contains(only) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn inspect_multi_part_integration_guard(
     root: &Path,
     verify_config: &VerifyConfig,
@@ -1423,6 +1660,26 @@ pub fn inspect_multi_part_integration_guard(
         .filter(|r| recipe_covers_cross_part_integration(r, &parts, &folder_by_part))
         .collect();
     if integration_recipes.is_empty() {
+        if let Some(surfaces) = changed_surfaces {
+            if !surfaces.is_empty() {
+                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
+                if surfaces_exempt_from_integration(
+                    surfaces,
+                    &parts,
+                    &folder_by_part,
+                    &wired_parts,
+                    &integration_recipes,
+                    verify_config.integration_exclude_parts(),
+                ) {
+                    return MultiPartGuardResult {
+                        applicable: true,
+                        parts,
+                        covered: true,
+                        reason: None,
+                    };
+                }
+            }
+        }
         let first_two: Vec<&str> = parts.iter().take(2).map(String::as_str).collect();
         let detail = format_teaching_detail(
             &format!(
@@ -1450,6 +1707,22 @@ pub fn inspect_multi_part_integration_guard(
             let integration_ids: Vec<&str> = integration_recipes.iter().map(|r| r.id()).collect();
             let ran_integration = integration_ids.iter().any(|id| proved_ids.contains(*id));
             if !ran_integration {
+                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
+                if surfaces_exempt_from_integration(
+                    surfaces,
+                    &parts,
+                    &folder_by_part,
+                    &wired_parts,
+                    &integration_recipes,
+                    verify_config.integration_exclude_parts(),
+                ) {
+                    return MultiPartGuardResult {
+                        applicable: true,
+                        parts,
+                        covered: true,
+                        reason: None,
+                    };
+                }
                 let detail = format_teaching_detail(
                     &format!(
                         "multi-part product ({}) changed production surfaces ({}) without executing a passing cross-part integration recipe ({})",

@@ -108,9 +108,133 @@ pub struct CheckOptions {
     pub max_total_calls: Option<u64>,
     pub timeout_secs: Option<u64>,
     pub batch_timeout_secs: Option<u64>,
+    pub maintenance_timeout_secs: Option<u64>,
+    pub fail_fast: bool,
     pub no_restart_replacement: bool,
     pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
+}
+
+/// Resolve effective maintenance policy from CLI flags and environment variables
+/// (`--fail-fast` / `PDD_FAIL_FAST`, `--maintenance-timeout` / `PDD_MAINTENANCE_TIMEOUT`)
+/// matching `@promptdriven/runtime-client@2.0.1`.
+pub fn resolve_maintenance_policy(
+    cli_fail_fast: bool,
+    cli_timeout_secs: Option<u64>,
+    env: &BTreeMap<String, String>,
+) -> Result<(bool, Option<u64>), (i32, String)> {
+    let env_fail_fast = !cli_fail_fast
+        && env
+            .get("PDD_FAIL_FAST")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let fail_fast = cli_fail_fast || env_fail_fast;
+    let timeout_secs = if let Some(sec) = cli_timeout_secs {
+        Some(sec)
+    } else if let Some(raw) = env
+        .get("PDD_MAINTENANCE_TIMEOUT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => Some(v.round() as u64),
+            _ => {
+                return Err((
+                    2,
+                    "PDD_MAINTENANCE_TIMEOUT must be a non-negative number of seconds.".to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if fail_fast {
+        return Ok((true, Some(0)));
+    }
+    Ok((false, timeout_secs))
+}
+
+pub fn check_capacity_with_maintenance(
+    client: &RuntimeClient,
+    fail_fast: bool,
+    maintenance_timeout_secs: Option<u64>,
+    poll_ms: u64,
+    kind: &str,
+) -> Result<(Option<CapacityInfo>, bool), (i32, String)> {
+    let deadline = maintenance_timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut noticed = false;
+    loop {
+        match client.check_capacity() {
+            Ok(Some(cap)) if cap.maintenance || !cap.ok => {
+                let reason = cap
+                    .maintenance_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("maintenance");
+                let until = cap
+                    .maintenance_until
+                    .as_deref()
+                    .map(|u| format!(" until {u}"))
+                    .unwrap_or_default();
+                if fail_fast {
+                    if !noticed {
+                        write_stderr_safe(&format!(
+                            "The interpreter is in maintenance{until} ({reason}). Failing fast (--fail-fast).\n"
+                        ));
+                    }
+                    let tail = if kind == "try" {
+                        "No new Try was sent."
+                    } else {
+                        "No checks ran. Run the same pdd command again later."
+                    };
+                    return Err((
+                        5,
+                        format!(
+                            "Stopped immediately (--fail-fast) because the interpreter is in maintenance. {tail}"
+                        ),
+                    ));
+                }
+                if let (Some(sec), Some(end)) = (maintenance_timeout_secs, deadline) {
+                    if !noticed {
+                        noticed = true;
+                        write_stderr_safe(&format!(
+                            "The interpreter is in maintenance{until} ({reason}). pdd waits up to {sec} s (--maintenance-timeout), then stops if maintenance continues.\n"
+                        ));
+                    }
+                    let now = Instant::now();
+                    if now >= end {
+                        let tail = if kind == "try" {
+                            "No new Try was sent."
+                        } else {
+                            "No checks ran. Run the same pdd command again later."
+                        };
+                        return Err((
+                            5,
+                            format!(
+                                "Stopped waiting at --maintenance-timeout {sec} s because the interpreter is in maintenance. {tail}"
+                            ),
+                        ));
+                    }
+                    let rem = end.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(Duration::from_millis(poll_ms.clamp(10, 5000))));
+                    continue;
+                }
+                let reason_full = cap
+                    .maintenance_reason
+                    .as_deref()
+                    .unwrap_or("The PDD interpreter is temporarily under maintenance.");
+                let until_full = cap
+                    .maintenance_until
+                    .as_deref()
+                    .map(|u| format!(" Expected back: {u}."))
+                    .unwrap_or_default();
+                return Err((5, format!("{reason_full}{until_full}")));
+            }
+            Ok(Some(cap)) => return Ok((Some(cap), true)),
+            Ok(None) => return Ok((None, false)),
+            Err(e) => return Err((e.exit_code(), e.message().to_string())),
+        }
+    }
 }
 
 /// Extended options for `0.1.54` `pdd test` ergonomics & owner-local execution (`#3720`, `#3687`).
@@ -792,37 +916,38 @@ pub fn run_check_ext(
         }
     };
 
+    let (maint_fail_fast, maint_timeout_secs) =
+        match resolve_maintenance_policy(opts.fail_fast, opts.maintenance_timeout_secs, env) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                write_stderr_safe(&format!("{msg}\n"));
+                return code;
+            }
+        };
+
     // Capacity / maintenance & feature negotiation check.
     let (capacity_info, capacity_definitive): (Option<CapacityInfo>, bool) =
-        match client.check_capacity() {
-            Ok(Some(cap)) if cap.maintenance || !cap.ok => {
-                let reason = cap
-                    .maintenance_reason
-                    .as_deref()
-                    .unwrap_or("The PDD interpreter is temporarily under maintenance.");
-                let until = cap
-                    .maintenance_until
-                    .as_deref()
-                    .map(|u| format!(" Expected back: {u}."))
-                    .unwrap_or_default();
-                write_stderr_safe(&format!("{reason}{until}\n"));
-                return 5;
-            }
-            Ok(Some(cap)) => (Some(cap), true),
-            Ok(None) => (None, false),
-            Err(e) => {
-                if opts.json && e.code() == "transport-error" {
+        match check_capacity_with_maintenance(
+            &client,
+            maint_fail_fast,
+            maint_timeout_secs,
+            opts.poll_ms.unwrap_or(500),
+            if opts.lint_only { "lint" } else { "check" },
+        ) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                if opts.json && code == 5 && msg.contains("Could not reach") {
                     return emit_unreachable_runtime_outcome(
                         &selected_tests,
                         opts.max_calls,
                         opts.json,
-                        e.code(),
-                        e.message(),
+                        "transport-error",
+                        &msg,
                         captured.warnings(),
                     );
                 }
-                write_stderr_safe(&format!("{}\n", e.message()));
-                return e.exit_code();
+                write_stderr_safe(&format!("{msg}\n"));
+                return code;
             }
         };
 

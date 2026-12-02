@@ -22,8 +22,10 @@ use pdd_lint::ai_lint::{
     resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_review_checklists,
     AdaptiveAiLintRequest, AiLintModelRunner,
 };
-use pdd_lint::runner::{run_local_lint, run_local_lint_buffered, LocalLintRequest};
-use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare};
+use pdd_lint::runner::{
+    run_local_lint_buffered, run_local_lint_with_no_git, LocalLintRequest,
+};
+use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::ai_lint::{
@@ -64,6 +66,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--screen",
     "--drawing",
     "--look",
+    "--full-page",
     "--target",
     "--ports",
     "--blind-build",
@@ -151,6 +154,7 @@ const DIFF_BASE_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--screen",
     "--drawing",
     "--look",
+    "--full-page",
     "--target",
     "--ports",
     "--blind-build",
@@ -257,6 +261,8 @@ pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
+        maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
+        fail_fast: has_flag(&plan.options, "--fail-fast"),
         ..CheckOptions::default()
     }
 }
@@ -297,6 +303,8 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         max_total_calls: opt_u64(&plan.options, "--max-total-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
         batch_timeout_secs: opt_minutes_to_secs(&plan.options, "--batch-timeout"),
+        maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
+        fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
         app_map: opt_str(&plan.options, "--app-map").map(String::from),
         poll_ms: None,
@@ -324,6 +332,8 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
         journey: opt_str(&plan.options, "--journey").map(String::from),
         app_map: opt_str(&plan.options, "--app-map").map(String::from),
         max_calls: opt_u64(&plan.options, "--max-calls"),
+        maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
+        fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_open: has_flag(&plan.options, "--no-open"),
         no_wait: has_flag(&plan.options, "--no-wait"),
         agent: opt_str(&plan.options, "--agent").map(String::from),
@@ -879,9 +889,23 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     }
+    if is_remote && has_flag(&plan.options, "--no-git") {
+        write_stderr_safe(&format!(
+            "pdd {NAME_LINT} --remote does not support --no-git. Run pdd {NAME_LINT} --no-git offline instead.\n"
+        ));
+        return 2;
+    }
     if plan.options.contains_key("--max-calls") && !is_remote {
         write_stderr_safe(&format!(
             "Use --max-calls only with pdd {NAME_LINT} --remote (default pdd {NAME_LINT} runs offline with 0 AI calls).\n"
+        ));
+        return 2;
+    }
+    if (plan.options.contains_key("--maintenance-timeout") || has_flag(&plan.options, "--fail-fast"))
+        && !is_remote
+    {
+        write_stderr_safe(&format!(
+            "Use --maintenance-timeout and --fail-fast only with pdd {NAME_LINT} --remote.\n"
         ));
         return 2;
     }
@@ -902,6 +926,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     let diff = diff_opt.map(OptionValue::as_str);
     let base_ref =
         opt_str(&plan.options, "--base").or_else(|| diff_opt.and_then(OptionValue::as_str));
+    let no_git = has_flag(&plan.options, "--no-git");
     let req = LocalLintRequest {
         cwd: opts.cwd,
         words: &plan.operands,
@@ -913,7 +938,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         include_svg: true,
         include_upstream: false,
     };
-    run_local_lint(&req)
+    run_local_lint_with_no_git(&req, no_git)
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1011,17 +1036,22 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     if plan.options.contains_key("--screen")
         || plan.options.contains_key("--drawing")
         || has_flag(&plan.options, "--look")
+        || has_flag(&plan.options, "--full-page")
     {
         let disallowed = !plan.operands.is_empty()
-            || plan
-                .options
-                .keys()
-                .any(|k| !matches!(k.as_str(), "--screen" | "--drawing" | "--look" | "--json"));
+            || plan.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--screen" | "--drawing" | "--look" | "--full-page" | "--json"
+                )
+            });
         let (Some(url), Some(drawing)) = (
             opt_str(&plan.options, "--screen"),
             opt_str(&plan.options, "--drawing"),
         ) else {
-            write_stderr_safe("Use pdd test --screen URL --drawing PATH [--look] [--json].\n");
+            write_stderr_safe(
+                "Use pdd test --screen URL --drawing PATH [--look] [--full-page] [--json].\n",
+            );
             return 2;
         };
         if disallowed {
@@ -1029,8 +1059,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         }
         let look = has_flag(&plan.options, "--look");
+        let full_page = has_flag(&plan.options, "--full-page");
         let as_json = has_flag(&plan.options, "--json");
-        match run_screen_compare(url, drawing, look, opts.cwd, opts.env) {
+        match run_screen_compare_with_options(url, drawing, look, full_page, opts.cwd, opts.env) {
             Ok(report) => {
                 let text = if as_json {
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())

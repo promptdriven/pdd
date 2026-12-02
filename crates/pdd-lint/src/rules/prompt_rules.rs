@@ -1,8 +1,9 @@
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::RawFinding;
 use pdd_core::prompt_meta::{
-    extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
-    scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
+    extract_relative_markdown_links, interface_blocks, is_markdown_table_separator,
+    is_native_only_prompt, prose_sha256_with_blocks, scan_markdown_lines_and_fences,
+    split_markdown_table_row, strip_frontmatter_preserving_lines,
     strip_prompt_metadata_preserving_lines,
 };
 use pdd_infra::redact::format_teaching_detail;
@@ -261,6 +262,48 @@ pub fn collect_prompt_structure_findings(
             "Prompt has no top-level \"# <Title>\" heading. Start every prompt with \"# <Title>\" and a plain-English opening sentence.",
             Some(format!("Add a top-level \"# <Title>\" heading to line 1 of {path}")),
         ));
+    }
+    findings
+}
+
+pub fn collect_interface_staleness_findings(text: &str, path: &str) -> Vec<RawFinding> {
+    let blocks = interface_blocks(text);
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let expected_digest = prose_sha256_with_blocks(text, &blocks);
+    let mut findings = Vec::new();
+    for blk in &blocks {
+        let json_slice = &text[blk.json_start()..blk.json_end()];
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) else {
+            continue;
+        };
+        let Some(actual_sha) = parsed.get("prose_sha256").and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if actual_sha != expected_digest {
+            let line = text[..blk.full_start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let detail = format_teaching_detail(
+                &format!(
+                    "{path} has an embedded Runtime interface block with stale prose_sha256 (\"{actual_sha}\" !== \"{expected_digest}\")"
+                ),
+                &format!(
+                    "Refresh prose_sha256 in {path} to \"{expected_digest}\" or remove the legacy embedded Runtime interface block to use plain-prose mode"
+                ),
+                "pdd lint",
+            );
+            findings.push(RawFinding::new(
+                path,
+                line,
+                1,
+                "interface-stale",
+                "runtime interface",
+                "error",
+                detail,
+                None,
+            ));
+        }
     }
     findings
 }

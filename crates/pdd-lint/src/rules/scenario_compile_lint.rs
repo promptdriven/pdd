@@ -1,7 +1,10 @@
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
-use pdd_core::scenario::{compile_scenario, needs_scenario_compile, SHORT_SCENARIO_SCHEMA};
+use pdd_core::scenario::{
+    compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
+    SHORT_SCENARIO_SCHEMA,
+};
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
 use serde_json::Value;
@@ -69,10 +72,27 @@ where
             continue;
         }
 
-        let paired_story = story_by_stem
-            .get(base_stem)
-            .or_else(|| story_by_stem.get(primary_stem))
-            .map(String::as_str);
+        let parent_tests_prefix: Option<String> = rel_path
+            .find("/tests/")
+            .or_else(|| rel_path.find("/test/"))
+            .map(|idx| format!("{}/", &rel_path[..idx]));
+        let sibling_story_owned: Option<String> = parent_tests_prefix.as_ref().and_then(|pfx| {
+            [base_stem, primary_stem]
+                .into_iter()
+                .flat_map(|s| {
+                    [
+                        format!("{pfx}user_stories/journeys/{s}.md"),
+                        format!("{pfx}user_stories/{s}.md"),
+                    ]
+                })
+                .find(|cand| scoped_set.contains(cand.as_str()))
+        });
+        let paired_story = sibling_story_owned.as_deref().or_else(|| {
+            story_by_stem
+                .get(base_stem)
+                .or_else(|| story_by_stem.get(primary_stem))
+                .map(String::as_str)
+        });
         let is_candidate_short = paired_story.is_some()
             || obj.get("story_path").is_some_and(Value::is_string)
             || obj.get("schema_version").and_then(Value::as_str) == Some(SHORT_SCENARIO_SCHEMA)
@@ -98,7 +118,64 @@ where
                         })
                     })
                 });
-        if !is_candidate_short || !needs_scenario_compile(&doc) {
+        if !is_candidate_short {
+            continue;
+        }
+        let has_explicit_story_path = obj
+            .get("story_path")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !needs_scenario_compile(&doc) {
+            if let Some(r) = validate_scenario_integer_relations(&doc) {
+                let loc = if r.section().is_empty() {
+                    String::new()
+                } else {
+                    format!("({}) ", r.section())
+                };
+                let fix = if !r.hint().is_empty() {
+                    r.hint().to_string()
+                } else {
+                    format!("Fix the integer_relation expression in {rel_path} (use {{\"field\": \"/ptr\"}} with leading \"/\" and string {{\"integer\": \"123\"}})")
+                };
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        "compact-scenario-compile",
+                        "scenario",
+                        "error",
+                        format!(
+                            "{loc}compact scenario compile failed [{}]: {}",
+                            r.code(),
+                            r.message()
+                        ),
+                        Some(fix),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
+            if parent_tests_prefix.is_some() && !has_explicit_story_path {
+                if let Some(sp) = paired_story {
+                    if !sp.starts_with("user_stories/") {
+                        findings.push(
+                            RawFinding::new(
+                                rel_path,
+                                1,
+                                10,
+                                "pdd-no-story",
+                                "scenario",
+                                "error",
+                                format!(
+                                    "{rel_path} is in a nested test directory and omits \"story_path\", so runtime preflight cannot pair it with \"{sp}\""
+                                ),
+                                Some(format!("Add \"story_path\": \"{sp}\" to {rel_path}")),
+                            )
+                            .with_rerun("pdd lint"),
+                        );
+                    }
+                }
+            }
             continue;
         }
 

@@ -205,13 +205,13 @@ export function renderHelp(prefix = [], packageRoot = PACKAGE_ROOT, { all = fals
 const LINT_FORBIDDEN_TEST_FLAGS = [
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--affected', '--journeys', '--lf', '--cache-clear', '--fresh', '--read', '--retry', '--retry-unresolved',
-  '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look',
+  '--reconcile', '--reconcile-stale', '--batch-timeout', '--explain-bindings', '--files', '--screen', '--drawing', '--look', '--full-page',
   '--target', '--ports', '--blind-build', '--builds', '--resume', '--max-total-calls', '--no-restart-replacement', '--app-map', '--request', '--bind-criteria',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS = [
   '--target', '--ports',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
-  '--screen', '--drawing', '--look', '--bind-criteria',
+  '--screen', '--drawing', '--look', '--full-page', '--bind-criteria',
   '--affected', '--journeys', '--lf', '--cache-clear', '--request', '--blind-build', '--builds', '--agent', '--resume',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
@@ -765,8 +765,16 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         line(stderr, `pdd ${NAMES.lint} --remote does not support --diff or --base. Run pdd ${NAMES.lint} --diff offline instead.`);
         return 2;
       }
+      if (plan.options['--remote'] === true && plan.options['--no-git'] === true) {
+        line(stderr, `pdd ${NAMES.lint} --remote does not support --no-git. Run pdd ${NAMES.lint} --no-git offline instead.`);
+        return 2;
+      }
       if (plan.options['--max-calls'] !== undefined && plan.options['--remote'] !== true) {
         line(stderr, `Use --max-calls only with pdd ${NAMES.lint} --remote (default pdd ${NAMES.lint} runs offline with 0 AI calls).`);
+        return 2;
+      }
+      if ((plan.options['--maintenance-timeout'] !== undefined || plan.options['--fail-fast'] === true) && plan.options['--remote'] !== true) {
+        line(stderr, `Use --maintenance-timeout and --fail-fast only with pdd ${NAMES.lint} --remote.`);
         return 2;
       }
       if (plan.options['--timeout'] !== undefined && plan.options['--remote'] !== true) {
@@ -827,6 +835,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           cwd,
           words: [...plan.operands],
           json: plan.options['--json'] === true,
+          noGit: plan.options['--no-git'] === true,
           ...(diffOpt !== undefined ? { diff: diffOpt } : {}),
           ...(plan.options['--base'] !== undefined ? { baseRef: plan.options['--base'] } : {}),
           env,

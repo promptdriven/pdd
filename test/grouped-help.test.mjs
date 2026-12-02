@@ -58,6 +58,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
     '  pdd test [STORY...]',
     '  pdd <PROMPT.md|STORY|.>',
     '  pdd prove [--base REF]',
+    '  pdd vector export [INPUT]',
     '  pdd upgrade [--main]',
   ];
   let prev = -1;
@@ -70,7 +71,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
 
   // Removed and plumbing commands stay out of everyday root help
   assert.doesNotMatch(baseline, /\bpdd (?:graph|contracts|files|update)\b/);
-  assert.doesNotMatch(baseline, /\bpdd (?:vector export|mcp|jobs|completion)\b/);
+  assert.doesNotMatch(baseline, /\bpdd (?:mcp|jobs|completion)\b/);
   assert.doesNotMatch(baseline, /Feature Map/);
   assert.doesNotMatch(baseline, /skills\/pdd\/SKILL\.md/);
 

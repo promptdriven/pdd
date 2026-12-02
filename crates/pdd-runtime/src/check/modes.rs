@@ -1074,6 +1074,9 @@ pub(crate) fn validate_check_mode_mix(opts: &CheckOptions, words: &[String]) -> 
                 && !(opts.timeout_secs.is_some()
                     && opts.batch_timeout_secs.is_none()
                     && mode == "--lint"))
+            || ((opts.maintenance_timeout_secs.is_some() || opts.fail_fast)
+                && (!matches!(mode, "--read" | "--retry" | "--lint")
+                    || (mode == "--lint" && opts.local_only)))
             || (matches!(mode, "--retry" | "--reconcile" | "--reconcile-stale")
                 && !words.is_empty())
             || (mode == "--read" && words.len() > 1);
@@ -1081,7 +1084,9 @@ pub(crate) fn validate_check_mode_mix(opts: &CheckOptions, words: &[String]) -> 
             write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
             return Some(2);
         }
-    } else if opts.fresh && opts.local_only {
+    } else if opts.local_only
+        && (opts.fresh || opts.maintenance_timeout_secs.is_some() || opts.fail_fast)
+    {
         write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
         return Some(2);
     }
