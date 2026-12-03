@@ -16,6 +16,7 @@ const GIT_REVERT_RE = /\bThis reverts (?:merge )?commit ([0-9a-f]{7,40})\b/gi;
 const GH_REVERT_RE = /^Revert\s+(?:"[^"\r\n]*\(#(\d+)\)"|'[^'\r\n]*\(#(\d+)\)'|[^\r\n]*?\(#(\d+)\))/i;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const FAILED_RUNS = new Set(['failed', 'land-failed', 'land-verify-failed']);
+const OUT_OF_SCOPE_RUNS = new Set(['out-of-scope', 'out_of_scope']);
 const SKIP_RUNS = new Set(['idle', 'skipped']);
 
 export class MetricsInputError extends Error {
@@ -219,7 +220,7 @@ function buildRevertSets(commits, ledgerEntries) {
 }
 
 const emptyCounts = () => ({ opened: 0, merged: 0, open: 0, closedUnmerged: 0, reverted: 0, mergedInWindow: 0 });
-const emptyRuns = () => ({ total: 0, prOpened: 0, alreadyFixed: 0, needsPerson: 0, verifyHold: 0, repairExhausted: 0, failed: 0, other: 0 });
+const emptyRuns = () => ({ total: 0, prOpened: 0, alreadyFixed: 0, needsPerson: 0, verifyHold: 0, repairExhausted: 0, failed: 0, outOfScope: 0, other: 0 });
 const finalizeCounts = c => {
   const decided = c.merged + c.closedUnmerged;
   return {
@@ -230,11 +231,23 @@ const finalizeCounts = c => {
     regressionRatePct: c.merged > 0 ? round1((c.reverted / c.merged) * 100) : null,
   };
 };
+const finalizeRuns = r => {
+  const eligible = r.total - r.outOfScope;
+  return {
+    total: r.total, eligible, prOpened: r.prOpened, alreadyFixed: r.alreadyFixed,
+    needsPerson: r.needsPerson, verifyHold: r.verifyHold, repairExhausted: r.repairExhausted,
+    failed: r.failed, outOfScope: r.outOfScope, other: r.other,
+    prRateEligiblePct: eligible > 0 ? round1((r.prOpened / eligible) * 100) : null,
+  };
+};
 
-function classifyLedgerRun(e) {
-  if (e?.event !== 'tick' || SKIP_RUNS.has(String(e.status ?? ''))) return null;
+export function classifyLedgerRun(e) {
+  if (!e || typeof e !== 'object' || e.event !== 'tick') return null;
+  const raw = typeof e.status === 'string' && e.status.trim() ? e.status : (typeof e.outcome === 'string' ? e.outcome : '');
+  const st = raw.trim().toLowerCase();
+  if (SKIP_RUNS.has(st)) return null;
   if (posInt(e.prNumber) && e.stage !== 'land') return 'prOpened';
-  const st = String(e.status ?? '');
+  if (OUT_OF_SCOPE_RUNS.has(st)) return 'outOfScope';
   if (st === 'already-fixed') return 'alreadyFixed';
   if (st === 'needs-person') return 'needsPerson';
   if (st === 'review-before-exec-hold') return 'verifyHold';
@@ -302,7 +315,7 @@ export function calculateMetricsReport({ repos = [], windowSpec, nowMs = Date.no
         closedAt: Number.isFinite(closedMs) ? new Date(closedMs).toISOString() : null, day, detectedBy: det.signals,
       });
     }
-    byRepo.push({ repo: r.repo, openIssues: Number.isSafeInteger(r.openIssues) && r.openIssues >= 0 ? r.openIssues : null, ledgerAvailable: Boolean(r.ledgerAvailable), githubStatus: r.githubStatus ?? 'live', ...finalizeCounts(rc), runs: rr });
+    byRepo.push({ repo: r.repo, openIssues: Number.isSafeInteger(r.openIssues) && r.openIssues >= 0 ? r.openIssues : null, ledgerAvailable: Boolean(r.ledgerAvailable), githubStatus: r.githubStatus ?? 'live', ...finalizeCounts(rc), runs: finalizeRuns(rr) });
   }
 
   prs.sort((a, b) => (b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : b.number - a.number));
@@ -313,7 +326,7 @@ export function calculateMetricsReport({ repos = [], windowSpec, nowMs = Date.no
     schema: METRICS_SCHEMA, generatedAt: new Date(nowMs).toISOString(), repos: repos.map(r => r.repo),
     window: { label: windowSpec.label, timezone: windowSpec.timezone, dayStart: windowSpec.dayStart, sinceIso: windowSpec.sinceIso, untilIso: windowSpec.untilIso, sinceLocal: windowSpec.sinceLocal, untilLocal: windowSpec.untilLocal },
     openIssues: openIssuesKnown ? openIssuesTotal : null, totals: finalizeCounts(totals), byRepo, daily,
-    runs: { ledgerAvailable: anyLedger, ...runs }, prs,
+    runs: { ledgerAvailable: anyLedger, ...finalizeRuns(runs) }, prs,
     sources: { github: githubSummary, ledger: anyLedger ? 'present' : 'absent', warnings },
   };
 }
@@ -347,8 +360,12 @@ export function formatMetricsText(report) {
   }
   if (report.runs.ledgerAvailable) {
     const r = report.runs;
-    lines.push('', `Run Outcomes (local ledger · ${r.total} run${r.total === 1 ? '' : 's'})`,
-      `  pr-opened=${r.prOpened} · already-fixed=${r.alreadyFixed} · needs-person=${r.needsPerson} · verify-hold=${r.verifyHold} · repair-exhausted=${r.repairExhausted} · failed=${r.failed}${r.other ? ` · other=${r.other}` : ''}`);
+    lines.push(
+      '',
+      `Run Outcomes (local ledger · ${r.total} run${r.total === 1 ? '' : 's'} · ${r.eligible} eligible)`,
+      `  pr-opened=${r.prOpened} · already-fixed=${r.alreadyFixed} · needs-person=${r.needsPerson} · verify-hold=${r.verifyHold} · repair-exhausted=${r.repairExhausted} · failed=${r.failed} · out-of-scope=${r.outOfScope}${r.other ? ` · other=${r.other}` : ''}`,
+      `  PR rate (eligible):    ${fmtPct(r.prRateEligiblePct, r.prOpened, r.eligible)}`,
+    );
   }
   if (report.prs.length > 0) {
     lines.push('', `Autopilot PRs (${report.prs.length})`);
@@ -382,7 +399,7 @@ export function formatMetricsMarkdown(report) {
   }
   if (report.runs.ledgerAvailable) {
     const r = report.runs;
-    lines.push('', `**Runs (${r.total}):** ${r.prOpened} pr-opened · ${r.alreadyFixed} already-fixed · ${r.needsPerson} needs-person · ${r.verifyHold} verify-hold · ${r.repairExhausted} repair-exhausted · ${r.failed} failed${r.other ? ` · ${r.other} other` : ''}`);
+    lines.push('', `**Runs (${r.total}, ${r.eligible} eligible · PR rate ${fmtPct(r.prRateEligiblePct, r.prOpened, r.eligible)}):** ${r.prOpened} pr-opened · ${r.alreadyFixed} already-fixed · ${r.needsPerson} needs-person · ${r.verifyHold} verify-hold · ${r.repairExhausted} repair-exhausted · ${r.failed} failed · ${r.outOfScope} out-of-scope${r.other ? ` · ${r.other} other` : ''}`);
   }
   if (report.prs.length > 0) {
     lines.push('', `**Autopilot PRs (${report.prs.length}):**`, ...report.prs.map(p => `- ${report.repos.length > 1 ? `${p.repo}#${p.number}` : `#${p.number}`} (\`${p.reverted ? 'reverted' : p.state}\`) — ${p.title} (${p.url})`));

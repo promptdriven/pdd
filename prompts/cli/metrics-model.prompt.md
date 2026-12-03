@@ -19,8 +19,8 @@ Own `src/cli/metrics-model.mjs`. Pure zero-I/O calculation and formatting for Au
   - Primary cohort: Autopilot PRs with `createdAt` in `[sinceMs, untilMs)` (inclusive of `untilMs` when `untilMs === nowMs`). Partitioned disjointly so `opened === merged + open + closedUnmerged`, with `decided = merged + closedUnmerged`, `reverted <= merged`, and `cleanMerged = merged - reverted`.
   - Rates rounded to 1 decimal place (`null` when denominator is `0`): `mergeRateDecidedPct = merged / decided * 100`, `mergeRateOpenedPct = merged / opened * 100`, `regressionRatePct = reverted / merged * 100`.
   - Also count `mergedInWindow` (Autopilot PRs whose `mergedAt` falls in the window) and `openIssues` (current open issue count when available, else `null`).
-- **Local ledger run outcomes.** Summarize `event === 'tick'` entries in the window (excluding `idle`/`skipped`) into `pr-opened`, `already-fixed`, `needs-person`, `verify-hold`, `repair-exhausted`, `failed`, and `other`. Keep `ledgerAvailable` explicit so missing local ledgers never masquerade as zero runs.
-- **Formatters.** Render deterministic plain terminal text (`formatMetricsText`), clean Discord/PR Markdown (`formatMetricsMarkdown`), and structured `pdd.metrics.v1` JSON without any target rows or threshold labels.
+- **Local ledger run outcomes (`classifyLedgerRun`).** Summarize `event === 'tick'` entries in the window (reading trimmed, case-insensitive `status`, falling back to `outcome` when `status` is missing or blank, and excluding `idle`/`skipped`) into disjoint buckets: `prOpened` (positive integer `prNumber` with `stage !== 'land'`), `outOfScope` (`out-of-scope` or `out_of_scope`), `alreadyFixed` (`already-fixed`), `needsPerson` (`needs-person`), `verifyHold` (`review-before-exec-hold`), `repairExhausted` (`repair-exhausted`), `failed` (`failed`, `land-failed`, `land-verify-failed`), and `other` (all remaining tick outcomes). On both aggregate `runs` and each `byRepo[].runs`, maintain `total = prOpened + alreadyFixed + needsPerson + verifyHold + repairExhausted + failed + outOfScope + other`, `eligible = total - outOfScope`, and `prRateEligiblePct = eligible > 0 ? round1(prOpened / eligible * 100) : null` (`null` when `eligible === 0`). Keep `ledgerAvailable` explicit on aggregate `runs` so missing local ledgers never masquerade as zero runs.
+- **Formatters.** Render deterministic plain terminal text (`formatMetricsText`), clean Discord/PR Markdown (`formatMetricsMarkdown`), and structured `pdd.metrics.v1` JSON without any target rows or threshold labels. When `runs.ledgerAvailable` is true, render `out-of-scope` as a first-class count alongside `pr-opened`, `already-fixed`, `needs-person`, `verify-hold`, `repair-exhausted`, `failed` (plus conditional `other` when non-zero), together with the `eligible` run count and `PR rate` over eligible runs (`n/a (0/0)` when `eligible === 0`).
 
 ## Public contract
 
@@ -32,6 +32,7 @@ Own `src/cli/metrics-model.mjs`. Pure zero-I/O calculation and formatting for Au
 - `bucketDayForMs(utcMs, timeZone, dayStart) -> { year: number, month: number, day: number, isoDate: string }`
 - `resolveTimeWindow({ nowMs, tz, dayStart, window, since, until }) -> WindowSpec`
 - `isAutopilotPr(pr, { ledgerPrNumbers, autopilotLabel }) -> { match: boolean, signals: string[] }`
+- `classifyLedgerRun(entry) -> 'prOpened' | 'outOfScope' | 'alreadyFixed' | 'needsPerson' | 'verifyHold' | 'repairExhausted' | 'failed' | 'other' | null`
 - `calculateMetricsReport({ repos, windowSpec, nowMs }) -> MetricsReport` (`schema`, `generatedAt`, `window`, `totals`, `byRepo`, `daily`, `runs`, `prs`, `sources`)
 - `formatMetricsText(report) -> string`
 - `formatMetricsMarkdown(report) -> string`
