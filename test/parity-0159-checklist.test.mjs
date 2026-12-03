@@ -11,6 +11,7 @@ import { parseArgv, CommandInputError } from '../src/argument-parser.mjs';
 import { proseSha256 } from '../src/runtime-seam.mjs';
 import { inspectFormalFileBinding } from '../src/core/formal-verify.mjs';
 import { runProve, EXIT_PROVED, EXIT_NOT_PROVED } from '../src/core/prove.mjs';
+import { matchVerifyPaths, parseVerifyConfig } from '../src/core/verify-paths.mjs';
 import { exportFormalVectors } from '../src/core/lint/vector-export.mjs';
 
 const CHROME_PATH = [
@@ -191,6 +192,53 @@ test('Item 2 (#3827): pdd prove excludes verify/*.sh and honors unwired single-s
   const outExcl = makeSink(), errExcl = makeSink();
   const resExcl = await runProve({ cwd: repo, base: 'HEAD', json: true }, { stdout: outExcl, stderr: errExcl, env: process.env });
   assert.equal(resExcl.exitCode, EXIT_PROVED, `excluded part should pass: ${outExcl.text}`);
+});
+
+test('Item 2 (#3827): verify.paths[].run never exempts production entrypoints (bin/src) and normalizes ./ in formal_targets', () => {
+  const cfg = parseVerifyConfig({
+    verify: {
+      paths: [
+        {
+          id: 'smoke',
+          when: ['src/**'],
+          run: 'node bin/app.mjs --smoke && python3 src/cli.py --check && sh scripts/verify-smoke.sh',
+        },
+      ],
+      formal_targets: ['./src/policy.mjs', 'src/policy.mjs'],
+    },
+    formal: {
+      target_files: ['./lib/rules.py'],
+    },
+  });
+  assert.deepEqual(cfg.errors, []);
+  assert.deepEqual(cfg.formalTargets, ['src/policy.mjs', 'lib/rules.py']);
+
+  const matched = matchVerifyPaths(cfg, ['bin/app.mjs', 'src/cli.py', 'scripts/verify-smoke.sh']);
+  assert.ok(matched.changedSurfaces.includes('bin/app.mjs'), `bin/app.mjs must stay in changedSurfaces: ${JSON.stringify(matched)}`);
+  assert.ok(matched.unmappedSurfaces.includes('bin/app.mjs'), `bin/app.mjs must remain unmapped: ${JSON.stringify(matched)}`);
+  assert.ok(matched.changedSurfaces.includes('src/cli.py'), `src/cli.py must stay in changedSurfaces: ${JSON.stringify(matched)}`);
+  assert.ok(!matched.changedSurfaces.includes('scripts/verify-smoke.sh'), `dedicated harness should stay excluded: ${JSON.stringify(matched)}`);
+
+  // If a verify harness script is explicitly matched by a recipe's `when` glob, it is not stripped either.
+  const explicitCfg = parseVerifyConfig({
+    verify: {
+      paths: [
+        { id: 'scripts', when: ['scripts/**'], run: 'sh scripts/verify-smoke.sh' },
+      ],
+    },
+  });
+  const explicitMatch = matchVerifyPaths(explicitCfg, ['scripts/verify-smoke.sh']);
+  assert.ok(explicitMatch.changedSurfaces.includes('scripts/verify-smoke.sh'));
+
+  // Traversal and empty ./ paths in formal_targets still fail closed.
+  const bad = parseVerifyConfig({
+    verify: {
+      integration_exclude_parts: 'not-an-array',
+      formal_targets: ['./../escape.mjs'],
+    },
+  });
+  assert.ok(bad.errors.some(e => e.includes('integration_exclude_parts')), JSON.stringify(bad.errors));
+  assert.ok(bad.errors.some(e => e.includes('formal_targets')), JSON.stringify(bad.errors));
 });
 
 test('Item 2 (#3828): formal code-binding handles multi-line Python imports, cross-language subprocesses, and declared formal_targets', t => {
@@ -396,6 +444,17 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
       checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
     }],
   }, null, 2));
+  // Nested Short JSON scenario (primary authoring format) omitting story_path must ALSO trigger pdd-no-story.
+  writeFileSync(join(dir, 'runtime', 'user_stories', 'nested_short.md'), '# Nested Short\n\n## Acceptance criteria\n\n1. Short works.\n');
+  writeFileSync(join(dir, 'runtime', 'tests', 'nested_short.json'), JSON.stringify({
+    entry_path: 'prompts/invoice.prompt.md',
+    steps: [{
+      id: 's1',
+      op: 'calc',
+      input: {},
+      checks: [['AC1', 'result', '/ok', '=', true]],
+    }],
+  }, null, 2));
 
   const outBad = makeSink(), errBad = makeSink();
   const codeBad = await runPdd(['lint', '--json'], { cwd: dir, env: process.env, stdout: outBad, stderr: errBad });
@@ -403,9 +462,10 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
   const badRep = JSON.parse(outBad.text);
   assert.ok(badRep.problems.some(p => /interface-stale/.test(p)), `missing interface-stale: ${JSON.stringify(badRep.problems)}`);
   assert.ok(badRep.problems.some(p => /integer_relation/.test(p)), `missing integer_relation: ${JSON.stringify(badRep.problems)}`);
-  assert.ok(badRep.problems.some(p => /pdd-no-story/.test(p)), `missing pdd-no-story: ${JSON.stringify(badRep.problems)}`);
+  assert.ok(badRep.problems.some(p => /runtime\/tests\/nested\.json.*pdd-no-story/.test(p)), `missing compiled pdd-no-story: ${JSON.stringify(badRep.problems)}`);
+  assert.ok(badRep.problems.some(p => /runtime\/tests\/nested_short\.json.*pdd-no-story/.test(p)), `missing Short JSON pdd-no-story: ${JSON.stringify(badRep.problems)}`);
 
-  // 2) Fix all three -> offline pdd lint passes cleanly!
+  // 2) Fix all four -> offline pdd lint passes cleanly!
   writeFileSync(join(dir, 'prompts', 'invoice.prompt.md'), makePrompt(baseBody, realSha));
   writeFileSync(join(dir, 'tests', 'invoice.json'), JSON.stringify({
     schema_version: 'prompt-runtime.program-scenario.v1',
@@ -441,6 +501,16 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
       operation: 'calc',
       input: {},
       checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+    }],
+  }, null, 2));
+  writeFileSync(join(dir, 'runtime', 'tests', 'nested_short.json'), JSON.stringify({
+    story_path: 'runtime/user_stories/nested_short.md',
+    entry_path: 'prompts/invoice.prompt.md',
+    steps: [{
+      id: 's1',
+      op: 'calc',
+      input: {},
+      checks: [['AC1', 'result', '/ok', '=', true]],
     }],
   }, null, 2));
 

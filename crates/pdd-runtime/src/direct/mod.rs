@@ -6,20 +6,21 @@ pub mod serve_config;
 pub mod try_sync;
 
 use crate::check::render::normalize_runtime_hints;
+use crate::check::{check_capacity_with_maintenance, MaintenancePolicyState};
 use crate::client::archive::{capture_source, CaptureSourceOptions};
 use crate::client::auth::{
     host_key_for_origin, now_epoch_secs, resolve_runtime_state_dir, RuntimeIdentity,
 };
 use crate::client::state::{acquire_slot, load_repo_state, save_repo_state};
 use crate::client::{
-    append_source_provenance, capacity_has_feature, extract_try_session_id, CapacityInfo,
-    MultipartJobRequest, RuntimeClient, WaitRunOptions,
+    append_source_provenance, capacity_has_feature, extract_post_maintenance,
+    extract_try_session_id, CapacityInfo, MultipartJobRequest, RuntimeClient, WaitRunOptions,
 };
 use crate::direct::doors::{
     open_cli_door, open_serve_door_with_options, save_door_case_to_repo, CliDoorSpec,
 };
 use crate::direct::program::{
-    inspect_program, program_meta_path, run_direct_program, run_program_try,
+    inspect_program_with_maintenance, program_meta_path, run_direct_program, run_program_try,
     should_use_direct_program, validate_standalone_cli_prompt, ProgramOptions,
 };
 use crate::direct::serve_config::ServeOptions;
@@ -609,6 +610,8 @@ pub fn run_try_ext(
                 || opts.page
                 || opts.save_last
                 || opts.product
+                || opts.maintenance_timeout_secs.is_some()
+                || opts.fail_fast
             {
                 write_stderr_safe(
                     "pdd --stop takes only a STORY or PROMPT.md target. Run pdd --stop --help.\n",
@@ -683,6 +686,8 @@ pub fn run_try_ext(
             fresh: opts.fresh,
             new_session: opts.new_session,
             max_calls: opts.max_calls,
+            maintenance_timeout_secs: opts.maintenance_timeout_secs,
+            fail_fast: opts.fail_fast,
             data_file: opts.data_file.clone(),
             show_data: opts.show_data,
             quiet: opts.quiet,
@@ -964,9 +969,10 @@ pub fn run_try_ext(
         }
     };
 
-    let (maint_fail_fast, maint_timeout_secs) = match crate::check::resolve_maintenance_policy(
+    let mut maint = match MaintenancePolicyState::from_env(
         opts.fail_fast,
         opts.maintenance_timeout_secs,
+        None,
         env,
     ) {
         Ok(v) => v,
@@ -977,17 +983,11 @@ pub fn run_try_ext(
     };
 
     let (cap_info, cap_definitive): (Option<CapacityInfo>, bool) =
-        match crate::check::check_capacity_with_maintenance(
-            &client,
-            maint_fail_fast,
-            maint_timeout_secs,
-            500,
-            "try",
-        ) {
+        match check_capacity_with_maintenance(&client, &mut maint, "try", None) {
             Ok(pair) => pair,
-            Err((code, msg)) => {
-                write_stderr_safe(&format!("{msg}\n"));
-                return code;
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
             }
         };
 
@@ -1064,9 +1064,13 @@ pub fn run_try_ext(
     };
 
     if is_direct_app_map {
-        if let Err((code, msg)) =
-            inspect_program(&client, &captured, app_map_opt, cap_info.as_ref())
-        {
+        if let Err((code, msg)) = inspect_program_with_maintenance(
+            &client,
+            &captured,
+            app_map_opt,
+            cap_info.as_ref(),
+            &mut maint,
+        ) {
             if let Some(ref b) = live_bridge {
                 b.close(&client, None);
             }
@@ -1145,6 +1149,7 @@ pub fn run_try_ext(
                     app_map_opt,
                     live_bridge.as_ref(),
                     opts,
+                    &mut maint,
                 ) {
                     Ok(v) => v,
                     Err((code, msg)) => {
@@ -1168,6 +1173,7 @@ pub fn run_try_ext(
                 app_map_opt,
                 live_bridge.as_ref(),
                 opts,
+                &mut maint,
             ) {
                 Ok(v) => v,
                 Err((code, msg)) => {
@@ -1191,6 +1197,7 @@ pub fn run_try_ext(
             app_map_opt,
             live_bridge.as_ref(),
             opts,
+            &mut maint,
         ) {
             Ok(v) => v,
             Err((code, msg)) => {
@@ -1423,6 +1430,7 @@ fn open_new_try(
     app_map: Option<&str>,
     live_bridge: Option<&LocalCommandBridge>,
     opts: &TryOptions,
+    maint: &mut MaintenancePolicyState,
 ) -> Result<OpenedTry, (i32, String)> {
     if opts.product {
         let mut selected_parts: Vec<String> = opts
@@ -1454,13 +1462,8 @@ fn open_new_try(
         }
         client.check_product_parts_support()?;
     }
-    let req_id = Uuid::new_v4().to_string();
-    if let Some(sg) = slot.as_mut() {
-        sg.record_request_id(&req_id);
-    }
     // Exact closed-schema `/v1/try` payload (NO `client_version`!).
     let mut req_body = Map::new();
-    req_body.insert("requestId".to_string(), Value::String(req_id.clone()));
     req_body.insert(
         "source_sha256".to_string(),
         Value::String(captured.sha256().to_string()),
@@ -1499,24 +1502,38 @@ fn open_new_try(
         }
     }
 
-    let req_val = Value::Object(req_body);
     let supports_blob_sync = capacity_has_feature(cap_info, "blob-sync-v1");
-    let reply = client
-        .post_job_synced(
-            &MultipartJobRequest {
-                command: "try",
-                request_id: &req_id,
-                request_json: &req_val,
-                tar_bytes: captured.tar_bytes(),
-                prefer_wait_secs: Some(25),
-                accept_sse: false,
-            },
-            supports_blob_sync.then_some(captured.sources()),
-            false,
-            true,
-            |_| {},
-        )
-        .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+    let (req_id, reply) = loop {
+        let attempt_id = Uuid::new_v4().to_string();
+        if let Some(sg) = slot.as_mut() {
+            sg.record_request_id(&attempt_id);
+        }
+        req_body.insert("requestId".to_string(), Value::String(attempt_id.clone()));
+        let req_val = Value::Object(req_body.clone());
+        let r = client
+            .post_job_synced(
+                &MultipartJobRequest {
+                    command: "try",
+                    request_id: &attempt_id,
+                    request_json: &req_val,
+                    tar_bytes: captured.tar_bytes(),
+                    prefer_wait_secs: Some(25),
+                    accept_sse: false,
+                },
+                supports_blob_sync.then_some(captured.sources()),
+                false,
+                true,
+                |_| {},
+            )
+            .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+        if let Some(details) = extract_post_maintenance(&r) {
+            maint
+                .wait_or_abort(&details, "try", false, None)
+                .map_err(|err| (err.exit_code, err.message))?;
+            continue;
+        }
+        break (attempt_id, r);
+    };
 
     let doc = if matches!(reply.status(), 200 | 202)
         && reply
@@ -1641,10 +1658,26 @@ fn open_standalone_prompt_cli_door(
             return e.exit_code();
         }
     };
-    let cap_info = client.check_capacity().ok().flatten();
-    let req_id = Uuid::new_v4().to_string();
+    let mut maint = match MaintenancePolicyState::from_env(
+        opts.fail_fast,
+        opts.maintenance_timeout_secs,
+        None,
+        env,
+    ) {
+        Ok(m) => m,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let (cap_info, _) = match check_capacity_with_maintenance(&client, &mut maint, "try", None) {
+        Ok(pair) => pair,
+        Err(err) => {
+            write_stderr_safe(&format!("{}\n", err.message));
+            return err.exit_code;
+        }
+    };
     let mut req_obj = Map::new();
-    req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
     req_obj.insert(
         "source_sha256".to_string(),
         Value::String(captured.sha256().to_string()),
@@ -1659,27 +1692,39 @@ fn open_standalone_prompt_cli_door(
     }
     req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
     append_source_provenance(&mut req_obj, cap_info.as_ref(), &captured);
-    let req_val = Value::Object(req_obj);
     let supports_blob_sync = capacity_has_feature(cap_info.as_ref(), "blob-sync-v1");
-    let reply = match client.post_job_synced(
-        &MultipartJobRequest {
-            command: "try",
-            request_id: &req_id,
-            request_json: &req_val,
-            tar_bytes: captured.tar_bytes(),
-            prefer_wait_secs: Some(25),
-            accept_sse: false,
-        },
-        supports_blob_sync.then_some(captured.sources()),
-        false,
-        true,
-        |_| {},
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            write_stderr_safe(&format!("{}\n", e.message()));
-            return e.exit_code();
+    let (req_id, reply) = loop {
+        let attempt_id = Uuid::new_v4().to_string();
+        req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
+        let req_val = Value::Object(req_obj.clone());
+        let r = match client.post_job_synced(
+            &MultipartJobRequest {
+                command: "try",
+                request_id: &attempt_id,
+                request_json: &req_val,
+                tar_bytes: captured.tar_bytes(),
+                prefer_wait_secs: Some(25),
+                accept_sse: false,
+            },
+            supports_blob_sync.then_some(captured.sources()),
+            false,
+            true,
+            |_| {},
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        };
+        if let Some(details) = extract_post_maintenance(&r) {
+            if let Err(err) = maint.wait_or_abort(&details, "try", false, None) {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
+            }
+            continue;
         }
+        break (attempt_id, r);
     };
     let doc = if matches!(reply.status(), 200 | 202)
         && reply

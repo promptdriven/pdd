@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -578,14 +578,49 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         }))
         .unwrap(),
     );
+    // Nested Short JSON scenario omitting story_path must ALSO trigger pdd-no-story.
+    write_file(
+        &dir,
+        "runtime/user_stories/nested_short.md",
+        "# Nested Short\n\n## Acceptance criteria\n\n1. Short works.\n",
+    );
+    write_file(
+        &dir,
+        "runtime/tests/nested_short.json",
+        &serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/invoice.prompt.md",
+            "steps": [{
+                "id": "s1",
+                "op": "calc",
+                "input": {},
+                "checks": [["AC1", "result", "/ok", "=", true]]
+            }]
+        }))
+        .unwrap(),
+    );
 
     let (code_bad, out_bad, err_bad) = run_pdd(&dir, &["lint", "--json"], &[]);
     assert_eq!(code_bad, 1, "expected exit 1: out={out_bad} err={err_bad}");
+    let bad_doc: Value = serde_json::from_str(out_bad.trim()).unwrap();
+    let problems = bad_doc.get("problems").and_then(Value::as_array).unwrap();
     assert!(out_bad.contains("interface-stale"), "{out_bad}");
     assert!(out_bad.contains("integer_relation"), "{out_bad}");
-    assert!(out_bad.contains("pdd-no-story"), "{out_bad}");
+    assert!(
+        problems.iter().any(|p| {
+            p.as_str().is_some_and(|s| {
+                s.contains("runtime/tests/nested.json") && s.contains("pdd-no-story")
+            })
+        }),
+        "missing compiled pdd-no-story: {problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.as_str().is_some_and(|s| s
+            .contains("runtime/tests/nested_short.json")
+            && s.contains("pdd-no-story"))),
+        "missing Short JSON pdd-no-story: {problems:?}"
+    );
 
-    // Fix all 3 -> offline pdd lint passes cleanly!
+    // Fix all 4 -> offline pdd lint passes cleanly!
     write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&real_sha));
     write_file(
         &dir,
@@ -629,6 +664,21 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
                 "operation": "calc",
                 "input": {},
                 "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }]
+            }]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &dir,
+        "runtime/tests/nested_short.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "runtime/user_stories/nested_short.md",
+            "entry_path": "prompts/invoice.prompt.md",
+            "steps": [{
+                "id": "s1",
+                "op": "calc",
+                "input": {},
+                "checks": [["AC1", "result", "/ok", "=", true]]
             }]
         }))
         .unwrap(),
@@ -793,7 +843,8 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         assert!(err.contains("--remote"), "{err}");
     }
 
-    // 4) Live loopback HTTP 503 maintenance mode -> --fail-fast & --maintenance-timeout 0 stop immediately (<2s) with exit 5
+    // 4) Live loopback REAL interpreter HTTP 200 maintenance payload -> --fail-fast, --maintenance-timeout,
+    //    --json stdout, direct prompt flags, backoff, non-JSON 503, and mid-run POST 503 maintenance
     let repo_tmp = tempdir().unwrap();
     let repo = fs::canonicalize(repo_tmp.path()).unwrap();
     let state_tmp = tempdir().unwrap();
@@ -803,6 +854,11 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         &repo,
         "prompts/calc.prompt.md",
         "# Calc\n\nAdds two numbers.\n\n## Dependencies\nNone.\n",
+    );
+    write_file(
+        &repo,
+        "prompts/cli_app.prompt.md",
+        "# CliApp\n\nCommand-line CLI program reading argv and printing stdout.\n\n## Dependencies\nNone.\n",
     );
     write_file(
         &repo,
@@ -823,7 +879,10 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
     );
     commit_all(&repo, "init");
 
-    let (origin, stop, handle) = spawn_http_server(|req, stream| {
+    // 4a) Exact real interpreter wire format: HTTP 200 {"maintenance": {"until": "<future ISO>", "reason": "...", "retry_after": 30}}
+    let cap_hits = Arc::new(AtomicUsize::new(0));
+    let cap_hits_srv = Arc::clone(&cap_hits);
+    let (origin, stop, handle) = spawn_http_server(move |req, stream| {
         if req.starts_with("GET /v1/version") {
             send_http(
                 stream,
@@ -831,13 +890,20 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
                 "application/json",
                 r#"{"version":"2.0.1","engine_sha":"aaaaaaaaaaaa"}"#,
             );
-        } else {
-            // Return maintenance mode on /v1/capacity or /v1/check or /v1/lint
+        } else if req.starts_with("GET /v1/capacity") {
+            cap_hits_srv.fetch_add(1, Ordering::SeqCst);
             send_http(
                 stream,
-                "503 Service Unavailable",
+                "200 OK",
                 "application/json",
-                r#"{"status":"maintenance","maintenance":true,"message":"Deploying runtime update","retry_after_seconds":30}"#,
+                r#"{"maintenance":{"until":"2099-01-01T00:00:00Z","reason":"Deploying runtime update","retry_after":30},"features":["lazy-interfaces"]}"#,
+            );
+        } else {
+            send_http(
+                stream,
+                "500 Internal Server Error",
+                "application/json",
+                r#"{"error":{"code":"unexpected","message":"should not have dispatched during maintenance"}}"#,
             );
         }
     });
@@ -879,21 +945,269 @@ fn item5_3829_maintenance_timeout_and_fail_fast_cli_and_live_loopback() {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_secs(3),
-            "{argv:?} took too long ({elapsed:?}); should stop immediately on maintenance"
+            "{argv:?} took too long ({elapsed:?}); should stop immediately on real 200 maintenance"
         );
         assert_eq!(
             code, 5,
             "expected exit 5 on maintenance for {argv:?}: out={out} err={err}"
         );
-        let combined = format!("{out}\n{err}");
-        assert!(
-            combined.contains("maintenance")
-                || combined.contains("--fail-fast")
-                || combined.contains("--maintenance-timeout"),
-            "expected maintenance diagnostic for {argv:?}: {combined}"
+        let doc: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| {
+            panic!("expected valid JSON on stdout for {argv:?}: {e}; out={out:?} err={err:?}")
+        });
+        assert_eq!(
+            doc.get("exit_code").and_then(Value::as_i64),
+            Some(5),
+            "{doc}"
+        );
+        assert_eq!(
+            doc.get("code").and_then(Value::as_str),
+            Some("maintenance-timeout"),
+            "{doc}"
+        );
+        let maint = doc
+            .get("maintenance")
+            .and_then(Value::as_object)
+            .expect("maintenance object");
+        assert_eq!(
+            maint.get("until").and_then(Value::as_str),
+            Some("2099-01-01T00:00:00Z"),
+            "{doc}"
+        );
+        assert_eq!(
+            maint.get("reason").and_then(Value::as_str),
+            Some("Deploying runtime update"),
+            "{doc}"
+        );
+        assert_eq!(
+            maint.get("retry_after").and_then(Value::as_u64),
+            Some(30),
+            "{doc}"
         );
     }
 
+    // 4b) Backoff proof: --maintenance-timeout 1 with retry_after: 30 must NOT hammer /v1/capacity every 500ms
+    cap_hits.store(0, Ordering::SeqCst);
+    let t_backoff = Instant::now();
+    let (code_bo, out_bo, err_bo) = run_pdd(
+        &repo,
+        &["test", "calc", "--maintenance-timeout", "1", "--json"],
+        &base_env,
+    );
+    let elapsed_bo = t_backoff.elapsed();
+    let hits_bo = cap_hits.load(Ordering::SeqCst);
+    assert_eq!(code_bo, 5, "out={out_bo} err={err_bo}");
+    assert!(
+        elapsed_bo >= Duration::from_millis(800) && elapsed_bo < Duration::from_secs(4),
+        "expected ~1s wait, got {elapsed_bo:?}"
+    );
+    assert!(
+        hits_bo <= 2,
+        "expected <=2 /v1/capacity requests during 1s wait with retry_after=30, got {hits_bo}"
+    );
+    let bo_doc: Value = serde_json::from_str(out_bo.trim()).expect("valid json");
+    assert_eq!(
+        bo_doc.get("code").and_then(Value::as_str),
+        Some("maintenance-timeout")
+    );
+
+    // 4c) Direct standalone prompt execution respects --fail-fast, --maintenance-timeout, and PDD_FAIL_FAST
+    for argv in [
+        &["prompts/calc.prompt.md", "--fail-fast"][..],
+        &["prompts/calc.prompt.md", "--maintenance-timeout", "0"][..],
+        &["prompts/cli_app.prompt.md", "--fail-fast"][..],
+        &["prompts/cli_app.prompt.md", "--cli", "--fail-fast"][..],
+    ] {
+        let t0 = Instant::now();
+        let (code, out, err) = run_pdd(&repo, argv, &base_env);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "direct prompt {argv:?} hung instead of failing fast"
+        );
+        assert_eq!(
+            code, 5,
+            "expected exit 5 on direct prompt {argv:?}: out={out} err={err}"
+        );
+        assert!(
+            err.contains("maintenance")
+                || err.contains("--fail-fast")
+                || err.contains("--maintenance-timeout"),
+            "missing maintenance diagnostic for {argv:?}: {err}"
+        );
+    }
+    let env_fail_fast = [
+        ("HOME", home_str.as_str()),
+        ("PATH", path_str.as_str()),
+        ("GH_TOKEN", "test-token-123"),
+        ("PDD_RUNTIME_URL", origin.as_str()),
+        ("PDD_STATE_DIR", state_str.as_str()),
+        ("PDD_FAIL_FAST", "1"),
+    ];
+    let (code_env, _, err_env) = run_pdd(&repo, &["prompts/calc.prompt.md"], &env_fail_fast);
+    assert_eq!(
+        code_env, 5,
+        "PDD_FAIL_FAST ignored on direct prompt: {err_env}"
+    );
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+
+    // 4d) Non-JSON HTTP 503 maintenance on GET /v1/capacity
+    let (origin_503, stop_503, handle_503) = spawn_http_server(|req, stream| {
+        if req.starts_with("GET /v1/version") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"version":"2.0.1"}"#,
+            );
+        } else {
+            send_http(
+                stream,
+                "503 Service Unavailable",
+                "text/plain",
+                "Upstream proxy maintenance",
+            );
+        }
+    });
+    let env_503 = [
+        ("HOME", home_str.as_str()),
+        ("PATH", path_str.as_str()),
+        ("GH_TOKEN", "test-token-123"),
+        ("PDD_RUNTIME_URL", origin_503.as_str()),
+        ("PDD_STATE_DIR", state_str.as_str()),
+    ];
+    let (code_503, out_503, err_503) =
+        run_pdd(&repo, &["test", "calc", "--fail-fast", "--json"], &env_503);
+    assert_eq!(
+        code_503, 5,
+        "non-JSON 503 missed: out={out_503} err={err_503}"
+    );
+    let doc_503: Value = serde_json::from_str(out_503.trim()).expect("valid json on non-JSON 503");
+    assert_eq!(
+        doc_503.get("code").and_then(Value::as_str),
+        Some("maintenance-timeout")
+    );
+    assert!(doc_503.get("maintenance").is_some(), "{doc_503}");
+    stop_503.store(true, Ordering::Relaxed);
+    let _ = handle_503.join();
+
+    // 4e) Mid-run POST /v1/lint 503 maintenance reply (GET /v1/capacity healthy, POST returns 503 maintenance)
+    let (origin_mid, stop_mid, handle_mid) = spawn_http_server(|req, stream| {
+        if req.starts_with("GET /v1/version") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"version":"2.0.1"}"#,
+            );
+        } else if req.starts_with("GET /v1/capacity") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"maintenance":null,"features":["lazy-interfaces"]}"#,
+            );
+        } else {
+            send_http(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"state":"refused","dispatch":"not_started","job_created":false,"error":{"code":"maintenance","message":"Mid-run maintenance","details":{"until":"2099-01-01T00:00:00Z","reason":"Mid-run deploy","retry_after":25}}}"#,
+            );
+        }
+    });
+    let env_mid = [
+        ("HOME", home_str.as_str()),
+        ("PATH", path_str.as_str()),
+        ("GH_TOKEN", "test-token-123"),
+        ("PDD_RUNTIME_URL", origin_mid.as_str()),
+        ("PDD_STATE_DIR", state_str.as_str()),
+    ];
+    let (code_mid, out_mid, err_mid) =
+        run_pdd(&repo, &["test", "calc", "--fail-fast", "--json"], &env_mid);
+    assert_eq!(
+        code_mid, 5,
+        "mid-run POST 503 maintenance missed: out={out_mid} err={err_mid}"
+    );
+    let doc_mid: Value = serde_json::from_str(out_mid.trim()).expect("valid json on mid-run 503");
+    assert_eq!(
+        doc_mid.get("code").and_then(Value::as_str),
+        Some("maintenance-timeout"),
+        "{doc_mid}"
+    );
+    assert_eq!(
+        doc_mid
+            .get("maintenance")
+            .and_then(|m| m.get("reason"))
+            .and_then(Value::as_str),
+        Some("Mid-run deploy"),
+        "{doc_mid}"
+    );
+    stop_mid.store(true, Ordering::Relaxed);
+    let _ = handle_mid.join();
+
+    // 4f) Mid-run POST /v1/check 503 maintenance reply (capacity healthy, lint passes, check returns 503 maintenance)
+    let (origin_chk, stop_chk, handle_chk) = spawn_http_server(|req, stream| {
+        if req.starts_with("GET /v1/version") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"version":"2.0.1"}"#,
+            );
+        } else if req.starts_with("GET /v1/capacity") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"maintenance":null,"features":["lazy-interfaces"]}"#,
+            );
+        } else if req.starts_with("POST /v1/lint") {
+            send_http(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"state":"passed","result":{"problems_complete":true,"problems":[],"refusals":[],"report":{"lint":{"complete":true},"problems":[]}}}"#,
+            );
+        } else {
+            send_http(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"state":"refused","dispatch":"not_started","job_created":false,"error":{"code":"maintenance","message":"Mid-check maintenance","details":{"until":"2099-01-01T00:00:00Z","reason":"Mid-check deploy","retry_after":20}}}"#,
+            );
+        }
+    });
+    let env_chk = [
+        ("HOME", home_str.as_str()),
+        ("PATH", path_str.as_str()),
+        ("GH_TOKEN", "test-token-123"),
+        ("PDD_RUNTIME_URL", origin_chk.as_str()),
+        ("PDD_STATE_DIR", state_str.as_str()),
+    ];
+    let (code_chk, out_chk, err_chk) = run_pdd(
+        &repo,
+        &["test", "calc", "--fresh", "--fail-fast", "--json"],
+        &env_chk,
+    );
+    assert_eq!(
+        code_chk, 5,
+        "mid-run POST /v1/check 503 maintenance missed: out={out_chk} err={err_chk}"
+    );
+    let doc_chk: Value = serde_json::from_str(out_chk.trim()).expect("valid json on mid-check 503");
+    assert_eq!(
+        doc_chk.get("code").and_then(Value::as_str),
+        Some("maintenance-timeout"),
+        "{doc_chk}"
+    );
+    assert_eq!(
+        doc_chk
+            .get("maintenance")
+            .and_then(|m| m.get("reason"))
+            .and_then(Value::as_str),
+        Some("Mid-check deploy"),
+        "{doc_chk}"
+    );
+    stop_chk.store(true, Ordering::Relaxed);
+    let _ = handle_chk.join();
 }

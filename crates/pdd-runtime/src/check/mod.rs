@@ -5,6 +5,7 @@
 pub mod binding_plan;
 pub mod concurrency;
 pub mod ergonomics;
+pub mod maintenance;
 pub(crate) mod modes;
 pub mod outcome;
 pub(crate) mod parse;
@@ -14,6 +15,11 @@ pub mod selection;
 pub mod uncited;
 
 pub use concurrency::{run_request_mode, AdaptiveConcurrency};
+pub use maintenance::{
+    check_capacity_with_maintenance, compute_maintenance_poll_delay,
+    format_maintenance_timeout_message, resolve_maintenance_policy, CapacityCheckError,
+    MaintenancePolicyState,
+};
 
 use crate::check::binding_plan::{
     binding_plan_lines, build_binding_coverage, build_binding_plan, build_explain_bindings_plans,
@@ -31,9 +37,10 @@ use crate::check::modes::{
     verify_batch_owner,
 };
 use crate::check::outcome::{
-    client_advice_for_test, emit_unreachable_runtime_outcome, format_sse_stage_progress,
-    is_clause_table_invalid_request, lint_fail_closed, maybe_promote_targeted_slice,
-    post_error_batch_row, render_remote_lint_outcome_with_cap, selected_compatibility_for_test,
+    client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
+    format_sse_stage_progress, is_clause_table_invalid_request, lint_fail_closed,
+    maybe_promote_targeted_slice, post_error_batch_row, render_remote_lint_outcome_with_cap,
+    selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
 use crate::check::reconcile::reconcile_check_batch;
@@ -59,8 +66,9 @@ use crate::client::state::{
     BatchRecord, BatchRow, CachedLintReceipt, CachedPassEntry,
 };
 use crate::client::{
-    append_source_provenance, capacity_has_feature, engine_mismatch_warning, CapacityInfo,
-    MultipartJobRequest, RuntimeClient, WaitRunOptions,
+    append_source_provenance, capacity_has_feature, engine_mismatch_warning,
+    extract_post_maintenance, CapacityInfo, MaintenanceDetails, MultipartJobRequest, RuntimeClient,
+    WaitRunOptions,
 };
 use crate::live_local::bridge::{LiveLocalBridgeConfig, LocalCommandBridge};
 use crate::live_local::{
@@ -113,128 +121,6 @@ pub struct CheckOptions {
     pub no_restart_replacement: bool,
     pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
-}
-
-/// Resolve effective maintenance policy from CLI flags and environment variables
-/// (`--fail-fast` / `PDD_FAIL_FAST`, `--maintenance-timeout` / `PDD_MAINTENANCE_TIMEOUT`)
-/// matching `@promptdriven/runtime-client@2.0.1`.
-pub fn resolve_maintenance_policy(
-    cli_fail_fast: bool,
-    cli_timeout_secs: Option<u64>,
-    env: &BTreeMap<String, String>,
-) -> Result<(bool, Option<u64>), (i32, String)> {
-    let env_fail_fast = !cli_fail_fast
-        && env
-            .get("PDD_FAIL_FAST")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
-    let fail_fast = cli_fail_fast || env_fail_fast;
-    let timeout_secs = if let Some(sec) = cli_timeout_secs {
-        Some(sec)
-    } else if let Some(raw) = env
-        .get("PDD_MAINTENANCE_TIMEOUT")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        match raw.parse::<f64>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => Some(v.round() as u64),
-            _ => {
-                return Err((
-                    2,
-                    "PDD_MAINTENANCE_TIMEOUT must be a non-negative number of seconds.".to_string(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    if fail_fast {
-        return Ok((true, Some(0)));
-    }
-    Ok((false, timeout_secs))
-}
-
-pub fn check_capacity_with_maintenance(
-    client: &RuntimeClient,
-    fail_fast: bool,
-    maintenance_timeout_secs: Option<u64>,
-    poll_ms: u64,
-    kind: &str,
-) -> Result<(Option<CapacityInfo>, bool), (i32, String)> {
-    let deadline = maintenance_timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
-    let mut noticed = false;
-    loop {
-        match client.check_capacity() {
-            Ok(Some(cap)) if cap.maintenance || !cap.ok => {
-                let reason = cap
-                    .maintenance_reason
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("maintenance");
-                let until = cap
-                    .maintenance_until
-                    .as_deref()
-                    .map(|u| format!(" until {u}"))
-                    .unwrap_or_default();
-                if fail_fast {
-                    if !noticed {
-                        write_stderr_safe(&format!(
-                            "The interpreter is in maintenance{until} ({reason}). Failing fast (--fail-fast).\n"
-                        ));
-                    }
-                    let tail = if kind == "try" {
-                        "No new Try was sent."
-                    } else {
-                        "No checks ran. Run the same pdd command again later."
-                    };
-                    return Err((
-                        5,
-                        format!(
-                            "Stopped immediately (--fail-fast) because the interpreter is in maintenance. {tail}"
-                        ),
-                    ));
-                }
-                if let (Some(sec), Some(end)) = (maintenance_timeout_secs, deadline) {
-                    if !noticed {
-                        noticed = true;
-                        write_stderr_safe(&format!(
-                            "The interpreter is in maintenance{until} ({reason}). pdd waits up to {sec} s (--maintenance-timeout), then stops if maintenance continues.\n"
-                        ));
-                    }
-                    let now = Instant::now();
-                    if now >= end {
-                        let tail = if kind == "try" {
-                            "No new Try was sent."
-                        } else {
-                            "No checks ran. Run the same pdd command again later."
-                        };
-                        return Err((
-                            5,
-                            format!(
-                                "Stopped waiting at --maintenance-timeout {sec} s because the interpreter is in maintenance. {tail}"
-                            ),
-                        ));
-                    }
-                    let rem = end.saturating_duration_since(now);
-                    std::thread::sleep(rem.min(Duration::from_millis(poll_ms.clamp(10, 5000))));
-                    continue;
-                }
-                let reason_full = cap
-                    .maintenance_reason
-                    .as_deref()
-                    .unwrap_or("The PDD interpreter is temporarily under maintenance.");
-                let until_full = cap
-                    .maintenance_until
-                    .as_deref()
-                    .map(|u| format!(" Expected back: {u}."))
-                    .unwrap_or_default();
-                return Err((5, format!("{reason_full}{until_full}")));
-            }
-            Ok(Some(cap)) => return Ok((Some(cap), true)),
-            Ok(None) => return Ok((None, false)),
-            Err(e) => return Err((e.exit_code(), e.message().to_string())),
-        }
-    }
 }
 
 /// Extended options for `0.1.54` `pdd test` ergonomics & owner-local execution (`#3720`, `#3687`).
@@ -916,38 +802,53 @@ pub fn run_check_ext(
         }
     };
 
-    let (maint_fail_fast, maint_timeout_secs) =
-        match resolve_maintenance_policy(opts.fail_fast, opts.maintenance_timeout_secs, env) {
-            Ok(v) => v,
-            Err((code, msg)) => {
-                write_stderr_safe(&format!("{msg}\n"));
-                return code;
-            }
-        };
+    let mut maint_state = match MaintenancePolicyState::from_env(
+        opts.fail_fast,
+        opts.maintenance_timeout_secs,
+        opts.poll_ms,
+        env,
+    ) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
 
     // Capacity / maintenance & feature negotiation check.
     let (capacity_info, capacity_definitive): (Option<CapacityInfo>, bool) =
         match check_capacity_with_maintenance(
             &client,
-            maint_fail_fast,
-            maint_timeout_secs,
-            opts.poll_ms.unwrap_or(500),
+            &mut maint_state,
             if opts.lint_only { "lint" } else { "check" },
+            None,
         ) {
             Ok(pair) => pair,
-            Err((code, msg)) => {
-                if opts.json && code == 5 && msg.contains("Could not reach") {
+            Err(err) => {
+                if err.maintenance.is_some() || err.code == "maintenance-timeout" {
+                    return emit_maintenance_runtime_outcome(
+                        &selected_tests,
+                        opts.max_calls,
+                        opts.lint_only,
+                        opts.json,
+                        &err.code,
+                        &err.message,
+                        err.maintenance.as_ref(),
+                        captured.warnings(),
+                    );
+                }
+                if opts.json && err.exit_code == 5 && err.message.contains("Could not reach") {
                     return emit_unreachable_runtime_outcome(
                         &selected_tests,
                         opts.max_calls,
                         opts.json,
                         "transport-error",
-                        &msg,
+                        &err.message,
                         captured.warnings(),
                     );
                 }
-                write_stderr_safe(&format!("{msg}\n"));
-                return code;
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
             }
         };
 
@@ -1007,14 +908,8 @@ pub fn run_check_ext(
             );
             return 4;
         }
-        let req_id = Uuid::new_v4().to_string();
-        if let Some(ref mut sg) = slot {
-            sg.record_request_id(&req_id);
-        }
-
         // Exact closed-schema `/v1/lint` payload (NO `client_version`!).
         let mut req_obj = Map::new();
-        req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
         req_obj.insert(
             "source_sha256".to_string(),
             Value::String(captured.sha256().to_string()),
@@ -1060,38 +955,61 @@ pub fn run_check_ext(
         }
         req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
 
-        let req_body = Value::Object(req_obj);
         let timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS));
         let deadline = Instant::now() + timeout;
-        let reply = match client.post_job_synced(
-            &MultipartJobRequest {
-                command: "lint",
-                request_id: &req_id,
-                request_json: &req_body,
-                tar_bytes: captured.tar_bytes(),
-                prefer_wait_secs: supports_wait_prefer.then_some(25),
-                accept_sse: true,
-            },
-            supports_blob_sync.then_some(captured.sources()),
-            supports_source_upload,
-            !supports_blob_sync,
-            |_| {},
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                if e.code() == "transport-error" {
-                    return emit_unreachable_runtime_outcome(
+        let (req_id, reply) = loop {
+            let attempt_id = Uuid::new_v4().to_string();
+            if let Some(ref mut sg) = slot {
+                sg.record_request_id(&attempt_id);
+            }
+            req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
+            let req_body = Value::Object(req_obj.clone());
+            let r = match client.post_job_synced(
+                &MultipartJobRequest {
+                    command: "lint",
+                    request_id: &attempt_id,
+                    request_json: &req_body,
+                    tar_bytes: captured.tar_bytes(),
+                    prefer_wait_secs: supports_wait_prefer.then_some(25),
+                    accept_sse: true,
+                },
+                supports_blob_sync.then_some(captured.sources()),
+                supports_source_upload,
+                !supports_blob_sync,
+                |_| {},
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if e.code() == "transport-error" {
+                        return emit_unreachable_runtime_outcome(
+                            &selected_tests,
+                            opts.max_calls,
+                            opts.json,
+                            e.code(),
+                            e.message(),
+                            captured.warnings(),
+                        );
+                    }
+                    write_stderr_safe(&format!("{}\n", normalize_runtime_hints(e.message(), true)));
+                    return e.exit_code();
+                }
+            };
+            if let Some(maint) = extract_post_maintenance(&r) {
+                if let Err(err) = maint_state.wait_or_abort(&maint, "lint", false, Some(deadline)) {
+                    return emit_maintenance_runtime_outcome(
                         &selected_tests,
                         opts.max_calls,
+                        opts.lint_only,
                         opts.json,
-                        e.code(),
-                        e.message(),
+                        &err.code,
+                        &err.message,
+                        err.maintenance.as_ref(),
                         captured.warnings(),
                     );
                 }
-                write_stderr_safe(&format!("{}\n", normalize_runtime_hints(e.message(), true)));
-                return e.exit_code();
+                continue;
             }
+            break (attempt_id, r);
         };
         let job = match client.wait_for_run_reply(
             &req_id,
@@ -1234,6 +1152,9 @@ pub fn run_check_ext(
     }
 
     let job_docs: std::sync::Mutex<HashMap<String, Value>> = std::sync::Mutex::new(HashMap::new());
+    let shared_maint = std::sync::Mutex::new(maint_state);
+    let aborted_maint: std::sync::Mutex<Option<(String, String, MaintenanceDetails)>> =
+        std::sync::Mutex::new(None);
     let run_one_test = |idx: usize,
                         effective_cap: Option<u64>,
                         worker_client: &RuntimeClient|
@@ -1387,6 +1308,44 @@ pub fn run_check_ext(
             };
             if first_reply.status() == 429 || first_reply.status() == 503 {
                 contended = true;
+            }
+            if let Some(maint) = extract_post_maintenance(&first_reply) {
+                if let Some(ref b) = bridge {
+                    b.close(worker_client, None);
+                }
+                let plan = shared_maint
+                    .lock()
+                    .map(|mut m| m.plan_wait_or_abort(&maint, "check", true, Some(batch_deadline)));
+                match plan {
+                    Ok(Ok(sleep_dur)) => {
+                        if !sleep_dur.is_zero() {
+                            std::thread::sleep(sleep_dur);
+                        }
+                        continue;
+                    }
+                    Ok(Err(err)) => {
+                        write_stderr_safe(&format!("{}\n", err.message));
+                        if let Ok(mut guard) = aborted_maint.lock() {
+                            *guard = Some((
+                                err.code.clone(),
+                                err.message.clone(),
+                                err.maintenance.clone().unwrap_or(maint),
+                            ));
+                        }
+                        let mut row = empty_batch_row(test, "not_run", cap);
+                        row.reason_code = Some(err.code.clone());
+                        row.reason = Some(err.message.clone());
+                        row.note =
+                            Some(serde_json::json!({ "code": err.code, "message": err.message }));
+                        row.request_ids = all_req_ids.clone();
+                        row.calls = Some(Value::Number(0.into()));
+                        row.accounting_complete = Some(true);
+                        row.seconds = Some(started.elapsed().as_secs_f64());
+                        row.restarted_once = restarted_once.then_some(true);
+                        break row;
+                    }
+                    Err(_) => {}
+                }
             }
 
             let reply = if sent_clause_table && is_clause_table_invalid_request(&first_reply) {
@@ -1785,17 +1744,33 @@ pub fn run_check_ext(
         row_meta: &row_meta_map,
     };
     let mut base_json = render_json_with_meta(&rows, Some(&batch_id), &json_warnings, &check_meta);
-    if opts.affected {
+    let maint_abort_info = aborted_maint.into_inner().ok().flatten();
+    if opts.affected || maint_abort_info.is_some() {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(&base_json) {
             if let Some(obj) = parsed.as_object_mut() {
-                obj.entry("check_selection".to_string()).or_insert_with(|| {
-                    serde_json::json!({
-                        "mode": "affected",
-                        "selected": selected_tests.iter().map(|t| t.path()).collect::<Vec<_>>(),
-                    })
-                });
-                obj.entry("baseline_report".to_string())
-                    .or_insert(Value::Null);
+                if opts.affected {
+                    obj.entry("check_selection".to_string()).or_insert_with(|| {
+                        serde_json::json!({
+                            "mode": "affected",
+                            "selected": selected_tests.iter().map(|t| t.path()).collect::<Vec<_>>(),
+                        })
+                    });
+                    obj.entry("baseline_report".to_string())
+                        .or_insert(Value::Null);
+                }
+                if let Some((code, msg, details)) = maint_abort_info {
+                    obj.insert("code".to_string(), Value::String(code.clone()));
+                    obj.insert("message".to_string(), Value::String(msg.clone()));
+                    obj.insert(
+                        "reason".to_string(),
+                        serde_json::json!({ "code": code, "message": msg }),
+                    );
+                    obj.insert("maintenance".to_string(), details.to_json_value());
+                    obj.insert(
+                        "retry_after".to_string(),
+                        Value::Number(details.effective_retry_after_secs().into()),
+                    );
+                }
             }
             if let Ok(encoded) = serde_json::to_string(&parsed) {
                 base_json = encoded;
