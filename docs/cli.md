@@ -142,7 +142,7 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 | `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
 | `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
 | `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
-| `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR\|today\|yesterday] [--since ISO] [--until ISO] [--markdown\|--json] [--offline]` | Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration. |
+| `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
 Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.

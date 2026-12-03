@@ -75,6 +75,7 @@ fn out_of_scope_bucket_and_eligible_pr_rate_parity() {
         window: Some("48h"),
         since: None,
         until: None,
+        ..Default::default()
     })
     .expect("window");
 
@@ -88,6 +89,7 @@ fn out_of_scope_bucket_and_eligible_pr_rate_parity() {
             warning: None,
             autopilot_label: "pdd:autopilot".to_string(),
             prs: vec![],
+            issues: None,
             commit_messages: vec![],
             ledger_entries: vec![
                 json!({ "event": "tick", "at": "2026-11-28T10:00:00Z", "issue": 1, "prNumber": 10 }),
@@ -143,6 +145,7 @@ fn out_of_scope_bucket_and_eligible_pr_rate_parity() {
             warning: None,
             autopilot_label: "pdd:autopilot".to_string(),
             prs: vec![],
+            issues: None,
             commit_messages: vec![],
             ledger_entries: vec![
                 json!({ "event": "tick", "at": "2026-11-28T14:00:00Z", "issue": 1, "status": "out-of-scope" }),

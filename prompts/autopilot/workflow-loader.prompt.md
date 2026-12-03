@@ -44,14 +44,16 @@ for Autopilot with zero external npm dependencies.
   `verify_command`, `merge_strategy`, `trusted_users`, `protected_paths`,
   `hooks`, `metrics`, `resources`, and `providers`. Rejects unknown keys
   at top level, in `hooks` (`after_create`, `before_remove`), in optional
-  `metrics` (`timezone`, `day_start`, `window`), in optional `resources`
+  `metrics` (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`), in optional `resources`
   (`profile`, `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`,
   `max_cpu_load`, `quota_backoff_ms`), and in provider entries
   (`family`, `cmd`, `read_only_cmd`, `prompt_via`, `model`, `account_pool`).
   When `metrics` is omitted, defaults to `{ timezone: '', day_start: '', window: '' }`;
   when present, validates non-empty `timezone` via `Intl.DateTimeFormat`,
-  non-empty `day_start` as 24-hour `HH:MM`, and non-empty `window` as
-  `today`, `yesterday`, `<N>h` (`1..8760`), or `<N>d` (`1..365`).
+  non-empty `day_start` as 24-hour `HH:MM`, non-empty `window` as
+  `today`, `yesterday`, `<N>h` (`1..8760`), `<N>d` (`1..365`), or `<N>w` (`1..52`),
+  optional `days` as int `1..365`, optional `weeks` as int `1..52`,
+  optional `by` as `'day'` or `'week'`, and optional `scope` as `'autopilot'` or `'all'`.
   Defaults `mode` to `'observe'` only when omitted (never coerces invalid
   values), defaults `allow_same_family_in_observe` to `false`, defaults
   `require_label` to `false` (must be boolean when set), defaults

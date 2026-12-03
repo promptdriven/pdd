@@ -4,7 +4,7 @@ use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_autopilot::{run_autopilot_command, AutopilotCommandInput, AutopilotFlag};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_metrics::metrics::command::run_metrics;
+use pdd_metrics::metrics::universal::run_universal_metrics;
 use std::collections::BTreeMap;
 
 pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -28,7 +28,7 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
             }
         }
     }
-    let out = run_metrics(&args, opts.cwd, None, opts.env, None, false);
+    let out = run_universal_metrics(&args, opts.cwd, None, opts.env, None);
     if !out.stdout.is_empty() {
         let _ = write_stdout_epipe_safe(&out.stdout);
     }
