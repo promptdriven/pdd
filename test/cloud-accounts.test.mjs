@@ -1198,9 +1198,9 @@ test('3252 T7: Round 1 security, FastAPI contract, overlay cleanup, env isolatio
   const afterDirect = JSON.parse(readFileSync(managedClaudeSettingsPath(sb.env), 'utf8'));
   assert.equal(afterDirect.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com');
 
-  // 4. Production URL defaults to https://pdd-byok-api-c437voydwa-uc.a.run.app and ignores PDD_RUNTIME_URL!
-  assert.equal(DEFAULT_CLOUD_URL, 'https://pdd-byok-api-c437voydwa-uc.a.run.app');
-  assert.equal(resolveCloudAccountsEndpoint({ PDD_RUNTIME_URL: 'https://interpreter.example.com' }), 'https://pdd-byok-api-c437voydwa-uc.a.run.app');
+  // 4. Production URL defaults to https://accounts.promptdriven.ai and ignores PDD_RUNTIME_URL!
+  assert.equal(DEFAULT_CLOUD_URL, 'https://accounts.promptdriven.ai');
+  assert.equal(resolveCloudAccountsEndpoint({ PDD_RUNTIME_URL: 'https://interpreter.example.com' }), 'https://accounts.promptdriven.ai');
   assert.equal(resolveCloudAccountsEndpoint({ PDD_CLOUD_URL: 'https://cloud.example.com/' }), 'https://cloud.example.com');
   assert.equal(resolveCloudAccountsEndpoint({ PDD_ACCOUNTS_URL: 'https://accounts.example.com/', PDD_CLOUD_URL: 'https://cloud.example.com' }), 'https://accounts.example.com');
 
