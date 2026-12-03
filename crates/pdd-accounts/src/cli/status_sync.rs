@@ -292,32 +292,41 @@ fn copy_optional_status_cache_fields(
     {
         merged.insert("plan".to_string(), Value::String(fb.to_string()));
     }
-    if let Some(status) = billing.status().filter(|_| billing.known()) {
-        merged.insert(
-            "billing_status".to_string(),
-            Value::String(status.to_string()),
-        );
-    } else if let Some(fb) = fallback
-        .get("billing_status")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        merged.insert("billing_status".to_string(), Value::String(fb.to_string()));
-    }
-    if let Some(detail) = billing.detail() {
-        merged.insert(
-            "billing_issue_message".to_string(),
-            Value::String(detail.to_string()),
-        );
-    } else if let Some(fb) = fallback
-        .get("billing_issue_message")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        merged.insert(
-            "billing_issue_message".to_string(),
-            Value::String(fb.to_string()),
-        );
+    if billing.known() {
+        if let Some(status) = billing.status() {
+            merged.insert(
+                "billing_status".to_string(),
+                Value::String(status.to_string()),
+            );
+        } else {
+            merged.remove("billing_status");
+        }
+        if let Some(detail) = billing.detail().filter(|_| billing.has_issue()) {
+            merged.insert(
+                "billing_issue_message".to_string(),
+                Value::String(detail.to_string()),
+            );
+        } else {
+            merged.remove("billing_issue_message");
+        }
+    } else {
+        if let Some(fb) = fallback
+            .get("billing_status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            merged.insert("billing_status".to_string(), Value::String(fb.to_string()));
+        }
+        if let Some(fb) = fallback
+            .get("billing_issue_message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            merged.insert(
+                "billing_issue_message".to_string(),
+                Value::String(fb.to_string()),
+            );
+        }
     }
     if let Some(avail) = credits.available_count().filter(|_| credits.known()) {
         merged.insert("reset_credits_available".to_string(), Value::from(avail));

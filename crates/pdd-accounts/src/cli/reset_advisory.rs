@@ -526,7 +526,7 @@ pub fn extract_account_billing_status(account: &Value) -> AccountBillingStatus {
     let unpaid_re = UNPAID_RE
         .get_or_init(|| Regex::new(r"(?i)(?:unpaid|incomplete(?:_expired)?)").expect("re"));
     let canceled_re = CANCELED_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:cancel(?:ed|led)|expired|suspended|disabled)").expect("re")
+        Regex::new(r"(?i)(?:cancel(?:ed|led)|expired|suspended|disabled|deactivated)").expect("re")
     });
     let issue_re = ISSUE_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:issue|error|action[_ -]?required|invalid|blocked|problem)").expect("re")
@@ -554,13 +554,14 @@ pub fn extract_account_billing_status(account: &Value) -> AccountBillingStatus {
         (None, false)
     };
 
-    let known = status.is_some() || has_issue || detail.is_some();
+    let effective_detail = if has_issue { detail } else { None };
+    let known = status.is_some() || has_issue;
     AccountBillingStatus {
         known,
         plan,
         status,
         has_issue,
-        detail,
+        detail: effective_detail,
     }
 }
 

@@ -855,3 +855,196 @@ fn status_sanitizes_ansi_and_control_chars_in_billing_and_reset_fields() {
         Value::String("rc BAD".to_string())
     );
 }
+
+#[test]
+fn billing_recovery_and_credit_spend_clear_stale_cached_status_fields() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_state = tmp.path().join("state");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&xdg_state).expect("state");
+
+    let now = base_ms();
+    let initial = vec![json!({
+        "account_id": "acc_rec",
+        "label": "cx-rec",
+        "provider": "codex",
+        "plan": "plus",
+        "is_owner": true,
+        "owner_login": "serhan",
+        "state": "cooling",
+        "weekly_used_percent": 100,
+        "billing": { "payment_status": "payment_failed", "detail": "Card expired" },
+        "reset_credits": {
+            "available_count": 1,
+            "credits": [{ "id": "rc_exp", "status": "available", "expires_at": iso_after(30 * 60_000) }],
+        },
+    })];
+    let server = MockCloudServer::start(initial);
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "XDG_STATE_HOME".to_string(),
+        xdg_state.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        tmp.path().join("config").to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_ACCOUNTS_URL".to_string(), server.url.clone());
+    env.insert("PDD_TOKEN".to_string(), "pdd_test_cache_clear".to_string());
+
+    let mut active_map = Map::new();
+    active_map.insert(
+        "codex".to_string(),
+        json!({
+            "account_id": "acc_rec",
+            "label": "cx-rec",
+            "provider": "codex",
+            "state": "cooling",
+            "expires_at": iso_after(5 * 24 * 3_600_000),
+        }),
+    );
+    write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: true,
+            providers: vec!["codex".to_string()],
+            active: active_map,
+            cooling: Map::new(),
+            reauth: None,
+            managed_claude_token_hashes: None,
+        },
+        &env,
+        Some(now),
+    )
+    .expect("write state");
+
+    // 1. Seed cache with payment_failed + Card expired + 30m expiring credit
+    let (seed_code, seed_out) = run_status_command_with_options(&StatusCommandOptions {
+        json_mode: true,
+        cwd: tmp.path(),
+        env: &env,
+        now_ms: Some(now),
+        tmp_root: Some(tmp.path()),
+        uid: Some(703),
+        expected_uid: None,
+        is_pid_alive: None,
+    });
+    assert_eq!(seed_code, 0);
+    let seeded: Value = serde_json::from_str(&seed_out).expect("json");
+    assert_eq!(
+        seeded["active"]["codex"]["billing_status"],
+        "payment_failed"
+    );
+    assert_eq!(
+        seeded["active"]["codex"]["billing_issue_message"],
+        "Card expired"
+    );
+    assert_eq!(seeded["active"]["codex"]["reset_credits_available"], 1);
+    assert_eq!(
+        seeded["active"]["codex"]["next_reset_credit_expires_at"],
+        iso_after(30 * 60_000)
+    );
+
+    // 2. Billing recovers to active AND credit is spent (0 left) -> stale detail & expiry MUST clear
+    server.state.lock().expect("lock").accounts = vec![json!({
+        "account_id": "acc_rec",
+        "label": "cx-rec",
+        "provider": "codex",
+        "plan": "plus",
+        "is_owner": true,
+        "owner_login": "serhan",
+        "state": "ready",
+        "weekly_used_percent": 0,
+        "billing_status": "active",
+        "reset_credits": { "available_count": 0, "credits": [] },
+    })];
+    let (rec_code, rec_out) = run_status_command_with_options(&StatusCommandOptions {
+        json_mode: true,
+        cwd: tmp.path(),
+        env: &env,
+        now_ms: Some(now),
+        tmp_root: Some(tmp.path()),
+        uid: Some(703),
+        expected_uid: None,
+        is_pid_alive: None,
+    });
+    assert_eq!(rec_code, 0);
+    let recovered: Value = serde_json::from_str(&rec_out).expect("json");
+    assert_eq!(recovered["active"]["codex"]["billing_status"], "active");
+    assert!(recovered["active"]["codex"]
+        .get("billing_issue_message")
+        .is_none());
+    assert_eq!(recovered["active"]["codex"]["reset_credits_available"], 0);
+    assert!(recovered["active"]["codex"]
+        .get("next_reset_credit_expires_at")
+        .is_none());
+
+    // Offline status must not show stale Card expired or stale Expiry Alerts
+    let mut offline_env = env.clone();
+    offline_env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    let (off_code, off_out) = run_status_command_with_options(&StatusCommandOptions {
+        json_mode: false,
+        cwd: tmp.path(),
+        env: &offline_env,
+        now_ms: Some(now),
+        tmp_root: Some(tmp.path()),
+        uid: Some(703),
+        expected_uid: None,
+        is_pid_alive: None,
+    });
+    assert_eq!(off_code, 0);
+    assert!(!off_out.contains("Card expired"), "{off_out}");
+    assert!(!off_out.contains("Expiry Alerts"), "{off_out}");
+
+    // 3. Re-seed expiring credit, then transition to 1 no-expiry credit -> stale expiry MUST clear
+    server.state.lock().expect("lock").accounts[0]["reset_credits"] = json!({
+        "available_count": 1,
+        "credits": [{ "id": "rc_exp2", "status": "available", "expires_at": iso_after(20 * 60_000) }],
+    });
+    let (c3, _) = run_status_command_with_options(&StatusCommandOptions {
+        json_mode: true,
+        cwd: tmp.path(),
+        env: &env,
+        now_ms: Some(now),
+        tmp_root: Some(tmp.path()),
+        uid: Some(703),
+        expected_uid: None,
+        is_pid_alive: None,
+    });
+    assert_eq!(c3, 0);
+    server.state.lock().expect("lock").accounts[0]["reset_credits"] = json!({
+        "available_count": 1,
+        "credits": [{ "id": "rc_noexp", "status": "available", "expires_at": null }],
+    });
+    let (no_exp_code, no_exp_out) = run_status_command_with_options(&StatusCommandOptions {
+        json_mode: true,
+        cwd: tmp.path(),
+        env: &env,
+        now_ms: Some(now),
+        tmp_root: Some(tmp.path()),
+        uid: Some(703),
+        expected_uid: None,
+        is_pid_alive: None,
+    });
+    assert_eq!(no_exp_code, 0);
+    let no_exp: Value = serde_json::from_str(&no_exp_out).expect("json");
+    assert_eq!(no_exp["active"]["codex"]["reset_credits_available"], 1);
+    assert!(no_exp["active"]["codex"]
+        .get("next_reset_credit_expires_at")
+        .is_none());
+
+    // 4. Healthy billing clears stray detail, and deactivated classifies as canceled
+    let healthy_with_detail = extract_account_billing_status(
+        &json!({ "billing_status": "active", "billing_issue_message": "old note" }),
+    );
+    assert_eq!(healthy_with_detail.status(), Some("active"));
+    assert!(!healthy_with_detail.has_issue());
+    assert_eq!(healthy_with_detail.detail(), None);
+    let deactivated = extract_account_billing_status(&json!({ "billing_status": "deactivated" }));
+    assert_eq!(deactivated.status(), Some("canceled"));
+    assert!(deactivated.has_issue());
+}
