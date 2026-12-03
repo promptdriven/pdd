@@ -13,7 +13,6 @@ pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
     RemovedCommand { words: &["contracts"], message: "pdd contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
     RemovedCommand { words: &["product", "contracts"], message: "pdd product contracts was removed. Link contracts/*.md under ## Dependencies and run pdd lint instead." },
     RemovedCommand { words: &["files"], message: "pdd files was removed. Run pdd status --files instead." },
-    RemovedCommand { words: &["update"], message: "pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd)." },
 ];
 
 pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding agent.";

@@ -2,7 +2,7 @@
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/new-command-names.md",
   "criteria": [
-    {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, and `pdd lint`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0."},
+    {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd upgrade`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0. `pdd update --help` shows help for `pdd upgrade`."},
     {"id": "AC2", "text": "`pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC3", "text": "`pdd lint --help` lists the `pdd lint` forms including `pdd lint --ai`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC4", "text": "`pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects."},
@@ -22,12 +22,23 @@
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd <PROMPT.md|STORY|.>"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd test"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd lint"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd upgrade"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd check"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd try"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd sim"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "pdd simulate"},
         {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "not_contains", "value": "Simulator"},
         {"criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "value": ""},
+        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
+      ]
+    },
+    {
+      "step_id": "update-shows-upgrade-help",
+      "entry_path": "prompts/cli/pdd-cli.prompt.md",
+      "operation": "runPdd",
+      "input": {"argv": ["update", "--help"]},
+      "checks": [
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd upgrade"},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     },

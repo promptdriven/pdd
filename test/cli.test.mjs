@@ -25,7 +25,7 @@ test('ALPHA1: only local plans are admitted without Host disposition or forwarde
     assert.equal(plan.hostArgv, undefined); assert.equal(plan.host, undefined); assert.deepEqual(input, argv);
   }
   // G1: people call the skills in their own chat; pdd starts no session and no named-workflow chat.
-  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['files'], ['files', '--json'], ['help', 'files'], ['update'], ['update', '--check'], ['help', 'update'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
+  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['files'], ['files', '--json'], ['help', 'files'], ['update', '--check'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
     ['sim', 'demo'], ['simulate', 'demo'],
     ['graph'], ['graph', '--open'], ['graph', '--help'], ['help', 'graph'], ['autopilot', 'graph'],
     ['contracts'], ['contracts', 'sync'], ['contracts', '--help'], ['help', 'contracts'], ['product', 'contracts'], ['help', 'product', 'contracts'],
@@ -36,6 +36,15 @@ test('ALPHA1: only local plans are admitted without Host disposition or forwarde
     ['completion'], ['--version', 'extra'], ['--skill'], ['--skill', '--json'], ['help', 'runtime'], ['--help', 'extra'], ['\0']]) {
     assert.throws(() => parseArgv(argv), CommandInputError, JSON.stringify(argv));
   }
+});
+
+test('update invokes the upgrade handler with the requested release channel', async () => {
+  const channels = [];
+  const cliUpgrade = { runCliUpgrade({ main }) { channels.push(main); return 0; } };
+  for (const options of [[], ['--main']]) {
+    assert.equal(await runPdd(['update', ...options], { cliUpgrade, stdout: capture(), stderr: capture() }), 0);
+  }
+  assert.deepEqual(channels, [false, true]);
 });
 
 // Wrong: source-only smoke passes while packed dependencies, bin mappings or bundled guidance fail in a clean consumer.

@@ -2,7 +2,7 @@
 
 Own `src/command-catalog.mjs`; export `PUBLIC_COMMAND_ROUTES`, `PUBLIC_COMMAND_IDS`, `PUBLIC_COMMAND_MANIFEST`, `REMOVED_COMMANDS`, `NAMES` ([Names](#names)), `PUBLIC_HELP_TEXT` ([Help text](#help-text)), and `BUNDLED_WORKFLOW_NAMES` (`feature`, `bug`, `small-change`, `product`).
 
-Each route has a stable `id`, exact `prefix`, `local` disposition, operand/option specs, and plain help forms. Expose no excluded command, private schema/type, service flag, or removed `pdd workflow` / `pdd approve` / `pdd dependencies` / `pdd graph` / `pdd contracts` / `pdd files` / `pdd update` route. Help, parser, and shell completion share this one authority.
+Each route has a stable `id`, exact `prefix`, `local` disposition, operand/option specs, and plain help forms. Expose no excluded command, private schema/type, service flag, or removed `pdd workflow` / `pdd approve` / `pdd dependencies` / `pdd graph` / `pdd contracts` / `pdd files` route. Help, parser, and shell completion share this one authority.
 
 ## Authoring
 
@@ -19,7 +19,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 | `try` | *(empty — direct execution)* | `runtime-try` | | `simulate`, `sim`, `try` (in `REMOVED_COMMANDS`: `Run pdd <PROMPT.md|STORY> instead.`) |
 
 - A quiet word (`-V`) parses like the prefix of its route, with nothing added. Completion never offers it.
-- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies, `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`, `files` → `Run pdd status --files instead.`, and `update` → `Run pdd status --changed instead (or pdd upgrade to update pdd).`) with exit 2 and zero side effects.
+- A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies, `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`, and `files` → `Run pdd status --files instead.`) with exit 2 and zero side effects.
 
 ## Core PDD workflow routes
 
@@ -35,7 +35,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 - `owner` (`owner`, local `file-owner`, [file owner lookup](file-owner.prompt.md)): required repeated text `path`, flag `--json`. Form `pdd owner <file...> [--json]` with plain-English description mentioning `// Prompt:` headers.
 - `jobs` (`jobs`, local `runtime-jobs`): no operands or options. Form `pdd jobs`.
 - `mcp` (`mcp`, local `mcp`): no operands or options. Form `pdd mcp`.
-- `upgrade` (`upgrade`, local `upgrade`): flag `--main`. Form `pdd upgrade [--main]`.
+- `upgrade` (`upgrade`, quiet alias `update`, local `upgrade`): flag `--main`. Form `pdd upgrade [--main]`.
 - `doctor` (`doctor`, local `doctor`): flag `--json`. Form `pdd doctor [--json]`. Read-only host health check for Node, competing `pdd` installs, login-shell `PATH` parity, agent skills, MCP configs, and `gh` sign-in.
 
 ## Cloud accounts routes

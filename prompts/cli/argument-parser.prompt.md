@@ -19,7 +19,7 @@ Check for removed commands first, before any other rule, also right after `help`
 | `check`, and `--lint` is one of the words after it | `pdd check --lint was removed. Use pdd lint.` |
 | `check`, any other words | `pdd check was removed. Use pdd test.` |
 
-2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`, or `update` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
+2. Standalone retired commands (`REMOVED_COMMANDS` in the catalog): every input whose command prefix is `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, or `files` (with any subcommand, operands, flags, invalid options, or after `help`) throws `CommandInputError` (exit 2) with one line and zero side effects:
 
 | Input | Line |
 |---|---|
@@ -31,7 +31,6 @@ Check for removed commands first, before any other rule, also right after `help`
 | `graph` or `autopilot graph`, any words | Actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies. |
 | `contracts` or `product contracts`, any words | Actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`. |
 | `files`, any words | `pdd files was removed. Run pdd status --files instead.` |
-| `update`, any words | `pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).` |
 
 ## Help topics
 
@@ -39,7 +38,7 @@ A help topic is a word after `help` that the catalog's `help` route lists as a t
 
 ## Quiet names
 
-A quiet word (`-V`) parses like the prefix of its route (`--version`): same operands, options, validation, help, and plan, with nothing added. No plan has a `notice`.
+A quiet alias (`-V` for `--version` or `update` for `upgrade`) parses like the prefix of its route: same operands, options, validation, help, and plan, with nothing added. No plan has a `notice`.
 
 ## Direct prompt and Story execution
 

@@ -83,17 +83,24 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     }
     assert!(removed_checked >= 100);
 
-    // 2. Quiet -V == --version and `test --lint` == `lint`
-    for tail in [&[][..], &["--help"][..], &["extra"][..]] {
-        let mut a = vec!["-V".to_string()];
-        a.extend(tail.iter().map(|s| (*s).to_string()));
-        let mut b = vec!["--version".to_string()];
-        b.extend(tail.iter().map(|s| (*s).to_string()));
-        assert_eq!(parse_argv(&a, |_| None), parse_argv(&b, |_| None));
+    // 2. Quiet aliases use the same route, options, help, and errors.
+    for (alias, name) in [("-V", "--version"), ("update", "upgrade")] {
+        for tail in [&[][..], &["--main"][..], &["--help"][..], &["extra"][..]] {
+            let argv = |word: &str| {
+                std::iter::once(word)
+                    .chain(tail.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                parse_argv(&argv(alias), |_| None),
+                parse_argv(&argv(name), |_| None)
+            );
+        }
     }
-    // #3802 removed `pdd test --lint` and `pdd files`/`update`/`contracts`/`graph`
+    // #3802 removed `pdd test --lint` and `pdd files`/`contracts`/`graph`
     assert!(parse_argv(&["test".to_string(), "--lint".to_string()], |_| None).is_err());
-    for removed in ["files", "update", "contracts", "graph"] {
+    for removed in ["files", "contracts", "graph"] {
         assert!(parse_argv(&[removed.to_string()], |_| None).is_err());
     }
 

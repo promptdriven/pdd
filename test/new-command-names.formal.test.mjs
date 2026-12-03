@@ -22,8 +22,8 @@ const parse = argv => { try { return { plan: parseArgv(argv) }; } catch (error) 
 const oracle = (command, tail) => ['try', 'simulate', 'sim'].includes(command)
   ? [command, '<PROMPT.md|STORY>']
   : tail.includes('--lint') ? ['check --lint', 'lint'] : ['check', 'test'];
-const QUIET = [{ quiet: ['-V'], main: ['--version'] }];
-const HEADS = { '--version': [[], ['extra']] };
+const QUIET = [{ quiet: ['-V'], main: ['--version'] }, { quiet: ['update'], main: ['upgrade'] }];
+const HEADS = { '--version': [[], ['extra']], upgrade: [[], ['--main']] };
 
 // The input range: every option of the check, lint, and direct try routes, each without a value, with a good value and with bad values.
 function optionSamples() {
@@ -74,7 +74,7 @@ test('removed: every check, try, simulate, or sim argv, also after help, is one 
   t.diagnostic(`bounds: ${SAMPLES.length} option samples; ${count} removed argv (check, try, simulate, sim + help prefixes)`);
 });
 
-test('quiet: -V parses like --version with no notice, and test --lint refuses cleanly', async t => {
+test('quiet aliases parse like their main commands with no notice, and test --lint refuses cleanly', async t => {
   let good = 0, bad = 0;
   for (const { quiet, main } of QUIET) for (const tail of tails(HEADS[words(main)], false)) {
     const short = parse([...quiet, ...tail]), current = parse([...main, ...tail]), argv = label([...quiet, ...tail]);

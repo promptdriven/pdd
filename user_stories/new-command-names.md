@@ -4,7 +4,7 @@ As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, and dir
 
 ## Acceptance criteria
 
-1. `pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, and `pdd lint`, never says "pdd check", "pdd try", "pdd sim", "pdd simulate", or "Simulator", prints nothing to stderr, and exits with code 0.
+1. `pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd upgrade`, never says "pdd check", "pdd try", "pdd sim", "pdd simulate", or "Simulator", prints nothing to stderr, and exits with code 0. `pdd update --help` shows help for `pdd upgrade`.
 2. `pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0.
 3. `pdd lint --help` lists the `pdd lint` forms including `pdd lint --ai`, prints nothing to stderr, and exits with code 0.
 4. `pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects.
@@ -17,6 +17,7 @@ As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, and dir
 
 ## Rules to check
 
+- `pdd update` accepts the same options and runs the same upgrade as `pdd upgrade`. Help shows `upgrade` as the main name.
 - Retired names (`check`, `check --lint`, `try`, `simulate`, `sim`, `workflow`) run nothing before refusing with exit 2 and one stderr line. Forbidden: help on stdout, a second line, a usage error about another option, "Unknown command", or any alias that still runs a removed name.
 - No user-facing line that pdd writes itself names `pdd check`, `pdd try`, `pdd sim`, `pdd simulate`, or "Simulator", except the removal lines.
 - Core command names (`test`, `lint`, `run`) live in one shared table (`NAMES`).

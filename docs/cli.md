@@ -14,7 +14,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd .` | Open a live preview of the whole project. |
 | `pdd test` | Check your Stories against your prompts. |
 | `pdd prove` | Check that the real code does what the prompts say. |
-| `pdd upgrade` | Update pdd and the skill. |
+| `pdd upgrade` | Update pdd and the skill. You can also type `pdd update`. |
 
 `pdd .` and `pdd test` run on the PDD interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
 

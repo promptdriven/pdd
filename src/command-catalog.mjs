@@ -371,7 +371,7 @@ const routes = [
     forms: [form('pdd jobs', 'List active and waiting interpreter jobs on this machine without contacting the interpreter.')] },
   { id: 'mcp', prefix: ['mcp'], local: 'mcp', operands: [], options: [],
     forms: [form('pdd mcp', 'Serve the current repository’s Try tools over stdio MCP.')] },
-  { id: 'upgrade', prefix: ['upgrade'], local: 'upgrade', operands: [], options: [{ name: '--main', kind: 'flag' }],
+  { id: 'upgrade', prefix: ['upgrade'], quiet: ['update'], local: 'upgrade', operands: [], options: [{ name: '--main', kind: 'flag' }],
     forms: [form('pdd upgrade [--main]', 'Upgrade a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills.')] },
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },
@@ -507,7 +507,6 @@ export const REMOVED_COMMANDS = Object.freeze([
   retired(['contracts'], 'Link contracts/*.md under ## Dependencies and run pdd lint instead.'),
   retired(['product', 'contracts'], 'Link contracts/*.md under ## Dependencies and run pdd lint instead.'),
   retired(['files'], 'Run pdd status --files instead.'),
-  retired(['update'], 'Run pdd status --changed instead (or pdd upgrade to update pdd).'),
 ]);
 export const PUBLIC_COMMAND_ROUTES = Object.freeze(routes.map(route => Object.freeze({ ...route,
   prefix: Object.freeze(route.prefix), ...(route.quiet ? { quiet: Object.freeze(route.quiet) } : {}),

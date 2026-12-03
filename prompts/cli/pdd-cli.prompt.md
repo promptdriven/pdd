@@ -10,7 +10,7 @@ For a `CommandInputError`, print its message once to stderr, leave stdout empty
 and return its exitCode (2). Every line written to stdout or stderr ends with
 one newline. Preserve other commands and their existing dispatch and effects.
 
-A [removed name](argument-parser.prompt.md#removed-names) (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`, `update`) is a `CommandInputError`, so pdd prints its one line and runs nothing: no help, PATH probe, skill check, sign-in, file read or interpreter call.
+A [removed name](argument-parser.prompt.md#removed-names) (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`) is a `CommandInputError`, so pdd prints its one line and runs nothing: no help, PATH probe, skill check, sign-in, file read or interpreter call.
 
 ## Detailed version dispatch
 
@@ -119,7 +119,7 @@ authentication or runtime-client import belongs to these routes.
 
 ## Help contract
 
-The required [catalog help text](command-catalog.prompt.md#help-text) owns the heading, usage line, quick-start lines, grouped summaries, `advancedGroup` (`pdd help all`), focused-help note, `focusedCommandHelp` everyday help templates, Learn PDD lines and prompting lines. Root help (`pdd`, `pdd --help`, `pdd -h`, `pdd -help`, `pdd help`, `pdd help --help`) prints the heading, one empty line, `usageLine`, one empty line, `Quick start:` followed by `quickStartLines`, one empty line, each `{title, lines}` group from `PUBLIC_HELP_TEXT.groups` separated by one empty line, one empty line, and the concise `focusedHelpLines` footer (without dumping local package paths or Autopilot merge-policy paragraphs). `pdd help all` and `pdd --help --all` also include `PUBLIC_HELP_TEXT.advancedGroup` (`vector export`, `mcp`, `jobs`, `completion`, `-VV`) and any `hiddenForms` under `Compatibility options (--all):`. `pdd WORDS --help` (and bare `pdd product`) returns the catalog's concise `focusedCommandHelp[WORDS]` template when present and `--all` is not requested; otherwise (`--all`, or commands without a concise override) it prints the heading, one empty line, and the complete matching `PUBLIC_COMMAND_MANIFEST` entries (or all forms of the direct Prompt Interpreter `try` route when `helpPrefix` is `['.']`), plus any `hiddenForms` declared on matching routes when `--all` is set (`all: true` / `showAll: true`), wrapped within 80 columns, with no root footer. A removed name (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`, `update`) gets no help, also with a help flag or after `help`. Print each scoped help entry cleanly.
+The required [catalog help text](command-catalog.prompt.md#help-text) owns the heading, usage line, quick-start lines, grouped summaries, `advancedGroup` (`pdd help all`), focused-help note, `focusedCommandHelp` everyday help templates, Learn PDD lines and prompting lines. Root help (`pdd`, `pdd --help`, `pdd -h`, `pdd -help`, `pdd help`, `pdd help --help`) prints the heading, one empty line, `usageLine`, one empty line, `Quick start:` followed by `quickStartLines`, one empty line, each `{title, lines}` group from `PUBLIC_HELP_TEXT.groups` separated by one empty line, one empty line, and the concise `focusedHelpLines` footer (without dumping local package paths or Autopilot merge-policy paragraphs). `pdd help all` and `pdd --help --all` also include `PUBLIC_HELP_TEXT.advancedGroup` (`vector export`, `mcp`, `jobs`, `completion`, `-VV`) and any `hiddenForms` under `Compatibility options (--all):`. `pdd WORDS --help` (and bare `pdd product`) returns the catalog's concise `focusedCommandHelp[WORDS]` template when present and `--all` is not requested; otherwise (`--all`, or commands without a concise override) it prints the heading, one empty line, and the complete matching `PUBLIC_COMMAND_MANIFEST` entries (or all forms of the direct Prompt Interpreter `try` route when `helpPrefix` is `['.']`), plus any `hiddenForms` declared on matching routes when `--all` is set (`all: true` / `showAll: true`), wrapped within 80 columns, with no root footer. A removed name (`check`, `try`, `simulate`, `sim`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product contracts`, `files`) gets no help, also with a help flag or after `help`. Print each scoped help entry cleanly.
 
 Render `pdd help prompting` from the catalog's heading, one empty line, prompting lines, one empty line and the two path lines. Substitute `PACKAGE_ROOT` with the absolute `packageRoot` of `runPdd`, defaulting to the parent folder of `src/`, never cwd or the person's repo. Read no file to print the paths. Help is exit 0, writes nothing to stderr and is local, with no runner, network or auth effects.
 
@@ -160,7 +160,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55c65c9decc79b32ffc1f0559800cd985c45c1f9544841efbaf173bf6a328e3c",
+  "prose_sha256": "7ef6b27fa458caa284a19d3a353169aeea48f56b7fbb06d9b98e931a6a5327be",
   "entries": [
     {
       "operation": "runPdd",

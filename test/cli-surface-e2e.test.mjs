@@ -1682,10 +1682,7 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['product', 'contracts'], match: /pdd product contracts was removed/ },
     { args: ['files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
     { args: ['files', '--json'], match: /pdd files was removed\. Run pdd status --files instead\./ },
-    { args: ['update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
-    { args: ['update', '--check'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     { args: ['help', 'files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
-    { args: ['help', 'update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     // Unknown commands & unknown/duplicate flags
     { args: ['not-a-real-command'], match: /Unknown command "not-a-real-command"/ },
     { args: ['--no-such-flag'], match: /Unsupported command or options/ },

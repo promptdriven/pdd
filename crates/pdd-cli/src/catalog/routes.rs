@@ -182,7 +182,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         id: "upgrade",
         prefix: &["upgrade"],
         local: "upgrade",
-        quiet: &[],
+        quiet: &["update"],
         removed: &[],
         implies: &[],
         passthrough: false,
