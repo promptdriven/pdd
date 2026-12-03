@@ -150,13 +150,20 @@ function copyOptionalStatusCacheFields(acc, fallback, nowMs) {
   const extra = {};
   if (billing.plan) extra.plan = billing.plan;
   else if (typeof fallback?.plan === 'string' && fallback.plan) extra.plan = fallback.plan;
-  if (billing.known && billing.status) extra.billing_status = billing.status;
-  else if (typeof fallback?.billing_status === 'string' && fallback.billing_status) extra.billing_status = fallback.billing_status;
-  if (billing.detail) extra.billing_issue_message = billing.detail;
-  else if (typeof fallback?.billing_issue_message === 'string' && fallback.billing_issue_message) extra.billing_issue_message = fallback.billing_issue_message;
+  if (billing.known) {
+    extra.billing_status = billing.status ?? null;
+    extra.billing_issue_message = billing.has_issue && billing.detail ? billing.detail : null;
+  } else {
+    if (typeof fallback?.billing_status === 'string' && fallback.billing_status) {
+      extra.billing_status = fallback.billing_status;
+    }
+    if (typeof fallback?.billing_issue_message === 'string' && fallback.billing_issue_message) {
+      extra.billing_issue_message = fallback.billing_issue_message;
+    }
+  }
   if (credits.known && Number.isInteger(credits.available_count)) {
     extra.reset_credits_available = credits.available_count;
-    if (credits.earliest_expires_at) extra.next_reset_credit_expires_at = credits.earliest_expires_at;
+    extra.next_reset_credit_expires_at = credits.earliest_expires_at ?? null;
   } else if (Number.isInteger(fallback?.reset_credits_available)) {
     extra.reset_credits_available = fallback.reset_credits_available;
     if (typeof fallback?.next_reset_credit_expires_at === 'string' && fallback.next_reset_credit_expires_at) {

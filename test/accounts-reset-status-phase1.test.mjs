@@ -552,3 +552,131 @@ test('pdd accounts status sanitizes ANSI CSI and control characters in billing d
   const summary = summarizeAccountsResetStatus(accounts, BASE_MS);
   assert.equal(summary.reset_credits.accounts[0].credits[0].id, 'rc BAD');
 });
+
+test('billing recovery and credit spend / no-expiry updates clear stale cached status fields', async t => {
+  const sb = makeSandbox(t);
+  let liveAccounts = [
+    {
+      account_id: 'acc_rec',
+      label: 'cx-rec',
+      provider: 'codex',
+      plan: 'plus',
+      is_owner: true,
+      owner_login: 'serhan',
+      state: 'cooling',
+      weekly_used_percent: 100,
+      billing: { payment_status: 'payment_failed', detail: 'Card expired' },
+      reset_credits: {
+        available_count: 1,
+        credits: [{ id: 'rc_exp', status: 'available', expires_at: isoAfter(30 * 60_000) }],
+      },
+    },
+  ];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/v1/accounts') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accounts: liveAccounts, pending_invites: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const env = { ...sb.env, PDD_ACCOUNTS_URL: `http://127.0.0.1:${port}`, PDD_TOKEN: 'pdd_test_cache_clear' };
+  writeCloudAccountsState({
+    enrolled: true,
+    providers: ['codex'],
+    active: {
+      codex: {
+        account_id: 'acc_rec',
+        label: 'cx-rec',
+        provider: 'codex',
+        state: 'cooling',
+        expires_at: isoAfter(5 * 24 * 3_600_000),
+      },
+    },
+  }, { env });
+
+  // 1. Seed cache with payment_failed + detail + 30m expiring credit
+  const seedJson = makeSink(false);
+  assert.equal(await runPdd(['accounts', 'status', '--json'], {
+    cwd: sb.root, env, stdout: seedJson, stderr: makeSink(false),
+    pathDiagnostic: () => [], accountsPorts: { uid: 703, now: () => BASE_MS },
+  }), 0);
+  const seeded = JSON.parse(seedJson.text);
+  assert.equal(seeded.active.codex.billing_status, 'payment_failed');
+  assert.equal(seeded.active.codex.billing_issue_message, 'Card expired');
+  assert.equal(seeded.active.codex.reset_credits_available, 1);
+  assert.equal(seeded.active.codex.next_reset_credit_expires_at, isoAfter(30 * 60_000));
+
+  // 2. Billing recovers to active AND credit is spent (0 left) -> stale detail & expiry MUST clear
+  liveAccounts = [
+    {
+      account_id: 'acc_rec',
+      label: 'cx-rec',
+      provider: 'codex',
+      plan: 'plus',
+      is_owner: true,
+      owner_login: 'serhan',
+      state: 'ready',
+      weekly_used_percent: 0,
+      billing_status: 'active',
+      reset_credits: { available_count: 0, credits: [] },
+    },
+  ];
+  const recJson = makeSink(false);
+  assert.equal(await runPdd(['accounts', 'status', '--json'], {
+    cwd: sb.root, env, stdout: recJson, stderr: makeSink(false),
+    pathDiagnostic: () => [], accountsPorts: { uid: 703, now: () => BASE_MS },
+  }), 0);
+  const recovered = JSON.parse(recJson.text);
+  assert.equal(recovered.active.codex.billing_status, 'active');
+  assert.equal(recovered.active.codex.billing_issue_message, undefined);
+  assert.equal(recovered.active.codex.reset_credits_available, 0);
+  assert.equal(recovered.active.codex.next_reset_credit_expires_at, undefined);
+
+  // Offline status must not show stale Card expired or stale expiry alert
+  const offlineZero = makeSink(false);
+  assert.equal(await runPdd(['accounts', 'status'], {
+    cwd: sb.root, env: { ...env, PDD_ACCOUNTS_URL: 'http://127.0.0.1:1' },
+    stdout: offlineZero, stderr: makeSink(false),
+    pathDiagnostic: () => [], accountsPorts: { uid: 703, now: () => BASE_MS },
+  }), 0);
+  assert.doesNotMatch(offlineZero.text, /Card expired/);
+  assert.doesNotMatch(offlineZero.text, /Expiry Alerts/);
+
+  // 3. Re-seed expiring credit, then transition to 1 no-expiry credit -> stale expiry MUST clear
+  liveAccounts[0].reset_credits = {
+    available_count: 1,
+    credits: [{ id: 'rc_exp2', status: 'available', expires_at: isoAfter(20 * 60_000) }],
+  };
+  assert.equal(await runPdd(['accounts', 'status', '--json'], {
+    cwd: sb.root, env, stdout: makeSink(false), stderr: makeSink(false),
+    pathDiagnostic: () => [], accountsPorts: { uid: 703, now: () => BASE_MS },
+  }), 0);
+  liveAccounts[0].reset_credits = {
+    available_count: 1,
+    credits: [{ id: 'rc_noexp', status: 'available', expires_at: null }],
+  };
+  const noExpJson = makeSink(false);
+  assert.equal(await runPdd(['accounts', 'status', '--json'], {
+    cwd: sb.root, env, stdout: noExpJson, stderr: makeSink(false),
+    pathDiagnostic: () => [], accountsPorts: { uid: 703, now: () => BASE_MS },
+  }), 0);
+  const noExp = JSON.parse(noExpJson.text);
+  assert.equal(noExp.active.codex.reset_credits_available, 1);
+  assert.equal(noExp.active.codex.next_reset_credit_expires_at, undefined);
+
+  // 4. Healthy billing clears stray detail, and deactivated classifies as canceled
+  const healthyWithDetail = extractAccountBillingStatus({ billing_status: 'active', billing_issue_message: 'old note' });
+  assert.equal(healthyWithDetail.status, 'active');
+  assert.equal(healthyWithDetail.has_issue, false);
+  assert.equal(healthyWithDetail.detail, null);
+  const deactivated = extractAccountBillingStatus({ billing_status: 'deactivated' });
+  assert.equal(deactivated.status, 'canceled');
+  assert.equal(deactivated.has_issue, true);
+});

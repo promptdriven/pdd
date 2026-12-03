@@ -235,7 +235,7 @@ export function extractAccountBillingStatus(account) {
   } else if (flagUnpaid || /(?:unpaid|incomplete(?:_expired)?)/i.test(cleanRawStatus)) {
     status = 'unpaid';
     hasIssue = true;
-  } else if (/(?:cancel(?:ed|led)|expired|suspended|disabled)/i.test(cleanRawStatus)) {
+  } else if (/(?:cancel(?:ed|led)|expired|suspended|disabled|deactivated)/i.test(cleanRawStatus)) {
     status = 'canceled';
     hasIssue = true;
   } else if (flagBillingIssue || /(?:issue|error|action[_ -]?required|invalid|blocked|problem)/i.test(cleanRawStatus)) {
@@ -249,8 +249,9 @@ export function extractAccountBillingStatus(account) {
     hasIssue = false;
   }
 
-  const known = Boolean(status !== null || hasIssue || detail !== null);
-  return { known, plan, status, has_issue: hasIssue, detail };
+  const effectiveDetail = hasIssue ? detail : null;
+  const known = Boolean(status !== null || hasIssue);
+  return { known, plan, status, has_issue: hasIssue, detail: effectiveDetail };
 }
 
 function isAccountResettableNow(account, state) {
