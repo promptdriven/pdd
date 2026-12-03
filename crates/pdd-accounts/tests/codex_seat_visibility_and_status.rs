@@ -1005,14 +1005,18 @@ fn accounts_status_0154_schema_layout_read_only_offline_symlinks_sanitization_an
             "accounts",
             "active",
             "auto_switch",
+            "billing_issues",
             "cloud_reachable",
             "codex_home",
             "codex_runtime",
             "cooling",
             "enrolled",
+            "expiry_alerts",
             "pending_invites",
             "providers",
             "reauth_required",
+            "recommended_next_reset",
+            "reset_credits",
         ]
     );
     assert_eq!(idle_json["enrolled"], true);
