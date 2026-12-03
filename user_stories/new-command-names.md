@@ -17,7 +17,7 @@ As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, `pdd up
 
 ## Rules to check
 
-- The former update command name is an unknown command and runs nothing, even with a help flag.
+- The former update command name returns an unknown-command error, even with a help flag, when it does not match a local prompt or Story.
 
 - Retired names (`check`, `check --lint`, `try`, `simulate`, `sim`, `workflow`) run nothing before refusing with exit 2 and one stderr line. Forbidden: help on stdout, a second line, a usage error about another option, "Unknown command", or any alias that still runs a removed name.
 - No user-facing line that pdd writes itself names `pdd check`, `pdd try`, `pdd sim`, `pdd simulate`, or "Simulator", except the removal lines.
