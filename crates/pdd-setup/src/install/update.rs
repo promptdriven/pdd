@@ -486,9 +486,7 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// Classify the active CLI install, checking the running native executable BEFORE
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
-fn resolve_update_install(
-    opts: &CliUpdateOptions<'_>,
-) -> (InstallClassification, Option<PathBuf>) {
+fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
     // When invoked through the npm/Node wrapper (`bin/pdd.mjs`), `PDD_LAUNCHER=npm-native`
     // is set so `pdd update` classifies the wrapper package root (e.g. `git-checkout` or
     // `npm-global`). Standalone native binaries never set `PDD_LAUNCHER=npm-native` and
