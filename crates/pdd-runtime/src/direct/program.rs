@@ -216,6 +216,145 @@ pub fn program_meta_path(state_dir: &Path, real_root: &Path, rel_path: &str) -> 
         .join(format!("{}.json", sha256_hex(key.as_bytes())))
 }
 
+fn read_safe_program_meta(meta_path: &Path) -> Option<Value> {
+    let st = fs::symlink_metadata(meta_path).ok()?;
+    if st.file_type().is_symlink() || !st.is_file() || st.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(meta_path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+pub fn stop_program_meta_file(client: &RuntimeClient, meta_path: &Path) -> Option<String> {
+    let parsed = read_safe_program_meta(meta_path)?;
+    let sid = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let _ = client.delete_path(&format!("/v1/try/{sid}"), &Uuid::new_v4().to_string());
+    let _ = fs::remove_file(meta_path);
+    Some(sid)
+}
+
+struct ScannedProgramTry {
+    meta_path: PathBuf,
+    id: String,
+    entry: String,
+    prompt: Option<String>,
+    app_map: Option<String>,
+}
+
+/// Repo-scoped, symlink-safe scan of `state_dir/programs/*.json` matching a `.prompt.md`
+/// or `app-map.json` target (parity with `#3813` `findOpenProgramTriesForTarget`).
+pub fn find_open_program_tries_for_target(
+    state_dir: &Path,
+    root: &Path,
+    real_root: &Path,
+    cwd: &Path,
+    target_word: &str,
+) -> Vec<(PathBuf, String, String)> {
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let rel = normalize_candidate_rel(real_root, &real_cwd.join(target_word))
+        .unwrap_or_else(|| target_word.trim_start_matches("./").to_string());
+    if rel.is_empty() || rel.starts_with("../") {
+        return Vec::new();
+    }
+    scan_repo_program_tries(state_dir, root, real_root)
+        .into_iter()
+        .filter(|rec| {
+            rec.entry == rel
+                || rec.prompt.as_deref() == Some(rel.as_str())
+                || rec.app_map.as_deref() == Some(rel.as_str())
+        })
+        .map(|rec| (rec.meta_path, rec.id, rec.entry))
+        .collect()
+}
+
+/// Repo-scoped, symlink-safe lookup of `state_dir/programs/*.json` by session UUID.
+pub fn find_open_program_try_by_id(
+    state_dir: &Path,
+    root: &Path,
+    real_root: &Path,
+    session_id: &str,
+) -> Option<(PathBuf, String, String)> {
+    if Uuid::parse_str(session_id).is_err() {
+        return None;
+    }
+    scan_repo_program_tries(state_dir, root, real_root)
+        .into_iter()
+        .find(|rec| rec.id == session_id)
+        .map(|rec| (rec.meta_path, rec.id, rec.entry))
+}
+
+fn scan_repo_program_tries(
+    state_dir: &Path,
+    root: &Path,
+    real_root: &Path,
+) -> Vec<ScannedProgramTry> {
+    let programs_dir = state_dir.join("programs");
+    let Ok(dir_meta) = fs::symlink_metadata(&programs_dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(read_dir) = fs::read_dir(&programs_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read_dir
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    names.sort();
+
+    let mut roots_to_check: Vec<&Path> = vec![real_root];
+    if root != real_root {
+        roots_to_check.push(root);
+    }
+
+    let mut out = Vec::new();
+    for name in names {
+        let meta_path = programs_dir.join(&name);
+        let Some(parsed) = read_safe_program_meta(&meta_path) else {
+            continue;
+        };
+        let Some(obj) = parsed.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let entry = obj.get("entry").and_then(Value::as_str);
+        let prompt = obj.get("prompt").and_then(Value::as_str);
+        let Some(entry_key) = entry.or(prompt) else {
+            continue;
+        };
+        let matches_repo = roots_to_check.iter().any(|cand| {
+            let expected = format!(
+                "{}.json",
+                sha256_hex(format!("{}\0{entry_key}", cand.to_string_lossy()).as_bytes())
+            );
+            name == expected
+        });
+        if !matches_repo {
+            continue;
+        }
+        out.push(ScannedProgramTry {
+            meta_path,
+            id: id.to_string(),
+            entry: entry_key.to_string(),
+            prompt: prompt.map(String::from),
+            app_map: obj.get("app_map").and_then(Value::as_str).map(String::from),
+        });
+    }
+    out
+}
+
 /// Fail-closed program lint admission (`runtime-client.mjs::inspectProgram`).
 /// Sends `/v1/lint` with `lazy_interfaces: true` for all captured `.prompt.md` files.
 pub fn inspect_program(
@@ -611,7 +750,7 @@ pub fn run_program_try(
         write_stderr_safe("No Git project root is available.\n");
         return 2;
     };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let abs = real_cwd.join(prompt_operand);
     let Some(rel_path) = normalize_candidate_rel(&real_root, &abs) else {
@@ -720,6 +859,14 @@ pub fn run_program_try(
         "call"
     };
     let tab = opts.tab.as_deref().unwrap_or(default_tab);
+    let meta_path = program_meta_path(&state_dir, &real_root, &rel_path);
+    if opts.new_session {
+        let _ = stop_program_meta_file(&client, &meta_path);
+        if root != real_root {
+            let alt_path = program_meta_path(&state_dir, &root, &rel_path);
+            let _ = stop_program_meta_file(&client, &alt_path);
+        }
+    }
     let (sid, open_doc) = match open_program_session(
         &client,
         &captured,
@@ -738,10 +885,16 @@ pub fn run_program_try(
             return code;
         }
     };
-    let meta_path = program_meta_path(&state_dir, &real_root, &rel_path);
+    let norm_app_map = opts.app_map.as_deref().map(|raw| {
+        normalize_candidate_rel(&real_root, &real_cwd.join(raw))
+            .unwrap_or_else(|| raw.trim_start_matches("./").to_string())
+    });
     let meta = serde_json::json!({
         "id": sid,
+        "root": real_root.to_string_lossy(),
+        "entry": rel_path,
         "prompt": rel_path,
+        "app_map": norm_app_map,
         "origin": client.origin(),
         "source_sha256": captured.sha256(),
         "updated_at": now_epoch_secs(),
@@ -781,7 +934,7 @@ pub fn run_direct_program(
         write_stderr_safe("No Git project root is available.\n");
         return 2;
     };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let abs = real_cwd.join(prompt_operand);
     let Some(rel_path) = normalize_candidate_rel(&real_root, &abs) else {
@@ -962,7 +1115,10 @@ pub fn run_direct_program(
         };
         let meta = serde_json::json!({
             "id": sid,
+            "root": real_root.to_string_lossy(),
+            "entry": rel_path,
             "prompt": rel_path,
+            "app_map": opts.app_map,
             "origin": client.origin(),
             "source_sha256": captured.sha256(),
             "updated_at": now_epoch_secs(),

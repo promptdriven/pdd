@@ -20,8 +20,10 @@ use crate::direct::doors::{
     open_cli_door, open_serve_door_with_options, save_door_case_to_repo, CliDoorSpec,
 };
 use crate::direct::program::{
-    inspect_program_with_maintenance, program_meta_path, run_direct_program, run_program_try,
-    should_use_direct_program, validate_standalone_cli_prompt, ProgramOptions,
+    find_open_program_tries_for_target, find_open_program_try_by_id,
+    inspect_program_with_maintenance, run_direct_program, run_program_try,
+    should_use_direct_program, stop_program_meta_file, validate_standalone_cli_prompt,
+    ProgramOptions,
 };
 use crate::direct::serve_config::ServeOptions;
 use crate::live_local::bridge::{LiveLocalBridgeConfig, LocalCommandBridge};
@@ -341,52 +343,12 @@ fn detect_auto_screen_tab(
     None
 }
 
-fn find_open_try_for_fresh(
-    state_dir: &Path,
-    real_root: &Path,
-    key_hint: Option<&str>,
-    is_product: bool,
-) -> Option<(String, String, bool)> {
-    let repo_state = load_repo_state(state_dir, real_root);
-    if is_product {
-        for rec in repo_state.tries.values() {
-            if rec.get("product").and_then(Value::as_bool) == Some(true) {
-                let title = rec
-                    .get("title")
-                    .or_else(|| rec.get("story"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("product")
-                    .to_string();
-                let story = rec
-                    .get("story")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                return Some((title, story, true));
-            }
-        }
-        return None;
-    }
-    if let Some(k) = key_hint {
-        if let Some(rec) = repo_state.tries.get(k) {
-            let title = rec
-                .get("title")
-                .or_else(|| rec.get("story"))
-                .and_then(Value::as_str)
-                .unwrap_or(k)
-                .to_string();
-            let story = rec
-                .get("story")
-                .and_then(Value::as_str)
-                .unwrap_or(k)
-                .to_string();
-            return Some((title, story, false));
-        }
-    }
-    None
+fn is_standalone_program_target(target: &str) -> bool {
+    target.ends_with(".prompt.md") || posix_basename(target) == "app-map.json"
 }
 
 fn stop_try_session(
+    root: &Path,
     real_root: &Path,
     state_dir: &Path,
     target: Option<&str>,
@@ -396,8 +358,29 @@ fn stop_try_session(
     let mut repo_state = load_repo_state(state_dir, real_root);
     let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
-    // Handle standalone `.prompt.md` stop resolution with multi-Story disambiguation.
-    if let Some(raw) = target.filter(|s| s.ends_with(".prompt.md")) {
+    // Handle standalone `.prompt.md` and `app-map.json` stop resolution:
+    // check repo-scoped `programs/*.json` records BEFORE falling back to Story `repo_state.tries`.
+    if let Some(raw) = target.filter(|s| is_standalone_program_target(s)) {
+        let mut program_matches =
+            find_open_program_tries_for_target(state_dir, root, real_root, cwd, raw);
+        if program_matches.len() > 1 {
+            let labels: Vec<&str> = program_matches.iter().map(|(_, _, l)| l.as_str()).collect();
+            write_stderr_safe(&format!(
+                "Multiple open Try sessions use \"{raw}\" ({}). Stop one with pdd --stop <STORY|ID>.\n",
+                labels.join(", ")
+            ));
+            return 2;
+        }
+        if program_matches.len() == 1 {
+            let (meta_path, sid, label) = program_matches.remove(0);
+            if let Ok(client) = RuntimeClient::from_env(env) {
+                let _ = client.delete_path(&format!("/v1/try/{sid}"), &Uuid::new_v4().to_string());
+            }
+            let _ = fs::remove_file(&meta_path);
+            let _ = write_stdout_epipe_safe(&format!("Stopped Try session {sid} ({label}).\n"));
+            return 0;
+        }
+
         let rel = normalize_candidate_rel(real_root, &real_cwd.join(raw))
             .unwrap_or_else(|| raw.trim_start_matches("./").to_string());
         let mut matches: Vec<(String, String, String)> = Vec::new();
@@ -407,6 +390,11 @@ fn stop_try_session(
             };
             let matches_prompt = rec.get("prompt").and_then(Value::as_str) == Some(rel.as_str())
                 || rec.get("entry").and_then(Value::as_str) == Some(rel.as_str())
+                || rec
+                    .get("simulation_scope")
+                    .and_then(|s| s.get("appMap"))
+                    .and_then(Value::as_str)
+                    == Some(rel.as_str())
                 || rec
                     .get("prompt_hashes")
                     .and_then(Value::as_object)
@@ -438,21 +426,6 @@ fn stop_try_session(
             let _ = write_stdout_epipe_safe(&format!("Stopped Try session {sid} ({label}).\n"));
             return 0;
         }
-        let meta_path = program_meta_path(state_dir, real_root, &rel);
-        if let Ok(content) = fs::read_to_string(&meta_path) {
-            if let Some(sid) = serde_json::from_str::<Value>(&content)
-                .ok()
-                .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
-            {
-                if let Ok(client) = RuntimeClient::from_env(env) {
-                    let _ =
-                        client.delete_path(&format!("/v1/try/{sid}"), &Uuid::new_v4().to_string());
-                }
-                let _ = fs::remove_file(&meta_path);
-                let _ = write_stdout_epipe_safe(&format!("Stopped Try session {sid} ({rel}).\n"));
-                return 0;
-            }
-        }
         write_stderr_safe(&format!("No open Try for \"{raw}\".\n"));
         return 2;
     }
@@ -460,7 +433,7 @@ fn stop_try_session(
     // Match by session ID, key, or Story name; or stop the sole open Try if no target supplied.
     let matched_key = if let Some(t) = target {
         let clean = t.trim_start_matches("./");
-        repo_state
+        let found_in_repo = repo_state
             .tries
             .iter()
             .find(|(k, rec)| {
@@ -469,7 +442,21 @@ fn stop_try_session(
                     || rec.get("story").and_then(Value::as_str) == Some(clean)
                     || rec.get("story_path").and_then(Value::as_str) == Some(clean)
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.clone());
+        if found_in_repo.is_none() {
+            if let Some((meta_path, sid, label)) =
+                find_open_program_try_by_id(state_dir, root, real_root, clean)
+            {
+                if let Ok(client) = RuntimeClient::from_env(env) {
+                    let _ =
+                        client.delete_path(&format!("/v1/try/{sid}"), &Uuid::new_v4().to_string());
+                }
+                let _ = fs::remove_file(&meta_path);
+                let _ = write_stdout_epipe_safe(&format!("Stopped Try session {sid} ({label}).\n"));
+                return 0;
+            }
+        }
+        found_in_repo
     } else if repo_state.tries.len() == 1 {
         repo_state.tries.keys().next().cloned()
     } else if repo_state.tries.is_empty() {
@@ -582,7 +569,7 @@ pub fn run_try_ext(
         write_stderr_safe("No Git project root is available.\n");
         return 2;
     };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let state_dir = match resolve_runtime_state_dir(env, Some(&real_root), true, opts.quiet) {
         Ok(d) => d,
         Err((code, msg)) => {
@@ -618,7 +605,7 @@ pub fn run_try_ext(
                 );
                 return 2;
             }
-            return stop_try_session(&real_root, &state_dir, Some(first_word), cwd, env);
+            return stop_try_session(&root, &real_root, &state_dir, Some(first_word), cwd, env);
         }
         if opts.save_last {
             write_stderr_safe(
@@ -682,7 +669,7 @@ pub fn run_try_ext(
                 cwd, &real_root, &state_dir, first_word, opts, env,
             );
         }
-        let prog_opts = ProgramOptions {
+        let mut prog_opts = ProgramOptions {
             fresh: opts.fresh,
             new_session: opts.new_session,
             max_calls: opts.max_calls,
@@ -699,11 +686,19 @@ pub fn run_try_ext(
         if should_use_direct_program(cwd, words, opts) {
             return run_direct_program(cwd, first_word, &words[1..], &prog_opts, env);
         }
+        if prog_opts.fresh
+            && !prog_opts.new_session
+            && !find_open_program_tries_for_target(&state_dir, &root, &real_root, cwd, first_word)
+                .is_empty()
+        {
+            prog_opts.new_session = true;
+        }
         return run_program_try(cwd, first_word, &prog_opts, env);
     }
 
     if opts.stop {
         return stop_try_session(
+            &root,
             &real_root,
             &state_dir,
             words.first().map(String::as_str),
@@ -775,32 +770,6 @@ pub fn run_try_ext(
     } else {
         ".".to_string()
     };
-
-    // `--fresh` without `--new` on an already-open Try refuses with exact exit 2 guidance.
-    if opts.fresh && !opts.new_session {
-        if let Some((title, story, is_prod)) =
-            find_open_try_for_fresh(&state_dir, &real_root, Some(&try_key), opts.product)
-        {
-            let target_cmd = if is_prod {
-                let mut parts = vec!["--product".to_string()];
-                if !story.is_empty() {
-                    parts.push(story);
-                }
-                if let Some(ref j) = opts.journey {
-                    parts.push("--journey".to_string());
-                    parts.push(j.clone());
-                }
-                format!("pdd {} --fresh --new", parts.join(" "))
-            } else {
-                let s = if story.is_empty() { "." } else { &story };
-                format!("pdd {s} --fresh --new")
-            };
-            write_stderr_safe(&format!(
-                "A Try for \"{title}\" is already open. --fresh applies only to a new Try: run {target_cmd} (it stops the open Try first).\n"
-            ));
-            return 2;
-        }
-    }
 
     if !opts.save_last && !is_direct_app_map && selected_tests.is_empty() {
         write_stderr_safe(&format!("{}\n", pdd_core::discovery::NO_TESTS));
@@ -1086,8 +1055,18 @@ pub fn run_try_ext(
     let mut slot = acquire_slot(&state_dir, &host_key, "try", None);
     let mut repo_state = load_repo_state(&state_dir, &real_root);
 
-    // Stop prior Try when `--new` is specified.
-    if opts.new_session {
+    // `--fresh` implies `--new` across Story / `.` / `--product` / `app-map.json` (#3813).
+    let effective_new_session = opts.new_session || opts.fresh;
+
+    // Stop prior Try when `--new` or `--fresh` is specified.
+    if effective_new_session {
+        if is_direct_app_map {
+            for (meta_path, _, _) in
+                find_open_program_tries_for_target(&state_dir, &root, &real_root, cwd, first_word)
+            {
+                let _ = stop_program_meta_file(&client, &meta_path);
+            }
+        }
         if let Some(prev) = repo_state.tries.remove(&try_key) {
             if let Some(prev_id) = prev.get("id").and_then(Value::as_str) {
                 let _ =
@@ -1096,8 +1075,8 @@ pub fn run_try_ext(
         }
     }
 
-    // Reopen existing Try if present and not `--new`.
-    let existing_session = if !opts.new_session && !live_local_enabled {
+    // Reopen existing Try if present and not `--new` / `--fresh`.
+    let existing_session = if !effective_new_session && !live_local_enabled {
         repo_state.tries.get(&try_key).cloned()
     } else {
         None
