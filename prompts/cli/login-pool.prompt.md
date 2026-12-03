@@ -92,7 +92,9 @@ retried blindly). Automated Autopilot pool selection still defaults to `reset: "
   `delivery_mode`, `anthropic_base_url`, `managed_anthropic_base_url`,
   `codex_gateway_url`, `managed_codex_gateway`, `previous_codex_model_provider`,
   `five_hour_used_percent`, `five_hour_reset_at`, `weekly_used_percent`,
-  `weekly_reset_at`) — never `refresh_token`, `access_token`, OAuth tokens or `pddg_*` grants.
+  `weekly_reset_at`, plus optional non-secret `plan`, `billing_status`,
+  `billing_issue_message`, `reset_credits_available`, and
+  `next_reset_credit_expires_at` when populated) — never `refresh_token`, `access_token`, OAuth tokens or `pddg_*` grants.
   `isCloudAccountsActive({env, poolPath, provider})` returns `false` when an explicit
   `poolPath` is supplied, when `provider` is neither `"codex"` nor `"claude"`, when
   `!saved.enrolled`, or when `provider` is passed and absent from `saved.providers`;
