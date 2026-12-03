@@ -188,6 +188,26 @@ fn version_endpoint_sends_x_pdd_features_and_gates_product_parts_v1() {
 }
 
 #[test]
+fn cloud_unavailable_503_explains_when_to_retry() {
+    let srv = MockServer::start(
+        1,
+        Box::new(|_| {
+            (
+                503,
+                "application/json".to_string(),
+                json!({"error": {"code": "cloud-unavailable"}}).to_string(),
+            )
+        }),
+    );
+
+    let (exit, message) = srv.client().check_product_parts_support().unwrap_err();
+    assert_eq!(exit, 5);
+    assert!(message.contains("confirm your access"), "{message}");
+    assert!(message.contains("again in a minute"), "{message}");
+    srv.finish();
+}
+
+#[test]
 fn program_world_sync_and_screen_action_recovery_wire_contract() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_file = tmp.path().join("world.json");
