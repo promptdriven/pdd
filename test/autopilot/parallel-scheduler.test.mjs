@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultMachineConfig } from '../../src/autopilot/machine-config.mjs';
 import {
-  evaluateMachineHeadroom, extractOpenPrIssues, hasFileConflict,
+  evaluateMachineHeadroom, executeTickBatch, extractOpenPrIssues, hasFileConflict,
   resolveResourceLimits, runParallelPool, selectTickCandidates,
 } from '../../src/autopilot/parallel-scheduler.mjs';
 
@@ -97,4 +97,25 @@ test('runParallelPool runs disjoint issues in parallel and defers overlapping fi
   assert.deepEqual(ran.sort(), [1, 2]);
   assert.equal(res.deferred.length, 1);
   assert.equal(res.deferred[0].item.issue, 3);
+});
+
+test('Bug #5 regression: parallel batch with zero ready items never double-processes triaged issues', async () => {
+  const classified = [], processed = [];
+  const res = await executeTickBatch({
+    candidates: [{ number: 10 }, { number: 11 }],
+    reqIssue: null, noPr: true, maxTriage: 5,
+    limits: { maxParallel: 2, quotaBackoffMs: 0 },
+    nextEligible: async c => ({ entry: { cand: c, issue: c.number } }),
+    classifyEntry: async e => { classified.push(e.issue); return { ok: true, json: { bucket: 'out_of_scope', summary: 'external' } }; },
+    processCandidate: async e => { processed.push(e.issue); e._triageItem = { issue: e.issue, status: 'out_of_scope' }; return { exitCode: 0, json: { ok: true, issue: e.issue, status: 'out_of_scope' } }; },
+    shepherdOpenPr: async () => null,
+    evalHr: async () => ({ canSpawn: true, reasons: [] }),
+    repoFullName: 'acme/demo', effectiveMode: 'observe', log: () => {},
+    makeReply: (code, msg, json) => ({ exitCode: code, stdout: msg, json }),
+    asJson: true,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.json.status, 'triaged-batch');
+  assert.deepEqual(classified, [10, 11], 'each issue classified exactly once');
+  assert.deepEqual(processed, [10, 11], 'each issue processed exactly once (zero double-processing)');
 });

@@ -95,3 +95,70 @@ test('Step 7 lean merge gate: observe default, protected-path hold, and risk-tie
   const partialHold = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/a.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts: baseReceipts({ all_phases_complete: false }), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
   assert.equal(partialHold.action, 'held-risk-tier');
 });
+
+test('Bug #6 regression & security checks: stacked PR 2 holds in auto mode and path traversal fails closed', () => {
+  const pull = { state: 'open', draft: false, merged: false, base: { ref: 'pdd/issue-7', repo: { full_name: 'acme/demo', allow_squash_merge: true } }, head: { sha: SHA_A } };
+  const receipts = {
+    verify: { headSha: SHA_A, passed: true, reviewBeforeExecRequired: false, checks: [{ name: 'repo-tests', passed: true, exitCode: 0 }] },
+    breakIt: { headSha: SHA_A, passed: true },
+    review: { headSha: SHA_A, passed: true, verdict: 'PASS', must_fix: [], advisory: [], crossFamily: true, all_phases_complete: true, risk_tier: 'low' },
+  };
+  const stacked = evaluateMergeGate({ pull, baseBranch: 'pdd/issue-7', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/fix.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts, checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0, isStackedPr: true });
+  assert.equal(stacked.action, 'held-risk-tier');
+  assert.equal(stacked.reason, 'stacked-pr-human-merge');
+
+  // Path traversal & invalid paths fail closed as protected
+  assert.equal(matchProtectedPaths(['../etc/passwd']).protected, true);
+  assert.equal(matchProtectedPaths(['.git/config']).protected, false);
+  assert.equal(detectBuildScriptEdits(['.git/config']).hasUntrustedScriptEdits, true);
+  assert.equal(detectBuildScriptEdits(['../outside.mjs']).hasUntrustedScriptEdits, true);
+
+  // Merge gate hard security blockers: unresolved threads, draft PR, HEAD SHA mismatch, missing cross-family in auto
+  const baseValid = { pull, baseBranch: 'pdd/issue-7', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/fix.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts, checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 };
+  assert.equal(evaluateMergeGate({ ...baseValid, unresolvedThreads: 1 }).reason, 'unresolved-review-threads');
+  assert.equal(evaluateMergeGate({ ...baseValid, pull: { ...pull, draft: true } }).reason, 'pr-is-draft');
+  assert.equal(evaluateMergeGate({ ...baseValid, pull: { ...pull, head: { sha: SHA_B } } }).reason, 'head-sha-mismatch');
+  assert.equal(evaluateMergeGate({ ...baseValid, receipts: { ...receipts, review: { ...receipts.review, crossFamily: false } } }).reason, 'cross-family-review-required');
+});
+
+test('verify-gate fails closed on dirty worktree, HEAD SHA mismatch, and protected-path edits', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-verify-sec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+  writeFileSync(join(dir, 'app.mjs'), 'export const x = 1;\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: dir });
+
+  // 1. Dirty worktree fails closed before running any commands
+  writeFileSync(join(dir, 'dirty.txt'), 'uncommitted\n', 'utf8');
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  const dirtyReceipt = await runVerifyGate({ worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha, config: {} });
+  assert.equal(dirtyReceipt.passed, false);
+  assert.match(dirtyReceipt.checks[0].summary, /dirty/i);
+  rmSync(join(dir, 'dirty.txt'));
+
+  // 2. HEAD SHA mismatch fails closed
+  const wrongSha = headSha === SHA_A ? SHA_B : SHA_A;
+  const mismatchReceipt = await runVerifyGate({ worktreePath: dir, baseRef: 'main', expectedHeadSha: wrongSha, config: {} });
+  assert.equal(mismatchReceipt.passed, false);
+  assert.match(mismatchReceipt.checks.at(-1).summary, /HEAD SHA mismatch/i);
+
+  // 3. Protected path edit requires reviewBeforeExecRequired without executing verify_command
+  mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), 'name: ci\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'touch workflow'], { cwd: dir });
+  const newHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  let executed = false;
+  const protReceipt = await runVerifyGate({
+    worktreePath: dir, baseRef: 'main', expectedHeadSha: newHead,
+    config: { verify_command: 'echo should-not-run' },
+    execFn: async () => { executed = true; return { exitCode: 0 }; },
+  });
+  assert.equal(protReceipt.passed, false);
+  assert.equal(protReceipt.reviewBeforeExecRequired, true);
+  assert.equal(executed, false);
+});

@@ -3,7 +3,7 @@
 import { execFileSync, spawn as defaultSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { autopilotStateRoot, shortHash } from '../shared/state-dir.mjs';
 import { acquireProviderAccount, releaseProviderAccount } from './account-pool-adapter.mjs';
 import { buildProviderInvocation, parseProviderOutput } from './providers.mjs';
@@ -129,6 +129,14 @@ export function buildChildEnv(rawOpts = {}) {
   };
   copySafe(baseEnv, k => BASE_ALLOW_KEYS.has(k) || BASE_PREFIX_RE.test(k));
   copySafe(providerEnv, k => scopedAllow.has(k));
+  // Block child agent processes from inheriting operator ~/.config/gh/hosts.yml
+  if (opts.isolateGh !== false) out.GH_CONFIG_DIR = '/nonexistent';
+  if (opts.noPr === true) {
+    out.PDD_AUTOPILOT_NO_PR = '1';
+    out.GIT_CONFIG_COUNT = '1';
+    out.GIT_CONFIG_KEY_0 = 'remote.origin.pushurl';
+    out.GIT_CONFIG_VALUE_0 = 'DISABLED';
+  }
   return out;
 }
 
@@ -252,8 +260,8 @@ export async function runStageInWorktree(rawOpts = {}) {
   try {
     const poolKey = typeof own(provCfg, 'account_pool') === 'string' ? own(provCfg, 'account_pool').trim().toLowerCase() : '';
     const envScope = own(PROVIDER_SCOPED_MAP, String(provName ?? '').trim().toLowerCase()) ? provName : (account.status === 'ok' && own(PROVIDER_SCOPED_MAP, poolKey) ? poolKey : provName);
-    const childEnv = buildChildEnv({ baseEnv: env, providerEnv: account.status === 'ok' ? (account.env ?? {}) : {}, readOnly, providerName: envScope });
-    inv = buildProviderInvocation({ providerName: provName, providerConfig: provCfg, readOnly, ephemeral: opts.ephemeral === true || readOnly, prompt: opts.prompt, modelOverride: opts.modelOverride, logFilePath: opts.logFilePath, extraArgs: account.extraArgs ?? account.lease?.extraArgs ?? [] });
+    const childEnv = buildChildEnv({ baseEnv: env, providerEnv: account.status === 'ok' ? (account.env ?? {}) : {}, readOnly, providerName: envScope, isolateGh: true, noPr: opts.noPr === true });
+    inv = buildProviderInvocation({ providerName: provName, providerConfig: provCfg, readOnly, ephemeral: opts.ephemeral === true || readOnly, prompt: opts.prompt, modelOverride: opts.modelOverride, effort: opts.effort, runDir: opts.runDir, logFilePath: opts.logFilePath, extraArgs: account.extraArgs ?? account.lease?.extraArgs ?? [] });
     let streamTurns = 0;
     const onStdoutLine = line => {
       if (!line.startsWith('{')) return null;

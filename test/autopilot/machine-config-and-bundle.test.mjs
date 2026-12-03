@@ -58,6 +58,8 @@ test('Step 0 CLI auto-detection, 3-question setup wizard (zero VM jargon), and r
   mkdirSync(binDir, { recursive: true });
   mkdirSync(join(home, '.claude'), { recursive: true });
   mkdirSync(join(home, '.codex'), { recursive: true });
+  writeFileSync(join(home, '.claude', '.credentials.json'), '{"ok":true}\n', 'utf8');
+  writeFileSync(join(home, '.codex', 'auth.json'), '{"ok":true}\n', 'utf8');
   for (const name of ['claude', 'codex']) {
     const p = join(binDir, name);
     writeFileSync(p, '#!/bin/sh\necho ok\n', 'utf8');
@@ -130,4 +132,46 @@ test('Zero-spam --no-pr / dry_run / PDD_AUTOPILOT_NO_PR=1 detection and local au
   const events = readRunEvents({ runDir: bundle.runDir });
   assert.equal(events.length, 1);
   assert.equal(events[0].stage, 'classify');
+});
+
+test('Bug #8 regression: doctor checks real gh auth status and flags unauthenticated gh cleanly', async t => {
+  const root = makeTmp(t, 'pdd-doc-auth-');
+  const env = { HOME: root, PATH: '' };
+  const unauth = await runAutopilotDoctor({
+    cwd: root, env, home: root,
+    readResources: async () => ({ memory: { available: 16 * 1024 ** 3 }, disk: { available: 100 * 1024 ** 3 } }),
+    execFn: async (bin, args) => {
+      assert.equal(bin, 'gh');
+      assert.deepEqual(args, ['auth', 'status']);
+      return { exitCode: 1, stderr: 'not logged into any GitHub hosts' };
+    },
+  });
+  assert.equal(unauth.ok, false);
+  const ghCheck = unauth.checks.find(c => c.name === 'github-cli');
+  assert.equal(ghCheck.ok, false);
+  assert.match(ghCheck.detail, /gh auth login/);
+});
+
+test('#154 regression: empty ~/.claude and ~/.codex dirs report loggedInHint=false while signed-in agy is preferred', t => {
+  const root = makeTmp(t, 'pdd-auth-files-');
+  const binDir = join(root, 'bin');
+  const home = join(root, 'home');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(home, '.claude'), { recursive: true }); // empty dir!
+  mkdirSync(join(home, '.codex'), { recursive: true });  // empty dir!
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'), 'state: ok\n', 'utf8');
+  for (const name of ['claude', 'codex', 'agy']) {
+    const p = join(binDir, name);
+    writeFileSync(p, '#!/bin/sh\necho ok\n', 'utf8');
+    chmodSync(p, 0o755);
+  }
+  const det = detectInstalledClis({ env: { HOME: home, PATH: binDir }, home });
+  assert.equal(det.byName.claude.loggedInHint, false, 'empty ~/.claude dir must NOT report signed in');
+  assert.equal(det.byName.codex.loggedInHint, false, 'empty ~/.codex dir must NOT report signed in');
+  assert.equal(det.byName.agy.loggedInHint, true);
+
+  const cfg = defaultMachineConfig({ profile: 'server', detectedClis: det.detected, env: { HOME: home } });
+  assert.equal(cfg.roles.builder.cli, 'agy');
+  assert.equal(cfg.roles.reviewer.cli, 'agy');
 });

@@ -12,7 +12,7 @@ Own `src/autopilot/machine-config.mjs`. It manages the per-machine Autopilot con
 - **Auto-detected CLIs and per-role user control.** `detectInstalledClis({ env, fs })` probes PATH and auth hints for `claude`, `codex`, `agy`, and `gemini`, returning detected executables and families (`anthropic`, `openai`, `google`). Default role routing maps `intake`, `builder`, `reviewer`, and `fast` (`{ cli, model, effort }`) with cross-family reviewer preference when two or more families are installed, while allowing the user to customize CLI, model, and effort for every role.
 - **Budget mode and unconditional reset-credit lock.** Supports `budget.mode` of `"subscription"` (quota cooldowns with `cooldown_minutes`) or `"api"` (`daily_usd` and `per_issue_usd` caps). `allow_reset_credits` is unconditionally locked to `false`: validation rejects `allow_reset_credits: true` fail-closed and defaults always write `false`.
 - **3-question setup wizard (`runMachineSetup`).** Supports non-interactive flags (`--profile laptop|server`, `--interval`, `--workers`, `--budget-mode`, `--daily-usd`, `--worktree-root`, `--yes`) or interactive 3-question prompts (1. Laptop vs Dedicated Server; 2. AI CLI/role confirmation; 3. Daily safety limit). Writes `~/.config/pdd/machine.json` atomically (`0o600`) without touching repo files.
-- **Read-only doctor (`runAutopilotDoctor`).** Checks machine config validity, installed CLIs, `gh` CLI availability, live RAM/disk/CPU headroom, and worktree root writability without modifying files.
+- **Read-only doctor (`runAutopilotDoctor`).** Checks machine config validity, installed CLIs, `gh auth status` authentication state, live RAM/disk/CPU headroom, and reset-credit lock without modifying files.
 
 ## Public contract
 

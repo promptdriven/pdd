@@ -122,3 +122,69 @@ test('account-pool-adapter: hard blocks Codex reset-credit accounts unconditiona
   assert.equal(res.skippedCreditCount, 2);
   assert.equal(res.lease, null);
 });
+
+test('Bug #3, #7, #8 regressions: GH_CONFIG_DIR isolation, noPr git push lock, effort & --add-dir flags, and prose-tolerant stdout JSON extraction', () => {
+  const isoEnv = buildChildEnv({ baseEnv: { HOME: '/u/a', PATH: '/usr/bin' }, noPr: true });
+  assert.equal(isoEnv.GH_CONFIG_DIR, '/nonexistent', 'child agents must never inherit ~/.config/gh/hosts.yml');
+  assert.equal(isoEnv.PDD_AUTOPILOT_NO_PR, '1');
+  assert.equal(isoEnv.GIT_CONFIG_VALUE_0, 'DISABLED');
+
+  const codexInv = buildProviderInvocation({
+    providerName: 'codex',
+    providerConfig: { family: 'openai', cmd: ['codex', 'exec', '--full-auto', '-'], read_only_cmd: ['codex', 'exec', '--sandbox', 'read-only', '-'], prompt_via: 'stdin' },
+    readOnly: false, effort: 'high', runDir: '/tmp/pdd-run-1', prompt: 'Build it',
+  });
+  assert.ok(codexInv.args.includes('-c') && codexInv.args.includes('model_reasoning_effort=high'));
+  assert.ok(codexInv.args.includes('--add-dir') && codexInv.args.includes('/tmp/pdd-run-1'));
+
+  const claudeInv = buildProviderInvocation({
+    providerName: 'claude',
+    providerConfig: { family: 'anthropic', cmd: ['claude', '-p'], read_only_cmd: ['claude', '-p', '--permission-mode', 'plan'], prompt_via: 'stdin' },
+    readOnly: true, effort: 'xhigh', prompt: 'Review it',
+  });
+  assert.ok(claudeInv.args.includes('--effort') && claudeInv.args.includes('high'));
+  assert.ok(claudeInv.args.includes('--no-session-persistence'));
+
+  // Trailing commentary after fenced JSON block
+  const fencedWithTail = parseProviderOutput({ providerName: 'claude', stdout: 'Here is my verdict:\n```json\n{"verdict":"PASS","all_phases_complete":true}\n```\nHope this helps!', exitCode: 0 });
+  assert.equal(fencedWithTail.json.verdict, 'PASS');
+
+  // Prose + bare balanced JSON + trailing text
+  const bareWithProse = parseProviderOutput({ providerName: 'codex', stdout: 'Checked files.\n{"bucket":"ready","summary":"ok"}\nDone.', exitCode: 0 });
+  assert.equal(bareWithProse.json.bucket, 'ready');
+
+  // Claude stream-json assistant content array
+  const streamOut = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Result:\n{"outcome":"ready","occurrences":2}\nThanks!' }] } });
+  const parsedStream = parseProviderOutput({ providerName: 'claude', stdout: streamOut, exitCode: 0 });
+  assert.equal(parsedStream.json.outcome, 'ready');
+});
+
+test('#155 regression: agy 1.5.22 stream-json parsing (step_update + nested result), --add-dir, --effort, and single-CLI observe review', () => {
+  const agyCfg = {
+    family: 'google',
+    cmd: ['agy', '--input-format', 'text', '--output-format', 'stream-json', '--dangerously-skip-permissions'],
+    read_only_cmd: ['agy', '--input-format', 'text', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox'],
+    prompt_via: 'stdin',
+  };
+  const inv = buildProviderInvocation({ providerName: 'agy', providerConfig: agyCfg, readOnly: true, effort: 'high', runDir: '/tmp/run-agy', prompt: 'Review diff' });
+  assert.ok(inv.args.includes('--add-dir') && inv.args.includes('/tmp/run-agy'));
+  assert.ok(inv.args.includes('--effort') && inv.args.includes('high'));
+  assert.equal(inv.args.includes('--disable-slash-commands'), false);
+
+  const agyStream = [
+    JSON.stringify({ event: 'init', conversation_id: 'conv-1' }),
+    JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Checked diff.\n' } }),
+    JSON.stringify({ event: 'result', result: { status: 'success', num_turns: 3, usage: { input_tokens: 100, output_tokens: 50 }, response: 'Summary:\n```json\n{"verdict":"PASS","all_phases_complete":true,"risk_tier":"low","must_fix":[],"findings":[]}\n```\nAll clean!' } }),
+  ].join('\n');
+  const parsed = parseProviderOutput({ providerName: 'agy', stdout: agyStream, stderr: '', exitCode: 0 });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.numTurns, 3);
+  assert.equal(parsed.json.verdict, 'PASS');
+  assert.equal(parsed.json.all_phases_complete, true);
+
+  // Nested denied_actions inside agy result fails closed
+  const agyDenied = JSON.stringify({ event: 'result', result: { status: 'success', denied_actions: [{ tool: 'write_file' }], response: '{}' } });
+  const parsedDenied = parseProviderOutput({ providerName: 'agy', stdout: agyDenied, stderr: '', exitCode: 0 });
+  assert.equal(parsedDenied.ok, false);
+  assert.equal(parsedDenied.status, 'denied');
+});

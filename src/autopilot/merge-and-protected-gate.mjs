@@ -124,6 +124,7 @@ function validateReceipts(receipts, normSha, isAuto, reqCrossAuto = true) {
 }
 
 function checkRiskTier(changedFiles, reviewReceipt, opts) {
+  if (opts.isStackedPr === true) return { autoEligible: false, reason: 'stacked-pr-human-merge' };
   if (opts.isPromptSpaceBatch === true) return { autoEligible: false, reason: 'prompt-space-batch-human-merge' };
   const revTier = String(own(reviewReceipt, 'risk_tier') ?? '').toLowerCase();
   if (revTier === 'high' || revTier === 'medium') return { autoEligible: false, reason: `risk-tier-${revTier}-human-merge` };
@@ -200,7 +201,7 @@ export async function executeMergeGate(rawOpts = {}) {
       checks = isPlainObj(cr) && Array.isArray(own(cr, 'check_runs')) ? own(cr, 'check_runs') : (Array.isArray(cr) ? cr : []);
     } catch (err) { return failExec(`check-runs-fetch-failed: ${err?.message || String(err)}`, normSha); }
   }
-  const decision = evaluateMergeGate({ pull, baseBranch, expectedRepo: fullRepo, verifiedHeadSha: normSha, changedFiles, config: opts.config, receipts: opts.receipts, checks, unresolvedThreads, flakeRerunsUsed: opts.flakeRerunsUsed ?? 0, mergeQueueEnabled, repoSettings, isPromptSpaceBatch: opts.isPromptSpaceBatch });
+  const decision = evaluateMergeGate({ pull, baseBranch, expectedRepo: fullRepo, verifiedHeadSha: normSha, changedFiles, config: opts.config, receipts: opts.receipts, checks, unresolvedThreads, flakeRerunsUsed: opts.flakeRerunsUsed ?? 0, mergeQueueEnabled, repoSettings, isPromptSpaceBatch: opts.isPromptSpaceBatch, isStackedPr: opts.isStackedPr });
   if (['held-observe', 'held-protected', 'held-risk-tier', 'blocked'].includes(decision.action)) return { ...decision, executed: false, details: null };
   if (decision.action === 'rerun-flake') {
     const { targets } = inspectChecks(checks, opts.flakeRerunsUsed ?? 0), invoked = [];

@@ -87,7 +87,7 @@ export function resolveResourceLimits(rawOpts = {}) {
   return Object.freeze({ profile, testMode, osLowPriority, maxParallel, minFreeRamGb, minFreeDiskGb, maxCpuLoad, quotaBackoffMs, dailyBudgetUsd: budget.mode === 'api' ? budget.daily_usd : null, budgetMode: budget.mode });
 }
 
-export function resolveLimitsForRepo({ cwd = process.cwd(), cfg, flags, env = process.env, deps = {} } = {}) {
+export function resolveLimitsForRepo({ cwd: _cwd = process.cwd(), cfg, flags, env = process.env, deps = {} } = {}) {
   const machineConfig = own(deps, 'machineConfig') ?? loadMachineConfig({ env, fs: own(deps, 'fs') }).config;
   return resolveResourceLimits({
     cliFlags: flags,
@@ -334,7 +334,11 @@ export async function executeTickBatch({ candidates = [], reqIssue = null, noPr 
         else otherItems.push(entry);
       }
       const otherOutcomes = [];
-      for (const entry of otherItems) { const r = await processCandidate(entry); if (r?.json) otherOutcomes.push(r.json); }
+      for (const entry of otherItems) {
+        const r = await processCandidate(entry);
+        if (entry._triageItem) triaged.push(entry._triageItem);
+        if (r?.json) otherOutcomes.push(r.json);
+      }
       if (readyItems.length >= 2) {
         const pool = await runParallelPool({ items: readyItems, limits, evaluateHeadroom: evalHr, deferConflicts: true, workerFn: (item, ctx) => processCandidate({ ...item, parallelMode: true }, ctx), now });
         const outcomes = [...otherOutcomes, ...pool.results.map(r => r.result?.json ?? { ok: false, issue: own(r.item, 'issue'), error: r.error?.message || 'worker_failed' })];
@@ -342,6 +346,12 @@ export async function executeTickBatch({ candidates = [], reqIssue = null, noPr 
         return makeReply(outcomes.every(o => o.ok === false) ? 1 : 0, `Parallel tick (${repoFullName}): processed ${outcomes.length} issue(s), deferred ${pool.deferred.length}, throttled ${pool.throttled.length}.`, { ok: !outcomes.every(o => o.ok === false), subcommand: 'tick', parallel: true, noPr, mode: effectiveMode, results: outcomes, deferred: pool.deferred.length, throttled: pool.throttled.length }, asJson);
       }
       if (readyItems.length === 1) return await processCandidate(readyItems[0]);
+      // readyItems.length === 0: do NOT fall through and double-process otherItems!
+      const prReply = await shepherdOpenPr();
+      if (prReply) return prReply;
+      const allFailed = otherOutcomes.length > 0 && otherOutcomes.every(o => o.ok === false);
+      log?.({ event: 'tick-parallel', mode: effectiveMode, noPr, completed: otherOutcomes.length, deferred: 0, throttled: 0 });
+      return makeReply(allFailed ? 1 : 0, `Triaged ${otherOutcomes.length} issue(s); no ready issue found.`, { ok: !allFailed, subcommand: 'tick', parallel: true, noPr, mode: effectiveMode, status: 'triaged-batch', results: otherOutcomes, triaged }, asJson);
     }
   }
   let count = 0;

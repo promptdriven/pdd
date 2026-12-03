@@ -389,6 +389,7 @@ const routes = [
   { id: 'autopilot.setup', prefix: ['autopilot', 'setup'], local: 'autopilot-setup', operands: [],
     options: [
       { name: '--profile', kind: 'value', choices: ['laptop', 'server', 'custom'] },
+      { name: '--builder', kind: 'text' },
       { name: '--interval', kind: 'integer', min: 1, max: 1440 },
       { name: '--workers', kind: 'integer', min: 1, max: 16 },
       { name: '--budget-mode', kind: 'value', choices: ['subscription', 'api'] },
@@ -396,7 +397,7 @@ const routes = [
       { name: '--worktree-root', kind: 'text' },
       { name: '--yes', kind: 'flag' }, { name: '--json', kind: 'flag' },
     ],
-    forms: [form('pdd autopilot setup [--profile laptop|server|custom] [--interval MIN] [--workers N] [--budget-mode subscription|api] [--daily-usd USD] [--worktree-root PATH] [--yes] [--json]', 'Run the one-time 3-question machine setup wizard to write ~/.config/pdd/machine.json with laptop or server defaults, detected AI CLIs, and budget limits.')] },
+    forms: [form('pdd autopilot setup [--profile laptop|server|custom] [--builder CLI] [--interval MIN] [--workers N] [--budget-mode subscription|api] [--daily-usd USD] [--worktree-root PATH] [--yes] [--json]', 'Run the one-time 3-question machine setup wizard to write ~/.config/pdd/machine.json with laptop or server defaults, detected AI CLIs, and budget limits.')] },
   { id: 'autopilot.doctor', prefix: ['autopilot', 'doctor'], local: 'autopilot-doctor', operands: [],
     options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd autopilot doctor [--json]', 'Run a read-only health check of machine.json, installed AI CLIs, gh CLI, and live RAM/disk/CPU headroom.')] },

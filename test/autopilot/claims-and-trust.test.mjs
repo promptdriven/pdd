@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -92,6 +92,13 @@ test('atomic local tick lock prevents collisions and reclaims dead-PID locks', t
   assert.equal(reclaimed.reason, 'reclaimed');
   assert.equal(releaseLocalTickLock(first).released, false);
   assert.equal(releaseLocalTickLock(reclaimed).released, true);
+
+  // Symlink lock directory MUST fail closed
+  const realDir = join(root, 'real-dir');
+  mkdirSync(realDir, { recursive: true });
+  const symDir = join(root, 'sym-locks');
+  symlinkSync(realDir, symDir);
+  assert.throws(() => acquireLocalTickLock({ lockPath: join(symDir, 'repo.tick.lock'), pid: 1004, now: 1020 }), err => err.code === 'symlink_rejected');
 });
 
 test('GraphQL blocked-by, cycle detection, and bundle resolution', async () => {

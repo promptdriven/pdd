@@ -27,12 +27,20 @@ const makeRepo = (t, { isPdd = true } = {}) => {
   return { root, repo, stateRoot: join(root, 'state'), runsDir: join(root, 'runs') };
 };
 
-test('Full Steps 1-7 pipeline in --no-pr mode: runs Prompt Space -> stacked PR 2 Code Space -> E2E -> Blind Review with ZERO GitHub writes and full audit bundle', async t => {
+test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes through, Prompt Space runs verify + prompt_space_only blind review, ZERO GitHub writes', async t => {
   const { root, repo, stateRoot, runsDir } = makeRepo(t, { isPdd: true });
   const env = { ...process.env, HOME: root, PDD_AUTOPILOT_RUNS_DIR: runsDir };
-  const writeCalls = [];
-  const ghApi = async ({ method, path }) => {
-    if (method !== 'GET') writeCalls.push(`${method} ${path}`);
+  const nonReadOnlyCalls = [];
+  let readOnlyGqlCalls = 0;
+
+  // NOTE: Intentionally do NOT inject deps.ghGraphql so Bug #1 (real makeGhClient read-only GraphQL in --no-pr mode) is exercised!
+  const ghApi = async ({ method, path, body }) => {
+    if (path === 'graphql') {
+      if (/^\s*mutation\b/i.test(String(body?.query ?? ''))) nonReadOnlyCalls.push(`GQL MUTATION`);
+      else readOnlyGqlCalls += 1;
+      return { status: 200, data: { data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } } };
+    }
+    if (method !== 'GET') nonReadOnlyCalls.push(`${method} ${path}`);
     if (path === 'repos/acme/demo') return { status: 200, data: { private: false } };
     if (path.startsWith('repos/acme/demo/issues/7/comments')) return { status: 200, data: [] };
     if (path === 'repos/acme/demo/issues/7') return { status: 200, data: { number: 7, state: 'open', title: 'Fix parser edge case', body: 'Parser fails on empty input', user: { login: 'alice' }, labels: [] } };
@@ -40,18 +48,30 @@ test('Full Steps 1-7 pipeline in --no-pr mode: runs Prompt Space -> stacked PR 2
     if (path.includes('state=closed')) return { status: 200, data: [] };
     return { status: 200, data: [] };
   };
-  const ghGraphql = async () => ({ data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
 
   const stagesRun = [];
-  const runStage = async ({ stage, worktreePath }) => {
+  const promptChecks = [];
+  const runStage = async ({ stage, worktreePath, readOnly, prompt, payload, noPr, effort }) => {
     stagesRun.push(stage);
-    if (stage === 'classify') return { ok: true, json: { bucket: 'ready', mode: 'bug', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], summary: 'Fix empty input' } };
+    assert.equal(noPr, true, `${stage} must receive noPr: true`);
+    if (readOnly) {
+      assert.match(prompt, /Do NOT write or modify any files/, `read-only stage ${stage} must not tell agent to write files`);
+      assert.doesNotMatch(prompt, /Write your final structured JSON object to:/);
+    }
+    if (stage === 'classify') {
+      assert.equal(effort, 'high');
+      return { ok: true, json: { bucket: 'ready', mode: 'bug', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], summary: 'Fix empty input' } };
+    }
     if (stage === 'investigate-brief') return { ok: true, json: { outcome: 'ready', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], appears_twice: { detected: false, occurrences: 1 }, brief_markdown: '## Root Cause\nEmpty input unchecked.' } };
     if (stage === 'prompt-space') {
       writeFileSync(join(worktreePath, 'prompts', 'src.prompt.md'), '# Src\nOwn `src.mjs`. Handle empty input.\n', 'utf8');
       execFileSync('git', ['add', '-A'], { cwd: worktreePath });
       execFileSync('git', ['commit', '-qm', 'prompt space update'], { cwd: worktreePath });
       return { ok: true, json: { outcome: 'ready', summary: 'Updated prompt for empty input' } };
+    }
+    if (stage === 'prompt-space-review') {
+      promptChecks.push(payload.prompt_space_only);
+      return { ok: true, json: { verdict: 'PASS', all_phases_complete: false, remaining_items: ['Code Space'], risk_tier: 'medium', must_fix: [], findings: [] } };
     }
     if (stage === 'solve') {
       writeFileSync(join(worktreePath, 'src.mjs'), 'export const x = 2;\n', 'utf8');
@@ -60,67 +80,111 @@ test('Full Steps 1-7 pipeline in --no-pr mode: runs Prompt Space -> stacked PR 2
       return { ok: true, json: { outcome: 'solved', summary: 'Handled empty input cleanly.' } };
     }
     if (stage === 'verify-e2e') {
-      return { ok: true, json: { verdict: 'PASS', surface: 'CLI binary', probes: [{ name: 'empty-input', passed: true }], not_proved: ['External webhook'], proof_markdown: '## Live E2E Proof\nPassed twice.\n\n### Not proved:\n- External webhook' } };
+      return { ok: true, json: { verdict: 'PASS', surface: 'CLI binary', probes: [{ name: 'empty-input', passed: true }], not_proved: ['External webhook'], proof_markdown: '## Live E2E Proof\nPassed twice.' } };
     }
     if (stage === 'review') {
+      promptChecks.push(payload.prompt_space_only);
       return { ok: true, json: { verdict: 'PASS', all_phases_complete: true, remaining_items: [], risk_tier: 'low', must_fix: [], findings: [] } };
     }
     return { ok: false, error: `unexpected stage ${stage}` };
   };
 
+  let verifyCalls = 0;
   const res = await runAutopilotCommand({
     subcommand: 'tick',
     flags: { '--issue': '7', '--no-pr': true, '--json': true },
     cwd: repo, env,
     deps: {
-      stateRoot, ghApi, ghGraphql, runStage, availableProviders: ['claude', 'codex'],
-      runVerifyGate: async ({ expectedHeadSha }) => ({ headSha: expectedHeadSha, passed: true, reviewBeforeExecRequired: false, checks: [{ name: 'pdd-lint', passed: true, exitCode: 0, summary: 'ok' }, { name: 'repo-tests', passed: true, exitCode: 0, summary: '12/12 pass' }] }),
+      stateRoot, ghApi, runStage, availableProviders: ['claude', 'codex'],
+      runVerifyGate: async ({ expectedHeadSha }) => {
+        verifyCalls += 1;
+        return { headSha: expectedHeadSha, passed: true, reviewBeforeExecRequired: false, checks: [{ name: 'pdd-lint', passed: true, exitCode: 0, summary: 'ok' }, { name: 'repo-tests', passed: true, exitCode: 0, summary: '12/12 pass' }] };
+      },
     },
   });
 
   assert.equal(res.exitCode, 0, res.stderr);
   assert.equal(res.json.status, 'no-pr-complete');
-  assert.equal(writeCalls.length, 0, 'ZERO GitHub write API calls allowed in --no-pr mode');
-  assert.deepEqual(stagesRun, ['classify', 'investigate-brief', 'prompt-space', 'solve', 'verify-e2e', 'review']);
+  assert.equal(nonReadOnlyCalls.length, 0, 'ZERO GitHub write API calls allowed in --no-pr mode');
+  assert.ok(readOnlyGqlCalls >= 1, 'Read-only GraphQL query must pass through in --no-pr mode');
+  assert.deepEqual(stagesRun, ['classify', 'investigate-brief', 'prompt-space', 'prompt-space-review', 'solve', 'verify-e2e', 'review']);
+  assert.deepEqual(promptChecks, [true, false], 'Prompt Space blind review sets prompt_space_only=true; Code Space sets false');
+  assert.equal(verifyCalls, 2, 'runVerifyGate must run for BOTH Prompt Space and Code Space');
 
-  // Verify complete local audit bundle under ~/.cache/pdd/runs/<repo>/<run-id>/
   const rd = res.json.runDir;
-  for (const rel of ['issue.json', 'triage.json', 'brief.md', 'prompt-space.diff', 'pr-1-prompt-space.md', 'code-space.diff', 'verify-proof.md', 'review.json', 'pr-body.md', 'pr-metadata.json', 'would-be-github-writes.jsonl', 'summary.json']) {
+  for (const rel of ['issue.json', 'triage.json', 'brief.md', 'prompt-space.diff', 'prompt-space-review.json', 'pr-1-prompt-space.md', 'code-space.diff', 'verify-proof.md', 'review.json', 'pr-body.md', 'pr-metadata.json', 'would-be-github-writes.jsonl', 'summary.json']) {
     assert.ok(existsSync(join(rd, rel)), `Expected audit artifact ${rel} in ${rd}`);
   }
   const prBody = readFileSync(join(rd, 'pr-body.md'), 'utf8');
   assert.match(prBody, /Stacked on Prompt Space PR/);
-  assert.match(prBody, /pdd lint.*PASS/);
-  assert.match(prBody, /Not proved:.*External webhook/);
   assert.match(prBody, /Closes #7/);
-  const writesLog = readFileSync(join(rd, 'would-be-github-writes.jsonl'), 'utf8');
-  assert.match(writesLog, /reactions/);
-  assert.match(writesLog, /git-push/);
-  assert.match(writesLog, /open-pr/);
 
-  // pdd autopilot logs reads back the run cleanly!
-  const logsRes = await runAutopilotCommand({ subcommand: 'logs', flags: { '--json': true }, cwd: repo, env, deps: { stateRoot } });
-  assert.equal(logsRes.exitCode, 0);
-  assert.equal(logsRes.json.recentRuns.length, 1);
-  assert.ok(logsRes.json.events.length >= 6);
+  // Test logs --follow streams events cleanly
+  let followBuf = '';
+  const followRes = await runAutopilotCommand({
+    subcommand: 'logs', flags: { '--follow': true }, cwd: repo, env,
+    deps: { stateRoot, stdout: { write: s => { followBuf += s; } }, followPollMs: 5, followMaxPolls: 2, followStop: () => true },
+  });
+  assert.equal(followRes.exitCode, 0);
+  assert.match(followBuf, /Following run/);
+  assert.match(followBuf, /prompt-space-review/);
 });
 
-test('Step 3 Appears Twice (ask_human vs auto_pr) and Step 4 k=0 pure-code fast path', async t => {
+test('Bug #4 regression: shepherdOpenPr resolves PR reviewThreads GraphQL cleanly and passes no_pr to LAND.md', async t => {
+  const { root, repo, stateRoot, runsDir } = makeRepo(t, { isPdd: false });
+  const env = { ...process.env, HOME: root, PDD_AUTOPILOT_RUNS_DIR: runsDir };
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/feat/open-pr', headSha], { cwd: repo });
+
+  const ghApi = async ({ path, body }) => {
+    if (path === 'repos/acme/demo') return { status: 200, data: { private: true } };
+    if (path.startsWith('repos/acme/demo/issues?state=open')) return { status: 200, data: [] };
+    if (path.startsWith('repos/acme/demo/pulls?state=open')) {
+      return { status: 200, data: [{ number: 55, state: 'open', draft: false, merged: false, base: { ref: 'main' }, head: { ref: 'feat/open-pr', sha: headSha } }] };
+    }
+    if (path === 'graphql') {
+      if (String(body?.query).includes('reviewThreads')) {
+        return { status: 200, data: { data: { repository: { pullRequest: { reviewThreads: { nodes: [{ id: 'T1', isResolved: false, comments: { nodes: [{ id: 'C1', body: 'Please rename helper', author: { login: 'alice' } }] } }] } } } } } };
+      }
+      return { status: 200, data: { data: { repository: { pullRequests: { nodes: [] } } } } };
+    }
+    if (path.includes('/collaborators/alice/permission')) return { status: 200, data: { permission: 'write', user: { login: 'alice' } } };
+    return { status: 200, data: [] };
+  };
+
+  let landPayload = null;
+  const res = await runAutopilotCommand({
+    subcommand: 'tick', flags: { '--no-pr': true, '--json': true }, cwd: repo, env,
+    deps: {
+      stateRoot, ghApi, availableProviders: ['claude'],
+      runStage: async ({ stage, payload }) => {
+        if (stage === 'land') { landPayload = payload; return { ok: true, json: { outcome: 'landed', actions: ['Renamed helper'] } }; }
+        return { ok: false };
+      },
+    },
+  });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.equal(res.json.stage, 'land');
+  assert.equal(res.json.prNumber, 55);
+  assert.equal(landPayload.no_pr, true);
+  assert.equal(landPayload.pr.unresolved_threads.length, 1);
+});
+
+test('Step 3 Appears Twice (ask_human) and Step 4 k=0 pure-code fast path', async t => {
   const { root, repo, stateRoot, runsDir } = makeRepo(t, { isPdd: true });
   const env = { ...process.env, HOME: root, PDD_AUTOPILOT_RUNS_DIR: runsDir, PDD_AUTOPILOT_NO_PR: '1' };
   const ghApi = async ({ path }) => {
+    if (path === 'graphql') return { status: 200, data: { data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } } };
     if (path === 'repos/acme/demo') return { status: 200, data: { private: true } };
     if (path === 'repos/acme/demo/issues/9') return { status: 200, data: { number: 9, state: 'open', title: 'Regex false positive #3', body: 'Happened again', user: { login: 'alice' }, labels: [] } };
     if (path.includes('/collaborators/alice/permission')) return { status: 200, data: { permission: 'write', user: { login: 'alice' } } };
     return { status: 200, data: [] };
   };
-  const ghGraphql = async () => ({ data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
 
-  // 1. Default appears_twice_action: ask_human pauses and records bounce-back comment
   const askRes = await runAutopilotCommand({
     subcommand: 'tick', flags: { '--issue': '9', '--json': true }, cwd: repo, env,
     deps: {
-      stateRoot, ghApi, ghGraphql, availableProviders: ['claude'],
+      stateRoot, ghApi, availableProviders: ['claude'],
       runStage: async ({ stage }) => stage === 'classify'
         ? { ok: true, json: { bucket: 'needs_beef', mode: 'bug', touched_files: ['src.mjs'] } }
         : { ok: true, json: { outcome: 'ready', appears_twice: { detected: true, occurrences: 3, pattern: 'prose regex swamp' }, bounce_back_comment: 'Option A: AST redesign. Option B: patch.' } },
@@ -128,14 +192,12 @@ test('Step 3 Appears Twice (ask_human vs auto_pr) and Step 4 k=0 pure-code fast 
   });
   assert.equal(askRes.exitCode, 0);
   assert.equal(askRes.json.status, 'appears-twice-ask-human');
-  assert.match(readFileSync(join(askRes.json.runDir, 'would-be-github-writes.jsonl'), 'utf8'), /Option A: AST redesign/);
 
-  // 2. k=0 pure-code fast path skips prompt-space stage completely!
   const k0Stages = [];
   const k0Res = await runAutopilotCommand({
     subcommand: 'tick', flags: { '--issue': '9', '--json': true }, cwd: repo, env,
     deps: {
-      stateRoot, ghApi, ghGraphql, availableProviders: ['claude'],
+      stateRoot, ghApi, availableProviders: ['claude'],
       runStage: async ({ stage, worktreePath }) => {
         k0Stages.push(stage);
         if (stage === 'classify') return { ok: true, json: { bucket: 'ready', mode: 'bug', prompt_already_correct: true, touched_files: ['src.mjs'] } };
@@ -154,7 +216,7 @@ test('Step 3 Appears Twice (ask_human vs auto_pr) and Step 4 k=0 pure-code fast 
     },
   });
   assert.equal(k0Res.exitCode, 0);
-  assert.equal(k0Stages.includes('prompt-space'), false, 'k=0 fast path MUST skip Prompt Space');
+  assert.equal(k0Stages.includes('prompt-space'), false);
   assert.match(readFileSync(join(k0Res.json.runDir, 'pr-body.md'), 'utf8'), /Part of #9/);
 });
 

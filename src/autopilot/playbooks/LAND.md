@@ -9,6 +9,7 @@ You are shepherding an open pull request that received new trusted human review 
    - Genuine ambiguity or product fork -> stop with `outcome: "needs-person"` and 1 concise plain-English question.
    - False positive -> explain politely with code/test evidence (`[push back]`).
 3. Never weaken, skip, or silence CI checks; never force-push `main`.
+4. If `no_pr: true` in `input.json`: commit locally only — NEVER run `git push`, `gh pr`, or `gh issue`.
 
 ## Required JSON Output (`out.json`)
 ```json

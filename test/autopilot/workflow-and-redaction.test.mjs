@@ -126,6 +126,14 @@ test('ejectPlaybook copies safely, requires --force to overwrite, and rejects sy
   const second = ejectPlaybook('WORKFLOW.md', { cwd: repo, force: true });
   assert.equal(second.overwritten, true);
   assert.match(readFileSync(second.writtenPath, 'utf8'), /mode: observe/);
+
+  // Symlink target MUST be rejected even with --force
+  const outside = join(repo, 'outside.txt');
+  writeFileSync(outside, 'keep', 'utf8');
+  mkdirSync(join(repo, '.pdd', 'autopilot'), { recursive: true });
+  symlinkSync(outside, join(repo, '.pdd', 'autopilot', 'REVIEW.md'));
+  assert.throws(() => ejectPlaybook('REVIEW.md', { cwd: repo, force: true }), err => err.code === 'symlink_rejected');
+  assert.equal(readFileSync(outside, 'utf8'), 'keep');
 });
 
 test('secret-redaction scrubs tokens, webhooks, credentials, and fails closed', () => {

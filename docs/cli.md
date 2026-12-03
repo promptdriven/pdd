@@ -135,7 +135,7 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot setup [--profile laptop\|server\|custom] [--interval MIN] [--workers N] [--budget-mode subscription\|api] [--daily-usd USD] [--worktree-root PATH] [--yes] [--json]` | Run the one-time 3-question machine setup wizard to write ~/.config/pdd/machine.json with laptop or server defaults, detected AI CLIs, and budget limits. |
+| `pdd autopilot setup [--profile laptop\|server\|custom] [--builder CLI] [--interval MIN] [--workers N] [--budget-mode subscription\|api] [--daily-usd USD] [--worktree-root PATH] [--yes] [--json]` | Run the one-time 3-question machine setup wizard to write ~/.config/pdd/machine.json with laptop or server defaults, detected AI CLIs, and budget limits. |
 | `pdd autopilot doctor [--json]` | Run a read-only health check of machine.json, installed AI CLIs, gh CLI, and live RAM/disk/CPU headroom. |
 | `pdd autopilot logs [--run ID] [--follow] [--tail N] [--json]` | Inspect Autopilot stage events and local run artifacts stored under ~/.cache/pdd/runs/. |
 | `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|server\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` | Start Autopilot for this repository using machine.json and trusted WORKFLOW.md; pass --once to run one tick or --no-pr to audit locally with zero GitHub writes. |

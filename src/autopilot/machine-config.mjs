@@ -37,10 +37,10 @@ export const MACHINE_PROFILES = Object.freeze({
 });
 
 const KNOWN_CLIS = Object.freeze([
-  { name: 'claude', family: 'anthropic', authDirs: ['.claude'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
-  { name: 'codex', family: 'openai', authDirs: ['.codex'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { name: 'agy', family: 'google', authDirs: ['.gemini', '.antigravity'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
-  { name: 'gemini', family: 'google', authDirs: ['.gemini'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
+  { name: 'claude', family: 'anthropic', authFiles: ['.claude/.credentials.json', '.claude.json'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
+  { name: 'codex', family: 'openai', authFiles: ['.codex/auth.json'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { name: 'agy', family: 'google', authFiles: ['.gemini/antigravity-cli/jetski_state.pbtxt', '.gemini/antigravity-cli/auth.json', '.gemini/antigravity-cli/oauth_creds.json', '.gemini/oauth_creds.json', '.config/antigravity/credentials.json'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { name: 'gemini', family: 'google', authFiles: ['.gemini/oauth_creds.json'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
 ]);
 
 const ROLE_NAMES = Object.freeze(['intake', 'builder', 'reviewer', 'fast']);
@@ -75,7 +75,9 @@ export function detectInstalledClis({ env = process.env, fs = nativeFs, home } =
   for (const spec of KNOWN_CLIS) {
     const binPath = findBin(spec.name);
     if (!binPath) continue;
-    const loggedInHint = spec.authDirs.some(d => { try { return fs.existsSync(join(baseHome, d)); } catch { return false; } });
+    const loggedInHint = spec.authFiles.some(rel => {
+      try { const st = fs.statSync(join(baseHome, rel)); return st.isFile() && st.size > 0; } catch { return false; }
+    });
     const entry = { name: spec.name, family: spec.family, binPath, loggedInHint };
     detected.push(entry);
     byName[spec.name] = entry;
@@ -84,10 +86,12 @@ export function detectInstalledClis({ env = process.env, fs = nativeFs, home } =
 }
 
 function defaultRolesFromClis(detectedClis = []) {
-  const primary = detectedClis[0]?.name ?? 'claude';
-  const primaryFam = detectedClis[0]?.family ?? 'anthropic';
-  const cross = detectedClis.find(c => c.family !== primaryFam)?.name ?? primary;
-  const fast = detectedClis.find(c => c.name === 'gemini' || c.name === 'claude')?.name ?? primary;
+  const authed = detectedClis.filter(c => c.loggedInHint);
+  const pool = authed.length > 0 ? authed : detectedClis;
+  const primary = pool[0]?.name ?? 'claude';
+  const primaryFam = pool[0]?.family ?? 'anthropic';
+  const cross = pool.find(c => c.family !== primaryFam)?.name ?? primary;
+  const fast = pool.find(c => c.name === 'gemini' || c.name === 'claude')?.name ?? primary;
   return {
     intake: { cli: primary, model: '', effort: 'high' },
     builder: { cli: primary, model: '', effort: 'medium' },
@@ -257,13 +261,30 @@ export async function runAutopilotDoctor({ cwd = process.cwd(), env = process.en
     return { ok: false, checks, machineConfigPath: resolveMachineConfigPath({ env, home }), profile: null, detectedClis: [], summary: 'Autopilot doctor found invalid machine.json.' };
   }
   const { detected } = detectInstalledClis({ env, fs, home });
-  checks.push({ name: 'ai-clis', ok: detected.length > 0, detail: detected.length > 0 ? detected.map(c => `${c.name}(${c.family})`).join(', ') : 'none detected in PATH (install claude, codex, agy, or gemini)' });
-  let ghOk = false;
+  const signedInCount = detected.filter(c => c.loggedInHint).length;
+  checks.push({
+    name: 'ai-clis',
+    ok: detected.length > 0,
+    detail: detected.length > 0
+      ? detected.map(c => `${c.name}(${c.family}: ${c.loggedInHint ? 'signed-in' : 'needs-login'})`).join(', ')
+      : 'none detected in PATH (install claude, codex, agy, or gemini)',
+    signedInCount,
+  });
+  let ghOk = false, ghDetail = 'gh CLI not available in PATH';
   try {
-    if (execFn) { const r = await execFn('gh', ['auth', 'status'], { cwd, env }); ghOk = r?.exitCode === 0; }
-    else { execFileSync('gh', ['--version'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }); ghOk = true; }
-  } catch {}
-  checks.push({ name: 'github-cli', ok: ghOk, detail: ghOk ? 'gh available' : 'gh CLI not available in PATH' });
+    if (execFn) {
+      const r = await execFn('gh', ['auth', 'status'], { cwd, env });
+      ghOk = r?.exitCode === 0;
+      ghDetail = ghOk ? 'gh authenticated' : 'gh not signed in (run `gh auth login`)';
+    } else {
+      execFileSync('gh', ['auth', 'status'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 });
+      ghOk = true;
+      ghDetail = 'gh authenticated';
+    }
+  } catch (err) {
+    ghDetail = err?.code === 'ENOENT' ? 'gh CLI not available in PATH' : 'gh installed but not signed in (run `gh auth login`)';
+  }
+  checks.push({ name: 'github-cli', ok: ghOk, detail: ghDetail });
   const res = await readResources({ cwd }, { includeGuard: true }).catch(() => null);
   const gib = 1024 ** 3, freeRam = res?.memory?.available != null ? Number((res.memory.available / gib).toFixed(1)) : null, freeDisk = res?.disk?.available != null ? Number((res.disk.available / gib).toFixed(1)) : null;
   const ramOk = freeRam === null || freeRam >= loaded.config.min_free_ram_gb, diskOk = freeDisk === null || freeDisk >= loaded.config.min_free_disk_gb;

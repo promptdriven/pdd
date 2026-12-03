@@ -102,6 +102,19 @@ export function buildProviderInvocation(rawOpts = {}) {
     if (hasCtrl(model) || !model.trim() || model.startsWith('-')) fail('invalid provider model', 'invalid_provider_command');
     if (!argv.slice(cmdStart + 1).some(a => a === '--model' || a === '-m' || a.startsWith('--model='))) argv = spliceFlags(argv, ['--model', model], cmdStart);
   }
+  const effort = typeof opts.effort === 'string' ? opts.effort.trim().toLowerCase() : '';
+  if (effort && ['low', 'medium', 'high', 'xhigh'].includes(effort)) {
+    const curRest = argv.slice(cmdStart + 1);
+    if (exe === 'codex' && !curRest.some(a => a.includes('model_reasoning_effort'))) argv = spliceFlags(argv, ['-c', `model_reasoning_effort=${effort}`], cmdStart);
+    else if (exe === 'claude' && !curRest.some(a => a === '--effort' || a.startsWith('--effort='))) argv = spliceFlags(argv, ['--effort', effort === 'xhigh' ? 'high' : effort], cmdStart);
+    else if (isAgy(name, exe) && !curRest.some(a => a === '--effort' || a.startsWith('--effort='))) argv = spliceFlags(argv, ['--effort', effort], cmdStart);
+  }
+  if (typeof opts.runDir === 'string' && opts.runDir && !hasCtrl(opts.runDir) && !opts.runDir.startsWith('-')) {
+    const curRest = argv.slice(cmdStart + 1);
+    if ((isAgy(name, exe) || (!opts.readOnly && exe === 'codex')) && !curRest.some(a => a === '--add-dir' || a.startsWith('--add-dir='))) {
+      argv = spliceFlags(argv, ['--add-dir', opts.runDir], cmdStart);
+    }
+  }
   if (typeof opts.logFilePath === 'string' && opts.logFilePath) {
     if (hasCtrl(opts.logFilePath) || opts.logFilePath.startsWith('-')) fail('invalid logFilePath', 'invalid_provider_command');
     if (isAgy(name, exe) && !argv.slice(cmdStart + 1).some(a => a === '--log-file' || a.startsWith('--log-file='))) argv = spliceFlags(argv, ['--log-file', opts.logFilePath], cmdStart);
@@ -124,14 +137,63 @@ function readOutJsonFile(outJsonPath) {
   try { return tryParseObj(readFileSync(outJsonPath, 'utf8')); } catch { return null; }
 }
 
+function findLastBalancedJsonObject(text) {
+  if (typeof text !== 'string' || !text.includes('{')) return null;
+  const spans = [], stack = [];
+  let inStr = false, esc = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; }
+    else if (ch === '"') inStr = true;
+    else if (ch === '{') stack.push(i);
+    else if (ch === '}' && stack.length > 0) { const start = stack.pop(); if (stack.length === 0) spans.push([start, i + 1]); }
+  }
+  for (let k = spans.length - 1; k >= 0; k -= 1) {
+    const obj = tryParseObj(text.slice(spans[k][0], spans[k][1]));
+    if (obj) return obj;
+  }
+  return null;
+}
+
+function extractJsonFromText(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const direct = tryParseObj(text);
+  if (direct) return direct;
+  const fencedMatches = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
+    const obj = tryParseObj(fencedMatches[i][1]);
+    if (obj) return obj;
+  }
+  return findLastBalancedJsonObject(text);
+}
+
 function extractStdoutJson(stdout) {
   const trimmed = String(stdout ?? '').trim();
   if (!trimmed) return { json: null, text: '', usage: null, numTurns: null, deniedActions: [], frameError: null };
   const direct = tryParseObj(trimmed);
   const lines = direct ? [direct] : trimmed.split(/\r?\n/).map(tryParseObj).filter(Boolean);
-  let text = trimmed, json = null, usage = null, numTurns = null, frameError = null;
+  let text = trimmed, deltaText = '', json = null, usage = null, numTurns = null, frameError = null;
   const deniedActions = [];
   for (const obj of lines) {
+    // agy stream-json step_update delta accumulation
+    if (obj.event === 'step_update') {
+      const su = isObj(obj.step_update) ? obj.step_update : obj;
+      if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') deltaText += su.text_delta;
+      if (isObj(su.usage)) usage = { ...su.usage, cost_usd: num(su.usage.cost_usd ?? su.usage.total_cost_usd) };
+      continue;
+    }
+    // agy stream-json result frame (nested in obj.result or flat)
+    if (obj.event === 'result') {
+      const r = isObj(obj.result) ? obj.result : obj;
+      if (isObj(r.usage)) usage = { ...r.usage, cost_usd: num(r.usage.cost_usd ?? r.usage.total_cost_usd) };
+      if (num(r.num_turns) !== null) numTurns = r.num_turns;
+      if (Array.isArray(r.denied_actions)) deniedActions.push(...r.denied_actions);
+      if (r.error) frameError = typeof r.error === 'string' ? r.error : (r.error.message || JSON.stringify(r.error));
+      if (typeof r.status === 'string' && !/^(?:success|ok|completed)$/i.test(r.status)) frameError = frameError || `provider status: ${r.status}`;
+      if (typeof r.response === 'string') { text = r.response; json = extractJsonFromText(r.response) ?? json; }
+      continue;
+    }
+    if (obj.event === 'init') continue;
     if (isObj(obj.usage) || num(obj.total_cost_usd ?? obj.cost_usd) !== null) {
       usage = { ...(isObj(obj.usage) ? obj.usage : {}), cost_usd: num(obj.total_cost_usd ?? obj.cost_usd ?? obj.usage?.cost_usd) };
     }
@@ -139,15 +201,18 @@ function extractStdoutJson(stdout) {
     if (Array.isArray(obj.denied_actions)) deniedActions.push(...obj.denied_actions);
     if (obj.is_error || obj.type === 'error' || obj.type === 'turn.failed') frameError = obj.error?.message || (typeof obj.error === 'string' ? obj.error : null) || obj.message || 'provider error';
     if (isObj(obj.structured_output)) json = obj.structured_output;
-    else if (typeof obj.result === 'string') { text = obj.result; json = tryParseObj(obj.result) ?? json; }
-    else if (typeof obj.response === 'string') { text = obj.response; json = tryParseObj(obj.response) ?? json; }
-    else if (obj.type === 'item.completed' && typeof obj.item?.text === 'string') { text = obj.item.text; json = tryParseObj(obj.item.text) ?? json; }
+    else if (typeof obj.result === 'string') { text = obj.result; json = extractJsonFromText(obj.result) ?? json; }
+    else if (typeof obj.response === 'string') { text = obj.response; json = extractJsonFromText(obj.response) ?? json; }
+    else if (obj.type === 'item.completed' && typeof obj.item?.text === 'string') { text = obj.item.text; json = extractJsonFromText(obj.item.text) ?? json; }
+    else if (obj.type === 'assistant') {
+      const c = obj.message?.content ?? obj.content;
+      const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.map(p => (typeof p?.text === 'string' ? p.text : '')).join('') : '');
+      if (t) { text = t; json = extractJsonFromText(t) ?? json; }
+    }
     else if (!obj.type && !obj.event) json = obj;
   }
-  if (!json) {
-    const fenced = /```json\s*([\s\S]*?)```\s*$/i.exec(text);
-    if (fenced) json = tryParseObj(fenced[1]);
-  }
+  if (!json && deltaText) { text = deltaText; json = extractJsonFromText(deltaText); }
+  if (!json) json = extractJsonFromText(text);
   return { json, text, usage, numTurns, deniedActions, frameError };
 }
 

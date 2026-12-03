@@ -22,9 +22,8 @@ Check open issues AND closed issues/merged PRs:
 ## Plain-English Bounce-Back Rule
 If still ambiguous, missing repro steps, or requiring a human product decision, NEVER guess. Return `outcome: "needs_person"` with **one short, friendly plain-English `bounce_back_comment`** stating: (1) exact files/PRs you checked, (2) why you paused, and (3) the exact 1–2 facts or A/B choice needed to resume automatically on reply.
 
-## Outputs
-1. Write concise 4-section Markdown to `<runDir>/brief.md`: `Root Cause`, `Acceptance Criteria & Cousin Cases`, `Out of Scope`, `Live Verification Plan`.
-2. Write JSON to `out.json`:
+## Outputs (Read-Only Sandbox Safe)
+Do NOT write or modify files in read-only mode. Return ONLY one valid JSON object to stdout (Autopilot saves `brief.md` from `brief_markdown` and `out.json` for you):
 ```json
 {
   "outcome": "ready",
