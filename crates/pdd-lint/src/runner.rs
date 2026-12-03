@@ -656,7 +656,7 @@ fn runtime_findings(
                 spec.category,
                 &cause.severity,
                 &message,
-                &format_diagnostic_line(&spec, &cause.severity),
+                format_diagnostic_line(&spec, &cause.severity),
             )
         })
         .collect())
