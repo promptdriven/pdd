@@ -152,26 +152,29 @@ test('Bug #8 regression: doctor checks real gh auth status and flags unauthentic
   assert.match(ghCheck.detail, /gh auth login/);
 });
 
-test('#154 regression: empty ~/.claude and ~/.codex dirs report loggedInHint=false while signed-in agy is preferred', t => {
+test('#154 regression: empty dirs & onboarding-only ~/.claude.json report loggedInHint=false while signed-in agy owns all 4 roles', t => {
   const root = makeTmp(t, 'pdd-auth-files-');
   const binDir = join(root, 'bin');
   const home = join(root, 'home');
   mkdirSync(binDir, { recursive: true });
   mkdirSync(join(home, '.claude'), { recursive: true }); // empty dir!
+  writeFileSync(join(home, '.claude.json'), JSON.stringify({ firstStartTime: '2026-12-03T02:34:00Z', machineID: 'abc', userID: 'xyz' }), 'utf8'); // onboarding-only, NOT signed in!
   mkdirSync(join(home, '.codex'), { recursive: true });  // empty dir!
   mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
-  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'), 'state: ok\n', 'utf8');
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'oauth-token-present\n', 'utf8');
   for (const name of ['claude', 'codex', 'agy']) {
     const p = join(binDir, name);
     writeFileSync(p, '#!/bin/sh\necho ok\n', 'utf8');
     chmodSync(p, 0o755);
   }
   const det = detectInstalledClis({ env: { HOME: home, PATH: binDir }, home });
-  assert.equal(det.byName.claude.loggedInHint, false, 'empty ~/.claude dir must NOT report signed in');
+  assert.equal(det.byName.claude.loggedInHint, false, 'onboarding-only ~/.claude.json must NOT report signed in');
   assert.equal(det.byName.codex.loggedInHint, false, 'empty ~/.codex dir must NOT report signed in');
   assert.equal(det.byName.agy.loggedInHint, true);
 
   const cfg = defaultMachineConfig({ profile: 'server', detectedClis: det.detected, env: { HOME: home } });
+  assert.equal(cfg.roles.intake.cli, 'agy');
   assert.equal(cfg.roles.builder.cli, 'agy');
   assert.equal(cfg.roles.reviewer.cli, 'agy');
+  assert.equal(cfg.roles.fast.cli, 'agy');
 });

@@ -37,10 +37,10 @@ export const MACHINE_PROFILES = Object.freeze({
 });
 
 const KNOWN_CLIS = Object.freeze([
-  { name: 'claude', family: 'anthropic', authFiles: ['.claude/.credentials.json', '.claude.json'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
-  { name: 'codex', family: 'openai', authFiles: ['.codex/auth.json'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { name: 'agy', family: 'google', authFiles: ['.gemini/antigravity-cli/jetski_state.pbtxt', '.gemini/antigravity-cli/auth.json', '.gemini/antigravity-cli/oauth_creds.json', '.gemini/oauth_creds.json', '.config/antigravity/credentials.json'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { name: 'gemini', family: 'google', authFiles: ['.gemini/oauth_creds.json'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
+  { name: 'claude', family: 'anthropic', authFiles: ['.claude/.credentials.json'], jsonAuthFiles: [{ path: '.claude.json', keys: ['oauthAccount', 'primaryApiKey'] }], envKeys: ['ANTHROPIC_API_KEY'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
+  { name: 'codex', family: 'openai', authFiles: ['.codex/auth.json'], envKeys: ['OPENAI_API_KEY'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { name: 'agy', family: 'google', authFiles: ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/antigravity-cli/auth.json', '.gemini/antigravity-cli/oauth_creds.json', '.config/antigravity/credentials.json', ...(process.platform === 'darwin' ? ['.gemini/antigravity-cli/jetski_state.pbtxt'] : [])], envKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], defaultModel: '', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { name: 'gemini', family: 'google', authFiles: ['.gemini/oauth_creds.json'], envKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], defaultModel: '', efforts: ['low', 'medium', 'high'] },
 ]);
 
 const ROLE_NAMES = Object.freeze(['intake', 'builder', 'reviewer', 'fast']);
@@ -75,9 +75,17 @@ export function detectInstalledClis({ env = process.env, fs = nativeFs, home } =
   for (const spec of KNOWN_CLIS) {
     const binPath = findBin(spec.name);
     if (!binPath) continue;
-    const loggedInHint = spec.authFiles.some(rel => {
+    const hasAuthFile = spec.authFiles.some(rel => {
       try { const st = fs.statSync(join(baseHome, rel)); return st.isFile() && st.size > 0; } catch { return false; }
     });
+    const hasJsonAuth = (spec.jsonAuthFiles ?? []).some(({ path: rel, keys }) => {
+      try {
+        const obj = JSON.parse(fs.readFileSync(join(baseHome, rel), 'utf8'));
+        return isPlainObj(obj) && keys.some(k => Boolean(own(obj, k)));
+      } catch { return false; }
+    });
+    const hasEnvKey = (spec.envKeys ?? []).some(k => typeof own(env, k) === 'string' && own(env, k).trim().length > 0);
+    const loggedInHint = hasAuthFile || hasJsonAuth || hasEnvKey;
     const entry = { name: spec.name, family: spec.family, binPath, loggedInHint };
     detected.push(entry);
     byName[spec.name] = entry;

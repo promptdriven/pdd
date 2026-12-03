@@ -50,7 +50,7 @@ function probeAvailableProviders(provs, env, f = nativeFs) {
 
 function isReadOnlyGraphqlQuery(query) {
   const stripped = String(query ?? '').replace(/^(?:\s|#[^\r\n]*\r?\n?)*/u, '');
-  return /^(?:query\b|\{)/i.test(stripped);
+  return /^(?:query\b|\{)/i.test(stripped) && !/\bmutation\b/i.test(stripped);
 }
 
 function makeGhClient({ ghApi, ghGraphql, repository, env, stateRoot, noPr = false, bundle = null } = {}) {
