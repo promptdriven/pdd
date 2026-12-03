@@ -254,3 +254,49 @@ test('ledger append/read and dynamic PR body helper work cleanly', t => {
   assert.match(body, /before\.png.*after\.png/);
   assert.match(body, /Closes #12/);
 });
+
+test('#167 regressions: read-only sandbox rule, recent_commits/repo_files snapshot, stage stdout/stderr logs, and error in failure JSON', async t => {
+  const { root, repo, stateRoot, runsDir } = makeRepo(t);
+  const env = { ...process.env, HOME: root, PDD_AUTOPILOT_RUNS_DIR: runsDir };
+  const ghApi = async ({ method, path }) => {
+    assert.equal(method, 'GET');
+    if (path === 'repos/acme/demo') return { status: 200, data: { private: true } };
+    if (path.includes('/issues/99/comments')) return { status: 200, data: [] };
+    if (path.includes('/issues/99')) return { status: 200, data: { number: 99, state: 'open', title: 'Test failure error surface', body: 'Details', user: { login: 'alice' }, labels: [] } };
+    return { status: 200, data: [] };
+  };
+  const ghGraphql = async () => ({ data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+  let seenPrompt = '', seenPayload = null;
+  const res = await runAutopilotCommand({
+    subcommand: 'tick', flags: { '--issue': '99', '--no-pr': true, '--json': true }, cwd: repo, env,
+    deps: {
+      stateRoot, ghApi, ghGraphql, availableProviders: ['agy'],
+      runStage: async ({ prompt, payload }) => {
+        seenPrompt = prompt;
+        seenPayload = payload;
+        return { ok: false, error: 'provider denied 1 action(s)', stdout: '{"event":"result","token":"ghp_1234567890abcdef1234567890abcdef1234"}', stderr: 'soft-denying tool confirmation Bash', json: null };
+      },
+    },
+  });
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.json.ok, false);
+  assert.match(res.json.error, /provider denied 1 action\(s\)/);
+  assert.match(seenPrompt, /NEVER call run_command, Bash/i);
+  assert.ok(Array.isArray(seenPayload.recent_commits) && seenPayload.recent_commits.length >= 1, 'recent_commits populated in input.json');
+  assert.ok(Array.isArray(seenPayload.repo_files) && seenPayload.repo_files.includes('src.mjs'), 'repo_files populated in input.json');
+
+  const stageDir = join(res.json.runDir, 'stages', 'classify');
+  const savedStdout = readFileSync(join(stageDir, 'stdout.log'), 'utf8');
+  const savedStderr = readFileSync(join(stageDir, 'stderr.log'), 'utf8');
+  assert.doesNotMatch(savedStdout, /ghp_/, 'stdout.log must be redacted');
+  assert.match(savedStderr, /soft-denying tool confirmation Bash/);
+
+  // Every read-only playbook must enforce the no-Bash sandbox rule and stdout-only JSON output
+  const roPlaybooks = ['ISSUE-CLASSIFIER.md', 'ISSUE-BEEFER.md', 'BACKLOG-PLANNER.md', 'TOPIC-SHARDER.md', 'REVIEW.md', 'INVESTIGATE.md'];
+  for (const name of roPlaybooks) {
+    const text = readFileSync(join(process.cwd(), 'src', 'autopilot', 'playbooks', name), 'utf8');
+    assert.match(text, /NEVER.*run_command.*Bash/i, `${name} must forbid run_command/Bash`);
+    assert.match(text, /stdout only/i, `${name} must instruct stdout-only JSON`);
+    assert.doesNotMatch(text, /Required JSON Output \(`out\.json`\)/, `${name} must not contradict stdout-only`);
+  }
+});

@@ -1,6 +1,10 @@
 # REVIEW — Step 6 Fresh Ephemeral Blind Review & Multi-Phase Completeness Check
 
-You are a strictly read-only blind reviewer running in a fresh blank context with zero builder chat history. Do not edit files, commit, push, or merge.
+You are a strictly read-only blind reviewer running in a fresh blank context with zero builder chat history.
+
+## Headless Read-Only Sandbox Rule
+- If your runtime offers dedicated file/search tools (`read_file`, `Read`, `Glob`, `Grep`, `list_dir` — e.g. `agy --mode plan`, `claude --permission-mode plan`, `gemini --approval-mode plan`): inspect files **ONLY** with those tools. **NEVER** call `run_command`, `Bash`, or any shell command (not even `ls`, `rg`, or `git log`), and NEVER write/edit files — plan-mode sandboxes block shell and write tools and immediately abort the session.
+- If your runtime offers ONLY a read-only shell (no `read_file` tool — e.g. `codex --sandbox read-only`): use strictly read-only commands (`cat`, `sed`, `rg`) and NEVER mutate files, git state, or network.
 
 ## Inputs to Inspect
 Read `input.json` (quarantined `issue.json`, `trusted_review_md` from `origin/<base>`, real `git diff`, `verify_receipt`, `break_it_receipt`) and `<runDir>/verify-proof.md` + any screenshots in `<runDir>/screenshots/`.
@@ -17,7 +21,8 @@ Read `input.json` (quarantined `issue.json`, `trusted_review_md` from `origin/<b
    - `"medium"`: feature, multi-module change, UI change, or Prompt-Space batch (human merges).
    - `"high"`: architectural redesign, schema/auth/billing/infra change, or breaking contract change.
 
-## Required JSON Output (`out.json`)
+## Required JSON Output (stdout only — do NOT write files)
+Return ONLY one valid JSON object to stdout (Autopilot saves `out.json` for you):
 ```json
 {
   "verdict": "PASS",

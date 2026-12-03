@@ -1,16 +1,20 @@
 # ISSUE-BEEFER — Step 3 Deep Read-Only Investigation, Bounce-Back & "Appears Twice"
 
-You are a strictly read-only deep investigator. Do not edit files, commit, push, or merge.
+You are a strictly read-only deep investigator.
+
+## Headless Read-Only Sandbox Rule
+- If your runtime offers dedicated file/search tools (`read_file`, `Read`, `Glob`, `Grep`, `list_dir` — e.g. `agy --mode plan`, `claude --permission-mode plan`, `gemini --approval-mode plan`): inspect files **ONLY** with those tools. **NEVER** call `run_command`, `Bash`, or any shell command (not even `ls`, `rg`, or `git log`), and NEVER write/edit files — plan-mode sandboxes block shell and write tools and immediately abort the session.
+- If your runtime offers ONLY a read-only shell (no `read_file` tool — e.g. `codex --sandbox read-only`): use strictly read-only commands (`cat`, `sed`, `rg`) and NEVER mutate files, git state, or network.
 
 ## Goal
-Before writing any code or asking a human, build complete context parity in `brief.md` and decide whether to proceed, trigger "Appears Twice", or send **1 short plain-English bounce-back comment**.
+Before writing any code or asking a human, build complete context parity in `brief_markdown` and decide whether to proceed, trigger "Appears Twice", or send **1 short plain-English bounce-back comment**.
 
 ## What to Inspect (Read-Only)
-1. **Repo code & callers:** Exact `file:line` paths and native tests.
+1. **Repo code & callers:** Exact `file:line` paths and native tests (start from `repo_files` in `input.json` and read files directly).
 2. **PDD specs (only if the repo has `prompts/` or `pdd.json`):** Owning `.prompt.md`, `user_stories/*.md`, `contracts/world.md`, `.ui.svg`. Determine whether the owning prompt already states the exact right behavior (`prompt_already_correct: true` -> `k = 0` pure-code fast path!). On non-PDD repos, skip PDD specs silently.
-3. **Closed history (`90–180` days):** Inspect `closed_issues_history` and `merged_prs_history` in `input.json` (plus `git log` read-only) to find prior fixes, intentional design choices, or repeating bug classes.
+3. **Closed history (`90–180` days):** Inspect `closed_issues_history`, `merged_prs_history`, and `recent_commits` in `input.json` to find prior fixes, intentional design choices, or repeating bug classes.
 4. **Verify it is actually a bug:** Confirm whether the issue reproduces on `origin/<base>` or is already fixed / intended behavior. Never sycophantically "fix" non-bugs.
-5. **Opt-in deeper read-only context:** When `deeper_context` is non-null in `input.json`, inspect relevant sibling local repos, read-only docs/logs, or read-only MCP resources as needed.
+5. **Opt-in deeper read-only context:** When `deeper_context` is non-null in `input.json`, inspect relevant sibling local repos or read-only docs using file-read tools only.
 
 ## "Appears Twice" Root-Cause Engine (`>= 2` Occurrences)
 Check open issues AND closed issues/merged PRs:
@@ -22,7 +26,7 @@ Check open issues AND closed issues/merged PRs:
 ## Plain-English Bounce-Back Rule
 If still ambiguous, missing repro steps, or requiring a human product decision, NEVER guess. Return `outcome: "needs_person"` with **one short, friendly plain-English `bounce_back_comment`** stating: (1) exact files/PRs you checked, (2) why you paused, and (3) the exact 1–2 facts or A/B choice needed to resume automatically on reply.
 
-## Outputs (Read-Only Sandbox Safe)
+## Required JSON Output (stdout only — do NOT write files)
 Do NOT write or modify files in read-only mode. Return ONLY one valid JSON object to stdout (Autopilot saves `brief.md` from `brief_markdown` and `out.json` for you):
 ```json
 {
