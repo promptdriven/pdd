@@ -62,7 +62,7 @@ Catalog exactly 7 Autopilot routes, all executed by [Autopilot CLI and ledger](.
 
 ## Metrics route
 
-- `metrics` (`metrics`, local `metrics`, [Universal Autopilot metrics CLI](metrics-command.prompt.md)): repeatable `--repo` (text, `repeat: true`), `--tz` (text), `--day-start` (text), `--window` (text), `--since` (text), `--until` (text), `--json` (flag), `--markdown` (flag), `--offline` (flag). Form: `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR|today|yesterday] [--since ISO] [--until ISO] [--markdown|--json] [--offline]`. Surfaced under the `Autopilot (pdd autopilot --help)` group in root help.
+- `metrics` (`metrics`, local `metrics`, [Universal Autopilot metrics CLI](metrics-command.prompt.md)): repeatable `--repo` (text, `repeat: true`), `--tz` (text), `--day-start` (text), `--days` (text), `--weeks` (text), `--by` (text, completion choices `day|week`), `--window` (text), `--since` (text), `--until` (text), `--scope` (text, completion choices `autopilot|all`), `--details` (flag), `--json` (flag), `--markdown` (flag), `--offline` (flag). Form: `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N|--weeks N|--window DUR|today|yesterday] [--by day|week] [--since ISO] [--until ISO] [--scope autopilot|all] [--details] [--markdown|--json] [--offline]`. Surfaced under the `Autopilot (pdd autopilot --help)` group in root help.
 
 ## Shell, help, and version routes
 

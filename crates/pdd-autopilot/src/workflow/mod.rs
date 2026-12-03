@@ -81,7 +81,15 @@ const RESOURCES_KEYS: &[&str] = &[
 ];
 const RESOURCE_PROFILES: &[&str] = &["laptop", "vm", "custom"];
 const HOOK_KEYS: &[&str] = &["after_create", "before_remove"];
-const METRICS_KEYS: &[&str] = &["timezone", "day_start", "window"];
+const METRICS_KEYS: &[&str] = &[
+    "timezone",
+    "day_start",
+    "window",
+    "days",
+    "weeks",
+    "by",
+    "scope",
+];
 const PROVIDER_KEYS: &[&str] = &[
     "family",
     "cmd",
@@ -137,11 +145,19 @@ pub struct WorkflowHooks {
     pub before_remove: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowMetrics {
     pub timezone: String,
     pub day_start: String,
     pub window: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weeks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -665,8 +681,9 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$").expect("re")
     });
     let day_re = DAY_START_RE.get_or_init(|| Regex::new(r"^([01]\d|2[0-3]):[0-5]\d$").expect("re"));
-    let win_re = WINDOW_RE
-        .get_or_init(|| Regex::new(r"(?i)^(?:today|yesterday|([1-9]\d{0,3})([hd]))$").expect("re"));
+    let win_re = WINDOW_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:today|yesterday|([1-9]\d{0,3})([hdw]))$").expect("re")
+    });
 
     check_keys(raw, TOP_KEYS, "")?;
     let mode = match raw.get("mode") {
@@ -907,11 +924,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         }
     };
     let metrics = match raw.get("metrics") {
-        None => WorkflowMetrics {
-            timezone: String::new(),
-            day_start: String::new(),
-            window: String::new(),
-        },
+        None => WorkflowMetrics::default(),
         Some(Value::Object(mobj)) => {
             check_keys(mobj, METRICS_KEYS, "metrics.")?;
             let timezone = match mobj.get("timezone") {
@@ -949,10 +962,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                     };
                     if let (Some(n_m), Some(u_m)) = (caps.get(1), caps.get(2)) {
                         let n: u64 = n_m.as_str().parse().unwrap_or(u64::MAX);
-                        let cap = if u_m.as_str().eq_ignore_ascii_case("h") {
-                            8760
-                        } else {
-                            365
+                        let cap = match u_m.as_str().to_ascii_lowercase().as_str() {
+                            "h" => 8760,
+                            "d" => 365,
+                            _ => 52,
                         };
                         if n > cap {
                             return Err(WorkflowError::new(
@@ -972,10 +985,64 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                     ));
                 }
             };
+            let days = match mobj.get("days") {
+                None => None,
+                Some(v) => Some(req_int(Some(v), 1, 365, "metrics.days")?),
+            };
+            let weeks = match mobj.get("weeks") {
+                None => None,
+                Some(v) => Some(req_int(Some(v), 1, 52, "metrics.weeks")?),
+            };
+            let by = match mobj.get("by") {
+                None => None,
+                Some(Value::String(s)) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if norm != "day" && norm != "week" {
+                        return Err(WorkflowError::new(
+                            "metrics.by must be day or week",
+                            "invalid_field",
+                            Some("metrics.by"),
+                        ));
+                    }
+                    Some(norm)
+                }
+                _ => {
+                    return Err(WorkflowError::new(
+                        "metrics.by must be day or week",
+                        "invalid_field",
+                        Some("metrics.by"),
+                    ));
+                }
+            };
+            let scope = match mobj.get("scope") {
+                None => None,
+                Some(Value::String(s)) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if norm != "autopilot" && norm != "all" {
+                        return Err(WorkflowError::new(
+                            "metrics.scope must be autopilot or all",
+                            "invalid_field",
+                            Some("metrics.scope"),
+                        ));
+                    }
+                    Some(norm)
+                }
+                _ => {
+                    return Err(WorkflowError::new(
+                        "metrics.scope must be autopilot or all",
+                        "invalid_field",
+                        Some("metrics.scope"),
+                    ));
+                }
+            };
             WorkflowMetrics {
                 timezone,
                 day_start,
                 window,
+                days,
+                weeks,
+                by,
+                scope,
             }
         }
         _ => {

@@ -262,7 +262,7 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
         &["accounts", "status", "--json"][..],
         &["accounts", "auto", "status"][..],
         &["accounts", "sync", "--quiet"][..],
-        &["metrics", "--json"][..],
+        &["metrics", "--repo", "acme/demo", "--offline", "--json"][..],
         &["autopilot", "status", "--json"][..],
         &["autopilot", "investigate", "--json"][..],
     ] {

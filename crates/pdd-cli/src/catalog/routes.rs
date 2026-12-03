@@ -20,6 +20,8 @@ const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
 const CHOICES_9: &[&str] = &["observe", "auto"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
 const CHOICES_11: &[&str] = &["laptop", "vm", "custom"];
+const CHOICES_12: &[&str] = &["day", "week"];
+const CHOICES_13: &[&str] = &["autopilot", "all"];
 
 pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
     RouteSpec {
@@ -647,8 +649,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::repeatable_text("--repo"), OptionSpec::text("--tz"), OptionSpec::text("--day-start"), OptionSpec::text("--window"), OptionSpec::text("--since"), OptionSpec::text("--until"), OptionSpec::flag("--json"), OptionSpec::flag("--markdown"), OptionSpec::flag("--offline")],
-        forms: &[HelpForm { form: "pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR|today|yesterday] [--since ISO] [--until ISO] [--markdown|--json] [--offline]", description: "Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration." }],
+        options: &[OptionSpec::repeatable_text("--repo"), OptionSpec::text("--tz"), OptionSpec::text("--day-start"), OptionSpec::text("--days"), OptionSpec::text("--weeks"), OptionSpec::text_with_choices("--by", CHOICES_12), OptionSpec::text("--window"), OptionSpec::text("--since"), OptionSpec::text("--until"), OptionSpec::text_with_choices("--scope", CHOICES_13), OptionSpec::flag("--details"), OptionSpec::flag("--json"), OptionSpec::flag("--markdown"), OptionSpec::flag("--offline")],
+        forms: &[HelpForm { form: "pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N|--weeks N|--window DUR|today|yesterday] [--by day|week] [--since ISO] [--until ISO] [--scope autopilot|all] [--details] [--markdown|--json] [--offline]", description: "Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary." }],
         hidden_forms: &[],
     },
     RouteSpec {

@@ -23,11 +23,11 @@ const TOP_KEYS = new Set([
   'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'metrics', 'resources', 'providers',
 ]);
 const HOOK_KEYS = new Set(['after_create', 'before_remove']);
-const METRICS_KEYS = new Set(['timezone', 'day_start', 'window']);
+const METRICS_KEYS = new Set(['timezone', 'day_start', 'window', 'days', 'weeks', 'by', 'scope']);
 const RESOURCES_KEYS = new Set(['profile', 'max_parallel', 'min_free_ram_gb', 'min_free_disk_gb', 'max_cpu_load', 'quota_backoff_ms']);
 const RESOURCE_PROFILES = new Set(['laptop', 'vm', 'custom']);
 const METRICS_DAY_START_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-const METRICS_WINDOW_RE = /^(?:today|yesterday|([1-9]\d{0,3})([hd]))$/i;
+const METRICS_WINDOW_RE = /^(?:today|yesterday|([1-9]\d{0,3})([hdw]))$/i;
 const PROVIDER_KEYS = new Set(['family', 'cmd', 'read_only_cmd', 'prompt_via', 'model', 'account_pool']);
 const ESC_MAP = { '\\': '\\', '"': '"', '/': '/', n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', '0': '\0' };
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
@@ -339,8 +339,20 @@ export function validateWorkflowConfig(raw) {
   if (mTz) { try { new Intl.DateTimeFormat('en-US', { timeZone: mTz }).format(new Date(0)); } catch { fail(`metrics.timezone "${mTz}" is invalid`, 'invalid_field', 'metrics.timezone'); } }
   if (typeof mDay !== 'string' || (mDay && !METRICS_DAY_START_RE.test(mDay))) fail('metrics.day_start must be HH:MM', 'invalid_field', 'metrics.day_start');
   const mWinMatch = typeof mWin === 'string' && mWin ? METRICS_WINDOW_RE.exec(mWin) : null;
-  if (typeof mWin !== 'string' || (mWin && (!mWinMatch || (mWinMatch[2] && Number(mWinMatch[1]) > (mWinMatch[2].toLowerCase() === 'h' ? 8760 : 365))))) fail('metrics.window is invalid', 'invalid_field', 'metrics.window');
+  if (typeof mWin !== 'string' || (mWin && (!mWinMatch || (mWinMatch[2] && Number(mWinMatch[1]) > (mWinMatch[2].toLowerCase() === 'h' ? 8760 : (mWinMatch[2].toLowerCase() === 'd' ? 365 : 52)))))) fail('metrics.window is invalid', 'invalid_field', 'metrics.window');
   const metrics = { timezone: mTz, day_start: mDay, window: mWin };
+  if (own(rawMetrics, 'days') !== undefined) metrics.days = reqInt(own(rawMetrics, 'days'), 1, 365, 'metrics.days');
+  if (own(rawMetrics, 'weeks') !== undefined) metrics.weeks = reqInt(own(rawMetrics, 'weeks'), 1, 52, 'metrics.weeks');
+  if (own(rawMetrics, 'by') !== undefined) {
+    const mBy = own(rawMetrics, 'by');
+    if (typeof mBy !== 'string' || !['day', 'week'].includes(mBy.trim().toLowerCase())) fail('metrics.by must be day or week', 'invalid_field', 'metrics.by');
+    metrics.by = mBy.trim().toLowerCase();
+  }
+  if (own(rawMetrics, 'scope') !== undefined) {
+    const mScope = own(rawMetrics, 'scope');
+    if (typeof mScope !== 'string' || !['autopilot', 'all'].includes(mScope.trim().toLowerCase())) fail('metrics.scope must be autopilot or all', 'invalid_field', 'metrics.scope');
+    metrics.scope = mScope.trim().toLowerCase();
+  }
   const rawResVal = own(raw, 'resources'), rawRes = rawResVal === undefined ? {} : rawResVal;
   if (!isPlainObj(rawRes)) fail('resources must be a mapping', 'invalid_field', 'resources');
   checkKeys(rawRes, RESOURCES_KEYS, 'resources.');
