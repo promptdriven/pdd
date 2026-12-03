@@ -222,6 +222,7 @@ const isStandaloneProgramTarget = word =>
   typeof word === 'string' && (/\.prompt\.md$/i.test(word) || basename(word).toLowerCase() === 'app-map.json');
 const SKIP_SKILL_SYNC_ROUTES = new Set([
   'help', 'version', 'version-detailed', 'completion',
+  'autopilot-setup', 'autopilot-doctor', 'autopilot-logs',
   'autopilot-start', 'autopilot-stop', 'autopilot-status',
   'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
   'metrics',
@@ -418,6 +419,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     } catch { /* An optional PATH diagnostic never prevents the requested command. */ }
   }
   const code = await (async () => { switch (plan.local) {
+    case 'autopilot-setup': case 'autopilot-doctor': case 'autopilot-logs':
     case 'autopilot-start': case 'autopilot-stop': case 'autopilot-status':
     case 'autopilot-tick': case 'autopilot-cluster': case 'autopilot-investigate': case 'autopilot-eject': {
       try {
@@ -1049,7 +1051,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       }
     } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-setup', 'autopilot-doctor', 'autopilot-logs', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {

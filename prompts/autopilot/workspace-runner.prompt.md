@@ -1,118 +1,18 @@
-# Autopilot workspace runner and child execution boundary
+# Autopilot workspace runner and OS process-group boundary
 
-Own `src/autopilot/workspace-runner.mjs`. It builds strictly allowlisted
-child environments, manages isolated per-issue git worktrees and bounded hooks,
-classifies runner failures mechanically without prose regexes, and supervises
-bounded stage execution with PID-reuse-safe process-group termination,
-activity watchdogs, resource caps, and outbound secret redaction.
+Own `src/autopilot/workspace-runner.mjs`. It builds strictly allowlisted secret-free child environments, creates/removes flat 1-hop git worktrees (supporting stacked Prompt-Space -> Code-Space branches), enforces OS process-group reaping (`SIGTERM -> SIGKILL`) and optional low CPU priority (`nice +10`) on laptops, classifies runner failures cleanly, and executes AI stages with clean file handoffs (`input.json` -> `out.json`).
 
 ## Domain decisions
 
-- **Dual-allowlisted child environment (`buildChildEnv`).** Enforces a strict
-  allowlist on both `baseEnv` and `providerEnv` plus an unconditional forbidden
-  guard on both. Preserves safe runtime variables from `baseEnv` (`HOME`,
-  `PATH`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`, `TERM`,
-  `COLORTERM`, `TZ`, `XDG_*`, upper/lower `HTTP_PROXY`/`HTTPS_PROXY`/
-  `NO_PROXY`/`ALL_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `NODE_EXTRA_CA_CERTS`) and scoped provider variables from `providerEnv` via
-  own-property lookup (`Object.hasOwn`): built-in `providerName` receives only
-  its own subset (with `PDD_CODEX_GATEWAY_GRANT` strictly restricted to
-  `codex`), non-empty unknown/custom `providerName` receives an empty allow-set
-  (zero built-in config dirs or gateway grants), and omitted `providerName`
-  allows built-in config/endpoint vars excluding `PDD_CODEX_GATEWAY_GRANT`.
-  Unconditionally strips `GH_TOKEN`, `GITHUB_TOKEN`, `GITHUB_PAT`, `GH_*`,
-  `GITHUB_*`, `PDD_*TOKEN*`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `AWS_*`,
-  `SLACK_*`, `DISCORD_*`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `BASH_ENV`,
-  `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `GIT_ASKPASS`, `SSH_ASKPASS`,
-  `PDD_TEST_ENV_*`, parent harness markers (`CLAUDECODE`, `CLAUDE_CODE_*`,
-  `CLAUDE_PID`, `CODEX_THREAD_ID`, `CODEX_SANDBOX*`, `GEMINI_CLI_SESSION*`,
-  `AGY_SESSION*`), cross-provider API keys, generic secret-suffix keys (the
-  strict allowlist also excludes all non-allowlisted ambient variables),
-  prototype keys, non-strings, and NUL values.
-- **Isolated per-issue worktree creation (`createIssueWorktree`).** Validates
-  `repoRoot`, positive integer `issueNumber`, strict git `baseRef` (rejecting
-  shell metacharacters and invalid ref syntax with `invalid_base_ref`), and
-  NUL-free `hooks.after_create` before running `git worktree add` (zero orphan
-  worktrees on `invalid_hook`), then resolves the exact commit SHA from
-  `origin/<base>` via `git rev-parse --verify origin/<branch>^{commit}` (never
-  falling back to local `HEAD`). Places worktrees under `worktreeRoot` or
-  `join(autopilotStateRoot({ env }), 'worktrees', shortHash(realRepoRoot))`
-  (refusing symlinks, `/`, and `repoRoot`). Never reuses a closed/merged PR
-  branch (`priorPrClosedOrMerged`) or an existing local/remote branch or
-  directory collision; generates a fresh unique nonce topic branch
-  `pdd/issue-<N>-<nonce>` and matching directory. Runs optional
-  `hooks.after_create` with allowlisted env, bounded timeout, and
-  process-group termination, rolling back the worktree and branch on failure
-  (non-zero exit, signal, timeout, stall, cap, or error) and throwing
-  `hook_after_create_failed` with redacted error text.
-- **Safe worktree removal (`removeIssueWorktree`).** Refuses unsafe targets
-  with `unsafe_worktree_path`: `/`, `repoRoot`, ancestors of `repoRoot`,
-  symlinks or non-directories (`lstatSync`), paths outside `worktreeRoot`
-  (`realpathSync`, canonicalizing `dirname(resolvedTarget)` when target is
-  already absent on disk so symlinked parent roots like macOS `/var` prune
-  cleanly), and any path not registered as a linked worktree in
-  `git worktree list --porcelain` (unless already absent on disk inside an
-  explicit verified `worktreeRoot`). Runs optional `hooks.before_remove` with
-  bounded timeout without aborting cleanup on hook failure, removes the
-  worktree (`git worktree remove --force`), and unconditionally runs
-  `git worktree prune`.
-- **Mechanical failure classification (`classifyRunnerFailure`).** Uses zero
-  English-judgment prose regexes. Applies deterministic precedence: explicit
-  `capExceeded`, `outputLimitExceeded` (`output_limit_exceeded`), `aborted`,
-  `stalled`, or `timedOut` map to `bucket: 'cap'` (`retryable: false`);
-  network/DNS/socket errnos, `ENOENT`/`EACCES`, account pool codes
-  (`all_cooling`, `account_unavailable`, `rate_limited`, `auth_failed`), HTTP
-  `401`/`403`/`429`/`5xx`, POSIX exit `126`/`127`, and mechanical stderr
-  errno/HTTP/RFC status-reason (`401 Unauthorized`, `403 Forbidden`,
-  `429 Too Many Requests`, `500 Internal Server Error`, `502 Bad Gateway`,
-  `503 Service Unavailable`, `504 Gateway Timeout`)/machine-code tokens
-  (including `authentication failed` / `authentication required`, normalized to
-  snake_case) map to `bucket: 'outage'` (`retryable: true`, parking without
-  burning repair rounds); signal kills (`exitSignal`) map to `bucket: 'code'`
-  with `reason: 'signal_<SIG>'`, and all other failures map to `bucket: 'code'`
-  (`retryable: false`).
-- **Bounded stage supervision (`runStageInWorktree`).** Registers host secrets
-  in memory, acquires a provider account (returning `outage` without spawning
-  on `all_cooling`), builds allowlisted child env (passing `providerEnv` only
-  when `account.status === 'ok'`, never a host-env clone on `'none'`) and
-  shell-free provider invocation (forwarding `extraArgs`), runs a POSIX
-  process-group-liveness supervisor (`detached` on POSIX, `process.kill(-pid, 0)`
-  check keeping `SIGKILL` armed while stubborn grandchildren survive past child
-  exit, clearing `killTimer` immediately on clean group exit for PID-reuse
-  safety, destroying stuck stdio pipes on stop, and never signaling real OS
-  groups for mocked `spawnFn` without `killFn`), enforces total wall-clock
-  timeout, activity/stall watchdog (default `min(timeoutMs, 10m)`, overridable
-  via `limits.stallTimeoutMs`/`stall_timeout_ms`), `signal` abort,
-  `maxOutputBytes` (default `8 MiB`), and streaming + post-run `max_turns` and
-  `max_cost_usd` caps, forwards `providerArgv: [inv.bin, ...inv.args]` into
-  `parseProviderOutput` so custom-named `agy` aliases keep `agy` fail-closed
-  locks, fails closed on `exitCode: null`/signal/abort/overflow, redacts
-  `parsed.text`, `text`, `stdout`, `stderr`, and `error` via `redactOutbound`
-  and `parsed.json`/`json` via `redactJsonLine` (preserving numeric `*_tokens`
-  and valid JSON fields; `deniedActions` redacted by `parseProviderOutput`), and
-  unconditionally unlinks `promptFileToCleanup` and releases the account lease
-  in `finally` (forwarding redacted `reason` when `rateLimited`).
-
-| Operation | Guard / invariant | Failure or refusal outcome |
-|---|---|---|
-| `buildChildEnv` | Dual allowlist + own-property scoping + forbidden guard | Strips ambient tokens, harness markers, gateway grants, cross-provider keys |
-| `createIssueWorktree` | Exact `origin/<base>` SHA + pre-add hook validation + no reuse | Cuts fresh nonce branch; rolls back on `after_create` failure |
-| `removeIssueWorktree` | `lstatSync` + `realpathSync` (incl. missing parent) + worktree list | Throws `unsafe_worktree_path`; always prunes valid targets |
-| `classifyRunnerFailure` | Mechanical caps, abort/overflow, errnos, HTTP, signals | Deterministic `cap`, `outage` (`retryable`), or `code` |
-| `runStageInWorktree` | Account lease + group-liveness kill + no `null->0` + full redaction | Enforces caps/signals; cleans prompt file + lease with reason in `finally` |
+- **Secret-free child environment (`buildChildEnv`).** Copies only safe runtime variables (`HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`, `TERM`, `COLORTERM`, `TZ`, `XDG_*`, proxies, TLS certs) and provider-scoped config/endpoint variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `AGY_HOME`, etc.), unconditionally stripping `GH_TOKEN`, `GITHUB_TOKEN`, API keys, parent harness markers, and generic secret-suffix keys.
+- **Flat 1-hop worktrees (`createIssueWorktree`, `removeIssueWorktree`).** Never modifies uncommitted edits in the user's checkout. Supports creating a branch off `origin/<base>` or stacking a Code-Space branch directly on top of a Prompt-Space `baseBranch` commit (Greg's 2-PR style). Validates `worktreeRoot`, rejects symlinks, and cleans up bounded `after_create` / `before_remove` hooks.
+- **OS process-group reaping (`SIGTERM -> SIGKILL`).** Spawns every child detached in its own OS process group on POSIX; timeouts, stalls, aborts, cap violations, or completion reap `-child.pid` (`SIGTERM`, wait `graceMs`, then `SIGKILL`) so zero orphan dev servers or zombie processes remain. On laptops (`osLowPriority: true`), runs children with OS low priority (`nice -n 10` when available).
+- **Clean stage execution and file handoffs (`runStageInWorktree`).** Acquires a non-credit provider account lease (`allow_reset_credits: false` hard lock), passes `outJsonPath` for Anthropic-harness file handoff, enforces turn/cost/timeout/stall/output caps, classifies failures into `outage` / `cap` / `code`, redacts all outputs, and releases leases cleanly in `finally`.
 
 ## Public contract
 
-- `buildChildEnv({ baseEnv?, providerEnv?, readOnly?, providerName? }) -> Record<string, string>`
-- `createIssueWorktree({ repoRoot, baseRef?, issueNumber, worktreeRoot?, hooks?, priorPrClosedOrMerged?, env?, gitExec?, spawnFn?, killFn?, hookTimeoutMs?, now?, nonceFn? }) -> Promise<{ worktreePath: string, branchName: string, baseSha: string, hookResult: { exitCode: number|null, exitSignal: string|null, timedOut: boolean, stalled: boolean, stderr: string }|null }>`
-- `removeIssueWorktree({ repoRoot, worktreePath, worktreeRoot?, hooks?, env?, gitExec?, spawnFn?, killFn?, hookTimeoutMs? }) -> Promise<{ removed: boolean, pruned: boolean, worktreePath: string, hookResult: { exitCode: number|null, exitSignal: string|null, timedOut: boolean, stalled: boolean, stderr: string }|null }>`
-- `classifyRunnerFailure({ exitCode?, exitSignal?, stderr?, error?, timedOut?, stalled?, aborted?, outputLimitExceeded?, capExceeded? }) -> { bucket: 'code'|'outage'|'cap', retryable: boolean, reason: string }`
-- `runStageInWorktree({ stage, worktreePath, providerName, providerConfig, readOnly?, prompt, limits?, stateRoot?, env?, hooks?, modelOverride?, logFilePath?, signal?, spawnFn?, killFn?, accountAdapter?, now? }) -> Promise<{ ok: boolean, stage: string, provider: string, readOnly: boolean, exitCode: number|null, exitSignal: string|null, timedOut: boolean, stalled: boolean, aborted: boolean, outputLimitExceeded: boolean, capExceeded: string|null, durationMs: number, parsed: open object|null, text: string, json: open object|null, stdout: string, stderr: string, error: string|null, failure: { bucket: 'code'|'outage'|'cap', retryable: boolean, reason: string }|null, skippedCreditCount: number }>`
+- Exports `buildChildEnv`, `createIssueWorktree`, `removeIssueWorktree`, `classifyRunnerFailure`, and `runStageInWorktree`.
 
 ## Dependencies
 
-- Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:path`.
-- Layer-0 state directory helper: `src/shared/state-dir.mjs` (`autopilotStateRoot`, `shortHash`).
-- [Autopilot pluggable providers](./providers.prompt.md)
-- [Autopilot account pool adapter](./account-pool-adapter.prompt.md)
-- [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+- [Account pool adapter](account-pool-adapter.prompt.md), [Providers](providers.prompt.md), and [Secret redaction](secret-redaction.prompt.md).

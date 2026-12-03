@@ -1,118 +1,21 @@
-# Autopilot CLI, workpad, and ledger
+# Autopilot CLI, Steps 0–7 pipeline orchestrator, and JSONL ledger
 
-Own `src/autopilot/cli-and-ledger.mjs`. It provides single persistent redacted
-GitHub workpad formatting, plain append-only redacted JSONL ledger storage with
-zero private database, and orchestration of all seven Autopilot subcommands
-(`eject`, `cluster`, `tick`, `status`, `start`, `stop`, `investigate`) with
-fail-closed safety enforcement and zero English-judgment regexes.
+Own `src/autopilot/cli-and-ledger.mjs`. It dispatches all Autopilot CLI subcommands (`setup`, `doctor`, `logs`, `status`, `start`, `stop`, `cluster`, `tick`, `investigate`, `eject`), persists the append-only redacted JSONL run ledger, orchestrates the Next-Gen AI-first Steps 0–7 pipeline using tiny ~10-line pointer starter prompts and file-based stage handoffs, and enforces the first-class `--no-pr` / `dry_run` (`PDD_AUTOPILOT_NO_PR=1`) zero-spam guard.
 
 ## Domain decisions
 
-- **Single persistent redacted workpad (`formatWorkpadComment`).** Always starts with
-  `## PDD Autopilot Workpad`, renders structured fields (Issue, Stage, Mode, Status, Bundle,
-  Blocked-By, Protected-Hold, PR — `prUrl`, then non-empty string `pr`, then `prNumber`, HEAD,
-  Checks, Next, Updated, optional Question with prompt/options/recommended, and optional
-  `### Refined Spec` from `specMarkdown`/`spec_markdown` redacted via `redactOutbound` before
-  capping at 12,000 chars), passes all text through `redactOutbound` (fail-closed preserves
-  header + `FAIL_CLOSED_REDACTED`), and demotes any subsequent (optionally indented)
-  `## PDD Autopilot Workpad` line to `### PDD Autopilot Workpad` so strictly one workpad heading
-  exists. Updates PATCH in place and record newly POSTed IDs locally so updates never duplicate.
-- **Plain append-only redacted JSONL ledger (`appendLedgerEntry`, `readLedger`).** Validates
-  non-empty control-free `repoKey` and optional `stateRoot`, hashes lowercased `repoKey` via
-  `shortHash` under `<stateRoot|autopilotStateRoot()>/ledger/<hash>.jsonl`, enforces
-  `assertSafePrivateDir` (`0700`), `isPathAtOrInside`, symlink/non-regular refusal, and
-  `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (`0600`) writes strictly through `redactJsonLine`.
-  `readLedger` returns `[]` on `ENOENT`, refuses symlinks/non-files, skips blank or torn JSON
-  lines, and returns the last `limit` plain objects. Never uses SQLite or a private database.
-- **Unified GitHub and Git boundary.** Registers env secrets via `registerEnvSecrets(env)` before
-  work. Normalizes camelCase and kebab-case flags (`--dry-run`/`dryRun`, `--issue`, `--provider`/
-  `--agent`, `--mode`, `--apply`, `--limit`, `--force`, `--once`, `--json`). Uses `deps.ghApi` or
-  shared `createGhApi` (`purpose: 'autopilot'`, `timeout: 45_000`) / `unwrapEnvelope` from `claims-and-trust.mjs`,
-  bridging `ghGraphql` over `ghApi('POST', 'graphql', ...)` when `deps.ghGraphql` is omitted.
-- **Fail-closed subcommand safety and resource custody.** Never executes self-mutating commands
-  (`npm install -g`, `git pull --ff-only`). Loads `WORKFLOW.md` and playbooks strictly from
-  trusted `origin/<base>` with bundled fallback. Enforces mode precedence: non-dry-run
-  `--mode observe` calls `clearBreakerState` (clearing sticky `auto`), while `--mode observe
-  --dry-run` enforces `observe` without mutating disk; an active breaker forces `observe`;
-  `status --json` reports top-level `mode` (`effectiveMode`), `configuredMode`, `effectiveMode`, `breaker`, `runner`,
-  `capacity` (live machine headroom & throttle reasons via `parallel-scheduler.mjs`), and `recentLedger`; `start` persists
-  resolved resource limits (`--profile`, `--concurrency`, `--min-free-ram-gb`, `--min-free-disk-gb`, `--max-cpu-load`);
-  `--mode auto` fails closed (exit `2`) when trusted `WORKFLOW.md` is not `auto`. Strips untrusted fork comments via
-  `filterTrustedComments` before prompt assembly on primary issues and bundled children. Default claim `machine` is
-  `m-${shortHash(hostname()).slice(0, 12)}` (never leaks raw hostnames on public GitHub comments; `deps.machine` remains
-  injectable). `cluster` skips comment fetches when own `comments === 0`, passes `repo_files` (<=2,000),
-  `repo_files_truncated`, `recent_commits` (<=30 redacted non-merge subjects on `origin/<base>` else `HEAD`), and
-  `protected_paths`, validates exact 5-bucket JSON (positive `issue`, distinct `duplicate_of`, non-empty `children`,
-  disjoint 6-slot placement), runs `detectDependencyCycles` fail-closed across `dependencies` + `bundles` (`[child, parent]`),
-  under `--apply` pre-queries `fetchBlockedBy` for open batch issues and checks cycles across `[...acc, ...planned, ...bundleEdges]`
-  before `linkBlockedBy`, and logs `independent`, `bundles`, and `dependencies`. `tick` rejects closed issues/PRs on
-  `--issue N` with zero mutations/SOLVE calls, honors machine-constraint flags (throttling non-dry-run ticks when live
-  RAM/disk/CPU/pressure headroom is insufficient), passes `open_issues_summary` (<=50), `base_branch`, `repo_files` (<=2,000),
-  `repo_files_truncated`, and `recent_commits` to triage, and when `--issue` is omitted delegates zero-cost pre-filtering
-  and ordering (`selectTickCandidates`) to `parallel-scheduler.mjs`: skips `pdd:working`, `exclude_labels`, missing
-  `cfg.label` when `require_label` is true, open-PR-linked issues (closing keywords, Autopilot title/branch `issue-N`, or
-  best-effort GraphQL `closingIssuesReferences`), ledger quiet `out-of-scope` skips unless `updated_at` changed or `cfg.label`
-  was newly added, bundled children, GraphQL-blocked issues, and handled workpad statuses (`needs-person`, `duplicate`,
-  `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`, `review-before-exec-hold`, `blocked`,
-  `enqueue-mq`, `merge-squash`, `merge-commit`, `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on
-  a newer trusted non-claim/non-workpad comment. Orders candidates by `cfg.label` first then latest `cluster` `independent`
-  and `bundles` parents, and scans a bounded triage batch (`max_triage_per_tick`, default `10`): runs read-only
-  `ISSUE-CLASSIFIER` (7 classes including `out-of-scope`, 3 modes) before claiming so `out-of-scope` records a quiet ledger
-  skip (`issueUpdatedAt`, `hadLabel`, `reason`) with zero GitHub comments or labels; claims remaining candidates for
-  `ISSUE-BEEFER` (`ready`/`needs-person`), workpad updates (with concise `classification.summary`), and `SOLVE`, releasing
-  each non-ready claim and continuing until ready work is found or the batch exhausts (`triaged-batch` when no PR needs
-  `LAND`). When untargeted non-dry-run `maxParallel > 1` with multiple eligible issues, `executeParallelTick` schedules
-  disjoint ready issues concurrently via `runParallelPool` with live RAM/disk/CPU/quota guards, file/area conflict
-  avoidance, per-issue worktrees, and active-worker registry cleanup while processing all non-ready candidates cleanly.
-  On `repair-exhausted`, workpad `Checks` includes a concise redacted `priorFindings` summary. Posts `specMarkdown` to the
-  single workpad and returns `beef` JSON, enforces nested `try/finally` custody for local lock, claim lease, active-worker
-  registration, and worktree, aborts (`claim-lost`) on failed heartbeat, filters hydrated `bundledChildren`, normalizes
-  `"#N"` in `SOLVE` `closed_issues`, passes `base_branch`, `protected_paths`, `untrusted_script_globs` (`UNTRUSTED_SCRIPT_GLOBS`),
-  and `recent_commits` to `SOLVE` (`base_branch`, `protected_paths`, `recent_commits` to `BREAK-IT`; `recent_commits` to
-  `REVIEW`), guards 0-commit `SOLVE`, honors `--dry-run`, parks Bucket-2 `outage` without burning `max_repair_rounds`, reads
-  changed files via `-z` diff (with `\r?\n` fallback), shares exact-SHA `verifyAndReview(sha)` across `SOLVE` and post-`LAND`
-  SHA changes (on `reviewBeforeExecRequired`, pushes `wt.branchName` to `origin` best-effort and includes it in the workpad;
-  feeds `BREAK-IT` diagnostics; passes 120 KB diff + `base_branch` + `protected_paths` to `REVIEW`, enforcing `must_fix === []`
-  and `<= 7` findings). Reviewer selection never collapses `availableProviders` to `[builderName]` merely because `--provider`
-  chose the builder: uses explicit `deps.availableProviders`, else all configured providers when `deps.runStage`/`deps.spawnFn`
-  is injected, else probes regular executables on `PATH` (via `unwrapEnvArgv`) so cross-family review runs whenever another
-  family is installed and falls back to single-provider `observe` otherwise. `openOrUpdatePr` builds mode-appropriate titles
-  (`Fix`/`Feat`/`Docs`/`Chore #N: ...`), trimmed before and after the 120-char slice, and redacted PR bodies (`+A/-D` across
-  `F` file(s), checks disclosing `--focused`, `BREAK-IT` count, `REVIEW` verdict/family, choices, `Not proved:`, `Closes #N`)
-  and logs `mergeSha`. When `--issue` is omitted and no ready issue is solved, `tick` inspects open non-draft same-repo PRs
-  targeting `cfg.base` without `pdd:working` (prioritizing `cfg.label`), hydrates `GET /pulls/{pr}` when mergeability is
-  absent, queries GraphQL `reviewThreads(first: 100)` + `comments(first: 100)` (fail-closed on truncation) and `check-runs`,
-  strips untrusted comments across all surfaces (skipping handled/clean PRs), honors `--dry-run`, claims remotely (releasing
-  in `finally`) before running `LAND.md` in an isolated `origin/<headRef>` worktree, and updates workpad/ledger.
-  `investigate` maps watched merges via `mergeSha ?? headSha`, runs `checkPostMergeHealth`, and optional `INVESTIGATE.md`.
-  Stage failures surface concise causes (`timedOut`/`stalled`/`exit`/error/schema/stderr) and `command_failed` keeps redacted `stderr`.
-
-| Subcommand / API | Safety / custody invariant | Primary outcome |
-|---|---|---|
-| `formatWorkpadComment` | Header invariant + unconditional `redactOutbound` | Single persistent workpad body (PATCH in place) |
-| `appendLedgerEntry` / `readLedger` | `shortHash`, `0700`/`0600`, `O_NOFOLLOW`, `redactJsonLine` | Plain append-only JSONL; torn-line safe |
-| `eject` / `status` / `start` / `stop` | Trusted `WORKFLOW.md`, atomic runner JSON, zero self-update | Bounded local setup/control + ledger audit |
-| `cluster` | Read-only planner, cycle fail-closed, `--apply` gate | Validated 5-bucket plan + optional `addBlockedBy` |
-| `tick` | Nested lock/claim/worktree `finally`, `--dry-run` read-only | Full classify -> beef -> solve -> verify -> break -> review -> merge-gate |
-| `investigate` | Zero-LLM `checkPostMergeHealth` + read-only `INVESTIGATE.md` | Breaker trip on regression + redacted forensic brief |
+- **First-class `--no-pr` / `dry_run` zero-spam mode.** When `--no-pr`, `--dry-run`, `dry_run: true`, or `PDD_AUTOPILOT_NO_PR=1` is set, Autopilot runs EVERY stage for real (real GitHub reads, real triage/clustering, real deep investigation + 90–180d closed-issue history, real Prompt Space + Code Space edits in local worktrees, real live E2E + Playwright screenshots, real blind review, real dynamic PR body generation) while intercepting EVERY GitHub write and git push and writing complete audit artifacts (`issue.json`, `triage.json`, `brief.md`, `prompt-space.diff`, `code-space.diff`, `verify-proof.md`, `screenshots/`, `review.json`, `pr-body.md`, `would-be-github-writes.jsonl`, `summary.json`) under `~/.cache/pdd/runs/<repo>/<run-id>/`.
+- **Step 0 commands (`setup`, `doctor`, `logs`).** Delegates `setup` and `doctor` to [Machine config](machine-config.prompt.md) (`~/.config/pdd/machine.json`, zero "VM" jargon for laptop users) and `logs` to [Run bundle](run-bundle.prompt.md).
+- **Step 1 front-door gate.** Acquires atomic local tick lock, cleans crash worktrees, checks live machine RAM/disk/CPU/daily-budget headroom, loads trusted `origin/<base>` workflow and `REVIEW.md`, fetches open issues via ETag/304 caching, handles open PRs non-blockingly (only touching PRs with new trusted human review feedback or failed CI), enforces collaborator-only public-repo write guard, strips secrets, and quarantines untrusted issue text in `issue.json`.
+- **Step 2 agnostic 10–1,000+ issue funnel (`cluster` & `tick`).** Uses fast cheap `TOPIC-SHARDER.md` when open issues exceed 30 (skipped on small backlogs), then top-model `BACKLOG-PLANNER.md` / `ISSUE-CLASSIFIER.md` with Universal PR-ability rule into 6 buckets (`ready`, `needs_beef`, `group_together`, `duplicate`, `conflict`, `out_of_scope`), configurable `buffer_minutes` (default `0`), optional `max_open_prs` (default unlimited), and file collision checks. Tracks `out_of_scope` quietly in ledger (`outOfScope` metrics); posts 1 link comment on `duplicate`.
+- **Step 3 deep investigation, bounce-back, and "Appears Twice".** Reacts with `👀` while reading, gathers 90–180 days of closed issues & merged PRs plus opt-in deeper read-only context (strictly disabled for untrusted authors on public repos), and runs `ISSUE-BEEFER.md` -> `brief.md` + `out.json`. Triggers "Appears Twice" at `occurrences >= 2` (`ask_human` pauses with Option A vs B; `auto_pr` builds root-cause redesign directly as an open PR). Posts at most 1 plain-English bounce-back comment when human input is needed and resumes automatically when a trusted human replies.
+- **Step 4 Prompt Space batch first -> Code Space once (+ fast paths).** Auto-detects PDD repos vs non-PDD repos and `k = 0` pure-code bugs (skipping Prompt Space automatically). For PDD `k > 0`, runs `PROMPT-SPACE.md` first in a flat 1-hop worktree (NO hardcoded `src/` blocker in code), verifies with `pdd lint` + `pdd test` + bounded 2-round cross-prompt review, opens `PR 1: Prompt Space` in `2-pr` style (or stays on same branch in `1-pr`), and with `prompt_space_handoff: 'auto-continue'` (default) stacks `PR 2: Code Space` cleanly on top of `PR 1` and runs `SOLVE.md` once.
+- **Steps 5–7 live E2E, blind review, and dynamic PR evidence.** Runs `verify-gate` + `BREAK-IT.md` (surface discovery, Playwright before/after screenshots, repro-twice, deliberate-break & cousin probes, `verify-proof.md` with `Not proved:`) and fresh ephemeral `REVIEW.md` (max `max_repair_rounds`, default `3`). Builds dynamic PR body with `+added/-removed`, all applicable verification evidence, honest `Not proved:`, blind review summary, and `formatClosingLines` (`Closes #N` only if `all_phases_complete === true`, else `Part of #N` + remaining checklist). No Post-Merge Circuit Breaker.
 
 ## Public contract
 
-- `formatWorkpadComment(state = {}, extraSecrets = [], options = {}) -> string`
-- `appendLedgerEntry({ stateRoot?, repoKey, entry, now = Date.now, fs?, env?, extraSecrets? } = {}) -> { ledgerPath: string, line: string, entry: object }`
-- `readLedger({ stateRoot?, repoKey, limit = 50, fs?, env? } = {}) -> Array<object>`
-- `runAutopilotCommand({ subcommand, args = [], flags = {}, cwd = process.cwd(), env = process.env, deps = {} } = {}) -> Promise<{ exitCode: number, stdout: string, stderr: string, json: object|null }>`
+- Exports `formatWorkpadComment`, `formatDynamicPrBody`, `appendLedgerEntry`, `readLedger`, and `runAutopilotCommand`.
 
 ## Dependencies
 
-- Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`.
-- Layer-0 shared primitives: `src/shared/atomic-fs.mjs`, `src/shared/state-dir.mjs`.
-- [Autopilot workflow loader](./workflow-loader.prompt.md)
-- [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
-- [Autopilot claims, trust, and native backlog ordering](./claims-and-trust.prompt.md)
-- [Autopilot pluggable providers](./providers.prompt.md)
-- [Autopilot workspace runner](./workspace-runner.prompt.md)
-- [Autopilot external verification gate](./verify-gate.prompt.md)
-- [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
-- [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
-- [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
+- [Account pool adapter](account-pool-adapter.prompt.md), [Claims and trust](claims-and-trust.prompt.md), [Machine config](machine-config.prompt.md), [Merge gate](merge-and-protected-gate.prompt.md), [Parallel scheduler](parallel-scheduler.prompt.md), [Providers](providers.prompt.md), [Run bundle](run-bundle.prompt.md), [Secret redaction](secret-redaction.prompt.md), [Verify gate](verify-gate.prompt.md), [Workflow loader](workflow-loader.prompt.md), and [Workspace runner](workspace-runner.prompt.md).

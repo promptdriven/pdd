@@ -135,12 +135,15 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--json]` | Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately. |
-| `pdd autopilot stop [--clear-breaker] [--json]` | Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker. |
-| `pdd autopilot status [--json]` | Show Autopilot effective mode, runner state, machine resource capacity, circuit breaker status, and recent ledger entries for this repository. |
-| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|vm\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]` | Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging. |
-| `pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]` | Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links). |
-| `pdd autopilot investigate [--provider NAME] [--json]` | Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook. |
+| `pdd autopilot setup [--profile laptop\|server\|custom] [--interval MIN] [--workers N] [--budget-mode subscription\|api] [--daily-usd USD] [--worktree-root PATH] [--yes] [--json]` | Run the one-time 3-question machine setup wizard to write ~/.config/pdd/machine.json with laptop or server defaults, detected AI CLIs, and budget limits. |
+| `pdd autopilot doctor [--json]` | Run a read-only health check of machine.json, installed AI CLIs, gh CLI, and live RAM/disk/CPU headroom. |
+| `pdd autopilot logs [--run ID] [--follow] [--tail N] [--json]` | Inspect Autopilot stage events and local run artifacts stored under ~/.cache/pdd/runs/. |
+| `pdd autopilot start [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|server\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` | Start Autopilot for this repository using machine.json and trusted WORKFLOW.md; pass --once to run one tick or --no-pr to audit locally with zero GitHub writes. |
+| `pdd autopilot stop [--json]` | Stop Autopilot for this repository. |
+| `pdd autopilot status [--json]` | Show Autopilot machine profile, effective mode, runner state, capacity, daily spend, and recent ledger entries. |
+| `pdd autopilot tick [--issue N] [--mode observe\|auto] [--provider NAME] [--concurrency N] [--profile laptop\|server\|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--pr-style 2-pr\|1-pr] [--no-pr] [--dry-run] [--json]` | Run one full Autopilot tick using trusted base playbooks and machine guards; pass --no-pr or --dry-run to run all stages locally with zero GitHub mutations. |
+| `pdd autopilot cluster [--apply] [--no-pr] [--provider NAME] [--limit N] [--json]` | Shard and cluster open issues into 6 PR-ability buckets with file collision fences (pass --apply to write blocked-by links, or --no-pr to audit locally). |
+| `pdd autopilot investigate [--provider NAME] [--json]` | Inspect recent Autopilot run bundles and JSONL ledger entries with the read-only INVESTIGATE playbook. |
 | `pdd autopilot eject PLAYBOOK [--force] [--json]` | Copy a bundled Autopilot playbook (WORKFLOW.md or .pdd/autopilot/<NAME>) into this repository for local customization; pass --force to overwrite an existing file. |
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--window DUR\|today\|yesterday] [--since ISO] [--until ISO] [--markdown\|--json] [--offline]` | Measure Autopilot PR quality, merge rate, regressions, and run outcomes across one or more repositories for any custom timezone, day boundary, and duration. |
 <!-- END GENERATED: cli-commands:autopilot -->

@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { evaluateMergeGate, matchProtectedPaths } from '../../src/autopilot/merge-and-protected-gate.mjs';
+import { detectBuildScriptEdits, formatClosingLines, isPddRepo, runVerifyGate, verifyReceiptMatchesHead } from '../../src/autopilot/verify-gate.mjs';
+
+const SHA_A = 'a'.repeat(40);
+const SHA_B = 'b'.repeat(40);
+
+test('verify-gate: zero hardcoded src/ Prompt-Space blocker, lean protected-path check, and non-PDD repo auto-detection', async t => {
+  // Normal src/ and test/ edits never trigger reviewBeforeExecRequired
+  assert.equal(detectBuildScriptEdits(['src/app.mjs', 'test/app.test.mjs', 'prompts/app.prompt.md']).hasUntrustedScriptEdits, false);
+  // Immutable protected paths DO trigger
+  assert.equal(detectBuildScriptEdits(['.github/workflows/ci.yml']).hasUntrustedScriptEdits, true);
+  assert.equal(detectBuildScriptEdits(['package.json']).hasUntrustedScriptEdits, true);
+
+  // Non-PDD repo skips pdd lint/test/prove cleanly and runs native verify_command
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-nonpdd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+  writeFileSync(join(dir, 'app.py'), 'def add(a, b): return a + b\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: dir });
+  writeFileSync(join(dir, 'app.py'), 'def add(a, b): return a + b + 0\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'fix'], { cwd: dir });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(isPddRepo(dir), false);
+
+  const ranBins = [];
+  const receipt = await runVerifyGate({
+    worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha,
+    config: { verify_command: 'python3 -c "print(1)"' },
+    execFn: async (bin, args) => { ranBins.push([bin, ...args]); return { exitCode: 0, stdout: '1\n' }; },
+  });
+  assert.equal(receipt.passed, true);
+  assert.equal(receipt.checks.some(c => c.name === 'pdd-lint'), false, 'non-PDD repo skips pdd lint');
+  assert.equal(receipt.checks.some(c => c.name === 'repo-tests'), true);
+  assert.equal(verifyReceiptMatchesHead(receipt, headSha).valid, true);
+  assert.equal(verifyReceiptMatchesHead(receipt, SHA_B).valid, false);
+});
+
+test('Step 6 5-line AI completeness closing lock: Closes #N ONLY when all_phases_complete === true', () => {
+  const full = formatClosingLines([42, 43], { all_phases_complete: true, remaining_items: [] });
+  assert.equal(full.allComplete, true);
+  assert.deepEqual(full.lines, ['Closes #42', 'Closes #43']);
+
+  const partial = formatClosingLines([42], { all_phases_complete: false, remaining_items: ['Phase 2: dark mode', 'Phase 3: export CSV'] });
+  assert.equal(partial.allComplete, false);
+  assert.equal(partial.lines[0], 'Part of #42');
+  assert.ok(partial.lines.includes('- [ ] Phase 2: dark mode'));
+  assert.ok(partial.lines.includes('- [ ] Phase 3: export CSV'));
+
+  // Missing review or missing flag fails closed to Part of #N
+  const missing = formatClosingLines([42], null);
+  assert.equal(missing.allComplete, false);
+  assert.deepEqual(missing.lines, ['Part of #42']);
+});
+
+test('Step 7 lean merge gate: observe default, protected-path hold, and risk-tiered auto mode (no circuit breaker)', () => {
+  const pull = { state: 'open', draft: false, merged: false, base: { ref: 'main', repo: { full_name: 'acme/demo', allow_squash_merge: true } }, head: { sha: SHA_A } };
+  const baseReceipts = (extraRev = {}) => ({
+    verify: { headSha: SHA_A, passed: true, reviewBeforeExecRequired: false, checks: [{ name: 'repo-tests', passed: true, exitCode: 0 }] },
+    breakIt: { headSha: SHA_A, passed: true },
+    review: { headSha: SHA_A, passed: true, verdict: 'PASS', must_fix: [], advisory: [], crossFamily: true, all_phases_complete: true, risk_tier: 'low', ...extraRev },
+  });
+
+  // 1. Default observe mode holds for human merge
+  const obs = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/a.mjs'], config: { mode: 'observe' }, receipts: baseReceipts(), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(obs.action, 'held-observe');
+
+  // 2. Protected path always holds even in auto mode
+  assert.equal(matchProtectedPaths(['WORKFLOW.md']).protected, true);
+  const prot = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['WORKFLOW.md'], config: { mode: 'auto' }, receipts: baseReceipts(), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(prot.action, 'held-protected');
+
+  // 3. Risk-tiered auto mode: Tier 1 small reversible fix auto-merges
+  const tier1 = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/fix.mjs', 'test/fix.test.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts: baseReceipts({ risk_tier: 'low' }), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(tier1.action, 'merge-squash');
+
+  // 4. Risk-tiered auto mode: UI change, >5 files, Prompt-Space batch, or medium/high risk holds for human merge!
+  const uiHold = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/App.tsx'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts: baseReceipts({ risk_tier: 'low' }), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(uiHold.action, 'held-risk-tier');
+  assert.equal(uiHold.reason, 'ui-change-human-merge');
+
+  const medHold = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/a.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts: baseReceipts({ risk_tier: 'medium' }), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(medHold.action, 'held-risk-tier');
+
+  const partialHold = evaluateMergeGate({ pull, baseBranch: 'main', expectedRepo: 'acme/demo', verifiedHeadSha: SHA_A, changedFiles: ['src/a.mjs'], config: { mode: 'auto', merge_strategy: 'squash' }, receipts: baseReceipts({ all_phases_complete: false }), checks: [{ status: 'completed', conclusion: 'success' }], unresolvedThreads: 0 });
+  assert.equal(partialHold.action, 'held-risk-tier');
+});

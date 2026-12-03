@@ -946,6 +946,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Product
   'product.status', 'product.next', 'product.start',
   // Autopilot
+  'autopilot.setup', 'autopilot.doctor', 'autopilot.logs',
   'autopilot.start', 'autopilot.stop', 'autopilot.status',
   'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject',
   // Metrics
@@ -1582,9 +1583,23 @@ test('all 3 product commands work end-to-end on real coffee-pickup product fixtu
   assert.match(bareProduct.stdout, /pdd product status/);
 });
 
-test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
+test('all 10 autopilot commands execute end-to-end safely in isolated temp HOME and repo', async () => {
   const fx = makeIsolatedFixture('autopilot');
   const ghEnv = { PDD_E2E_FAKE_GH: 'ok', PDD_E2E_REPO: 'example/cli-fixture' };
+
+  // 0. autopilot setup, doctor, logs
+  const setupRes = await fx.cli(['autopilot', 'setup', '--profile', 'laptop', '--yes', '--json']);
+  assert.equal(setupRes.code, 0, setupRes.stderr);
+  assert.equal(JSON.parse(setupRes.stdout).config.profile, 'laptop');
+  markExecuted('autopilot.setup');
+  const doctorRes = await fx.cli(['autopilot', 'doctor', '--json']);
+  assert.doesNotMatch(doctorRes.stderr, /ReferenceError|TypeError|SyntaxError/);
+  assert.equal(JSON.parse(doctorRes.stdout || doctorRes.stderr).subcommand, 'doctor');
+  markExecuted('autopilot.doctor');
+  const logsRes = await fx.cli(['autopilot', 'logs', '--json']);
+  assert.equal(logsRes.code, 0, logsRes.stderr);
+  assert.equal(JSON.parse(logsRes.stdout).subcommand, 'logs');
+  markExecuted('autopilot.logs');
 
   // 1. autopilot eject (copies bundled playbook locally and refuses overwrite without --force)
   const ejectRes = await fx.cli(['autopilot', 'eject', 'WORKFLOW.md', '--json']);
@@ -1639,7 +1654,7 @@ test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME a
   markExecuted('autopilot.tick');
 
   // 7. autopilot cluster (validates bounds and runs read-only safely)
-  const clusterBadLimit = await fx.cli(['autopilot', 'cluster', '--limit', '999']);
+  const clusterBadLimit = await fx.cli(['autopilot', 'cluster', '--limit', '1001']);
   assert.equal(clusterBadLimit.code, 2);
   const clusterDry = await fx.cli(['autopilot', 'cluster', '--limit', '5', '--json'], { extraEnv: ghEnv });
   assert.doesNotMatch(clusterDry.stderr, /ReferenceError|TypeError|SyntaxError/);
