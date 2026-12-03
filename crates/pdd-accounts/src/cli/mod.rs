@@ -6,6 +6,7 @@ pub mod format;
 pub mod import_auth;
 pub mod pty_rotate;
 pub mod reset;
+pub mod reset_advisory;
 pub mod share;
 pub mod status_sync;
 
