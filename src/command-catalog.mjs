@@ -309,7 +309,7 @@ const routes = [
     forms: [
       form(
         `pdd ${lint} [TARGET...] [--diff [BASE]] [--no-git] [--json]`,
-        'Run offline structural, SVG, scenario, and diff checks (0 AI, 0 network, read-only). Falls back to a .gitignore-aware filesystem walk when .git is absent or --no-git is passed. Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref.',
+        'Run offline file checks and the runtime client’s local preflight (0 AI, 0 network, read-only). Falls back to a .gitignore-aware filesystem walk when .git is absent or --no-git is passed. Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref.',
       ),
       form(
         `pdd ${lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN]`,

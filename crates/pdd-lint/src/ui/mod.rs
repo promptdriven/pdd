@@ -127,6 +127,8 @@ fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
         }
         outside.push(line);
     }
+    static BLANK_LINE: OnceLock<Regex> = OnceLock::new();
+    let blank_line = BLANK_LINE.get_or_init(|| Regex::new(r"\n[ \t]*\n").expect("re"));
     let text = outside.join("\n");
     let mut pos = 0usize;
     while pos < text.len() {
@@ -134,6 +136,25 @@ fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
             break;
         };
         let start = pos + rel_start;
+        if let Some(tick) = text[pos..start].find('`') {
+            let span = &text[pos + tick..];
+            let content = span.trim_start_matches('`');
+            let opening_len = span.len() - content.len();
+            let paragraph = &content[..blank_line
+                .find(content)
+                .map_or(content.len(), |m| m.start())];
+            let mut rest = paragraph;
+            pos += tick + opening_len;
+            while let Some(close) = rest.find('`') {
+                let run = &rest[close..];
+                rest = run.trim_start_matches('`');
+                if run.len() - rest.len() == opening_len {
+                    pos += paragraph.len() - rest.len();
+                    break;
+                }
+            }
+            continue;
+        }
         let Some(rel_end) = text[start + 4..].find("-->") else {
             return Some("unterminated HTML comment");
         };

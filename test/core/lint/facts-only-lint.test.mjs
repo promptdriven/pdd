@@ -26,8 +26,8 @@ function makeRepo(t, files, { git = true } = {}) {
   return { repo, home: join(scratch, 'home') };
 }
 
-const lintJson = (repo, home) => {
-  const res = spawnSync(process.execPath, [PDD_BIN, 'lint', '--json'], { cwd: repo, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 });
+const lintJson = (repo, home, ...args) => {
+  const res = spawnSync(process.execPath, [PDD_BIN, 'lint', '--json', ...args], { cwd: repo, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 });
   return { status: res.status, doc: JSON.parse(res.stdout) };
 };
 const codes = (doc, code) => doc.findings.filter(f => f.code === code);
@@ -124,7 +124,7 @@ test('a runtime refusal on a prompt still shows when offline lint also has an er
 test('pdd lint keeps its offline result and adds a note when the runtime seam cannot load', t => {
   const { repo, home } = makeRepo(t, { 'prompts/greet.prompt.md': greetPrompt });
   const hook = "import { registerHooks } from 'node:module'; registerHooks({ resolve(s, c, n) { const r = n(s, c); if (r.url && r.url.endsWith('/runtime-seam.mjs')) throw new Error('SEAM_LOAD_FAILURE'); return r; } });";
-  const res = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, PDD_BIN, 'lint', '--json'], { cwd: repo, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 });
+  const res = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, PDD_BIN, 'lint', '--json'], { cwd: repo, env: { ...process.env, HOME: home, PDD_USE_JS: '1' }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(res.status, 0, res.stderr);
   assert.equal(JSON.parse(res.stdout).notes.length, 1);
 });
@@ -132,7 +132,7 @@ test('pdd lint keeps its offline result and adds a note when the runtime seam ca
 test('graph rules report one finding per real cause: direct native-only links and cycle groups', t => {
   const prompt = (title, deps = []) => `# ${title}\n\nDo ${title}.\n\n## Dependencies\n\n${deps.length ? deps.map(d => `- [${d}](${d}.prompt.md)`).join('\n') : 'None.'}\n`;
   const native = '---\nkind: native-only\nreason: Opens a SQLite file.\n---\n\n# Store\n\nStore rows.\n\n## Dependencies\n\nNone.\n';
-  const { repo } = makeRepo(t, {
+  const { repo, home } = makeRepo(t, {
     'prompts/store.prompt.md': native,
     'prompts/repo.prompt.md': prompt('repo', ['store']),
     'prompts/service.prompt.md': prompt('service', ['repo']),
@@ -143,7 +143,7 @@ test('graph rules report one finding per real cause: direct native-only links an
     'prompts/d.prompt.md': prompt('d', ['e']),
     'prompts/e.prompt.md': prompt('e', ['d']),
   });
-  const core = runOfflineLintCore({ cwd: repo });
+  const { doc: core } = lintJson(repo, home);
   const inverted = core.findings.filter(f => f.code === 'inverted-native-only-dependency');
   assert.deepEqual(inverted.map(f => f.path).sort(), ['prompts/api.prompt.md', 'prompts/repo.prompt.md']);
   const cycles = core.findings.filter(f => f.code === 'prompt-dependency-cycle');
@@ -153,12 +153,12 @@ test('graph rules report one finding per real cause: direct native-only links an
 test('SVG prompt comment check skips inline code spans but still flags a real broken comment', t => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text x="1" y="20">OK</text></svg>\n';
   const promptText = extra => `# Screen\n\n![Screen](screen.ui.svg)\n\nA comment starts with \`<!--\` and ends with \`-->\`; \`\`<!-- x\`\` is code too.\n${extra}\n## Dependencies\n\nNone.\n`;
-  const { repo } = makeRepo(t, { 'prompts/screen.ui.svg': svg, 'prompts/screen.prompt.md': promptText('') });
+  const { repo, home } = makeRepo(t, { 'prompts/screen.ui.svg': svg, 'prompts/screen.prompt.md': promptText('') });
   const svgXml = core => core.findings.filter(f => f.code === 'svg-invalid-xml');
-  assert.equal(svgXml(runOfflineLintCore({ cwd: repo })).length, 0);
+  assert.equal(svgXml(lintJson(repo, home).doc).length, 0);
 
   writeFileSync(join(repo, 'prompts/screen.prompt.md'), promptText('\n<!-- never closed\n'));
-  assert.equal(svgXml(runOfflineLintCore({ cwd: repo })).length, 1);
+  assert.equal(svgXml(lintJson(repo, home).doc).length, 1);
 });
 
 test('scenario size comes from the runtime warning only; old lint.scenario config is ignored with a note', t => {
@@ -193,13 +193,10 @@ test('pdd lint works without .git: it walks the files on disk and skips node_mod
 
 test('--json --metrics lists prompt size as information only (bytes and lines, no finding); plain --json has no metrics', t => {
   const big = `# Big\n\n${'Say café.\n'.repeat(600)}\n## Dependencies\n\nNone.\n`;
-  const { repo } = makeRepo(t, { 'prompts/big.prompt.md': big, 'prompts/small.prompt.md': greetPrompt });
-  const plain = sink();
-  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: plain, stderr: sink() }), 0);
-  assert.equal('metrics' in JSON.parse(plain.text), false);
-  const out = sink();
-  assert.equal(runLocalLint({ cwd: repo, json: true, metrics: true }, { stdout: out, stderr: sink() }), 0);
-  const doc = JSON.parse(out.text);
+  const { repo, home } = makeRepo(t, { 'prompts/big.prompt.md': big, 'prompts/small.prompt.md': greetPrompt });
+  assert.equal('metrics' in lintJson(repo, home).doc, false);
+  const { status, doc } = lintJson(repo, home, '--metrics');
+  assert.equal(status, 0);
   assert.deepEqual(doc.metrics.prompts, [
     { path: 'prompts/big.prompt.md', bytes: Buffer.byteLength(big), lines: big.trimEnd().split('\n').length },
     { path: 'prompts/small.prompt.md', bytes: Buffer.byteLength(greetPrompt), lines: greetPrompt.trimEnd().split('\n').length },

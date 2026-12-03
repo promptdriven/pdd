@@ -568,6 +568,7 @@ export function exportFormalVectors(
   const chunks = partitioned.chunks;
   const outputPaths = formatCompanionOutputPaths(outputBasePath, chunks.length);
   const files = [];
+  const allWarnings = [];
 
   for (let ci = 0; ci < chunks.length; ci++) {
     const chunk = chunks[ci];
@@ -623,7 +624,7 @@ export function exportFormalVectors(
     ok: true,
     schema_version: FORMAL_EXPORT_RESULT_SCHEMA,
     files,
-    warnings: [],
+    warnings: allWarnings,
   };
 }
 

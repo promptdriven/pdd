@@ -2,7 +2,6 @@ pub mod config;
 pub mod diff_spotlight;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
-pub mod scenario_hygiene;
 pub mod scope;
 
 use crate::plan_audit::audit_product_plan;
@@ -11,12 +10,10 @@ use crate::rules::config::{
     load_project_lint_config_from_value, merge_base_trusted_policy,
 };
 use crate::rules::prompt_rules::{
-    collect_conflict_marker_findings, collect_interface_staleness_findings,
-    collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
-    collect_prompt_structure_findings,
+    collect_conflict_marker_findings, collect_markdown_integrity_findings,
+    collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
 };
 use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
-use crate::rules::scenario_hygiene::collect_scenario_hygiene_findings;
 use crate::rules::scope::{
     extract_bound_modules, is_app_map_path, is_eligible_production_code_file, is_example_dir,
     is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
@@ -29,6 +26,7 @@ use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
+use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
@@ -386,6 +384,13 @@ pub struct ProjectLintCounts {
     pub scenarios: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PromptMetrics {
+    path: String,
+    bytes: usize,
+    lines: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectLintResult {
     ok: bool,
@@ -398,6 +403,7 @@ pub struct ProjectLintResult {
     effective_severities: HashMap<String, String>,
     untrusted_config_overrides: Vec<String>,
     counts: ProjectLintCounts,
+    pub(crate) prompt_metrics: Vec<PromptMetrics>,
 }
 
 impl ProjectLintResult {
@@ -601,19 +607,12 @@ pub fn lint_repo_project_with_svg(
     };
     let mut effective_disabled = lint_config.disabled_rules().clone();
     let mut effective_severities = lint_config.rule_severities().clone();
-    let mut effective_scenario_config = lint_config.scenario_config();
     let mut untrusted_overrides: Vec<String> = Vec::new();
     if req.config.is_none() && req.enforce_base_trust {
         let base_trusted = load_base_trusted_lint_overrides(&real_root, req.trust_base_ref);
-        let (eff_dis, eff_sev, eff_sc, untrusted) = merge_base_trusted_policy(
-            &lint_config,
-            &base_trusted,
-            crate::rules::scenario_hygiene::DEFAULT_SCENARIO_MAX_STEPS,
-            crate::rules::scenario_hygiene::DEFAULT_SCENARIO_MAX_WORLD_BYTES,
-        );
+        let (eff_dis, eff_sev, untrusted) = merge_base_trusted_policy(&lint_config, &base_trusted);
         effective_disabled = eff_dis;
         effective_severities = eff_sev;
-        effective_scenario_config = eff_sc;
         untrusted_overrides = untrusted;
     }
 
@@ -1056,6 +1055,7 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
+    let mut prompt_metrics = Vec::new();
     for prompt_path in &target_prompts {
         match read_safe_utf8_detailed(&real_root, prompt_path) {
             DetailedUtf8::NotUtf8 => {
@@ -1077,6 +1077,11 @@ pub fn lint_repo_project_with_svg(
             }
             DetailedUtf8::Unreadable => continue,
             DetailedUtf8::Ok(content) => {
+                prompt_metrics.push(PromptMetrics {
+                    path: prompt_path.clone(),
+                    bytes: content.len(),
+                    lines: count_file_lines(&content),
+                });
                 raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
                 raw_findings.extend(collect_prompt_structure_findings(
@@ -1084,7 +1089,6 @@ pub fn lint_repo_project_with_svg(
                     prompt_path,
                     false,
                 ));
-                raw_findings.extend(collect_interface_staleness_findings(&content, prompt_path));
             }
         }
     }
@@ -1237,11 +1241,6 @@ pub fn lint_repo_project_with_svg(
             &target_scenarios,
             &scoped_files,
             |p| caches.get_full(&real_root, p),
-        ));
-        raw_findings.extend(collect_scenario_hygiene_findings(
-            &target_scenarios,
-            |p| caches.get_full(&real_root, p),
-            effective_scenario_config,
         ));
     }
 
@@ -1468,6 +1467,7 @@ pub fn lint_repo_project_with_svg(
         effective_severities,
         untrusted_config_overrides: untrusted_overrides,
         counts,
+        prompt_metrics,
     }
 }
 
