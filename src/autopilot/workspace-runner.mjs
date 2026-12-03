@@ -2,7 +2,7 @@
 
 import { execFileSync, spawn as defaultSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { autopilotStateRoot, shortHash } from '../shared/state-dir.mjs';
 import { acquireProviderAccount, releaseProviderAccount } from './account-pool-adapter.mjs';
@@ -23,6 +23,7 @@ const OUTAGE_ERR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EN
 const STDERR_HTTP_RE = /\b(?:HTTP(?:\/[0-9.]+)?|status(?:\s+code)?)\s*[:=]?\s*(401|403|429|500|502|503|504|529)\b|\b(401|403|429|500|502|503|504)\s+(?:Unauthorized|Forbidden|Too\s+Many\s+Requests|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)\b/i;
 const STDERR_CODE_RE = /\b(rate_limit_exceeded|insufficient_quota|overloaded_error|service_unavailable|authentication_error|authentication[\s_]+(?:failed|required)|invalid_api_key|token_expired|reauth_required|all_cooling|resource_exhausted)\b/i;
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i, NONCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const LOCAL_DEP_DIRS = Object.freeze(['node_modules', '.venv', 'venv']);
 
 const own = (o, k) => (o != null && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined);
 const ownOpts = o => (o && typeof o === 'object' ? Object.assign(Object.create(null), o) : Object.create(null));
@@ -177,6 +178,35 @@ export async function createIssueWorktree(rawOpts = {}) {
   if (dirname(worktreePath) !== realRoot) fail('Worktree path escaped worktreeRoot', 'unsafe_worktree_path');
   runGit(['worktree', 'add', '-b', branchName, worktreePath, baseSha]);
   let finalWt; try { finalWt = realpathSync(worktreePath); } catch { finalWt = worktreePath; }
+  // Share existing untracked local dependency dirs (node_modules, .venv, venv) without dirtying git status
+  for (const depDir of LOCAL_DEP_DIRS) {
+    const srcDep = join(realRepoRoot, depDir), dstDep = join(finalWt, depDir);
+    const srcSt = statSafe(srcDep);
+    if (!srcSt || srcSt.isSymbolicLink() || !srcSt.isDirectory() || statSafe(dstDep) !== null) continue;
+    let tracked = false;
+    try { runGit(['ls-files', '--error-unmatch', '--', depDir]); tracked = true; } catch {}
+    if (tracked) continue;
+    try {
+      symlinkSync(srcDep, dstDep, 'dir');
+      // .gitignore entries with trailing slash (e.g. "node_modules/") ignore dirs but not symlinks; add /<depDir> to private info/exclude if needed
+      const dirty = makeGitRunner(finalWt, env, opts.gitExec)(['status', '--porcelain', '--', depDir]).trim();
+      if (dirty) {
+        const relEx = runGit(['rev-parse', '--git-path', 'info/exclude']).trim();
+        if (relEx) {
+          const exPath = resolve(realRepoRoot, relEx);
+          const exSt = statSafe(exPath);
+          if (!exSt || (!exSt.isSymbolicLink() && exSt.isFile())) {
+            mkdirSync(dirname(exPath), { recursive: true });
+            const cur = exSt ? readFileSync(exPath, 'utf8') : '';
+            const lines = cur.split(/\r?\n/).map(l => l.trim());
+            if (!lines.includes(`/${depDir}`) && !lines.includes(depDir)) {
+              appendFileSync(exPath, `${cur && !cur.endsWith('\n') ? '\n' : ''}/${depDir}\n`, 'utf8');
+            }
+          }
+        }
+      }
+    } catch {}
+  }
   const afterCreate = typeof own(opts.hooks, 'after_create') === 'string' ? own(opts.hooks, 'after_create').trim() : '';
   let hookResult = null;
   if (afterCreate) {
@@ -213,6 +243,9 @@ export async function removeIssueWorktree(rawOpts = {}) {
     const hookMs = clamp(opts.hookTimeoutMs, 1, 300_000, 30_000);
     const hr = await runBoundedProcess('/bin/sh', ['-c', beforeRemove], { cwd: realTarget, env: buildChildEnv({ baseEnv: env }), timeoutMs: hookMs, stallTimeoutMs: hookMs, spawnFn: opts.spawnFn, killFn: opts.killFn });
     hookResult = { exitCode: hr.exitCode, exitSignal: hr.exitSignal, timedOut: hr.timedOut, stalled: hr.stalled, stderr: redactOutbound(hr.stderr) };
+  }
+  for (const depDir of LOCAL_DEP_DIRS) {
+    try { const ds = statSafe(join(realTarget, depDir)); if (ds?.isSymbolicLink()) unlinkSync(join(realTarget, depDir)); } catch {}
   }
   try { runGit(['worktree', 'remove', '--force', realTarget]); } catch (e) { if (exists && statSafe(realTarget)) throw e; }
   try { runGit(['worktree', 'prune']); } catch {}

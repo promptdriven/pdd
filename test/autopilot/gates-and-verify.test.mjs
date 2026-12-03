@@ -162,3 +162,41 @@ test('verify-gate fails closed on dirty worktree, HEAD SHA mismatch, and protect
   assert.equal(protReceipt.reviewBeforeExecRequired, true);
   assert.equal(executed, false);
 });
+
+test('#185 regressions: runRepoTests=false skips Code-Space npm test in Prompt Space and passing pdd-prove skips duplicate auto-detected repo-tests', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-verify-185-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+  mkdirSync(join(dir, 'prompts'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', scripts: { test: 'node --test' } }), 'utf8');
+  writeFileSync(join(dir, 'prompts', 'app.prompt.md'), '# App\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: dir });
+  writeFileSync(join(dir, 'prompts', 'app.prompt.md'), '# App v2\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'prompt edit'], { cwd: dir });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+  // 1. Prompt Space verify (runPddProve: false, runRepoTests: false) runs pdd-lint only, NEVER npm test
+  const psReceipt = await runVerifyGate({
+    worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha, config: {},
+    isPddRepo: true, runPddProve: false, runRepoTests: false,
+    execFn: async () => ({ exitCode: 0, stdout: 'ok\n' }),
+  });
+  assert.equal(psReceipt.passed, true);
+  assert.equal(psReceipt.checks.some(c => c.name === 'pdd-lint'), true);
+  assert.equal(psReceipt.checks.some(c => c.name === 'repo-tests'), false);
+
+  // 2. Code Space verify when pdd-prove passes and no explicit verify_command: skips duplicate repo-tests
+  const csReceipt = await runVerifyGate({
+    worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha, config: {},
+    isPddRepo: true, runPddProve: true,
+    execFn: async () => ({ exitCode: 0, stdout: 'ok\n' }),
+  });
+  assert.equal(csReceipt.passed, true);
+  assert.equal(csReceipt.checks.some(c => c.name === 'pdd-prove'), true);
+  assert.equal(csReceipt.checks.some(c => c.name === 'repo-tests'), false, 'must not double-run auto-detected npm test after pdd-prove passed');
+});

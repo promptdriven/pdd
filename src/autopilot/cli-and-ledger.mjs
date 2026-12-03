@@ -387,6 +387,7 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
     const authedAvail = detAuth.length > 0 ? rawAvail.filter(n => detAuth.includes(n)) : rawAvail;
     const avail = reqProv ? (effectiveMode === 'observe' && !authedAvail.some(n => n !== reqProv && own(own(cfg.providers, n), 'family') !== own(own(cfg.providers, reqProv), 'family')) ? [reqProv] : [...new Set([reqProv, ...authedAvail])]) : (authedAvail.length > 0 ? authedAvail : rawAvail);
     const intakeProv = reqProv ? { providerName: reqProv, modelOverride: '', effort: mc.roles.intake.effort } : resolveRoleProvider({ role: 'intake', machineConfig: mc, workflowConfig: cfg, availableProviders: avail });
+    const fastProv = reqProv ? { providerName: reqProv, modelOverride: '', effort: mc.roles.fast.effort || 'low' } : resolveRoleProvider({ role: 'fast', machineConfig: mc, workflowConfig: cfg, availableProviders: avail });
     const builderProv = reqProv ? { providerName: reqProv, modelOverride: '', effort: mc.roles.builder.effort } : resolveRoleProvider({ role: 'builder', machineConfig: mc, workflowConfig: cfg, availableProviders: avail });
     const repoMeta = await gh.rest('GET', `repos/${repo.owner}/${repo.repo}`, undefined, { useEtag: true }).catch(() => null);
     const isPublicRepo = own(repoMeta, 'private') === false;
@@ -429,8 +430,8 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
       };
       bundle.writeJson('issue.json', issueQuarantine);
 
-      // Step 2: Classify via Universal PR-ability rule (6 buckets)
-      const clsRes = entry.preClsRes ?? await runStage({ stage: 'classify', playbook: 'ISSUE-CLASSIFIER.md', role: 'intake', cwd, baseRef: cfg.base, config: cfg, machineConfig: mc, providerName: intakeProv.providerName, modelOverride: intakeProv.modelOverride, readOnly: true, payload: { repo: repo.fullName, base_branch: cfg.base, issue: issueQuarantine, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
+      // Step 2: Fast triage via Universal PR-ability rule (6 buckets)
+      const clsRes = entry.preClsRes ?? await runStage({ stage: 'classify', playbook: 'ISSUE-CLASSIFIER.md', role: 'fast', cwd, baseRef: cfg.base, config: cfg, machineConfig: mc, providerName: fastProv.providerName, modelOverride: fastProv.modelOverride, effort: fastProv.effort, readOnly: true, payload: { repo: repo.fullName, base_branch: cfg.base, issue: issueQuarantine, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
       const rawBucket = isPlainObj(clsRes.json) ? String(own(clsRes.json, 'bucket') ?? own(clsRes.json, 'class') ?? '') : '';
       if (!clsRes.ok || !BUCKETS.has(rawBucket)) return makeReply(1, `Classifier failed for #${issueNum}: ${clsRes.error || 'invalid bucket'}`, { ok: false, subcommand: 'tick', stage: 'classify', issue: issueNum, error: clsRes.error || 'invalid_bucket', noPr, runDir: bundle.runDir }, asJson);
       const bucket = normBucket(rawBucket);
@@ -529,7 +530,7 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
             const psChanged = readGit(wt.worktreePath, ['diff', '--no-renames', '--name-only', '-z', `origin/${cfg.base}...HEAD`], env, deps, false).split(/\0|\r?\n/).filter(Boolean);
             const psDiff = readGit(wt.worktreePath, ['diff', '--no-renames', `origin/${cfg.base}...HEAD`], env, deps, false);
             bundle.writeText('prompt-space.diff', psDiff);
-            psVerify = await (deps.runVerifyGate ?? runVerifyGate)({ worktreePath: wt.worktreePath, baseRef: cfg.base, expectedHeadSha: psHead, config: cfg, testMode: limits.testMode, isPddRepo: true, runPddProve: false, pddBinPath: deps.pddBinPath, execFn: deps.execFn, env, now: deps.now });
+            psVerify = await (deps.runVerifyGate ?? runVerifyGate)({ worktreePath: wt.worktreePath, baseRef: cfg.base, expectedHeadSha: psHead, config: cfg, testMode: limits.testMode, isPddRepo: true, runPddProve: false, runRepoTests: false, pddBinPath: deps.pddBinPath, execFn: deps.execFn, env, now: deps.now });
             if (!psVerify.passed) { psPrior = { stage: 'prompt-space-verify', checks: psVerify.checks }; psRound += 1; continue; }
             const psRevRole = resolveRoleProvider({ role: 'reviewer', machineConfig: mc, workflowConfig: cfg, availableProviders: avail });
             const psRevSel = selectReviewerProvider({ providersConfig: cfg, builderName: builderProv.providerName, preferredReviewer: reqProv && avail.length === 1 ? reqProv : (psRevRole.providerName !== builderProv.providerName ? psRevRole.providerName : undefined), mode: effectiveMode, availableProviders: avail });
@@ -666,7 +667,7 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
       const rawC = await gh.rest('GET', `repos/${repo.owner}/${repo.repo}/issues/${e.issue}/comments?per_page=100`).catch(() => []);
       const filtC = await filterTrustedComments({ owner: repo.owner, repo: repo.repo, comments: Array.isArray(rawC) ? rawC : [], trustedUsers: cfg.trusted_users, ghApi: gh.ghApi });
       const labels = (Array.isArray(own(e.cand, 'labels')) ? own(e.cand, 'labels') : []).map(l => (typeof l === 'string' ? l : own(l, 'name'))).filter(Boolean);
-      return runStage({ stage: 'classify', playbook: 'ISSUE-CLASSIFIER.md', role: 'intake', cwd, baseRef: cfg.base, config: cfg, machineConfig: mc, providerName: intakeProv.providerName, modelOverride: intakeProv.modelOverride, effort: intakeProv.effort, readOnly: true, payload: { repo: repo.fullName, base_branch: cfg.base, issue: { number: e.issue, title: redactOutbound(String(own(e.cand, 'title') ?? '')), body: redactOutbound(String(own(e.cand, 'body') ?? '')).slice(0, 4000), labels, trusted_comments: fmtComments(filtC.trustedComments) }, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
+      return runStage({ stage: 'classify', playbook: 'ISSUE-CLASSIFIER.md', role: 'fast', cwd, baseRef: cfg.base, config: cfg, machineConfig: mc, providerName: fastProv.providerName, modelOverride: fastProv.modelOverride, effort: fastProv.effort, readOnly: true, payload: { repo: repo.fullName, base_branch: cfg.base, issue: { number: e.issue, title: redactOutbound(String(own(e.cand, 'title') ?? '')), body: redactOutbound(String(own(e.cand, 'body') ?? '')).slice(0, 4000), labels, trusted_comments: fmtComments(filtC.trustedComments) }, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
     };
     return await executeTickBatch({ candidates, reqIssue, noPr, maxTriage: reqIssue !== null ? 1 : cfg.max_triage_per_tick, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr: () => shepherdOpenPr({ gh, repo, cfg, mc, builderProv, effectiveMode, noPr, cwd, env, stateRoot, deps, log, bundle, asJson, openPulls }), evalHr, repoFullName: repo.fullName, effectiveMode, log, makeReply, asJson, now: deps.now });
   } finally { releaseLocalTickLock(lock); }

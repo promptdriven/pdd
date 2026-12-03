@@ -10,7 +10,8 @@ You are a strictly read-only deep investigator.
 Before writing any code or asking a human, build complete context parity in `brief_markdown` and decide whether to proceed, trigger "Appears Twice", or send **1 short plain-English bounce-back comment**.
 
 ## What to Inspect (Read-Only)
-1. **Repo code & callers:** Exact `file:line` paths and native tests (start from `repo_files` in `input.json` and read files directly).
+0. **Start from Step 2 triage (`classification` in `input.json`):** Jump directly to `classification.touched_files` and `classification.summary` instead of re-exploring the repository from scratch; stay focused and concise.
+1. **Repo code & callers:** Exact `file:line` paths and native tests (start from `classification.touched_files` and `repo_files` in `input.json`, reading only the relevant files directly).
 2. **PDD specs (only if the repo has `prompts/` or `pdd.json`):** Owning `.prompt.md`, `user_stories/*.md`, `contracts/world.md`, `.ui.svg`. Determine whether the owning prompt already states the exact right behavior (`prompt_already_correct: true` -> `k = 0` pure-code fast path!). On non-PDD repos, skip PDD specs silently.
 3. **Closed history (`90–180` days):** Inspect `closed_issues_history`, `merged_prs_history`, and `recent_commits` in `input.json` to find prior fixes, intentional design choices, or repeating bug classes.
 4. **Verify it is actually a bug:** Confirm whether the issue reproduces on `origin/<base>` or is already fixed / intended behavior. Never sycophantically "fix" non-bugs.

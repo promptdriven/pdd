@@ -177,6 +177,7 @@ export async function runVerifyGate(rawOpts = {}) {
   const storyEdited = hasStoryChanges(changedFiles, hasRealGit ? worktreePath : null);
   const pddRepo = opts.isPddRepo ?? (hasRealGit ? isPddRepo(worktreePath) : true);
   const focused = opts.testMode !== 'full_local';
+  let pddProvePassed = false;
   if (pddRepo || storyEdited) {
     checks.push((await step('pdd-lint', process.execPath, [pddBin, 'lint', '--diff', trustedBaseRef])).check);
     if (opts.runPddTest === true || (opts.runPddTest !== false && storyEdited)) {
@@ -185,15 +186,20 @@ export async function runVerifyGate(rawOpts = {}) {
     const baseVerifyCfg = hasRealGit ? loadVerifyConfig(worktreePath, { gitRef: trustedBaseRef }) : null;
     const hasTrustedVerify = Boolean(baseVerifyCfg && baseVerifyCfg.loadStatus !== 'absent');
     if (opts.runPddProve === true || (opts.runPddProve !== false && (!hasRealGit || hasTrustedVerify))) {
-      checks.push((await step('pdd-prove', process.execPath, [pddBin, 'prove', '--base', trustedBaseRef, ...(focused && baseVerifyCfg?.paths?.length > 0 ? ['--focused'] : [])])).check);
+      const proveStep = await step('pdd-prove', process.execPath, [pddBin, 'prove', '--base', trustedBaseRef, ...(focused && baseVerifyCfg?.paths?.length > 0 ? ['--focused'] : [])]);
+      checks.push(proveStep.check);
+      pddProvePassed = proveStep.passed;
     }
   }
   const rawVerify = own(config, 'verify_command'), hasExplicit = typeof rawVerify === 'string' && rawVerify.trim() !== '';
-  const resolvedVerify = hasExplicit ? rawVerify : detectRepoTestCommand(worktreePath, { env: childEnv });
-  if (resolvedVerify) {
-    const cmd = parseSafeCommand(resolvedVerify);
-    if (cmd.ok) checks.push((await step('repo-tests', cmd.bin, cmd.args, { ...childEnv, ...cmd.envOverrides })).check);
-    else checks.push({ name: 'repo-tests', command: redactOutbound(String(resolvedVerify)), exitCode: null, durationMs: 0, passed: false, summary: cmd.reason });
+  const shouldRunRepoTests = opts.runRepoTests !== false && (!pddProvePassed || hasExplicit);
+  if (shouldRunRepoTests) {
+    const resolvedVerify = hasExplicit ? rawVerify : detectRepoTestCommand(worktreePath, { env: childEnv });
+    if (resolvedVerify) {
+      const cmd = parseSafeCommand(resolvedVerify);
+      if (cmd.ok) checks.push((await step('repo-tests', cmd.bin, cmd.args, { ...childEnv, ...cmd.envOverrides })).check);
+      else checks.push({ name: 'repo-tests', command: redactOutbound(String(resolvedVerify)), exitCode: null, durationMs: 0, passed: false, summary: cmd.reason });
+    }
   }
 
   const postHd = await gitStep('git-head-post', ['rev-parse', '--verify', 'HEAD']), postSha = isSha40(postHd.stdout.trim()) ? postHd.stdout.trim().toLowerCase() : null;

@@ -59,10 +59,13 @@ test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes thr
       assert.doesNotMatch(prompt, /Write your final structured JSON object to:/);
     }
     if (stage === 'classify') {
-      assert.equal(effort, 'high');
+      assert.equal(effort, 'low');
       return { ok: true, json: { bucket: 'ready', mode: 'bug', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], summary: 'Fix empty input' } };
     }
-    if (stage === 'investigate-brief') return { ok: true, json: { outcome: 'ready', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], appears_twice: { detected: false, occurrences: 1 }, brief_markdown: '## Root Cause\nEmpty input unchecked.' } };
+    if (stage === 'investigate-brief') {
+      assert.equal(effort, 'high');
+      return { ok: true, json: { outcome: 'ready', prompt_already_correct: false, touched_files: ['prompts/src.prompt.md', 'src.mjs'], appears_twice: { detected: false, occurrences: 1 }, brief_markdown: '## Root Cause\nEmpty input unchecked.' } };
+    }
     if (stage === 'prompt-space') {
       writeFileSync(join(worktreePath, 'prompts', 'src.prompt.md'), '# Src\nOwn `src.mjs`. Handle empty input.\n', 'utf8');
       execFileSync('git', ['add', '-A'], { cwd: worktreePath });
@@ -90,14 +93,16 @@ test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes thr
   };
 
   let verifyCalls = 0;
+  const verifyRepoTestsFlags = [];
   const res = await runAutopilotCommand({
     subcommand: 'tick',
     flags: { '--issue': '7', '--no-pr': true, '--json': true },
     cwd: repo, env,
     deps: {
       stateRoot, ghApi, runStage, availableProviders: ['claude', 'codex'],
-      runVerifyGate: async ({ expectedHeadSha }) => {
+      runVerifyGate: async ({ expectedHeadSha, runRepoTests }) => {
         verifyCalls += 1;
+        verifyRepoTestsFlags.push(runRepoTests ?? true);
         return { headSha: expectedHeadSha, passed: true, reviewBeforeExecRequired: false, checks: [{ name: 'pdd-lint', passed: true, exitCode: 0, summary: 'ok' }, { name: 'repo-tests', passed: true, exitCode: 0, summary: '12/12 pass' }] };
       },
     },
@@ -110,6 +115,7 @@ test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes thr
   assert.deepEqual(stagesRun, ['classify', 'investigate-brief', 'prompt-space', 'prompt-space-review', 'solve', 'verify-e2e', 'review']);
   assert.deepEqual(promptChecks, [true, false], 'Prompt Space blind review sets prompt_space_only=true; Code Space sets false');
   assert.equal(verifyCalls, 2, 'runVerifyGate must run for BOTH Prompt Space and Code Space');
+  assert.deepEqual(verifyRepoTestsFlags, [false, true], 'Prompt Space skips Code-Space repo-tests; Code Space runs them');
 
   const rd = res.json.runDir;
   for (const rel of ['issue.json', 'triage.json', 'brief.md', 'prompt-space.diff', 'prompt-space-review.json', 'pr-1-prompt-space.md', 'code-space.diff', 'verify-proof.md', 'review.json', 'pr-body.md', 'pr-metadata.json', 'would-be-github-writes.jsonl', 'summary.json']) {
@@ -266,14 +272,15 @@ test('#167 regressions: read-only sandbox rule, recent_commits/repo_files snapsh
     return { status: 200, data: [] };
   };
   const ghGraphql = async () => ({ data: { repository: { issue: { blockedBy: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
-  let seenPrompt = '', seenPayload = null;
+  let seenPrompt = '', seenPayload = null, seenEffort = '';
   const res = await runAutopilotCommand({
     subcommand: 'tick', flags: { '--issue': '99', '--no-pr': true, '--json': true }, cwd: repo, env,
     deps: {
       stateRoot, ghApi, ghGraphql, availableProviders: ['agy'],
-      runStage: async ({ prompt, payload }) => {
+      runStage: async ({ prompt, payload, effort }) => {
         seenPrompt = prompt;
         seenPayload = payload;
+        seenEffort = effort;
         return { ok: false, error: 'provider denied 1 action(s)', stdout: '{"event":"result","token":"ghp_1234567890abcdef1234567890abcdef1234"}', stderr: 'soft-denying tool confirmation Bash', json: null };
       },
     },
@@ -281,6 +288,7 @@ test('#167 regressions: read-only sandbox rule, recent_commits/repo_files snapsh
   assert.equal(res.exitCode, 1);
   assert.equal(res.json.ok, false);
   assert.match(res.json.error, /provider denied 1 action\(s\)/);
+  assert.equal(seenEffort, 'low', 'single-issue classify must run with fast/low effort');
   assert.match(seenPrompt, /NEVER call run_command, Bash/i);
   assert.ok(Array.isArray(seenPayload.recent_commits) && seenPayload.recent_commits.length >= 1, 'recent_commits populated in input.json');
   assert.ok(Array.isArray(seenPayload.repo_files) && seenPayload.repo_files.includes('src.mjs'), 'repo_files populated in input.json');

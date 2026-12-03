@@ -197,3 +197,30 @@ test('#155 regression: agy 1.5.22 stream-json parsing (step_update + nested resu
   assert.equal(parsedRec.deniedActions.length, 1);
   assert.ok(parsedRec.warnings.some(w => /soft-denied/i.test(w)));
 });
+
+test('#185 regression: createIssueWorktree shares untracked node_modules with clean git status (even with trailing slash in .gitignore) and safe removal', async t => {
+  const root = makeTmp(t, 'pdd-wt-deps-');
+  const repo = join(root, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+  writeFileSync(join(repo, 'index.mjs'), 'export const ok = true;\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+
+  // Create untracked node_modules in source repo
+  mkdirSync(join(repo, 'node_modules', 'demo-pkg'), { recursive: true });
+  writeFileSync(join(repo, 'node_modules', 'demo-pkg', 'index.js'), 'module.exports = 42;\n', 'utf8');
+
+  const wtRoot = join(root, 'worktrees');
+  const wt = await createIssueWorktree({ repoRoot: repo, baseRef: 'main', issueNumber: 77, worktreeRoot: wtRoot });
+  assert.ok(existsSync(join(wt.worktreePath, 'node_modules', 'demo-pkg', 'index.js')), 'node_modules must be accessible in worktree');
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: wt.worktreePath, encoding: 'utf8' }).trim();
+  assert.equal(dirty, '', 'symlinked node_modules must NOT dirty git status');
+
+  await removeIssueWorktree({ repoRoot: repo, worktreePath: wt.worktreePath, worktreeRoot: wtRoot });
+  assert.ok(existsSync(join(repo, 'node_modules', 'demo-pkg', 'index.js')), 'removing worktree must NEVER delete source repo node_modules');
+});
