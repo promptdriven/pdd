@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
-pub const DEFAULT_CLOUD_URL: &str = "https://pdd-byok-api-c437voydwa-uc.a.run.app";
+pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
 
 pub(in crate::cloud) fn resolve_cloud_accounts_endpoint(
     env: &BTreeMap<String, String>,
