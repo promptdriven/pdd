@@ -51,15 +51,172 @@ export function readPythonInitVersion(initText) {
   return match ? match[1] : null;
 }
 
+export function readCargoWorkspaceVersion(cargoTomlText) {
+  const lines = String(cargoTomlText).split(/\r?\n/);
+  let inWorkspacePkg = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      inWorkspacePkg = line === '[workspace.package]';
+      continue;
+    }
+    if (inWorkspacePkg) {
+      const match = /^version\s*=\s*"([^"]+)"\s*(?:#.*)?$/.exec(line);
+      if (match) return match[1];
+    }
+  }
+  return null;
+}
+
+function readCargoWorkspaceMemberNames(root, cargoTomlText) {
+  const names = new Set();
+  const lines = String(cargoTomlText).split(/\r?\n/);
+  let inWorkspace = false;
+  let inMembers = false;
+  const memberDirs = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      inWorkspace = line === '[workspace]';
+      inMembers = false;
+      continue;
+    }
+    if (!inWorkspace) continue;
+    if (!inMembers && /^members\s*=\s*\[/.test(line)) {
+      inMembers = true;
+    }
+    if (inMembers) {
+      for (const m of line.matchAll(/"([^"]+)"/g)) {
+        memberDirs.push(m[1]);
+      }
+      if (line.includes(']')) inMembers = false;
+    }
+  }
+  for (const relDir of memberDirs) {
+    const memberCargo = join(root, relDir, 'Cargo.toml');
+    let pkgName = null;
+    if (existsSync(memberCargo)) {
+      const text = readFileSync(memberCargo, 'utf8');
+      let inPkg = false;
+      for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (line.startsWith('[')) {
+          inPkg = line === '[package]';
+          continue;
+        }
+        if (inPkg) {
+          const match = /^name\s*=\s*"([^"]+)"/.exec(line);
+          if (match) {
+            pkgName = match[1];
+            break;
+          }
+        }
+      }
+    }
+    names.add(pkgName || relDir.split('/').at(-1));
+  }
+  return names;
+}
+
+export function readSkillFrontmatterVersion(skillText) {
+  const match = /^\s*pdd-skills:\s*([^\s#]+)\s*$/m.exec(String(skillText));
+  return match ? match[1] : null;
+}
+
+function syncRustWorkspaceFiles({ root, version }) {
+  const updated = [];
+  const cargoPath = join(root, 'Cargo.toml');
+  if (existsSync(cargoPath)) {
+    const cargoText = readFileSync(cargoPath, 'utf8');
+    let inWorkspacePkg = false;
+    let replacedCargo = false;
+    const updatedCargo = cargoText
+      .split(/\r?\n/)
+      .map(line => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('[')) {
+          inWorkspacePkg = trimmed === '[workspace.package]';
+          return line;
+        }
+        if (inWorkspacePkg && !replacedCargo && /^version\s*=\s*"[^"]+"/.test(trimmed)) {
+          replacedCargo = true;
+          return line.replace(/version\s*=\s*"[^"]+"/, `version = "${version}"`);
+        }
+        return line;
+      })
+      .join('\n');
+    if (replacedCargo) {
+      writeFileSync(cargoPath, updatedCargo);
+      updated.push('Cargo.toml');
+
+      const cargoLockPath = join(root, 'Cargo.lock');
+      if (existsSync(cargoLockPath)) {
+        const memberNames = readCargoWorkspaceMemberNames(root, cargoText);
+        if (memberNames.size > 0) {
+          const lockText = readFileSync(cargoLockPath, 'utf8');
+          let currentName = null;
+          let updatedBlock = false;
+          let changedLock = false;
+          const updatedLock = lockText
+            .split(/\r?\n/)
+            .map(line => {
+              const trimmed = line.trim();
+              if (trimmed === '[[package]]') {
+                currentName = null;
+                updatedBlock = false;
+                return line;
+              }
+              const nameMatch = /^name\s*=\s*"([^"]+)"$/.exec(trimmed);
+              if (nameMatch) {
+                currentName = nameMatch[1];
+                return line;
+              }
+              if (currentName && memberNames.has(currentName) && !updatedBlock && /^version\s*=\s*"[^"]+"$/.test(trimmed)) {
+                updatedBlock = true;
+                const nextLine = line.replace(/version\s*=\s*"[^"]+"/, `version = "${version}"`);
+                if (nextLine !== line) changedLock = true;
+                return nextLine;
+              }
+              return line;
+            })
+            .join('\n');
+          if (changedLock) {
+            writeFileSync(cargoLockPath, updatedLock);
+            updated.push('Cargo.lock');
+          }
+        }
+      }
+    }
+  }
+
+  const rustSkillPath = join(root, 'crates', 'pdd-setup', 'assets', 'skills', 'pdd', 'SKILL.md');
+  if (existsSync(rustSkillPath)) {
+    const rawSkill = readFileSync(rustSkillPath, 'utf8');
+    if (/^(\s*pdd-skills:\s*).+$/m.test(rawSkill)) {
+      writeFileSync(rustSkillPath, rawSkill.replace(/^(\s*pdd-skills:\s*).+$/m, `$1${version}`));
+      updated.push('crates/pdd-setup/assets/skills/pdd/SKILL.md');
+    }
+  }
+
+  return updated;
+}
+
 export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
   const pkgPath = join(root, 'package.json');
   const pyprojectPath = join(root, 'python', 'pyproject.toml');
   const pyInitPath = join(root, 'python', 'pdd_cli', '__init__.py');
+  const cargoPath = join(root, 'Cargo.toml');
+  const rustSkillPath = join(root, 'crates', 'pdd-setup', 'assets', 'skills', 'pdd', 'SKILL.md');
 
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   const npmVersion = pkg.version;
   const pyprojectVersion = readPyprojectVersion(readFileSync(pyprojectPath, 'utf8'));
   const pyInitVersion = readPythonInitVersion(readFileSync(pyInitPath, 'utf8'));
+  const cargoVersion = existsSync(cargoPath) ? readCargoWorkspaceVersion(readFileSync(cargoPath, 'utf8')) : null;
+  const rustSkillVersion = existsSync(rustSkillPath) ? readSkillFrontmatterVersion(readFileSync(rustSkillPath, 'utf8')) : null;
 
   const problems = [];
   if (typeof npmVersion !== 'string' || !npmVersion) {
@@ -71,6 +228,12 @@ export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
   }
   if (pyInitVersion !== expectedPyVersion) {
     problems.push(`python/pdd_cli/__init__.py __version__ (${pyInitVersion ?? 'missing'}) != expected PEP 440 version (${expectedPyVersion}) for package.json (${npmVersion}).`);
+  }
+  if (existsSync(cargoPath) && cargoVersion !== npmVersion) {
+    problems.push(`Cargo.toml [workspace.package] version (${cargoVersion ?? 'missing'}) != package.json version (${npmVersion}).`);
+  }
+  if (existsSync(rustSkillPath) && rustSkillVersion !== npmVersion) {
+    problems.push(`crates/pdd-setup/assets/skills/pdd/SKILL.md pdd-skills (${rustSkillVersion ?? 'missing'}) != package.json version (${npmVersion}).`);
   }
   if (tag !== null && tag !== undefined && String(tag).trim() !== '') {
     const tagVersion = normalizeReleaseTag(tag);
@@ -87,6 +250,8 @@ export function checkVersionParity({ root = DEFAULT_ROOT, tag = null } = {}) {
     pyVersion: expectedPyVersion,
     pyprojectVersion,
     pyInitVersion,
+    cargoVersion,
+    rustSkillVersion,
     tagVersion: tag ? normalizeReleaseTag(tag) : null,
     problems,
   };
@@ -132,12 +297,14 @@ export function syncPypiVersion({ root = DEFAULT_ROOT } = {}) {
   const updatedInit = pyInitText.replace(/^__version__\s*=\s*"[^"]+"/m, `__version__ = "${pyVersion}"`);
   writeFileSync(pyInitPath, updatedInit);
 
+  syncRustWorkspaceFiles({ root, version });
+
   return pyVersion;
 }
 
 const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
-/** Atomically update version strings across npm, lockfile, PyPI wrapper, and bundled skill metadata
+/** Atomically update version strings across npm, lockfile, PyPI wrapper, Rust workspace, and bundled skill metadata
  *  for a clean 1-commit `X.Y.Z-rc.N` cut or `release/X.Y.Z` promotion commit. */
 export function setReleaseVersion({ root = DEFAULT_ROOT, version } = {}) {
   const next = String(version ?? '').trim();
@@ -165,6 +332,9 @@ export function setReleaseVersion({ root = DEFAULT_ROOT, version } = {}) {
 
   const pyVersion = syncPypiVersion({ root });
   updatedFiles.push('python/pyproject.toml', 'python/pdd_cli/__init__.py');
+  for (const rel of ['Cargo.toml', 'Cargo.lock', 'crates/pdd-setup/assets/skills/pdd/SKILL.md']) {
+    if (existsSync(join(root, rel))) updatedFiles.push(rel);
+  }
 
   const skillPath = join(root, 'skills', 'pdd', 'SKILL.md');
   if (existsSync(skillPath)) {
@@ -207,6 +377,8 @@ function findInstalledDep(rootDir, fromDir, depName) {
   }
 }
 
+const NATIVE_PLATFORM_OPTIONAL_PKG_RE = /^@promptdriven\/pdd-(?:darwin|linux|win32)-/;
+
 export function resolveProductionDependencies(root = DEFAULT_ROOT) {
   const rootResolved = resolve(root);
   const rootManifest = JSON.parse(readFileSync(join(rootResolved, 'package.json'), 'utf8'));
@@ -220,6 +392,8 @@ export function resolveProductionDependencies(root = DEFAULT_ROOT) {
     const peerDeps = Object.keys(current.manifest.peerDependencies ?? {});
 
     const enqueueDep = (depName, optional) => {
+      // Never contaminate the universal pure-Python wheel (`py3-none-any`) with host-specific native binaries.
+      if (optional && NATIVE_PLATFORM_OPTIONAL_PKG_RE.test(depName)) return;
       const resolvedDir = findInstalledDep(rootResolved, current.dir, depName);
       if (!resolvedDir) {
         if (optional) return;

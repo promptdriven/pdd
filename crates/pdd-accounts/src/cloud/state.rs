@@ -142,7 +142,7 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
         .map(Value::Bool)
         .unwrap_or(Value::Null);
 
-    json!({
+    let mut out = match json!({
         "account_id": account_id,
         "label": label,
         "provider": provider,
@@ -166,7 +166,33 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
         "five_hour_reset_at": opt_str_val(entry, "five_hour_reset_at"),
         "weekly_used_percent": opt_finite_num_val(entry, "weekly_used_percent"),
         "weekly_reset_at": opt_str_val(entry, "weekly_reset_at"),
-    })
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    for key in [
+        "plan",
+        "billing_status",
+        "billing_issue_message",
+        "next_reset_credit_expires_at",
+    ] {
+        if let Some(s) = entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key.to_string(), Value::String(s.to_string()));
+        }
+    }
+    if let Some(count) = entry.get("reset_credits_available").and_then(|v| {
+        v.as_i64()
+            .filter(|n| *n >= 0)
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+    }) {
+        out.insert("reset_credits_available".to_string(), Value::from(count));
+    }
+    Value::Object(out)
 }
 
 fn normalize_reauth_map(source: Option<&Value>) -> Map<String, Value> {

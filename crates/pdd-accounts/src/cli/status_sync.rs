@@ -5,7 +5,12 @@ use super::auto_switch::{shell_profile_entries, AUTO_BEGIN};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, format_expiry_remaining, format_seat_access, format_status_quota,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
+    format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields,
+};
+use super::reset_advisory::{
+    extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
+    AccountBillingStatus, ResetStatusSummary,
 };
 use super::share::fetch_accounts_list;
 use crate::cloud::classify::{
@@ -270,6 +275,88 @@ pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
     }
 }
 
+fn copy_optional_status_cache_fields(
+    acc: &Value,
+    fallback: &Map<String, Value>,
+    now_ms: i64,
+    merged: &mut Map<String, Value>,
+) {
+    let credits = extract_account_reset_credits(acc, now_ms);
+    let billing = extract_account_billing_status(acc);
+    if let Some(plan) = billing.plan() {
+        merged.insert("plan".to_string(), Value::String(plan.to_string()));
+    } else if let Some(fb) = fallback
+        .get("plan")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        merged.insert("plan".to_string(), Value::String(fb.to_string()));
+    }
+    if billing.known() {
+        if let Some(status) = billing.status() {
+            merged.insert(
+                "billing_status".to_string(),
+                Value::String(status.to_string()),
+            );
+        } else {
+            merged.remove("billing_status");
+        }
+        if let Some(detail) = billing.detail().filter(|_| billing.has_issue()) {
+            merged.insert(
+                "billing_issue_message".to_string(),
+                Value::String(detail.to_string()),
+            );
+        } else {
+            merged.remove("billing_issue_message");
+        }
+    } else {
+        if let Some(fb) = fallback
+            .get("billing_status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            merged.insert("billing_status".to_string(), Value::String(fb.to_string()));
+        }
+        if let Some(fb) = fallback
+            .get("billing_issue_message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            merged.insert(
+                "billing_issue_message".to_string(),
+                Value::String(fb.to_string()),
+            );
+        }
+    }
+    if let Some(avail) = credits.available_count().filter(|_| credits.known()) {
+        merged.insert("reset_credits_available".to_string(), Value::from(avail));
+        if let Some(exp) = credits.earliest_expires_at() {
+            merged.insert(
+                "next_reset_credit_expires_at".to_string(),
+                Value::String(exp.to_string()),
+            );
+        } else {
+            merged.remove("next_reset_credit_expires_at");
+        }
+    } else if let Some(fb_count) = fallback
+        .get("reset_credits_available")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+    {
+        merged.insert("reset_credits_available".to_string(), Value::from(fb_count));
+        if let Some(fb_exp) = fallback
+            .get("next_reset_credit_expires_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            merged.insert(
+                "next_reset_credit_expires_at".to_string(),
+                Value::String(fb_exp.to_string()),
+            );
+        }
+    }
+}
+
 pub fn reconcile_listed_state(
     accounts: &[Value],
     current: &CloudAccountsState,
@@ -399,6 +486,7 @@ pub fn reconcile_listed_state(
             if let Some(v) = live.get("weekly_reset_at").filter(|v| !v.is_null()) {
                 merged.insert("weekly_reset_at".to_string(), v.clone());
             }
+            copy_optional_status_cache_fields(live, entry, now, &mut merged);
             next_active.insert(prov.clone(), Value::Object(merged));
         } else {
             next_active.insert(prov.clone(), entry_val.clone());
@@ -455,7 +543,182 @@ struct StatusRenderContext<'a> {
     active_auto_profiles: &'a [String],
     codex_runtime_lines: &'a [String],
     reauth_required: &'a [Value],
+    reset_summary: &'a ResetStatusSummary,
     now_ms: i64,
+}
+
+fn render_reset_credits_section(reset_summary: &ResetStatusSummary) -> Option<Vec<String>> {
+    if !reset_summary.has_any_reset_data() {
+        return None;
+    }
+    let mut lines = vec!["Reset Credits".to_string()];
+    struct ResetRow {
+        label: String,
+        state_tag: String,
+        count_str: String,
+        exp_str: String,
+        billing_note: String,
+    }
+    let rows: Vec<ResetRow> = reset_summary
+        .reset_accounts()
+        .iter()
+        .map(|item| {
+            let count = item
+                .get("available_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
+            let exp_at = item.get("earliest_expires_at").and_then(Value::as_str);
+            let exp_utc = format_utc_timestamp(exp_at);
+            let exp_in = item.get("earliest_expires_in").and_then(Value::as_str);
+            let exp_str = if count > 0 {
+                if let Some(in_text) = exp_in {
+                    if !exp_utc.is_empty() {
+                        format!("expires in {in_text} ({exp_utc})")
+                    } else {
+                        format!("expires in {in_text}")
+                    }
+                } else {
+                    "no expiry".to_string()
+                }
+            } else {
+                "-".to_string()
+            };
+            let billing_issue = item
+                .get("billing_issue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let billing_note = if billing_issue {
+                let st = item
+                    .get("billing_status")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("issue");
+                format!("[billing: {st}]")
+            } else if let Some(plan) = item
+                .get("plan")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                format!("({plan})")
+            } else {
+                String::new()
+            };
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string();
+            let state = item.get("state").and_then(Value::as_str).unwrap_or("ready");
+            ResetRow {
+                label,
+                state_tag: format!("[{state}]"),
+                count_str,
+                exp_str,
+                billing_note,
+            }
+        })
+        .collect();
+
+    if !rows.is_empty() {
+        let label_w = rows
+            .iter()
+            .map(|r| r.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        let state_w = rows
+            .iter()
+            .map(|r| r.state_tag.chars().count())
+            .max()
+            .unwrap_or(0);
+        let count_w = rows
+            .iter()
+            .map(|r| r.count_str.chars().count())
+            .max()
+            .unwrap_or(0);
+        for row in &rows {
+            let mut parts = vec![
+                format!("{:<w$}", row.label, w = label_w),
+                format!("{:<w$}", row.state_tag, w = state_w),
+                format!("{:<w$}", row.count_str, w = count_w),
+                row.exp_str.clone(),
+            ];
+            if !row.billing_note.is_empty() {
+                parts.push(row.billing_note.clone());
+            }
+            lines.push(format!("  {}", parts.join("  ")).trim_end().to_string());
+        }
+    }
+
+    if let Some(rec) = reset_summary.recommended_next_reset() {
+        let action = rec
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("wait_until_exhausted");
+        let label = rec.get("label").and_then(Value::as_str).unwrap_or("-");
+        let reason = rec.get("reason").and_then(Value::as_str).unwrap_or("");
+        let command = rec.get("command").and_then(Value::as_str).unwrap_or("");
+        let cmd_hint = if action == "wait_until_exhausted" {
+            "advisory only".to_string()
+        } else {
+            format!("advisory only: {command}")
+        };
+        lines.push(format!(
+            "  Recommended next reset: {label} — {reason} ({cmd_hint})"
+        ));
+    } else {
+        lines.push(
+            "  Recommended next reset: none (no eligible seats with available reset credits)"
+                .to_string(),
+        );
+    }
+
+    Some(lines)
+}
+
+fn format_expiry_alert_tag(tier: &str) -> &'static str {
+    match tier {
+        "45m" => "[CRITICAL <=45m]",
+        "3h" => "[URGENT <=3h]",
+        _ => "[WARNING <=24h]",
+    }
+}
+
+fn render_expiry_alerts_section(expiry_alerts: &[Value]) -> Option<Vec<String>> {
+    if expiry_alerts.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Expiry Alerts".to_string()];
+    let tags: Vec<&'static str> = expiry_alerts
+        .iter()
+        .map(|a| format_expiry_alert_tag(a.get("tier").and_then(Value::as_str).unwrap_or("24h")))
+        .collect();
+    let tag_w = tags.iter().map(|t| t.len()).max().unwrap_or(0);
+    for (idx, alert) in expiry_alerts.iter().enumerate() {
+        let count = alert
+            .get("available_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
+        let utc = format_utc_timestamp(alert.get("expires_at").and_then(Value::as_str));
+        let exp_in = alert
+            .get("expires_in")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let when_str = if !utc.is_empty() {
+            format!("expires in {exp_in} ({utc})")
+        } else {
+            format!("expires in {exp_in}")
+        };
+        let label = alert.get("label").and_then(Value::as_str).unwrap_or("-");
+        let advisory = alert.get("advisory").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!(
+            "  {:<w$}  {label}: {count_str}, {when_str} — {advisory}",
+            tags[idx],
+            w = tag_w
+        ));
+    }
+    Some(lines)
 }
 
 fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
@@ -550,6 +813,8 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             access: String,
             quota: String,
             lease_line: String,
+            resets_line: String,
+            billing_line: String,
         }
         let rows: Vec<ActiveRow> = active_entries
             .iter()
@@ -607,6 +872,11 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     .or_else(|| entry.get("access_token_expires_at").and_then(Value::as_str))
                     .or_else(|| entry.get("expires_at").and_then(Value::as_str));
                 let lease_line = format_expiry_remaining(exp_iso, ctx.now_ms);
+                let fallback_seat_val = Value::Object((*entry).clone());
+                let seat_source = live_acc.unwrap_or(&fallback_seat_val);
+                let resets_line =
+                    extract_account_reset_credits(seat_source, ctx.now_ms).format_countdown();
+                let billing_line = extract_account_billing_status(seat_source).format_line();
                 let prov_clean = {
                     let s = sanitize_status_text(Some(prov));
                     if s.is_empty() {
@@ -636,6 +906,8 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     access,
                     quota,
                     lease_line,
+                    resets_line,
+                    billing_line,
                 }
             })
             .collect();
@@ -675,13 +947,28 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             );
             seat_lines.push(format!("    {:<10}  {}", "Quota:", row.quota));
             seat_lines.push(format!("    {:<10}  {}", "Lease:", row.lease_line));
+            if !row.resets_line.is_empty() {
+                seat_lines.push(format!("    {:<10}  {}", "Resets:", row.resets_line));
+            }
+            if !row.billing_line.is_empty() {
+                seat_lines.push(format!("    {:<10}  {}", "Billing:", row.billing_line));
+            }
         }
         sections.push(seat_lines);
     } else if ctx.current.enrolled() {
         sections.push(vec!["Active Seats".to_string(), "  None".to_string()]);
     }
 
-    if !ctx.reauth_required.is_empty() {
+    if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary) {
+        sections.push(reset_section);
+    }
+
+    if let Some(alert_section) = render_expiry_alerts_section(ctx.reset_summary.expiry_alerts()) {
+        sections.push(alert_section);
+    }
+
+    let billing_issues = ctx.reset_summary.billing_issues();
+    if !ctx.reauth_required.is_empty() || !billing_issues.is_empty() {
         let mut action_lines = vec!["Action Required".to_string()];
         for item in ctx.reauth_required {
             let prov = {
@@ -709,6 +996,20 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             action_lines.push(format!(
                 "    pdd accounts add --provider {prov} --label {label}"
             ));
+        }
+        for item in billing_issues {
+            let label = item.get("label").and_then(Value::as_str).unwrap_or("-");
+            let prov = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("codex");
+            let billing_info = AccountBillingStatus::from_issue_item(item);
+            let detail_text = billing_info.format_line();
+            action_lines.push(format!(
+                "  Billing issue on \"{label}\" ({prov}): {detail_text}"
+            ));
+            action_lines
+                .push("    Update payment method before using or resetting this seat.".to_string());
         }
         sections.push(action_lines);
     }
@@ -829,23 +1130,63 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         }
     }
 
-    if opts.json_mode {
-        let normalized_accounts: Vec<Value> = accessible
+    let normalized_accounts: Vec<Value> = accessible
+        .iter()
+        .map(|acc| {
+            let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
+            let disp_state =
+                account_display_state(acc, current.active_for(prov), Some(current.reauth()));
+            let credits = extract_account_reset_credits(acc, now);
+            let billing = extract_account_billing_status(acc);
+            let mut obj = acc.as_object().cloned().unwrap_or_default();
+            obj.insert("state".to_string(), Value::String(disp_state));
+            obj.insert(
+                "reset_credits_available".to_string(),
+                credits
+                    .available_count()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "next_reset_credit_expires_at".to_string(),
+                credits
+                    .earliest_expires_at()
+                    .map(|s| Value::String(s.to_string()))
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "billing_status".to_string(),
+                billing
+                    .status()
+                    .map(|s| Value::String(s.to_string()))
+                    .unwrap_or(Value::Null),
+            );
+            with_left_percent_fields(&Value::Object(obj))
+        })
+        .collect();
+
+    let offline_summary_accounts: Vec<Value> = if cloud_reachable {
+        Vec::new()
+    } else {
+        current
+            .active()
             .iter()
-            .map(|acc| {
-                let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
-                let mut obj = acc.as_object().cloned().unwrap_or_default();
-                obj.insert(
-                    "state".to_string(),
-                    Value::String(account_display_state(
-                        acc,
-                        current.active_for(prov),
-                        Some(current.reauth()),
-                    )),
-                );
-                with_left_percent_fields(&Value::Object(obj))
+            .filter_map(|(prov, entry)| {
+                let mut obj = entry.as_object()?.clone();
+                obj.entry("provider".to_string())
+                    .or_insert_with(|| Value::String(prov.clone()));
+                Some(Value::Object(obj))
             })
-            .collect();
+            .collect()
+    };
+    let summary_source: &[Value] = if cloud_reachable {
+        &normalized_accounts
+    } else {
+        &offline_summary_accounts
+    };
+    let reset_summary = summarize_accounts_reset_status(summary_source, now);
+
+    if opts.json_mode {
         let payload = json!({
             "enrolled": current.enrolled(),
             "cloud_reachable": cloud_reachable,
@@ -864,6 +1205,10 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
             "active": with_left_percent_active_map(current.active()),
             "cooling": current.cooling(),
             "reauth_required": reauth_required,
+            "billing_issues": reset_summary.billing_issues(),
+            "reset_credits": reset_summary.to_reset_credits_json(),
+            "expiry_alerts": reset_summary.expiry_alerts(),
+            "recommended_next_reset": reset_summary.recommended_next_reset(),
             "accounts": normalized_accounts,
             "pending_invites": pending_invites,
         });
@@ -879,6 +1224,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         active_auto_profiles: &active_auto_profiles,
         codex_runtime_lines: runtime_summary.lines(),
         reauth_required: &reauth_required,
+        reset_summary: &reset_summary,
         now_ms: now,
     });
     (0, redact_secrets(&message, &[]))

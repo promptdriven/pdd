@@ -273,13 +273,23 @@ fn direct_try_stop_disambiguation_and_fresh_guardrails() {
         2
     );
 
-    // `--fresh` without `--new` on already-open Story Try refuses with exit 2.
-    let fresh_opts = TryOptions {
+    // `--fresh --stop` and `--fresh --save-last` still refuse with exit 2 (#3813).
+    let fresh_stop = TryOptions {
         fresh: true,
+        stop: true,
         ..TryOptions::default()
     };
     assert_eq!(
-        run_try(tmp.path(), &["calc".to_string()], &fresh_opts, &env),
+        run_try(tmp.path(), &["calc".to_string()], &fresh_stop, &env),
+        2
+    );
+    let fresh_save = TryOptions {
+        fresh: true,
+        save_last: true,
+        ..TryOptions::default()
+    };
+    assert_eq!(
+        run_try(tmp.path(), &["calc".to_string()], &fresh_save, &env),
         2
     );
 }
