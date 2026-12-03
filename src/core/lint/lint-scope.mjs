@@ -4,7 +4,6 @@
 // Separates the full-repository lookup index (what exists) from the reporting scope (what is checked/reported).
 import { realpathSync } from 'node:fs';
 import { posix, relative, resolve, sep } from 'node:path';
-import { appearancePathCandidates, appearanceReferences, appearanceTarget } from '../ui/svg-layout.mjs';
 import { headerEntries, isTestOwnedPath } from '../../file-owner.mjs';
 import { isLintableStoryPath } from '../../story-lint.mjs';
 import { isSecretPath } from '../../shared/safe-read.mjs';
@@ -73,6 +72,49 @@ function appMapPromptRefs(doc) {
     if (typeof t?.handler?.prompt_path === 'string' && t.handler.prompt_path.trim()) refs.push(t.handler.prompt_path.trim().replace(/^\.\//, ''));
   }
   return [...new Set(refs)];
+}
+
+const REF_LABEL_NORM = s => String(s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+function extractPromptSvgTargets(promptText, promptPath) {
+  if (typeof promptText !== 'string' || !/\.ui\.svg/i.test(promptText)) return [];
+  const baseDir = posix.dirname(promptPath);
+  const targets = new Set();
+  const addRaw = rawLink => {
+    const raw = String(rawLink ?? '').split('#')[0].split('?')[0].trim();
+    if (!raw || /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(raw) || !/\.ui\.svg$/i.test(raw)) return;
+    let decoded = raw;
+    try { decoded = decodeURIComponent(raw); } catch { decoded = raw; }
+    const resolved = posix.normalize(baseDir === '.' ? decoded : posix.join(baseDir, decoded));
+    if (canonicalRepoPath(resolved)) targets.add(resolved);
+  };
+
+  // Reference-style definitions: [label]: path/to/file.ui.svg
+  const refDefs = new Map();
+  const refDefRe = /^[ \t]*\[([^\[\]\r\n]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s>\r\n]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/gm;
+  let m;
+  while ((m = refDefRe.exec(promptText)) !== null) {
+    refDefs.set(REF_LABEL_NORM(m[1]), m[2] || m[3]);
+  }
+  // Inline Markdown links/images (linear character class — zero quadratic backtracking).
+  const inlineRe = /!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)\r\n]+))(?:\s+["'][^)\r\n]*)?\)/g;
+  while ((m = inlineRe.exec(promptText)) !== null) {
+    addRaw(m[1] || m[2]);
+  }
+  // Full and collapsed/shortcut reference links: ![alt][ref], [text][ref], ![ref]
+  if (refDefs.size > 0) {
+    const refUseRe = /!?\[([^\[\]\r\n]*)\]\[([^\[\]\r\n]*)\]/g;
+    while ((m = refUseRe.exec(promptText)) !== null) {
+      const target = refDefs.get(REF_LABEL_NORM(m[2] || m[1]));
+      if (target) addRaw(target);
+    }
+    const shortRefRe = /!?\[([^\[\]\r\n]+)\](?![\[(:])/g;
+    while ((m = shortRefRe.exec(promptText)) !== null) {
+      const target = refDefs.get(REF_LABEL_NORM(m[1]));
+      if (target) addRaw(target);
+    }
+  }
+  return [...targets];
 }
 
 function buildStoryInferrer(storyPaths) {
@@ -370,11 +412,11 @@ export function resolveLintScope({
     appMapByPath.set(mapPath, rec);
   }
 
-  // Build the reverse index when prompts, contracts, appearance assets, or removed paths are in scope.
+  // Build reverse dependency & SVG index only when prompts, contracts, SVGs, or deleted/renamed paths are involved.
   const needsReverseDeps = deletedOrRenamedOldPaths.size > 0
-    || [...directFiles].some(p => p.endsWith('.prompt.md') || isContractDocPath(p) || appearanceTarget(p));
+    || [...directFiles].some(p => p.endsWith('.prompt.md') || isContractDocPath(p) || /\.ui\.svg$/i.test(p));
   const reverseDepPrompts = new Map();
-  const reverseAppearancePrompts = new Map();
+  const reverseSvgPrompts = new Map();
   const liveDirSet = new Set();
   if (needsReverseDeps) {
     for (const f of allowedFiles) {
@@ -393,16 +435,9 @@ export function resolveLintScope({
         if (!reverseDepPrompts.has(target)) reverseDepPrompts.set(target, new Set());
         reverseDepPrompts.get(target).add(p);
       }
-      for (const path of appearanceReferences(text).keys()) {
-        const [relative, rootRelative] = appearancePathCandidates(path, p);
-        const useRoot = !allowedSet.has(relative)
-          && (allowedSet.has(rootRelative) || deletedOrRenamedOldPaths.has(rootRelative));
-        const targets = useRoot ? [rootRelative] : [relative];
-        if (useRoot && deletedOrRenamedOldPaths.has(relative)) targets.push(relative);
-        for (const target of targets.filter(canonicalRepoPath)) {
-          if (!reverseAppearancePrompts.has(target)) reverseAppearancePrompts.set(target, new Set());
-          reverseAppearancePrompts.get(target).add(p);
-        }
+      for (const svgTarget of extractPromptSvgTargets(text, p)) {
+        if (!reverseSvgPrompts.has(svgTarget)) reverseSvgPrompts.set(svgTarget, new Set());
+        reverseSvgPrompts.get(svgTarget).add(p);
       }
     }
   }
@@ -511,8 +546,8 @@ export function resolveLintScope({
       for (const ref of rec?.promptRefs ?? []) addPrompt(ref);
       continue;
     }
-    if (appearanceTarget(seed)) {
-      for (const caller of reverseAppearancePrompts.get(seed) ?? []) {
+    if (/\.ui\.svg$/i.test(seed)) {
+      for (const caller of reverseSvgPrompts.get(seed) ?? []) {
         addPrompt(caller);
         addAppMapsForPrompt(caller);
       }
@@ -543,7 +578,7 @@ export function resolveLintScope({
     for (const c of codeByHeaderPrompt.get(oldPath) ?? []) addCode(c);
     for (const c of modulesByBoundPrompt.get(oldPath) ?? []) addCode(c);
     for (const caller of reverseDepPrompts.get(oldPath) ?? []) addPrompt(caller);
-    for (const caller of reverseAppearancePrompts.get(oldPath) ?? []) {
+    for (const caller of reverseSvgPrompts.get(oldPath) ?? []) {
       addPrompt(caller);
       addAppMapsForPrompt(caller);
     }

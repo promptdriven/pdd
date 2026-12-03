@@ -417,7 +417,7 @@ export function lintRepoProject({
         fix: v.kind === 'test-prompt-path' ? `Delete ${v.prompt} and keep test assertions in native test files` : `Remove test-file ownership (${v.targets.join(', ')}) from ${v.prompt}`,
       });
     }
-    rawFindings.push(...collectPromptDependencyFindings({ targetPrompts, allVisibleFiles: allowedFiles, getPromptText: getPrompt, realRoot, appearanceCheckedSeparately: includeSvg }));
+    rawFindings.push(...collectPromptDependencyFindings({ targetPrompts, allVisibleFiles: allowedFiles, getPromptText: getPrompt, realRoot }));
   }
 
   for (const promptPath of targetPrompts) {
@@ -596,6 +596,7 @@ export function lintRepoProject({
         promptPaths: targetPrompts,
         readCache: sharedReadCache,
         statsOut: svgStats,
+        skipMissingDrawing: true,
       }),
     );
   }

@@ -1,13 +1,11 @@
 use crate::story::is_lintable_story_path;
-use pdd_core::discovery::markdown_refs::{
-    appearance_path_candidates, appearance_references, appearance_target,
-};
 use pdd_core::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use pdd_core::prompt_meta::{extract_dependency_links, is_native_only_prompt};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::path::{
-    is_canonical_repo_path, is_secret_path, posix_basename, posix_dirname, rel_posix,
+    is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_basename,
+    posix_dirname, rel_posix,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -216,6 +214,128 @@ fn app_map_prompt_refs(doc: &Value) -> Vec<String> {
         }
     }
     refs
+}
+
+fn norm_ref_label(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn extract_prompt_svg_targets(prompt_text: &str, prompt_path: &str) -> Vec<String> {
+    static HAS_SVG_RE: OnceLock<Regex> = OnceLock::new();
+    static SCHEME_RE: OnceLock<Regex> = OnceLock::new();
+    static REF_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_RE: OnceLock<Regex> = OnceLock::new();
+    static REF_USE_RE: OnceLock<Regex> = OnceLock::new();
+    static SHORT_REF_RE: OnceLock<Regex> = OnceLock::new();
+
+    if !HAS_SVG_RE
+        .get_or_init(|| Regex::new(r"(?i)\.ui\.svg").expect("re"))
+        .is_match(prompt_text)
+    {
+        return Vec::new();
+    }
+    let scheme_re =
+        SCHEME_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z\d+.-]*:|//|#)").expect("re"));
+    let ref_def_re = REF_DEF_RE.get_or_init(|| {
+        Regex::new(r#"(?m)^[ \t]*\[([^\[\]\r\n]+)\]:[ \t]*<?([^\s>\r\n]+)>?(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$"#)
+            .expect("re")
+    });
+    let inline_re = INLINE_RE.get_or_init(|| {
+        Regex::new(
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)\r\n]+))(?:\s+["'][^)\r\n]*)?\)"#,
+        )
+        .expect("re")
+    });
+    let ref_use_re = REF_USE_RE
+        .get_or_init(|| Regex::new(r"!?\[([^\[\]\r\n]*)\]\[([^\[\]\r\n]*)\]").expect("re"));
+    let short_ref_re =
+        SHORT_REF_RE.get_or_init(|| Regex::new(r"!?\[([^\[\]\r\n]+)\]").expect("re"));
+
+    let base_dir = posix_dirname(prompt_path);
+    let mut targets = BTreeSet::new();
+    let mut add_raw = |raw_link: &str| {
+        let stripped = raw_link
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if stripped.is_empty()
+            || scheme_re.is_match(stripped)
+            || stripped.len() < 7
+            || !stripped[stripped.len() - 7..].eq_ignore_ascii_case(".ui.svg")
+        {
+            return;
+        }
+        let decoded = percent_decode(stripped);
+        let joined = if base_dir == "." || base_dir.is_empty() {
+            decoded
+        } else {
+            join_posix(base_dir, &decoded)
+        };
+        let resolved = normalize_posix_path(&joined);
+        if is_canonical_repo_path(&resolved) {
+            targets.insert(resolved);
+        }
+    };
+
+    let mut ref_defs: HashMap<String, String> = HashMap::new();
+    for cap in ref_def_re.captures_iter(prompt_text) {
+        ref_defs.insert(norm_ref_label(&cap[1]), cap[2].to_string());
+    }
+    for cap in inline_re.captures_iter(prompt_text) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+            add_raw(m.as_str());
+        }
+    }
+    if !ref_defs.is_empty() {
+        for cap in ref_use_re.captures_iter(prompt_text) {
+            let key = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };
+            if let Some(t) = ref_defs.get(&norm_ref_label(key)) {
+                add_raw(t);
+            }
+        }
+        let bytes = prompt_text.as_bytes();
+        for cap in short_ref_re.captures_iter(prompt_text) {
+            let end = cap.get(0).expect("m").end();
+            if bytes
+                .get(end)
+                .is_some_and(|&b| matches!(b, b'[' | b'(' | b':'))
+            {
+                continue;
+            }
+            if let Some(t) = ref_defs.get(&norm_ref_label(&cap[1])) {
+                add_raw(t);
+            }
+        }
+    }
+    targets.into_iter().collect()
 }
 
 fn non_scenario_json_name_re() -> &'static Regex {
@@ -923,10 +1043,12 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
 
     let needs_reverse_deps = !deleted_or_renamed_old_paths.is_empty()
         || direct_files.iter().any(|p| {
-            p.ends_with(".prompt.md") || is_contract_doc_path(p) || appearance_target(p).is_some()
+            p.ends_with(".prompt.md")
+                || is_contract_doc_path(p)
+                || (p.len() >= 7 && p[p.len() - 7..].eq_ignore_ascii_case(".ui.svg"))
         });
     let mut reverse_dep_prompts: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut reverse_appearance_prompts: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut reverse_svg_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut live_dir_set: HashSet<String> = HashSet::new();
 
     if needs_reverse_deps {
@@ -953,25 +1075,11 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     .or_default()
                     .insert(p.clone());
             }
-            for path in appearance_references(&text).into_keys() {
-                let [relative, root_relative] = appearance_path_candidates(&path, p);
-                let use_root = !allowed_set.contains(&relative)
-                    && (allowed_set.contains(&root_relative)
-                        || deleted_or_renamed_old_paths.contains(&root_relative));
-                if !use_root || deleted_or_renamed_old_paths.contains(&relative) {
-                    if is_canonical_repo_path(&relative) {
-                        reverse_appearance_prompts
-                            .entry(relative)
-                            .or_default()
-                            .insert(p.clone());
-                    }
-                }
-                if use_root && is_canonical_repo_path(&root_relative) {
-                    reverse_appearance_prompts
-                        .entry(root_relative)
-                        .or_default()
-                        .insert(p.clone());
-                }
+            for svg_target in extract_prompt_svg_targets(&text, p) {
+                reverse_svg_prompts
+                    .entry(svg_target)
+                    .or_default()
+                    .insert(p.clone());
             }
         }
     }
@@ -1178,8 +1286,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             continue;
         }
-        if appearance_target(seed).is_some() {
-            if let Some(callers) = reverse_appearance_prompts.get(seed) {
+        if seed.len() >= 7 && seed[seed.len() - 7..].eq_ignore_ascii_case(".ui.svg") {
+            if let Some(callers) = reverse_svg_prompts.get(seed) {
                 for caller in callers {
                     add_prompt(caller, &mut prompts);
                     add_app_maps_for_prompt(caller, &mut app_maps);
@@ -1233,7 +1341,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 add_prompt(caller, &mut prompts);
             }
         }
-        if let Some(callers) = reverse_appearance_prompts.get(old_path) {
+        if let Some(callers) = reverse_svg_prompts.get(old_path) {
             for caller in callers {
                 add_prompt(caller, &mut prompts);
                 add_app_maps_for_prompt(caller, &mut app_maps);

@@ -4,10 +4,12 @@ pub mod screen_snapshot_js;
 pub mod svg_xml;
 
 use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml};
-use pdd_core::discovery::markdown_refs::{appearance_path_candidates, appearance_references};
-use pdd_core::prompt_meta::strip_prompt_metadata_preserving_lines;
+use pdd_core::prompt_meta::{
+    scan_markdown_lines_and_fences, strip_inline_code_spans_preserving_lines,
+    strip_prompt_metadata_preserving_lines,
+};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
-use pdd_infra::path::is_canonical_repo_path;
+use pdd_infra::path::{join_posix, normalize_posix_path, posix_dirname};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -85,6 +87,13 @@ pub struct SvgLayoutRequest<'a> {
     pub skip_missing_drawing: bool,
 }
 
+fn normalize_key(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
     static OPEN_RE: OnceLock<Regex> = OnceLock::new();
     static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
@@ -136,6 +145,139 @@ fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
         pos = end + 3;
     }
     None
+}
+
+fn is_local_svg(value: &str) -> bool {
+    static NON_LOCAL_RE: OnceLock<Regex> = OnceLock::new();
+    static EXT_RE: OnceLock<Regex> = OnceLock::new();
+    if value.is_empty() {
+        return false;
+    }
+    let non_local =
+        NON_LOCAL_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z\d+.-]*:|//|#)").expect("re"));
+    let ext = EXT_RE.get_or_init(|| Regex::new(r"(?i)\.ui\.svg(?:#.*)?$").expect("re"));
+    !non_local.is_match(value) && ext.is_match(value)
+}
+
+fn extract_svg_links(raw_prompt: &str) -> BTreeMap<String, usize> {
+    static REF_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_RE: OnceLock<Regex> = OnceLock::new();
+    static REF_USE_RE: OnceLock<Regex> = OnceLock::new();
+    static SHORT_REF_RE: OnceLock<Regex> = OnceLock::new();
+    static H2_RE: OnceLock<Regex> = OnceLock::new();
+
+    let ref_def_re = REF_DEF_RE.get_or_init(|| {
+        Regex::new(
+            r#"^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s>#\r\n]+)(?:#[^\s>\r\n]*)?)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$"#,
+        )
+        .expect("re")
+    });
+    let inline_re = INLINE_RE.get_or_init(|| {
+        Regex::new(
+            r#"(!?)\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s)#\r\n]+)(?:#[^\s)\r\n]*)?)(?:\s+["'][^)\r\n]*)?\)"#,
+        )
+        .expect("re")
+    });
+    let ref_use_re = REF_USE_RE
+        .get_or_init(|| Regex::new(r"(!?)\[([^\[\]\r\n]*)\]\[([^\[\]\r\n]*)\]").expect("re"));
+    let short_ref_re =
+        SHORT_REF_RE.get_or_init(|| Regex::new(r"(!?)\[([^\[\]\r\n]+)\]").expect("re"));
+    let h2_re = H2_RE.get_or_init(|| Regex::new(r"^ {0,3}##+[ \t]+(.+)$").expect("re"));
+
+    let cleaned = strip_prompt_metadata_preserving_lines(raw_prompt);
+    let scan = scan_markdown_lines_and_fences(&cleaned);
+    let masked = strip_inline_code_spans_preserving_lines(scan.prose_lines());
+
+    let mut refs: HashMap<String, String> = HashMap::new();
+    for item in &masked {
+        if let Some(cap) = ref_def_re.captures(item.text()) {
+            let target = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            refs.insert(normalize_key(&cap[1]), target.trim().to_string());
+        }
+    }
+
+    let mut all_links: BTreeMap<String, usize> = BTreeMap::new();
+    let mut record = |raw_value: &str, line_no: usize| {
+        if !is_local_svg(raw_value) {
+            return;
+        }
+        let clean = raw_value
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if clean.is_empty() {
+            return;
+        }
+        all_links.entry(clean.to_string()).or_insert(line_no);
+    };
+
+    for item in &masked {
+        if h2_re.is_match(item.text()) || ref_def_re.is_match(item.text()) {
+            continue;
+        }
+        for cap in inline_re.captures_iter(item.text()) {
+            let target = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            record(target, item.line_no());
+        }
+        if !refs.is_empty() {
+            for cap in ref_use_re.captures_iter(item.text()) {
+                let raw_lbl = if !cap[3].is_empty() { &cap[3] } else { &cap[2] };
+                if let Some(target) = refs.get(&normalize_key(raw_lbl)) {
+                    record(target, item.line_no());
+                }
+            }
+            for cap in short_ref_re.captures_iter(item.text()) {
+                let end = cap.get(0).map(|m| m.end()).unwrap_or(0);
+                let next_ch = item.text()[end..].chars().next();
+                if matches!(next_ch, Some('[' | '(' | ':')) {
+                    continue;
+                }
+                if let Some(target) = refs.get(&normalize_key(&cap[2])) {
+                    record(target, item.line_no());
+                }
+            }
+        }
+    }
+
+    all_links
+}
+
+fn decode_uri_component_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn resolve_drawing(prompt: &str, link: &str) -> String {
+    let decoded = decode_uri_component_lossy(link);
+    let base_dir = posix_dirname(prompt);
+    normalize_posix_path(&join_posix(base_dir, &decoded))
 }
 
 #[derive(Debug, Clone)]
@@ -217,13 +359,10 @@ pub fn collect_svg_layout_findings(
         let Ok(raw_prompt) = read_repo_file(prompt, &policy) else {
             continue;
         };
-        let links = appearance_references(&raw_prompt);
-        if let Some(bad_comment) = raw_prompt
-            .to_ascii_lowercase()
-            .contains(".ui.svg")
-            .then(|| find_malformed_markdown_comment(&raw_prompt))
-            .flatten()
-        {
+        if !raw_prompt.to_ascii_lowercase().contains(".ui.svg") {
+            continue;
+        }
+        if let Some(bad_comment) = find_malformed_markdown_comment(&raw_prompt) {
             findings.push(SvgLayoutFinding::new(
                 prompt,
                 1,
@@ -236,48 +375,63 @@ pub fn collect_svg_layout_findings(
             ));
         }
 
-        let mut resolved_by_drawing = BTreeMap::new();
-        for (path, line) in links {
-            let [relative, root_relative] = appearance_path_candidates(&path, prompt);
-            let resolved = if allowed_set.contains(&relative)
-                || read_repo_file(&relative, &policy).is_ok()
-                || (!allowed_set.contains(&root_relative)
-                    && read_repo_file(&root_relative, &policy).is_err())
-            {
-                relative
-            } else {
-                root_relative
-            };
-            resolved_by_drawing
-                .entry(resolved)
-                .and_modify(|first: &mut usize| *first = (*first).min(line))
-                .or_insert(line);
+        let mut resolved_by_drawing: BTreeMap<String, usize> = BTreeMap::new();
+        for (raw_link, line_no) in extract_svg_links(&raw_prompt) {
+            let drawing = resolve_drawing(prompt, &raw_link);
+            resolved_by_drawing.entry(drawing).or_insert(line_no);
         }
 
         for (drawing, line_no) in resolved_by_drawing {
-            let in_repo = is_canonical_repo_path(&drawing);
-            let is_svg = drawing.to_ascii_lowercase().ends_with(".ui.svg");
-            let asset_kind = if is_svg { "drawing" } else { "stylesheet" };
-            if in_repo && is_svg {
+            let in_repo = !drawing.is_empty() && drawing != ".." && !drawing.starts_with("../");
+            if in_repo {
                 validated_drawings.insert(drawing.clone());
             }
 
             let checked = if let Some(c) = check_cache.get(&drawing) {
                 c.clone()
             } else {
-                let case_mismatch = (!allowed_set.contains(&drawing))
-                    .then(|| lower_allowed.get(&drawing.to_ascii_lowercase()))
-                    .flatten();
-                let res = if let Some(actual) = case_mismatch {
-                    DrawingCheck::Err {
-                        missing_or_case: true,
-                        code: "broken-relative-link",
-                        part: asset_kind.to_string(),
-                        message: format!("case mismatch: linked as \"{drawing}\" but Git-visible file is \"{actual}\""),
+                let res = if !allowed_set.is_empty() && !allowed_set.contains(&drawing) {
+                    if let Some(ci) = lower_allowed.get(&drawing.to_ascii_lowercase()) {
+                        if ci != &drawing {
+                            DrawingCheck::Err {
+                                missing_or_case: true,
+                                code: "svg-invalid-xml",
+                                part: "drawing".to_string(),
+                                message: format!(
+                                    "case mismatch: linked as \"{drawing}\" but Git-visible file is \"{ci}\" (fails on case-sensitive Linux CI)"
+                                ),
+                            }
+                        } else {
+                            DrawingCheck::Ok
+                        }
+                    } else {
+                        match read_repo_file(&drawing, &policy) {
+                            Ok(raw) => match validate_svg_xml(&raw) {
+                                Ok(_) => DrawingCheck::Ok,
+                                Err((part, msg)) => DrawingCheck::Err {
+                                    missing_or_case: false,
+                                    code: classify_svg_error_code(part, &msg),
+                                    part: part.to_string(),
+                                    message: msg,
+                                },
+                            },
+                            Err(msg) => {
+                                let is_missing = msg.contains("No such file")
+                                    || msg.contains("not found")
+                                    || msg.contains("os error 2")
+                                    || msg.contains("ENOENT");
+                                DrawingCheck::Err {
+                                    missing_or_case: is_missing,
+                                    code: "svg-invalid-xml",
+                                    part: "drawing".to_string(),
+                                    message: msg,
+                                }
+                            }
+                        }
                     }
                 } else {
                     match read_repo_file(&drawing, &policy) {
-                        Ok(raw) if is_svg => match validate_svg_xml(&raw) {
+                        Ok(raw) => match validate_svg_xml(&raw) {
                             Ok(_) => DrawingCheck::Ok,
                             Err((part, msg)) => DrawingCheck::Err {
                                 missing_or_case: false,
@@ -286,16 +440,18 @@ pub fn collect_svg_layout_findings(
                                 message: msg,
                             },
                         },
-                        Ok(_) => DrawingCheck::Ok,
-                        Err(message) => DrawingCheck::Err {
-                            missing_or_case: message.contains("No such file")
-                                || message.contains("not found")
-                                || message.contains("os error 2")
-                                || message.contains("ENOENT"),
-                            code: "broken-relative-link",
-                            part: asset_kind.to_string(),
-                            message,
-                        },
+                        Err(msg) => {
+                            let is_missing = msg.contains("No such file")
+                                || msg.contains("not found")
+                                || msg.contains("os error 2")
+                                || msg.contains("ENOENT");
+                            DrawingCheck::Err {
+                                missing_or_case: is_missing,
+                                code: "svg-invalid-xml",
+                                part: "drawing".to_string(),
+                                message: msg,
+                            }
+                        }
                     }
                 };
                 check_cache.insert(drawing.clone(), res.clone());
@@ -317,7 +473,7 @@ pub fn collect_svg_layout_findings(
                 } else {
                     "error"
                 };
-                let target_path = if in_repo && code != "broken-relative-link" {
+                let target_path = if in_repo && !missing_or_case {
                     drawing.as_str()
                 } else {
                     prompt.as_str()
@@ -327,9 +483,7 @@ pub fn collect_svg_layout_findings(
                 } else {
                     1
                 };
-                let fix = if code == "broken-relative-link" {
-                    format!("Add {drawing} or correct its path in {prompt}")
-                } else if code == "svg-unsafe-content" {
+                let fix = if code == "svg-unsafe-content" {
                     format!(
                         "Remove active scripts, event handlers, unsafe DOCTYPE/entities, or external URLs from {drawing}"
                     )

@@ -12,7 +12,7 @@ use crate::rules::config::{
 };
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_interface_staleness_findings,
-    collect_markdown_integrity_findings, collect_prompt_dependency_findings_inner,
+    collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
     collect_prompt_structure_findings,
 };
 use crate::rules::scenario_compile_lint::collect_scenario_compile_findings;
@@ -1048,12 +1048,11 @@ pub fn lint_repo_project_with_svg(
                 Some(fix),
             ));
         }
-        raw_findings.extend(collect_prompt_dependency_findings_inner(
+        raw_findings.extend(collect_prompt_dependency_findings_with_root(
             &target_prompts,
             &allowed_files,
             |p| caches.get_prompt(&real_root, p),
             Some(&real_root),
-            include_svg,
         ));
     }
 
@@ -1311,7 +1310,7 @@ pub fn lint_repo_project_with_svg(
                 root: &real_root,
                 files: &allowed_files,
                 prompt_paths: Some(&target_prompts),
-                skip_missing_drawing: false,
+                skip_missing_drawing: true,
             },
             None,
             Some(&mut svg_stats),

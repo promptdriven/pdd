@@ -3,7 +3,6 @@
 // Pure structural & graph rules for prompts and Stories:
 // # Title, exact-case relative CommonMark links (with NFC + <...> spaces), dependency cycles (inDependencies only),
 // deduplicated transitive inverted-native-only-dependency, truncated fences/tables, and complete conflict-marker blocks.
-import { appearanceTarget } from '../ui/svg-layout.mjs';
 import { createHash } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -217,7 +216,7 @@ export function collectInterfaceStalenessFindings(text, { path = 'prompts/module
 
 export const lintPromptStructure = (text, opts = {}) => collectPromptStructureFindings(text, opts).map(r => r.warning);
 
-export function collectPromptDependencyFindings({ targetPrompts, allVisibleFiles, getPromptText, realRoot = null, appearanceCheckedSeparately = false }) {
+export function collectPromptDependencyFindings({ targetPrompts, allVisibleFiles, getPromptText, realRoot = null }) {
   const fileSet = new Set();
   const lowerFileMap = new Map();
   const dirSet = new Set();
@@ -257,7 +256,6 @@ export function collectPromptDependencyFindings({ targetPrompts, allVisibleFiles
     const links = extractRelativeMarkdownLinks(content, promptPath);
     const depPromptNeighbors = [];
     for (const link of links) {
-      if (appearanceCheckedSeparately && appearanceTarget(link.rawTarget)) continue;
       const targetClean = link.target.replace(/\/+$/, '');
       const targetNfc = targetClean.normalize('NFC');
       if (!link.inDependencies && GITHUB_SHORTHAND_LINK_RE.test(link.rawTarget)) {

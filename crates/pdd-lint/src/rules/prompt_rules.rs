@@ -333,27 +333,8 @@ where
 pub fn collect_prompt_dependency_findings_with_root<F>(
     target_prompts: &[String],
     all_visible_files: &[String],
-    get_prompt_text: F,
-    real_root: Option<&Path>,
-) -> Vec<RawFinding>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    collect_prompt_dependency_findings_inner(
-        target_prompts,
-        all_visible_files,
-        get_prompt_text,
-        real_root,
-        false,
-    )
-}
-
-pub(super) fn collect_prompt_dependency_findings_inner<F>(
-    target_prompts: &[String],
-    all_visible_files: &[String],
     mut get_prompt_text: F,
     real_root: Option<&Path>,
-    appearance_checked_separately: bool,
 ) -> Vec<RawFinding>
 where
     F: FnMut(&str) -> Option<String>,
@@ -403,12 +384,6 @@ where
         let mut dep_neighbors: BTreeSet<String> = BTreeSet::new();
 
         for link in links {
-            if appearance_checked_separately
-                && pdd_core::discovery::markdown_refs::appearance_target(link.raw_target())
-                    .is_some()
-            {
-                continue;
-            }
             let target_clean = link.target().trim_end_matches('/');
             if !link.in_dependencies() && github_shorthand_link_re().is_match(link.raw_target()) {
                 continue;

@@ -227,13 +227,6 @@ fn appearance_assets_are_captured_for_every_reference_style() {
     fs::write(root.join("prompts/credentials.css"), "/* fixture */").unwrap();
     let prompt = "prompts/calc.prompt.md";
     let original = fs::read_to_string(root.join(prompt)).unwrap();
-    let prompts = [prompt.to_string()];
-    let lint_request = pdd_lint::ui::SvgLayoutRequest {
-        root,
-        files: &[],
-        prompt_paths: Some(&prompts),
-        skip_missing_drawing: false,
-    };
     for heading in ["Appearance", "Dependencies"] {
         for asset in [
             "layout.ui.svg",
@@ -261,20 +254,6 @@ fn appearance_assets_are_captured_for_every_reference_style() {
                     exists && asset != "credentials.css",
                     "{heading}: {link}"
                 );
-                let findings = pdd_lint::ui::collect_svg_layout_findings(&lint_request, None, None);
-                if exists {
-                    assert!(findings.is_empty(), "{heading}: {link}: {findings:?}");
-                } else {
-                    assert_eq!(findings.len(), 1, "{heading}: {link}: {findings:?}");
-                    assert!(findings[0].detail().contains(asset));
-                    assert!(findings
-                        .into_iter()
-                        .next()
-                        .unwrap()
-                        .into_parts()
-                        .7
-                        .contains(asset));
-                }
                 assert_eq!(
                     pdd_runtime::direct::is_plain_prose_ui_prompt_text(&prose),
                     asset.ends_with(".ui.svg"),
