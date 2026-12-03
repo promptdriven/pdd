@@ -54,28 +54,44 @@ import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2).map(a =>
   /^(?:github:promptdriven\\/pdd|@promptdriven\\/pdd(?:@|$))/.test(a) ? ${JSON.stringify(targetTarball)} : a
 );
-const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit', env: process.env });
+const { https_proxy, no_proxy, ...env } = process.env;
+Object.assign(env, ${JSON.stringify({ https_proxy: process.env.https_proxy, no_proxy: process.env.no_proxy })});
+const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit', env });
 process.exit(r.status ?? 1);
 `);
 chmodSync(npmShim, 0o755);
 
+const releaseList = JSON.stringify([{
+  tag_name: `alpha-v${targetVersion}`,
+  draft: false,
+  prerelease: false,
+}]);
 const fetchShim = join(shimDir, 'fetch-shim.mjs');
 writeFileSync(fetchShim, `
 const origFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   if (String(url).includes('api.github.com/repos/promptdriven/pdd/releases')) {
-    return new Response(JSON.stringify([{
-      tag_name: 'alpha-v${targetVersion}',
-      draft: false,
-      prerelease: false,
-      published_at: '2026-11-25T00:00:00Z',
-    }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(${JSON.stringify(releaseList)}, { status: 200, headers: { 'content-type': 'application/json' } });
   }
   return origFetch(url, init);
 };
 `);
 
-const env = { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, NODE_OPTIONS: `--import=${fetchShim}` };
+// Rust does its own HTTPS request. Fail that request so it uses its gh API fallback.
+const ghShim = join(shimDir, 'gh');
+writeFileSync(ghShim, `#!/usr/bin/env node
+const [command, endpoint] = process.argv.slice(2);
+if (command !== 'api' || endpoint !== 'repos/promptdriven/pdd/releases?per_page=10') process.exit(1);
+console.log(${JSON.stringify(releaseList)});
+`, { mode: 0o755 });
+
+const env = {
+  ...process.env,
+  PATH: `${shimDir}:${process.env.PATH}`,
+  NODE_OPTIONS: `--import=${fetchShim}`,
+  https_proxy: 'http://127.0.0.1:1',
+  no_proxy: '',
+};
 delete env.PDD_NO_UPDATE_CHECK;
 
 const res = spawnSync(oldCmd, ['upgrade'], { env, encoding: 'utf8', timeout: 180_000 });
