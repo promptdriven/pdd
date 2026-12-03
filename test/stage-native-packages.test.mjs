@@ -203,18 +203,18 @@ test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rus
   mkdirSync(join(sandbox, 'crates', 'pdd-cli'), { recursive: true });
   mkdirSync(join(sandbox, 'crates', 'pdd-setup', 'assets', 'skills', 'pdd'), { recursive: true });
   mkdirSync(join(sandbox, 'node_modules', '@promptdriven', 'pdd-linux-x64'), { recursive: true });
-  mkdirSync(join(sandbox, 'node_modules', '@promptdriven', 'runtime-client'), { recursive: true });
+  mkdirSync(join(sandbox, 'node_modules', '@example', 'helper-pkg'), { recursive: true });
 
   writeFileSync(
     join(sandbox, 'package.json'),
     `${JSON.stringify({
       name: '@promptdriven/pdd',
       version: '0.1.59',
-      dependencies: { '@promptdriven/runtime-client': '^2.0.1' },
+      dependencies: { '@example/helper-pkg': '^2.0.1' },
       optionalDependencies: { '@promptdriven/pdd-linux-x64': '0.1.59' },
     }, null, 2)}\n`,
   );
-  writeFileSync(join(sandbox, 'node_modules', '@promptdriven', 'runtime-client', 'package.json'), '{"name":"@promptdriven/runtime-client","version":"2.0.1"}\n');
+  writeFileSync(join(sandbox, 'node_modules', '@example', 'helper-pkg', 'package.json'), '{"name":"@example/helper-pkg","version":"2.0.1"}\n');
   writeFileSync(join(sandbox, 'node_modules', '@promptdriven', 'pdd-linux-x64', 'package.json'), '{"name":"@promptdriven/pdd-linux-x64","version":"0.1.59"}\n');
   writeFileSync(join(sandbox, 'python', 'pyproject.toml'), '[project]\nname = "pdd-cli"\nversion = "0.1.59"\n');
   writeFileSync(join(sandbox, 'python', 'pdd_cli', '__init__.py'), '__version__ = "0.1.59"\n');
@@ -229,7 +229,7 @@ test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rus
 
   // PyPI dependency closure must exclude host-specific @promptdriven/pdd-<os>-<arch> binaries.
   const prodDeps = resolveProductionDependencies(sandbox).map(d => d.name);
-  assert.deepEqual(prodDeps, ['@promptdriven/runtime-client']);
+  assert.deepEqual(prodDeps, ['@example/helper-pkg']);
 
   // Baseline parity passes.
   assert.equal(checkVersionParity({ root: sandbox }).ok, true);
