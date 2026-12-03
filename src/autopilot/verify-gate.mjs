@@ -159,9 +159,9 @@ export async function runVerifyGate(rawOpts = {}) {
   checks.push(bsStep.check);
 
   const dfStep = await gitStep('git-diff', ['diff', '--no-renames', '--name-only', '-z', `${trustedBaseRef}...HEAD`]);
-  checks.push(dfStep.check);
-  if (!dfStep.passed) return makeReceipt({ headSha: actualHeadSha, baseSha, checkedAt, passed: false, checks });
   const changedFiles = (dfStep.stdout.includes('\0') ? dfStep.stdout.split('\0') : dfStep.stdout.split(/\r?\n/)).filter(Boolean);
+  checks.push(dfStep.passed ? { ...dfStep.check, summary: redactOutbound(changedFiles.length ? changedFiles.join(', ').slice(0, 500) : '0 changed files') } : dfStep.check);
+  if (!dfStep.passed) return makeReceipt({ headSha: actualHeadSha, baseSha, checkedAt, passed: false, checks });
 
   const scriptCheck = detectBuildScriptEdits(changedFiles, own(config, 'protected_paths'));
   if (scriptCheck.hasUntrustedScriptEdits && opts.reviewBeforeExecApproved !== true) {

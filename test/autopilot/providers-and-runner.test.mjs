@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { defaultMachineConfig } from '../../src/autopilot/machine-config.mjs';
 import { acquireProviderAccount } from '../../src/autopilot/account-pool-adapter.mjs';
 import { assertValidProviderCommand, buildProviderInvocation, parseProviderOutput, resolveRoleProvider, selectReviewerProvider } from '../../src/autopilot/providers.mjs';
-import { buildChildEnv, classifyRunnerFailure, createIssueWorktree, removeIssueWorktree, runBoundedProcess } from '../../src/autopilot/workspace-runner.mjs';
+import { buildChildEnv, classifyRunnerFailure, createIssueWorktree, removeIssueWorktree, runBoundedProcess, runStageInWorktree } from '../../src/autopilot/workspace-runner.mjs';
 
 const makeTmp = (t, prefix) => {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -223,4 +223,46 @@ test('#185 regression: createIssueWorktree shares untracked node_modules with cl
 
   await removeIssueWorktree({ repoRoot: repo, worktreePath: wt.worktreePath, worktreeRoot: wtRoot });
   assert.ok(existsSync(join(repo, 'node_modules', 'demo-pkg', 'index.js')), 'removing worktree must NEVER delete source repo node_modules');
+});
+
+test('#196 regression: runStageInWorktree auto-retries once without --effort when agy rejects unsupported effort on current model', async t => {
+  const dir = makeTmp(t, 'pdd-effort-retry-');
+  const seenArgvs = [];
+  const fakeSpawn = (bin, args) => {
+    seenArgvs.push([bin, ...args]);
+    const handlers = {};
+    const mkStream = () => ({ on: (ev, fn) => { handlers[`s_${ev}`] = fn; } });
+    const stdoutCbs = [], stderrCbs = [], closeCbs = [];
+    const child = {
+      pid: 99999,
+      stdin: { write: () => {}, end: () => {}, on: () => {} },
+      stdout: { on: (ev, fn) => { if (ev === 'data') stdoutCbs.push(fn); } },
+      stderr: { on: (ev, fn) => { if (ev === 'data') stderrCbs.push(fn); } },
+      on: (ev, fn) => { if (ev === 'close') closeCbs.push(fn); },
+      kill: () => {},
+    };
+    setImmediate(() => {
+      if (args.includes('--effort')) {
+        stderrCbs.forEach(fn => fn('invalid model selection (--model "" --effort "medium"): --effort is not supported for the current model\n'));
+        closeCbs.forEach(fn => fn(1, null));
+      } else {
+        stdoutCbs.forEach(fn => fn(`${JSON.stringify({ event: 'result', result: { status: 'success', response: '{"outcome":"solved","summary":"Recovered without --effort"}' } })}\n`));
+        closeCbs.forEach(fn => fn(0, null));
+      }
+    });
+    void mkStream; void handlers;
+    return child;
+  };
+  const res = await runStageInWorktree({
+    stage: 'solve', worktreePath: dir, providerName: 'agy',
+    providerConfig: { family: 'google', cmd: ['agy', '--input-format', 'text', '--output-format', 'stream-json', '--dangerously-skip-permissions'], read_only_cmd: ['agy', '--mode', 'plan'], prompt_via: 'stdin' },
+    readOnly: false, effort: 'medium', prompt: 'Fix it', stateRoot: join(dir, 'state'),
+    accountAdapter: { acquireProviderAccount: async () => ({ status: 'none' }), releaseProviderAccount: async () => {} },
+    spawnFn: fakeSpawn,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.json.outcome, 'solved');
+  assert.equal(seenArgvs.length, 2, 'must auto-retry once without burning a repair round');
+  assert.equal(seenArgvs[0].includes('--effort'), true);
+  assert.equal(seenArgvs[1].includes('--effort'), false);
 });

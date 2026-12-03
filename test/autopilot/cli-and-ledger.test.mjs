@@ -74,7 +74,7 @@ test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes thr
     }
     if (stage === 'prompt-space-review') {
       promptChecks.push(payload.prompt_space_only);
-      return { ok: true, json: { verdict: 'PASS', all_phases_complete: false, remaining_items: ['Code Space'], risk_tier: 'medium', must_fix: [], findings: [] } };
+      return { ok: true, json: { verdict: 'PASS', all_phases_complete: false, remaining_items: ['Code Space'], risk_tier: 'medium', must_fix: [], findings: [], not_proved: ['Runtime integration deferred to Code Space PR 2'] } };
     }
     if (stage === 'solve') {
       writeFileSync(join(worktreePath, 'src.mjs'), 'export const x = 2;\n', 'utf8');
@@ -121,6 +121,8 @@ test('Full Steps 1-7 pipeline in --no-pr mode: real read-only GraphQL passes thr
   for (const rel of ['issue.json', 'triage.json', 'brief.md', 'prompt-space.diff', 'prompt-space-review.json', 'pr-1-prompt-space.md', 'code-space.diff', 'verify-proof.md', 'review.json', 'pr-body.md', 'pr-metadata.json', 'would-be-github-writes.jsonl', 'summary.json']) {
     assert.ok(existsSync(join(rd, rel)), `Expected audit artifact ${rel} in ${rd}`);
   }
+  const pr1Body = readFileSync(join(rd, 'pr-1-prompt-space.md'), 'utf8');
+  assert.match(pr1Body, /Runtime integration deferred to Code Space PR 2/, '#196: PR 1 must preserve prompt-space-review not_proved');
   const prBody = readFileSync(join(rd, 'pr-body.md'), 'utf8');
   assert.match(prBody, /Stacked on Prompt Space PR/);
   assert.match(prBody, /Closes #7/);
@@ -226,25 +228,36 @@ test('Step 3 Appears Twice (ask_human) and Step 4 k=0 pure-code fast path', asyn
   assert.match(readFileSync(join(k0Res.json.runDir, 'pr-body.md'), 'utf8'), /Part of #9/);
 });
 
-test('Step 2 >30 issue cluster funnel triggers fast TOPIC-SHARDER then 6-bucket BACKLOG-PLANNER', async t => {
+test('Step 2 >30 issue cluster funnel triggers fast TOPIC-SHARDER then parallel 6-bucket BACKLOG-PLANNER shards', async t => {
   const { root, repo, stateRoot, runsDir } = makeRepo(t, { isPdd: false });
   const env = { ...process.env, HOME: root, PDD_AUTOPILOT_RUNS_DIR: runsDir };
   const fakeIssues = Array.from({ length: 35 }, (_, i) => ({ number: i + 1, state: 'open', title: `Issue ${i + 1}`, body: 'details', labels: [] }));
   const ghApi = async () => ({ status: 200, data: fakeIssues });
-  const stages = [];
+  const stages = [], seenIssues = new Set();
+  let inFlight = 0, maxConcurrent = 0;
   const res = await runAutopilotCommand({
     subcommand: 'cluster', flags: { '--no-pr': true, '--json': true }, cwd: repo, env,
     deps: {
       stateRoot, ghApi, availableProviders: ['claude'],
-      runStage: async ({ stage }) => {
+      runStage: async ({ stage, payload }) => {
         stages.push(stage);
-        if (stage === 'topic-shard') return { ok: true, json: { shards: [{ topic: 'cli', issues: fakeIssues.slice(0, 18).map(i => i.number) }, { topic: 'ui', issues: fakeIssues.slice(18).map(i => i.number) }] } };
+        if (stage === 'topic-shard') {
+          // Intentionally omit issue #35 to verify automatic rescue into smallest shard
+          return { ok: true, json: { shards: [{ topic: 'cli', issues: fakeIssues.slice(0, 18).map(i => i.number) }, { topic: 'ui', issues: fakeIssues.slice(18, 34).map(i => i.number) }] } };
+        }
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        for (const it of payload.open_issues ?? []) seenIssues.add(it.number);
+        await new Promise(r => setTimeout(r, 20));
+        inFlight -= 1;
         return { ok: true, json: { ready: [{ issue: 1 }], needs_beef: [], group_together: [], duplicate: [], conflict: [], out_of_scope: [{ issue: 35 }], dependencies: [] } };
       },
     },
   });
   assert.equal(res.exitCode, 0, res.stderr);
   assert.deepEqual(stages, ['topic-shard', 'cluster-1', 'cluster-2']);
+  assert.equal(maxConcurrent, 2, '#196: read-only cluster shards must execute concurrently');
+  assert.equal(seenIssues.size, 35, '#196: omitted shard issue must be rescued automatically');
   assert.ok(existsSync(join(res.json.runDir, 'triage.json')));
 });
 

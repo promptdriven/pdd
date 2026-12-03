@@ -286,18 +286,42 @@ async function cmdCluster({ flags, cwd, env, stateRoot, deps, asJson }) {
   if (quarantined.length > 30) {
     const shRes = await runStage({ stage: 'topic-shard', playbook: 'TOPIC-SHARDER.md', role: 'fast', cwd, baseRef: wf.config.base, config: wf.config, machineConfig: mc, providerName: fastProv.providerName, modelOverride: fastProv.modelOverride, readOnly: true, payload: { repo: repo.fullName, open_issues: quarantined.map(({ number, title, labels }) => ({ number, title, labels })) }, bundle, stateRoot, env, deps });
     if (shRes.ok && Array.isArray(own(shRes.json, 'shards')) && shRes.json.shards.length > 0) {
-      const byNum = new Map(quarantined.map(i => [i.number, i]));
-      shards = shRes.json.shards.map((s, idx) => ({ topic: String(own(s, 'topic') || `shard-${idx + 1}`), issues: (Array.isArray(own(s, 'issues')) ? own(s, 'issues') : []).map(n => byNum.get(n)).filter(Boolean) })).filter(s => s.issues.length > 0);
+      const byNum = new Map(quarantined.map(i => [i.number, i])), placed = new Set();
+      shards = shRes.json.shards.map((s, idx) => {
+        const list = [];
+        for (const n of Array.isArray(own(s, 'issues')) ? own(s, 'issues') : []) {
+          if (byNum.has(n) && !placed.has(n)) { placed.add(n); list.push(byNum.get(n)); }
+        }
+        return { topic: String(own(s, 'topic') || `shard-${idx + 1}`), issues: list };
+      }).filter(s => s.issues.length > 0);
       if (shards.length === 0) shards = [{ topic: 'all', issues: quarantined }];
+      else {
+        // Ensure zero omitted issues if sharder dropped any
+        for (const iss of quarantined) {
+          if (!placed.has(iss.number)) {
+            const smallest = shards.reduce((best, cur) => (cur.issues.length < best.issues.length ? cur : best), shards[0]);
+            smallest.issues.push(iss);
+          }
+        }
+      }
     }
   }
 
   const merged = { ready: [], needs_beef: [], group_together: [], duplicate: [], conflict: [], out_of_scope: [], dependencies: [] };
   const nodeIdByNum = new Map(quarantined.filter(i => typeof i.node_id === 'string').map(i => [i.number, i.node_id]));
-  for (let i = 0; i < shards.length; i += 1) {
-    const sh = shards[i];
-    const res = await runStage({ stage: shards.length > 1 ? `cluster-${i + 1}` : 'cluster', playbook: 'BACKLOG-PLANNER.md', role: 'intake', cwd, baseRef: wf.config.base, config: wf.config, machineConfig: mc, providerName: intakeProv.providerName, modelOverride: intakeProv.modelOverride, readOnly: true, payload: { repo: repo.fullName, base_branch: wf.config.base, topic: sh.topic, open_issues: sh.issues, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
-    if (!res.ok || !isPlainObj(res.json)) return makeReply(1, `BACKLOG-PLANNER failed: ${res.error || 'missing JSON'}`, { ok: false, subcommand: 'cluster', error: res.error || 'cluster_failed', runDir: bundle.runDir }, asJson);
+  const shardConcurrency = Math.min(shards.length, Math.max(1, Number(own(mc, 'max_parallel_workers')) || 3));
+  const shardResults = new Array(shards.length);
+  let nextIdx = 0;
+  const runShardWorker = async () => {
+    while (nextIdx < shards.length) {
+      const i = nextIdx++;
+      const sh = shards[i];
+      shardResults[i] = await runStage({ stage: shards.length > 1 ? `cluster-${i + 1}` : 'cluster', playbook: 'BACKLOG-PLANNER.md', role: 'intake', cwd, baseRef: wf.config.base, config: wf.config, machineConfig: mc, providerName: intakeProv.providerName, modelOverride: intakeProv.modelOverride, readOnly: true, payload: { repo: repo.fullName, base_branch: wf.config.base, topic: sh.topic, open_issues: sh.issues, repo_files: repoSnap.repoFiles, recent_commits: repoSnap.recentCommits }, bundle, stateRoot, env, deps });
+    }
+  };
+  await Promise.all(Array.from({ length: shardConcurrency }, () => runShardWorker()));
+  for (const res of shardResults) {
+    if (!res?.ok || !isPlainObj(res.json)) return makeReply(1, `BACKLOG-PLANNER failed: ${res?.error || 'missing JSON'}`, { ok: false, subcommand: 'cluster', error: res?.error || 'cluster_failed', runDir: bundle.runDir }, asJson);
     for (const k of Object.keys(merged)) if (Array.isArray(own(res.json, k))) merged[k].push(...own(res.json, k));
     if (Array.isArray(own(res.json, 'independent'))) merged.ready.push(...own(res.json, 'independent'));
     if (Array.isArray(own(res.json, 'bundles'))) merged.group_together.push(...own(res.json, 'bundles'));
@@ -517,10 +541,11 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
 
         if (runPromptSpace) {
           // Bounded 2-round Prompt Space build -> verify (pdd lint/test) -> blind review (prompt_space_only: true)
-          let psRound = 0, psPrior = null, psHead = null, psVerify = null, psReviewMeta = null, psSummary = `Prompt Space update for #${issueNum}`;
+          let psRound = 0, psPrior = null, psHead = null, psVerify = null, psReviewMeta = null, psReviewJson = null, psOutJson = null, psSummary = `Prompt Space update for #${issueNum}`;
           while (psRound < 2) {
             const psRes = await runStage({ stage: psRound === 0 ? 'prompt-space' : `prompt-space-r${psRound}`, playbook: 'PROMPT-SPACE.md', role: 'builder', cwd, worktreePath: wt.worktreePath, baseRef: cfg.base, config: cfg, machineConfig: mc, providerName: builderProv.providerName, modelOverride: builderProv.modelOverride, effort: builderProv.effort, readOnly: false, payload: { repo: repo.fullName, base_branch: cfg.base, issues: issueNums, brief_markdown: briefMd, redesign_mode: redesignMode, max_batch_size: cfg.max_batch_size, repair_round: psRound, prior_findings: psPrior }, bundle, stateRoot, env, deps });
             if (!psRes.ok) { psPrior = { stage: 'prompt-space', error: psRes.error || 'failed' }; psRound += 1; continue; }
+            psOutJson = isPlainObj(psRes.json) ? psRes.json : null;
             psSummary = String(own(psRes.json, 'summary') ?? psSummary);
             psHead = String(typeof deps.getHeadSha === 'function' ? deps.getHeadSha(wt.worktreePath) : readGit(wt.worktreePath, ['rev-parse', '--verify', 'HEAD'], env, deps));
             const psDirty = typeof deps.getHeadSha === 'function' ? '' : readGit(wt.worktreePath, ['status', '--porcelain'], env, deps);
@@ -541,6 +566,7 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
             if (!psRev.ok || own(psRev.json, 'verdict') !== 'PASS' || (psMustFix && psMustFix.length > 0) || psFindings.length > 7) {
               psPrior = { stage: 'prompt-space-review', must_fix: psMustFix ?? psFindings, error: psRev.error }; psRound += 1; continue;
             }
+            psReviewJson = isPlainObj(psRev.json) ? psRev.json : null;
             psReviewMeta = { verdict: 'PASS', reviewerName: psRevSel.reviewerName, crossFamily: psRevSel.crossFamily, findingsCount: psFindings.length };
             break;
           }
@@ -549,7 +575,11 @@ async function cmdTick({ flags, cwd, env, stateRoot, deps, asJson }) {
             return makeReply(1, `Prompt Space failed verification/review for #${issueNum} after ${psRound} round(s).`, { ok: false, subcommand: 'tick', stage: 'prompt-space', issue: issueNum, priorFindings: psPrior, noPr, runDir: bundle.runDir }, asJson);
           }
           if (prStyle === '2-pr') {
-            const psBody = formatDynamicPrBody({ summary: psSummary, issueNumbers: issueNums, diffStats: readDiffStats(wt.worktreePath, `origin/${cfg.base}`, env, deps), verifyReceipt: psVerify, reviewMeta: psReviewMeta, isPromptSpacePr: true });
+            const psNotProved = [...new Set([
+              ...(Array.isArray(own(psOutJson, 'not_proved')) ? own(psOutJson, 'not_proved') : []),
+              ...(Array.isArray(own(psReviewJson, 'not_proved')) ? own(psReviewJson, 'not_proved') : []),
+            ].map(x => String(x ?? '').trim()).filter(Boolean))];
+            const psBody = formatDynamicPrBody({ summary: psSummary, issueNumbers: issueNums, diffStats: readDiffStats(wt.worktreePath, `origin/${cfg.base}`, env, deps), verifyReceipt: psVerify, reviewJson: { ...(psReviewJson ?? {}), not_proved: psNotProved }, reviewMeta: psReviewMeta, isPromptSpacePr: true });
             bundle.writeText('pr-1-prompt-space.md', psBody);
             if (noPr) {
               bundle.recordWouldBeWrite({ type: 'git-push', branch: wt.branchName, base: cfg.base, phase: 'prompt-space' });

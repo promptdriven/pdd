@@ -23,6 +23,7 @@ const OUTAGE_ERR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EN
 const STDERR_HTTP_RE = /\b(?:HTTP(?:\/[0-9.]+)?|status(?:\s+code)?)\s*[:=]?\s*(401|403|429|500|502|503|504|529)\b|\b(401|403|429|500|502|503|504)\s+(?:Unauthorized|Forbidden|Too\s+Many\s+Requests|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)\b/i;
 const STDERR_CODE_RE = /\b(rate_limit_exceeded|insufficient_quota|overloaded_error|service_unavailable|authentication_error|authentication[\s_]+(?:failed|required)|invalid_api_key|token_expired|reauth_required|all_cooling|resource_exhausted)\b/i;
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i, NONCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const EFFORT_UNSUPPORTED_RE = /--effort is not supported|invalid model selection[^\r\n]*--effort/i;
 const LOCAL_DEP_DIRS = Object.freeze(['node_modules', '.venv', 'venv']);
 
 const own = (o, k) => (o != null && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined);
@@ -294,19 +295,27 @@ export async function runStageInWorktree(rawOpts = {}) {
     const poolKey = typeof own(provCfg, 'account_pool') === 'string' ? own(provCfg, 'account_pool').trim().toLowerCase() : '';
     const envScope = own(PROVIDER_SCOPED_MAP, String(provName ?? '').trim().toLowerCase()) ? provName : (account.status === 'ok' && own(PROVIDER_SCOPED_MAP, poolKey) ? poolKey : provName);
     const childEnv = buildChildEnv({ baseEnv: env, providerEnv: account.status === 'ok' ? (account.env ?? {}) : {}, readOnly, providerName: envScope, isolateGh: true, noPr: opts.noPr === true });
-    inv = buildProviderInvocation({ providerName: provName, providerConfig: provCfg, readOnly, ephemeral: opts.ephemeral === true || readOnly, prompt: opts.prompt, modelOverride: opts.modelOverride, effort: opts.effort, runDir: opts.runDir, logFilePath: opts.logFilePath, extraArgs: account.extraArgs ?? account.lease?.extraArgs ?? [] });
-    let streamTurns = 0;
-    const onStdoutLine = line => {
-      if (!line.startsWith('{')) return null;
-      let obj; try { obj = JSON.parse(line); } catch { return null; }
-      if (obj?.type === 'turn.completed') streamTurns += 1;
-      const turns = num(obj?.result?.num_turns ?? obj?.num_turns) ?? streamTurns;
-      if (turns > maxTurns) return 'max_turns';
-      const cost = num(obj?.total_cost_usd ?? obj?.cost_usd ?? obj?.usage?.cost_usd);
-      return cost !== null && cost > maxCostUsd ? 'max_cost_usd' : null;
+    const execAttempt = async effortVal => {
+      if (inv?.promptFileToCleanup) { try { rmSync(inv.promptFileToCleanup, { force: true }); } catch {} }
+      inv = buildProviderInvocation({ providerName: provName, providerConfig: provCfg, readOnly, ephemeral: opts.ephemeral === true || readOnly, prompt: opts.prompt, modelOverride: opts.modelOverride, effort: effortVal, runDir: opts.runDir, logFilePath: opts.logFilePath, extraArgs: account.extraArgs ?? account.lease?.extraArgs ?? [] });
+      let streamTurns = 0;
+      const onStdoutLine = line => {
+        if (!line.startsWith('{')) return null;
+        let obj; try { obj = JSON.parse(line); } catch { return null; }
+        if (obj?.type === 'turn.completed') streamTurns += 1;
+        const turns = num(obj?.result?.num_turns ?? obj?.num_turns) ?? streamTurns;
+        if (turns > maxTurns) return 'max_turns';
+        const cost = num(obj?.total_cost_usd ?? obj?.cost_usd ?? obj?.usage?.cost_usd);
+        return cost !== null && cost > maxCostUsd ? 'max_cost_usd' : null;
+      };
+      const p = await runBoundedProcess(inv.bin, inv.args, { cwd: wt, env: childEnv, stdinText: inv.stdinText, timeoutMs, stallTimeoutMs, graceMs: clamp(lim.graceMs, 10, 10_000, 500), maxOutputBytes: clamp(lim.maxOutputBytes, 1024, 32 * 1024 * 1024, 8 * 1024 * 1024), onStdoutLine, signal: opts.signal, osLowPriority: Boolean(opts.osLowPriority), spawnFn: opts.spawnFn, killFn: opts.killFn });
+      const pr = parseProviderOutput({ providerName: provName, providerArgv: [inv.bin, ...inv.args], stdout: p.stdout, stderr: p.stderr, exitCode: p.exitCode, outJsonPath: opts.outJsonPath });
+      return { proc: p, parsed: pr };
     };
-    const proc = await runBoundedProcess(inv.bin, inv.args, { cwd: wt, env: childEnv, stdinText: inv.stdinText, timeoutMs, stallTimeoutMs, graceMs: clamp(lim.graceMs, 10, 10_000, 500), maxOutputBytes: clamp(lim.maxOutputBytes, 1024, 32 * 1024 * 1024, 8 * 1024 * 1024), onStdoutLine, signal: opts.signal, osLowPriority: Boolean(opts.osLowPriority), spawnFn: opts.spawnFn, killFn: opts.killFn });
-    const parsed = parseProviderOutput({ providerName: provName, providerArgv: [inv.bin, ...inv.args], stdout: proc.stdout, stderr: proc.stderr, exitCode: proc.exitCode, outJsonPath: opts.outJsonPath });
+    let { proc, parsed } = await execAttempt(opts.effort);
+    if (opts.effort && (!parsed.ok || proc.exitCode !== 0) && EFFORT_UNSUPPORTED_RE.test(`${proc.stderr}\n${proc.stdout}\n${parsed.error ?? ''}`)) {
+      ({ proc, parsed } = await execAttempt(''));
+    }
     let capExceeded = proc.capExceeded;
     if (!capExceeded && num(parsed.numTurns) !== null && parsed.numTurns > maxTurns) capExceeded = 'max_turns';
     if (!capExceeded && num(parsed.usage?.cost_usd) !== null && parsed.usage.cost_usd > maxCostUsd) capExceeded = 'max_cost_usd';

@@ -176,6 +176,7 @@ test('#185 regressions: runRepoTests=false skips Code-Space npm test in Prompt S
   execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
   execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: dir });
   writeFileSync(join(dir, 'prompts', 'app.prompt.md'), '# App v2\n', 'utf8');
+  writeFileSync(join(dir, 'prompts', 'other.prompt.md'), '# Other\n', 'utf8');
   execFileSync('git', ['add', '-A'], { cwd: dir });
   execFileSync('git', ['commit', '-qm', 'prompt edit'], { cwd: dir });
   const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
@@ -189,6 +190,8 @@ test('#185 regressions: runRepoTests=false skips Code-Space npm test in Prompt S
   assert.equal(psReceipt.passed, true);
   assert.equal(psReceipt.checks.some(c => c.name === 'pdd-lint'), true);
   assert.equal(psReceipt.checks.some(c => c.name === 'repo-tests'), false);
+  const diffCheck = psReceipt.checks.find(c => c.name === 'git-diff');
+  assert.equal(diffCheck.summary, 'prompts/app.prompt.md, prompts/other.prompt.md', '#196: git-diff summary must join -z paths with ", " instead of NUL-gluing');
 
   // 2. Code Space verify when pdd-prove passes and no explicit verify_command: skips duplicate repo-tests
   const csReceipt = await runVerifyGate({
