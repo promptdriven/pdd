@@ -639,6 +639,9 @@ fn runtime_findings(
                     " This finding applies to {} tests.",
                     cause.tests.len()
                 ));
+            } else if let Some(test) = cause.tests.first().filter(|test| !message.contains(**test))
+            {
+                message.push_str(&format!(" This finding applies to {test}."));
             }
             let spec = DiagnosticSpec {
                 category: "runtime preflight",
