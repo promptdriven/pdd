@@ -18,6 +18,6 @@ Workflow runner and Workflow view import these constants to parse and normalize 
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"approved","prose_sha256":"13525161d12f8da1de9bcc9d4e9a1b3cf9077679e0f569e4e01ceb61fc4c105e","reason":"Exports pure JavaScript string constants for PDD PR evidence labels and regular-expression patterns with no callable Runtime entry."}
+{"kind":"native-only","status":"approved","prose_sha256":"e163f0f448d2c415ec5be539be0237d1b347ec450dfbfd5adcbb702e73b03443","reason":"Exports pure JavaScript string constants for PDD PR evidence labels and regular-expression patterns with no callable Runtime entry."}
 ```
 </details>

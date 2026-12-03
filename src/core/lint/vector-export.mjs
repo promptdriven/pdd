@@ -18,6 +18,7 @@ export const DEFAULT_EXPORT_MAX_STEPS = 15;
 
 const ALLOWED_SPEC_KEYS = new Set([
   'schema_version', 'story_path', 'entry_path', 'default_op', 'default_criterion',
+  'kind', 'stateful',
   'initial_world', 'simulation', 'seeds', 'cases',
 ]);
 const ALLOWED_CASE_KEYS = new Set([
@@ -336,6 +337,105 @@ function buildStepFromCase(rawCase, index, { defaultOp, defaultEntryPath, defaul
   return { ok: true, step, checkCount: checkList.length };
 }
 
+function collectStepRefIds(value, out) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectStepRefIds(item, out);
+    return;
+  }
+  if (!isPlainObject(value)) return;
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0] === '$step') {
+    const spec = value.$step;
+    if (typeof spec === 'string') {
+      const hashIdx = spec.indexOf('#');
+      const id = (hashIdx >= 0 ? spec.slice(0, hashIdx) : spec).trim();
+      if (id) out.add(id);
+    } else if (Array.isArray(spec) && typeof spec[0] === 'string' && spec[0].trim()) {
+      out.add(spec[0].trim());
+    }
+    return;
+  }
+  if (keys.length === 1 && keys[0] === '$step_result' && isPlainObject(value.$step_result)) {
+    const id = typeof value.$step_result.step_id === 'string' ? value.$step_result.step_id.trim() : '';
+    if (id) out.add(id);
+    return;
+  }
+  for (const key of keys) collectStepRefIds(value[key], out);
+}
+
+function stepReferencedIds(step) {
+  const refs = new Set();
+  if (step.input !== undefined) collectStepRefIds(step.input, refs);
+  if (step.patch !== undefined) collectStepRefIds(step.patch, refs);
+  if (step.set !== undefined) collectStepRefIds(step.set, refs);
+  return refs;
+}
+
+function stepHasWorldCheck(step) {
+  if (!isPlainObject(step.checks)) return false;
+  for (const tuples of Object.values(step.checks)) {
+    if (!Array.isArray(tuples)) continue;
+    for (const tuple of tuples) {
+      if (Array.isArray(tuple) && tuple[0] === 'world') return true;
+    }
+  }
+  return false;
+}
+
+function partitionIntoChainAwareChunks(builtSteps, maxSteps) {
+  const idToIndex = new Map();
+  for (let i = 0; i < builtSteps.length; i++) {
+    idToIndex.set(builtSteps[i].step.id, i);
+  }
+  // Build minimal contiguous intervals [start, end] so every backward $step ref stays in one group.
+  const intervals = [];
+  for (let i = 0; i < builtSteps.length; i++) {
+    let start = i;
+    for (const refId of stepReferencedIds(builtSteps[i].step)) {
+      const depIdx = idToIndex.get(refId);
+      if (depIdx !== undefined && depIdx < start) start = depIdx;
+    }
+    intervals.push([start, i]);
+  }
+  const merged = [];
+  for (const [s, e] of intervals) {
+    let curStart = s;
+    let curEnd = e;
+    while (merged.length > 0 && curStart <= merged[merged.length - 1][1]) {
+      const prev = merged.pop();
+      curStart = Math.min(curStart, prev[0]);
+      curEnd = Math.max(curEnd, prev[1]);
+    }
+    merged.push([curStart, curEnd]);
+  }
+
+  const chunks = [];
+  let current = [];
+  for (const [start, end] of merged) {
+    const group = builtSteps.slice(start, end + 1);
+    if (group.length > maxSteps) {
+      const firstId = group[0].step.id;
+      const lastId = group[group.length - 1].step.id;
+      return {
+        ok: false,
+        refusal: makeRefusal(
+          'step-chain-exceeds-max-steps',
+          'cases',
+          `Connected $step chain "${firstId}"..="${lastId}" has ${group.length} steps, exceeding --max-steps ${maxSteps}.`,
+          `Increase --max-steps to at least ${group.length} or break the $step chain into smaller independent chains.`,
+        ).refusal,
+      };
+    }
+    if (current.length > 0 && current.length + group.length > maxSteps) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+  if (current.length > 0) chunks.push(current);
+  return { ok: true, chunks };
+}
+
 export function exportFormalVectors(
   inputDoc,
   {
@@ -463,10 +563,9 @@ export function exportFormalVectors(
     builtSteps.push(built);
   }
 
-  const chunks = [];
-  for (let offset = 0; offset < builtSteps.length; offset += maxSteps) {
-    chunks.push(builtSteps.slice(offset, offset + maxSteps));
-  }
+  const partitioned = partitionIntoChainAwareChunks(builtSteps, maxSteps);
+  if (!partitioned.ok) return { ok: false, refusal: partitioned.refusal };
+  const chunks = partitioned.chunks;
   const outputPaths = formatCompanionOutputPaths(outputBasePath, chunks.length);
   const files = [];
 
@@ -480,6 +579,17 @@ export function exportFormalVectors(
     if (spec.initial_world && Object.keys(spec.initial_world).length > 0) doc.initial_world = cloneExact(spec.initial_world);
     if (spec.simulation && Object.keys(spec.simulation).length > 0) doc.simulation = cloneExact(spec.simulation);
     doc.steps = chunk.map(item => item.step);
+
+    const isStateful = Boolean(doc.initial_world)
+      || spec.kind === 'stateful'
+      || spec.stateful === true
+      || doc.steps.some(stepHasWorldCheck);
+    const hasStepEdges = doc.steps.some(step => stepReferencedIds(step).size > 0);
+    if (isStateful && doc.steps.length > 1 && !hasStepEdges) {
+      allWarnings.push(
+        `${chunkPath}: Stateful multi-step vector export has 0 $step dependency edges; add {"$step": "<prev-id>#/<field>"} in step inputs where later steps depend on earlier step outputs or world mutations.`,
+      );
+    }
 
     const compiled = compileScenario(doc, {
       path: chunkPath,

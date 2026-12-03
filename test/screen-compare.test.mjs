@@ -315,14 +315,23 @@ test('public CLI refuses unestablished SVG geometry and keeps all rendered SVG i
     return { code, stderr: stderr.text, stdout: stdout.text, report: stdout.text ? JSON.parse(stdout.text) : null };
   };
   for (const [name, geometry] of [
-    ['horizontal line', '<line id="rule" x1="20" y1="40" x2="180" y2="40"'],
-    ['vertical line', '<line id="rule" x1="40" y1="20" x2="40" y2="180"'],
     ['horizontal path', '<path id="rule" d="M20 40H180"'],
     ['vertical polyline', '<polyline id="rule" points="40,20 40,180"'],
-    ['group containing an unlabelled line', '<g id="rule"><line x1="20" y1="40" x2="180" y2="40"'],
   ]) await t.test(`${name} with visible stroke cannot vanish from the reference`, async () => {
-    const result = await check(`${geometry} fill="none" stroke="black" stroke-width="6"/>${geometry.startsWith('<g') ? '</g>' : ''}`);
+    const result = await check(`${geometry} fill="none" stroke="black" stroke-width="6"/>`);
     assert.equal(result.code, 2, result.stderr || result.stdout); assert.match(result.stderr, /unsupported.*geometry|geometry.*unsupported/i);
+  });
+  for (const [name, geometry] of [
+    ['horizontal line', '<line id="rule" x1="20" y1="40" x2="180" y2="40" stroke="black" stroke-width="6"/>'],
+    ['vertical line', '<line id="rule" x1="40" y1="20" x2="40" y2="180" stroke="black" stroke-width="6"/>'],
+    ['group containing an unlabelled line', '<g id="rule"><line x1="20" y1="40" x2="180" y2="40" stroke="black" stroke-width="6"/></g>'],
+  ]) await t.test(`${name} with visible stroke uses stroke-expanded bounds (#3823)`, async () => {
+    const missing = await check(geometry);
+    assert.equal(missing.code, 1, missing.stderr || missing.stdout);
+    assert.equal(missing.report.rows.find(row => row.part === '#rule')?.status, 'missing');
+    const matched = await check(geometry, geometry);
+    assert.equal(matched.code, 0, matched.stderr || matched.stdout);
+    assert.equal(matched.report.rows.find(row => row.part === '#rule')?.status, 'pass');
   });
   for (const attrs of ['display="none"', 'visibility="hidden"', 'opacity="0"', 'stroke-opacity="0"', 'stroke="transparent"']) await t.test(`excluded degenerate paint remains excluded: ${attrs}`, async () => {
     const result = await check(`<line id="rule" x1="20" y1="40" x2="180" y2="40" stroke-width="6" ${attrs.includes('stroke=') ? '' : 'stroke="black"'} ${attrs}/>`);
@@ -347,8 +356,8 @@ test('public CLI refuses unestablished SVG geometry and keeps all rendered SVG i
     const result = await check('<rect id="icon" x="20" y="20" width="40" height="40"/>', '<defs><rect id="shape" width="40" height="40"/></defs><use id="icon" href="#shape" x="20" y="20"/>');
     assert.equal(result.code, 5, result.stderr || result.stdout); assert.match(result.stderr, /unsupported.*use/i);
   });
-  await t.test('page degenerate stroke cannot supply an established id match', async () => {
-    const result = await check('<rect id="rule" x="20" y="20" width="160" height="40"/>', '<line id="rule" x1="20" y1="40" x2="180" y2="40" stroke="black" stroke-width="6"/>');
+  await t.test('page degenerate non-line stroke cannot supply an established id match', async () => {
+    const result = await check('<rect id="rule" x="20" y="20" width="160" height="40"/>', '<path id="rule" d="M20 40H180" fill="none" stroke="black" stroke-width="6"/>');
     assert.equal(result.code, 5, result.stderr || result.stdout); assert.match(result.stderr, /unsupported.*geometry|geometry.*unsupported/i);
   });
   await t.test('ordinary SVG groups, HTML regions, local gradients and unused resources stay supported', async () => {

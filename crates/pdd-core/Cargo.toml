@@ -1,0 +1,17 @@
+[package]
+name = "pdd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdd-infra = { path = "../pdd-infra" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

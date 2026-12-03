@@ -1,0 +1,612 @@
+//! Top-level CLI dispatcher wiring argument parsing, direct-target resolution,
+//! PATH diagnostics, all subcommands across M1–M6, and post-command skill sync / release notice.
+
+mod authoring;
+mod autopilot;
+mod ecosystem;
+
+use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
+use crate::completion::render_completion;
+pub use crate::dispatch::authoring::{
+    build_lint_remote_check_options, build_test_check_options, build_try_options,
+};
+use crate::dispatch::authoring::{
+    dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test, dispatch_try,
+    dispatch_vector_export,
+};
+use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
+use crate::dispatch::ecosystem::{
+    current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
+    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_upgrade, dispatch_version,
+};
+use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
+use pdd_infra::path::{posix_basename, rel_posix};
+use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use pdd_setup::install::path_diag::path_diagnostic;
+use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
+use pdd_setup::skills::{sync_owned_user_skills, SyncSkillsOptions};
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const SKIP_DIRECT_WALK_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "coverage",
+    ".next",
+    ".cache",
+    "vendor",
+    ".pdd",
+];
+const NON_SCENARIO_TEST_DIRS: &[&str] = &[
+    "fixtures",
+    "__fixtures__",
+    "mocks",
+    "__mocks__",
+    "snapshots",
+    "__snapshots__",
+    "data",
+    "testdata",
+    "golden",
+    "cassettes",
+];
+const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
+    "help",
+    "version",
+    "version-detailed",
+    "completion",
+    "autopilot-start",
+    "autopilot-stop",
+    "autopilot-status",
+    "autopilot-tick",
+    "autopilot-cluster",
+    "autopilot-investigate",
+    "autopilot-eject",
+    "metrics",
+    "file-owner",
+    "status",
+    "init",
+    "lint",
+    "prove",
+    "vector-export",
+    "mcp",
+    "setup",
+    "doctor",
+    "upgrade",
+];
+
+pub struct RunCliOptions<'a> {
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub package_root: Option<&'a Path>,
+    pub current_bin: Option<&'a Path>,
+    pub stdin_is_tty: bool,
+    pub stdout_is_tty: bool,
+    pub stderr_is_tty: bool,
+}
+
+fn non_scenario_json_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\..+|cases|.*-cases|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$").expect("re")
+    })
+}
+
+fn find_local_project_root(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for _ in 0..32 {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        if parent == dir {
+            break;
+        }
+        dir = parent.to_path_buf();
+    }
+    let base = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if ["user_stories", "tests", "test", "prompts"]
+        .iter()
+        .any(|sub| base.join(sub).exists())
+    {
+        return Some(base);
+    }
+    None
+}
+
+fn walk_project_rel_files(
+    root: &Path,
+    start_dir: &str,
+    skip_test_fixture_dirs: bool,
+    suffix: &str,
+) -> Vec<String> {
+    let abs_start = root.join(start_dir);
+    let Ok(meta) = fs::symlink_metadata(&abs_start) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(start_dir.to_string(), 0usize)];
+    while let Some((rel_dir, depth)) = stack.pop() {
+        if depth > 6 || out.len() >= 2000 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root.join(&rel_dir)) else {
+            continue;
+        };
+        let mut sorted: Vec<_> = entries.flatten().collect();
+        sorted.sort_by_key(|e| e.file_name());
+        for entry in sorted {
+            if out.len() >= 2000 {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("{rel_dir}/{name}");
+            if ft.is_dir() {
+                if !SKIP_DIRECT_WALK_DIRS.contains(&name.as_str())
+                    && (!skip_test_fixture_dirs
+                        || !NON_SCENARIO_TEST_DIRS.contains(&name.to_ascii_lowercase().as_str()))
+                {
+                    stack.push((rel, depth + 1));
+                }
+            } else if ft.is_file() && (suffix.is_empty() || name.ends_with(suffix)) {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn relative_posix_between(from: &Path, to: &Path) -> Option<String> {
+    let from_comps: Vec<_> = from.components().collect();
+    let to_comps: Vec<_> = to.components().collect();
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    if common == 0 && (from.is_absolute() || to.is_absolute()) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_string());
+    }
+    for comp in &to_comps[common..] {
+        parts.push(comp.as_os_str().to_str()?.to_string());
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Resolve a bare operand like a Story slug, Story/test path (excluding fixtures),
+/// or unique prompt stem into a `ResolvedDirectTarget`.
+pub fn resolve_local_direct_target(word: &str, cwd: &Path) -> Option<ResolvedDirectTarget> {
+    if word.is_empty()
+        || word.trim().is_empty()
+        || word.starts_with('-')
+        || word
+            .chars()
+            .any(|c| (c as u32) <= 0x1f || (c as u32) == 0x7f)
+    {
+        return None;
+    }
+    let root = find_local_project_root(cwd)?;
+    let real_root = fs::canonicalize(&root).ok()?;
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let clean = word.replace('\\', "/");
+    let clean = clean.strip_prefix("./").unwrap_or(&clean);
+
+    if clean.contains('/') || clean.ends_with(".md") || clean.ends_with(".json") {
+        let mut candidates = vec![real_cwd.join(word)];
+        let from_root = root.join(clean);
+        if from_root != candidates[0] {
+            candidates.push(from_root);
+        }
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let Ok(real_cand) = fs::canonicalize(candidate) else {
+                continue;
+            };
+            if !real_cand.is_file() {
+                continue;
+            }
+            let Some(rel) = rel_posix(&real_root, &real_cand) else {
+                continue;
+            };
+            if rel.is_empty() || rel == ".." || rel.starts_with("../") {
+                continue;
+            }
+            let parts: Vec<&str> = rel.split('/').collect();
+            let base = *parts.last().unwrap_or(&"");
+            let dirs = &parts[..parts.len().saturating_sub(1)];
+            let operand = if idx == 0 {
+                word.to_string()
+            } else {
+                rel.clone()
+            };
+            if rel.ends_with(".md")
+                && dirs.contains(&"user_stories")
+                && !base.eq_ignore_ascii_case("plan.md")
+                && !base.eq_ignore_ascii_case("readme.md")
+            {
+                return Some(ResolvedDirectTarget {
+                    kind: "story".to_string(),
+                    operand,
+                });
+            }
+            if let Some(t_idx) = dirs.iter().position(|&p| p == "test" || p == "tests") {
+                if rel.ends_with(".json")
+                    && !non_scenario_json_name_re().is_match(base)
+                    && !dirs[t_idx + 1..]
+                        .iter()
+                        .any(|p| NON_SCENARIO_TEST_DIRS.contains(&p.to_ascii_lowercase().as_str()))
+                {
+                    return Some(ResolvedDirectTarget {
+                        kind: "story".to_string(),
+                        operand,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    let story_files = walk_project_rel_files(&root, "user_stories", false, ".md");
+    if story_files.iter().any(|rel| {
+        let base = posix_basename(rel);
+        !base.eq_ignore_ascii_case("plan.md")
+            && !base.eq_ignore_ascii_case("readme.md")
+            && base.strip_suffix(".md") == Some(clean)
+    }) {
+        return Some(ResolvedDirectTarget {
+            kind: "story".to_string(),
+            operand: word.to_string(),
+        });
+    }
+
+    for test_dir in ["tests", "test"] {
+        let test_files = walk_project_rel_files(&root, test_dir, true, ".json");
+        if test_files.iter().any(|rel| {
+            let base = posix_basename(rel);
+            !non_scenario_json_name_re().is_match(base) && base.strip_suffix(".json") == Some(clean)
+        }) {
+            return Some(ResolvedDirectTarget {
+                kind: "story".to_string(),
+                operand: word.to_string(),
+            });
+        }
+    }
+
+    let prompt_files = walk_project_rel_files(&root, "prompts", false, ".prompt.md");
+    let matching_prompts: Vec<&String> = prompt_files
+        .iter()
+        .filter(|rel| posix_basename(rel).strip_suffix(".prompt.md") == Some(clean))
+        .collect();
+    if matching_prompts.len() == 1 {
+        let abs_p = real_root.join(matching_prompts[0]);
+        let operand = relative_posix_between(&real_cwd, &abs_p)
+            .unwrap_or_else(|| matching_prompts[0].clone());
+        return Some(ResolvedDirectTarget {
+            kind: "prompt".to_string(),
+            operand,
+        });
+    }
+    None
+}
+
+/// Resolve existing `(SKILL.md, references/prompting.md)` paths for help output without
+/// ever falling back to `cwd`.
+pub fn resolve_help_doc_paths(opts: &RunCliOptions<'_>) -> Option<(PathBuf, PathBuf)> {
+    const SKILL_REL: &str = "skills/pdd/SKILL.md";
+    const GUIDE_REL: &str = "skills/pdd/references/prompting.md";
+
+    let explicit_pkg_env = opts
+        .env
+        .get("PDD_PACKAGE_ROOT")
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if let Some(root) = opts.package_root {
+        let skill = root.join(SKILL_REL);
+        let guide = root.join(GUIDE_REL);
+        if (skill.is_file() && guide.is_file()) || explicit_pkg_env || opts.current_bin.is_none() {
+            return Some((skill, guide));
+        }
+    }
+
+    if let Some(bin) = opts.current_bin {
+        let canonical = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+        let mut cur = canonical.parent();
+        for _ in 0..4 {
+            let Some(dir) = cur else { break };
+            let skill = dir.join(SKILL_REL);
+            let guide = dir.join(GUIDE_REL);
+            if skill.is_file() && guide.is_file() {
+                return Some((skill, guide));
+            }
+            cur = dir.parent();
+        }
+    }
+
+    let home = match opts.env.get("HOME") {
+        Some(h) if !h.trim().is_empty() && Path::new(h).is_absolute() => Some(PathBuf::from(h)),
+        Some(_) => None,
+        None => dirs::home_dir(),
+    };
+    let claude_config_dir = opts
+        .env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let codex_home = opts
+        .env
+        .get("CODEX_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+
+    let mut skill_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref h) = home {
+        skill_dirs.push(h.join(".agents/skills/pdd"));
+    }
+    if let Some(ref cc) = claude_config_dir {
+        skill_dirs.push(cc.join("skills/pdd"));
+    } else if let Some(ref h) = home {
+        skill_dirs.push(h.join(".claude/skills/pdd"));
+    }
+    if let Some(ref ch) = codex_home {
+        skill_dirs.push(ch.join("skills/pdd"));
+    }
+    if let Some(ref h) = home {
+        skill_dirs.push(h.join(".codex/skills/pdd"));
+        skill_dirs.push(h.join(".gemini/config/skills/pdd"));
+    }
+
+    for skill_dir in skill_dirs {
+        let skill = skill_dir.join("SKILL.md");
+        let guide = skill_dir.join("references/prompting.md");
+        if skill.is_file() && guide.is_file() {
+            return Some((skill, guide));
+        }
+    }
+    None
+}
+
+pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
+    let plan = match parse_argv(argv, |w| resolve_local_direct_target(w, opts.cwd)) {
+        Ok(p) => p,
+        Err(err) => {
+            write_stderr_safe(&format!("{}\n", err.message));
+            return err.exit_code;
+        }
+    };
+
+    if plan.local == "version" {
+        for msg in path_diagnostic(
+            opts.package_root,
+            opts.current_bin,
+            opts.cwd,
+            opts.env,
+            &plan.local,
+        ) {
+            write_stderr_safe(&format!("{msg}\n"));
+        }
+    }
+
+    let code = match plan.local.as_str() {
+        "help" => {
+            let resolved_docs = resolve_help_doc_paths(opts).map(|(s, g)| {
+                (
+                    s.to_string_lossy().into_owned(),
+                    g.to_string_lossy().into_owned(),
+                )
+            });
+            let docs = resolved_docs
+                .as_ref()
+                .map(|(s, g)| (s.as_str(), g.as_str()));
+            let text = if let Some(ref topic) = plan.topic {
+                render_topic_with_docs(topic, docs)
+            } else {
+                render_help_with_docs_and_options(&plan.help_prefix, docs, plan.show_all)
+            };
+            let _ = write_stdout_epipe_safe(&format!("{text}\n"));
+            0
+        }
+        "version" => dispatch_version(false, &plan, opts),
+        "version-detailed" => dispatch_version(true, &plan, opts),
+        "completion" => {
+            let shell = plan.operands.first().map(String::as_str).unwrap_or("bash");
+            match render_completion(shell) {
+                Ok(script) => {
+                    let _ = write_stdout_epipe_safe(&script);
+                    0
+                }
+                Err(msg) => {
+                    write_stderr_safe(&format!("{msg}\n"));
+                    2
+                }
+            }
+        }
+        "status" => dispatch_status(&plan, opts),
+        "file-owner" => dispatch_owner(&plan, opts),
+        "lint" => dispatch_lint(&plan, opts),
+        "vector-export" => dispatch_vector_export(&plan, opts),
+        "prove" => dispatch_prove(&plan, opts),
+        "runtime-check" => dispatch_test(&plan, opts),
+        "runtime-try" => dispatch_try(&plan, opts),
+        "runtime-jobs" => dispatch_jobs(opts),
+        "mcp" => dispatch_mcp(opts),
+        "setup" => dispatch_setup(&plan, opts),
+        "init" => dispatch_init(opts),
+        "doctor" => dispatch_doctor(&plan, opts),
+        "upgrade" => dispatch_upgrade(&plan, opts),
+        "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
+        "accounts" => dispatch_accounts(&plan, opts),
+        "metrics" => dispatch_metrics(&plan, opts),
+        other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
+        _ => {
+            write_stderr_safe("Unsupported command in pdd. Run pdd --help.\n");
+            2
+        }
+    };
+
+    let quiet_direct = plan.local == "runtime-try"
+        && (plan
+            .options
+            .get("--quiet")
+            .is_some_and(OptionValue::is_flag)
+            || plan.options.get("-q").is_some_and(OptionValue::is_flag));
+    let quiet_accounts = plan.local == "accounts"
+        && (plan
+            .options
+            .get("--quiet")
+            .is_some_and(OptionValue::is_flag)
+            || plan
+                .options
+                .get("--print-codex-home")
+                .is_some_and(OptionValue::is_flag)
+            || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
+            || plan.command_id == "accounts.codex");
+    let json_flag = plan.options.get("--json").is_some_and(OptionValue::is_flag)
+        || argv.iter().any(|a| a == "--json");
+
+    let files_check = plan.local == "runtime-check"
+        && plan
+            .options
+            .get("--files")
+            .is_some_and(OptionValue::is_flag);
+
+    let safe_home = opts
+        .env
+        .get("HOME")
+        .map(|h| !h.trim().is_empty() && Path::new(h).is_absolute())
+        .unwrap_or(true);
+    if code == 0
+        && safe_home
+        && !SKIP_SKILL_SYNC_ROUTES.contains(&plan.local.as_str())
+        && !quiet_direct
+        && !files_check
+        && !quiet_accounts
+        && !json_flag
+    {
+        let home = opts
+            .env
+            .get("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        if !home.as_os_str().is_empty() {
+            let claude_dir = opts
+                .env
+                .get("CLAUDE_CONFIG_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let codex_home = opts
+                .env
+                .get("CODEX_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let state_root = opts
+                .env
+                .get("PDD_STATE_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let sync_opts = SyncSkillsOptions {
+                package_root: opts.package_root,
+                home: &home,
+                claude_config_dir: claude_dir.as_deref(),
+                codex_home: codex_home.as_deref(),
+                state_root: state_root.as_deref(),
+                env: opts.env,
+                force: false,
+            };
+            let outcome = sync_owned_user_skills(&sync_opts);
+            if !outcome.updated.is_empty() && opts.stderr_is_tty {
+                let ver = current_version(opts.package_root);
+                let names: Vec<String> = outcome
+                    .updated
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                write_stderr_safe(&format!(
+                    "Updated PDD skills to {ver} ({}).\n",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+
+    let skip_notice = matches!(
+        plan.local.as_str(),
+        "help"
+            | "completion"
+            | "version"
+            | "version-detailed"
+            | "mcp"
+            | "upgrade"
+            | "update-sync"
+            | "project-files"
+            | "setup"
+            | "doctor"
+            | "init"
+            | "status"
+            | "lint"
+            | "prove"
+            | "vector-export"
+            | "metrics"
+            | "autopilot-start"
+            | "autopilot-stop"
+            | "autopilot-status"
+            | "autopilot-tick"
+            | "autopilot-cluster"
+            | "autopilot-investigate"
+            | "autopilot-eject"
+    );
+    if !skip_notice
+        && !quiet_direct
+        && !files_check
+        && !quiet_accounts
+        && !json_flag
+        && opts.stderr_is_tty
+    {
+        let ver = current_version(opts.package_root);
+        let notice_opts = ReleaseNoticeOptions {
+            current_version: &ver,
+            is_version_command: false,
+            interactive: true,
+            env: opts.env,
+            state_home: None,
+            now_ms: None,
+            fetch_override: None,
+        };
+        if let Some(notice) = check_release_notice(&notice_opts) {
+            let trimmed = notice.trim();
+            if !trimmed.is_empty() {
+                write_stderr_safe(&format!("{trimmed}\n"));
+            }
+        }
+    }
+
+    code
+}

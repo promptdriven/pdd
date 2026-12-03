@@ -1,0 +1,1273 @@
+//! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
+
+pub mod auto_switch;
+pub mod enroll;
+pub mod format;
+pub mod import_auth;
+pub mod pty_rotate;
+pub mod reset;
+pub mod reset_advisory;
+pub mod share;
+pub mod status_sync;
+
+use auto_switch::{refresh_installed_auto_switch_blocks, run_auto_command};
+use enroll::{
+    apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
+    EnrollCommandInput,
+};
+use format::{
+    account_display_state, format_account_quota_summary, render_accounts_table, sanitize_label,
+    with_left_percent_active_map, with_left_percent_fields,
+};
+use pty_rotate::run_interactive_codex_with_auto_rotate;
+use reset::{run_reset_command, ResetCommandInput};
+use share::{
+    apply_share_payloads_to_accounts, build_unshare_payloads, fetch_accounts_list,
+    is_owned_account, parse_with_targets, resolve_account, resolve_share_payloads,
+};
+use status_sync::{
+    reconcile_listed_state, run_status_command, run_sync_command, sync_state_after_account_removal,
+    SyncCommandInput,
+};
+
+use crate::cloud::classify::{
+    extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
+    is_reauth_required_error,
+};
+use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
+use crate::cloud::state::{
+    mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
+    StateUpdate,
+};
+use crate::config::claude_gateway::restore_local_claude_gateway_config;
+use crate::config::codex_gateway::restore_local_codex_gateway_config;
+use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
+use crate::leases::{lease_cloud_account, LeaseRequest};
+use pdd_infra::redact::redact_secrets;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+
+const AUTO_REFRESH_SUBCOMMANDS: &[&str] = &[
+    "list", "status", "add", "import", "use", "next", "codex", "sync", "accept",
+];
+
+#[derive(Debug, Clone)]
+pub enum AccountsOptionValue {
+    Flag(bool),
+    Text(String),
+}
+
+impl AccountsOptionValue {
+    pub fn is_true(&self) -> bool {
+        matches!(self, Self::Flag(true))
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Flag(_) => None,
+        }
+    }
+}
+
+pub struct AccountsCliInput<'a> {
+    pub command_id: &'a str,
+    pub operands: &'a [String],
+    pub options: &'a BTreeMap<String, AccountsOptionValue>,
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub stdin_is_tty: bool,
+    pub stdout_is_tty: bool,
+    pub stdin_text: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountsCliResult {
+    exit_code: i32,
+    message: String,
+}
+
+impl AccountsCliResult {
+    pub fn new(exit_code: i32, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+fn opt_flag(options: &BTreeMap<String, AccountsOptionValue>, key: &str) -> bool {
+    options.get(key).is_some_and(AccountsOptionValue::is_true)
+}
+
+fn opt_str<'a>(options: &'a BTreeMap<String, AccountsOptionValue>, key: &str) -> Option<&'a str> {
+    options.get(key).and_then(AccountsOptionValue::as_str)
+}
+
+fn read_piped_stdin_bounded(stdin_is_tty: bool, override_text: Option<&str>) -> String {
+    if let Some(t) = override_text {
+        return t.to_string();
+    }
+    if stdin_is_tty {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let mut limited = io::stdin().take(1_048_576);
+    let _ = limited.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
+    let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+    let resolved = resolve_account(
+        input.operands.first().map(String::as_str),
+        input.cwd,
+        input.env,
+        provider_filter,
+    )?;
+    let account = resolved.account();
+    let acc_id = account
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let acc_label = account
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(acc_id);
+    let acc_provider = account
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
+    let reauth_msg = format!(
+        "Account \"{acc_label}\" requires re-authentication (state: reauth_required). Run pdd accounts add --provider {acc_provider} --label {acc_label}."
+    );
+    if is_reauth_required_account(account) {
+        mark_local_account_reauth_required(acc_id, input.env, None);
+        return Ok(AccountsCliResult::new(1, reauth_msg));
+    }
+
+    let mut req = LeaseRequest::for_provider(acc_provider);
+    req.preferred_label = Some(acc_label);
+    req.current_account_id = Some(Some(acc_id));
+    req.holder_id = "local-cli";
+    req.update_state = false;
+    req.auto_rotate = Some(false);
+    req.allow_cooling = true;
+
+    let reply = match lease_cloud_account(&req, input.cwd, input.env) {
+        Ok(v) => v,
+        Err(err) => {
+            if is_reauth_required_error(&err) {
+                if let Some(attr_id) = extract_error_account_id(&err) {
+                    mark_local_account_reauth_required(&attr_id, input.env, None);
+                    return Ok(AccountsCliResult::new(1, reauth_msg));
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if reply.get("state").and_then(Value::as_str) == Some("all_cooling") {
+        let wake = reply
+            .get("wake_at")
+            .and_then(Value::as_str)
+            .map(|w| format!(" until {w}"))
+            .unwrap_or_default();
+        return Ok(AccountsCliResult::new(
+            1,
+            format!("All {acc_provider} accounts are cooling{wake}."),
+        ));
+    }
+
+    let current_before = read_cloud_accounts_state(input.env);
+    let reply_acc = reply.get("account");
+    let reply_refresh = reply_acc
+        .and_then(|a| {
+            a.get("last_refresh_at")
+                .or_else(|| a.get("refreshed_at"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            reply
+                .pointer("/lease/last_refresh_at")
+                .and_then(Value::as_str)
+        });
+    let reply_acc_id = reply_acc
+        .and_then(|a| a.get("account_id").and_then(Value::as_str))
+        .unwrap_or(acc_id);
+    if reply_acc.is_some_and(is_reauth_required_account)
+        || is_local_reauth_unresolved(
+            Some(reply_acc_id),
+            reply_refresh,
+            Some(current_before.reauth()),
+        )
+    {
+        mark_local_account_reauth_required(acc_id, input.env, None);
+        return Ok(AccountsCliResult::new(1, reauth_msg));
+    }
+
+    let mut normalized_reply = reply.clone();
+    if let Some(lease_obj) = normalized_reply
+        .get_mut("lease")
+        .and_then(Value::as_object_mut)
+    {
+        if !lease_obj.contains_key("auto_rotate")
+            || lease_obj.get("auto_rotate") == Some(&Value::Null)
+        {
+            lease_obj.insert("auto_rotate".to_string(), Value::Bool(false));
+        }
+    }
+    apply_materialized_lease(&normalized_reply, input.env, None)?;
+    let synced = read_cloud_accounts_state(input.env);
+    let mut all_providers: Vec<String> = Vec::new();
+    for a in resolved.accounts() {
+        if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+            if let Some(p) = a
+                .get("provider")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !all_providers.iter().any(|x| x == p) {
+                    all_providers.push(p.to_string());
+                }
+            }
+        }
+    }
+    let _ = write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: !all_providers.is_empty(),
+            providers: all_providers,
+            active: synced.active().clone(),
+            cooling: synced.cooling().clone(),
+            reauth: Some(synced.reauth().clone()),
+            managed_claude_token_hashes: Some(synced.managed_claude_token_hashes().to_vec()),
+        },
+        input.env,
+        None,
+    );
+
+    let final_acc = reply_acc.unwrap_or(account);
+    let final_label = final_acc
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(acc_label);
+    let cooling_note = if final_acc.get("state").and_then(Value::as_str) == Some("cooling") {
+        " (pinned while cooling)"
+    } else {
+        ""
+    };
+    Ok(AccountsCliResult::new(
+        0,
+        format!(
+            "Active {acc_provider} account set to \"{final_label}\"{}{cooling_note}.",
+            format_account_quota_summary(final_acc)
+        ),
+    ))
+}
+
+fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
+    let saved = read_cloud_accounts_state(input.env);
+    let provider: String = opt_str(input.options, "--provider")
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if saved.providers().len() == 1 {
+                saved.providers()[0].clone()
+            } else {
+                "codex".to_string()
+            }
+        });
+    let current_id = saved
+        .active_for(&provider)
+        .and_then(|a| a.get("account_id").and_then(Value::as_str))
+        .map(String::from);
+    let mut skip_ids: Vec<String> = current_id.into_iter().collect();
+    let mut reply: Option<Value> = None;
+
+    for _attempt in 0..8 {
+        let req = LeaseRequest {
+            provider: &provider,
+            current_account_id: Some(None),
+            preferred_label: None,
+            skip_account_ids: &skip_ids,
+            holder_id: "local-cli",
+            update_state: false,
+            auto_rotate: None,
+            allow_cooling: false,
+            timeout_ms: 15_000,
+            max_retries: None,
+            now_ms: None,
+        };
+        let res = match lease_cloud_account(&req, input.cwd, input.env) {
+            Ok(v) => v,
+            Err(err) => {
+                if is_reauth_required_error(&err) {
+                    if let Some(fid) = extract_error_account_id(&err) {
+                        mark_local_account_reauth_required(&fid, input.env, None);
+                    }
+                    return Ok(AccountsCliResult::new(
+                        1,
+                        format!(
+                            "All remaining {provider} accounts require re-authentication (state: reauth_required). Run pdd accounts add --provider {provider}."
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        if res.get("state").and_then(Value::as_str) == Some("leased")
+            && res.get("account").is_some_and(is_reauth_required_account)
+        {
+            if let Some(aid) = res
+                .pointer("/account/account_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !skip_ids.iter().any(|s| s == aid) {
+                    mark_local_account_reauth_required(aid, input.env, None);
+                    skip_ids.push(aid.to_string());
+                    reply = Some(res);
+                    continue;
+                }
+            }
+        }
+        reply = Some(res);
+        break;
+    }
+
+    let Some(rep) = reply else {
+        return Ok(AccountsCliResult::new(
+            1,
+            format!(
+                "All remaining {provider} accounts require re-authentication (state: reauth_required). Run pdd accounts add --provider {provider}."
+            ),
+        ));
+    };
+
+    if rep.get("state").and_then(Value::as_str) == Some("all_cooling") {
+        let wake_at = rep.get("wake_at").and_then(Value::as_str);
+        let latest = read_cloud_accounts_state(input.env);
+        if latest.enrolled() && latest.providers().iter().any(|p| p == &provider) {
+            let mut next_cooling = latest.cooling().clone();
+            next_cooling.insert(provider.clone(), json!({ "wake_at": wake_at }));
+            let _ = write_cloud_accounts_state(
+                &StateUpdate {
+                    enrolled: latest.enrolled(),
+                    providers: latest.providers().to_vec(),
+                    active: latest.active().clone(),
+                    cooling: next_cooling,
+                    reauth: Some(latest.reauth().clone()),
+                    managed_claude_token_hashes: Some(
+                        latest.managed_claude_token_hashes().to_vec(),
+                    ),
+                },
+                input.env,
+                None,
+            );
+        }
+        let wake_str = wake_at.map(|w| format!(" until {w}")).unwrap_or_default();
+        return Ok(AccountsCliResult::new(
+            1,
+            format!("All {provider} accounts are cooling{wake_str}."),
+        ));
+    }
+
+    let rep_acc = rep.get("account");
+    if rep.get("state").and_then(Value::as_str) != Some("leased")
+        || rep_acc.is_some_and(is_reauth_required_account)
+    {
+        if let Some(aid) = rep_acc.and_then(|a| a.get("account_id").and_then(Value::as_str)) {
+            mark_local_account_reauth_required(aid, input.env, None);
+        }
+        return Ok(AccountsCliResult::new(
+            1,
+            format!(
+                "All remaining {provider} accounts require re-authentication (state: reauth_required). Run pdd accounts add --provider {provider}."
+            ),
+        ));
+    }
+
+    apply_materialized_lease(&rep, input.env, None)?;
+    let acc_val = rep_acc.unwrap_or(&Value::Null);
+    let label = acc_val
+        .get("label")
+        .or_else(|| acc_val.get("account_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(AccountsCliResult::new(
+        0,
+        format!(
+            "Switched {provider} account to \"{label}\"{}.",
+            format_account_quota_summary(acc_val)
+        ),
+    ))
+}
+
+fn handle_share(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
+    let label_arg = input.operands.first().map(|s| s.trim()).unwrap_or("");
+    let all_flag = opt_flag(input.options, "--all");
+    let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+
+    if (!label_arg.is_empty()) == all_flag {
+        return Ok(AccountsCliResult::new(
+            2,
+            "Specify either LABEL or --all on pdd accounts share, not both.",
+        ));
+    }
+    let raw_with = opt_str(input.options, "--with").unwrap_or("");
+    let parsed_targets = match parse_with_targets(raw_with) {
+        Ok(t) => t,
+        Err(msg) => return Ok(AccountsCliResult::new(2, msg)),
+    };
+    if parsed_targets.is_empty() {
+        return Ok(AccountsCliResult::new(
+            2,
+            "Use pdd accounts share LABEL --with USER|ORG/TEAM[,...] or pdd accounts share --all --with USER|ORG/TEAM[,...].",
+        ));
+    }
+    let share_payloads = resolve_share_payloads(&parsed_targets, input.cwd, input.env)?;
+
+    let (target_accounts, pending_invites) = if all_flag {
+        let listed = fetch_accounts_list(input.cwd, input.env, false)?;
+        let (accs, invs) = listed.into_parts();
+        let owned: Vec<Value> = accs
+            .into_iter()
+            .filter(|a| {
+                is_owned_account(a)
+                    && provider_filter
+                        .is_none_or(|p| a.get("provider").and_then(Value::as_str) == Some(p))
+            })
+            .collect();
+        if owned.is_empty() {
+            let msg = match provider_filter {
+                Some(p) => format!("No owned {p} Cloud accounts found."),
+                None => "No owned Cloud accounts found.".to_string(),
+            };
+            return Ok(AccountsCliResult::new(1, msg));
+        }
+        (owned, invs)
+    } else {
+        let res = resolve_account(Some(label_arg), input.cwd, input.env, provider_filter)?;
+        (vec![res.account().clone()], res.pending_invites().to_vec())
+    };
+
+    let notes = apply_share_payloads_to_accounts(
+        &target_accounts,
+        &share_payloads,
+        input.cwd,
+        input.env,
+        &pending_invites,
+        None,
+    )?;
+
+    if target_accounts.len() == 1 && share_payloads.len() == 1 {
+        let lbl = target_accounts[0]
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(note) = notes.first() {
+            if note.already_shared() {
+                return Ok(AccountsCliResult::new(
+                    0,
+                    format!(
+                        "Account \"{lbl}\" is already shared with {}.",
+                        note.display()
+                    ),
+                ));
+            }
+            let inv_note = note
+                .invite_id()
+                .map(|id| format!(" (invite {id})"))
+                .unwrap_or_default();
+            return Ok(AccountsCliResult::new(
+                0,
+                format!("Shared \"{lbl}\" with {}{inv_note}.", note.display()),
+            ));
+        }
+    }
+
+    let acct_names: Vec<String> = target_accounts
+        .iter()
+        .map(|a| {
+            format!(
+                "\"{}\"",
+                a.get("label").and_then(Value::as_str).unwrap_or("")
+            )
+        })
+        .collect();
+    let target_names: Vec<String> = share_payloads
+        .iter()
+        .map(|payload| {
+            let matching: Vec<_> = notes
+                .iter()
+                .filter(|r| r.display() == payload.display())
+                .collect();
+            let invites: Vec<&str> = matching.iter().filter_map(|r| r.invite_id()).collect();
+            if !invites.is_empty() {
+                format!("{} (invite {})", payload.display(), invites.join(", "))
+            } else if !matching.is_empty() && matching.iter().all(|r| r.already_shared()) {
+                format!("{} (already shared)", payload.display())
+            } else {
+                payload.display().to_string()
+            }
+        })
+        .collect();
+
+    Ok(AccountsCliResult::new(
+        0,
+        format!(
+            "Shared {} with {}.",
+            acct_names.join(", "),
+            target_names.join(", ")
+        ),
+    ))
+}
+
+fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
+    let raw_invite = input.operands.first().map(|s| s.trim()).unwrap_or("");
+    let mut invite_id = raw_invite.to_string();
+    if !raw_invite.starts_with("inv_") {
+        let listed = fetch_accounts_list(input.cwd, input.env, false)?;
+        let sanitized = sanitize_label(raw_invite, "");
+        if let Some(matched) = listed.pending_invites().iter().find(|inv| {
+            inv.get("invite_id").and_then(Value::as_str) == Some(raw_invite)
+                || inv.get("label").and_then(Value::as_str) == Some(raw_invite)
+                || inv.get("account_id").and_then(Value::as_str) == Some(raw_invite)
+                || (!sanitized.is_empty()
+                    && inv
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| sanitize_label(l, "") == sanitized))
+        }) {
+            if let Some(id) = matched.get("invite_id").and_then(Value::as_str) {
+                invite_id = id.to_string();
+            }
+        }
+    }
+
+    let empty_body = json!({});
+    let res = cloud_accounts_request(
+        "POST",
+        &format!(
+            "/v1/accounts/invites/{}/accept",
+            encode_path_segment(&invite_id)
+        ),
+        &CloudRequestOptions {
+            body: Some(&empty_body),
+            cwd: input.cwd,
+            env: input.env,
+            timeout_ms: 20_000,
+            max_retries: None,
+            deadline_ms: None,
+        },
+    )?;
+
+    let current = read_cloud_accounts_state(input.env);
+    let accepted_acc = res.get("account").filter(|v| v.is_object());
+    let provider = accepted_acc
+        .and_then(|a| a.get("provider").and_then(Value::as_str))
+        .or_else(|| res.get("provider").and_then(Value::as_str))
+        .map(String::from);
+
+    let mut next_providers = current.providers().to_vec();
+    if let Some(ref p) = provider {
+        if !next_providers.iter().any(|x| x == p) {
+            next_providers.push(p.clone());
+        }
+    } else if let Ok(listed) = fetch_accounts_list(input.cwd, input.env, false) {
+        next_providers.clear();
+        for a in listed.accounts() {
+            if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+                if let Some(p) = a
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !next_providers.iter().any(|x| x == p) {
+                        next_providers.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: true,
+            providers: next_providers.clone(),
+            active: current.active().clone(),
+            cooling: current.cooling().clone(),
+            reauth: Some(current.reauth().clone()),
+            managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
+        },
+        input.env,
+        None,
+    );
+
+    let now_ms = now_epoch_ms();
+    let mut sync_warning = String::new();
+    if let Some(ref prov) = provider {
+        let existing_active = current.active_for(prov);
+        let existing_id = existing_active.and_then(|e| e.get("account_id").and_then(Value::as_str));
+        let existing_exp = existing_active
+            .and_then(|e| e.get("expires_at").and_then(Value::as_str))
+            .and_then(parse_iso_to_epoch_ms);
+        let needs_activation = existing_id.is_none()
+            || existing_active.and_then(|e| e.get("state").and_then(Value::as_str))
+                == Some("reauth_required")
+            || existing_id.is_some_and(|id| current.reauth().contains_key(id))
+            || existing_exp.is_none_or(|ms| ms <= now_ms)
+            || !has_local_materialized_file(prov, input.env);
+
+        if needs_activation {
+            let mut req = LeaseRequest::for_provider(prov);
+            req.preferred_label = accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str));
+            req.current_account_id =
+                Some(accepted_acc.and_then(|a| a.get("account_id").and_then(Value::as_str)));
+            req.holder_id = "local-cli";
+            req.update_state = false;
+            match lease_cloud_account(&req, input.cwd, input.env) {
+                Ok(leased) => {
+                    let st = leased.get("state").and_then(Value::as_str);
+                    let lacc = leased.get("account");
+                    if st == Some("leased") && !lacc.is_some_and(is_reauth_required_account) {
+                        if let Err(err) = apply_materialized_lease(&leased, input.env, None) {
+                            let reason = redact_secrets(err.message(), &[]);
+                            let hint = accepted_acc
+                                .and_then(|a| a.get("label").and_then(Value::as_str))
+                                .map(|l| format!("pdd accounts use {l}"))
+                                .unwrap_or_else(|| "pdd accounts sync".to_string());
+                            sync_warning = format!(
+                                " Warning: initial local sync failed ({reason}) — run {hint}."
+                            );
+                        } else {
+                            let refreshed = read_cloud_accounts_state(input.env);
+                            let mut merged_provs = refreshed.providers().to_vec();
+                            for p in &next_providers {
+                                if !merged_provs.iter().any(|x| x == p) {
+                                    merged_provs.push(p.clone());
+                                }
+                            }
+                            let _ = write_cloud_accounts_state(
+                                &StateUpdate {
+                                    enrolled: true,
+                                    providers: merged_provs,
+                                    active: refreshed.active().clone(),
+                                    cooling: refreshed.cooling().clone(),
+                                    reauth: Some(refreshed.reauth().clone()),
+                                    managed_claude_token_hashes: Some(
+                                        refreshed.managed_claude_token_hashes().to_vec(),
+                                    ),
+                                },
+                                input.env,
+                                None,
+                            );
+                        }
+                    } else if st == Some("leased") && lacc.is_some_and(is_reauth_required_account) {
+                        if let Some(aid) =
+                            lacc.and_then(|a| a.get("account_id").and_then(Value::as_str))
+                        {
+                            mark_local_account_reauth_required(aid, input.env, None);
+                        }
+                        sync_warning =
+                            " Warning: account requires re-authentication before local sync."
+                                .to_string();
+                    } else if st == Some("all_cooling") {
+                        let wake = leased
+                            .get("wake_at")
+                            .and_then(Value::as_str)
+                            .map(|w| format!(" until {w}"))
+                            .unwrap_or_default();
+                        sync_warning = format!(
+                            " Warning: all {prov} accounts are currently cooling{wake}; run pdd accounts sync once quota resets."
+                        );
+                    }
+                }
+                Err(err) => {
+                    let reason = redact_secrets(err.message(), &[]);
+                    let hint = accepted_acc
+                        .and_then(|a| a.get("label").and_then(Value::as_str))
+                        .map(|l| format!("pdd accounts use {l}"))
+                        .unwrap_or_else(|| "pdd accounts sync".to_string());
+                    sync_warning = format!(
+                        " Warning: initial local sync failed ({}) — run {hint}.",
+                        reason.trim()
+                    );
+                }
+            }
+        }
+    }
+
+    let desc = match accepted_acc.and_then(|a| a.get("label").and_then(Value::as_str)) {
+        Some(lbl) => format!(" \"{lbl}\""),
+        None => format!(" invite {invite_id}"),
+    };
+    Ok(AccountsCliResult::new(
+        0,
+        redact_secrets(
+            &format!("Accepted shared account{desc}.{sync_warning}"),
+            &[],
+        ),
+    ))
+}
+
+fn dispatch_accounts_inner(
+    sub: &str,
+    input: &AccountsCliInput<'_>,
+) -> Result<AccountsCliResult, CloudAccountsError> {
+    match sub {
+        "list" => {
+            let now_ms = now_epoch_ms();
+            let listed = fetch_accounts_list(input.cwd, input.env, true)?;
+            let (accounts, pending_invites) = listed.into_parts();
+            let current = read_cloud_accounts_state(input.env);
+            let (accessible, updated) =
+                reconcile_listed_state(&accounts, &current, input.env, Some(now_ms));
+            let normalized_accounts: Vec<Value> = accessible
+                .iter()
+                .map(|acc| {
+                    let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
+                    let mut obj = acc.as_object().cloned().unwrap_or_default();
+                    obj.insert(
+                        "state".to_string(),
+                        Value::String(account_display_state(
+                            acc,
+                            updated.active_for(prov),
+                            Some(updated.reauth()),
+                        )),
+                    );
+                    with_left_percent_fields(&Value::Object(obj))
+                })
+                .collect();
+            let msg = if opt_flag(input.options, "--json") {
+                let payload = json!({
+                    "accounts": normalized_accounts,
+                    "pending_invites": pending_invites,
+                    "active": with_left_percent_active_map(updated.active()),
+                });
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+            } else {
+                render_accounts_table(
+                    &normalized_accounts,
+                    &pending_invites,
+                    updated.active(),
+                    now_ms,
+                )
+            };
+            Ok(AccountsCliResult::new(0, redact_secrets(&msg, &[])))
+        }
+        "status" => {
+            let (code, msg) = run_status_command(
+                opt_flag(input.options, "--json"),
+                input.cwd,
+                input.env,
+                None,
+            );
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "add" => {
+            let provider_opt = opt_str(input.options, "--provider");
+            let piped = if provider_opt == Some("claude") {
+                read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
+            } else {
+                input.stdin_text.unwrap_or("").to_string()
+            };
+            let (code, msg) = enroll_or_import_account(&EnrollCommandInput {
+                mode: "add",
+                provider: provider_opt,
+                label: opt_str(input.options, "--label"),
+                replace: opt_flag(input.options, "--replace"),
+                from_option: None,
+                loop_mode: opt_flag(input.options, "--loop"),
+                device_auth: opt_flag(input.options, "--device-auth"),
+                with_targets: opt_str(input.options, "--with"),
+                cwd: input.cwd,
+                env: input.env,
+                stdin_is_tty: input.stdin_is_tty,
+                stdout_is_tty: input.stdout_is_tty,
+                piped_stdin: &piped,
+            })?;
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "import" => {
+            let provider_opt = opt_str(input.options, "--provider");
+            let from_opt = opt_str(input.options, "--from");
+            let piped = if provider_opt == Some("claude") && from_opt.is_none() {
+                read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
+            } else {
+                input.stdin_text.unwrap_or("").to_string()
+            };
+            let (code, msg) = enroll_or_import_account(&EnrollCommandInput {
+                mode: "import",
+                provider: provider_opt,
+                label: opt_str(input.options, "--label"),
+                replace: opt_flag(input.options, "--replace"),
+                from_option: from_opt,
+                loop_mode: false,
+                device_auth: false,
+                with_targets: opt_str(input.options, "--with"),
+                cwd: input.cwd,
+                env: input.env,
+                stdin_is_tty: input.stdin_is_tty,
+                stdout_is_tty: input.stdout_is_tty,
+                piped_stdin: &piped,
+            })?;
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "use" => handle_use(input),
+        "next" => handle_next(input),
+        "reset" => {
+            let (code, msg) = run_reset_command(&ResetCommandInput {
+                label: input.operands.first().map(String::as_str),
+                provider: opt_str(input.options, "--provider"),
+                credit_id: opt_str(input.options, "--credit-id"),
+                dry_run: opt_flag(input.options, "--dry-run"),
+                yes: opt_flag(input.options, "--yes"),
+                json: opt_flag(input.options, "--json"),
+                cwd: input.cwd,
+                env: input.env,
+                stdin_is_tty: input.stdin_is_tty,
+                stdout_is_tty: input.stdout_is_tty,
+                stdin_text: input.stdin_text,
+            })?;
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "codex" => {
+            let (code, msg) = run_interactive_codex_with_auto_rotate(
+                input.operands,
+                input.cwd,
+                input.env,
+                input.stdin_is_tty,
+                input.stdout_is_tty,
+            );
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "sync" => {
+            let timeout_ms = opt_str(input.options, "--timeout-ms")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1200);
+            let print_codex_home = opt_flag(input.options, "--print-codex-home")
+                || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
+            let (code, msg) = run_sync_command(&SyncCommandInput {
+                provider: opt_str(input.options, "--provider"),
+                quiet: opt_flag(input.options, "--quiet"),
+                print_codex_home,
+                timeout_ms,
+                cwd: input.cwd,
+                env: input.env,
+                now_ms: None,
+            });
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "auto" => {
+            let (code, msg) =
+                run_auto_command(input.operands.first().map(String::as_str), input.env);
+            Ok(AccountsCliResult::new(code, msg))
+        }
+        "pause" => {
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let resolved = resolve_account(
+                input.operands.first().map(String::as_str),
+                input.cwd,
+                input.env,
+                provider_filter,
+            )?;
+            let account = resolved.account();
+            let acc_id = account
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lbl = account
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(acc_id);
+            let prov = account
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let empty_body = json!({});
+            cloud_accounts_request(
+                "POST",
+                &format!("/v1/accounts/{}/pause", encode_path_segment(acc_id)),
+                &CloudRequestOptions {
+                    body: Some(&empty_body),
+                    cwd: input.cwd,
+                    env: input.env,
+                    timeout_ms: 20_000,
+                    max_retries: None,
+                    deadline_ms: None,
+                },
+            )?;
+            let saved = read_cloud_accounts_state(input.env);
+            if !prov.is_empty()
+                && saved
+                    .active_for(prov)
+                    .and_then(|e| e.get("account_id").and_then(Value::as_str))
+                    == Some(acc_id)
+            {
+                let prev_prov = saved
+                    .active_for(prov)
+                    .and_then(|e| {
+                        e.get("previous_codex_model_provider")
+                            .and_then(Value::as_str)
+                    })
+                    .map(String::from);
+                let mut next_active = saved.active().clone();
+                next_active.remove(prov);
+                let _ = write_cloud_accounts_state(
+                    &StateUpdate {
+                        enrolled: saved.enrolled(),
+                        providers: saved.providers().to_vec(),
+                        active: next_active,
+                        cooling: saved.cooling().clone(),
+                        reauth: Some(saved.reauth().clone()),
+                        managed_claude_token_hashes: Some(
+                            saved.managed_claude_token_hashes().to_vec(),
+                        ),
+                    },
+                    input.env,
+                    None,
+                );
+                if prov == "claude" {
+                    let _ = restore_local_claude_gateway_config(input.env, None, true);
+                } else if prov == "codex" {
+                    let _ =
+                        restore_local_codex_gateway_config(input.env, prev_prov.as_deref(), true);
+                }
+            } else if prov == "claude" {
+                let _ = restore_local_claude_gateway_config(input.env, None, false);
+            }
+            Ok(AccountsCliResult::new(
+                0,
+                format!("Paused account \"{lbl}\"."),
+            ))
+        }
+        "unpause" => {
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let resolved = resolve_account(
+                input.operands.first().map(String::as_str),
+                input.cwd,
+                input.env,
+                provider_filter,
+            )?;
+            let account = resolved.account();
+            let acc_id = account
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lbl = account
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(acc_id);
+            let empty_body = json!({});
+            cloud_accounts_request(
+                "POST",
+                &format!("/v1/accounts/{}/unpause", encode_path_segment(acc_id)),
+                &CloudRequestOptions {
+                    body: Some(&empty_body),
+                    cwd: input.cwd,
+                    env: input.env,
+                    timeout_ms: 20_000,
+                    max_retries: None,
+                    deadline_ms: None,
+                },
+            )?;
+            Ok(AccountsCliResult::new(
+                0,
+                format!("Unpaused account \"{lbl}\"."),
+            ))
+        }
+        "share" => handle_share(input),
+        "accept" => handle_accept(input),
+        "unshare" => {
+            let label_arg = input.operands.first().map(|s| s.trim()).unwrap_or("");
+            let all_flag = opt_flag(input.options, "--all");
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            if (!label_arg.is_empty()) == all_flag {
+                return Ok(AccountsCliResult::new(
+                    2,
+                    "Specify either LABEL or --all on pdd accounts unshare, not both.",
+                ));
+            }
+            let payloads = match build_unshare_payloads(
+                opt_str(input.options, "--user"),
+                opt_str(input.options, "--with"),
+            ) {
+                Ok(p) => p,
+                Err(msg) => return Ok(AccountsCliResult::new(2, msg)),
+            };
+            if payloads.is_empty() {
+                return Ok(AccountsCliResult::new(
+                    2,
+                    "Use pdd accounts unshare LABEL --user USER or pass --with USER|ORG/TEAM[,...].",
+                ));
+            }
+            let target_accounts: Vec<Value> = if all_flag {
+                let listed = fetch_accounts_list(input.cwd, input.env, false)?;
+                let owned: Vec<Value> = listed
+                    .into_parts()
+                    .0
+                    .into_iter()
+                    .filter(|a| {
+                        is_owned_account(a)
+                            && provider_filter.is_none_or(|p| {
+                                a.get("provider").and_then(Value::as_str) == Some(p)
+                            })
+                    })
+                    .collect();
+                if owned.is_empty() {
+                    let msg = match provider_filter {
+                        Some(p) => format!("No owned {p} Cloud accounts found."),
+                        None => "No owned Cloud accounts found.".to_string(),
+                    };
+                    return Ok(AccountsCliResult::new(1, msg));
+                }
+                owned
+            } else {
+                vec![
+                    resolve_account(Some(label_arg), input.cwd, input.env, provider_filter)?
+                        .account()
+                        .clone(),
+                ]
+            };
+
+            for acc in &target_accounts {
+                let aid = acc.get("account_id").and_then(Value::as_str).unwrap_or("");
+                for item in &payloads {
+                    cloud_accounts_request(
+                        "POST",
+                        &format!("/v1/accounts/{}/unshare", encode_path_segment(aid)),
+                        &CloudRequestOptions {
+                            body: Some(item.body()),
+                            cwd: input.cwd,
+                            env: input.env,
+                            timeout_ms: 20_000,
+                            max_retries: None,
+                            deadline_ms: None,
+                        },
+                    )?;
+                }
+            }
+            if target_accounts.len() == 1 && payloads.len() == 1 {
+                let lbl = target_accounts[0]
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return Ok(AccountsCliResult::new(
+                    0,
+                    format!("Revoked \"{lbl}\" access for {}.", payloads[0].display()),
+                ));
+            }
+            let accts: Vec<String> = target_accounts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "\"{}\"",
+                        a.get("label").and_then(Value::as_str).unwrap_or("")
+                    )
+                })
+                .collect();
+            let targets: Vec<&str> = payloads.iter().map(|p| p.display()).collect();
+            Ok(AccountsCliResult::new(
+                0,
+                format!(
+                    "Revoked {} access for {}.",
+                    accts.join(", "),
+                    targets.join(", ")
+                ),
+            ))
+        }
+        "leave" => {
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let resolved = resolve_account(
+                input.operands.first().map(String::as_str),
+                input.cwd,
+                input.env,
+                provider_filter,
+            )?;
+            let account = resolved.account();
+            let acc_id = account
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lbl = account
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(acc_id);
+            let empty_body = json!({});
+            cloud_accounts_request(
+                "POST",
+                &format!("/v1/accounts/{}/leave", encode_path_segment(acc_id)),
+                &CloudRequestOptions {
+                    body: Some(&empty_body),
+                    cwd: input.cwd,
+                    env: input.env,
+                    timeout_ms: 20_000,
+                    max_retries: None,
+                    deadline_ms: None,
+                },
+            )?;
+            sync_state_after_account_removal(account, resolved.accounts(), input.env);
+            Ok(AccountsCliResult::new(
+                0,
+                format!("Left shared account \"{lbl}\"."),
+            ))
+        }
+        "remove" => {
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let resolved = resolve_account(
+                input.operands.first().map(String::as_str),
+                input.cwd,
+                input.env,
+                provider_filter,
+            )?;
+            let account = resolved.account();
+            let acc_id = account
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lbl = account
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(acc_id);
+            cloud_accounts_request(
+                "DELETE",
+                &format!("/v1/accounts/{}", encode_path_segment(acc_id)),
+                &CloudRequestOptions {
+                    body: None,
+                    cwd: input.cwd,
+                    env: input.env,
+                    timeout_ms: 20_000,
+                    max_retries: None,
+                    deadline_ms: None,
+                },
+            )?;
+            sync_state_after_account_removal(account, resolved.accounts(), input.env);
+            Ok(AccountsCliResult::new(
+                0,
+                format!("Removed account \"{lbl}\"."),
+            ))
+        }
+        "log" => {
+            let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let resolved = resolve_account(
+                input.operands.first().map(String::as_str),
+                input.cwd,
+                input.env,
+                provider_filter,
+            )?;
+            let account = resolved.account();
+            let acc_id = account
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lbl = account
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(acc_id);
+            let data = cloud_accounts_request(
+                "GET",
+                &format!("/v1/accounts/{}/log", encode_path_segment(acc_id)),
+                &CloudRequestOptions {
+                    body: None,
+                    cwd: input.cwd,
+                    env: input.env,
+                    timeout_ms: 20_000,
+                    max_retries: None,
+                    deadline_ms: None,
+                },
+            )?;
+            let entries = data
+                .get("entries")
+                .or_else(|| data.get("events"))
+                .or_else(|| data.get("log"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if opt_flag(input.options, "--json") {
+                let payload = json!({
+                    "account_id": acc_id,
+                    "label": lbl,
+                    "entries": entries,
+                });
+                let raw =
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+                return Ok(AccountsCliResult::new(0, redact_secrets(&raw, &[])));
+            }
+            if entries.is_empty() {
+                return Ok(AccountsCliResult::new(
+                    0,
+                    format!("No audit events recorded for \"{lbl}\"."),
+                ));
+            }
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|r| {
+                    let ts = r
+                        .get("created_at")
+                        .or_else(|| r.get("at"))
+                        .or_else(|| r.get("timestamp"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let ev = r
+                        .get("event")
+                        .or_else(|| r.get("action"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("event");
+                    let actor = r
+                        .get("actor_login")
+                        .or_else(|| r.get("actor"))
+                        .or_else(|| r.get("machine_label"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|a| format!("  ({a})"))
+                        .unwrap_or_default();
+                    let detail = r
+                        .get("detail")
+                        .or_else(|| r.get("note"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!("  {d}"))
+                        .unwrap_or_default();
+                    format!("{ts}  {ev}{actor}{detail}")
+                })
+                .collect();
+            Ok(AccountsCliResult::new(
+                0,
+                redact_secrets(&lines.join("\n"), &[]),
+            ))
+        }
+        _ => Ok(AccountsCliResult::new(
+            2,
+            "Unsupported accounts command. Run pdd accounts --help.",
+        )),
+    }
+}
+
+pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
+    let sub = if input.command_id == "accounts" {
+        "list"
+    } else {
+        input
+            .command_id
+            .strip_prefix("accounts.")
+            .unwrap_or(input.command_id)
+    };
+    if AUTO_REFRESH_SUBCOMMANDS.contains(&sub) {
+        let _ = refresh_installed_auto_switch_blocks(input.env);
+    }
+    match dispatch_accounts_inner(sub, input) {
+        Ok(res) => res,
+        Err(err) => AccountsCliResult::new(err.exit_code(), redact_secrets(err.message(), &[])),
+    }
+}

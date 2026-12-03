@@ -1,0 +1,32 @@
+[package]
+name = "pdd-accounts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pdd-codex"
+path = "src/bin/pdd-codex.rs"
+
+[[bin]]
+name = "pdd-claude"
+path = "src/bin/pdd-claude.rs"
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+hex.workspace = true
+libc.workspace = true
+pdd-infra = { path = "../pdd-infra" }
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

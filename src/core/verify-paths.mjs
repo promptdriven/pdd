@@ -19,13 +19,46 @@ const PERF_METRIC_RE = /^(?:duration_ms|json:[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)$
 const FORBIDDEN_METRIC_SEGS = new Set(['__proto__', 'constructor', 'prototype']);
 const PATH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const CAPABILITY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github\/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
+const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contracts|verify)\/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github\/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)\/|\.(?:pyc|pyo)$|(?:^|\/)(?:\.DS_Store|\.gitignore)$/i;
 
 export const isProductionSurfaceFile = filePath =>
   canonicalRepoPath(filePath) && !isTestOwnedPath(filePath) && !NON_SURFACE_PATH_RE.test(filePath);
 
+const PROD_ENTRYPOINT_DIR_RE = /(?:^|\/)(?:src|bin|lib|app|cmd|pkg|internal|crates)\//i;
+const DEDICATED_VERIFY_HARNESS_RE = /^(?:(?:.+\/)?(?:verify|tests?|__tests__|e2e|harness)\/|(?:.+\/)?scripts\/(?:verify|check|smoke|prove|e2e|integration|test)(?:[-_./]|$)|verify[-_.][^/]+$)/i;
+
+function isDedicatedVerifyHarnessScript(tok, paths) {
+  if (PROD_ENTRYPOINT_DIR_RE.test(tok) || !DEDICATED_VERIFY_HARNESS_RE.test(tok)) return false;
+  for (const recipe of paths) {
+    if (Array.isArray(recipe?.matchers) && recipe.matchers.some(m => m.test(tok))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractVerifyHarnessScripts(paths = []) {
+  const list = Array.isArray(paths) ? paths : [];
+  const scripts = new Set();
+  for (const recipe of list) {
+    const cmd = typeof recipe?.run === 'string' ? recipe.run : '';
+    for (const rawTok of cmd.split(/[\s;&|()]+/)) {
+      const tok = rawTok.replace(/^['"`]+|['"`]+$/g, '').replace(/^\.\//, '');
+      if (!tok || tok.startsWith('-') || tok.includes('://')) continue;
+      if (
+        canonicalRepoPath(tok)
+        && /\.(?:sh|bash|zsh|py|mjs|js|cjs|rb|pl)$/i.test(tok)
+        && isDedicatedVerifyHarnessScript(tok, list)
+      ) {
+        scripts.add(tok);
+      }
+    }
+  }
+  return scripts;
+}
+
 export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
-  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, paths: [], external: [], perf: [], errors: [] };
+  const empty = { configured: false, source: sourcePath, test: null, report: null, formalCommand: null, mutationCommand: null, integrationExcludeParts: [], formalTargets: [], paths: [], external: [], perf: [], errors: [] };
   if (raw === undefined || raw === null) return empty;
   const section = raw && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'verify') ? raw.verify : raw;
   if (section === undefined || section === null) return empty;
@@ -226,7 +259,33 @@ export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
     return { metric, maxRegressionPct: rawMaxPct, maxAbsoluteMs, minDeltaMs: rawMinDelta, samples: rawSamples };
   });
 
-  return { configured: Boolean(test || report || formalCommand || mutationCommand || paths.length || external.length || perf.length || errors.length), source: sourcePath, test, report, formalCommand, mutationCommand, paths, external, perf, errors };
+  let integrationExcludeParts = [];
+  if (section.integration_exclude_parts !== undefined) {
+    if (!Array.isArray(section.integration_exclude_parts) || section.integration_exclude_parts.some(p => typeof p !== 'string' || !p.trim())) {
+      errors.push(`${sourcePath}: "verify.integration_exclude_parts" must be an array of nonblank part names.`);
+    } else {
+      integrationExcludeParts = [...new Set(section.integration_exclude_parts.map(p => p.trim().toLowerCase()))];
+    }
+  }
+  const formalTargets = [];
+  const collectTargets = (list, label) => {
+    if (!Array.isArray(list) || list.some(t => typeof t !== 'string' || !canonicalRepoPath(t.trim().replace(/^\.\//, '')))) {
+      errors.push(`${sourcePath}: "${label}" must be an array of repository-relative file paths.`);
+    } else {
+      for (const t of list) {
+        const cleanTarget = t.trim().replace(/^\.\//, '');
+        if (!formalTargets.includes(cleanTarget)) formalTargets.push(cleanTarget);
+      }
+    }
+  };
+  if (section.formal_targets !== undefined) {
+    collectTargets(section.formal_targets, 'verify.formal_targets');
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.formal && typeof raw.formal === 'object' && raw.formal.target_files !== undefined) {
+    collectTargets(raw.formal.target_files, 'formal.target_files');
+  }
+
+  return { configured: Boolean(test || report || formalCommand || mutationCommand || integrationExcludeParts.length || formalTargets.length || paths.length || external.length || perf.length || errors.length), source: sourcePath, test, report, formalCommand, mutationCommand, integrationExcludeParts, formalTargets, paths, external, perf, errors };
 }
 
 export function loadVerifyConfig(rootOrObject, { gitRef } = {}) {
@@ -414,7 +473,10 @@ export function matchVerifyPaths(verifyConfig, touchedFiles = [], { root = null,
     }
     return isNonProductionPyprojectEdit(baseRaw, readSafeUtf8(root, 'pyproject.toml'));
   };
-  const changedSurfaces = cleanFiles.filter(f => isProductionSurfaceFile(f) && !isConfiguredTestPath(f, extraTestDirs) && !isExemptManifest(f));
+  const harnessScripts = extractVerifyHarnessScripts(verifyConfig?.paths);
+  const changedSurfaces = cleanFiles.filter(
+    f => isProductionSurfaceFile(f) && !isConfiguredTestPath(f, extraTestDirs) && !isExemptManifest(f) && !harnessScripts.has(f),
+  );
   return { matched, changedSurfaces, unmappedSurfaces: changedSurfaces.filter(f => !coveredFiles.has(f)) };
 }
 
@@ -648,6 +710,66 @@ function recipeCoversCrossPartIntegration(recipe, parts, folderByPart) {
   return coveredParts.size >= 2;
 }
 
+function extractWiredBoundaryParts(planText, mapText = '') {
+  const wired = new Set();
+  for (const text of [planText, mapText]) {
+    if (!text) continue;
+    const boundariesTable = parseSectionTableRows(text, 'Boundaries');
+    if (!boundariesTable.heading) continue;
+    const fromIdx = boundariesTable.heading.findIndex(c => PLAN_FROM_COLS.has(c.toLowerCase()));
+    const toIdx = boundariesTable.heading.findIndex(c => PLAN_TO_COLS.has(c.toLowerCase()));
+    for (const cells of boundariesTable.rows) {
+      if (fromIdx >= 0) {
+        for (const token of csv(cells[fromIdx])) {
+          const name = clean(token).toLowerCase();
+          if (name && !IGNORED_PART_NAMES.has(name)) wired.add(name);
+        }
+      }
+      if (toIdx >= 0) {
+        for (const token of csv(cells[toIdx])) {
+          const name = clean(token).toLowerCase();
+          if (name && !IGNORED_PART_NAMES.has(name)) wired.add(name);
+        }
+      }
+    }
+  }
+  return wired;
+}
+
+function surfaceMatchingParts(surface, parts, folderByPart) {
+  const cleanSurf = String(surface ?? '').trim().replace(/^\.\//, '');
+  const matched = [];
+  for (const part of parts) {
+    const folder = folderByPart.get(part) || '';
+    const partSegRe = new RegExp(`(?:^|/)${escapeRegex(part)}(?:/|$)`, 'i');
+    const folderRe = folder ? new RegExp(`^${escapeRegex(folder)}(?:/|$)`, 'i') : null;
+    if ((folderRe && folderRe.test(cleanSurf)) || partSegRe.test(cleanSurf)) {
+      matched.push(part);
+    }
+  }
+  return matched;
+}
+
+function surfacesExemptFromIntegration(changedSurfaces, parts, folderByPart, wiredParts, integrationRecipes, excludeParts = []) {
+  const excludeSet = new Set((Array.isArray(excludeParts) ? excludeParts : []).map(p => String(p).trim().toLowerCase()).filter(Boolean));
+  const touchedParts = new Set();
+  for (const surf of changedSurfaces) {
+    if (integrationRecipes.some(r => Array.isArray(r.matchers) && r.matchers.some(m => m.test(surf)))) {
+      return false;
+    }
+    const surfParts = surfaceMatchingParts(surf, parts, folderByPart);
+    if (surfParts.length === 0) return false;
+    for (const p of surfParts) touchedParts.add(p.toLowerCase());
+  }
+  if (touchedParts.size === 0) return false;
+  if ([...touchedParts].every(p => excludeSet.has(p))) return true;
+  if (touchedParts.size === 1 && wiredParts.size > 0) {
+    const [onlyPart] = touchedParts;
+    if (!wiredParts.has(onlyPart)) return true;
+  }
+  return false;
+}
+
 /**
  * #3575 Multi-part integration guard: when product/plan.md defines >=2 distinct product parts
  * and pdd.json verify.paths declares no unmocked cross-part integration recipe, emit a 4-part Not proved reason.
@@ -685,6 +807,12 @@ export function inspectMultiPartIntegrationGuard(root, verifyConfig, { executedP
   const recipes = Array.isArray(verifyConfig?.paths) ? verifyConfig.paths : [];
   const integrationRecipes = recipes.filter(recipe => recipeCoversCrossPartIntegration(recipe, parts, folderByPart));
   if (integrationRecipes.length === 0) {
+    if (Array.isArray(changedSurfaces) && changedSurfaces.length > 0) {
+      const wiredParts = extractWiredBoundaryParts(planText, mapText);
+      if (surfacesExemptFromIntegration(changedSurfaces, parts, folderByPart, wiredParts, integrationRecipes, verifyConfig?.integrationExcludeParts)) {
+        return { applicable: true, parts, covered: true, reason: null };
+      }
+    }
     const detail = formatTeachingDetail({
       invariant: `multi-part product has >=2 parts in product/plan.md (${parts.join(', ')}) but no unmocked cross-part integration recipe in pdd.json verify.paths`,
       fix: `Add a verify.paths recipe in pdd.json with "scope": "integration" (covering ${parts.slice(0, 2).join(' and ')} or product/plan.md) that runs an unmocked cross-part integration test`,
@@ -701,6 +829,10 @@ export function inspectMultiPartIntegrationGuard(root, verifyConfig, { executedP
     const integrationIds = new Set(integrationRecipes.map(r => r.id));
     const ranIntegration = executedPathResults.some(r => integrationIds.has(r.id) && r.status === 'proved');
     if (!ranIntegration) {
+      const wiredParts = extractWiredBoundaryParts(planText, mapText);
+      if (surfacesExemptFromIntegration(changedSurfaces, parts, folderByPart, wiredParts, integrationRecipes, verifyConfig?.integrationExcludeParts)) {
+        return { applicable: true, parts, covered: true, reason: null };
+      }
       const detail = formatTeachingDetail({
         invariant: `multi-part product (${parts.join(', ')}) changed production surfaces (${changedSurfaces.join(', ')}) without executing a passing cross-part integration recipe (${[...integrationIds].join(', ')})`,
         fix: 'Expand the cross-part integration recipe `when` globs in pdd.json so it executes for touched product surfaces',

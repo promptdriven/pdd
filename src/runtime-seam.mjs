@@ -118,6 +118,7 @@ import {
   runtimeAgentPacketSlice,
   runtimeCheckPlanSlice,
   runtimeClientSlice as rawRuntimeClientSlice,
+  runtimeClientVersion,
   runtimeOrigin,
   runtimeOutcomeSlice as rawRuntimeOutcomeSlice,
   runtimeOutputSlice as rawRuntimeOutputSlice,
@@ -461,7 +462,7 @@ function seamRedaction(ports = {}) {
 const LIVE_LOCAL_INCOMPATIBLE_CHECK_FLAGS = [
   '--lint', '--local', '--remote', '--target',
   '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings', '--app-map',
-  '--screen', '--drawing', '--look', '--bind-criteria',
+  '--screen', '--drawing', '--look', '--full-page', '--bind-criteria',
   '--affected', '--journeys', '--lf', '--cache-clear', '--diff', '--base', '--request',
 ];
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS = [
@@ -2479,7 +2480,13 @@ export function composeProductTry(input, ports = {}) {
           for (let at = base.lastIndexOf('.'); at > 0; at = base.lastIndexOf('.', at - 1)) {
             stems.push(base.slice(0, at));
           }
-          for (const cand of stems.flatMap(stem => [`user_stories/journeys/${stem}.md`, `user_stories/${stem}.md`])) {
+          const normTestPath = String(input.testPath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+          const nestedMatch = /^(.+?)\/tests?\//.exec(normTestPath);
+          const nestedPrefix = nestedMatch ? `${nestedMatch[1]}/` : '';
+          const candidateDirs = nestedPrefix
+            ? [`${nestedPrefix}user_stories/journeys`, `${nestedPrefix}user_stories`, 'user_stories/journeys', 'user_stories']
+            : ['user_stories/journeys', 'user_stories'];
+          for (const cand of stems.flatMap(stem => candidateDirs.map(dir => `${dir}/${stem}.md`))) {
             try {
               if (typeof baseStat === 'function' && baseStat(join(input.root, cand), { presenceOnly: true })?.exists) {
                 pairedStoryPath = cand;
@@ -2578,15 +2585,16 @@ export async function loadRuntimeClient() {
 
 const NON_EXEC_CHECK_FLAGS = [
   '--lint', '--local', '--files', '--explain-bindings',
-  '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--request', '--screen', '--drawing', '--look', '--bind-criteria',
+  '--read', '--retry', '--retry-unresolved', '--reconcile', '--reconcile-stale', '--request', '--screen', '--drawing', '--look', '--full-page', '--bind-criteria',
 ];
 const FRESH_INCOMPATIBLE_CHECK_FLAGS = [
   '--read', '--retry', '--reconcile', '--reconcile-stale', '--files', '--explain-bindings',
-  '--request', '--lint', '--local', '--screen', '--drawing', '--look',
+  '--request', '--lint', '--local', '--screen', '--drawing', '--look', '--full-page',
   '--bind-criteria',
 ];
 const AFFECTED_ALLOWED_EXEC_FLAGS = new Set([
   '--affected', '--json', '--details', '--verbose', '--timeout', '--batch-timeout',
+  '--maintenance-timeout', '--fail-fast',
   '--max-calls', '--max-total-calls', '--no-restart-replacement', '--cache-clear', '--fresh',
 ]);
 let cachedRuntimeClientSupportsVerbose = null;
@@ -2701,90 +2709,6 @@ function safeRequestIdDisplay(value) {
   } catch {
     return `[${typeof value}]`;
   }
-}
-
-function findExistingTryForFresh(cwd, words, rawOptions = {}, env = process.env, ports = {}) {
-  try {
-    const root = repoTopRoot(cwd);
-    if (!root) return null;
-    const realRoot = realpathSync(root);
-    const home = env?.HOME || process.env.HOME || homedir();
-    const stateRoot = resolve(env?.PDD_STATE_DIR || join(home, '.pdd', 'runtime'));
-    const repoKey = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
-    const repoStatePath = join(stateRoot, 'repos', `${repoKey}.json`);
-    if (!isSafeRegularJsonFile(repoStatePath, 4 * 1024 * 1024)) return null;
-    const repoState = JSON.parse(initialReadFileSync(repoStatePath, 'utf8'));
-    const tries = repoState?.tries;
-    if (!isPlainObject(tries) || Object.keys(tries).length === 0) return null;
-    const found = findTests({ root: realRoot }, ports);
-    if (rawOptions?.['--product'] === true) {
-      const journey = rawOptions['--journey'];
-      let target = null;
-      if (journey === undefined && words.length === 1) {
-        const normalized = normalizeSelectionWords(words, cwd, realRoot, found);
-        const selection = selectTests(found, normalized);
-        if (selection?.selected?.length === 1) target = selection.selected[0];
-      } else {
-        let journeyPaths = [];
-        try {
-          journeyPaths = selectJourneys(
-            (found.tests ?? []).map(test => ({ testPath: test.path, storyPath: test.storyPath })),
-            journey,
-            ports,
-          );
-        } catch {
-          journeyPaths = [];
-        }
-        if (!journeyPaths.length && journey === undefined) {
-          if (found.tests?.length === 1) {
-            target = found.tests[0];
-          }
-        } else {
-          const requested =
-            words.length > 0
-              ? new Set(selectTests(found, normalizeSelectionWords(words, cwd, realRoot, found))?.selected?.map(t => t.path) ?? [])
-              : null;
-          const matched = (found.tests ?? []).filter(
-            test => journeyPaths.includes(test.path) && (!requested || requested.has(test.path)),
-          );
-          if (matched.length === 1) target = matched[0];
-        }
-      }
-      if (target) {
-        return isPlainObject(tries[target.path])
-          ? { story: words.length === 1 ? words[0] : null, product: true, title: target.title || target.story || 'this product' }
-          : null;
-      }
-      if (journey === undefined && words.length === 0) {
-        const productEntries = Object.entries(tries).filter(([, value]) => isPlainObject(value?.product_setup));
-        if (productEntries.length === 1) {
-          return { story: null, product: true, title: 'this product' };
-        }
-      }
-      return null;
-    }
-    if (words.length === 1) {
-      const normalized = normalizeSelectionWords(words, cwd, realRoot, found);
-      const selection = selectTests(found, normalized);
-      const target = selection?.selected?.length === 1 ? selection.selected[0] : null;
-      if (!target) return null;
-      const existing = tries[target.path];
-      if (!isPlainObject(existing)) return null;
-      return { story: target.story, title: target.title || target.story };
-    }
-    if (words.length === 0) {
-      const wholeEntry = Object.entries(tries).find(([, value]) => isPlainObject(value?.simulation_scope));
-      if (wholeEntry) return { story: null, title: 'this project' };
-      const sorted = [...(found.tests ?? [])].sort((a, b) => a.path.localeCompare(b.path));
-      const first = sorted[0];
-      if (first && isPlainObject(tries[first.path])) {
-        return { story: first.story, title: first.title || first.story };
-      }
-    }
-  } catch {
-    /* Let runtimeRunTry report selection or repository errors. */
-  }
-  return null;
 }
 
 async function runCheckReconcileCommand(input = {}, ports = {}) {
@@ -3787,6 +3711,11 @@ export async function runCheck(input = {}, ports = {}) {
   if (rawOptions['--bind-criteria']) {
     return runBindCriteria(normalizedInput, ports);
   }
+  if (rawOptions['--full-page'] === true && rawOptions['--screen'] === undefined) {
+    (ports.stderr ?? process.stderr).write('Use pdd test --screen URL --drawing PATH [--look] [--full-page] [--json].\n');
+    return 2;
+  }
+  const fullPageScreen = rawOptions['--full-page'] === true;
   const needsRuntimeStateWrite = !(
     rawOptions['--files'] === true ||
     rawOptions['--explain-bindings'] === true ||
@@ -3982,7 +3911,9 @@ export async function runCheck(input = {}, ports = {}) {
         ...(defaultLintSvgLayouts ? { lintSvgLayouts: defaultLintSvgLayouts } : {}),
         ...(screenMod
           ? {
-              compareScreen: screenMod.compareScreen,
+              compareScreen: fullPageScreen
+                ? (args, p) => screenMod.compareScreen({ ...args, fullPage: true }, p)
+                : screenMod.compareScreen,
               formatScreenComparison: screenMod.formatScreenComparison,
             }
           : {}),
@@ -4035,7 +3966,11 @@ export async function runCheck(input = {}, ports = {}) {
       }
     }
     attachRunCheckThrottleBackoff(checkPorts, forwardPorts);
-    const adaptedCheckOpts = adaptVerboseOptionsForRuntime(effectiveInput.options, 'check');
+    let adaptedCheckOpts = adaptVerboseOptionsForRuntime(effectiveInput.options, 'check');
+    if (fullPageScreen && adaptedCheckOpts && Object.hasOwn(adaptedCheckOpts, '--full-page')) {
+      const { '--full-page': _fp, ...restOpts } = adaptedCheckOpts;
+      adaptedCheckOpts = restOpts;
+    }
     const dispatchInput = adaptedCheckOpts === effectiveInput.options
       ? effectiveInput
       : { ...effectiveInput, options: adaptedCheckOpts };
@@ -4589,13 +4524,73 @@ function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay) {
   }
 }
 
+const PROGRAM_TRY_SESSION_FLAGS = [
+  '--serve', '--allow-origins', '--trust-proxy', '--serve-token', '--serve-header',
+  '--page', '--tab', '--cli', '--shell', '--no-open', '--no-wait', '--new', '--stop',
+  '--app-map', '--max-calls', '--agent',
+];
+
+function isDirectCliInvocation(words, opts, cwd) {
+  if (words.length < 1 || typeof words[0] !== 'string' || !words[0].endsWith('.prompt.md')) return false;
+  if (words.length > 1 || ['--show-data', '-q', '--quiet'].some(key => opts[key] !== undefined)) return true;
+  if (PROGRAM_TRY_SESSION_FLAGS.some(key => opts[key] !== undefined)) return false;
+  try {
+    const filePath = resolve(cwd, words[0]);
+    const st = initialStatSync(filePath);
+    if (!st.isFile() || st.size > 2 * 1024 * 1024) return true;
+    const text = initialReadFileSync(filePath, 'utf8');
+    return /\b(?:cli|argv|stdin|stdout|exit_code|command-line)\b/i.test(text);
+  } catch {
+    return true;
+  }
+}
+
+function findOpenProgramTriesForTarget(cwd, targetWord, env = process.env) {
+  const root = repoTopRoot(cwd);
+  let realRoot = null;
+  if (root) {
+    try { realRoot = realpathSync(root); } catch {}
+  }
+  let realCwd = resolve(cwd);
+  try { realCwd = realpathSync(cwd); } catch {}
+  const stateDir = resolve(env?.PDD_STATE_DIR || join(env?.HOME || homedir(), '.pdd', 'runtime'));
+  const relTarget = realRoot ? relative(realRoot, resolve(realCwd, targetWord)).split(sep).join('/') : targetWord.replace(/^\.\//, '');
+  const matches = [];
+  if (realRoot && relTarget && !relTarget.startsWith('../')) {
+    const rootsToCheck = [...new Set([realRoot, root].filter(Boolean))];
+    const programsDir = join(stateDir, 'programs');
+    try {
+      const dirSt = initialLstatSync(programsDir);
+      if (!dirSt.isSymbolicLink() && dirSt.isDirectory()) {
+        for (const name of fs.readdirSync(programsDir).sort()) {
+          if (!name.endsWith('.json')) continue;
+          const metaPath = join(programsDir, name);
+          if (!isSafeRegularJsonFile(metaPath, 4 * 1024 * 1024)) continue;
+          try {
+            const parsed = JSON.parse(initialReadFileSync(metaPath, 'utf8'));
+            if (!isPlainObject(parsed) || typeof parsed.id !== 'string' || !UUID_VALUE_RE.test(parsed.id) || typeof parsed.entry !== 'string') continue;
+            const matchesRepo = rootsToCheck.some(candidateRoot =>
+              name === `${createHash('sha256').update(`${candidateRoot}\0${parsed.entry}`).digest('hex')}.json`,
+            );
+            if (!matchesRepo) continue;
+            if (parsed.entry === relTarget || parsed.app_map === relTarget) {
+              matches.push({ id: parsed.id, label: parsed.entry });
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  return { root, realRoot, stateDir, relTarget, matches };
+}
+
 export async function runTry(input = {}, ports = {}) {
   const { runTry: rawTryOverride, ...rawForwardPorts } = ports;
   const cwd = input?.cwd ?? process.cwd();
   const validatedLiveLocal = validateLiveLocalOptions(input?.options ?? {}, 'try', cwd, rawForwardPorts.stderr ?? process.stderr);
   if (validatedLiveLocal.errorCode !== undefined) return validatedLiveLocal.errorCode;
-  const opts = validatedLiveLocal.options;
-  const normalizedInput = opts === (input?.options ?? {}) ? input : { ...input, options: opts };
+  let opts = validatedLiveLocal.options;
+  let normalizedInput = opts === (input?.options ?? {}) ? input : { ...input, options: opts };
   const freshRequested = opts['--fresh'] !== undefined;
   const words = commandWords(normalizedInput);
   if (opts['--live-local'] === true && words.some(isStandaloneProgramTarget)) {
@@ -4651,22 +4646,14 @@ export async function runTry(input = {}, ports = {}) {
       stderr.write('Choose one of --cli (with optional --shell), --shell, --serve, --page, --save-last or --stop.\n');
       return 2;
     }
-    if (!opts['--new'] && !isDirectProgramTarget) {
-      const existing = findExistingTryForFresh(cwd, words, opts, forwardPorts.env ?? process.env, forwardPorts);
-      if (existing) {
-        const productArgs = [
-          '--product',
-          ...(existing.story ? [existing.story] : []),
-          ...(typeof opts['--journey'] === 'string' && opts['--journey'] ? ['--journey', opts['--journey']] : []),
-        ].join(' ');
-        const targetCmd = existing.product
-          ? `pdd ${productArgs} --fresh --new`
-          : `pdd ${existing.story || '.'} --fresh --new`;
-        stderr.write(
-          `A Try for "${existing.title}" is already open. --fresh applies only to a new Try: run ${targetCmd} (it stops the open Try first).\n`,
-        );
-        return 2;
-      }
+    if (
+      !opts['--new'] &&
+      (!isDirectProgramTarget ||
+        (!isDirectCliInvocation(words, opts, cwd) &&
+          findOpenProgramTriesForTarget(cwd, words[0], forwardPorts.env ?? process.env).matches.length > 0))
+    ) {
+      opts = { ...opts, '--new': true };
+      normalizedInput = { ...normalizedInput, options: opts };
     }
   }
   let runInput = normalizedInput;
@@ -4684,62 +4671,49 @@ export async function runTry(input = {}, ports = {}) {
         stderr.write('pdd --stop takes only a STORY or PROMPT.md target. Run pdd --stop --help.\n');
         return 2;
       }
-      const env = forwardPorts.env ?? process.env;
-      const root = repoTopRoot(cwd);
-      let realRoot = null;
-      if (root) {
-        try { realRoot = realpathSync(root); } catch {}
-      }
-      let realCwd = resolve(cwd);
-      try { realCwd = realpathSync(cwd); } catch {}
-      const stateDir = resolve(env?.PDD_STATE_DIR || join(env?.HOME || homedir(), '.pdd', 'runtime'));
-      const relTarget = realRoot ? relative(realRoot, resolve(realCwd, words[0])).split(sep).join('/') : words[0].replace(/^\.\//, '');
-      const matchingStoryTries = [];
-      if (realRoot) {
-        try {
-          const repoKey = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
-          const repoFile = join(stateDir, 'repos', `${repoKey}.json`);
-          const st = initialLstatSync(repoFile);
-          if (!st.isSymbolicLink() && st.isFile()) {
-            const tries = JSON.parse(initialReadFileSync(repoFile, 'utf8'))?.tries;
-            if (tries && typeof tries === 'object' && !Array.isArray(tries)) {
-              for (const record of Object.values(tries)) {
-                if (!record || typeof record !== 'object' || typeof record.id !== 'string' || !record.id) continue;
-                const promptKeys = Object.keys(record.prompt_hashes ?? {});
-                if (record.prompt === relTarget || record.entry === relTarget || promptKeys.includes(relTarget)) {
-                  matchingStoryTries.push({ id: record.id, label: record.story || record.id });
-                }
-              }
-            }
-          }
-        } catch {}
-      }
-      if (matchingStoryTries.length === 1) {
-        runInput = { ...input, words: [matchingStoryTries[0].id], options: { '--stop': true } };
-      } else if (matchingStoryTries.length > 1) {
-        const labels = matchingStoryTries.map(item => item.label).join(', ');
+      const { realRoot, stateDir, relTarget, matches: matchingProgramTries } = findOpenProgramTriesForTarget(
+        cwd,
+        words[0],
+        forwardPorts.env ?? process.env,
+      );
+      if (matchingProgramTries.length === 1) {
+        runInput = { ...normalizedInput, words: [matchingProgramTries[0].id], options: { '--stop': true } };
+      } else if (matchingProgramTries.length > 1) {
+        const labels = matchingProgramTries.map(item => item.label).join(', ');
         stderr.write(`Multiple open Try sessions use "${words[0]}" (${labels}). Stop one with pdd --stop <STORY|ID>.\n`);
         return 2;
       } else {
-        let programSessionId = null;
-        if (realRoot && relTarget && !relTarget.startsWith('../')) {
-          const rootsToCheck = [...new Set([realRoot, root].filter(Boolean))];
-          for (const candidateRoot of rootsToCheck) {
-            const metaPath = join(stateDir, 'programs', `${createHash('sha256').update(`${candidateRoot}\0${relTarget}`).digest('hex')}.json`);
-            try {
-              const st = initialLstatSync(metaPath);
-              if (!st.isSymbolicLink() && st.isFile()) {
-                const parsed = JSON.parse(initialReadFileSync(metaPath, 'utf8'));
-                if (typeof parsed?.id === 'string' && parsed.id) {
-                  programSessionId = parsed.id;
-                  break;
+        const matchingStoryTries = [];
+        if (realRoot) {
+          try {
+            const repoKey = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+            const repoFile = join(stateDir, 'repos', `${repoKey}.json`);
+            const st = initialLstatSync(repoFile);
+            if (!st.isSymbolicLink() && st.isFile()) {
+              const tries = JSON.parse(initialReadFileSync(repoFile, 'utf8'))?.tries;
+              if (tries && typeof tries === 'object' && !Array.isArray(tries)) {
+                for (const record of Object.values(tries)) {
+                  if (!record || typeof record !== 'object' || typeof record.id !== 'string' || !record.id) continue;
+                  const promptKeys = Object.keys(record.prompt_hashes ?? {});
+                  if (
+                    record.prompt === relTarget ||
+                    record.entry === relTarget ||
+                    record.simulation_scope?.appMap === relTarget ||
+                    promptKeys.includes(relTarget)
+                  ) {
+                    matchingStoryTries.push({ id: record.id, label: record.story || record.id });
+                  }
                 }
               }
-            } catch {}
-          }
+            }
+          } catch {}
         }
-        if (programSessionId) {
-          runInput = { ...input, words: [relTarget], options: { '--stop': true } };
+        if (matchingStoryTries.length === 1) {
+          runInput = { ...normalizedInput, words: [matchingStoryTries[0].id], options: { '--stop': true } };
+        } else if (matchingStoryTries.length > 1) {
+          const labels = matchingStoryTries.map(item => item.label).join(', ');
+          stderr.write(`Multiple open Try sessions use "${words[0]}" (${labels}). Stop one with pdd --stop <STORY|ID>.\n`);
+          return 2;
         } else {
           stderr.write(`No open Try for "${words[0]}".\n`);
           return 2;
@@ -6099,6 +6073,7 @@ export {
   roundedNumberTokens,
   runtimeAgentPacketSlice,
   runtimeCheckPlanSlice,
+  runtimeClientVersion,
   runtimeOrigin,
   runtimePromptClausesSlice,
   runtimeScenarioJsonSlice,

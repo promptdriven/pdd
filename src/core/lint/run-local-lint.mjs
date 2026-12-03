@@ -3,15 +3,14 @@
 // Unified offline lint core (`runOfflineLintCore`) and CLI handler (`runLocalLint`)
 // shared by `pdd lint`, `pdd lint --ai`, and `pdd prove` (0 AI, 0 network, 0 repo writes).
 import { execFileSync } from 'node:child_process';
-import { readdirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
-import { gitFiles } from '../../shared/git-context.mjs';
+import { realpathSync } from 'node:fs';
+import { gitFiles, walkWorkspaceFiles } from '../../shared/git-context.mjs';
 import { formatDiagnosticLine } from './diagnostics.mjs';
 import { FIXTURE_DIR, resolveLintScope } from './lint-scope.mjs';
 import { lintRepoProject } from './project-lint.mjs';
 import { runDiffSpotlight } from './test-inventory.mjs';
 
-function resolveGitRoot(cwd) {
+function resolveGitRootInfo(cwd) {
   try {
     const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd,
@@ -19,31 +18,13 @@ function resolveGitRoot(cwd) {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 10_000,
     }).trim();
-    return out ? realpathSync(out) : realpathSync(cwd);
+    return out ? { root: realpathSync(out), isGitRepo: true } : { root: realpathSync(cwd), isGitRepo: false };
   } catch {
-    return realpathSync(cwd);
+    return { root: realpathSync(cwd), isGitRepo: false };
   }
 }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
-const WALK_SKIP_DIRS = new Set(['node_modules', 'build', 'dist', '__pycache__']);
-
-// No-Git fallback (#3826): list regular files on disk, skipping dot-folders, build/vendor folders and symlinks.
-function walkFiles(root) {
-  const out = [];
-  const walk = rel => {
-    let entries;
-    try { entries = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const path = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) { if (!entry.name.startsWith('.') && !WALK_SKIP_DIRS.has(entry.name)) walk(path); }
-      else if (entry.isFile()) out.push(path);
-    }
-  };
-  walk('');
-  return out.sort();
-}
 
 // Runtime preflight parity: run the injected Runtime client preflight (what `pdd test` refuses locally) and
 // map refusals to errors (runtime codes kept) and warnings to `runtime-warning`, one finding per cause.
@@ -114,6 +95,7 @@ export function runOfflineLintCore(
     words = [],
     diff = undefined,
     baseRef = undefined,
+    noGit = false,
     includeSvg = true,
     enforceBaseTrust = false,
     requireFullStoryCriteria = false,
@@ -124,17 +106,58 @@ export function runOfflineLintCore(
   } = {},
   ports = {},
 ) {
-  const root = resolveGitRoot(cwd);
+  const isDiffRequested = diff !== undefined && diff !== false;
+  if (noGit && isDiffRequested) {
+    const msg = 'pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.';
+    return {
+      ok: false,
+      exitCode: 2,
+      usageError: msg,
+      root: realpathSync(cwd),
+      scope: null,
+      diff: null,
+      project: null,
+      counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+      problems: [msg],
+      warnings: [],
+      findings: [],
+      notes: [],
+      summaryLine: msg,
+    };
+  }
+  const gitInfo = noGit ? { root: realpathSync(cwd), isGitRepo: false } : resolveGitRootInfo(cwd);
+  const root = gitInfo.root;
+  const walkFn = ports.walkWorkspaceFiles ?? walkWorkspaceFiles;
   let repoFiles = [];
   const walkNotes = [];
   try {
-    repoFiles = Array.isArray(ports.files) ? ports.files : (ports.gitFiles ?? gitFiles)(root);
-  } catch {
-    repoFiles = walkFiles(root);
-    walkNotes.push('Note: no Git file list; linted the files found on disk.');
+    if (Array.isArray(ports.files)) {
+      repoFiles = ports.files;
+    } else if (noGit || (!gitInfo.isGitRepo && typeof ports.gitFiles !== 'function')) {
+      repoFiles = walkFn(root);
+      walkNotes.push('Note: no Git file list; linted the files found on disk.');
+    } else {
+      repoFiles = (ports.gitFiles ?? gitFiles)(root);
+    }
+  } catch (err) {
+    const msg = `Local lint failed to list repository files: ${err?.message || String(err)}. Run inside a Git repository.`;
+    return {
+      ok: false,
+      exitCode: 2,
+      usageError: msg,
+      root,
+      scope: null,
+      diff: null,
+      project: null,
+      counts: { prompts: 0, stories: 0, tests: 0, drawings: 0, scenarios: 0 },
+      problems: [msg],
+      warnings: [],
+      findings: [],
+      notes: [],
+      summaryLine: msg,
+    };
   }
 
-  const isDiffRequested = diff !== undefined && diff !== false;
   const resolvedDiffBase = typeof diff === 'string' && diff.trim()
     ? diff.trim()
     : (typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : undefined);
@@ -360,6 +383,7 @@ export function runLocalLint(
     metrics = false,
     diff = undefined,
     baseRef = undefined,
+    noGit = false,
     includeSvg = true,
     enforceBaseTrust = false,
     config,
@@ -377,6 +401,7 @@ export function runLocalLint(
       words,
       diff,
       baseRef,
+      noGit,
       includeSvg,
       enforceBaseTrust,
       config,

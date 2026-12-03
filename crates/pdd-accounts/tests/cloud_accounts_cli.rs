@@ -1,0 +1,928 @@
+//! Comprehensive end-to-end tests for `pdd accounts` CLI subcommands,
+//! Cloud lease/pool exhaustion logic, Claude/Codex import guards, auto-switch
+//! Stow symlink/mode preservation, and secret redaction against a pure-Rust mock Cloud server.
+
+use pdd_accounts::cli::auto_switch::{AUTO_BEGIN, AUTO_END};
+use pdd_accounts::cli::import_auth::extract_claude_token;
+use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cloud::state::{
+    managed_codex_auth_path, managed_codex_config_path, read_cloud_accounts_state,
+};
+use pdd_accounts::core::types::base64url_encode;
+use pdd_accounts::leases::{exhaust_cloud_pool_login, ExhaustCloudPoolOptions};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::Duration;
+use tempfile::tempdir;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    body: Option<Value>,
+}
+
+struct MockCloudState {
+    accounts: Vec<Value>,
+    pending_invites: Vec<Value>,
+    requests: Vec<RecordedRequest>,
+    next_id: usize,
+    fail_lease_status: Option<u16>,
+    fail_lease_body: Option<Value>,
+    all_cooling_wake_at: Option<String>,
+    audit_log: Vec<Value>,
+}
+
+impl MockCloudState {
+    fn new() -> Self {
+        Self {
+            accounts: Vec::new(),
+            pending_invites: Vec::new(),
+            requests: Vec::new(),
+            next_id: 1,
+            fail_lease_status: None,
+            fail_lease_body: None,
+            all_cooling_wake_at: None,
+            audit_log: Vec::new(),
+        }
+    }
+}
+
+struct MockCloudServer {
+    origin: String,
+    state: Arc<Mutex<MockCloudState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockCloudServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let state = Arc::new(Mutex::new(MockCloudState::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_clone = Arc::clone(&state);
+        let stop_clone = Arc::clone(&stop);
+        let origin_clone = origin.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        handle_http_conn(&mut stream, &st_clone, &origin_clone);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            origin,
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockCloudServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_http_conn(
+    stream: &mut std::net::TcpStream,
+    state_lock: &Arc<Mutex<MockCloudState>>,
+    origin: &str,
+) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_string();
+    let path = parts[1].to_string();
+    let mut content_len = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let body_val = if content_len > 0 {
+        let mut buf = vec![0u8; content_len];
+        let _ = reader.read_exact(&mut buf);
+        serde_json::from_slice::<Value>(&buf).ok()
+    } else {
+        None
+    };
+
+    let (status, resp_body) = {
+        let mut st = state_lock.lock().unwrap();
+        st.requests.push(RecordedRequest {
+            method: method.clone(),
+            path: path.clone(),
+            body: body_val.clone(),
+        });
+        route_mock_cloud(&mut st, &method, &path, body_val.as_ref(), origin)
+    };
+
+    let body_str = serde_json::to_string(&resp_body).unwrap();
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn route_mock_cloud(
+    st: &mut MockCloudState,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    origin: &str,
+) -> (u16, Value) {
+    let base_path = path.split('?').next().unwrap_or(path);
+    match (method, base_path) {
+        ("GET", "/v1/accounts") => (
+            200,
+            json!({
+                "accounts": st.accounts,
+                "pending_invites": st.pending_invites,
+            }),
+        ),
+        ("POST", "/v1/accounts") => {
+            let b = body.cloned().unwrap_or_else(|| json!({}));
+            let label = b.get("label").and_then(Value::as_str).unwrap_or("acc");
+            let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
+            let plan = b.get("plan").and_then(Value::as_str).unwrap_or("pro");
+            if st.accounts.iter().any(|a| {
+                a.get("provider").and_then(Value::as_str) == Some(provider)
+                    && a.get("label")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| l.eq_ignore_ascii_case(label))
+            }) {
+                return (
+                    409,
+                    json!({ "detail": { "code": "duplicate_label", "message": format!("Label \"{label}\" already exists.") } }),
+                );
+            }
+            let id = format!("acc_{}", st.next_id);
+            st.next_id += 1;
+            let acc = json!({
+                "account_id": id,
+                "label": label,
+                "provider": provider,
+                "plan": plan,
+                "state": "ready",
+                "is_owner": true,
+                "owner_login": "alice",
+                "five_hour_used_percent": 12,
+                "weekly_used_percent": 20,
+                "five_hour_reset_at": "2030-01-01T05:00:00.000Z",
+                "weekly_reset_at": "2030-01-07T00:00:00.000Z",
+                "last_refresh_at": "2026-11-25T10:00:00.000Z",
+            });
+            st.accounts.push(acc.clone());
+            (201, json!({ "account": acc }))
+        }
+        ("POST", "/v1/accounts/lease") => {
+            if let Some(code) = st.fail_lease_status {
+                let err_body = st
+                    .fail_lease_body
+                    .clone()
+                    .unwrap_or_else(|| json!({ "detail": "forced failure" }));
+                return (code, err_body);
+            }
+            if let Some(ref wake) = st.all_cooling_wake_at {
+                return (200, json!({ "state": "all_cooling", "wake_at": wake }));
+            }
+            let b = body.cloned().unwrap_or_else(|| json!({}));
+            let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
+            let preferred = b.get("preferred_label").and_then(Value::as_str);
+            let current_id = b.get("current_account_id").and_then(Value::as_str);
+            let skip: Vec<&str> = b
+                .get("skip_account_ids")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+
+            let picked = if let Some(pref) = preferred {
+                st.accounts.iter().find(|a| {
+                    a.get("provider").and_then(Value::as_str) == Some(provider)
+                        && a.get("label").and_then(Value::as_str) == Some(pref)
+                })
+            } else if let Some(cid) = current_id {
+                st.accounts
+                    .iter()
+                    .find(|a| {
+                        a.get("account_id").and_then(Value::as_str) == Some(cid)
+                            && !skip.contains(&cid)
+                            && a.get("state").and_then(Value::as_str) != Some("paused")
+                    })
+                    .or_else(|| {
+                        st.accounts.iter().find(|a| {
+                            a.get("provider").and_then(Value::as_str) == Some(provider)
+                                && a.get("state").and_then(Value::as_str) != Some("paused")
+                                && a.get("account_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| !skip.contains(&id))
+                        })
+                    })
+            } else {
+                st.accounts.iter().find(|a| {
+                    a.get("provider").and_then(Value::as_str) == Some(provider)
+                        && a.get("state").and_then(Value::as_str) != Some("paused")
+                        && a.get("account_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !skip.contains(&id))
+                })
+            };
+
+            let Some(acc) = picked.cloned() else {
+                return (
+                    200,
+                    json!({ "state": "all_cooling", "wake_at": "2030-01-01T12:00:00.000Z" }),
+                );
+            };
+            let lease_id = format!("lse_{}", st.next_id);
+            st.next_id += 1;
+            let lease = if provider == "claude" {
+                json!({
+                    "lease_id": lease_id,
+                    "delivery_mode": "gateway_grant",
+                    "claude_oauth_token": format!("pddg_{lease_id}_cltok"),
+                    "anthropic_base_url": format!("{origin}/v1/accounts/claude-gateway"),
+                    "expires_at": "2030-01-01T23:59:59.000Z",
+                    "auto_rotate": b.get("auto_rotate").and_then(Value::as_bool).unwrap_or(true),
+                })
+            } else {
+                json!({
+                    "lease_id": lease_id,
+                    "delivery_mode": "gateway_grant",
+                    "codex_gateway_token": format!("pddg_{lease_id}_cxtok"),
+                    "codex_gateway_url": format!("{origin}/v1/accounts/codex-gateway/{lease_id}"),
+                    "codex_backend_api_url": format!("{origin}/v1/accounts/codex-gateway/backend-api"),
+                    "expires_at": "2030-01-01T23:59:59.000Z",
+                    "auto_rotate": b.get("auto_rotate").and_then(Value::as_bool).unwrap_or(true),
+                })
+            };
+            (
+                200,
+                json!({
+                    "state": "leased",
+                    "account": acc,
+                    "lease": lease,
+                    "pool_size": st.accounts.len(),
+                }),
+            )
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/invites/") && p.ends_with("/accept") => {
+            let inv_id = p
+                .trim_start_matches("/v1/accounts/invites/")
+                .trim_end_matches("/accept");
+            let found = st
+                .pending_invites
+                .iter()
+                .position(|i| i.get("invite_id").and_then(Value::as_str) == Some(inv_id))
+                .map(|idx| st.pending_invites.remove(idx));
+            let label = found
+                .as_ref()
+                .and_then(|i| i.get("label").and_then(Value::as_str))
+                .unwrap_or("shared-codex")
+                .to_string();
+            let acc_id = found
+                .as_ref()
+                .and_then(|i| i.get("account_id").and_then(Value::as_str))
+                .unwrap_or("acc_shared_1")
+                .to_string();
+            let acc = json!({
+                "account_id": acc_id,
+                "label": label,
+                "provider": "codex",
+                "state": "ready",
+                "is_owner": false,
+                "owner_login": "bob",
+                "five_hour_used_percent": 5,
+                "weekly_used_percent": 10,
+            });
+            st.accounts.push(acc.clone());
+            (200, json!({ "account": acc }))
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/pause") => {
+            let id = p
+                .trim_start_matches("/v1/accounts/")
+                .trim_end_matches("/pause");
+            for a in &mut st.accounts {
+                if a.get("account_id").and_then(Value::as_str) == Some(id) {
+                    if let Some(o) = a.as_object_mut() {
+                        o.insert("state".to_string(), Value::String("paused".to_string()));
+                    }
+                }
+            }
+            (200, json!({ "ok": true }))
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/unpause") => {
+            let id = p
+                .trim_start_matches("/v1/accounts/")
+                .trim_end_matches("/unpause");
+            for a in &mut st.accounts {
+                if a.get("account_id").and_then(Value::as_str) == Some(id) {
+                    if let Some(o) = a.as_object_mut() {
+                        o.insert("state".to_string(), Value::String("ready".to_string()));
+                    }
+                }
+            }
+            (200, json!({ "ok": true }))
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/share") => {
+            let inv_id = format!("inv_{}", st.next_id);
+            st.next_id += 1;
+            let b = body.cloned().unwrap_or_else(|| json!({}));
+            if b.get("org").is_some() {
+                (200, json!({ "ok": true, "already_shared": false }))
+            } else {
+                (200, json!({ "invite": { "invite_id": inv_id } }))
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/unshare") => {
+            (200, json!({ "ok": true }))
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/leave") => {
+            let id = p
+                .trim_start_matches("/v1/accounts/")
+                .trim_end_matches("/leave");
+            st.accounts
+                .retain(|a| a.get("account_id").and_then(Value::as_str) != Some(id));
+            (200, json!({ "ok": true }))
+        }
+        ("POST", p) if p.starts_with("/v1/accounts/") && p.ends_with("/usage-report") => {
+            (200, json!({ "ok": true }))
+        }
+        ("DELETE", p) if p.starts_with("/v1/accounts/") => {
+            let id = p.trim_start_matches("/v1/accounts/");
+            st.accounts
+                .retain(|a| a.get("account_id").and_then(Value::as_str) != Some(id));
+            (200, json!({ "deleted": true }))
+        }
+        ("GET", p) if p.starts_with("/v1/accounts/") && p.ends_with("/log") => {
+            (200, json!({ "entries": st.audit_log }))
+        }
+        _ => (
+            404,
+            json!({ "detail": format!("unhandled {method} {path}") }),
+        ),
+    }
+}
+
+fn fake_codex_jwt(email: &str, plan: &str) -> String {
+    let hdr = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let pay = base64url_encode(
+        json!({
+            "email": email,
+            "https://api.openai.com/auth": { "chatgpt_plan_type": plan },
+            "exp": 4_102_444_800i64
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    format!("{hdr}.{pay}.sig")
+}
+
+fn write_fake_codex_auth(path: &Path, email: &str, account_id: &str, refresh: &str) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(
+        path,
+        serde_json::to_string_pretty(&json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "access_token": fake_codex_jwt(email, "pro"),
+                "refresh_token": refresh,
+                "id_token": fake_codex_jwt(email, "pro"),
+                "account_id": account_id,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_cmd(
+    command_id: &str,
+    operands: &[&str],
+    options: Vec<(&str, AccountsOptionValue)>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin_text: Option<&str>,
+) -> (i32, String) {
+    let ops: Vec<String> = operands.iter().map(|s| (*s).to_string()).collect();
+    let mut opt_map = BTreeMap::new();
+    for (k, v) in options {
+        opt_map.insert(k.to_string(), v);
+    }
+    let res = run_accounts_cli(&AccountsCliInput {
+        command_id,
+        operands: &ops,
+        options: &opt_map,
+        cwd,
+        env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text,
+    });
+    (res.exit_code(), res.message().to_string())
+}
+
+#[test]
+fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pause_remove_log() {
+    let server = MockCloudServer::start();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_ACCOUNTS_URL".to_string(), server.origin.clone());
+    env.insert(
+        "PDD_TOKEN".to_string(),
+        "ghp_secret_cloud_token_9999".to_string(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+    );
+
+    // 1. Import Codex account from ~/.codex/auth.json -> enrolls, materializes isolated home, scrubs source refresh_token!
+    let user_auth = home.join(".codex/auth.json");
+    write_fake_codex_auth(
+        &user_auth,
+        "alice@example.com",
+        "acct_alice",
+        "rt_single_use_secret_123",
+    );
+    let (code, msg) = run_cmd("accounts.import", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(code, 0, "import failed: {msg}");
+    assert!(msg.contains("Enrolled Codex account \"alice\""));
+    assert!(msg.contains("scrubbed single-use refresh_token"));
+    assert!(managed_codex_auth_path(&env).is_file());
+    assert!(managed_codex_config_path(&env).is_file());
+
+    // Confirm refresh_token was scrubbed from ~/.codex/auth.json
+    let scrubbed_src: Value =
+        serde_json::from_str(&fs::read_to_string(&user_auth).unwrap()).unwrap();
+    assert_eq!(
+        scrubbed_src
+            .pointer("/tokens/refresh_token")
+            .and_then(Value::as_str),
+        Some("")
+    );
+
+    // Re-importing the already-stripped file fails with helpful message
+    let (code_strip, msg_strip) = run_cmd("accounts.import", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(code_strip, 1);
+    assert!(msg_strip.contains("stripped refresh token"));
+
+    // Symlink guard refuses --from symlink
+    let real_src = tmp.path().join("real-auth.json");
+    write_fake_codex_auth(
+        &real_src,
+        "bob@example.com",
+        "acct_bob",
+        "rt_bob_secret_456",
+    );
+    let link_src = tmp.path().join("link-auth.json");
+    symlink(&real_src, &link_src).unwrap();
+    let (code_sym, msg_sym) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![(
+            "--from",
+            AccountsOptionValue::Text(link_src.to_string_lossy().into_owned()),
+        )],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_sym, 1);
+    assert!(msg_sym.to_ascii_lowercase().contains("symlink"));
+
+    // Import second Codex account with explicit --from and --label
+    let (code2, msg2) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".to_string())),
+            (
+                "--from",
+                AccountsOptionValue::Text(real_src.to_string_lossy().into_owned()),
+            ),
+            ("--label", AccountsOptionValue::Text("bob-pro".to_string())),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code2, 0, "import #2 failed: {msg2}");
+    assert!(msg2.contains("\"bob-pro\""));
+
+    // 2. Claude import: ANSI line-wrapped token extraction + expired .credentials.json rejection + valid stdin add
+    let wrapped = "\x1b[32msk-ant-oat01-ABCDEFGH1234567890abcdefgh1234567890abcdefgh\r\n1234567890_wrapped_tail\x1b[0m\n";
+    let extracted = extract_claude_token(wrapped).expect("extract wrapped token");
+    assert_eq!(
+        extracted,
+        "sk-ant-oat01-ABCDEFGH1234567890abcdefgh1234567890abcdefgh1234567890_wrapped_tail"
+    );
+
+    let claude_dir = tmp.path().join("claude-exp");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(".credentials.json"),
+        json!({ "claudeAiOauth": { "accessToken": "sk-ant-oat01-expiredtok12345", "expiresAt": 1000 } }).to_string(),
+    )
+    .unwrap();
+    let (code_exp, msg_exp) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            (
+                "--provider",
+                AccountsOptionValue::Text("claude".to_string()),
+            ),
+            (
+                "--from",
+                AccountsOptionValue::Text(claude_dir.to_string_lossy().into_owned()),
+            ),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_exp, 1);
+    assert!(msg_exp.contains("expired"));
+
+    // Claude `add` via piped stdin token succeeds
+    let (code_cl, msg_cl) = run_cmd(
+        "accounts.add",
+        &[],
+        vec![
+            (
+                "--provider",
+                AccountsOptionValue::Text("claude".to_string()),
+            ),
+            ("--label", AccountsOptionValue::Text("cl-work".to_string())),
+        ],
+        tmp.path(),
+        &env,
+        Some("Your token: sk-ant-oat01-VALID_PIPED_CLAUDE_TOKEN_98765\n"),
+    );
+    assert_eq!(code_cl, 0, "claude piped add failed: {msg_cl}");
+    assert!(msg_cl.contains("Enrolled Claude account \"cl-work\""));
+
+    // 3. List & status (table + --json)
+    let (code_list, msg_list) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(code_list, 0);
+    assert!(msg_list.contains("LABEL"));
+    assert!(msg_list.contains("alice"));
+    assert!(msg_list.contains("bob-pro"));
+    assert!(msg_list.contains("cl-work"));
+    assert!(msg_list.contains("88% left"));
+
+    let (code_lj, msg_lj) = run_cmd(
+        "accounts.list",
+        &[],
+        vec![("--json", AccountsOptionValue::Flag(true))],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_lj, 0);
+    let lj: Value = serde_json::from_str(&msg_lj).unwrap();
+    assert_eq!(lj["accounts"].as_array().unwrap().len(), 3);
+    assert_eq!(lj["accounts"][0]["five_hour_left_percent"], 88);
+
+    let (code_st, msg_st) = run_cmd(
+        "accounts.status",
+        &[],
+        vec![("--json", AccountsOptionValue::Flag(true))],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_st, 0);
+    let st_json: Value = serde_json::from_str(&msg_st).unwrap();
+    assert_eq!(st_json["enrolled"], true);
+    assert_eq!(st_json["cloud_reachable"], true);
+    assert_eq!(st_json["codex_home"]["materialized"], true);
+
+    // 4. `use` & `next`
+    let (code_use, msg_use) = run_cmd("accounts.use", &["alice"], vec![], tmp.path(), &env, None);
+    assert_eq!(code_use, 0, "use failed: {msg_use}");
+    assert!(msg_use.contains("Active codex account set to \"alice\""));
+
+    let (code_next, msg_next) = run_cmd(
+        "accounts.next",
+        &[],
+        vec![("--provider", AccountsOptionValue::Text("codex".to_string()))],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_next, 0, "next failed: {msg_next}");
+    assert!(msg_next.contains("Switched codex account to \"bob-pro\""));
+
+    // 5. `sync`: fresh cache hit makes zero new HTTP requests!
+    let before_reqs = server.state.lock().unwrap().requests.len();
+    let (code_sync, msg_sync) = run_cmd(
+        "accounts.sync",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".to_string())),
+            ("--print-codex-home", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_sync, 0);
+    assert!(!msg_sync.trim().is_empty());
+    assert_eq!(
+        server.state.lock().unwrap().requests.len(),
+        before_reqs,
+        "fresh sync must be a 0ms cache hit with 0 HTTP calls"
+    );
+
+    // 6. `share`, `accept`, `unshare`, `leave`
+    let (code_sh, msg_sh) = run_cmd(
+        "accounts.share",
+        &["alice"],
+        vec![(
+            "--with",
+            AccountsOptionValue::Text("acme/eng,@betaorg".to_string()),
+        )],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_sh, 0, "share failed: {msg_sh}");
+    assert!(msg_sh.contains("acme/eng") && msg_sh.contains("@betaorg"));
+
+    server.state.lock().unwrap().pending_invites.push(json!({
+        "invite_id": "inv_999",
+        "account_id": "acc_shared_999",
+        "label": "teammate-codex",
+        "provider": "codex",
+        "owner_login": "carol",
+    }));
+    let (code_acc, msg_acc) = run_cmd(
+        "accounts.accept",
+        &["teammate-codex"],
+        vec![],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_acc, 0, "accept failed: {msg_acc}");
+    assert!(msg_acc.contains("Accepted shared account \"teammate-codex\""));
+
+    let (code_unsh, msg_unsh) = run_cmd(
+        "accounts.unshare",
+        &["alice"],
+        vec![("--with", AccountsOptionValue::Text("acme/eng".to_string()))],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_unsh, 0, "unshare failed: {msg_unsh}");
+    assert!(msg_unsh.contains("Revoked \"alice\" access for acme/eng"));
+
+    let (code_leave, msg_leave) = run_cmd(
+        "accounts.leave",
+        &["teammate-codex"],
+        vec![],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_leave, 0, "leave failed: {msg_leave}");
+    assert!(msg_leave.contains("Left shared account \"teammate-codex\""));
+
+    // 7. `pause`, `unpause`, `log`, `remove`
+    let (code_p, msg_p) = run_cmd(
+        "accounts.pause",
+        &["bob-pro"],
+        vec![],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_p, 0, "pause failed: {msg_p}");
+    assert!(msg_p.contains("Paused account \"bob-pro\""));
+    assert!(read_cloud_accounts_state(&env)
+        .active_for("codex")
+        .is_none());
+
+    let (code_up, msg_up) = run_cmd(
+        "accounts.unpause",
+        &["bob-pro"],
+        vec![],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_up, 0, "unpause failed: {msg_up}");
+    assert!(msg_up.contains("Unpaused account \"bob-pro\""));
+
+    server.state.lock().unwrap().audit_log.push(json!({
+        "created_at": "2026-11-25T12:00:00Z",
+        "event": "leased",
+        "actor_login": "alice",
+        "detail": "machine-1",
+    }));
+    let (code_log, msg_log) = run_cmd("accounts.log", &["alice"], vec![], tmp.path(), &env, None);
+    assert_eq!(code_log, 0);
+    assert!(msg_log.contains("leased") && msg_log.contains("alice"));
+
+    let (code_rm, msg_rm) = run_cmd(
+        "accounts.remove",
+        &["bob-pro"],
+        vec![],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_rm, 0, "remove failed: {msg_rm}");
+    assert!(msg_rm.contains("Removed account \"bob-pro\""));
+
+    // Confirm recorded HTTP requests include POST /v1/accounts with label and DELETE
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.requests.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1/accounts"
+                && r.body
+                    .as_ref()
+                    .and_then(|b| b.get("label"))
+                    .and_then(Value::as_str)
+                    == Some("alice")
+        }));
+        assert!(st
+            .requests
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.starts_with("/v1/accounts/")));
+    }
+
+    // 8. Verify borrower 401 does NOT mark account locally as reauth_required, while owner 401 DOES
+    let _ = exhaust_cloud_pool_login(&ExhaustCloudPoolOptions {
+        cwd: tmp.path(),
+        env: &env,
+        fallback_agent: None,
+        login_id: Some("acc_borrow_1"),
+        account_windows: Some(&json!({ "is_owner": false })),
+        reason: "HTTP 401 Unauthorized",
+        allowed_kinds: Some(&["codex"]),
+        skip_account_ids: &[],
+        holder_id: "test",
+        allow_credits: false,
+        now_ms: Some(1_750_000_000_000),
+    });
+    assert!(!read_cloud_accounts_state(&env)
+        .reauth()
+        .contains_key("acc_borrow_1"));
+
+    let _ = exhaust_cloud_pool_login(&ExhaustCloudPoolOptions {
+        cwd: tmp.path(),
+        env: &env,
+        fallback_agent: None,
+        login_id: Some("acc_owner_1"),
+        account_windows: Some(&json!({ "is_owner": true })),
+        reason: "HTTP 401 Unauthorized",
+        allowed_kinds: Some(&["codex"]),
+        skip_account_ids: &[],
+        holder_id: "test",
+        allow_credits: false,
+        now_ms: Some(1_750_000_000_000),
+    });
+    assert!(read_cloud_accounts_state(&env)
+        .reauth()
+        .contains_key("acc_owner_1"));
+}
+
+#[test]
+fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks() {
+    let server = MockCloudServer::start();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let dotfiles = tmp.path().join("dotfiles");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&dotfiles).unwrap();
+
+    // Create Stow-style symlink ~/.zshrc -> dotfiles/zshrc with custom mode 0600
+    let target_zshrc = dotfiles.join("zshrc");
+    fs::write(&target_zshrc, "export USER_ZSH=1\n").unwrap();
+    fs::set_permissions(&target_zshrc, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target_zshrc, home.join(".zshrc")).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_ACCOUNTS_URL".to_string(), server.origin.clone());
+    env.insert("PDD_TOKEN".to_string(), "ghp_tok".to_string());
+
+    let (c0, m0) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
+    assert_eq!(c0, 0);
+    assert!(m0.contains("off (default)"));
+
+    let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
+    assert_eq!(c1, 0, "{m1}");
+    assert!(fs::symlink_metadata(home.join(".zshrc"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let mode = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "custom permissions must be preserved");
+    let zsh_txt = fs::read_to_string(&target_zshrc).unwrap();
+    assert!(zsh_txt.contains("export USER_ZSH=1"));
+    assert!(zsh_txt.contains(AUTO_BEGIN) && zsh_txt.contains(AUTO_END));
+    assert!(home.join(".bashrc").is_file());
+    assert!(home.join(".config/fish/config.fish").is_file());
+
+    // Simulate an outdated auto-switch block -> `accounts.list` self-heals it automatically!
+    fs::write(
+        home.join(".bashrc"),
+        format!("export KEEP=1\n{AUTO_BEGIN}\n# stale old block\n{AUTO_END}\n"),
+    )
+    .unwrap();
+    let (cl, _) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(cl, 0);
+    let healed = fs::read_to_string(home.join(".bashrc")).unwrap();
+    assert!(healed.contains("export KEEP=1"));
+    assert!(healed.contains("PDD_CODEX_AUTO_FAIL_OPEN=1"));
+    assert!(!healed.contains("# stale old block"));
+
+    let (c2, m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
+    assert_eq!(c2, 0, "{m2}");
+    let after_off = fs::read_to_string(&target_zshrc).unwrap();
+    assert!(after_off.contains("export USER_ZSH=1"));
+    assert!(!after_off.contains(AUTO_BEGIN));
+    assert!(fs::symlink_metadata(home.join(".zshrc"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

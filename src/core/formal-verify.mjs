@@ -384,14 +384,37 @@ function resolvePythonModuleCandidates(modPath, fromFile, leadingDots, repoSet) 
   return [...new Set(matches)];
 }
 
+function joinPythonLogicalLines(codeOnly) {
+  const rawLines = String(codeOnly ?? '').split(/\r?\n/);
+  const logical = [];
+  let acc = '';
+  let parenDepth = 0;
+  for (const raw of rawLines) {
+    const line = raw.trimEnd();
+    const contBackslash = line.endsWith('\\');
+    const piece = contBackslash ? line.slice(0, -1).trimEnd() : line;
+    acc = acc ? `${acc} ${piece.trim()}` : piece.trim();
+    for (let i = 0; i < piece.length; i += 1) {
+      const ch = piece[i];
+      if (ch === '(' || ch === '[' || ch === '{') parenDepth += 1;
+      else if ((ch === ')' || ch === ']' || ch === '}') && parenDepth > 0) parenDepth -= 1;
+    }
+    if (!contBackslash && parenDepth === 0) {
+      if (acc.trim()) logical.push(acc.trim());
+      acc = '';
+    }
+  }
+  if (acc.trim()) logical.push(acc.trim());
+  return logical;
+}
+
 function resolvePythonProductionImports(realRoot, filePath, lexed, repoSet) {
   const prod = new Set();
   const visited = new Set([filePath]);
   const walk = (curFile, curLexed, depth) => {
     const candidates = new Set();
-    const lines = curLexed.codeOnly.split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
+    const lines = joinPythonLogicalLines(curLexed.codeOnly);
+    for (const line of lines) {
       if (!line) continue;
       const fromM = /^from\s+(\.*)([A-Za-z_][A-Za-z0-9_.]*)?\s+import\s+(.+)$/.exec(line);
       if (fromM) {
@@ -437,6 +460,63 @@ function resolvePythonProductionImports(realRoot, filePath, lexed, repoSet) {
   };
   walk(filePath, lexed, 1);
   return [...prod].sort();
+}
+
+const SUBPROCESS_EXEC_RE = /\b(?:subprocess\.(?:run|Popen|check_output|check_call|call)|os\.system|execFileSync|execFile|spawnSync|spawn|execSync|exec\.Command(?:Context)?)\b|\bCommand::new\b/;
+
+function resolveSubprocessProductionTargets(filePath, lexed, repoSet) {
+  if (!SUBPROCESS_EXEC_RE.test(lexed.codeOnly)) return [];
+  const prod = new Set();
+  const baseDir = posix.dirname(filePath);
+  const tryCandidate = raw => {
+    if (typeof raw !== 'string') return;
+    const cleaned = raw.trim().replace(/\\/g, '/');
+    if (!cleaned || cleaned.includes('\0') || cleaned.includes('://')) return;
+    const stripped = posix.normalize(cleaned).replace(/^(?:\.\/)+/, '');
+    if (canonicalRepoPath(stripped) && repoSet.has(stripped) && isProductionCodeFile(stripped)) {
+      prod.add(stripped);
+    }
+    if (baseDir && baseDir !== '.') {
+      const relJoined = posix.normalize(posix.join(baseDir, cleaned)).replace(/^(?:\.\/)+/, '');
+      if (canonicalRepoPath(relJoined) && repoSet.has(relJoined) && isProductionCodeFile(relJoined)) {
+        prod.add(relJoined);
+      }
+    }
+  };
+  const vals = (lexed.strings ?? []).map(s => (typeof s === 'string' ? s : s?.value ?? ''));
+  for (let i = 0; i < vals.length; i += 1) {
+    tryCandidate(vals[i]);
+    // Also detect Path(ROOT) / "src" / "policy.mjs" or os.path.join(ROOT, "src", "policy.mjs")
+    let joined = vals[i].trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!joined || /\s/.test(joined)) continue;
+    for (let k = 1; k <= 3 && i + k < vals.length; k += 1) {
+      const seg = vals[i + k].trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!seg || /\s/.test(seg)) break;
+      joined = `${joined}/${seg}`;
+      tryCandidate(joined);
+    }
+  }
+  return [...prod].sort();
+}
+
+function readDeclaredFormalTargetsFromDisk(realRoot) {
+  const raw = readSafeUtf8(realRoot, 'pdd.json');
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    const out = [];
+    for (const list of [parsed?.verify?.formal_targets, parsed?.formal?.target_files]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item !== 'string') continue;
+        const clean = item.trim().replace(/^\.\//, '');
+        if (canonicalRepoPath(clean) && !out.includes(clean)) out.push(clean);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function extractGoDeclaredSymbols(codeOnly) {
@@ -549,7 +629,7 @@ function resolveRustProductionImports(realRoot, lexed, repoSet) {
  * Comments, docstrings, and string literals are isolated before analysis so spoofed imports
  * and string markers can never satisfy code binding; zero production imports classify as `proved_spec_model`.
  */
-export function inspectFormalFileBinding({ root, filePath, targetModules = [], allRepoFiles = null } = {}) {
+export function inspectFormalFileBinding({ root, filePath, targetModules = [], allRepoFiles = null, declaredTargets = undefined } = {}) {
   const empty = reason => ({
     file: String(filePath ?? ''),
     language: detectLanguage(String(filePath ?? '')),
@@ -590,6 +670,16 @@ export function inspectFormalFileBinding({ root, filePath, targetModules = [], a
     importedProductionModules = resolveGoProductionImports(realRoot, filePath, lexed, repoFiles);
   } else if (language === 'rust') {
     importedProductionModules = resolveRustProductionImports(realRoot, lexed, repoSet);
+  }
+  const subprocTargets = resolveSubprocessProductionTargets(filePath, lexed, repoSet);
+  const configuredTargets = Array.isArray(declaredTargets)
+    ? declaredTargets
+    : (declaredTargets === undefined ? readDeclaredFormalTargetsFromDisk(realRoot) : []);
+  const validDeclaredTargets = configuredTargets
+    .map(t => (typeof t === 'string' ? t.trim().replace(/^\.\//, '') : ''))
+    .filter(t => canonicalRepoPath(t) && repoSet.has(t) && isProductionCodeFile(t));
+  if (subprocTargets.length > 0 || validDeclaredTargets.length > 0) {
+    importedProductionModules = [...new Set([...importedProductionModules, ...subprocTargets, ...validDeclaredTargets])].sort();
   }
 
   const normalizedTargets = [...new Set((Array.isArray(targetModules) ? targetModules : []).filter(isProductionCodeFile))].sort();
@@ -1156,7 +1246,13 @@ export function runFormalVerification(
   for (const filePath of filesToRun) {
     const run = runIsolatedFormalFile({ root: realRoot, filePath, formalCommand, timeoutMs, env }, ports);
     const binding = filePath
-      ? inspectFormalFileBinding({ root: realRoot, filePath, targetModules: effectiveTargets, allRepoFiles: scope.allRepoFiles })
+      ? inspectFormalFileBinding({
+        root: realRoot,
+        filePath,
+        targetModules: effectiveTargets,
+        allRepoFiles: scope.allRepoFiles,
+        declaredTargets: Array.isArray(baseVerify?.formalTargets) ? baseVerify.formalTargets : [],
+      })
       : {
           file: '<formal_command>',
           language: 'other',

@@ -1,0 +1,857 @@
+//! Dedicated PDD Claude launcher (`pdd-claude`) matching `src/pdd-claude.mjs`.
+//!
+//! Keeps `~/.claude/settings.json` and `CLAUDE_CONFIG_DIR` untouched, passes PDD Cloud gateway
+//! auth via a per-session `0600` `--settings` file, shares one PID-refcounted cloud lease
+//! across concurrent windows, and unlinks + revokes cleanly on exit.
+
+use super::claude_args::{
+    extract_and_parse_user_claude_settings, inject_claude_settings_arg, inspect_claude_invocation,
+    parse_pdd_claude_args,
+};
+use super::session::{
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
+    sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+};
+use crate::cloud::classify::is_reauth_required_account;
+use crate::cloud::client::release_cloud_lease;
+use crate::cloud::state::is_cloud_accounts_active;
+use crate::config::claude_gateway::{
+    build_claude_gateway_settings_overlay, restore_local_claude_gateway_config,
+};
+use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
+use crate::core::types::{
+    iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
+};
+use crate::leases::{lease_cloud_account, LeaseRequest};
+use pdd_infra::fs_safe::{
+    create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
+    resolve_pdd_state_base, unlink_quiet, write_atomic_private,
+};
+use pdd_infra::redact::{redact_secrets, remember_secret};
+use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+const STRIPPED_CLAUDE_ENV_VARS: &[&str] = &[
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+pub const PDD_CLAUDE_HELP_TEXT: &str = "\
+pdd-claude — Launch Claude Code through your PDD Cloud shared account pool.
+
+Usage:
+  pdd-claude [CLAUDE_ARGS...]
+  pdd-claude --account <label> [CLAUDE_ARGS...]
+  pdd-claude logout
+  pdd-claude --pdd-help
+
+Behavior:
+  - Never modifies your personal ~/.claude/settings.json, ~/.claude.json, or stock `claude` login.
+  - Keeps all your chats, plugins, skills, hooks, CLAUDE.md, MCP servers, and Claude in Chrome.
+  - Injects a private 0600 temporary --settings file per session and deletes it immediately on exit.
+  - Shares one PDD Cloud lease across concurrent windows and revokes it when the last window exits.
+  - Automatically rotates accounts server-side when quota or auth fails (unless --account is set).
+";
+
+pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = strip_pdd_env(base_env);
+    for key in STRIPPED_CLAUDE_ENV_VARS {
+        out.remove(*key);
+    }
+    out
+}
+
+pub fn resolve_claude_runtime_root(env: &BTreeMap<String, String>) -> PathBuf {
+    if let Some(ov) = env
+        .get("PDD_CLAUDE_RUNTIME_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return resolve_absolute(Path::new(ov));
+    }
+    resolve_pdd_state_base(env).join("claude-runtime")
+}
+
+pub fn shared_claude_runtime_dir(env: &BTreeMap<String, String>, uid: Option<u32>) -> PathBuf {
+    let eff_uid = uid.unwrap_or_else(current_uid);
+    resolve_claude_runtime_root(env).join(format!("pdd-claude-{eff_uid}"))
+}
+
+pub fn with_claude_runtime_lock<T, F>(runtime_dir: &Path, f: F) -> Result<T, CloudAccountsError>
+where
+    F: FnOnce() -> Result<T, CloudAccountsError>,
+{
+    assert_safe_runtime_dir(runtime_dir, true, None, "pdd-claude runtime")?;
+    let opts =
+        DirectoryLockOptions::standard(".lock", "runtime_lock_timeout", "pdd-claude runtime");
+    with_directory_lock(runtime_dir, &opts, f)
+}
+
+fn sweep_stale_session_files(sessions_dir: &Path, live_pids: &[u32]) {
+    static NAME_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NAME_RE.get_or_init(|| Regex::new(r"^settings-(\d+)-[a-f0-9]+\.json$").expect("re"));
+    let live_set: BTreeSet<u32> = live_pids.iter().copied().collect();
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let keep = re
+            .captures(&name)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .is_some_and(|pid| live_set.contains(&pid));
+        if !keep {
+            unlink_quiet(&sessions_dir.join(&name));
+        }
+    }
+}
+
+fn is_reusable_claude_lease(meta: &Map<String, Value>, now_ms: i64) -> bool {
+    if meta.get("auto_rotate").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if !meta
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let token = meta
+        .get("claude_oauth_token")
+        .or_else(|| meta.get("gateway_bearer_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    let Some(exp_ms) = meta
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_to_epoch_ms)
+    else {
+        return false;
+    };
+    exp_ms - now_ms > MIN_REUSABLE_LEASE_REMAINING_MS
+}
+
+fn write_session_settings_file(
+    sessions_dir: &Path,
+    pid: u32,
+    lease: &Value,
+    env: &BTreeMap<String, String>,
+    user_settings: Option<&Map<String, Value>>,
+) -> Result<PathBuf, CloudAccountsError> {
+    assert_safe_runtime_dir(sessions_dir, false, None, "pdd-claude sessions")?;
+    let built = build_claude_gateway_settings_overlay(lease, env, user_settings)?;
+    let unique = &Uuid::new_v4().simple().to_string()[..12];
+    let settings_path = sessions_dir.join(format!("settings-{pid}-{unique}.json"));
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(built.settings()).unwrap_or_else(|_| "{}".to_string())
+    );
+    write_atomic_private(&settings_path, text.as_bytes(), 0o700, 0o600)
+        .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+    Ok(settings_path)
+}
+
+fn normalize_claude_lease_record(reply: &Value, now_ms: i64) -> Result<Value, CloudAccountsError> {
+    let lease = reply.get("lease").unwrap_or(&Value::Null);
+    let token = lease
+        .get("claude_oauth_token")
+        .or_else(|| lease.get("gateway_bearer_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() {
+        return Err(CloudAccountsError::new(
+            "PDD Cloud Claude lease did not include a gateway grant token.",
+            "invalid_lease",
+        ));
+    }
+    remember_secret(&token);
+    let now_iso = iso_from_epoch_ms(now_ms);
+    Ok(json!({
+        "lease_id": lease.get("lease_id").and_then(Value::as_str),
+        "account_id": reply.pointer("/account/account_id").and_then(Value::as_str),
+        "label": reply.pointer("/account/label").and_then(Value::as_str),
+        "delivery_mode": lease.get("delivery_mode").and_then(Value::as_str).unwrap_or("gateway_grant"),
+        "anthropic_base_url": lease.get("anthropic_base_url").and_then(Value::as_str),
+        "claude_oauth_token": token,
+        "gateway_bearer_token": token,
+        "expires_at": lease.get("expires_at").and_then(Value::as_str),
+        "auto_rotate": lease.get("auto_rotate").and_then(Value::as_bool) != Some(false),
+        "created_at": now_iso,
+        "last_heartbeat_at": now_iso,
+    }))
+}
+
+fn assert_claude_account_not_reauth(
+    account: Option<&Value>,
+    fallback_label: Option<&str>,
+) -> Result<(), CloudAccountsError> {
+    let Some(acc) = account else {
+        return Ok(());
+    };
+    if !is_reauth_required_account(acc) {
+        return Ok(());
+    }
+    let label = acc
+        .get("label")
+        .and_then(Value::as_str)
+        .or(fallback_label)
+        .unwrap_or("your Claude account");
+    Err(CloudAccountsError::new(
+        format!(
+            "PDD Cloud Claude account \"{label}\" requires re-authentication. Run `pdd accounts add --provider claude --label {label}` or pick another account."
+        ),
+        "reauth_required",
+    )
+    .with_exit_code(1))
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeRuntimeSession {
+    pinned: bool,
+    runtime_dir: PathBuf,
+    lease_path: PathBuf,
+    settings_path: PathBuf,
+    pid: u32,
+    reused: bool,
+    lease_id: Option<String>,
+}
+
+impl ClaudeRuntimeSession {
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
+    }
+
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn reused(&self) -> bool {
+        self.reused
+    }
+
+    pub fn lease_id(&self) -> Option<&str> {
+        self.lease_id.as_deref()
+    }
+}
+
+pub fn acquire_shared_claude_session(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    pid: u32,
+    user_settings: Option<&Map<String, Value>>,
+) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
+    let now_ms = now_epoch_ms();
+    let runtime_root = resolve_claude_runtime_root(env);
+    assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
+    let runtime_dir = shared_claude_runtime_dir(env, None);
+    let pids_dir = runtime_dir.join("pids");
+    let sessions_dir = runtime_dir.join("sessions");
+    let lease_path = runtime_dir.join("lease.json");
+
+    let _ = restore_local_claude_gateway_config(env, None, false);
+
+    with_claude_runtime_lock(&runtime_dir, || {
+        assert_safe_runtime_dir(&pids_dir, false, None, "pdd-claude pids")?;
+        assert_safe_runtime_dir(&sessions_dir, false, None, "pdd-claude sessions")?;
+        let live_pids = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
+        sweep_stale_session_files(&sessions_dir, &live_pids);
+
+        let existing = read_json_object_quiet(&lease_path);
+        let (lease_val, reused) = match existing {
+            Some(ref meta) if is_reusable_claude_lease(meta, now_ms) => {
+                if let Some(t) = meta.get("claude_oauth_token").and_then(Value::as_str) {
+                    remember_secret(t);
+                }
+                if let Some(t) = meta.get("gateway_bearer_token").and_then(Value::as_str) {
+                    remember_secret(t);
+                }
+                (Value::Object(meta.clone()), true)
+            }
+            _ => {
+                let mut req = LeaseRequest::for_provider("claude");
+                req.holder_id = "pdd-claude-shared";
+                req.auto_rotate = Some(true);
+                req.update_state = false;
+                req.now_ms = Some(now_ms);
+                let reply = lease_cloud_account(&req, cwd, env)?;
+                if reply.get("state").and_then(Value::as_str) == Some("reauth_required")
+                    || reply.get("account").is_some_and(is_reauth_required_account)
+                {
+                    let fallback = json!({
+                        "state": "reauth_required",
+                        "label": reply.get("label").and_then(Value::as_str),
+                    });
+                    assert_claude_account_not_reauth(
+                        reply.get("account").or(Some(&fallback)),
+                        None,
+                    )?;
+                }
+                if reply.get("state").and_then(Value::as_str) != Some("leased")
+                    || reply.get("lease").is_none()
+                {
+                    let wake = reply
+                        .get("wake_at")
+                        .and_then(Value::as_str)
+                        .map(|w| format!(" Next ready at {w}."))
+                        .unwrap_or_default();
+                    let st = reply
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unavailable");
+                    return Err(CloudAccountsError::new(
+                        format!(
+                            "No ready PDD Cloud Claude account is available ({st}).{wake} Run `pdd accounts list` to inspect your pool."
+                        ),
+                        "no_ready_account",
+                    )
+                    .with_exit_code(1));
+                }
+                assert_claude_account_not_reauth(reply.get("account"), None)?;
+                let meta_val = normalize_claude_lease_record(&reply, now_ms)?;
+                build_claude_gateway_settings_overlay(&meta_val, env, user_settings)?;
+                let meta_text = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&meta_val).unwrap_or_else(|_| "{}".to_string())
+                );
+                write_atomic_private(&lease_path, meta_text.as_bytes(), 0o700, 0o600)
+                    .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+                (meta_val, false)
+            }
+        };
+
+        let settings_path =
+            write_session_settings_file(&sessions_dir, pid, &lease_val, env, user_settings)?;
+        let pid_text = format!("{}\n", json!({ "pid": pid, "startedAt": now_ms }));
+        write_atomic_private(
+            &pids_dir.join(pid.to_string()),
+            pid_text.as_bytes(),
+            0o700,
+            0o600,
+        )
+        .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+
+        Ok(ClaudeRuntimeSession {
+            pinned: false,
+            runtime_dir: runtime_dir.clone(),
+            lease_path: lease_path.clone(),
+            settings_path,
+            pid,
+            reused,
+            lease_id: lease_val
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(String::from),
+        })
+    })
+}
+
+pub fn release_shared_claude_session(
+    session: &ClaudeRuntimeSession,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>, CloudAccountsError> {
+    // SEC-7: Always unlink the 0600 session settings token file FIRST before any directory check
+    // or lock acquisition so a failed safety check can never leave token material on disk.
+    unlink_quiet(&session.settings_path);
+    if let Some(parent) = session.runtime_dir.parent() {
+        assert_safe_runtime_dir(parent, true, None, "pdd-claude runtime")?;
+    }
+    let pids_dir = session.runtime_dir.join("pids");
+    let sessions_dir = session.runtime_dir.join("sessions");
+    let lease_path = session.runtime_dir.join("lease.json");
+
+    let mut lease_id_to_revoke: Option<String> = None;
+    let locked = with_claude_runtime_lock(&session.runtime_dir, || {
+        unlink_quiet(&pids_dir.join(session.pid.to_string()));
+        let remaining = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
+        sweep_stale_session_files(&sessions_dir, &remaining);
+        if remaining.is_empty() {
+            if let Some(meta) = read_json_object_quiet(&lease_path) {
+                if let Some(lid) = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lease_id_to_revoke = Some(lid.to_string());
+                }
+            }
+            unlink_quiet(&lease_path);
+        }
+        Ok(())
+    });
+    if locked.is_err() {
+        unlink_quiet(&pids_dir.join(session.pid.to_string()));
+    }
+    if let Some(ref lid) = lease_id_to_revoke {
+        let _ = release_cloud_lease(lid, cwd, env, 2500);
+    }
+    Ok(lease_id_to_revoke)
+}
+
+pub fn acquire_pinned_claude_session(
+    preferred_account: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    pid: u32,
+    user_settings: Option<&Map<String, Value>>,
+) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
+    let now_ms = now_epoch_ms();
+    let runtime_root = resolve_claude_runtime_root(env);
+    assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
+    let unique = &Uuid::new_v4().simple().to_string()[..12];
+    let runtime_dir = runtime_root.join(format!("pdd-claude-pin-{unique}"));
+    create_private_dir_atomic(&runtime_dir, false).map_err(|e| {
+        CloudAccountsError::new(format!("mkdir {}: {e}", runtime_dir.display()), "io_error")
+    })?;
+
+    let _ = restore_local_claude_gateway_config(env, None, false);
+
+    let res = (|| -> Result<ClaudeRuntimeSession, CloudAccountsError> {
+        let holder = format!("pdd-claude-pin-{pid}");
+        let mut req = LeaseRequest::for_provider("claude");
+        req.preferred_label = Some(preferred_account);
+        req.current_account_id = Some(None);
+        req.holder_id = &holder;
+        req.auto_rotate = Some(false);
+        req.update_state = false;
+        req.now_ms = Some(now_ms);
+        let reply = lease_cloud_account(&req, cwd, env)?;
+
+        if reply.get("state").and_then(Value::as_str) == Some("reauth_required")
+            || reply.get("account").is_some_and(is_reauth_required_account)
+        {
+            let fallback = json!({ "state": "reauth_required", "label": preferred_account });
+            assert_claude_account_not_reauth(
+                reply.get("account").or(Some(&fallback)),
+                Some(preferred_account),
+            )?;
+        }
+        if reply.get("state").and_then(Value::as_str) != Some("leased")
+            || reply.get("lease").is_none()
+        {
+            let wake = reply
+                .get("wake_at")
+                .and_then(Value::as_str)
+                .map(|w| format!(" Next ready at {w}."))
+                .unwrap_or_default();
+            let st = reply
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable");
+            return Err(CloudAccountsError::new(
+                format!(
+                    "Could not lease PDD Cloud Claude account \"{preferred_account}\" ({st}).{wake} Run `pdd accounts list` to inspect your pool."
+                ),
+                "no_ready_account",
+            )
+            .with_exit_code(1));
+        }
+        assert_claude_account_not_reauth(reply.get("account"), Some(preferred_account))?;
+        let mut lease_meta = normalize_claude_lease_record(&reply, now_ms)?;
+        if let Some(obj) = lease_meta.as_object_mut() {
+            obj.insert("auto_rotate".to_string(), Value::Bool(false));
+        }
+        let settings_path = write_session_settings_file(
+            &runtime_dir.join("sessions"),
+            pid,
+            &lease_meta,
+            env,
+            user_settings,
+        )?;
+        let lease_path = runtime_dir.join("lease.json");
+        let meta_text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&lease_meta).unwrap_or_else(|_| "{}".to_string())
+        );
+        write_atomic_private(&lease_path, meta_text.as_bytes(), 0o700, 0o600)
+            .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+        Ok(ClaudeRuntimeSession {
+            pinned: true,
+            runtime_dir: runtime_dir.clone(),
+            lease_path,
+            settings_path,
+            pid,
+            reused: false,
+            lease_id: lease_meta
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(String::from),
+        })
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&runtime_dir);
+    }
+    res
+}
+
+pub fn release_pinned_claude_session(
+    session: &ClaudeRuntimeSession,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    unlink_quiet(&session.settings_path);
+    let _ = fs::remove_dir_all(&session.runtime_dir);
+    let lease_id = session
+        .lease_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref lid) = lease_id {
+        let _ = release_cloud_lease(lid, cwd, env, 2500);
+    }
+    lease_id
+}
+
+pub fn logout_shared_claude_runtime(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>, CloudAccountsError> {
+    let runtime_root = resolve_claude_runtime_root(env);
+    let runtime_dir = shared_claude_runtime_dir(env, None);
+    let lease_path = runtime_dir.join("lease.json");
+    let sessions_dir = runtime_dir.join("sessions");
+
+    let mut revoked_lease_id: Option<String> = None;
+    let root_exists = match fs::symlink_metadata(&runtime_root) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(CloudAccountsError::new(
+                format!("lstat {}: {e}", runtime_root.display()),
+                "io_error",
+            ));
+        }
+    };
+    if root_exists {
+        assert_safe_runtime_dir(&runtime_root, true, None, "pdd-claude runtime")?;
+        if runtime_dir.exists() {
+            with_claude_runtime_lock(&runtime_dir, || {
+                if let Some(meta) = read_json_object_quiet(&lease_path) {
+                    if let Some(lid) = meta
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        revoked_lease_id = Some(lid.to_string());
+                    }
+                }
+                unlink_quiet(&lease_path);
+                if let Ok(entries) = fs::read_dir(&sessions_dir) {
+                    for ent in entries.flatten() {
+                        unlink_quiet(&ent.path());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    if let Some(ref lid) = revoked_lease_id {
+        let _ = release_cloud_lease(lid, cwd, env, 2500);
+    }
+    let _ = restore_local_claude_gateway_config(env, None, true);
+    Ok(revoked_lease_id)
+}
+
+fn start_claude_heartbeat(
+    session: &ClaudeRuntimeSession,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> HeartbeatHandle {
+    let Some(ref lease_id) = session.lease_id else {
+        return HeartbeatHandle::noop();
+    };
+    let lease_ref = session.lease_path.clone();
+    let lease_inv = session.lease_path.clone();
+
+    HeartbeatHandle::start(
+        HeartbeatConfig {
+            initial_lease_id: lease_id.clone(),
+            lease_path: session.lease_path.clone(),
+            runtime_dir: session.runtime_dir.clone(),
+            shared: !session.pinned,
+            lock_name: ".lock".to_string(),
+            lock_label: "pdd-claude runtime".to_string(),
+            timeout_code: "runtime_lock_timeout".to_string(),
+            interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            min_spacing_ratio: 0.6,
+            jitter_cap_ms: 30_000,
+            jitter_ratio: 0.15,
+            heartbeat_timeout_ms: 5000,
+            cwd: cwd.to_path_buf(),
+            env: env.clone(),
+        },
+        move |target_id, beat| {
+            if let Some(mut latest) = read_json_object_quiet(&lease_ref) {
+                if latest.get("lease_id").and_then(Value::as_str) != Some(target_id) {
+                    return;
+                }
+                if let Some(exp) = beat.get("expires_at").cloned() {
+                    if !exp.is_null() {
+                        latest.insert("expires_at".to_string(), exp);
+                    }
+                }
+                if let Some(acc_id) = beat.get("account_id").cloned() {
+                    if !acc_id.is_null() {
+                        latest.insert("account_id".to_string(), acc_id);
+                    }
+                }
+                latest.insert(
+                    "last_heartbeat_at".to_string(),
+                    Value::String(iso_from_epoch_ms(now_epoch_ms())),
+                );
+                let txt = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&Value::Object(latest))
+                        .unwrap_or_else(|_| "{}".to_string())
+                );
+                let _ = write_atomic_private(&lease_ref, txt.as_bytes(), 0o700, 0o600);
+            }
+        },
+        move |failed_id| {
+            if let Some(latest) = read_json_object_quiet(&lease_inv) {
+                if latest.get("lease_id").and_then(Value::as_str) == Some(failed_id) {
+                    unlink_quiet(&lease_inv);
+                }
+            }
+        },
+    )
+}
+
+/// Main entrypoint for the `pdd-claude` native binary.
+pub fn run_pdd_claude_cli<WOut: Write, WErr: Write>(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> i32 {
+    let claude_bin = env
+        .get("PDD_CLAUDE_BIN")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude");
+
+    let parsed = match parse_pdd_claude_args(argv) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            return err.exit_code();
+        }
+    };
+
+    if parsed.show_pdd_help() {
+        let _ = write!(stdout, "{PDD_CLAUDE_HELP_TEXT}");
+        return 0;
+    }
+
+    let sig_guard = WrapperSignalGuard::install();
+    let auto_fail_open = env.get("PDD_CLAUDE_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
+        && parsed.preferred_account().is_none();
+    let passthrough_env = strip_pdd_env(env);
+    let inspection = inspect_claude_invocation(parsed.claude_args());
+
+    if auto_fail_open && matches!(inspection.mode(), "logout" | "login_hint") {
+        if let Some(sig) = sig_guard.received_signal_name() {
+            return signal_to_exit_code(sig);
+        }
+        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
+        if let Some(err) = res.spawn_error() {
+            let _ = writeln!(
+                stderr,
+                "Failed to launch \"{claude_bin}\": {}",
+                redact_secrets(err, &[])
+            );
+        }
+        return res.exit_code();
+    }
+
+    if inspection.mode() == "logout" {
+        return match logout_shared_claude_runtime(cwd, env) {
+            Ok(Some(_)) => {
+                let _ = writeln!(
+                    stdout,
+                    "Ended shared pdd-claude session and revoked its PDD Cloud lease. Your personal ~/.claude login was not modified."
+                );
+                0
+            }
+            Ok(None) => {
+                let _ = writeln!(
+                    stdout,
+                    "No active shared pdd-claude session found. Your personal ~/.claude login was not modified."
+                );
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+                err.exit_code()
+            }
+        };
+    }
+
+    if inspection.mode() == "login_hint" {
+        let _ = write!(
+            stdout,
+            "pdd-claude uses your PDD Cloud shared account pool and never modifies your personal Claude login.\n\
+  - Enroll a Claude account into PDD Cloud: pdd accounts add --provider claude\n\
+  - End the shared pdd-claude session:      pdd-claude logout\n\
+  - Manage your personal Claude login:      command claude auth login / command claude auth logout\n"
+        );
+        return 0;
+    }
+
+    if inspection.mode() == "pass_through" {
+        if let Some(sig) = sig_guard.received_signal_name() {
+            return signal_to_exit_code(sig);
+        }
+        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
+        if let Some(err) = res.spawn_error() {
+            let _ = writeln!(
+                stderr,
+                "Failed to launch \"{claude_bin}\": {}",
+                redact_secrets(err, &[])
+            );
+        }
+        return res.exit_code();
+    }
+
+    if auto_fail_open && !is_cloud_accounts_active(env, None, Some("claude")) {
+        if let Some(sig) = sig_guard.received_signal_name() {
+            return signal_to_exit_code(sig);
+        }
+        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
+        if let Some(err) = res.spawn_error() {
+            let _ = writeln!(
+                stderr,
+                "Failed to launch \"{claude_bin}\": {}",
+                redact_secrets(err, &[])
+            );
+        }
+        return res.exit_code();
+    }
+
+    if inspection.has_background_flag() {
+        if auto_fail_open {
+            if let Some(sig) = sig_guard.received_signal_name() {
+                return signal_to_exit_code(sig);
+            }
+            let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
+            if let Some(err) = res.spawn_error() {
+                let _ = writeln!(
+                    stderr,
+                    "Failed to launch \"{claude_bin}\": {}",
+                    redact_secrets(err, &[])
+                );
+            }
+            return res.exit_code();
+        }
+        let _ = writeln!(
+            stderr,
+            "pdd-claude does not support `--bg` / `--background` because detached Claude exits immediately and revokes its leased session. Run without `--bg` or use `command claude`."
+        );
+        return 2;
+    }
+
+    if inspection.has_bare_flag() {
+        let _ = writeln!(
+            stderr,
+            "Warning: `claude --bare` disables OAuth authentication in Claude Code; pdd-claude pool tokens require standard mode (without `--bare`)."
+        );
+    }
+
+    let extracted = match extract_and_parse_user_claude_settings(parsed.claude_args(), cwd) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            return err.exit_code();
+        }
+    };
+
+    let pid = std::process::id();
+    let session_res = match parsed.preferred_account() {
+        Some(label) => {
+            acquire_pinned_claude_session(label, cwd, env, pid, extracted.user_settings())
+        }
+        None => acquire_shared_claude_session(cwd, env, pid, extracted.user_settings()),
+    };
+
+    let session = match session_res {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(sig) = sig_guard.received_signal_name() {
+                return signal_to_exit_code(sig);
+            }
+            if auto_fail_open && is_auto_fail_open_lease_error(&err) {
+                let res =
+                    spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
+                if let Some(se) = res.spawn_error() {
+                    let _ = writeln!(
+                        stderr,
+                        "Failed to launch \"{claude_bin}\": {}",
+                        redact_secrets(se, &[])
+                    );
+                }
+                return res.exit_code();
+            }
+            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            return err.exit_code();
+        }
+    };
+
+    let code = if let Some(sig) = sig_guard.received_signal_name() {
+        signal_to_exit_code(sig)
+    } else {
+        let mut hb = start_claude_heartbeat(&session, cwd, env);
+        let final_args =
+            inject_claude_settings_arg(extracted.stripped_args(), &session.settings_path);
+        let child_env = build_pdd_claude_child_env(env);
+        let res = spawn_wrapped_binary(claude_bin, &final_args, cwd, &child_env);
+        hb.stop();
+        if let Some(err) = res.spawn_error() {
+            let _ = writeln!(
+                stderr,
+                "Failed to launch \"{claude_bin}\": {}",
+                redact_secrets(err, &[])
+            );
+        }
+        res.exit_code()
+    };
+
+    // SEC-7: Always unlink the 0600 settings token file immediately before any release work.
+    unlink_quiet(&session.settings_path);
+    if session.pinned {
+        let _ = release_pinned_claude_session(&session, cwd, env);
+    } else {
+        let _ = release_shared_claude_session(&session, cwd, env);
+    }
+    code
+}

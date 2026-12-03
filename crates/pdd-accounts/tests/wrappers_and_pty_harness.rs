@@ -1,0 +1,1047 @@
+//! Comprehensive native Rust tests for `pdd-codex`, `pdd-claude`, `pdd accounts codex`,
+//! and the 13-check interactive POSIX PTY & forced-rotation verification harness
+//! (porting `test/pdd-codex.test.mjs`, `test/pdd-claude.test.mjs`, and `scripts/verify-accounts-pty.mjs`)
+//! with 100% pure Rust PTY (`core::pty::PtyHandle`, ZERO Python/Node runtime delegation).
+
+use pdd_accounts::cli::auto_switch::run_auto_command;
+use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::core::pty::PtyHandle;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+#[derive(Debug, Clone)]
+struct LeaseCall {
+    provider: String,
+    preferred_label: Option<String>,
+    auto_rotate: Option<bool>,
+    skip_ids: Vec<String>,
+}
+
+struct MockWrapperServerState {
+    lease_calls: Vec<LeaseCall>,
+    released_leases: Vec<String>,
+    usage_reports: Vec<String>,
+    accounts: Vec<Value>,
+    fail_lease_status: Option<u16>,
+    fail_lease_body: Option<Value>,
+    next_lease_num: usize,
+}
+
+struct MockWrapperServer {
+    origin: String,
+    state: Arc<Mutex<MockWrapperServerState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockWrapperServer {
+    fn start(accounts: Vec<Value>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let state = Arc::new(Mutex::new(MockWrapperServerState {
+            lease_calls: Vec::new(),
+            released_leases: Vec::new(),
+            usage_reports: Vec::new(),
+            accounts,
+            fail_lease_status: None,
+            fail_lease_body: None,
+            next_lease_num: 1,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_c = Arc::clone(&state);
+        let stop_c = Arc::clone(&stop);
+        let orig_c = origin.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        handle_wrapper_http(&mut stream, &st_c, &orig_c);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            origin,
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockWrapperServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_wrapper_http(
+    stream: &mut std::net::TcpStream,
+    st_lock: &Arc<Mutex<MockWrapperServerState>>,
+    origin: &str,
+) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let path = parts[1];
+    let mut clen = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+            break;
+        }
+        let t = h.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                clen = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let body = if clen > 0 {
+        let mut buf = vec![0u8; clen];
+        let _ = reader.read_exact(&mut buf);
+        serde_json::from_slice::<Value>(&buf).ok()
+    } else {
+        None
+    };
+
+    let (status, resp_val) = {
+        let mut st = st_lock.lock().unwrap();
+        let base_path = path.split('?').next().unwrap_or(path);
+        if method == "GET" && base_path == "/v1/accounts" {
+            (
+                200,
+                json!({ "accounts": st.accounts, "pending_invites": [] }),
+            )
+        } else if method == "POST" && base_path == "/v1/accounts/lease" {
+            let b = body.unwrap_or_else(|| json!({}));
+            let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
+            let preferred = b
+                .get("preferred_label")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let auto_rotate = b.get("auto_rotate").and_then(Value::as_bool);
+            let skip_ids: Vec<String> = b
+                .get("skip_account_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            st.lease_calls.push(LeaseCall {
+                provider: provider.to_string(),
+                preferred_label: preferred.clone(),
+                auto_rotate,
+                skip_ids: skip_ids.clone(),
+            });
+
+            if let Some(code) = st.fail_lease_status {
+                (
+                    code,
+                    st.fail_lease_body
+                        .clone()
+                        .unwrap_or_else(|| json!({ "detail": "cloud unavailable" })),
+                )
+            } else {
+                let picked = if let Some(ref pref) = preferred {
+                    st.accounts.iter().find(|a| {
+                        a.get("provider").and_then(Value::as_str) == Some(provider)
+                            && a.get("label").and_then(Value::as_str) == Some(pref.as_str())
+                    })
+                } else {
+                    st.accounts.iter().find(|a| {
+                        a.get("provider").and_then(Value::as_str) == Some(provider)
+                            && a.get("account_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !skip_ids.iter().any(|s| s == id))
+                    })
+                };
+                if let Some(acc) = picked.cloned() {
+                    let lid = format!("lse_{}", st.next_lease_num);
+                    st.next_lease_num += 1;
+                    let acc_label = acc.get("label").and_then(Value::as_str).unwrap_or("acc");
+                    let lease = if provider == "claude" {
+                        json!({
+                            "lease_id": lid,
+                            "delivery_mode": "gateway_grant",
+                            "claude_oauth_token": format!("pddg_{lid}_{acc_label}_cl"),
+                            "anthropic_base_url": format!("{origin}/v1/accounts/claude-gateway"),
+                            "expires_at": "2030-01-01T23:59:59.000Z",
+                            "auto_rotate": auto_rotate.unwrap_or(true),
+                        })
+                    } else {
+                        json!({
+                            "lease_id": lid,
+                            "delivery_mode": "gateway_grant",
+                            "codex_gateway_token": format!("pddg_{lid}_{acc_label}_cx"),
+                            "codex_gateway_url": format!("{origin}/v1/accounts/codex-gateway/{lid}"),
+                            "codex_backend_api_url": format!("{origin}/v1/accounts/codex-gateway/backend-api"),
+                            "expires_at": "2030-01-01T23:59:59.000Z",
+                            "auto_rotate": auto_rotate.unwrap_or(true),
+                            "plan_type": "pro",
+                        })
+                    };
+                    (
+                        200,
+                        json!({ "state": "leased", "account": acc, "lease": lease }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({ "state": "all_cooling", "wake_at": "2030-01-01T12:00:00.000Z" }),
+                    )
+                }
+            }
+        } else if method == "POST"
+            && base_path.starts_with("/v1/accounts/leases/")
+            && base_path.ends_with("/release")
+        {
+            let lid = base_path
+                .trim_start_matches("/v1/accounts/leases/")
+                .trim_end_matches("/release")
+                .to_string();
+            st.released_leases.push(lid);
+            (200, json!({ "released": true }))
+        } else if method == "POST"
+            && base_path.starts_with("/v1/accounts/leases/")
+            && base_path.ends_with("/heartbeat")
+        {
+            (200, json!({ "expires_at": "2030-01-02T00:00:00.000Z" }))
+        } else if method == "POST" && base_path.ends_with("/usage-report") {
+            st.usage_reports.push(base_path.to_string());
+            (200, json!({ "ok": true }))
+        } else {
+            (404, json!({ "detail": "not found" }))
+        }
+    };
+
+    let s = serde_json::to_string(&resp_val).unwrap();
+    let resp = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+        s.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, content).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn read_pty_until(pty: &PtyHandle, needle: &str, timeout_ms: u64) -> String {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut acc = String::new();
+    while Instant::now() < deadline {
+        if let Ok(bytes) = pty.read_available(50) {
+            if !bytes.is_empty() {
+                acc.push_str(&String::from_utf8_lossy(&bytes));
+                if acc.contains(needle) {
+                    return acc;
+                }
+            }
+        }
+    }
+    acc
+}
+
+fn base_wrapper_env(home: &Path, state: &Path, origin: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_ACCOUNTS_URL".to_string(), origin.to_string());
+    env.insert(
+        "PDD_TOKEN".to_string(),
+        "ghp_wrapper_secret_token".to_string(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+    );
+    env
+}
+
+#[test]
+fn pdd_codex_binary_help_passthrough_isolation_concurrency_pinning_fail_open_and_writeback() {
+    let server = MockWrapperServer::start(vec![
+        json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
+        json!({ "account_id": "acc_b", "label": "beta", "provider": "codex", "state": "ready" }),
+    ]);
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let rt_root = tmp.path().join("rt");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&rt_root).unwrap();
+    fs::set_permissions(&rt_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::write(
+        home.join(".codex/auth.json"),
+        r#"{"tokens":{"access_token":"PERSONAL_CODEX_AT","refresh_token":"PERSONAL_CODEX_RT"}}"#,
+    )
+    .unwrap();
+    fs::write(home.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
+
+    let fake_codex = write_script(
+        tmp.path(),
+        "fake-codex",
+        r#"#!/bin/sh
+if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.99.0"
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--sleep" ]; then
+    echo "STARTED:$CODEX_HOME"
+    sleep 2
+    exit 0
+  fi
+  if [ "$arg" = "--writeback" ]; then
+    printf 'model = "gpt-5"\n\n[marketplaces.local]\nsource = "%s/plugins"\n' "$CODEX_HOME" > "$CODEX_HOME/config.toml"
+    exit 0
+  fi
+done
+echo "CODEX_HOME=$CODEX_HOME"
+echo "PDD_TOKEN_LEAK=${PDD_TOKEN:-NONE}"
+echo "PDD_ACCOUNTS_URL_LEAK=${PDD_ACCOUNTS_URL:-NONE}"
+echo "ARGS=$*"
+if [ -f "$CODEX_HOME/auth.json" ]; then
+  echo "AUTH_PRESENT=1"
+  cat "$CODEX_HOME/auth.json"
+fi
+exit 7
+"#,
+    );
+
+    let pdd_codex_bin = env!("CARGO_BIN_EXE_pdd-codex");
+    let mut env = base_wrapper_env(&home, &state, &server.origin);
+    env.insert(
+        "PDD_CODEX_BIN".to_string(),
+        fake_codex.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_CODEX_RUNTIME_ROOT".to_string(),
+        rt_root.to_string_lossy().into_owned(),
+    );
+
+    // C01a: --pdd-help exits 0 without touching Cloud
+    let help = Command::new(pdd_codex_bin)
+        .arg("--pdd-help")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("pdd-codex --account"));
+    assert!(server.state.lock().unwrap().lease_calls.is_empty());
+
+    // C01b: --version passes straight through with 0 Cloud calls
+    let ver = Command::new(pdd_codex_bin)
+        .arg("--version")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "codex-cli 0.99.0"
+    );
+    assert!(server.state.lock().unwrap().lease_calls.is_empty());
+
+    // C01c: Missing --account value -> exit 2
+    let bad_arg = Command::new(pdd_codex_bin)
+        .arg("--account")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(bad_arg.status.code(), Some(2));
+
+    // C01d: ENOENT -> exit 127
+    let mut enoent_env = env.clone();
+    enoent_env.insert(
+        "PDD_CODEX_BIN".to_string(),
+        "/nonexistent/pdd-codex-missing-bin".to_string(),
+    );
+    let enoent = Command::new(pdd_codex_bin)
+        .arg("--version")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&enoent_env)
+        .output()
+        .unwrap();
+    assert_eq!(enoent.status.code(), Some(127));
+
+    // C05 + C11: Normal execution preserves child exit code 7, strips PDD_* env, injects -c flags,
+    // cleans up runtime auth.json and revokes lease on last exit, leaves personal ~/.codex/auth.json untouched!
+    let run1 = Command::new(pdd_codex_bin)
+        .args(["exec", "hello"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(run1.status.code(), Some(7));
+    let out1 = String::from_utf8_lossy(&run1.stdout);
+    assert!(out1.contains("PDD_TOKEN_LEAK=NONE"));
+    assert!(out1.contains("PDD_ACCOUNTS_URL_LEAK=NONE"));
+    assert!(out1.contains("AUTH_PRESENT=1"));
+    assert!(out1.contains("pddg_lse_1_alpha_cx"));
+    assert!(out1.contains("chatgpt_base_url="));
+    assert!(out1.contains("openai_base_url="));
+    assert!(out1.contains("exec hello"));
+    assert_eq!(server.state.lock().unwrap().lease_calls.len(), 1);
+    assert_eq!(
+        server.state.lock().unwrap().lease_calls[0].provider,
+        "codex"
+    );
+    assert_eq!(
+        server.state.lock().unwrap().lease_calls[0].auto_rotate,
+        Some(true)
+    );
+    assert_eq!(server.state.lock().unwrap().released_leases, vec!["lse_1"]);
+    // Personal ~/.codex/auth.json untouched!
+    assert!(fs::read_to_string(home.join(".codex/auth.json"))
+        .unwrap()
+        .contains("PERSONAL_CODEX_RT"));
+
+    // C06: Concurrent sessions share ONE lease; only last exit revokes it!
+    let mut c1 = Command::new(pdd_codex_bin)
+        .arg("--sleep")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until c1 has acquired and written runtime auth.json
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if server.state.lock().unwrap().lease_calls.len() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(120));
+    let c2 = Command::new(pdd_codex_bin)
+        .arg("exec")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(c2.status.code(), Some(7));
+    // c2 reused c1's lease -> still only 2 total lease calls, and lse_2 NOT yet released while c1 lives!
+    assert_eq!(server.state.lock().unwrap().lease_calls.len(), 2);
+    assert!(!server
+        .state
+        .lock()
+        .unwrap()
+        .released_leases
+        .contains(&"lse_2".to_string()));
+    let _ = c1.wait();
+    assert!(server
+        .state
+        .lock()
+        .unwrap()
+        .released_leases
+        .contains(&"lse_2".to_string()));
+
+    // C07: Pinned `--account beta` requests auto_rotate=false, uses isolated pin dir, revokes on exit
+    let pinned = Command::new(pdd_codex_bin)
+        .args(["--account", "beta", "exec", "hi"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(pinned.status.code(), Some(7));
+    let p_out = String::from_utf8_lossy(&pinned.stdout);
+    assert!(p_out.contains("pddg_lse_3_beta_cx"));
+    assert!(p_out.contains("pdd-codex-pin-"));
+    {
+        let st = server.state.lock().unwrap();
+        let last = st.lease_calls.last().unwrap();
+        assert_eq!(last.preferred_label.as_deref(), Some("beta"));
+        assert_eq!(last.auto_rotate, Some(false));
+        assert!(st.released_leases.contains(&"lse_3".to_string()));
+    }
+
+    // C09: Writeback normalization restores ~/.codex/config.toml paths back to user home
+    let wb = Command::new(pdd_codex_bin)
+        .arg("--writeback")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(wb.status.code(), Some(0));
+    let cfg_after = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(
+        cfg_after.contains(&home.join(".codex/plugins").to_string_lossy().to_string()),
+        "expected normalized user path in config.toml, got: {cfg_after}"
+    );
+
+    // C10: Fail-open on 503 when PDD_CODEX_AUTO_FAIL_OPEN=1 vs fail-closed on reauth_required & unsafe_runtime_dir
+    fs::write(
+        state.join("accounts-state.json"),
+        json!({ "enrolled": true, "providers": ["codex"], "active": {}, "cooling": {} })
+            .to_string(),
+    )
+    .unwrap();
+    server.state.lock().unwrap().fail_lease_status = Some(503);
+    let mut fo_env = env.clone();
+    fo_env.insert("PDD_CODEX_AUTO_FAIL_OPEN".to_string(), "1".to_string());
+    let fo = Command::new(pdd_codex_bin)
+        .args(["exec", "fallback"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&fo_env)
+        .output()
+        .unwrap();
+    assert_eq!(fo.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&fo.stdout).contains("ARGS=exec fallback"));
+
+    // Reauth required must FAIL CLOSED even with PDD_CODEX_AUTO_FAIL_OPEN=1!
+    server.state.lock().unwrap().fail_lease_status = Some(401);
+    server.state.lock().unwrap().fail_lease_body = Some(json!({
+        "detail": { "code": "reauth_required", "message": "Account requires reauth", "account_id": "acc_a" }
+    }));
+    let fc_reauth = Command::new(pdd_codex_bin)
+        .args(["exec", "blocked"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&fo_env)
+        .output()
+        .unwrap();
+    assert_eq!(fc_reauth.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fc_reauth.stderr).contains("reauth"));
+
+    // Symlinked runtime root must FAIL CLOSED even with PDD_CODEX_AUTO_FAIL_OPEN=1!
+    let bad_link = tmp.path().join("bad-rt-link");
+    symlink(&rt_root, &bad_link).unwrap();
+    fo_env.insert(
+        "PDD_CODEX_RUNTIME_ROOT".to_string(),
+        bad_link.to_string_lossy().into_owned(),
+    );
+    let fc_sym = Command::new(pdd_codex_bin)
+        .args(["exec", "blocked"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&fo_env)
+        .output()
+        .unwrap();
+    assert_eq!(fc_sym.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fc_sym.stderr)
+        .to_ascii_lowercase()
+        .contains("symlink"));
+}
+
+#[test]
+fn pdd_claude_binary_help_settings_merge_concurrency_pinning_bg_guard_and_fail_open() {
+    let server = MockWrapperServer::start(vec![
+        json!({ "account_id": "cl_1", "label": "cl-alpha", "provider": "claude", "state": "ready" }),
+        json!({ "account_id": "cl_2", "label": "cl-beta", "provider": "claude", "state": "ready" }),
+    ]);
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let rt_root = tmp.path().join("cl-rt");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&rt_root).unwrap();
+    fs::set_permissions(&rt_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"theme":"solarized","env":{"PERSONAL_VAR":"keep"}}"#,
+    )
+    .unwrap();
+
+    let fake_claude = write_script(
+        tmp.path(),
+        "fake-claude",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "claude 2.0.0"
+  exit 0
+fi
+echo "PDD_TOKEN_LEAK=${PDD_TOKEN:-NONE}"
+echo "ANTHROPIC_API_KEY_LEAK=${ANTHROPIC_API_KEY:-NONE}"
+prev=""
+SETTINGS_FILE=""
+for arg in "$@"; do
+  if [ "$prev" = "--settings" ]; then
+    SETTINGS_FILE="$arg"
+    break
+  fi
+  prev="$arg"
+done
+echo "SETTINGS_FILE=$SETTINGS_FILE"
+if [ -n "$SETTINGS_FILE" ] && [ -f "$SETTINGS_FILE" ]; then
+  cat "$SETTINGS_FILE"
+fi
+exit 5
+"#,
+    );
+
+    let pdd_claude_bin = env!("CARGO_BIN_EXE_pdd-claude");
+    let mut env = base_wrapper_env(&home, &state, &server.origin);
+    env.insert(
+        "PDD_CLAUDE_BIN".to_string(),
+        fake_claude.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_CLAUDE_RUNTIME_ROOT".to_string(),
+        rt_root.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-personal-should-strip".to_string(),
+    );
+
+    // --pdd-help & --version & --bg rejection & login hint
+    let help = Command::new(pdd_claude_bin)
+        .arg("--pdd-help")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("pdd-claude --account"));
+
+    let ver = Command::new(pdd_claude_bin)
+        .arg("--version")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "claude 2.0.0");
+
+    let bg = Command::new(pdd_claude_bin)
+        .args(["--bg", "hi"])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(bg.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bg.stderr).contains("--bg"));
+
+    let login_hint = Command::new(pdd_claude_bin)
+        .args(["auth", "login"])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(login_hint.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&login_hint.stdout).contains("pdd accounts add --provider claude")
+    );
+
+    // Normal launch merges user inline --settings JSON, injects private 0600 --settings file,
+    // strips PDD_* and ANTHROPIC_API_KEY, unlinks settings file & revokes lease on exit!
+    let run = Command::new(pdd_claude_bin)
+        .args([
+            "--settings",
+            r#"{"model":"opus","env":{"USER_FLAG":"yes"}}"#,
+            "-p",
+            "hello",
+        ])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(5));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("PDD_TOKEN_LEAK=NONE"));
+    assert!(out.contains("ANTHROPIC_API_KEY_LEAK=NONE"));
+    assert!(out.contains("pddg_lse_1_cl-alpha_cl"));
+    assert!(out.contains("\"model\": \"opus\""));
+    assert!(out.contains("\"USER_FLAG\": \"yes\""));
+    // Extract SETTINGS_FILE path and assert it was unlinked immediately on exit!
+    let settings_line = out
+        .lines()
+        .find(|l| l.starts_with("SETTINGS_FILE="))
+        .unwrap();
+    let settings_path = Path::new(settings_line.trim_start_matches("SETTINGS_FILE="));
+    assert!(
+        !settings_path.exists(),
+        "0600 settings token file must be unlinked on exit"
+    );
+    assert_eq!(server.state.lock().unwrap().released_leases, vec!["lse_1"]);
+    // Personal ~/.claude/settings.json untouched!
+    assert!(fs::read_to_string(home.join(".claude/settings.json"))
+        .unwrap()
+        .contains("solarized"));
+
+    // Pinned --account cl-beta
+    let pin = Command::new(pdd_claude_bin)
+        .args(["--account", "cl-beta", "-p", "hi"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(pin.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&pin.stdout).contains("pddg_lse_2_cl-beta_cl"));
+    assert!(server
+        .state
+        .lock()
+        .unwrap()
+        .released_leases
+        .contains(&"lse_2".to_string()));
+}
+
+#[test]
+fn native_posix_pty_interactive_turns_sigwinch_sigint_and_rollout_auto_rotation() {
+    let server = MockWrapperServer::start(vec![
+        json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
+        json!({ "account_id": "acc_b", "label": "beta", "provider": "codex", "state": "ready" }),
+    ]);
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let rt_root = tmp.path().join("rt");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&rt_root).unwrap();
+    fs::set_permissions(&rt_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Interactive fake codex supporting:
+    // - TTY detection
+    // - Multi-turn input/output memory
+    // - SIGWINCH trap reporting `WINCH:<rows>x<cols>`
+    // - SIGINT trap reporting `GOT_SIGINT` and exiting 130
+    let interactive_codex = write_script(
+        tmp.path(),
+        "interactive-codex",
+        r#"#!/usr/bin/env bash
+if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
+  exit 0
+fi
+if [ -t 0 ] && [ -t 1 ]; then
+  echo "TTY_OK=1"
+else
+  echo "TTY_OK=0"
+fi
+trap 'SZ=$(stty size 2>/dev/null || echo "0 0"); echo "WINCH_SIZE=$SZ"' WINCH
+trap 'echo "GOT_SIGINT"; exit 130' INT
+echo "READY"
+MEM=""
+while true; do
+  if ! IFS= read -r line; then
+    rc=$?
+    if [ "$rc" -gt 128 ]; then
+      continue
+    fi
+    break
+  fi
+  line=$(printf '%s' "$line" | tr -d '\r')
+  case "$line" in
+    remember:*)
+      MEM="${line#remember:}"
+      echo "SAVED:$MEM"
+      ;;
+    recall)
+      echo "RECALLED:$MEM"
+      ;;
+    size)
+      SZ=$(stty size 2>/dev/null || echo "0 0")
+      echo "CUR_SIZE=$SZ"
+      ;;
+    quit)
+      echo "BYE"
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#,
+    );
+
+    let pdd_codex_bin = env!("CARGO_BIN_EXE_pdd-codex");
+    let mut env = base_wrapper_env(&home, &state, &server.origin);
+    env.insert(
+        "PDD_CODEX_BIN".to_string(),
+        interactive_codex.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_CODEX_RUNTIME_ROOT".to_string(),
+        rt_root.to_string_lossy().into_owned(),
+    );
+
+    // C02/C03/C04: Interactive multi-turn + SIGWINCH resize over pure native POSIX PTY!
+    let mut pty = PtyHandle::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
+    let boot = read_pty_until(&pty, "READY", 4000);
+    assert!(
+        boot.contains("TTY_OK=1"),
+        "child must see a real TTY; got: {boot}"
+    );
+
+    pty.write_all(b"remember:golden-42\n").unwrap();
+    let t1 = read_pty_until(&pty, "SAVED:golden-42", 3000);
+    assert!(t1.contains("SAVED:golden-42"), "got: {t1}");
+
+    pty.write_all(b"recall\n").unwrap();
+    let t2 = read_pty_until(&pty, "RECALLED:golden-42", 3000);
+    assert!(t2.contains("RECALLED:golden-42"), "got: {t2}");
+
+    // Resize PTY to 40x120 and verify SIGWINCH / TIOCGWINSZ reaches the wrapped child!
+    pty.resize(40, 120);
+    thread::sleep(Duration::from_millis(120));
+    pty.write_all(b"size\n").unwrap();
+    let sz_out = read_pty_until(&pty, "CUR_SIZE=40 120", 3000);
+    assert!(
+        sz_out.contains("40 120"),
+        "expected resized dimensions 40 120 in child; got: {sz_out}"
+    );
+
+    pty.write_all(b"quit\n").unwrap();
+    let bye = read_pty_until(&pty, "BYE", 3000);
+    assert!(bye.contains("BYE"));
+    assert_eq!(pty.wait_exit().unwrap(), 0);
+
+    // C05: Ctrl-C (SIGINT) forwarding over native POSIX PTY
+    let mut pty_int = PtyHandle::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
+    let _ = read_pty_until(&pty_int, "READY", 4000);
+    pty_int.write_all(b"\x03").unwrap();
+    let int_out = read_pty_until(&pty_int, "GOT_SIGINT", 3000);
+    let int_code = pty_int.wait_exit().unwrap();
+    assert!(
+        int_out.contains("GOT_SIGINT") || int_code == 130,
+        "expected SIGINT delivery; out={int_out}, code={int_code}"
+    );
+
+    // C08: `pdd accounts codex` structured JSONL rollout watcher + automatic A->B resume rotation!
+    // First materialize account alpha via `accounts.use`
+    let mut use_opts = BTreeMap::new();
+    use_opts.insert(
+        "--provider".to_string(),
+        AccountsOptionValue::Text("codex".to_string()),
+    );
+    let use_res = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.use",
+        operands: &["alpha".to_string()],
+        options: &use_opts,
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(use_res.exit_code(), 0, "use alpha: {}", use_res.message());
+
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let rotating_codex = write_script(
+        tmp.path(),
+        "rotating-codex",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
+  exit 0
+fi
+SESS_DIR="$CODEX_HOME/sessions"
+mkdir -p "$SESS_DIR"
+ROLLOUT="$SESS_DIR/rollout-2026-{sid}.jsonl"
+if [ "$1" = "resume" ]; then
+  echo "RESUMED_ARGS=$*"
+  grep -o 'pddg_[^"]*' "$CODEX_HOME/auth.json" || true
+  exit 0
+fi
+printf '{{"type":"session_meta","payload":{{"id":"{sid}","cwd":"%s"}}}}\n' "$(pwd)" > "$ROLLOUT"
+printf '{{"type":"event_msg","payload":{{"type":"turn_failed","error":{{"code":"usage_limit_reached","message":"You hit your usage limit"}}}}}}\n' >> "$ROLLOUT"
+echo "TURN0_QUOTA_HIT"
+exit 1
+"#
+        ),
+    );
+    let mut rot_env = env.clone();
+    rot_env.insert(
+        "PDD_CODEX_BIN".to_string(),
+        rotating_codex.to_string_lossy().into_owned(),
+    );
+
+    let rot_res = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.codex",
+        operands: &["--model".to_string(), "gpt-5".to_string()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &rot_env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(
+        rot_res.exit_code(),
+        0,
+        "rotation failed: {}",
+        rot_res.message()
+    );
+    // Confirm usage was reported on acc_a and a lease for beta was requested skipping acc_a!
+    let st = server.state.lock().unwrap();
+    assert!(st.usage_reports.iter().any(|p| p.contains("acc_a")));
+    assert!(st
+        .lease_calls
+        .iter()
+        .any(|c| c.skip_ids.contains(&"acc_a".to_string())));
+}
+
+#[test]
+fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    // Stub pdd-codex, codex, pdd-claude, claude in fake_bin to observe wrapper routing
+    write_script(
+        &fake_bin,
+        "pdd-codex",
+        "#!/bin/sh\necho \"ROUTED:pdd-codex:FO=${PDD_CODEX_AUTO_FAIL_OPEN:-0}:$*\"\n",
+    );
+    write_script(
+        &fake_bin,
+        "codex",
+        "#!/bin/sh\necho \"ROUTED:stock-codex:$*\"\n",
+    );
+    write_script(
+        &fake_bin,
+        "pdd-claude",
+        "#!/bin/sh\necho \"ROUTED:pdd-claude:FO=${PDD_CLAUDE_AUTO_FAIL_OPEN:-0}:$*\"\n",
+    );
+    write_script(
+        &fake_bin,
+        "claude",
+        "#!/bin/sh\necho \"ROUTED:stock-claude:$*\"\n",
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        state.to_string_lossy().into_owned(),
+    );
+    let (code, _) = run_auto_command(Some("on"), &env);
+    assert_eq!(code, 0);
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
+    let bashrc = home.join(".bashrc");
+
+    // 1. Plain `codex hi` routes through `pdd-codex` with PDD_CODEX_AUTO_FAIL_OPEN=1
+    let out1 = Command::new("bash")
+        .args(["-c", &format!("source '{}' && codex hi", bashrc.display())])
+        .env("HOME", &home)
+        .env("PDD_STATE_DIR", &state)
+        .env("PATH", &path_env)
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out1.stdout).trim(),
+        "ROUTED:pdd-codex:FO=1:hi"
+    );
+
+    // 2. `CODEX_HOME=<managed> codex logout` is REFUSED so Cloud token cannot be revoked!
+    let managed_home = state.join("codex-home");
+    fs::create_dir_all(&managed_home).unwrap();
+    let out2 = Command::new("bash")
+        .args([
+            "-c",
+            &format!("source '{}' && codex logout", bashrc.display()),
+        ])
+        .env("HOME", &home)
+        .env("PDD_STATE_DIR", &state)
+        .env("CODEX_HOME", &managed_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("refusing to run 'codex logout'"));
+
+    // 3. `claude --version` bypasses pdd-claude directly to stock claude; `claude -p hi` routes to pdd-claude!
+    let out3 = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                "source '{}' && claude --version && claude -p hi",
+                bashrc.display()
+            ),
+        ])
+        .env("HOME", &home)
+        .env("PDD_STATE_DIR", &state)
+        .env("PATH", &path_env)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(0));
+    let lines3: Vec<&str> = std::str::from_utf8(&out3.stdout).unwrap().lines().collect();
+    assert_eq!(
+        lines3,
+        vec![
+            "ROUTED:stock-claude:--version",
+            "ROUTED:pdd-claude:FO=1:-p hi"
+        ]
+    );
+}

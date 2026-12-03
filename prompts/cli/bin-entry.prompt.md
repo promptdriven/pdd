@@ -10,7 +10,7 @@ Static imports load before any code runs, and newer syntax fails to parse on an 
 
 ## Then run the command
 
-Load the local public `runPdd`, pass process.argv.slice(2), and assign the returned integer to process.exitCode. The entry installs no skills: only `pdd setup` does that.
+Load `runNativeOrJs` from `../src/shared/native-launcher.mjs` to execute the platform-native Rust binary when installed (falling back to the local public `runPdd`, or bypassing native resolution immediately when `PDD_USE_JS=1` is set), pass process.argv.slice(2), and assign the returned integer to process.exitCode. The entry installs no skills: only `pdd setup` does that.
 
 ## Dependencies
 

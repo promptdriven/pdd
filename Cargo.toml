@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pdd-infra",
+    "crates/pdd-core",
+    "crates/pdd-lint",
+    "crates/pdd-setup",
+    "crates/pdd-product",
+    "crates/pdd-prove",
+    "crates/pdd-runtime",
+    "crates/pdd-accounts",
+    "crates/pdd-validator",
+    "crates/pdd-metrics",
+    "crates/pdd-autopilot",
+    "crates/pdd-cli",
+]
+
+[workspace.package]
+version = "0.1.60"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+regex = "1.13.2"
+roxmltree = "0.20.0"
+sha2 = "0.10.9"
+hex = "0.4.3"
+tempfile = "3.27.0"
+libc = "0.2.191"
+url = "2.5.9"
+dirs = "5.0.1"
+toml = "0.8.23"
+chrono = "0.4.45"
+uuid = { version = "1.29.3", features = ["v4"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+percent-encoding = "2.3.2"

@@ -7,13 +7,16 @@ if (major < 22) {
   process.stderr.write(`pdd-claude requires Node.js 22 or newer; found ${process.version}.\n`);
   process.exitCode = 1;
 } else {
-  import('../src/pdd-claude.mjs').then(async ({ runPddClaudeCli }) => {
-    const { exitCode } = await runPddClaudeCli(process.argv.slice(2), {
-      cwd: process.cwd(),
-      env: process.env,
-      stdout: process.stdout,
-      stderr: process.stderr,
+  import('../src/shared/native-launcher.mjs').then(async ({ runNativeOrJs }) => {
+    process.exitCode = await runNativeOrJs('pdd-claude', process.argv.slice(2), process.env, async () => {
+      const { runPddClaudeCli } = await import('../src/pdd-claude.mjs');
+      const { exitCode } = await runPddClaudeCli(process.argv.slice(2), {
+        cwd: process.cwd(),
+        env: process.env,
+        stdout: process.stdout,
+        stderr: process.stderr,
+      });
+      return exitCode;
     });
-    process.exitCode = exitCode;
   });
 }

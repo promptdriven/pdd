@@ -1655,7 +1655,7 @@ test('all 7 autopilot commands execute end-to-end safely in isolated temp HOME a
   assert.equal(parsedMetrics.window.dayStart, '09:00');
   const metricsMd = await fx.cli(['metrics', '--repo', 'acme/demo', '--tz', 'UTC', '--day-start', '06:00', '--window', '48h', '--offline', '--markdown']);
   assert.equal(metricsMd.code, 0, metricsMd.stderr);
-  assert.match(metricsMd.stdout, /PDD Autopilot Metrics/);
+  assert.match(metricsMd.stdout, /PDD Metrics/);
   const metricsConflict = await fx.cli(['metrics', '--repo', 'acme/demo', '--json', '--markdown', '--offline']);
   assert.equal(metricsConflict.code, 2);
   markExecuted('metrics');

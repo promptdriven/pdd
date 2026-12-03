@@ -9,7 +9,7 @@ import { auditProductPlan } from '../../product-documents.mjs';
 import { parseExactScenarioJson } from '../../scenario-compile.mjs';
 import { isLintableStoryPath, lintStory } from '../../story-lint.mjs';
 import { collectSvgLayoutFindings } from '../../svg-layout.mjs';
-import { gitFiles } from '../../shared/git-context.mjs';
+import { gitFiles, walkWorkspaceFiles } from '../../shared/git-context.mjs';
 import { isSecretPath } from '../../shared/safe-read.mjs';
 import { NON_SCENARIO_JSON_NAME_RE, ROOT_TEST_SCENARIO_JSON_RE, TEST_SCENARIO_JSON_RE, looksLikePddScenarioText } from '../../shared/test-paths.mjs';
 import { workspace } from '../../shared/workspace-policy.mjs';
@@ -168,7 +168,13 @@ export function lintRepoProject({
 
   const hasCustomFiles = Array.isArray(files) && !scope;
   let rawFiles;
-  try { rawFiles = Array.isArray(files) ? files : (Array.isArray(scope?.effectiveFiles) ? scope.effectiveFiles : gitFiles(realRoot)); } catch { return empty; }
+  try {
+    rawFiles = Array.isArray(files)
+      ? files
+      : (Array.isArray(scope?.effectiveFiles) ? scope.effectiveFiles : (() => {
+        try { return gitFiles(realRoot); } catch { return walkWorkspaceFiles(realRoot); }
+      })());
+  } catch { return empty; }
 
   const lintConfig = loadProjectLintConfig(config !== undefined ? config : realRoot);
   let effectiveDisabled = new Set(lintConfig.disabledRules);

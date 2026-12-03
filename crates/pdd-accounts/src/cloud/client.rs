@@ -1,0 +1,622 @@
+//! PDD Cloud Accounts HTTP client, token/endpoint resolution, and machine identity.
+
+use super::classify::normalize_usage_percent_int;
+use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use pdd_infra::subprocess::run_direct_command;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
+const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+use reqwest::blocking::Client;
+use reqwest::Method;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+use url::Url;
+
+pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
+
+pub(in crate::cloud) fn resolve_cloud_accounts_endpoint(
+    env: &BTreeMap<String, String>,
+) -> Result<String, CloudAccountsError> {
+    let raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .or_else(|| env.get("PDD_CLOUD_URL"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_CLOUD_URL)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    let parsed = Url::parse(&raw)
+        .map_err(|_| CloudAccountsError::new("Invalid Cloud Accounts URL.", "invalid_url"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CloudAccountsError::new(
+            "Cloud Accounts URL must not include embedded credentials.",
+            "invalid_url",
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        return Err(CloudAccountsError::new(
+            "Cloud Accounts requires an https:// endpoint.",
+            "insecure_url",
+        ));
+    }
+    Ok(raw)
+}
+
+fn system_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0 as libc::c_char; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
+        if rc == 0 {
+            buf[buf.len() - 1] = 0;
+            if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str() {
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+            if !name.trim().is_empty() {
+                return name.trim().to_string();
+            }
+        }
+    }
+    "local".to_string()
+}
+
+pub struct MachineIdentity {
+    machine_id: String,
+    machine_label: String,
+}
+
+impl MachineIdentity {
+    pub(in crate::cloud) fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    pub fn machine_label(&self) -> &str {
+        &self.machine_label
+    }
+}
+
+pub fn resolve_machine_identity(
+    env: &BTreeMap<String, String>,
+    hostname_override: Option<&str>,
+) -> MachineIdentity {
+    let raw_host = hostname_override
+        .map(String::from)
+        .unwrap_or_else(system_hostname);
+    let clean = |value: &str| -> String {
+        let s: String = value
+            .chars()
+            .map(|c| {
+                let code = c as u32;
+                if (0x21..=0x7e).contains(&code) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(80)
+            .collect();
+        if s.is_empty() {
+            "local".to_string()
+        } else {
+            s
+        }
+    };
+    let id_src = env
+        .get("PDD_MACHINE_ID")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(&raw_host);
+    let label_src = env
+        .get("PDD_MACHINE_LABEL")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(&raw_host);
+    MachineIdentity {
+        machine_id: clean(id_src),
+        machine_label: clean(label_src),
+    }
+}
+
+pub(in crate::cloud) fn resolve_cloud_accounts_token(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+    token_override: Option<&str>,
+) -> Result<String, CloudAccountsError> {
+    for key in [
+        "PDD_TOKEN",
+        "PDD_ACCOUNTS_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ] {
+        if let Some(val) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            remember_secret(val);
+            return Ok(val.to_string());
+        }
+    }
+    if let Some(tok) = token_override.map(str::trim).filter(|s| !s.is_empty()) {
+        remember_secret(tok);
+        return Ok(tok.to_string());
+    }
+    let args = vec!["auth".to_string(), "token".to_string()];
+    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
+    if res.spawn_error().is_none() && res.exit_code() == Some(0) {
+        let tok = res.stdout().trim();
+        if !tok.is_empty() {
+            remember_secret(tok);
+            return Ok(tok.to_string());
+        }
+    }
+    Err(CloudAccountsError::new(
+        "Sign in with gh auth login or set PDD_TOKEN before using Cloud Accounts.",
+        "missing_auth_token",
+    ))
+}
+
+fn remember_lease_secrets(payload: &Value) {
+    remember_secrets_from_json(payload);
+    if let Some(lease) = payload.get("lease").and_then(Value::as_object) {
+        for key in [
+            "claude_oauth_token",
+            "codex_gateway_token",
+            "gateway_bearer_token",
+        ] {
+            if let Some(s) = lease.get(key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    remember_secret(s);
+                }
+            }
+        }
+        if let Some(tokens) = lease
+            .get("codex_auth_json")
+            .and_then(|v| v.get("tokens"))
+            .and_then(Value::as_object)
+        {
+            for val in tokens.values() {
+                if let Some(s) = val.as_str() {
+                    if s.len() >= 8 {
+                        remember_secret(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_cloud_error_info(
+    parsed: Option<&Value>,
+    status: u16,
+) -> (String, String, Option<Value>) {
+    let Some(obj) = parsed.and_then(Value::as_object) else {
+        return (
+            format!("http_{status}"),
+            format!("HTTP {status}"),
+            parsed.cloned(),
+        );
+    };
+    let detail = obj.get("detail");
+    let mut code = String::new();
+    let mut message = String::new();
+
+    if let Some(d_obj) = detail.and_then(Value::as_object) {
+        if let Some(c) = d_obj
+            .get("error")
+            .and_then(|e| e.get("code").and_then(Value::as_str).or_else(|| e.as_str()))
+            .or_else(|| d_obj.get("code").and_then(Value::as_str))
+        {
+            code = c.to_string();
+        }
+        if let Some(m) = d_obj.get("message").and_then(Value::as_str).or_else(|| {
+            d_obj.get("error").and_then(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str())
+            })
+        }) {
+            message = m.to_string();
+        }
+    } else if let Some(d_str) = detail.and_then(Value::as_str).map(str::trim) {
+        if !d_str.is_empty() {
+            message = d_str.to_string();
+        }
+    } else if let Some(d_arr) = detail.and_then(Value::as_array) {
+        let msgs: Vec<&str> = d_arr
+            .iter()
+            .filter_map(|item| item.get("msg").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !msgs.is_empty() {
+            code = "validation_error".to_string();
+            message = msgs.join("; ");
+        }
+    }
+
+    if code.is_empty() {
+        if let Some(c) = obj
+            .get("error")
+            .and_then(|e| e.get("code").and_then(Value::as_str).or_else(|| e.as_str()))
+            .or_else(|| obj.get("code").and_then(Value::as_str))
+        {
+            code = c.to_string();
+        }
+    }
+    if message.is_empty() {
+        if let Some(m) = obj
+            .get("error")
+            .and_then(|e| e.get("message").and_then(Value::as_str))
+            .or_else(|| obj.get("message").and_then(Value::as_str))
+            .or_else(|| obj.get("error").and_then(Value::as_str))
+        {
+            message = m.to_string();
+        }
+    }
+
+    let merged_payload = if let Some(d_obj) = detail.and_then(Value::as_object) {
+        let mut merged = obj.clone();
+        for (k, v) in d_obj {
+            merged.insert(k.clone(), v.clone());
+        }
+        Some(Value::Object(merged))
+    } else {
+        parsed.cloned()
+    };
+
+    (
+        if code.is_empty() {
+            format!("http_{status}")
+        } else {
+            code
+        },
+        if message.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            message
+        },
+        merged_payload,
+    )
+}
+
+pub struct CloudRequestOptions<'a> {
+    pub body: Option<&'a Value>,
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout_ms: i64,
+    pub max_retries: Option<usize>,
+    pub deadline_ms: Option<i64>,
+}
+
+pub fn cloud_accounts_request(
+    method: &str,
+    path: &str,
+    opts: &CloudRequestOptions<'_>,
+) -> Result<Value, CloudAccountsError> {
+    let upper_method = method.to_ascii_uppercase();
+    let normalized_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let pathname_only = normalized_path
+        .split('?')
+        .next()
+        .unwrap_or(&normalized_path);
+    let is_idempotent_retryable =
+        upper_method == "GET" || (upper_method == "POST" && pathname_only == "/v1/accounts/lease");
+    let retries = opts
+        .max_retries
+        .unwrap_or(if is_idempotent_retryable { 1 } else { 0 });
+
+    let total_limit = if opts.timeout_ms > 0 {
+        opts.timeout_ms
+    } else {
+        20_000
+    };
+    let effective_deadline = opts
+        .deadline_ms
+        .unwrap_or_else(|| now_epoch_ms() + total_limit);
+
+    let base_url = resolve_cloud_accounts_endpoint(opts.env)?;
+    let token_budget = effective_deadline - now_epoch_ms();
+    if token_budget <= 0 {
+        return Err(CloudAccountsError::new(
+            "Cloud Accounts request timed out.",
+            "timeout",
+        ));
+    }
+    let token =
+        resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
+    let identity = resolve_machine_identity(opts.env, None);
+
+    if let Some(body) = opts.body {
+        remember_secrets_from_json(body);
+    }
+    let serialized_body = opts
+        .body
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| CloudAccountsError::new(format!("Serialize error: {e}"), "serialize_error"))?;
+
+    let req_method = Method::from_bytes(upper_method.as_bytes()).map_err(|_| {
+        CloudAccountsError::new(
+            format!("Invalid HTTP method: {upper_method}"),
+            "invalid_method",
+        )
+    })?;
+    let full_url = format!("{base_url}{normalized_path}");
+
+    for attempt in 0..=retries {
+        let remaining_ms = effective_deadline - now_epoch_ms();
+        if remaining_ms <= 0 {
+            return Err(CloudAccountsError::new(
+                "Cloud Accounts request timed out.",
+                "timeout",
+            ));
+        }
+        let attempt_limit = if attempt < retries {
+            ((remaining_ms as f64) * 0.65).ceil().max(1.0) as u64
+        } else {
+            remaining_ms.max(1) as u64
+        };
+
+        let client = Client::builder()
+            .timeout(Duration::from_millis(attempt_limit))
+            .no_proxy()
+            .build()
+            .map_err(|e| {
+                CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
+            })?;
+
+        let mut req = client
+            .request(req_method.clone(), &full_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-PDD-Machine-Id", identity.machine_id())
+            .header("Accept", "application/json");
+        if let Some(ref payload) = serialized_body {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(payload.clone());
+        }
+
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let ok = resp.status().is_success();
+                let raw_text = resp.text().unwrap_or_default();
+                let parsed: Option<Value> = if raw_text.trim().is_empty() {
+                    None
+                } else {
+                    serde_json::from_str(&raw_text).ok()
+                };
+                if let Some(ref p) = parsed {
+                    remember_lease_secrets(p);
+                }
+                if !ok {
+                    let (code, message, payload) =
+                        extract_cloud_error_info(parsed.as_ref(), status);
+                    return Err(CloudAccountsError::new(
+                        format!(
+                            "Cloud Accounts {upper_method} {path} failed ({status}): {message}"
+                        ),
+                        code,
+                    )
+                    .with_status(status)
+                    .with_payload(payload));
+                }
+                return Ok(parsed.unwrap_or_else(|| json!({})));
+            }
+            Err(err) => {
+                let timed_out = err.is_timeout();
+                if timed_out
+                    && is_idempotent_retryable
+                    && attempt < retries
+                    && (effective_deadline - now_epoch_ms()) > 0
+                {
+                    continue;
+                }
+                return Err(CloudAccountsError::new(
+                    if timed_out {
+                        "Cloud Accounts request timed out.".to_string()
+                    } else {
+                        format!("Cloud Accounts unreachable: {err}")
+                    },
+                    if timed_out {
+                        "timeout"
+                    } else {
+                        "network_error"
+                    },
+                ));
+            }
+        }
+    }
+    Err(CloudAccountsError::new(
+        "Cloud Accounts request timed out.",
+        "timeout",
+    ))
+}
+
+pub fn encode_path_segment(value: &str) -> String {
+    utf8_percent_encode(value, URI_COMPONENT_SET).to_string()
+}
+
+pub fn list_cloud_accounts(
+    refresh: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+    max_retries: Option<usize>,
+) -> Result<Value, CloudAccountsError> {
+    let path = if refresh {
+        "/v1/accounts?refresh=true"
+    } else {
+        "/v1/accounts"
+    };
+    cloud_accounts_request(
+        "GET",
+        path,
+        &CloudRequestOptions {
+            body: None,
+            cwd,
+            env,
+            timeout_ms,
+            max_retries,
+            deadline_ms: None,
+        },
+    )
+}
+
+pub fn report_cloud_account_usage(
+    account_id: &str,
+    report: &Value,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Option<Value>, CloudAccountsError> {
+    if account_id.is_empty() {
+        return Ok(None);
+    }
+    let body = json!({
+        "five_hour_used_percent": normalize_usage_percent_int(report.get("five_hour_used_percent").and_then(Value::as_f64)),
+        "five_hour_reset_at": report.get("five_hour_reset_at").and_then(Value::as_str),
+        "weekly_used_percent": normalize_usage_percent_int(report.get("weekly_used_percent").and_then(Value::as_f64)),
+        "weekly_reset_at": report.get("weekly_reset_at").and_then(Value::as_str),
+        "limit_reached": report.get("limit_reached").and_then(Value::as_bool) != Some(false),
+    });
+    let res = cloud_accounts_request(
+        "POST",
+        &format!(
+            "/v1/accounts/{}/usage-report",
+            encode_path_segment(account_id)
+        ),
+        &CloudRequestOptions {
+            body: Some(&body),
+            cwd,
+            env,
+            timeout_ms,
+            max_retries: None,
+            deadline_ms: None,
+        },
+    )?;
+    Ok(Some(res))
+}
+
+pub fn release_cloud_lease(
+    lease_id: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Option<Value>, CloudAccountsError> {
+    let trimmed = lease_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let res = cloud_accounts_request(
+        "POST",
+        &format!(
+            "/v1/accounts/leases/{}/release",
+            encode_path_segment(trimmed)
+        ),
+        &CloudRequestOptions {
+            body: None,
+            cwd,
+            env,
+            timeout_ms,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )?;
+    Ok(Some(res))
+}
+
+pub fn heartbeat_cloud_lease(
+    lease_id: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Option<Value>, CloudAccountsError> {
+    let trimmed = lease_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let res = cloud_accounts_request(
+        "POST",
+        &format!(
+            "/v1/accounts/leases/{}/heartbeat",
+            encode_path_segment(trimmed)
+        ),
+        &CloudRequestOptions {
+            body: None,
+            cwd,
+            env,
+            timeout_ms,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )?;
+    Ok(Some(res))
+}
+
+pub fn reset_cloud_account_usage(
+    account_id: &str,
+    credit_id: Option<&str>,
+    idempotency_key: Option<&str>,
+    dry_run: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Err(CloudAccountsError::new(
+            "Account ID is required to reset usage limits.",
+            "invalid_argument",
+        ));
+    }
+    let mut body_map = serde_json::Map::new();
+    body_map.insert("dry_run".to_string(), Value::Bool(dry_run));
+    if let Some(cid) = credit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body_map.insert("credit_id".to_string(), Value::String(cid.to_string()));
+    }
+    if let Some(ikey) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+        body_map.insert(
+            "idempotency_key".to_string(),
+            Value::String(ikey.to_string()),
+        );
+    }
+    let body = Value::Object(body_map);
+    let effective_timeout = if timeout_ms > 0 { timeout_ms } else { 20_000 };
+    cloud_accounts_request(
+        "POST",
+        &format!("/v1/accounts/{}/reset", encode_path_segment(trimmed)),
+        &CloudRequestOptions {
+            body: Some(&body),
+            cwd,
+            env,
+            timeout_ms: effective_timeout,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )
+}
