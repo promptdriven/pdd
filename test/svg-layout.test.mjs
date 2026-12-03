@@ -24,6 +24,34 @@ test('valid linked .ui.svg drawing passes cleanly without prose control/label/re
   assert.deepEqual(lintSvgLayouts(drawing(t, prose, svg)), []);
 });
 
+test('appearance asset lint accepts each reference style and reports a missing file', t => {
+  const { root, files } = drawing(t, '# Layout', '<svg viewBox="0 0 100 100"/>');
+  writeFileSync(join(root, 'layout.css'), 'main { display: grid; }');
+  files.push('layout.css');
+  for (const heading of ['Appearance', 'Dependencies']) {
+    for (const asset of ['game.ui.svg', 'layout.css', 'missing.css']) {
+      for (const link of [
+        `[asset](${asset})`,
+        `![asset](${asset})`,
+        `[asset][ref]\n\n[ref]: ${asset}`,
+        `<img alt="mockup" src="${asset}">`,
+        `See \`${asset}\`.`,
+      ]) {
+        writeFileSync(join(root, 'game.prompt.md'), `# Layout\n\n## ${heading}\n\n${link}\n`);
+        const lint = lintRepoProject({ root, files });
+        const problems = lint.findings.filter(finding => finding.severity === 'error');
+        if (asset.startsWith('missing')) {
+          assert.equal(problems.length, 1, link);
+          assert.ok(problems[0].message.includes(asset), link);
+          assert.ok(problems[0].formatted.includes('Fix:'), link);
+        } else {
+          assert.deepEqual(lint.findings, [], link);
+        }
+      }
+    }
+  }
+});
+
 test('reference links deduplicate and prompt selection scopes cleanly', t => {
   const prose = '# Appearance\n\n![layout][start]\n[Same](game.ui.svg#screen)\n[start]: game.ui.svg\n[External](https://example.test/no.ui.svg)';
   const setup = drawing(t, prose, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 100"></svg>');

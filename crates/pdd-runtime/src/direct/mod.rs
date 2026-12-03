@@ -119,6 +119,9 @@ pub fn is_plain_prose_ui_prompt_text(source: &str) -> bool {
         || low.contains("<main")
         || low.contains("html")
         || low.contains("data-pdd-op")
+        || pdd_core::discovery::markdown_refs::appearance_references(source)
+            .into_keys()
+            .any(|path| path.to_ascii_lowercase().ends_with(".ui.svg"))
 }
 
 fn http_route_title_re() -> &'static Regex {
@@ -921,7 +924,7 @@ pub fn run_try_ext(
         .app_map
         .as_deref()
         .or_else(|| is_direct_app_map.then_some(first_word.trim_start_matches("./")));
-    let captured = match capture_source(
+    let mut captured = match capture_source(
         &real_root,
         &CaptureSourceOptions {
             tests: Some(&test_paths),
@@ -960,7 +963,7 @@ pub fn run_try_ext(
             }
         };
 
-    let live_bridge: Option<LocalCommandBridge> = if live_local_enabled {
+    let live_setup = if live_local_enabled {
         let wait_ms = match LocalCommandBridge::check_capacity_support(cap_info.as_ref(), "try") {
             Ok(w) => w,
             Err((code, msg)) => {
@@ -983,6 +986,7 @@ pub fn run_try_ext(
             write_stderr_safe("live-local-manifest-in-source\n");
             return 2;
         }
+        captured.recovery.exclude_manifest(&mpath);
         let raw_text = match fs::read_to_string(&mpath) {
             Ok(t) => t,
             Err(_) => {
@@ -1006,30 +1010,39 @@ pub fn run_try_ext(
                 return 2;
             }
         };
-        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
-            && std::io::IsTerminal::is_terminal(&std::io::stderr());
-        match LocalCommandBridge::register(
-            &client,
-            &LiveLocalBridgeConfig {
-                kind: "try",
-                manifest: &compiled,
-                root: &real_root,
-                state_dir: &state_dir,
-                source_sha256: Some(captured.sha256()),
-                allow_writes: ext.live_local.allow_live_writes,
-                terminal: is_tty,
-                wait_ms,
-                env,
-            },
-        ) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                write_stderr_safe(&format!("{}\n", e.code()));
-                return 5;
-            }
-        }
+        Some((compiled, wait_ms))
     } else {
         None
+    };
+    let register_live_bridge = || {
+        live_setup
+            .as_ref()
+            .map(|(compiled, wait_ms)| {
+                let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stderr());
+                LocalCommandBridge::register(
+                    &client,
+                    &LiveLocalBridgeConfig {
+                        kind: "try",
+                        manifest: compiled,
+                        root: &real_root,
+                        state_dir: &state_dir,
+                        source_sha256: Some(&captured.effective_sha256()),
+                        allow_writes: ext.live_local.allow_live_writes,
+                        terminal: is_tty,
+                        wait_ms: *wait_ms,
+                        env,
+                    },
+                )
+            })
+            .transpose()
+    };
+    let mut live_bridge = match register_live_bridge() {
+        Ok(bridge) => bridge,
+        Err(e) => {
+            write_stderr_safe(&format!("{}\n", e.code()));
+            return 5;
+        }
     };
 
     if is_direct_app_map {
@@ -1165,26 +1178,38 @@ pub fn run_try_ext(
             }
         }
     } else {
-        match open_new_try(
-            &client,
-            &mut slot,
-            &captured,
-            cap_info.as_ref(),
-            cap_definitive,
-            primary_test,
-            effective_tab,
-            app_map_opt,
-            live_bridge.as_ref(),
-            opts,
-            &mut maint,
-        ) {
-            Ok(v) => v,
-            Err((code, msg)) => {
-                if let Some(ref b) = live_bridge {
-                    b.close(&client, None);
+        loop {
+            let had_repair = captured.recovery.has_extra();
+            match open_new_try(
+                &client,
+                &mut slot,
+                &captured,
+                cap_info.as_ref(),
+                cap_definitive,
+                primary_test,
+                effective_tab,
+                app_map_opt,
+                live_bridge.as_ref(),
+                opts,
+                &mut maint,
+            ) {
+                Ok(v) => break v,
+                Err((code, msg)) => {
+                    if let Some(ref b) = live_bridge {
+                        b.close(&client, None);
+                    }
+                    if !had_repair && captured.recovery.has_extra() {
+                        match register_live_bridge() {
+                            Ok(bridge) => {
+                                live_bridge = bridge;
+                                continue;
+                            }
+                            Err(e) => write_stderr_safe(&format!("{}\n", e.code())),
+                        }
+                    }
+                    write_stderr_safe(&format!("{}\n", normalize_runtime_hints(&msg, true)));
+                    return code;
                 }
-                write_stderr_safe(&format!("{}\n", normalize_runtime_hints(&msg, true)));
-                return code;
             }
         }
     };
@@ -1490,7 +1515,7 @@ fn open_new_try(
         req_body.insert("requestId".to_string(), Value::String(attempt_id.clone()));
         let req_val = Value::Object(req_body.clone());
         let r = client
-            .post_job_synced(
+            .post_scoped_job(
                 &MultipartJobRequest {
                     command: "try",
                     request_id: &attempt_id,
@@ -1499,10 +1524,10 @@ fn open_new_try(
                     prefer_wait_secs: Some(25),
                     accept_sse: false,
                 },
-                supports_blob_sync.then_some(captured.sources()),
+                captured,
+                supports_blob_sync,
                 false,
                 true,
-                |_| {},
             )
             .map_err(|e| (e.exit_code(), e.message().to_string()))?;
         if let Some(details) = extract_post_maintenance(&r) {
@@ -1514,6 +1539,15 @@ fn open_new_try(
         break (attempt_id, r);
     };
 
+    let repair_live_dependency = |doc: &Value| {
+        live_bridge.is_some()
+            && !captured.recovery.has_extra()
+            && crate::client::missing_dependency_paths(doc).any(|path| {
+                captured
+                    .recovery
+                    .add_missing(path, &std::collections::HashSet::new())
+            })
+    };
     let doc = if matches!(reply.status(), 200 | 202)
         && reply
             .json()
@@ -1536,6 +1570,9 @@ fn open_new_try(
             )
             .map_err(|e| (e.exit_code(), e.message().to_string()))?
     } else if matches!(reply.status(), 400 | 413 | 415 | 422) {
+        if let Some(doc) = reply.json() {
+            repair_live_dependency(doc);
+        }
         let err_msg = reply
             .json()
             .and_then(|v| {
@@ -1554,16 +1591,20 @@ fn open_new_try(
         })?
     };
     if doc.get("state").and_then(Value::as_str) == Some("refused") {
+        repair_live_dependency(&doc);
         let err_msg = doc
             .get("error")
             .and_then(|e| e.get("message").or_else(|| e.get("code")))
+            .or_else(|| doc.get("reason"))
+            .or_else(|| doc.pointer("/result/refusals/0/message"))
             .and_then(Value::as_str)
             .unwrap_or("Prompt Interpreter refused Try open.");
         return Err((4, err_msg.to_string()));
     }
     let res = doc.get("result").unwrap_or(&doc);
     let sess = res.get("session").unwrap_or(res);
-    let Some(sid) = extract_try_session_id(&doc, Some(&req_id)) else {
+    let Some(sid) = extract_try_session_id(&doc, Some(reply.retry_request_id().unwrap_or(&req_id)))
+    else {
         let err_msg = doc
             .get("error")
             .and_then(|e| e.get("message"))
@@ -1676,7 +1717,7 @@ fn open_standalone_prompt_cli_door(
         let attempt_id = Uuid::new_v4().to_string();
         req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
         let req_val = Value::Object(req_obj.clone());
-        let r = match client.post_job_synced(
+        let r = match client.post_scoped_job(
             &MultipartJobRequest {
                 command: "try",
                 request_id: &attempt_id,
@@ -1685,10 +1726,10 @@ fn open_standalone_prompt_cli_door(
                 prefer_wait_secs: Some(25),
                 accept_sse: false,
             },
-            supports_blob_sync.then_some(captured.sources()),
+            &captured,
+            supports_blob_sync,
             false,
             true,
-            |_| {},
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -1751,7 +1792,9 @@ fn open_standalone_prompt_cli_door(
         }
     };
 
-    let Some(session_id) = extract_try_session_id(&doc, Some(&req_id)) else {
+    let Some(session_id) =
+        extract_try_session_id(&doc, Some(reply.retry_request_id().unwrap_or(&req_id)))
+    else {
         write_stderr_safe("Prompt Interpreter did not return a session ID.\n");
         return 3;
     };

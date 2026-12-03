@@ -698,7 +698,7 @@ pub fn run_check_ext(
         .iter()
         .map(|t| t.path().to_string())
         .collect();
-    let captured = match capture_source(
+    let mut captured = match capture_source(
         &real_root,
         &CaptureSourceOptions {
             tests: Some(&test_paths),
@@ -732,6 +732,7 @@ pub fn run_check_ext(
             write_stderr_safe("live-local-manifest-in-source\n");
             return 2;
         }
+        captured.recovery.exclude_manifest(&mpath);
         let raw_text = match fs::read_to_string(&mpath) {
             Ok(t) => t,
             Err(_) => {
@@ -964,7 +965,7 @@ pub fn run_check_ext(
             }
             req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
             let req_body = Value::Object(req_obj.clone());
-            let r = match client.post_job_synced(
+            let r = match client.post_scoped_job(
                 &MultipartJobRequest {
                     command: "lint",
                     request_id: &attempt_id,
@@ -973,10 +974,10 @@ pub fn run_check_ext(
                     prefer_wait_secs: supports_wait_prefer.then_some(25),
                     accept_sse: true,
                 },
-                supports_blob_sync.then_some(captured.sources()),
+                &captured,
+                supports_blob_sync,
                 supports_source_upload,
                 !supports_blob_sync,
-                |_| {},
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1032,14 +1033,18 @@ pub fn run_check_ext(
                 return e.exit_code();
             }
         };
-        let _ = save_run_receipt(&state_dir, &batch_id, &req_id, &job);
+        let req_id = job
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or(&req_id);
+        let _ = save_run_receipt(&state_dir, &batch_id, req_id, &job);
 
         let fail_closed = lint_fail_closed(&job, &[], None);
         let state = job
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        if state == "passed" && fail_closed.is_none() {
+        if state == "passed" && fail_closed.is_none() && !captured.recovery.has_extra() {
             write_cached_lint(
                 &state_dir,
                 &CachedLintReceipt {
@@ -1072,7 +1077,10 @@ pub fn run_check_ext(
         lint_job_doc = Some(job);
     }
 
-    let use_pass_cache = !opts.fresh && !ci_disables_cache(env) && !live_local_enabled;
+    let use_pass_cache = !opts.fresh
+        && !ci_disables_cache(env)
+        && !live_local_enabled
+        && !captured.recovery.has_extra();
     let single_attempt = opts.no_restart_replacement || live_local_enabled;
     let batch_deadline = Instant::now()
         + Duration::from_secs(
@@ -1177,6 +1185,7 @@ pub fn run_check_ext(
 
         let started = Instant::now();
         let mut restarted_once = false;
+        let mut repaired_live_dependency = false;
         let mut omit_clause_table = false;
         let mut contended = false;
         let mut all_req_ids = Vec::new();
@@ -1204,7 +1213,7 @@ pub fn run_check_ext(
                             manifest,
                             root: &real_root,
                             state_dir: &state_dir,
-                            source_sha256: Some(captured.sha256()),
+                            source_sha256: Some(&captured.effective_sha256()),
                             allow_writes: ext.live_local.allow_live_writes,
                             terminal: is_tty,
                             wait_ms: live_wait_ms,
@@ -1269,7 +1278,7 @@ pub fn run_check_ext(
 
             let req_body = Value::Object(req_obj.clone());
             let step_deadline = (Instant::now() + per_test_timeout).min(batch_deadline);
-            let first_reply = match worker_client.post_job_synced(
+            let first_reply = match worker_client.post_scoped_job(
                 &MultipartJobRequest {
                     command: "check",
                     request_id: &req_id,
@@ -1278,10 +1287,10 @@ pub fn run_check_ext(
                     prefer_wait_secs: supports_wait_prefer.then_some(25),
                     accept_sse: true,
                 },
-                supports_blob_sync.then_some(captured.sources()),
+                &captured,
+                supports_blob_sync,
                 supports_source_upload,
                 !supports_blob_sync && selected_tests.len() <= 1,
-                |_| {},
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1375,7 +1384,7 @@ pub fn run_check_ext(
                 req_obj.remove("clause_table");
                 req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
                 let retry_body = Value::Object(req_obj);
-                match worker_client.post_job_synced(
+                match worker_client.post_scoped_job(
                     &MultipartJobRequest {
                         command: "check",
                         request_id: &req_id,
@@ -1384,10 +1393,10 @@ pub fn run_check_ext(
                         prefer_wait_secs: supports_wait_prefer.then_some(25),
                         accept_sse: true,
                     },
-                    supports_blob_sync.then_some(captured.sources()),
+                    &captured,
+                    supports_blob_sync,
                     supports_source_upload,
                     !supports_blob_sync && selected_tests.len() <= 1,
-                    |_| {},
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1495,7 +1504,34 @@ pub fn run_check_ext(
                     break row;
                 }
             };
+            if let Some(actual) = job
+                .get("requestId")
+                .and_then(Value::as_str)
+                .filter(|id| *id != req_id)
+            {
+                req_id = actual.to_string();
+                all_req_ids.push(req_id.clone());
+                if let Ok(mut guard) = slot_mutex.lock() {
+                    if let Some(ref mut slot) = *guard {
+                        slot.record_request_id(&req_id);
+                    }
+                }
+            }
             let _ = save_run_receipt(&state_dir, &batch_id, &req_id, &job);
+
+            if !repaired_live_dependency
+                && bridge
+                    .as_ref()
+                    .is_some_and(LocalCommandBridge::can_retry_before_commands)
+                && crate::client::missing_dependency_paths(&job).any(|path| {
+                    captured
+                        .recovery
+                        .add_missing(path, &captured.recovery.extra_paths())
+                })
+            {
+                repaired_live_dependency = true;
+                continue;
+            }
 
             if is_service_restarted(&job) && !restarted_once && !single_attempt {
                 restarted_once = true;
@@ -1527,6 +1563,7 @@ pub fn run_check_ext(
 
         // Single-scenario targeted slices & non-deterministic stories NEVER pollute the pass cache!
         if final_row.state == "passed"
+            && !captured.recovery.has_extra()
             && !is_targeted_slice
             && decl_cacheable
             && !live_local_enabled

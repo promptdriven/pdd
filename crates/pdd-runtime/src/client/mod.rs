@@ -21,7 +21,9 @@ pub use refusal::{
     refusal_job_from_http_reply, SseEvent,
 };
 
-use archive::{build_multipart_blobs, build_multipart_request, CapturedFile};
+use archive::{
+    build_multipart_blobs, build_multipart_request, CapturedFile, CapturedSource, SourceRecovery,
+};
 use auth::{authenticate, runtime_origin, RuntimeIdentity};
 use pdd_infra::redact::{cause_text, redact_secrets};
 use reqwest::blocking::{Client, Response};
@@ -70,9 +72,15 @@ pub struct HttpReply {
     retry_after_secs: Option<u64>,
     body_text: String,
     json: Option<Value>,
+    recovery: Option<Box<DependencyRetry>>,
+    retry_request_id: Option<String>,
 }
 
 impl HttpReply {
+    pub fn retry_request_id(&self) -> Option<&str> {
+        self.retry_request_id.as_deref()
+    }
+
     pub fn status(&self) -> u16 {
         self.status
     }
@@ -157,6 +165,121 @@ pub struct MultipartJobRequest<'a> {
     pub tar_bytes: &'a [u8],
     pub prefer_wait_secs: Option<u64>,
     pub accept_sse: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DependencyRetry {
+    source: SourceRecovery,
+    sent: HashSet<String>,
+    body: Value,
+    prefer_wait_secs: Option<u64>,
+    accept_sse: bool,
+}
+
+impl DependencyRetry {
+    fn retry(
+        &self,
+        client: &RuntimeClient,
+        command: &str,
+        refusal: &Value,
+    ) -> Result<Option<HttpReply>, RuntimeHttpError> {
+        if !missing_dependency_paths(refusal).any(|path| self.source.add_missing(path, &self.sent))
+        {
+            return Ok(None);
+        }
+        let mut body = self.body.clone();
+        let (Some(tar), _) = self.source.archive_with_extras(&mut body) else {
+            return Ok(None);
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        body["requestId"] = Value::String(id.clone());
+        let mut reply = client.post_multipart_job(
+            &MultipartJobRequest {
+                command,
+                request_id: &id,
+                request_json: &body,
+                tar_bytes: &tar,
+                prefer_wait_secs: self.prefer_wait_secs,
+                accept_sse: self.accept_sse,
+            },
+            |_| {},
+        )?;
+        reply.retry_request_id = Some(id);
+        Ok(Some(reply))
+    }
+}
+
+pub(crate) fn missing_dependency_paths(doc: &Value) -> impl Iterator<Item = &str> {
+    let arrays = [
+        "/refusals",
+        "/result/refusals",
+        "/result/problems",
+        "/result/report/problems",
+        "/result/report/program/refused_prompts",
+    ];
+    [
+        Some(doc),
+        doc.get("error"),
+        doc.pointer("/result/report/refusal"),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        arrays
+            .into_iter()
+            .filter_map(|pointer| doc.pointer(pointer).and_then(Value::as_array))
+            .flatten(),
+    )
+    .filter_map(|item| {
+        let code = item
+            .get("code")
+            .or_else(|| item.get("reason_code"))
+            .and_then(Value::as_str);
+        let message = item
+            .get("message")
+            .or_else(|| item.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let appearance = [
+            "Appearance mockup \"",
+            "Appearance stylesheet \"",
+            "Appearance style \"",
+            "Appearance CSS \"",
+            "Appearance asset \"",
+        ]
+        .into_iter()
+        .find_map(|prefix| message.split_once(prefix))
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .filter(|(_, rest)| rest.contains("missing from the upload"))
+        .map(|(path, _)| path);
+        if appearance.is_some() {
+            return appearance;
+        }
+        if !code.is_some_and(|s| {
+            s == "dependency-file-unreadable"
+                || (s.starts_with("appearance-")
+                    && (s.ends_with("-missing") || s.ends_with("-missing-file")))
+        }) {
+            return None;
+        }
+        let details = item.get("details");
+        [
+            details
+                .and_then(|d| d.get("dependency_path"))
+                .and_then(Value::as_str),
+            item.get("dependency_path").and_then(Value::as_str),
+            details.and_then(|d| d.get("path")).and_then(Value::as_str),
+            message
+                .split_once('"')
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .map(|(path, _)| path),
+            item.get("file").and_then(Value::as_str),
+            item.get("path").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +686,8 @@ impl RuntimeClient {
                 retry_after_secs,
                 body_text,
                 json: final_json,
+                recovery: None,
+                retry_request_id: None,
             });
         }
 
@@ -584,6 +709,8 @@ impl RuntimeClient {
             retry_after_secs,
             body_text,
             json,
+            recovery: None,
+            retry_request_id: None,
         })
     }
 
@@ -773,6 +900,67 @@ impl RuntimeClient {
             }
         }
         false
+    }
+
+    /// Attach one dependency repair to a scoped source submission. A repaired upload
+    /// uses a new job ID and source hash so the runtime cannot reuse the refusal.
+    pub fn post_scoped_job(
+        &self,
+        req: &MultipartJobRequest<'_>,
+        source: &CapturedSource,
+        blob_sync: bool,
+        dedup: bool,
+        inline_first: bool,
+    ) -> Result<HttpReply, RuntimeHttpError> {
+        let mut body = req.request_json.clone();
+        let (tar, sent) = source.recovery.archive_with_extras(&mut body);
+        let mut reply = if let Some(tar) = tar {
+            self.post_multipart_job(
+                &MultipartJobRequest {
+                    request_json: &body,
+                    tar_bytes: &tar,
+                    ..*req
+                },
+                |_| {},
+            )?
+        } else {
+            self.post_job_synced(
+                req,
+                blob_sync.then_some(source.sources()),
+                dedup,
+                inline_first,
+                |_| {},
+            )?
+        };
+        // Live callers must register again before submitting a new job ID.
+        if body.get("resource_setup").is_some() {
+            return Ok(reply);
+        }
+        let retry = DependencyRetry {
+            source: source.recovery.clone(),
+            sent,
+            body,
+            prefer_wait_secs: req.prefer_wait_secs,
+            accept_sse: req.accept_sse,
+        };
+        if let Some(doc) = reply
+            .json()
+            .filter(|doc| !job_identity_conflicts(doc, req.request_id, Some(req.command)))
+        {
+            if matches!(reply.status(), 400 | 422)
+                || doc
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| doc.get("error").is_some(), is_terminal_job_state)
+            {
+                if let Some(repaired) = retry.retry(self, req.command, doc)? {
+                    return Ok(repaired);
+                }
+            } else {
+                reply.recovery = Some(Box::new(retry));
+            }
+        }
+        Ok(reply)
     }
 
     pub fn post_multipart_job<F>(
@@ -1360,6 +1548,49 @@ impl RuntimeClient {
     }
 
     pub fn wait_for_run_reply<F>(
+        &self,
+        request_id: &str,
+        expected_command: &str,
+        initial_reply: &HttpReply,
+        opts: WaitRunOptions,
+        mut on_progress: F,
+    ) -> Result<Value, RuntimeHttpError>
+    where
+        F: FnMut(&str, Option<&Value>),
+    {
+        let mut actual_id = initial_reply.retry_request_id();
+        let mut doc = self.wait_for_run_reply_once(
+            actual_id.unwrap_or(request_id),
+            expected_command,
+            initial_reply,
+            opts,
+            &mut on_progress,
+        )?;
+        let repaired;
+        if let Some(retry) = initial_reply.recovery.as_ref().filter(|_| {
+            opts.deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
+        }) {
+            repaired = retry.retry(self, expected_command, &doc)?;
+            if let Some(reply) = &repaired {
+                actual_id = reply.retry_request_id();
+                doc = self.wait_for_run_reply_once(
+                    actual_id.unwrap_or(request_id),
+                    expected_command,
+                    reply,
+                    opts,
+                    on_progress,
+                )?;
+            }
+        }
+        if let (Some(id), Some(job)) = (actual_id, doc.as_object_mut()) {
+            job.entry("requestId")
+                .or_insert_with(|| Value::String(id.to_string()));
+        }
+        Ok(doc)
+    }
+
+    fn wait_for_run_reply_once<F>(
         &self,
         request_id: &str,
         expected_command: &str,

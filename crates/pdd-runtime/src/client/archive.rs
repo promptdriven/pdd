@@ -9,16 +9,18 @@ use pdd_core::discovery::{
 };
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
+use pdd_core::workspace::load_workspace_policy;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::resolve_commit;
-use pdd_infra::path::{join_posix, posix_dirname};
+use pdd_infra::git::{git_files, resolve_commit};
+use pdd_infra::path::{is_blocked_secret_path, is_canonical_repo_path, join_posix, posix_dirname};
 use pdd_infra::subprocess::run_direct_command;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -63,8 +65,106 @@ pub struct CapturedFileMeta {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct SourceRecovery {
+    root: PathBuf,
+    files: Arc<[CapturedFile]>,
+    extras: Arc<Mutex<BTreeMap<String, CapturedFile>>>,
+    manifest_path: Option<PathBuf>,
+}
+
+impl SourceRecovery {
+    pub(crate) fn exclude_manifest(&mut self, path: &Path) {
+        self.manifest_path = path.canonicalize().ok();
+    }
+
+    pub(crate) fn add_missing(&self, path: &str, sent: &HashSet<String>) -> bool {
+        if sent.contains(path)
+            || !is_canonical_repo_path(path)
+            || is_blocked_secret_path(&path.to_ascii_lowercase())
+            || self.files.iter().any(|file| file.path() == path)
+        {
+            return false;
+        }
+        let mut extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        if extras.contains_key(path) {
+            return true;
+        }
+        if self.manifest_path.as_ref().is_some_and(|manifest| {
+            self.root.join(path).canonicalize().ok().as_ref() == Some(manifest)
+        }) || !load_workspace_policy(&self.root).is_ok_and(|policy| policy.allows(path))
+            || !git_files(&self.root).is_ok_and(|paths| paths.iter().any(|p| p == path))
+        {
+            return false;
+        }
+        let ReadStatus::Ok(bytes) =
+            read_regular_bytes(&self.root, path, DEFAULT_MAX_FILE_BYTES, false)
+        else {
+            return false;
+        };
+        if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
+            return false;
+        }
+        extras.insert(path.to_string(), CapturedFile::new(path, bytes));
+        true
+    }
+
+    pub(crate) fn archive_with_extras(
+        &self,
+        body: &mut Value,
+    ) -> (Option<Vec<u8>>, HashSet<String>) {
+        let extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        if extras.is_empty() {
+            return (None, HashSet::new());
+        }
+        let tar = build_tar_entries(self.files.iter().chain(extras.values()));
+        body["source_sha256"] = Value::String(sha256_hex(&tar));
+        if let Some(commit) = body.get("source_commit").and_then(Value::as_str) {
+            let paths: Vec<_> = extras.keys().cloned().collect();
+            let head = git_head_blob_oids(&self.root, commit, &paths);
+            let mut dirty = body
+                .get("dirty_files")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            dirty.extend(
+                extras
+                    .values()
+                    .filter(|extra| {
+                        head.get(extra.path()) != Some(&git_blob_oid(extra.bytes(), commit))
+                    })
+                    .map(|extra| Value::String(extra.path().to_string())),
+            );
+            if !dirty.is_empty() {
+                dirty.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                dirty.dedup();
+                body["source_dirty"] = Value::Bool(true);
+                body["dirty_files"] = Value::Array(dirty);
+            }
+        }
+        (Some(tar), extras.keys().cloned().collect())
+    }
+
+    pub(crate) fn extra_paths(&self) -> HashSet<String> {
+        self.extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn has_extra(&self) -> bool {
+        !self
+            .extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CapturedSource {
-    sources: Vec<CapturedFile>,
+    pub(crate) recovery: SourceRecovery,
     tar_bytes: Vec<u8>,
     sha256: String,
     source_commit: Option<String>,
@@ -77,7 +177,7 @@ pub struct CapturedSource {
 
 impl CapturedSource {
     pub fn sources(&self) -> &[CapturedFile] {
-        &self.sources
+        &self.recovery.files
     }
 
     pub fn tar_bytes(&self) -> &[u8] {
@@ -86,6 +186,15 @@ impl CapturedSource {
 
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    pub(crate) fn effective_sha256(&self) -> String {
+        let mut body = serde_json::json!({});
+        self.recovery.archive_with_extras(&mut body);
+        body.get("source_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or(self.sha256())
+            .to_string()
     }
 
     pub fn source_commit(&self) -> Option<&str> {
@@ -113,11 +222,11 @@ impl CapturedSource {
     }
 
     pub fn total_bytes(&self) -> usize {
-        self.sources.iter().map(|f| f.bytes.len()).sum()
+        self.sources().iter().map(|f| f.bytes.len()).sum()
     }
 
     pub fn file_metas(&self) -> Vec<CapturedFileMeta> {
-        self.sources
+        self.sources()
             .iter()
             .map(|f| CapturedFileMeta {
                 path: f.path.clone(),
@@ -492,7 +601,11 @@ fn write_tar_header(buf: &mut Vec<u8>, name: &str, size: u64, typeflag: u8) {
 
 /// Build a deterministic POSIX ustar TAR archive from captured files.
 pub fn build_tar_archive(files: &[CapturedFile]) -> Vec<u8> {
-    let mut sorted: Vec<&CapturedFile> = files.iter().collect();
+    build_tar_entries(files)
+}
+
+fn build_tar_entries<'a>(files: impl IntoIterator<Item = &'a CapturedFile>) -> Vec<u8> {
+    let mut sorted: Vec<&CapturedFile> = files.into_iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut out = Vec::new();
@@ -1300,7 +1413,12 @@ pub fn capture_source(
     let source_dirty = !dirty_files.is_empty();
 
     Ok(CapturedSource {
-        sources,
+        recovery: SourceRecovery {
+            root: real_root,
+            files: sources.into(),
+            extras: Arc::new(Mutex::new(BTreeMap::new())),
+            manifest_path: None,
+        },
         tar_bytes,
         sha256,
         source_commit,
