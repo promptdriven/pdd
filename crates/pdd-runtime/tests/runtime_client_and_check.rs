@@ -240,6 +240,7 @@ fn appearance_assets_are_captured_for_every_reference_style() {
             "layout.css",
             "missing.ui.svg",
             "missing.css",
+            "credentials.css",
         ] {
             for link in [
                 format!("[layout]({asset})"),
