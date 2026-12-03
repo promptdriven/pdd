@@ -11,7 +11,7 @@ on:
         default: ''
         type: string
       dry_run:
-        description: 'Build and verify npm + PyPI packages without publishing'
+        description: 'Build and verify npm + native platform + PyPI packages without publishing'
         required: false
         default: false
         type: boolean
@@ -24,10 +24,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: build
+  prepare:
+    name: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -83,14 +83,7 @@ jobs:
         with:
           node-version: '22'
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-
-      - name: Verify GitHub Release, npm and PyPI version parity
+      - name: Verify GitHub Release, npm, PyPI, and Cargo version parity
         id: meta
         env:
           TARGET_TAG: ${{ steps.target.outputs.tag }}
@@ -116,7 +109,189 @@ jobs:
           console.log(`tag=${process.argv[2]}`);
           NODE
 
-      - name: Build npm tarball, Python wheel, and sdist once
+  build-native:
+    name: build-native (${{ matrix.platform_key }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_key: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+            ext: ""
+            static_musl: false
+            can_run_native: true
+          - platform_key: darwin-x64
+            target: x86_64-apple-darwin
+            runner: macos-latest
+            ext: ""
+            static_musl: false
+            can_run_native: false
+          - platform_key: linux-x64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            ext: ""
+            static_musl: true
+            can_run_native: true
+          - platform_key: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            ext: ""
+            static_musl: true
+            can_run_native: true
+          - platform_key: win32-x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: ".exe"
+            static_musl: false
+            can_run_native: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform_key }}
+          save-if: ${{ github.event_name == 'release' }}
+
+      - name: Install musl-tools (Linux static musl builds)
+        if: ${{ matrix.static_musl }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev
+
+      - name: Configure static musl C compiler and linker
+        if: ${{ matrix.static_musl }}
+        shell: bash
+        run: |
+          target_under="$(printf "%s" "${{ matrix.target }}" | tr "-" "_")"
+          target_upper="$(printf "%s" "${{ matrix.target }}" | tr "a-z-" "A-Z_")"
+          echo "CC_${target_under}=musl-gcc" >> "$GITHUB_ENV"
+          echo "AR_${target_under}=ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_upper}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
+      - name: Build release binaries (pdd, pdd-codex, pdd-claude)
+        shell: bash
+        run: |
+          cargo build --release --locked \
+            --target "${{ matrix.target }}" \
+            --bin pdd --bin pdd-codex --bin pdd-claude
+
+      - name: Verify zero glibc dependency on Linux musl binaries
+        if: ${{ matrix.static_musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in pdd pdd-codex pdd-claude; do
+            p="target/${{ matrix.target }}/release/$bin"
+            file "$p"
+            if readelf -d "$p" 2>/dev/null | grep -q "NEEDED.*libc\.so"; then
+              echo "FAIL: $bin links dynamically to libc.so" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify Mach-O x86_64 format (darwin-x64 cross-compile)
+        if: ${{ matrix.platform_key == 'darwin-x64' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in pdd pdd-codex pdd-claude; do
+            p="target/${{ matrix.target }}/release/$bin"
+            desc="$(file "$p")"
+            echo "$desc"
+            echo "$desc" | grep -q "Mach-O 64-bit executable x86_64"
+          done
+
+      - name: Native binary smoke tests
+        if: ${{ matrix.can_run_native }}
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="target/${{ matrix.target }}/release"
+          ext="${{ matrix.ext }}"
+          ver="$("$bin_dir/pdd${ext}" --version)"
+          echo "pdd --version => $ver"
+          test "$ver" = "$EXPECTED_VERSION"
+          "$bin_dir/pdd${ext}" --help >/dev/null
+          "$bin_dir/pdd-codex${ext}" --pdd-help >/dev/null
+          "$bin_dir/pdd-claude${ext}" --pdd-help >/dev/null
+
+      - name: Stage native binaries and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="dist/native/${{ matrix.platform_key }}"
+          mkdir -p "$out"
+          for bin in pdd pdd-codex pdd-claude; do
+            cp "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "$out/${bin}${{ matrix.ext }}"
+          done
+          (
+            cd "$out"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum pdd${{ matrix.ext }} pdd-codex${{ matrix.ext }} pdd-claude${{ matrix.ext }} > SHA256SUMS.txt
+            else
+              shasum -a 256 pdd${{ matrix.ext }} pdd-codex${{ matrix.ext }} pdd-claude${{ matrix.ext }} > SHA256SUMS.txt
+            fi
+          )
+          cat "$out/SHA256SUMS.txt"
+
+      - name: Upload platform binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdd-native-${{ matrix.platform_key }}
+          path: dist/native
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: build
+    needs: [prepare, build-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      py_version: ${{ needs.prepare.outputs.py_version }}
+      dist_tag: ${{ needs.prepare.outputs.dist_tag }}
+      is_prerelease: ${{ needs.prepare.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download all 5 native platform binary artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pdd-native-*
+          path: dist/native
+          merge-multiple: true
+
+      - name: Build npm tarball, 5 native platform packages, GitHub Release binaries, Python wheel, and sdist once
         run: |
           set -euo pipefail
           trap 'rm -rf python/pdd_cli/_bundled' EXIT
@@ -126,6 +301,11 @@ jobs:
           python -m pip install --upgrade pip build twine
           python -m build --outdir dist/pypi python
           python -m twine check dist/pypi/*
+          node scripts/stage-native-packages.mjs \
+            --native-dir dist/native \
+            --out-dir dist \
+            --stamp-root-tarball dist/npm/*.tgz
+          rm -rf dist/native
 
       - name: Upload tested release artifacts
         uses: actions/upload-artifact@v7
@@ -158,7 +338,7 @@ jobs:
           name: release-artifacts
           path: dist
 
-      - name: Run public and wheel evidence suites on exact built artifacts
+      - name: Run public, native platform package, and wheel evidence suites on exact built artifacts
         env:
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: |
@@ -171,6 +351,26 @@ jobs:
           # Run Area 1 evidence engine with public npm suite against the last public release.
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
             --base "$smoke_dir"/base/*.tgz --cand dist/npm/*.tgz --out "$smoke_dir/public-rows.json"
+
+          # Verify exact built @promptdriven/pdd + @promptdriven/pdd-linux-x64 resolve and run native Rust
+          # without PDD_NATIVE_BIN, and support instant PDD_USE_JS=1 rollback.
+          npm install --global --prefix "$smoke_dir/native" --ignore-scripts --no-audit --no-fund \
+            dist/npm/*.tgz dist/npm-platform/promptdriven-pdd-linux-x64-*.tgz
+          native_pdd="$smoke_dir/native/bin/pdd"
+          native_codex="$smoke_dir/native/bin/pdd-codex"
+          native_claude="$smoke_dir/native/bin/pdd-claude"
+          native_env=(env PATH="$smoke_dir/native/bin:$PATH" HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state" PDD_NO_UPDATE_CHECK=1 PDD_RUNTIME_URL=http://127.0.0.1:1)
+          rust_ver=$("${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" --version 2>"$smoke_dir/rust-ver.err")
+          test "$rust_ver" = "$EXPECTED_VERSION"
+          test ! -s "$smoke_dir/rust-ver.err"
+          "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_codex" --pdd-help >/dev/null
+          "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_claude" --pdd-help >/dev/null
+          js_ver=$("${native_env[@]}" PDD_USE_JS=1 "$native_pdd" --version 2>"$smoke_dir/js-ver.err")
+          test "$js_ver" = "$EXPECTED_VERSION"
+          test ! -s "$smoke_dir/js-ver.err"
+          cp -R test/fixtures/harbor "$smoke_dir/harbor"
+          git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
+          (cd "$smoke_dir/harbor" && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" lint --json >/dev/null && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" status --json >/dev/null)
 
           # Install exact built wheel offline and verify CLI entrypoints + wheel suite.
           python -m venv "$smoke_dir/venv"
@@ -189,10 +389,88 @@ jobs:
           node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
             --cand "$smoke_dir/venv/bin/pdd" --out "$smoke_dir/wheel-rows.json"
 
-  # Publish exact tested npm tarball automatically after verify passes (no manual approval gate).
+  # Publish all 5 platform binary packages BEFORE @promptdriven/pdd so optionalDependencies resolve immediately.
+  publish-npm-platforms:
+    name: publish-npm-platforms
+    needs: [build, verify]
+    if: ${{ github.event_name == 'release' || inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Download exact tested artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts
+          path: dist
+
+      - name: Publish all 5 native platform tarballs to npm and wait for live visibility
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          userconfig=$(mktemp)
+          trap 'rm -f "$userconfig"' EXIT
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$userconfig"
+          else
+            npm install -g npm@^11.5.1
+          fi
+
+          entries=$(node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("dist/native-manifest.json", "utf8"));
+            if (!Array.isArray(m.packages) || m.packages.length !== 5) {
+              throw new Error(`Expected 5 platform packages in native-manifest.json, found ${m.packages?.length ?? 0}`);
+            }
+            for (const p of m.packages) console.log(`${p.name}\t${p.tarball}`);
+          ')
+
+          while IFS=$'\t' read -r pkg_name rel_tarball; do
+            tarball="dist/$rel_tarball"
+            test -f "$tarball"
+            existing=$(npm view "${pkg_name}@${EXPECTED_VERSION}" version --registry https://registry.npmjs.org 2>/dev/null || true)
+            if [ "$existing" = "$EXPECTED_VERSION" ]; then
+              echo "${pkg_name}@${EXPECTED_VERSION} is already published on npm; skipping."
+              continue
+            fi
+            if [ -n "$NPM_TOKEN" ]; then
+              npm publish "$tarball" --userconfig "$userconfig" --registry https://registry.npmjs.org --ignore-scripts --access public --provenance --tag "$DIST_TAG"
+            else
+              npm publish "$tarball" --registry https://registry.npmjs.org --ignore-scripts --access public --provenance --tag "$DIST_TAG"
+            fi
+          done <<< "$entries"
+
+          # Wait until all 5 platform packages are served by npm before publishing @promptdriven/pdd.
+          while IFS=$'\t' read -r pkg_name _rel_tarball; do
+            ok=0
+            for attempt in $(seq 1 96); do
+              live=$(npm view "${pkg_name}@${EXPECTED_VERSION}" version --registry https://registry.npmjs.org 2>/dev/null || true)
+              if [ "$live" = "$EXPECTED_VERSION" ]; then
+                echo "npm serves ${pkg_name}@${EXPECTED_VERSION} (attempt $attempt)."
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Timed out waiting for npm to serve ${pkg_name}@${EXPECTED_VERSION}" >&2
+              exit 1
+            fi
+          done <<< "$entries"
+
+  # Publish exact tested @promptdriven/pdd tarball automatically after all 5 platform packages are live.
   publish-npm:
     name: publish-npm
-    needs: [build, verify]
+    needs: [build, verify, publish-npm-platforms]
     if: ${{ github.event_name == 'release' || inputs.dry_run != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -232,6 +510,31 @@ jobs:
             npm install -g npm@^11.5.1
             npm publish "$tarball" --registry https://registry.npmjs.org --ignore-scripts --access public --provenance --tag "$DIST_TAG"
           fi
+
+  # Attach standalone native binaries and SHA256SUMS.txt to the GitHub Release for direct downloads and self-update.
+  publish-github-assets:
+    name: publish-github-assets
+    needs: [build, verify]
+    if: ${{ (github.event_name == 'release' || inputs.dry_run != true) && needs.build.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download exact tested artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts
+          path: dist
+
+      - name: Upload standalone native binaries and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ needs.build.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TARGET_TAG" dist/github-release/* --repo "$REPO" --clobber
 
   # Publish exact tested PyPI wheel + sdist behind human approval (`environment: pypi-publish`).
   publish-pypi:
@@ -332,9 +635,16 @@ jobs:
           # Fresh live install from npm.
           npm install --global --prefix "$smoke_dir/live" --ignore-scripts --no-audit --no-fund "@promptdriven/pdd@$EXPECTED_VERSION"
           pdd="$smoke_dir/live/bin/pdd"
+          pdd_codex="$smoke_dir/live/bin/pdd-codex"
+          pdd_claude="$smoke_dir/live/bin/pdd-claude"
           export PATH="$smoke_dir/live/bin:$orig_path"
-          test "$("$pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
+          # Prove native Rust executes by default (no PDD_NATIVE_BIN) AND instant JS rollback works.
+          test "$(PDD_REQUIRE_RUST=1 "$pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/ver.err"
+          PDD_REQUIRE_RUST=1 "$pdd_codex" --pdd-help >/dev/null
+          PDD_REQUIRE_RUST=1 "$pdd_claude" --pdd-help >/dev/null
+          test "$(PDD_USE_JS=1 "$pdd" --version 2>"$smoke_dir/js-ver.err")" = "$EXPECTED_VERSION"
+          test ! -s "$smoke_dir/js-ver.err"
           "$pdd" --help >/dev/null
           : > "$HOME/.gemini/config/mcp_config.json"
           "$pdd" setup --yes >"$smoke_dir/setup.out"
@@ -365,8 +675,10 @@ jobs:
             "$smoke_dir/upg/bin/pdd" setup --yes >/dev/null
             env -u PDD_NO_UPDATE_CHECK "$smoke_dir/upg/bin/pdd" upgrade
           fi
-          test "$("$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
+          test "$(PDD_REQUIRE_RUST=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/upg-ver.err"
+          test "$(PDD_USE_JS=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-js-ver.err")" = "$EXPECTED_VERSION"
+          test ! -s "$smoke_dir/upg-js-ver.err"
 
   verify-published-pypi:
     name: verify-published-pypi (${{ matrix.os }})
@@ -402,8 +714,9 @@ jobs:
                 import { readFileSync } from "node:fs";
                 const data = JSON.parse(readFileSync(0, "utf8"));
                 process.exit(data?.info?.version === process.argv[1] && Array.isArray(data?.urls) && data.urls.length > 0 ? 0 : 1);
-              ' -- "$EXPECTED_PY_VERSION" 2>/dev/null; then
-              echo "PyPI serves pdd-cli==$EXPECTED_PY_VERSION (attempt $attempt)."
+              ' -- "$EXPECTED_PY_VERSION" 2>/dev/null \
+              && curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null | grep -Fq "pdd_cli-${EXPECTED_PY_VERSION}-"; then
+              echo "PyPI serves pdd-cli==$EXPECTED_PY_VERSION in both JSON and /simple/ (attempt $attempt)."
               exit 0
             fi
             sleep 5
