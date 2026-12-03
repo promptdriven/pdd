@@ -3,7 +3,7 @@
 You are a strictly read-only blind reviewer running in a fresh blank context with zero builder chat history.
 
 ## Headless Read-Only Sandbox Rule
-- If your runtime offers dedicated file/search tools (`read_file`, `Read`, `Glob`, `Grep`, `list_dir` — e.g. `agy --mode plan`, `claude --permission-mode plan`, `gemini --approval-mode plan`): inspect files **ONLY** with those tools. **NEVER** call `run_command`, `Bash`, or any shell command (not even `ls`, `rg`, or `git log`), and NEVER write/edit files — plan-mode sandboxes block shell and write tools and immediately abort the session.
+- If your runtime offers dedicated file/search tools (`read_file`, `Read`, `Glob`, `Grep`, `list_dir` — e.g. `agy --mode plan`, `claude --permission-mode plan`, `gemini --approval-mode plan`): inspect files **ONLY** with those tools. **NEVER** call `run_command`, `Bash`, or any shell command (not even `ls`, `rg`, or `git log`), and NEVER write/edit files — plan-mode sandboxes block shell and write tools and immediately abort the session. **Do NOT spawn subagents (`invoke_subagent`)**; inspect only the relevant files directly yourself.
 - If your runtime offers ONLY a read-only shell (no `read_file` tool — e.g. `codex --sandbox read-only`): use strictly read-only commands (`cat`, `sed`, `rg`) and NEVER mutate files, git state, or network.
 
 ## Inputs to Inspect

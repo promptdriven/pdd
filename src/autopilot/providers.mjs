@@ -228,9 +228,14 @@ export function parseProviderOutput(rawOpts = {}) {
   const json = fileJson ?? parsed.json;
   let status = exitCode === 0 ? 'ok' : 'error';
   let frameError = planIgnored ? 'agy --mode plan had no effect' : parsed.frameError;
-  if (parsed.deniedActions.length > 0) { status = 'denied'; frameError = frameError || `provider denied ${parsed.deniedActions.length} action(s)`; }
+  const hasStructuredJson = isObj(json) && Object.keys(json).length > 0;
+  const recoveredDenied = parsed.deniedActions.length > 0 && exitCode === 0 && !planIgnored && !parsed.frameError && hasStructuredJson;
+  if (parsed.deniedActions.length > 0) {
+    if (recoveredDenied) warnings.push(redactOutbound(`provider soft-denied ${parsed.deniedActions.length} action(s) and recovered with valid JSON`));
+    else { status = 'denied'; frameError = frameError || `provider denied ${parsed.deniedActions.length} action(s)`; }
+  }
   if (planIgnored) status = 'plan_mode_ignored';
-  const ok = exitCode === 0 && parsed.deniedActions.length === 0 && !planIgnored && !frameError;
+  const ok = exitCode === 0 && (parsed.deniedActions.length === 0 || recoveredDenied) && !planIgnored && !frameError;
   const rawErr = ok ? null : (frameError || stderr.trim() || `provider exited with code ${exitCode}`);
   return {
     ok, text: parsed.text, json, status, conversationId: null, numTurns: parsed.numTurns,

@@ -182,9 +182,18 @@ test('#155 regression: agy 1.5.22 stream-json parsing (step_update + nested resu
   assert.equal(parsed.json.verdict, 'PASS');
   assert.equal(parsed.json.all_phases_complete, true);
 
-  // Nested denied_actions inside agy result fails closed
+  // Unrecovered denied_actions (empty JSON or error status) still fails closed
   const agyDenied = JSON.stringify({ event: 'result', result: { status: 'success', denied_actions: [{ tool: 'write_file' }], response: '{}' } });
   const parsedDenied = parseProviderOutput({ providerName: 'agy', stdout: agyDenied, stderr: '', exitCode: 0 });
   assert.equal(parsedDenied.ok, false);
   assert.equal(parsedDenied.status, 'denied');
+
+  // #173 regression: soft-denied action where agent cleanly recovers (exitCode=0, no error frame, valid non-empty JSON) succeeds with warning
+  const agyRecovered = JSON.stringify({ event: 'result', result: { status: 'success', denied_actions: [{ tool: 'Bash' }], response: '```json\n{"outcome":"ready","brief_markdown":"## Root Cause"}\n```' } });
+  const parsedRec = parseProviderOutput({ providerName: 'agy', stdout: agyRecovered, stderr: '', exitCode: 0 });
+  assert.equal(parsedRec.ok, true);
+  assert.equal(parsedRec.status, 'ok');
+  assert.equal(parsedRec.json.outcome, 'ready');
+  assert.equal(parsedRec.deniedActions.length, 1);
+  assert.ok(parsedRec.warnings.some(w => /soft-denied/i.test(w)));
 });
