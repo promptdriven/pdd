@@ -22,8 +22,8 @@ const parse = argv => { try { return { plan: parseArgv(argv) }; } catch (error) 
 const oracle = (command, tail) => ['try', 'simulate', 'sim'].includes(command)
   ? [command, '<PROMPT.md|STORY>']
   : tail.includes('--lint') ? ['check --lint', 'lint'] : ['check', 'test'];
-const QUIET = [{ quiet: ['-V'], main: ['--version'] }, { quiet: ['update'], main: ['upgrade'] }];
-const HEADS = { '--version': [[], ['extra']], upgrade: [[], ['--main']] };
+const QUIET = [{ quiet: ['-V'], main: ['--version'] }];
+const HEADS = { '--version': [[], ['extra']] };
 
 // The input range: every option of the check, lint, and direct try routes, each without a value, with a good value and with bad values.
 function optionSamples() {
@@ -186,7 +186,7 @@ test('shell completion offers no removed or quiet name in any context', t => {
       }
     });
     const at = context => all[contexts.findIndex(item => words(item) === context)];
-    for (const name of ['test', 'lint']) assert.ok(at('').includes(name), `${shell}: root offers ${name}`);
+    for (const name of ['test', 'lint', 'update']) assert.ok(at('').includes(name), `${shell}: root offers ${name}`);
     assert.deepEqual(at('--tab').sort(), ['call', 'screen', 'terminal', 'world']);
   }
   t.diagnostic(`bounds: ${contexts.length} contexts x ${SHELLS.join(', ')}`);

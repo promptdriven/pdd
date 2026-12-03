@@ -18,7 +18,7 @@ const capture = () => ({ text: '', write(value) { this.text += value; } });
 
 // Wrong: deleting the adapter leaves private catalog/validator routes or unknown help succeeds.
 test('ALPHA1: only local plans are admitted without Host disposition or forwarded arguments', () => {
-  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
+  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'update', 'doctor', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
   for (const argv of [[], ['--help'], ['-h'], ['help'], ['--version'], ['completion', 'bash'],
     ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['autopilot', 'status'], ['metrics'], ['metrics', '--repo', 'a/b', '--repo', 'c/d', '--tz', 'UTC', '--day-start', '09:00', '--window', '24h', '--json'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--files'], ['status', '--files', '--all'], ['status', '--changed', '--json'], ['status', '--changed', '--branch', '--check', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product'], ['product', '--help'], ['autopilot', '--help'], ['metrics', '--help']]) {
     const input = [...argv], plan = parseArgv(input);
@@ -38,11 +38,11 @@ test('ALPHA1: only local plans are admitted without Host disposition or forwarde
   }
 });
 
-test('update invokes the upgrade handler with the requested release channel', async () => {
+test('pdd update selects the requested release channel', async () => {
   const channels = [];
-  const cliUpgrade = { runCliUpgrade({ main }) { channels.push(main); return 0; } };
+  const cliUpdate = { runCliUpdate({ main }) { channels.push(main); return 0; } };
   for (const options of [[], ['--main']]) {
-    assert.equal(await runPdd(['update', ...options], { cliUpgrade, stdout: capture(), stderr: capture() }), 0);
+    assert.equal(await runPdd(['update', ...options], { cliUpdate, stdout: capture(), stderr: capture() }), 0);
   }
   assert.deepEqual(channels, [false, true]);
 });

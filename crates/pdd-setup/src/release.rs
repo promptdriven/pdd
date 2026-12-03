@@ -248,7 +248,7 @@ pub fn check_release_notice(opts: &ReleaseNoticeOptions<'_>) -> Option<String> {
     }
 
     let message = format!(
-        "A newer PDD release is available ({base_version} -> {latest_version}). To update, run: pdd upgrade"
+        "A newer PDD release is available ({base_version} -> {latest_version}). To update, run: pdd update"
     );
     if opts.is_version_command {
         return Some(message);

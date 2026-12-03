@@ -329,7 +329,7 @@ pub fn classify_http_access_error(
 
     if status == 426 || code == "client-too-old" || code == "update-required" {
         let detail = if server_msg.is_empty() {
-            "Run `pdd upgrade` to update pdd.".to_string()
+            "Run `pdd update` to update pdd.".to_string()
         } else {
             server_msg
         };

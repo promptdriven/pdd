@@ -14,7 +14,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd .` | Open a live preview of the whole project. |
 | `pdd test` | Check your Stories against your prompts. |
 | `pdd prove` | Check that the real code does what the prompts say. |
-| `pdd upgrade` | Update pdd and the skill. You can also type `pdd update`. |
+| `pdd update` | Update pdd and the skill. |
 
 `pdd .` and `pdd test` run on the PDD interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
 
@@ -24,7 +24,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 | Group | Commands |
 |---|---|
-| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd upgrade`, `pdd doctor` |
+| [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd doctor` |
 | [Check, try and prove prompts](#check-try-and-prove-prompts) | `pdd lint`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
@@ -42,7 +42,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --files [--all] [--json]` | List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls). |
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
-| `pdd upgrade [--main]` | Upgrade a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills. |
+| `pdd update [--main]` | Update a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills. |
 | `pdd doctor [--json]` | Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 <!-- END GENERATED: cli-commands:setup -->
 

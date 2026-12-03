@@ -1,10 +1,10 @@
 # Use one name for each command
 
-As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, and direct `pdd <PROMPT.md|STORY|.>` execution while retired names (`check`, `try`, `simulate`, `sim`, `workflow`) refuse clearly, so that every command has one obvious form.
+As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, `pdd update`, and direct `pdd <PROMPT.md|STORY|.>` execution while retired names (`check`, `try`, `simulate`, `sim`, `workflow`) refuse clearly, so that every command has one obvious form.
 
 ## Acceptance criteria
 
-1. `pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd upgrade`, never says "pdd check", "pdd try", "pdd sim", "pdd simulate", or "Simulator", prints nothing to stderr, and exits with code 0. `pdd update` runs `pdd upgrade` with the same options, and `pdd update --help` shows upgrade help.
+1. `pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd update`, never says "pdd check", "pdd try", "pdd sim", "pdd simulate", or "Simulator", prints nothing to stderr, and exits with code 0. `pdd update --main` selects the latest commit on main, and `pdd update --help` lists `--main`.
 2. `pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0.
 3. `pdd lint --help` lists the `pdd lint` forms including `pdd lint --ai`, prints nothing to stderr, and exits with code 0.
 4. `pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects.
@@ -16,6 +16,8 @@ As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, and dir
 `pdd test`, `pdd lint`, and direct `pdd <PROMPT.md|STORY|.>` keep every supported option, effect, exit code, and wire contract (`check` and `try` wire commands, `/v1/try/...` paths, `.pdd/try` folder, scenario `"simulation"` keys, and `try_*` MCP tool names).
 
 ## Rules to check
+
+- The former update command name is an unknown command and runs nothing, even with a help flag.
 
 - Retired names (`check`, `check --lint`, `try`, `simulate`, `sim`, `workflow`) run nothing before refusing with exit 2 and one stderr line. Forbidden: help on stdout, a second line, a usage error about another option, "Unknown command", or any alias that still runs a removed name.
 - No user-facing line that pdd writes itself names `pdd check`, `pdd try`, `pdd sim`, `pdd simulate`, or "Simulator", except the removal lines.

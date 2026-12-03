@@ -12,7 +12,7 @@ Own `src/release-notice.mjs`. Export `parseReleaseVersion(value)`, `isNewerRelea
   - Resolve the cache path as `join(ports.stateHome, 'pdd', 'release-check.json')` when `ports.stateHome` is explicitly injected, else `join(resolvePddStateBase(env), 'release-check.json')` (honoring `PDD_STATE_DIR` > `XDG_STATE_HOME/pdd` > `HOME/.local/state/pdd`). Write atomically (`0600` file, `0700` dir).
   - Return `null` immediately with zero writes or network calls when `PDD_NO_UPDATE_CHECK=1`, `PDD_PATH_PROBE=1`, `CI`, `PDD_AGENT_SESSION`, or `PDD_AUTOPILOT_CONTEXT` is set.
   - Refresh from `https://api.github.com/repos/promptdriven/pdd/releases?per_page=10` (1s timeout) at most once every 24h (`86400000` ms), and only when `ports.fetchLatestRelease` is injected or `interactive` is true outside `NODE_TEST_CONTEXT`. Record a 1-hour error backoff on failure.
-- **Notice rule:** emit `A newer PDD release is available (CURRENT -> LATEST). To update, run: pdd upgrade` on `isVersionCommand: true` whenever newer, or at most once per 24h on interactive commands.
+- **Notice rule:** emit `A newer PDD release is available (CURRENT -> LATEST). To update, run: pdd update` on `isVersionCommand: true` whenever newer, or at most once per 24h on interactive commands.
 
 ## Dependencies
 

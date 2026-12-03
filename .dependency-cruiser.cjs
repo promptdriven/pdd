@@ -10,7 +10,7 @@
 const CLI =
   '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors)\\.mjs$)';
 const SETUP =
-  '(?:^src/setup/|^src/(?:skills-install|agent-mcp-setup|project-setup|setup-interaction|cli-upgrade)\\.mjs$)';
+  '(?:^src/setup/|^src/(?:skills-install|agent-mcp-setup|project-setup|setup-interaction|cli-update)\\.mjs$)';
 const CORE =
   '(?:^src/core/|^src/(?:interpreter-version|file-owner|repo-hygiene-lint|story-lint|runtime-seam|scenario-compile|test-selection|compiled-test|svg-layout|screen-compare|screen-design-check|product|product-documents|prompt-tests-words|approval-evidence)\\.mjs$|^src/(?:product|screen-|test-suite-)[^/]*\\.mjs$)';
 const ACCOUNTS =

@@ -48,7 +48,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
   assert.ok(autopilotIdx < accountsIdx, 'Autopilot comes before Cloud accounts');
   assert.ok(accountsIdx < helpIdx, 'Cloud accounts comes before Help');
 
-  // Chronological Core PDD workflow order: status -> owner -> lint -> lint --ai (recommended) -> test -> direct run -> prove -> upgrade
+  // Chronological Core PDD workflow order: status -> owner -> lint -> lint --ai (recommended) -> test -> direct run -> prove -> update
   const coreBlock = baseline.slice(coreIdx, productIdx);
   const orderedCore = [
     '  pdd status [--files|--changed]',
@@ -59,7 +59,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
     '  pdd <PROMPT.md|STORY|.>',
     '  pdd prove [--base REF]',
     '  pdd vector export [INPUT]',
-    '  pdd upgrade [--main]',
+    '  pdd update [--main]',
   ];
   let prev = -1;
   for (const needle of orderedCore) {
@@ -70,7 +70,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
   assert.match(coreBlock, /pdd lint --ai .*recommended/);
 
   // Removed and plumbing commands stay out of everyday root help
-  assert.doesNotMatch(baseline, /\bpdd (?:graph|contracts|files|update)\b/);
+  assert.doesNotMatch(baseline, /\bpdd (?:graph|contracts|files)\b/);
   assert.doesNotMatch(baseline, /\bpdd (?:mcp|jobs|completion)\b/);
   assert.doesNotMatch(baseline, /Feature Map/);
   assert.doesNotMatch(baseline, /skills\/pdd\/SKILL\.md/);
@@ -108,8 +108,8 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
 });
 
 test('3496: focused family and command help exposes clean everyday help and complete --help --all options within 80 columns', async () => {
-  const conciseFamilies = new Set(['test', 'prove', '.', 'setup', 'init', 'doctor', 'upgrade']);
-  const families = ['status', 'owner', 'test', 'lint', 'prove', '.', 'setup', 'init', 'doctor', 'upgrade', 'accounts', 'product', 'autopilot', 'metrics'];
+  const conciseFamilies = new Set(['test', 'prove', '.', 'setup', 'init', 'doctor', 'update']);
+  const families = ['status', 'owner', 'test', 'lint', 'prove', '.', 'setup', 'init', 'doctor', 'update', 'accounts', 'product', 'autopilot', 'metrics'];
   for (const family of families) {
     const res = await runHelp([family, '--help']);
     assert.equal(res.exit, 0, `${family} --help`);
@@ -142,7 +142,7 @@ test('3496: focused family and command help exposes clean everyday help and comp
   const dotHelpLines = (await runHelp(['.', '--help'])).stdout.replace(/\n$/, '').split('\n');
   assert.ok(dotHelpLines.length <= 22, `expected <= 22 lines in pdd . --help, got ${dotHelpLines.length}`);
   const setupHelp = (await runHelp(['setup', '--help'])).stdout;
-  assert.doesNotMatch(setupHelp, /--upgrade/);
+  assert.doesNotMatch(setupHelp, /--update/);
 
   // Autopilot start focused help exposes clean options
   const startHelp = renderHelp(['autopilot', 'start']);

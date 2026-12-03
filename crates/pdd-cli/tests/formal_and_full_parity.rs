@@ -84,7 +84,8 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     assert!(removed_checked >= 100);
 
     // 2. Quiet aliases use the same route, options, help, and errors.
-    for (alias, name) in [("-V", "--version"), ("update", "upgrade")] {
+    {
+        let (alias, name) = ("-V", "--version");
         for tail in [&[][..], &["--main"][..], &["--help"][..], &["extra"][..]] {
             let argv = |word: &str| {
                 std::iter::once(word)

@@ -135,7 +135,7 @@ function seedSplitSkill(parent, name, { version = '0.1.39', marked = false } = {
   }
 }
 
-test('E2E1 (#3645): real npm-packed tarball upgrade hops (0.1.42 split -> candidate 0.1.50 -> future 9.9.9 restructured skill) succeed with zero ENOENT', t => {
+test('E2E1 (#3645): real npm-packed tarball update hops (0.1.42 split -> candidate 0.1.50 -> future 9.9.9 restructured skill) succeed with zero ENOENT', t => {
   const sandbox = makeTemp(t, 'pdd-e2e-tarball-hop-');
   const home = join(sandbox, 'home');
   const prefix = join(sandbox, 'npm-prefix');
@@ -164,7 +164,7 @@ test('E2E1 (#3645): real npm-packed tarball upgrade hops (0.1.42 split -> candid
   });
 
   // Build realistic future v9.9.9 tarball where `skills/pdd/` is renamed to `skills/pdd-next/` (and `pdd` is retired!).
-  // If pre-upgrade 0.1.50 ran its in-RAM `PDD_SKILL_NAMES=['pdd']` against the upgraded v9.9.9 root, it would crash with ENOENT.
+  // If pre-update 0.1.50 ran its in-RAM `PDD_SKILL_NAMES=['pdd']` against the updated v9.9.9 root, it would crash with ENOENT.
   const future999Tgz = makeDerivedTarball(candidateTgz, sandbox, 'pdd-9.9.9', pkgDir => {
     const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
     manifest.version = '9.9.9';
@@ -197,15 +197,15 @@ test('E2E1 (#3645): real npm-packed tarball upgrade hops (0.1.42 split -> candid
   }
   assert.equal(existsSync(join(home, '.agents/skills/pdd')), false);
 
-  // Now upgrade prefix from v0.1.42 -> candidate 0.1.50 via real npm offline install and run real `pdd setup --upgrade`.
+  // Now update prefix from v0.1.42 -> candidate 0.1.50 via real npm offline install and run real `pdd setup --update`.
   const installed50 = installGlobalTarball(prefix, candidateTgz, npmEnv);
-  // Before setup --upgrade, candidate `pdd --version` must warn loudly about the 7 stranded 0.1.42 retired skills!
+  // Before setup --update, candidate `pdd --version` must warn loudly about the 7 stranded 0.1.42 retired skills!
   const verBefore50 = spawnSync(process.execPath, [installed50.binEntry, '--version'], { cwd, env: bin42Env, encoding: 'utf8', timeout: 15000 });
   assert.equal(verBefore50.status, 0);
   assert.equal(verBefore50.stdout, `${CANDIDATE_VERSION}\n`);
   assert.match(verBefore50.stderr, /Retired PDD skills remain in .*\.agents\/skills/);
 
-  const upg50 = spawnSync(process.execPath, [installed50.binEntry, 'setup', '--upgrade'], { cwd, env: bin42Env, encoding: 'utf8', timeout: 20000 });
+  const upg50 = spawnSync(process.execPath, [installed50.binEntry, 'setup', '--update'], { cwd, env: bin42Env, encoding: 'utf8', timeout: 20000 });
   assert.equal(upg50.status, 0, upg50.stderr);
   assert.match(upg50.stdout, /Removed retired PDD skills from .*\.agents\/skills/);
   assert.match(upg50.stdout, /Installed 1 PDD skill to .*\.agents\/skills: pdd/);
@@ -219,7 +219,7 @@ test('E2E1 (#3645): real npm-packed tarball upgrade hops (0.1.42 split -> candid
   assert.equal(verAfter50.stdout, `${CANDIDATE_VERSION}\n`);
   assert.equal(verAfter50.stderr, '');
 
-  // Hop 2 (THE #3645 PROOF!): Execute REAL `node <0.1.50>/bin/pdd.mjs upgrade` targeting future `9.9.9` where `skills/pdd/` is deleted and renamed to `skills/pdd-next/`!
+  // Hop 2 (THE #3645 PROOF!): Execute REAL `node <0.1.50>/bin/pdd.mjs update` targeting future `9.9.9` where `skills/pdd/` is deleted and renamed to `skills/pdd-next/`!
   // Local loopback HTTP/gh shim serves release `v9.9.9`; local npm wrapper redirects `@promptdriven/pdd@9.9.9` to REAL `npm install --global --offline <future999Tgz>`.
   const shimBin = join(sandbox, 'hop-shims');
   const realNpm = execFileSync('which', ['npm'], { env: npmEnv, encoding: 'utf8' }).trim();
@@ -246,22 +246,22 @@ process.exit(res.status ?? 1);
 `,
   );
 
-  // Use a net-guard preload that forces fetch('https://api.github.com/...') to fail cleanly so cli-upgrade falls back to our offline `gh api` shim,
-  // while the real installed 0.1.50 binary runs real `npm install` of 9.9.9.tgz and spawns the real newly installed 9.9.9 `bin/pdd.mjs setup --upgrade`!
+  // Use a net-guard preload that forces fetch('https://api.github.com/...') to fail cleanly so cli-update falls back to our offline `gh api` shim,
+  // while the real installed 0.1.50 binary runs real `npm install` of 9.9.9.tgz and spawns the real newly installed 9.9.9 `bin/pdd.mjs setup --update`!
   const hopEnv = {
     ...npmEnv,
     PATH: `${shimBin}${delimiter}${join(prefix, 'bin')}${delimiter}${nodeOnlyBin}:/usr/bin:/bin`,
   };
   const hopRes = spawnSync(
     process.execPath,
-    ['--import', join(REPO_ROOT, 'test/helpers/test-net-guard.mjs'), installed50.binEntry, 'upgrade'],
+    ['--import', join(REPO_ROOT, 'test/helpers/test-net-guard.mjs'), installed50.binEntry, 'update'],
     { cwd, env: hopEnv, encoding: 'utf8', timeout: 60000 },
   );
   assert.equal(hopRes.status, 0, `stdout:\n${hopRes.stdout}\nstderr:\n${hopRes.stderr}`);
   assert.doesNotMatch(hopRes.stderr, /ENOENT/);
   assert.ok(
-    hopRes.stdout.includes(`Upgraded pdd ${CANDIDATE_VERSION} -> 9.9.9 (v9.9.9).`),
-    `unexpected upgrade stdout:\n${hopRes.stdout}`,
+    hopRes.stdout.includes(`Updated pdd ${CANDIDATE_VERSION} -> 9.9.9 (v9.9.9).`),
+    `unexpected update stdout:\n${hopRes.stdout}`,
   );
   assert.match(hopRes.stdout, /Installed 1 PDD skill to .*\.agents\/skills: pdd-next/);
   assert.match(hopRes.stdout, /Removed retired PDD skills from .*\.agents\/skills: pdd/);
@@ -380,7 +380,7 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
   }
 
   // --- Persona 3: Serhan persona (unmarked 0.1.39 pdd-skills folders + relative Claude symlinks + non-PDD skills + 0-byte mcp_config.json) ---
-  for (const mode of ['--yes', '--upgrade']) {
+  for (const mode of ['--yes', '--update']) {
     const home = join(sandbox, `p3-serhan-${mode.slice(2)}`);
     const cwd = join(sandbox, `p3-cwd-${mode.slice(2)}`);
     mkdirSync(join(home, '.agents/skills'), { recursive: true });
@@ -421,7 +421,7 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
       assert.deepEqual(JSON.parse(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8')).mcpServers.pdd.args, [installed.binEntry, 'mcp']);
     } else {
       assert.doesNotMatch(res.stdout, /Done!|GitHub CLI/);
-      assert.equal(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8'), '', '--upgrade leaves unregistered 0-byte mcp_config.json untouched');
+      assert.equal(readFileSync(join(home, '.gemini/config/mcp_config.json'), 'utf8'), '', '--update leaves unregistered 0-byte mcp_config.json untouched');
     }
 
     const afterVer = runInstalled(home, cwd, ['--version']);
@@ -459,7 +459,7 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
     assert.equal(afterVer.stderr, '');
   }
 
-  // --- Persona 5: Developer checkout symlink + `--upgrade` MCP refresh (and unregistered agent untouched) ---
+  // --- Persona 5: Developer checkout symlink + `--update` MCP refresh (and unregistered agent untouched) ---
   {
     const home = join(sandbox, 'p5-dev');
     const cwd = join(sandbox, 'p5-cwd');
@@ -491,7 +491,7 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
       JSON.stringify({ mcpServers: { pdd: { command: '/old/node', args: ['/old/pdd/bin/pdd.mjs', 'mcp'], env: { DEV_KEEP: '3' } } } }) + '\n',
     );
 
-    const upg = runInstalled(home, cwd, ['setup', '--upgrade'], [fakeBin]);
+    const upg = runInstalled(home, cwd, ['setup', '--update'], [fakeBin]);
     assert.equal(upg.status, 0, upg.stderr);
     assert.equal(lstatSync(join(home, '.agents/skills/pdd')).isSymbolicLink(), true, 'dev pdd symlink untouched');
     assert.equal(lstatSync(join(home, '.agents/skills/pdd-bug')).isSymbolicLink(), true, 'dev git-checkout pdd-bug symlink untouched');
@@ -517,13 +517,13 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
     assert.equal(existsSync(join(home, '.gemini/settings.json')), false, 'unregistered Gemini CLI must not be created');
     assert.doesNotMatch(upg.stdout, /Register these|GitHub CLI|Done!/);
 
-    // Even when ~/.gemini/settings.json exists with user preferences (no `pdd` entry), `--upgrade` leaves it byte-identical.
+    // Even when ~/.gemini/settings.json exists with user preferences (no `pdd` entry), `--update` leaves it byte-identical.
     const gemSettingsPath = join(home, '.gemini/settings.json');
     const gemRaw = '{\n  "theme": "dark"\n}\n';
     writeFileSync(gemSettingsPath, gemRaw);
-    const upg2 = runInstalled(home, cwd, ['setup', '--upgrade'], [fakeBin]);
+    const upg2 = runInstalled(home, cwd, ['setup', '--update'], [fakeBin]);
     assert.equal(upg2.status, 0, upg2.stderr);
     assert.equal(readFileSync(gemSettingsPath, 'utf8'), gemRaw, 'unregistered existing settings.json stays byte-identical');
-    assert.equal(upg2.stdout, '', 'second --upgrade run is completely quiet when already current');
+    assert.equal(upg2.stdout, '', 'second --update run is completely quiet when already current');
   }
 });

@@ -38,7 +38,7 @@ A help topic is a word after `help` that the catalog's `help` route lists as a t
 
 ## Quiet names
 
-A quiet alias (`-V` for `--version` or `update` for `upgrade`) parses like the prefix of its route: same operands, options, validation, help, and plan, with nothing added. No plan has a `notice`.
+A quiet alias (`-V` for `--version`) parses like the prefix of its route: same operands, options, validation, help, and plan, with nothing added. No plan has a `notice`.
 
 ## Direct prompt and Story execution
 

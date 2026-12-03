@@ -166,7 +166,7 @@ export function isShadowSafeCommand(command, args, env = process.env) {
   if (first === 'product') return args[1] === 'status' || args.includes('--help');
   if (first === 'autopilot') return args[1] === 'status' || args.includes('--help');
   if (first === 'accounts') return args[1] === 'list' || args[1] === 'status' || args.includes('--help');
-  if (first === 'prove' || first === 'upgrade' || first === 'update' || first === 'setup') return args.includes('--help');
+  if (first === 'prove' || first === 'update' || first === 'setup') return args.includes('--help');
   return false;
 }
 
