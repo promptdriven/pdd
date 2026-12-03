@@ -10,6 +10,7 @@ import {
   MetricsInputError,
   bucketDayForMs,
   calculateMetricsReport,
+  classifyLedgerRun,
   formatMetricsMarkdown,
   formatMetricsText,
   isAutopilotPr,
@@ -331,4 +332,195 @@ test('workflow-loader validates optional metrics config block strictly', () => {
   assert.throws(() => validateWorkflowConfig({ ...base, metrics: { day_start: '25:00' } }), err => err.field === 'metrics.day_start');
   assert.throws(() => validateWorkflowConfig({ ...base, metrics: { window: '999d' } }), err => err.field === 'metrics.window');
   assert.throws(() => validateWorkflowConfig({ ...base, metrics: { target: 90 } }), err => err.code === 'unknown_key');
+});
+
+test('classifyLedgerRun classifies out-of-scope variants into outOfScope and excludes idle/non-tick entries', () => {
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 11, mode: 'observe', status: 'out-of-scope', reason: 'Hosted ops task', issueUpdatedAt: '2026-11-29T00:00:00Z', hadLabel: false }), 'outOfScope');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 12, status: 'out_of_scope' }), 'outOfScope');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 13, outcome: 'out-of-scope' }), 'outOfScope');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 14, outcome: 'out_of_scope' }), 'outOfScope');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 15, status: '  OUT-OF-SCOPE  ' }), 'outOfScope');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 16, status: 'cross-repo' }), 'other');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 17, status: 'duplicate' }), 'other');
+  assert.equal(classifyLedgerRun({ event: 'tick', issue: 18, prNumber: 90, mergeAction: 'merge-squash', executed: true }), 'prOpened');
+  assert.equal(classifyLedgerRun({ event: 'tick', stage: 'land', prNumber: 90, status: 'land-failed' }), 'failed');
+  assert.equal(classifyLedgerRun({ event: 'tick', status: 'idle' }), null);
+  assert.equal(classifyLedgerRun({ event: 'tick', status: 'skipped' }), null);
+  assert.equal(classifyLedgerRun({ event: 'tick-parallel', completed: 2 }), null);
+  assert.equal(classifyLedgerRun({ event: 'cluster', bundles: [] }), null);
+  assert.equal(classifyLedgerRun(null), null);
+});
+
+test('out-of-scope first-class bucket works across single-repo, 0-eligible, multi-repo rollups, and CLI formats', async t => {
+  const nowMs = Date.parse('2026-11-29T18:00:00Z');
+  const windowSpec = resolveTimeWindow({ nowMs, tz: 'UTC', dayStart: '00:00', window: '48h' });
+
+  // 1. Single repo: out-of-scope lands in outOfScope (not other), excluded from eligible denominator, out-of-window ignored
+  const single = calculateMetricsReport({
+    nowMs,
+    windowSpec,
+    repos: [{
+      repo: 'acme/single',
+      ledgerAvailable: true,
+      githubStatus: 'live',
+      prs: [],
+      commits: [],
+      ledgerEntries: [
+        { event: 'tick', at: '2026-11-28T10:00:00Z', issue: 1, prNumber: 10 },
+        { event: 'tick', at: '2026-11-28T11:00:00Z', issue: 2, prNumber: 11 },
+        { event: 'tick', at: '2026-11-28T12:00:00Z', issue: 3, status: 'already-fixed' },
+        { event: 'tick', at: '2026-11-28T13:00:00Z', issue: 4, status: 'failed' },
+        { event: 'tick', at: '2026-11-28T14:00:00Z', issue: 5, status: 'out-of-scope', reason: 'External cloud task' },
+        { event: 'tick', at: '2026-11-28T15:00:00Z', issue: 6, status: 'out_of_scope' },
+        { event: 'tick', at: '2026-11-28T16:00:00Z', issue: 7, outcome: 'out-of-scope' },
+        { event: 'tick', at: '2026-11-28T17:00:00Z', issue: 8, status: 'cross-repo' },
+        { event: 'tick', at: '2026-11-28T18:00:00Z', status: 'idle' },
+        { event: 'tick', at: '2026-11-20T00:00:00Z', issue: 9, status: 'out-of-scope' }, // outside window
+      ],
+    }],
+  });
+  assert.equal(single.runs.total, 8);
+  assert.equal(single.runs.outOfScope, 3);
+  assert.equal(single.runs.other, 1);
+  assert.equal(single.runs.eligible, 5);
+  assert.equal(single.runs.prOpened, 2);
+  assert.equal(single.runs.prRateEligiblePct, 40);
+  assert.equal(single.byRepo[0].runs.outOfScope, 3);
+  assert.equal(single.byRepo[0].runs.eligible, 5);
+  assert.equal(single.byRepo[0].runs.prRateEligiblePct, 40);
+
+  // 2. Zero eligible runs (only out-of-scope ticks) -> prRateEligiblePct is null and renders n/a (0/0)
+  const zeroEligible = calculateMetricsReport({
+    nowMs,
+    windowSpec,
+    repos: [{
+      repo: 'acme/ops-only',
+      ledgerAvailable: true,
+      githubStatus: 'live',
+      prs: [],
+      commits: [],
+      ledgerEntries: [
+        { event: 'tick', at: '2026-11-29T01:00:00Z', issue: 1, status: 'out-of-scope' },
+        { event: 'tick', at: '2026-11-29T02:00:00Z', issue: 2, status: 'out_of_scope' },
+        { event: 'tick', at: '2026-11-29T03:00:00Z', issue: 3, outcome: 'out_of_scope' },
+        { event: 'tick', at: '2026-11-29T04:00:00Z', status: 'idle' },
+      ],
+    }],
+  });
+  assert.equal(zeroEligible.runs.total, 3);
+  assert.equal(zeroEligible.runs.outOfScope, 3);
+  assert.equal(zeroEligible.runs.other, 0);
+  assert.equal(zeroEligible.runs.eligible, 0);
+  assert.equal(zeroEligible.runs.prRateEligiblePct, null);
+  const zeroText = formatMetricsText(zeroEligible);
+  const zeroMd = formatMetricsMarkdown(zeroEligible);
+  assert.match(zeroText, /3 runs · 0 eligible/);
+  assert.match(zeroText, /out-of-scope=3/);
+  assert.match(zeroText, /PR rate \(eligible\):\s+n\/a \(0\/0\)/);
+  assert.doesNotMatch(zeroText, /other=/);
+  assert.match(zeroMd, /\*\*Runs \(3, 0 eligible · PR rate n\/a \(0\/0\)\):\*\*/);
+  assert.match(zeroMd, /3 out-of-scope/);
+  assert.doesNotMatch(zeroMd, /\bother\b/);
+
+  // 3. Multi-repo rollup sums outOfScope & eligible cleanly and weights prRateEligiblePct over combined eligible runs
+  const multi = calculateMetricsReport({
+    nowMs,
+    windowSpec,
+    repos: [
+      {
+        repo: 'acme/one',
+        ledgerAvailable: true,
+        githubStatus: 'live',
+        prs: [],
+        commits: [],
+        ledgerEntries: [
+          { event: 'tick', at: '2026-11-29T01:00:00Z', issue: 1, prNumber: 1 },
+          { event: 'tick', at: '2026-11-29T02:00:00Z', issue: 2, status: 'failed' },
+          { event: 'tick', at: '2026-11-29T03:00:00Z', issue: 3, status: 'out-of-scope' },
+          { event: 'tick', at: '2026-11-29T04:00:00Z', issue: 4, status: 'out-of-scope' },
+        ],
+      },
+      {
+        repo: 'acme/two',
+        ledgerAvailable: true,
+        githubStatus: 'live',
+        prs: [],
+        commits: [],
+        ledgerEntries: [
+          { event: 'tick', at: '2026-11-29T05:00:00Z', issue: 10, prNumber: 10 },
+          { event: 'tick', at: '2026-11-29T06:00:00Z', issue: 11, prNumber: 11 },
+          { event: 'tick', at: '2026-11-29T07:00:00Z', issue: 12, prNumber: 12 },
+          { event: 'tick', at: '2026-11-29T08:00:00Z', issue: 13, status: 'already-fixed' },
+          { event: 'tick', at: '2026-11-29T09:00:00Z', issue: 14, status: 'out_of_scope' },
+          { event: 'tick', at: '2026-11-29T10:00:00Z', issue: 15, status: 'out-of-scope' },
+          { event: 'tick', at: '2026-11-29T11:00:00Z', issue: 16, outcome: 'out-of-scope' },
+          { event: 'tick', at: '2026-11-29T12:00:00Z', issue: 17, outcome: 'out_of_scope' },
+        ],
+      },
+      {
+        repo: 'acme/three',
+        ledgerAvailable: true,
+        githubStatus: 'live',
+        prs: [],
+        commits: [],
+        ledgerEntries: [
+          { event: 'tick', at: '2026-11-29T13:00:00Z', issue: 20, status: 'out-of-scope' },
+          { event: 'tick', at: '2026-11-29T14:00:00Z', issue: 21, status: 'out-of-scope' },
+        ],
+      },
+    ],
+  });
+  assert.equal(multi.byRepo[0].runs.outOfScope, 2);
+  assert.equal(multi.byRepo[0].runs.eligible, 2);
+  assert.equal(multi.byRepo[0].runs.prRateEligiblePct, 50);
+  assert.equal(multi.byRepo[1].runs.outOfScope, 4);
+  assert.equal(multi.byRepo[1].runs.eligible, 4);
+  assert.equal(multi.byRepo[1].runs.prRateEligiblePct, 75);
+  assert.equal(multi.byRepo[2].runs.outOfScope, 2);
+  assert.equal(multi.byRepo[2].runs.eligible, 0);
+  assert.equal(multi.byRepo[2].runs.prRateEligiblePct, null);
+  assert.equal(multi.runs.total, 14);
+  assert.equal(multi.runs.outOfScope, 8);
+  assert.equal(multi.runs.eligible, 6);
+  assert.equal(multi.runs.prOpened, 4);
+  assert.equal(multi.runs.other, 0);
+  assert.equal(multi.runs.prRateEligiblePct, 66.7);
+
+  // 4. End-to-end CLI (--json, text, --markdown) with real appended ledger entries, zero targets/thresholds
+  const dir = makeTemp(t, 'pdd-metrics-oos-');
+  const stateRoot = join(dir, 'state');
+  const repoKey = 'acme/oos-cli';
+  appendLedgerEntry({ stateRoot, repoKey, now: () => Date.parse('2026-11-29T10:00:00Z'), entry: { event: 'tick', issue: 1, prNumber: 55, mergeAction: 'merge-squash', executed: true } });
+  appendLedgerEntry({ stateRoot, repoKey, now: () => Date.parse('2026-11-29T11:00:00Z'), entry: { event: 'tick', issue: 2, status: 'out-of-scope', reason: 'External ops', issueUpdatedAt: '2026-11-29T10:00:00Z', hadLabel: false } });
+  appendLedgerEntry({ stateRoot, repoKey, now: () => Date.parse('2026-11-29T12:00:00Z'), entry: { event: 'tick', issue: 3, status: 'out_of_scope' } });
+  appendLedgerEntry({ stateRoot, repoKey, now: () => Date.parse('2026-11-29T13:00:00Z'), entry: { event: 'tick', issue: 4, status: 'failed' } });
+
+  const jsonRes = await runMetricsCommand({ options: { '--repo': [repoKey], '--offline': true, '--json': true, '--tz': 'UTC', '--window': '24h' }, cwd: dir, deps: { stateRoot, now: () => nowMs } });
+  const textRes = await runMetricsCommand({ options: { '--repo': [repoKey], '--offline': true, '--tz': 'UTC', '--window': '24h' }, cwd: dir, deps: { stateRoot, now: () => nowMs } });
+  const mdRes = await runMetricsCommand({ options: { '--repo': [repoKey], '--offline': true, '--markdown': true, '--tz': 'UTC', '--window': '24h' }, cwd: dir, deps: { stateRoot, now: () => nowMs } });
+
+  assert.equal(jsonRes.exitCode, 0, jsonRes.stderr);
+  assert.equal(textRes.exitCode, 0, textRes.stderr);
+  assert.equal(mdRes.exitCode, 0, mdRes.stderr);
+
+  const parsed = JSON.parse(jsonRes.stdout);
+  assert.equal(parsed.schema, METRICS_SCHEMA);
+  assert.equal(parsed.runs.total, 4);
+  assert.equal(parsed.runs.outOfScope, 2);
+  assert.equal(parsed.runs.eligible, 2);
+  assert.equal(parsed.runs.other, 0);
+  assert.equal(parsed.runs.prRateEligiblePct, 50);
+  assert.equal(parsed.byRepo[0].runs.outOfScope, 2);
+  assert.equal(parsed.byRepo[0].runs.eligible, 2);
+  assert.equal(parsed.byRepo[0].runs.prRateEligiblePct, 50);
+
+  assert.match(textRes.stdout, /4 runs · 2 eligible/);
+  assert.match(textRes.stdout, /out-of-scope=2/);
+  assert.match(textRes.stdout, /PR rate \(eligible\):\s+50\.0% \(1\/2\)/);
+  assert.match(mdRes.stdout, /\*\*Runs \(4, 2 eligible · PR rate 50\.0% \(1\/2\)\):\*\*/);
+  assert.match(mdRes.stdout, /2 out-of-scope/);
+
+  for (const out of [jsonRes.stdout, textRes.stdout, mdRes.stdout]) {
+    assert.doesNotMatch(out, /\btarget\b|>= ?(?:85|90|95)%/i);
+  }
 });

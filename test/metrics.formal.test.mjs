@@ -150,3 +150,73 @@ test('formal PRNG (250 worlds): conservation laws, denominator bounds, and zero-
   }
   t.diagnostic('bounds: 250 randomized multi-repo/DST worlds checked against all conservation & zero-target invariants');
 });
+
+test('formal PRNG (250 worlds): ledger run bucket conservation, outOfScope eligible-rate exclusion, and rollup sums hold', t => {
+  const rng = mulberry32(20261202);
+  const pick = arr => arr[Math.floor(rng() * arr.length)];
+  const int = (min, max) => min + Math.floor(rng() * (max - min + 1));
+  const FORBIDDEN_THRESHOLD_RE = /\btarget\b|>= ?(?:85|90|95)%/i;
+  const BUCKET_KEYS = ['prOpened', 'alreadyFixed', 'needsPerson', 'verifyHold', 'repairExhausted', 'failed', 'outOfScope', 'other'];
+  const LEDGER_KINDS = [
+    'prOpened', 'out-of-scope', 'out_of_scope', 'outcome-oos', 'already-fixed', 'needs-person',
+    'review-before-exec-hold', 'repair-exhausted', 'failed', 'land-failed', 'cross-repo', 'duplicate',
+    'idle', 'skipped', 'tick-parallel',
+  ];
+
+  const assertRunInvariants = (r, label) => {
+    const sumAll = BUCKET_KEYS.reduce((s, k) => s + r[k], 0);
+    assert.equal(r.total, sumAll, `${label}: total equals sum of all 8 buckets`);
+    assert.equal(r.eligible, r.total - r.outOfScope, `${label}: eligible excludes outOfScope`);
+    assert.ok(r.outOfScope >= 0 && r.outOfScope <= r.total, `${label}: outOfScope bounds`);
+    assert.ok(r.eligible >= 0 && r.eligible <= r.total, `${label}: eligible bounds`);
+    assert.ok(r.prOpened >= 0 && r.prOpened <= r.eligible, `${label}: prOpened <= eligible`);
+    if (r.eligible === 0) assert.equal(r.prRateEligiblePct, null, `${label}: null rate on 0 eligible`);
+    else {
+      assert.ok(r.prRateEligiblePct >= 0 && r.prRateEligiblePct <= 100, `${label}: rate in [0, 100]`);
+      assert.equal(r.prRateEligiblePct, Math.round((r.prOpened / r.eligible) * 1000) / 10, `${label}: rounded eligible rate`);
+    }
+  };
+
+  for (let world = 0; world < 250; world += 1) {
+    const nowMs = Date.parse('2026-06-01T00:00:00Z') + int(0, 180 * 86_400) * 1000;
+    const windowSpec = resolveTimeWindow({ nowMs, tz: pick(TIMEZONES), dayStart: pick(DAY_STARTS), window: pick(['today', 'yesterday', '24h', '7d']) });
+    const span = Math.max(3_600_000, windowSpec.untilMs - windowSpec.sinceMs);
+    const repoCount = int(1, 4);
+    const repos = [];
+
+    for (let rIdx = 0; rIdx < repoCount; rIdx += 1) {
+      const ledgerAvailable = rng() < 0.85;
+      const entryCount = ledgerAvailable ? int(0, 20) : 0;
+      const ledgerEntries = [];
+      for (let i = 0; i < entryCount; i += 1) {
+        const atMs = windowSpec.sinceMs - Math.floor(span * 0.2) + Math.floor(rng() * span * 1.3);
+        const at = new Date(atMs).toISOString();
+        const kind = pick(LEDGER_KINDS);
+        if (kind === 'prOpened') ledgerEntries.push({ event: 'tick', at, issue: i + 1, prNumber: i + 1 });
+        else if (kind === 'outcome-oos') ledgerEntries.push({ event: 'tick', at, issue: i + 1, outcome: rng() < 0.5 ? 'out-of-scope' : 'out_of_scope' });
+        else if (kind === 'tick-parallel') ledgerEntries.push({ event: 'tick-parallel', at, completed: 2 });
+        else ledgerEntries.push({ event: 'tick', at, issue: i + 1, status: kind });
+      }
+      repos.push({ repo: `org${world % 5}/svc-${rIdx}`, ledgerAvailable, githubStatus: 'live', ledgerEntries, prs: [], commits: [] });
+    }
+
+    const report = calculateMetricsReport({ repos, windowSpec, nowMs });
+    assertRunInvariants(report.runs, `world ${world} aggregate`);
+    for (const repoRow of report.byRepo) assertRunInvariants(repoRow.runs, `world ${world} ${repoRow.repo}`);
+    for (const k of ['total', 'eligible', ...BUCKET_KEYS]) {
+      assert.equal(report.byRepo.reduce((s, r) => s + r.runs[k], 0), report.runs[k], `world ${world}: rollup sum ${k}`);
+    }
+
+    const text = formatMetricsText(report);
+    const md = formatMetricsMarkdown(report);
+    const json = JSON.stringify(report);
+    if (report.runs.ledgerAvailable) {
+      assert.match(text, new RegExp(`out-of-scope=${report.runs.outOfScope}`), `world ${world}: text shows out-of-scope`);
+      assert.match(md, new RegExp(`${report.runs.outOfScope} out-of-scope`), `world ${world}: markdown shows out-of-scope`);
+    }
+    for (const out of [text, md, json]) {
+      assert.doesNotMatch(out, FORBIDDEN_THRESHOLD_RE, `world ${world}: zero-target invariant`);
+    }
+  }
+  t.diagnostic('bounds: 250 randomized multi-repo ledger worlds checked against all run/outOfScope conservation & zero-target invariants');
+});
