@@ -511,13 +511,16 @@ impl RawCounts {
 #[serde(rename_all = "camelCase")]
 pub struct LedgerRunCounts {
     pub total: u64,
+    pub eligible: u64,
     pub pr_opened: u64,
     pub already_fixed: u64,
     pub needs_person: u64,
     pub verify_hold: u64,
     pub repair_exhausted: u64,
     pub failed: u64,
+    pub out_of_scope: u64,
     pub other: u64,
+    pub pr_rate_eligible_pct: Option<f64>,
 }
 
 impl LedgerRunCounts {
@@ -525,6 +528,7 @@ impl LedgerRunCounts {
         self.total += 1;
         match bucket {
             "prOpened" => self.pr_opened += 1,
+            "outOfScope" => self.out_of_scope += 1,
             "alreadyFixed" => self.already_fixed += 1,
             "needsPerson" => self.needs_person += 1,
             "verifyHold" => self.verify_hold += 1,
@@ -532,6 +536,12 @@ impl LedgerRunCounts {
             "failed" => self.failed += 1,
             _ => self.other += 1,
         }
+    }
+
+    fn finalize(&mut self) {
+        self.eligible = self.total.saturating_sub(self.out_of_scope);
+        self.pr_rate_eligible_pct = (self.eligible > 0)
+            .then(|| round1((self.pr_opened as f64 / self.eligible as f64) * 100.0));
     }
 }
 
@@ -692,12 +702,16 @@ fn build_revert_sets(
     (shas.into_iter().collect(), prs)
 }
 
-fn classify_ledger_run(e: &Value) -> Option<&'static str> {
+pub fn classify_ledger_run(e: &Value) -> Option<&'static str> {
     if e.get("event").and_then(Value::as_str) != Some("tick") {
         return None;
     }
-    let st = e.get("status").and_then(Value::as_str).unwrap_or("");
-    if matches!(st, "idle" | "skipped") {
+    let raw = match e.get("status").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => e.get("outcome").and_then(Value::as_str).unwrap_or(""),
+    };
+    let st = raw.trim().to_ascii_lowercase();
+    if matches!(st.as_str(), "idle" | "skipped") {
         return None;
     }
     if e.get("prNumber")
@@ -707,7 +721,8 @@ fn classify_ledger_run(e: &Value) -> Option<&'static str> {
     {
         return Some("prOpened");
     }
-    match st {
+    match st.as_str() {
+        "out-of-scope" | "out_of_scope" => Some("outOfScope"),
         "already-fixed" => Some("alreadyFixed"),
         "needs-person" => Some("needsPerson"),
         "review-before-exec-hold" => Some("verifyHold"),
@@ -887,6 +902,7 @@ pub fn calculate_universal_metrics_report(
             });
         }
 
+        rr.finalize();
         by_repo.push(UniversalRepoSummary {
             repo: r.repo.clone(),
             open_issues: r.open_issues,
@@ -900,6 +916,8 @@ pub fn calculate_universal_metrics_report(
             runs: rr,
         });
     }
+
+    runs.finalize();
 
     prs.sort_by(|a, b| {
         b.created_at
@@ -1078,13 +1096,24 @@ pub fn format_universal_metrics_text(report: &UniversalMetricsReport) -> String 
         };
         lines.push(String::new());
         lines.push(format!(
-            "Run Outcomes (local ledger · {} run{})",
+            "Run Outcomes (local ledger · {} run{} · {} eligible)",
             r.total,
-            if r.total == 1 { "" } else { "s" }
+            if r.total == 1 { "" } else { "s" },
+            r.eligible
         ));
         lines.push(format!(
-            "  pr-opened={} · already-fixed={} · needs-person={} · verify-hold={} · repair-exhausted={} · failed={}{other_part}",
-            r.pr_opened, r.already_fixed, r.needs_person, r.verify_hold, r.repair_exhausted, r.failed
+            "  pr-opened={} · already-fixed={} · needs-person={} · verify-hold={} · repair-exhausted={} · failed={} · out-of-scope={}{other_part}",
+            r.pr_opened,
+            r.already_fixed,
+            r.needs_person,
+            r.verify_hold,
+            r.repair_exhausted,
+            r.failed,
+            r.out_of_scope
+        ));
+        lines.push(format!(
+            "  PR rate (eligible):    {}",
+            fmt_pct(r.pr_rate_eligible_pct, r.pr_opened, r.eligible)
         ));
     }
     if !report.prs.is_empty() {
@@ -1184,8 +1213,17 @@ pub fn format_universal_metrics_markdown(report: &UniversalMetricsReport) -> Str
         };
         lines.push(String::new());
         lines.push(format!(
-            "**Runs ({}):** {} pr-opened · {} already-fixed · {} needs-person · {} verify-hold · {} repair-exhausted · {} failed{other_part}",
-            r.total, r.pr_opened, r.already_fixed, r.needs_person, r.verify_hold, r.repair_exhausted, r.failed
+            "**Runs ({}, {} eligible · PR rate {}):** {} pr-opened · {} already-fixed · {} needs-person · {} verify-hold · {} repair-exhausted · {} failed · {} out-of-scope{other_part}",
+            r.total,
+            r.eligible,
+            fmt_pct(r.pr_rate_eligible_pct, r.pr_opened, r.eligible),
+            r.pr_opened,
+            r.already_fixed,
+            r.needs_person,
+            r.verify_hold,
+            r.repair_exhausted,
+            r.failed,
+            r.out_of_scope
         ));
     }
     if !report.prs.is_empty() {
