@@ -25,6 +25,8 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--serve-token",
     "--serve-header",
     "--max-calls",
+    "--maintenance-timeout",
+    "--fail-fast",
     "--no-open",
     "--stop",
     "--app-map",

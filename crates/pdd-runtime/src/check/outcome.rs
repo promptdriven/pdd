@@ -1141,6 +1141,67 @@ pub(crate) fn emit_unreachable_runtime_outcome(
     4
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_maintenance_runtime_outcome(
+    selected_tests: &[MatchedTest],
+    max_calls: Option<u64>,
+    lint_only: bool,
+    json: bool,
+    code: &str,
+    message: &str,
+    maintenance: Option<&crate::client::MaintenanceDetails>,
+    warnings: &[String],
+) -> i32 {
+    let clean_msg = normalize_runtime_hints(message, true);
+    write_stderr_safe(&format!("{clean_msg}\n"));
+    if json {
+        let rows: Vec<BatchRow> = selected_tests
+            .iter()
+            .map(|t| {
+                let mut row = empty_batch_row(t, "not_run", max_calls);
+                row.reason_code = Some(code.to_string());
+                row.reason = Some(clean_msg.clone());
+                row.calls = Some(Value::Number(0.into()));
+                row.accounting_complete = Some(true);
+                row.note = Some(serde_json::json!({ "code": code, "message": clean_msg }));
+                row
+            })
+            .collect();
+        let raw_json = render_json(&rows, None, None, warnings);
+        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw_json) {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("exit_code".to_string(), Value::Number(5.into()));
+                obj.insert("code".to_string(), Value::String(code.to_string()));
+                obj.insert("overall".to_string(), Value::String("not_run".to_string()));
+                obj.insert("message".to_string(), Value::String(clean_msg.clone()));
+                obj.insert(
+                    "reason".to_string(),
+                    serde_json::json!({ "code": code, "message": clean_msg }),
+                );
+                if lint_only {
+                    obj.insert(
+                        "lint_state".to_string(),
+                        Value::String("not_run".to_string()),
+                    );
+                    obj.entry("problems".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                }
+                if let Some(m) = maintenance {
+                    obj.insert("maintenance".to_string(), m.to_json_value());
+                    obj.insert(
+                        "retry_after".to_string(),
+                        Value::Number(m.effective_retry_after_secs().into()),
+                    );
+                }
+            }
+            let _ = write_stdout_epipe_safe(&format!("{doc}\n"));
+        } else {
+            let _ = write_stdout_epipe_safe(&raw_json);
+        }
+    }
+    5
+}
+
 pub(crate) fn is_clause_table_invalid_request(reply: &crate::client::HttpReply) -> bool {
     if reply.status() != 400 {
         return false;
