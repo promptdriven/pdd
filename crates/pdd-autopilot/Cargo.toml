@@ -1,0 +1,21 @@
+[package]
+name = "pdd-autopilot"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+chrono = { workspace = true }
+dirs = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+pdd-accounts = { path = "../pdd-accounts" }
+pdd-core = { path = "../pdd-core" }
+pdd-infra = { path = "../pdd-infra" }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

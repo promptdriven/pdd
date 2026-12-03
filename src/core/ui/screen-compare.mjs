@@ -22,7 +22,7 @@ function executable(explicit, env) {
 }
 
 // CDP's local pipe requires no package, TCP listener or downloaded browser.
-async function browserRun({ source, url, chromePath, env, look = false }) {
+async function browserRun({ source, url, chromePath, env, look = false, fullPage = false }) {
   const profile = mkdtempSync(join(tmpdir(), 'pdd-screen-'));
   let child, session, timeout, closed = false, serial = 0, pending = new Map(), events = new Map(), documentStatus = 0, mainFrame;
   const stop = error => { for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(error); } pending.clear(); };
@@ -85,7 +85,7 @@ async function browserRun({ source, url, chromePath, env, look = false }) {
     try { await Promise.race([load, new Promise((_, reject) => { loadTimer = setTimeout(() => reject(failure('Page load timed out.', 5)), 15000); })]); }
     finally { clearTimeout(loadTimer); events.delete('Page.loadEventFired'); }
     if (documentStatus >= 400) throw failure(`Page navigation failed: HTTP ${documentStatus}.`, 5);
-    const actual = await evaluate(`(${capturePage.toString()})(${snapshot.toString()}, ${JSON.stringify(viewport)}, ${Boolean(look)})`);
+    const actual = await evaluate(`(${capturePage.toString()})(${snapshot.toString()}, ${JSON.stringify(viewport)}, ${Boolean(look)}, ${Boolean(fullPage)})`);
     if (actual?.notReady) return actual;
     if (!actual || actual.error) throw failure(actual?.error || 'Could not inspect the page.', 5);
     return { viewport, reference: expected.parts, actual: actual.parts, referenceLook: expected.look, actualLook: actual.look };
@@ -106,7 +106,7 @@ async function browserRun({ source, url, chromePath, env, look = false }) {
 
 // Executes in the loaded page. Door reads never activate a control or call an
 // action endpoint. A monotonic deadline includes fonts and the final layout.
-async function capturePage(snapshotFn, referenceViewport, captureLook = false) {
+async function capturePage(snapshotFn, referenceViewport, captureLook = false, fullPage = false) {
   const root = document.documentElement, version = root.getAttribute('data-pdd-screen-door');
   const legacy = root.hasAttribute('data-try-session') && [...document.querySelectorAll('base[href]')].some(base => {
     try { return new URL(base.href).pathname === '/__pdd/screen/'; } catch { return false; }
@@ -120,7 +120,7 @@ async function capturePage(snapshotFn, referenceViewport, captureLook = false) {
       const ready = async () => { try { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); clearTimeout(deadline); resolve(); } catch (error) { clearTimeout(deadline); reject(error); } };
       if (document.readyState === 'complete') ready(); else addEventListener('load', ready, { once: true });
     });
-    return snapshotFn(false, undefined, undefined, undefined, captureLook);
+    return snapshotFn(false, undefined, fullPage ? referenceViewport : undefined, undefined, captureLook, fullPage);
   }
   const started = performance.now(), expired = () => performance.now() - started >= 10000;
   const observe = () => {
@@ -255,7 +255,7 @@ function compareParts(reference, actual, viewport) {
   return rows;
 }
 
-export async function compareScreen({ url, drawingPath, cwd = process.cwd(), chromePath, look = false }, ports = {}) {
+export async function compareScreen({ url, drawingPath, cwd = process.cwd(), chromePath, look = false, fullPage = false }, ports = {}) {
   let target; try { target = new URL(url); } catch { throw failure('Screen URL must be an http/https URL without credentials.'); }
   if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw failure('Screen URL must be an http/https URL without credentials.');
   if (typeof drawingPath !== 'string' || !drawingPath.endsWith('.ui.svg')) throw failure('Drawing must be a readable regular .ui.svg file.');
@@ -267,7 +267,7 @@ export async function compareScreen({ url, drawingPath, cwd = process.cwd(), chr
   for (const token of tokens) if (token.startsWith('<!--') && (!token.endsWith('-->') || token.slice(4, -3).includes('--') || token.slice(4, -3).endsWith('-'))) throw failure('Malformed or nested SVG comment.');
   const active = tokens.filter(token => !token.startsWith('<!--') && !token.startsWith('<![CDATA[')).join('\n');
   if (!source.trim() || /<!DOCTYPE|<!ENTITY|<\s*(?:script|foreignObject)\b|\son\w+\s*=/i.test(active)) throw failure('Empty or unsafe SVG drawing.');
-  const rendered = await (ports.browser ?? browserRun)({ source, url: target.href, chromePath, env: ports.env ?? process.env, look });
+  const rendered = await (ports.browser ?? browserRun)({ source, url: target.href, chromePath, env: ports.env ?? process.env, look, fullPage });
   if (rendered?.notReady) {
     const { state, reason } = rendered.notReady;
     const messages = {

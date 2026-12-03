@@ -1,0 +1,926 @@
+//! Exact ordered JSON AST matching Node's `parseExactScenarioJson` / `stringifyExactScenarioJson`.
+//!
+//! Preserves:
+//! - ECMAScript own-property key ordering (canonical array-index keys ascending first, then string
+//!   keys in chronological insertion order) without needing `serde_json/preserve_order`.
+//! - Exact arbitrary-precision integer literals outside IEEE-754 safe integer range (`|n| > 2^53 - 1`),
+//!   serialized verbatim without quotes.
+//! - JavaScript `JSON.stringify` number formatting (`15.0` -> `15`, `-0.0` -> `0`, V8 decimal/exponent
+//!   cutoffs at `1e-6` and `1e21`).
+
+use serde_json::{Map, Number, Value};
+use std::fmt::Write as _;
+
+const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+const MIN_SAFE_INT_F64: f64 = -9_007_199_254_740_991.0;
+const MAX_NESTING_DEPTH: usize = 256;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactObj {
+    entries: Vec<(String, ExactJson)>,
+}
+
+impl ExactObj {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ExactJson> {
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut ExactJson> {
+        self.entries
+            .iter_mut()
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, val: ExactJson) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = val;
+        } else {
+            self.entries.push((key, val));
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<ExactJson> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        Some(self.entries.remove(idx).1)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &ExactJson)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &ExactJson> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    /// Return entries in ECMAScript `OrdinaryOwnPropertyKeys` order:
+    /// canonical array index keys (`0 <= n < 2^32 - 1`) in ascending numeric order first,
+    /// followed by all other string keys in insertion order.
+    pub(crate) fn js_ordered_entries(&self) -> Vec<(&str, &ExactJson)> {
+        let mut indices: Vec<(u32, usize)> = Vec::new();
+        let mut others: Vec<usize> = Vec::with_capacity(self.entries.len());
+        for (pos, (k, _)) in self.entries.iter().enumerate() {
+            if let Some(idx) = parse_js_array_index(k) {
+                indices.push((idx, pos));
+            } else {
+                others.push(pos);
+            }
+        }
+        indices.sort_unstable_by_key(|&(idx, _)| idx);
+        let mut out = Vec::with_capacity(self.entries.len());
+        for (_, pos) in indices {
+            let (k, v) = &self.entries[pos];
+            out.push((k.as_str(), v));
+        }
+        for pos in others {
+            let (k, v) = &self.entries[pos];
+            out.push((k.as_str(), v));
+        }
+        out
+    }
+}
+
+impl PartialEq for ExactObj {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .all(|(k, v)| other.get(k).is_some_and(|ov| ov == v))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ExactJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    BigInt(String),
+    Float(f64),
+    Str(String),
+    Array(Vec<ExactJson>),
+    Object(ExactObj),
+}
+
+impl PartialEq for ExactJson {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::BigInt(a), Self::BigInt(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => (*a as f64) == *b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl ExactJson {
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_))
+    }
+
+    pub(crate) fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+
+    pub(crate) fn is_string(&self) -> bool {
+        matches!(self, Self::Str(_))
+    }
+
+    pub(crate) fn is_number(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::BigInt(_) | Self::Float(_))
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(n) if *n >= 0 => Some(*n as u64),
+            Self::BigInt(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&Vec<ExactJson>> {
+        match self {
+            Self::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_object(&self) -> Option<&ExactObj> {
+        match self {
+            Self::Object(obj) => Some(obj),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_object_mut(&mut self) -> Option<&mut ExactObj> {
+        match self {
+            Self::Object(obj) => Some(obj),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ExactJson> {
+        self.as_object().and_then(|o| o.get(key))
+    }
+
+    pub(crate) fn js_truthy(&self) -> bool {
+        match self {
+            Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Int(n) => *n != 0,
+            Self::BigInt(s) => s != "0" && s != "-0",
+            Self::Float(f) => *f != 0.0 && !f.is_nan(),
+            Self::Str(s) => !s.is_empty(),
+            Self::Array(_) | Self::Object(_) => true,
+        }
+    }
+}
+
+fn parse_js_array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    if bytes == b"0" {
+        return Some(0);
+    }
+    if !(b'1'..=b'9').contains(&bytes[0]) || !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let val = key.parse::<u32>().ok()?;
+    (val < u32::MAX).then_some(val)
+}
+
+fn is_exact_int_token(raw: &str) -> bool {
+    let body = raw.strip_prefix('-').unwrap_or(raw);
+    let bytes = body.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes == b"0" {
+        return true;
+    }
+    (b'1'..=b'9').contains(&bytes[0]) && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+pub(crate) fn exact_num_from_f64(f: f64) -> ExactJson {
+    if !f.is_finite() {
+        return ExactJson::Null;
+    }
+    if f == 0.0 {
+        return ExactJson::Int(0);
+    }
+    if f.fract() == 0.0 && (MIN_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&f) {
+        return ExactJson::Int(f as i64);
+    }
+    ExactJson::Float(f)
+}
+
+pub(crate) fn from_serde_value(val: &Value) -> ExactJson {
+    match val {
+        Value::Null => ExactJson::Null,
+        Value::Bool(b) => ExactJson::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                    ExactJson::Int(i)
+                } else {
+                    ExactJson::BigInt(i.to_string())
+                }
+            } else if let Some(u) = n.as_u64() {
+                if u <= MAX_SAFE_INT as u64 {
+                    ExactJson::Int(u as i64)
+                } else {
+                    ExactJson::BigInt(u.to_string())
+                }
+            } else if let Some(f) = n.as_f64() {
+                exact_num_from_f64(f)
+            } else {
+                ExactJson::Null
+            }
+        }
+        Value::String(s) => ExactJson::Str(s.clone()),
+        Value::Array(arr) => ExactJson::Array(arr.iter().map(from_serde_value).collect()),
+        Value::Object(map) => {
+            let mut obj = ExactObj::new();
+            for (k, v) in map {
+                obj.insert(k.clone(), from_serde_value(v));
+            }
+            ExactJson::Object(obj)
+        }
+    }
+}
+
+pub(crate) fn to_serde_value(val: &ExactJson) -> Value {
+    match val {
+        ExactJson::Null => Value::Null,
+        ExactJson::Bool(b) => Value::Bool(*b),
+        ExactJson::Int(n) => Value::Number((*n).into()),
+        ExactJson::BigInt(s) => {
+            if let Ok(u) = s.parse::<u64>() {
+                Value::Number(u.into())
+            } else if let Ok(i) = s.parse::<i64>() {
+                Value::Number(i.into())
+            } else if let Ok(f) = s.parse::<f64>() {
+                Number::from_f64(f)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }
+        ExactJson::Float(f) => Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        ExactJson::Str(s) => Value::String(s.clone()),
+        ExactJson::Array(arr) => Value::Array(arr.iter().map(to_serde_value).collect()),
+        ExactJson::Object(obj) => {
+            let mut map = Map::new();
+            for (k, v) in obj.iter() {
+                map.insert(k.clone(), to_serde_value(v));
+            }
+            Value::Object(map)
+        }
+    }
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<ExactJson, String> {
+        self.skip_ws();
+        let b = self
+            .peek()
+            .ok_or_else(|| "Unexpected end of JSON input".to_string())?;
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(ExactJson::Str),
+            b't' => self.parse_literal(b"true", ExactJson::Bool(true)),
+            b'f' => self.parse_literal(b"false", ExactJson::Bool(false)),
+            b'n' => self.parse_literal(b"null", ExactJson::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(format!(
+                "Unexpected token '{}' at byte {}",
+                other as char, self.pos
+            )),
+        }
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], val: ExactJson) -> Result<ExactJson, String> {
+        if self.bytes[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(val)
+        } else {
+            Err(format!("Invalid JSON token at byte {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<ExactJson, String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut obj = ExactObj::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(ExactJson::Object(obj));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("Expected string key at byte {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("Expected ':' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            obj.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(ExactJson::Object(obj));
+                }
+                _ => return Err(format!("Expected ',' or '}}' at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<ExactJson, String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(ExactJson::Array(items));
+        }
+        loop {
+            let val = self.parse_value()?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(ExactJson::Array(items));
+                }
+                _ => return Err(format!("Expected ',' or ']' at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("Unexpected end of unicode escape".to_string());
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        let val = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("Invalid unicode escape '\\u{hex}'"))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| "Unexpected end of escape sequence".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err("Lone leading surrogate in JSON string".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("Invalid trailing surrogate in JSON string".to_string());
+                            }
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "Invalid unicode scalar value".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("Lone trailing surrogate in JSON string".to_string());
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| "Invalid unicode scalar value".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => {
+                        return Err(format!("Invalid escape character '\\{}'", other as char));
+                    }
+                }
+                chunk_start = self.pos;
+                continue;
+            }
+            if b < 0x20 {
+                return Err(format!(
+                    "Unescaped control character in string at byte {}",
+                    self.pos
+                ));
+            }
+            self.pos += 1;
+        }
+        Err("Unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<ExactJson, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("Invalid number at byte {start}")),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(format!("Invalid fractional number at byte {start}"));
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(format!("Invalid exponent in number at byte {start}"));
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        if !is_float && is_exact_int_token(raw) {
+            if raw == "-0" || raw == "0" {
+                return Ok(ExactJson::Int(0));
+            }
+            if let Ok(n) = raw.parse::<i64>() {
+                if (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&n) {
+                    return Ok(ExactJson::Int(n));
+                }
+            }
+            return Ok(ExactJson::BigInt(raw.to_string()));
+        }
+        let f = raw
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid number '{raw}'"))?;
+        if !f.is_finite() {
+            return Err(format!("Number '{raw}' out of f64 range"));
+        }
+        Ok(exact_num_from_f64(f))
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn current_pos(&self) -> usize {
+        self.pos
+    }
+}
+
+pub(crate) fn parse_exact_json(text: &str) -> Result<ExactJson, String> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut parser = Parser::new(trimmed);
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(format!(
+            "Trailing characters at byte {}",
+            parser.current_pos()
+        ));
+    }
+    Ok(val)
+}
+
+/// Format a finite `f64` identically to JavaScript's `Number.prototype.toString()` / `JSON.stringify`.
+fn format_js_f64(f: f64) -> String {
+    if !f.is_finite() {
+        return "null".to_string();
+    }
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    let abs = f.abs();
+    if f.fract() == 0.0 && (MIN_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&f) {
+        return (f as i64).to_string();
+    }
+    // Rust's Display for f64 uses shortest-roundtrip representation (Dragonbox/Ryū).
+    // Match V8's scientific notation boundaries: [1e-6, 1e21) decimal, outside scientific.
+    let neg = f.is_sign_negative();
+    let mag_str = format!("{abs}");
+    if abs >= 1e21 || abs < 1e-6 {
+        let exp_str = format!("{abs:e}");
+        // Convert Rust's `1.5e21` / `1e-7` into JS's `1.5e+21` / `1e-7`.
+        let js_exp = if let Some((mant, exp)) = exp_str.split_once('e') {
+            if exp.starts_with('-') {
+                format!("{mant}e{exp}")
+            } else {
+                format!("{mant}e+{exp}")
+            }
+        } else {
+            exp_str
+        };
+        if neg {
+            format!("-{js_exp}")
+        } else {
+            js_exp
+        }
+    } else if neg {
+        format!("-{mag_str}")
+    } else {
+        mag_str
+    }
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    if let Ok(encoded) = serde_json::to_string(s) {
+        out.push_str(&encoded);
+    } else {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    }
+}
+
+fn write_indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+}
+
+fn write_exact_json(out: &mut String, val: &ExactJson, space: Option<usize>, depth: usize) {
+    match val {
+        ExactJson::Null => out.push_str("null"),
+        ExactJson::Bool(true) => out.push_str("true"),
+        ExactJson::Bool(false) => out.push_str("false"),
+        ExactJson::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        ExactJson::BigInt(raw) => out.push_str(raw),
+        ExactJson::Float(f) => out.push_str(&format_js_f64(*f)),
+        ExactJson::Str(s) => write_json_string(out, s),
+        ExactJson::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Some(sp) = space {
+                    out.push('\n');
+                    write_indent(out, (depth + 1) * sp);
+                }
+                write_exact_json(out, item, space, depth + 1);
+            }
+            if let Some(sp) = space {
+                out.push('\n');
+                write_indent(out, depth * sp);
+            }
+            out.push(']');
+        }
+        ExactJson::Object(obj) => {
+            let ordered = obj.js_ordered_entries();
+            if ordered.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push('{');
+            for (idx, (k, v)) in ordered.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Some(sp) = space {
+                    out.push('\n');
+                    write_indent(out, (depth + 1) * sp);
+                }
+                write_json_string(out, k);
+                if space.is_some() {
+                    out.push_str(": ");
+                } else {
+                    out.push(':');
+                }
+                write_exact_json(out, v, space, depth + 1);
+            }
+            if let Some(sp) = space {
+                out.push('\n');
+                write_indent(out, depth * sp);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub(crate) fn stringify_exact_json(val: &ExactJson, space: Option<usize>) -> String {
+    let mut out = String::new();
+    write_exact_json(&mut out, val, space, 0);
+    out
+}
+
+/// Inspect raw JSON text of a prompt's Runtime interface block to extract exact numeric source
+/// tokens for `/limits/max_steps` and `/limits/max_model_calls` (catching `1.0`, `1e0`, etc.).
+pub fn extract_limits_raw_number_tokens(raw_json: &str) -> (Option<String>, Option<String>) {
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+            *pos += 1;
+        }
+    }
+    fn read_str(src: &str, bytes: &[u8], pos: &mut usize) -> Option<String> {
+        if bytes.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        let start = *pos;
+        *pos += 1;
+        while *pos < bytes.len() {
+            match bytes[*pos] {
+                b'\\' => *pos += 2,
+                b'"' => {
+                    *pos += 1;
+                    return serde_json::from_str::<String>(&src[start..*pos]).ok();
+                }
+                _ => *pos += 1,
+            }
+        }
+        None
+    }
+    fn skip_val(src: &str, bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+        if depth > MAX_NESTING_DEPTH {
+            return None;
+        }
+        skip_ws(bytes, pos);
+        match bytes.get(*pos)? {
+            b'"' => {
+                let _ = read_str(src, bytes, pos)?;
+                Some(())
+            }
+            b'{' => {
+                *pos += 1;
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Some(());
+                }
+                loop {
+                    skip_ws(bytes, pos);
+                    let _ = read_str(src, bytes, pos)?;
+                    skip_ws(bytes, pos);
+                    if bytes.get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    skip_val(src, bytes, pos, depth + 1)?;
+                    skip_ws(bytes, pos);
+                    match bytes.get(*pos) {
+                        Some(b',') => *pos += 1,
+                        Some(b'}') => {
+                            *pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                *pos += 1;
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(());
+                }
+                loop {
+                    skip_val(src, bytes, pos, depth + 1)?;
+                    skip_ws(bytes, pos);
+                    match bytes.get(*pos) {
+                        Some(b',') => *pos += 1,
+                        Some(b']') => {
+                            *pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {
+                while *pos < bytes.len()
+                    && !matches!(
+                        bytes[*pos],
+                        b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']'
+                    )
+                {
+                    *pos += 1;
+                }
+                Some(())
+            }
+        }
+    }
+
+    let bytes = raw_json.as_bytes();
+    let mut pos = 0usize;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return (None, None);
+    }
+    pos += 1;
+    let mut max_steps_tok = None;
+    let mut max_model_calls_tok = None;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return (None, None);
+    }
+    loop {
+        skip_ws(bytes, &mut pos);
+        let Some(key) = read_str(raw_json, bytes, &mut pos) else {
+            break;
+        };
+        skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            break;
+        }
+        pos += 1;
+        skip_ws(bytes, &mut pos);
+        if key == "limits" && bytes.get(pos) == Some(&b'{') {
+            pos += 1;
+            skip_ws(bytes, &mut pos);
+            if bytes.get(pos) != Some(&b'}') {
+                loop {
+                    skip_ws(bytes, &mut pos);
+                    let Some(lk) = read_str(raw_json, bytes, &mut pos) else {
+                        break;
+                    };
+                    skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        break;
+                    }
+                    pos += 1;
+                    skip_ws(bytes, &mut pos);
+                    let val_start = pos;
+                    if skip_val(raw_json, bytes, &mut pos, 2).is_none() {
+                        break;
+                    }
+                    let tok = raw_json[val_start..pos].trim().to_string();
+                    if lk == "max_steps" {
+                        max_steps_tok = Some(tok);
+                    } else if lk == "max_model_calls" {
+                        max_model_calls_tok = Some(tok);
+                    }
+                    skip_ws(bytes, &mut pos);
+                    match bytes.get(pos) {
+                        Some(b',') => pos += 1,
+                        Some(b'}') => {
+                            pos += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                pos += 1;
+            }
+        } else if skip_val(raw_json, bytes, &mut pos, 1).is_none() {
+            break;
+        }
+        skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') | None => break,
+            _ => break,
+        }
+    }
+    (max_steps_tok, max_model_calls_tok)
+}

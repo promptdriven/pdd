@@ -22,7 +22,7 @@ const DIRECT_TRAILING_OPTIONS = new Set([
   '--live-local', '--command-manifest', '--allow-live-writes',
   '--page', '--cli', '--shell', '--serve',
   '--allow-origins', '--trust-proxy', '--serve-token', '--serve-header',
-  '--max-calls', '--no-open', '--stop', '--app-map', '--no-wait',
+  '--max-calls', '--maintenance-timeout', '--fail-fast', '--no-open', '--stop', '--app-map', '--no-wait',
 ]);
 const DIRECT_SESSION_CONTROL_OPTIONS = ['--stop', '--save-last', '--product'];
 const matches = (route, words) => route.prefix.every((token, index) => words[index] === token);

@@ -1,0 +1,181 @@
+//! Native unit & integration tests for `pdd-core` and `pdd-infra`:
+//! - First-4KiB header ownership parser skipping nested Markdown fences
+//! - `pdd.json` Feature Map `verify.paths` validation, glob matching & capability probes
+//! - `pdd status` offline overview (`pdd.status.v1`)
+//! - Secret redaction (`ghp_`, `gho_`, `sk-`, `Bearer`, `AIza`, private keys).
+
+use pdd_core::ownership::header_entries;
+use pdd_core::status::{format_status_text, inspect_status};
+use pdd_core::verify_paths::{
+    detect_host_capabilities, is_production_surface_file, match_verify_paths, parse_verify_config,
+};
+use pdd_infra::redact::redact_secrets;
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn init_git_repo(dir: &Path) {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+#[test]
+fn header_parser_extracts_prompt_headers_and_skips_markdown_fences() {
+    let valid_sha = "deadbeef".repeat(8);
+    let code = format!(
+        "// Generated from prompts/calc.prompt.md (sha256: {valid_sha})\nexport const x = 1;\n"
+    );
+    let entries = header_entries(&code);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].prompt(), "prompts/calc.prompt.md");
+    assert_eq!(entries[0].sha256(), Some(valid_sha.as_str()));
+
+    let plain = "// Prompt: prompts/calc.prompt.md\nexport const y = 2;\n";
+    let plain_entries = header_entries(plain);
+    assert_eq!(plain_entries.len(), 1);
+    assert_eq!(plain_entries[0].prompt(), "prompts/calc.prompt.md");
+    assert_eq!(plain_entries[0].sha256(), None);
+
+    let short_hash =
+        "// Generated from prompts/calc.prompt.md (sha256: deadbeef)\nexport const z = 3;\n";
+    assert!(
+        header_entries(short_hash).is_empty(),
+        "truncated non-64-hex sha256 header must not match"
+    );
+
+    let fenced_doc = "# Guide\n\n```js\n// Prompt: prompts/fake.prompt.md\n```\n\nReal body.\n";
+    let fenced_entries = header_entries(fenced_doc);
+    assert!(
+        fenced_entries.is_empty(),
+        "fenced example headers must not be parsed as ownership"
+    );
+}
+
+#[test]
+fn verify_paths_schema_matching_and_capabilities() {
+    let raw = json!({
+        "verify": {
+            "test": "cargo test",
+            "paths": [
+                { "id": "cli", "name": "CLI", "when": ["src/cli/**/*.rs"], "run": "cargo test -p pdd-cli" },
+                { "id": "ui", "name": "UI", "when": ["src/ui/**"], "run": "cargo test -p ui", "needs": ["browser", "custom:gpu"] }
+            ]
+        }
+    });
+    let cfg = parse_verify_config(Some(&raw), "pdd.json");
+    assert!(cfg.is_configured());
+    assert!(cfg.errors().is_empty());
+    assert_eq!(cfg.paths().len(), 2);
+
+    assert!(is_production_surface_file("src/cli/main.rs"));
+    assert!(!is_production_surface_file("docs/readme.md"));
+
+    let matched = match_verify_paths(
+        &cfg,
+        &[
+            "src/cli/main.rs".to_string(),
+            "src/unmapped/worker.rs".to_string(),
+            "docs/readme.md".to_string(),
+        ],
+    );
+    assert_eq!(matched.matched().len(), 1);
+    assert_eq!(matched.matched()[0].recipe().id(), "cli");
+    assert_eq!(matched.unmapped_surfaces(), &["src/unmapped/worker.rs"]);
+
+    let mut env = HashMap::new();
+    env.insert(
+        "PDD_CAPABILITIES".to_string(),
+        "custom:gpu,!browser".to_string(),
+    );
+    let caps = detect_host_capabilities(
+        &["browser".to_string(), "custom:gpu".to_string()],
+        Some(&env),
+    );
+    assert_eq!(caps.checked().get("custom:gpu"), Some(&true));
+    assert_eq!(caps.checked().get("browser"), Some(&false));
+    assert_eq!(
+        caps.missing_for(&["browser".to_string(), "custom:gpu".to_string()]),
+        vec!["browser"]
+    );
+}
+
+#[test]
+fn status_overview_and_secret_redaction_cover_all_secret_classes() {
+    let tmp = tempdir().unwrap();
+    init_git_repo(tmp.path());
+    fs::create_dir_all(tmp.path().join("prompts")).unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("prompts/app.prompt.md"),
+        "# App\n\nRules.\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/app.rs"),
+        "// Prompt: prompts/app.prompt.md\npub fn run() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("CLAUDE.md"),
+        "<!-- pdd:start -->\nPDD block\n<!-- pdd:end -->\n",
+    )
+    .unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "init"][..]] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let view = inspect_status(tmp.path(), &[], false).expect("inspect_status");
+    assert!(view.has_pdd_block());
+    let serialized = serde_json::to_value(&view).unwrap();
+    assert_eq!(serialized["schema_version"], "pdd.status.v1");
+    assert_eq!(serialized["prompts"].as_array().unwrap().len(), 1);
+    let summary_text = format_status_text(&view);
+    assert!(summary_text.contains("PDD status: 1 prompt"));
+    assert!(summary_text.contains("Repo init: ready (CLAUDE.md)"));
+
+    let owned_view =
+        inspect_status(tmp.path(), &["src/app.rs".to_string()], false).expect("owned status");
+    assert!(format_status_text(&owned_view).contains("prompts/app.prompt.md"));
+
+    // Secret redaction covers ghp_, gho_, sk-, Bearer, AIza, PEM private keys
+    let sample = concat!(
+        "ghp_1234567890abcdef1234567890abcdef1234 ",
+        "gho_abcdef1234567890abcdef1234567890abcd ",
+        "sk-proj-abcdefghijklmnopqrstuvwxyz123456 ",
+        "Authorization: Bearer super_secret_bearer_token_value ",
+        "AIzaSyDummyGoogleApiKeyValue1234567890123 ",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
+    );
+    let redacted = redact_secrets(sample, &[]);
+    for secret in [
+        "ghp_1234567890",
+        "gho_abcdef1234",
+        "sk-proj-abcdef",
+        "super_secret_bearer_token_value",
+        "AIzaSyDummyGoogleApiKey",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+    ] {
+        assert!(
+            !redacted.contains(secret),
+            "secret leaked: {secret} in {redacted}"
+        );
+    }
+}

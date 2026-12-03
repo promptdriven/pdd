@@ -64,6 +64,7 @@ Preserve exact whole numbers outside IEEE-754 `Number.MAX_SAFE_INTEGER` using `B
    - Require a nonempty `steps` array (`missing-steps`).
    - Map `id` -> `step_id` (defaulting to `"step-" + (index + 1)`), `op` -> `operation`, `error` -> `expected_error` (normalizing `{"code": "<code>"}` to `"<code>"`, and when both `error` and `expected_error` are omitted, auto-inferring `expected_error` when step `checks` assert a single distinct `target: "error", path: "/code", op: "equals"` nonblank string code), and default `entry_path` from top-level `entry_path` (or single `entry_paths[0]`). Refuse conflicting duplicate aliases or unknown step keys (`invalid-step`), and refuse specifying both `from` and `input` (`invalid-step`).
    - Accept `step.checks` as an array of check items or a plain object mapping criterion keys to check items (or a single tuple when its first item is a string). Normalize operator aliases (`=`, `==`, `!=`, `>=`, `<=`, `len>=`, `length_at_least`, `len<=`, `length_at_most`, `>`, `<`, `contains_all`, `includes_all`), `calls` path shorthands (`internal:<node>`, `<node>.<resource>.<op>`, `<resource>.<op>`), `["error", op, code]`, and HTML tuples (`html_exists`, `html_text`, `html_attr`, `["html", selector, "labels_include", [...]]`). Refuse unknown check operators (`invalid-check`) with a message listing every supported canonical operator and alias (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `len>=`, `length_at_least`, `len<=`, `length_at_most`, `equals`, `not_equals`, `contains`, `not_contains`, `contains_all`, `includes_all`, `count`, `exists`, `one_of`, `all_in`, `equals_ignore_case`, `at_least`, `at_most`, `lt`, `lte`, `gt`, `gte`, `integer_relation`).
+   - Export `validateIntegerRelationValue(val, section, extra)` and `validateScenarioIntegerRelations(doc)` to enforce the exact `integer_relation` AST offline (`left`, `compare` in `"eq"|"le"|"ge"`, `right`; leaf operands `{"field": "/ptr"}` with leading `/`, canonical base-10 signed 64-bit string `{"integer": "..."}`, `{"ref_target": "result"|"input"|"world", "ref_path": "/ptr", "ref_json_path"?: "/ptr"}`, or `{"sum"|"product": [2..8 exprs]}` within max depth 6 and max 32 AST nodes) during both Short JSON compilation and canonical v1 scenario lint (#3821).
 
 `compileScenarioText(text, { path, storyPath, storySource, space = 2 } = {})` parses `text` with `parseExactScenarioJson`, runs `compileScenario`, and returns `{ text: outText, doc: jsonSafeDoc, exactDoc, changed, refusal, warnings }`.
 
@@ -79,6 +80,6 @@ None.
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"draft","prose_sha256":"74483903daf11164df157a65e37df44bece43aff477fe208931d65146555d349","reason":"Pure synchronous BigInt-preserving JSON compiler leaf loaded directly by src/runtime-seam.mjs without external ports."}
+{"kind":"native-only","status":"draft","prose_sha256":"0cf73f944c00671f5982a13da389e3ac027382a082c883cb9328eab5a5d3df22","reason":"Pure synchronous BigInt-preserving JSON compiler leaf loaded directly by src/runtime-seam.mjs without external ports."}
 ```
 </details>

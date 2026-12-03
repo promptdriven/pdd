@@ -1,0 +1,15 @@
+[package]
+name = "pdd-prove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdd-core = { path = "../pdd-core" }
+pdd-infra = { path = "../pdd-infra" }
+pdd-lint = { path = "../pdd-lint" }
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
