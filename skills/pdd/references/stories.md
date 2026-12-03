@@ -6,7 +6,7 @@ A **Story** states one cohesive standalone user loop — who acts, what they do,
 
 - **`0` Stories + `"No Story: <reason>"` PR line:** Internal refactors, `kind: native-only` plumbing, or changes already covered by an existing Story over an injected port.
 - **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
-- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together; size Story count to the genuinely independent user loops in the product (each Story stays `<= 35` lines with `1–6` criteria).
+- **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small single-module apps; size larger products to genuinely independent user loops, each `<= 35` lines with `1–6` criteria).
 - **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
 
 ## 2. Story structure
@@ -47,8 +47,9 @@ Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtim
 - Omit `schema_version`, `story_path`, and `criteria` so PDD infers `user_stories/<slug>.md` and binds numbered criteria automatically to current `ac-sha256-...` IDs.
 - Set top-level `"entry_path"` (override per step when calling another prompt).
 - Use top-level `"seeds"` + step `"from"` + `"patch"` to template repeated step inputs cleanly (do not combine `"from"` and `"input"` on the same step). All steps execute against top-level `"initial_world"` (carrying world mutations forward across sequential steps). Because `"patch"` uses RFC 7396 JSON Merge Patch (where `null` deletes keys), use `"set": {"/a/b": null}` to assign literal `null` or replace array elements.
-- Chain `{"$step": "step-id#/field"}` or mutate shared `"initial_world"` only for persistence criteria. `$step` works only inside step `"input"`; in `"checks"`, write the expected value literally (`pdd lint` refuses `$step` there).
-- **UI `handle_event` / `data-pdd-op` steps:** Use the real browser `event` payload shape — `{"kind": "button"|"key", "target": "<id>", "value": "..."}`, `{"kind": "submit", "target": "<id>", "fields": {...}}`, or `{"kind": "link", "target": "<id>", "href": "..."}` — rather than invented custom shapes like `event.type: "click"` or `event.values` (see [ui-and-screens.md](ui-and-screens.md#browser-event-payload-shapes)).
+- Chain `{"$step": "step-id#/field"}` directly against the step's returned object (for example `{"$step": "init#/state"}`, never `init#/result/state`), or mutate shared `"initial_world"` only for persistence criteria. `$step` works only inside step `"input"`; in `"checks"`, write the expected value literally (`pdd lint` refuses `$step` there).
+- **UI `handle_event` steps:** Match the real browser `event` shape in [ui-and-screens.md](ui-and-screens.md#browser-event-payload-shapes) (`kind`, `target`, `value`/`fields`/`href`; never `event.type`).
+- **HTML vs. `state`-only checks:** Assert `html_*` checks on initial render and UI-presentation steps; assert pure `result` `/state/...` checks on game/business-logic steps so the runtime can skip HTML generation on logic-only steps.
 - Keep scenarios compact: **every criterion needs at least one exact check** (one cohesive step may verify multiple criteria; `5–8` steps typical, cap `15` steps, `<= 16 KiB` serialized `initial_world` + `seeds`, `<= 10` moves/rows/calls per step, `10` min server cap per step; split larger suites into focused companion files `tests/<Story>.<focus>.json`). Omit step `"model"`. Offline `pdd lint` emits a non-blocking `scenario-oversized` warning above these limits (configurable via `pdd.json` `"lint.scenario"`).
 
 ```json
