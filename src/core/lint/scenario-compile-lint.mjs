@@ -77,6 +77,19 @@ export function collectScenarioCompileFindings({
       )));
     if (!isCandidateShort) continue;
     const hasExplicitStoryPath = typeof doc.story_path === 'string' && doc.story_path.trim().length > 0;
+    if (parentTestsPrefix && !hasExplicitStoryPath && pairedStoryPath && !pairedStoryPath.startsWith('user_stories/')) {
+      findings.push({
+        filePath: relPath,
+        line: 1,
+        order: 10,
+        code: 'pdd-no-story',
+        category: 'scenario',
+        defaultSeverity: 'error',
+        detail: `${relPath} is in a nested test directory and omits "story_path", so runtime preflight cannot pair it with "${pairedStoryPath}"`,
+        fix: `Add "story_path": "${pairedStoryPath}" to ${relPath}`,
+        rerun: 'pdd lint',
+      });
+    }
     if (!needsScenarioCompile(doc)) {
       const intRelRefusal = validateScenarioIntegerRelations(doc);
       if (intRelRefusal) {
@@ -90,19 +103,6 @@ export function collectScenarioCompileFindings({
           defaultSeverity: 'error',
           detail: `${loc}compact scenario compile failed [${intRelRefusal.code}]: ${intRelRefusal.message}`,
           fix: intRelRefusal.hint || `Fix the integer_relation expression in ${relPath} (use {"field": "/ptr"} with leading "/" and string {"integer": "123"})`,
-          rerun: 'pdd lint',
-        });
-      }
-      if (parentTestsPrefix && !hasExplicitStoryPath && pairedStoryPath && !pairedStoryPath.startsWith('user_stories/')) {
-        findings.push({
-          filePath: relPath,
-          line: 1,
-          order: 10,
-          code: 'pdd-no-story',
-          category: 'scenario',
-          defaultSeverity: 'error',
-          detail: `${relPath} is in a nested test directory and omits "story_path", so runtime preflight cannot pair it with "${pairedStoryPath}"`,
-          fix: `Add "story_path": "${pairedStoryPath}" to ${relPath}`,
           rerun: 'pdd lint',
         });
       }

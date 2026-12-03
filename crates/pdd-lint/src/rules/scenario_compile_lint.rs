@@ -125,6 +125,27 @@ where
             .get("story_path")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
+        if parent_tests_prefix.is_some() && !has_explicit_story_path {
+            if let Some(sp) = paired_story {
+                if !sp.starts_with("user_stories/") {
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            10,
+                            "pdd-no-story",
+                            "scenario",
+                            "error",
+                            format!(
+                                "{rel_path} is in a nested test directory and omits \"story_path\", so runtime preflight cannot pair it with \"{sp}\""
+                            ),
+                            Some(format!("Add \"story_path\": \"{sp}\" to {rel_path}")),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
+                }
+            }
+        }
         if !needs_scenario_compile(&doc) {
             if let Some(r) = validate_scenario_integer_relations(&doc) {
                 let loc = if r.section().is_empty() {
@@ -154,27 +175,6 @@ where
                     )
                     .with_rerun("pdd lint"),
                 );
-            }
-            if parent_tests_prefix.is_some() && !has_explicit_story_path {
-                if let Some(sp) = paired_story {
-                    if !sp.starts_with("user_stories/") {
-                        findings.push(
-                            RawFinding::new(
-                                rel_path,
-                                1,
-                                10,
-                                "pdd-no-story",
-                                "scenario",
-                                "error",
-                                format!(
-                                    "{rel_path} is in a nested test directory and omits \"story_path\", so runtime preflight cannot pair it with \"{sp}\""
-                                ),
-                                Some(format!("Add \"story_path\": \"{sp}\" to {rel_path}")),
-                            )
-                            .with_rerun("pdd lint"),
-                        );
-                    }
-                }
             }
             continue;
         }
@@ -249,4 +249,64 @@ where
     }
 
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_short_json_without_story_path_emits_pdd_no_story() {
+        let short_json = r#"{
+            "entry_path": "prompts/app.prompt.md",
+            "steps": [
+                { "id": "s1", "op": "run", "input": {}, "checks": [["AC1", "result", "/ok", "=", true]] }
+            ]
+        }"#;
+        let story_md = "# Flow\n\n## Acceptance criteria\n\n1. Runs cleanly.\n";
+        let findings = collect_scenario_compile_findings(
+            &["pkg/tests/flow.json".to_string()],
+            &[
+                "pkg/tests/flow.json".to_string(),
+                "pkg/user_stories/flow.md".to_string(),
+            ],
+            |p| match p {
+                "pkg/tests/flow.json" => Some(short_json.to_string()),
+                "pkg/user_stories/flow.md" => Some(story_md.to_string()),
+                _ => None,
+            },
+        );
+        assert!(
+            findings.iter().any(|f| f.code == "pdd-no-story"),
+            "expected pdd-no-story for nested Short JSON, got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn nested_short_json_with_explicit_story_path_passes() {
+        let short_json = r#"{
+            "story_path": "pkg/user_stories/flow.md",
+            "entry_path": "prompts/app.prompt.md",
+            "steps": [
+                { "id": "s1", "op": "run", "input": {}, "checks": [["AC1", "result", "/ok", "=", true]] }
+            ]
+        }"#;
+        let story_md = "# Flow\n\n## Acceptance criteria\n\n1. Runs cleanly.\n";
+        let findings = collect_scenario_compile_findings(
+            &["pkg/tests/flow.json".to_string()],
+            &[
+                "pkg/tests/flow.json".to_string(),
+                "pkg/user_stories/flow.md".to_string(),
+            ],
+            |p| match p {
+                "pkg/tests/flow.json" => Some(short_json.to_string()),
+                "pkg/user_stories/flow.md" => Some(story_md.to_string()),
+                _ => None,
+            },
+        );
+        assert!(
+            !findings.iter().any(|f| f.code == "pdd-no-story"),
+            "unexpected pdd-no-story when story_path is set: {findings:?}"
+        );
+    }
 }

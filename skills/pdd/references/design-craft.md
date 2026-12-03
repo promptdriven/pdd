@@ -1,30 +1,16 @@
 # UI design craft
 
-Load this reference alongside [ui-and-screens.md](ui-and-screens.md) when designing user-facing screens, `.ui.svg` mockups, and `## Appearance` sections.
+Load alongside [ui-and-screens.md](ui-and-screens.md) when designing user-facing screens, `.ui.svg` mockups, and `## Appearance` sections. Match styling weight to the app's complexity.
 
-## 1. Visual direction and hierarchy
+## 1. Scope by app size
 
-- **Pick one intentional visual direction:** commit to a cohesive palette, contrast level, and density suited to the domain (editorial, financial desk, warm consumer, compact operations) instead of unstyled defaults or empty wireframe boxes.
-- **Clear hierarchy:** anchor each screen with one focal region (primary KPI summary, hero workspace, or main action) above secondary cards, tables, and drawers. Align grids consistently and leave generous breathing room between sections.
-- **Typography:** set body text to at least `16px` (`1rem`) with comfortable line height (`1.45–1.6`), clear display/heading weight contrast, and `font-variant-numeric: tabular-nums` on figures, currencies, prices, and table columns.
+- **Compact single-screen apps & games:** Pick one cohesive palette, `>= 16px` readable type, `font-variant-numeric: tabular-nums` for scores/counters, and a compact inline `<style>` (~10–15 lines, 4–6 CSS tokens or direct hex colors). Do **not** copy dashboard tokens (`--positive`, `--negative`, `--ink-muted`), multi-view `aria-current`, charts, or seed tables unless the app actually needs them.
+- **Multi-view & data-heavy products:** Apply the full design system below — `:root` token block (up to ~40 lines), persistent nav bar with `aria-current="true"`, realistic domain seed records, inline `<svg>` charts, and full empty/error/active states.
 
-## 2. CSS design tokens
+## 2. Visual hierarchy, tokens & states (scale to scope)
 
-- Define one concise CSS token block (`:root { ... }`, up to ~40 lines) under `## Appearance` naming `--surface`, `--surface-raised`, `--ink`, `--ink-muted`, `--accent`, `--accent-ink`, `--border`, `--positive`, `--negative`, `--radius`, and `--space-*` tokens, and reuse them across cards, controls, badges, and SVG strokes.
-- Keep every CSS rule sanitizer-safe: inline `<style>` with `background-color`, borders, hover/focus/active states, and zero external `@import` or `url(...)` loads.
-
-## 3. Navigation for multi-view apps
-
-- When a product naturally spans distinct views (such as Portfolio / Market / Activity, or List / Detail / Settings), give it an explicit persistent navigation bar or tab strip with clear active styling (`aria-current="true"`) instead of collapsing unrelated workflows onto one cramped screen.
-- Keep view switching stateful in `render` / `handle_event` (or across linked screens in `app-map.json`) and pair secondary flows (create, trade, confirm, inspect) with clean dialogs, drawers, or sub-views.
-
-## 4. Realistic seed data and charts
-
-- **Realistic domain seed data:** populate default state and `.ui.svg` mockups with believable domain records (real-looking names, tickers, prices, dates, quantities, and mixed positive/negative deltas such as `+$245.10` / `−1.46%`) rather than `Lorem ipsum`, `Item 1`, or blank boxes.
-- **Inline `<svg>` charts and visualizations:** map domain coordinates into a fixed human-aspect `viewBox` (such as `viewBox="0 0 600 240"` with `preserveAspectRatio="xMidYMid meet"`), draw subtle gridlines and labeled X/Y axes with readable ticks and units, use explicit `stroke-width` / `fill`, and give area/line/bar series a clear legend or callout.
-
-## 5. Styled empty, error, and active states
-
-- Style **empty states** with a clear heading, one-line explanation, and direct next action rather than a blank container.
-- Style **error and validation states** with unmistakable contrast, an inline message next to the affected control or banner, and preserved user input.
-- Style **active, selected, hover, focus, and disabled states** distinctly (`aria-current="true"`, visible focus rings, contrast changes) so live controls read as interactive at a glance.
+- **Visual direction & hierarchy:** Commit to one cohesive palette, clear contrast, and one primary focal region above secondary controls or cards. Keep CSS sanitizer-safe (inline `<style>`, `background-color`, zero external `@import` or `url(...)`).
+- **Multi-view CSS tokens:** Under `## Appearance`, define `:root { ... }` naming `--surface`, `--surface-raised`, `--ink`, `--ink-muted`, `--accent`, `--accent-ink`, `--border`, `--positive`, `--negative`, `--radius`, and `--space-*` and reuse them across cards, controls, badges, and SVGs.
+- **Multi-view navigation:** Give distinct views (e.g., Portfolio / Market / Activity) an explicit persistent nav bar or tab strip with `aria-current="true"` on the active view rather than cramming unrelated workflows onto one screen.
+- **Realistic seed data & charts (data apps):** Populate default state and `.ui.svg` mockups with believable domain records (no `Lorem ipsum` or `Item 1`). Map inline `<svg>` charts into a fixed human-aspect `viewBox` (e.g. `0 0 600 240`, `preserveAspectRatio="xMidYMid meet"`) with labeled axes and legend.
+- **Empty, error & interactive states:** Give empty states a clear heading and next action, show unmistakable error messages beside the control, and distinguish hover/focus/disabled states cleanly (use `aria-current="true"` for active tabs/nav links, not transient action buttons).

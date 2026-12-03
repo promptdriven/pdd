@@ -9,11 +9,12 @@
 //! - Route interactive standalone prompt targets via `run_program_try`.
 
 use crate::check::outcome::lint_fail_closed;
+use crate::check::{check_capacity_with_maintenance, MaintenancePolicyState};
 use crate::client::archive::{capture_source, CaptureSourceOptions, CapturedSource};
 use crate::client::auth::{now_epoch_secs, resolve_runtime_state_dir, sha256_hex};
 use crate::client::{
-    append_source_provenance, capacity_has_feature, extract_try_session_id, CapacityInfo,
-    MultipartJobRequest, RuntimeClient, WaitRunOptions,
+    append_source_provenance, capacity_has_feature, extract_post_maintenance,
+    extract_try_session_id, CapacityInfo, MultipartJobRequest, RuntimeClient, WaitRunOptions,
 };
 use crate::direct::{is_interface_html_screen_prompt, is_plain_prose_ui_prompt_text, TryOptions};
 use pdd_core::discovery::{discover_project, read_prompt};
@@ -41,6 +42,8 @@ pub struct ProgramOptions {
     pub fresh: bool,
     pub new_session: bool,
     pub max_calls: Option<u64>,
+    pub maintenance_timeout_secs: Option<u64>,
+    pub fail_fast: bool,
     pub data_file: Option<String>,
     pub show_data: bool,
     pub quiet: bool,
@@ -221,6 +224,17 @@ pub fn inspect_program(
     app_map: Option<&str>,
     cap_info: Option<&CapacityInfo>,
 ) -> Result<Value, (i32, String)> {
+    let mut maint = MaintenancePolicyState::new(false, None, None);
+    inspect_program_with_maintenance(client, captured, app_map, cap_info, &mut maint)
+}
+
+pub fn inspect_program_with_maintenance(
+    client: &RuntimeClient,
+    captured: &CapturedSource,
+    app_map: Option<&str>,
+    cap_info: Option<&CapacityInfo>,
+    maint: &mut MaintenancePolicyState,
+) -> Result<Value, (i32, String)> {
     let mut prompt_paths: Vec<String> = captured
         .sources()
         .iter()
@@ -230,9 +244,7 @@ pub fn inspect_program(
     prompt_paths.sort();
     prompt_paths.dedup();
 
-    let req_id = Uuid::new_v4().to_string();
     let mut req_obj = Map::new();
-    req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
     req_obj.insert(
         "source_sha256".to_string(),
         Value::String(captured.sha256().to_string()),
@@ -249,24 +261,35 @@ pub fn inspect_program(
     );
     append_source_provenance(&mut req_obj, cap_info, captured);
     req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
-    let req_val = Value::Object(req_obj);
     let supports_blob_sync = capacity_has_feature(cap_info, "blob-sync-v1");
-    let reply = client
-        .post_job_synced(
-            &MultipartJobRequest {
-                command: "lint",
-                request_id: &req_id,
-                request_json: &req_val,
-                tar_bytes: captured.tar_bytes(),
-                prefer_wait_secs: Some(25),
-                accept_sse: false,
-            },
-            supports_blob_sync.then_some(captured.sources()),
-            false,
-            true,
-            |_| {},
-        )
-        .map_err(|e| (125, e.message().to_string()))?;
+    let (req_id, reply) = loop {
+        let attempt_id = Uuid::new_v4().to_string();
+        req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
+        let req_val = Value::Object(req_obj.clone());
+        let r = client
+            .post_job_synced(
+                &MultipartJobRequest {
+                    command: "lint",
+                    request_id: &attempt_id,
+                    request_json: &req_val,
+                    tar_bytes: captured.tar_bytes(),
+                    prefer_wait_secs: Some(25),
+                    accept_sse: false,
+                },
+                supports_blob_sync.then_some(captured.sources()),
+                false,
+                true,
+                |_| {},
+            )
+            .map_err(|e| (125, e.message().to_string()))?;
+        if let Some(details) = extract_post_maintenance(&r) {
+            maint
+                .wait_or_abort(&details, "try", false, None)
+                .map_err(|err| (err.exit_code, err.message))?;
+            continue;
+        }
+        break (attempt_id, r);
+    };
 
     let doc = if matches!(reply.status(), 200 | 202)
         && reply
@@ -437,10 +460,9 @@ fn open_program_session(
     opts: &ProgramOptions,
     initial_world: Option<&Value>,
     cap_info: Option<&CapacityInfo>,
+    maint: &mut MaintenancePolicyState,
 ) -> Result<(String, Value), (i32, String)> {
-    let req_id = Uuid::new_v4().to_string();
     let mut req_obj = Map::new();
-    req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
     req_obj.insert(
         "source_sha256".to_string(),
         Value::String(captured.sha256().to_string()),
@@ -461,24 +483,35 @@ fn open_program_session(
     if let Some(w) = initial_world {
         req_obj.insert("initial_world".to_string(), w.clone());
     }
-    let req_body = Value::Object(req_obj);
     let supports_blob_sync = capacity_has_feature(cap_info, "blob-sync-v1");
-    let reply = client
-        .post_job_synced(
-            &MultipartJobRequest {
-                command: "try",
-                request_id: &req_id,
-                request_json: &req_body,
-                tar_bytes: captured.tar_bytes(),
-                prefer_wait_secs: Some(25),
-                accept_sse: false,
-            },
-            supports_blob_sync.then_some(captured.sources()),
-            false,
-            true,
-            |_| {},
-        )
-        .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+    let (req_id, reply) = loop {
+        let attempt_id = Uuid::new_v4().to_string();
+        req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
+        let req_body = Value::Object(req_obj.clone());
+        let r = client
+            .post_job_synced(
+                &MultipartJobRequest {
+                    command: "try",
+                    request_id: &attempt_id,
+                    request_json: &req_body,
+                    tar_bytes: captured.tar_bytes(),
+                    prefer_wait_secs: Some(25),
+                    accept_sse: false,
+                },
+                supports_blob_sync.then_some(captured.sources()),
+                false,
+                true,
+                |_| {},
+            )
+            .map_err(|e| (e.exit_code(), e.message().to_string()))?;
+        if let Some(details) = extract_post_maintenance(&r) {
+            maint
+                .wait_or_abort(&details, "try", false, None)
+                .map_err(|err| (err.exit_code, err.message))?;
+            continue;
+        }
+        break (attempt_id, r);
+    };
 
     let open_doc = if matches!(reply.status(), 200 | 202)
         && reply
@@ -643,12 +676,31 @@ pub fn run_program_try(
             return code;
         }
     };
-    let cap_info = client.check_capacity().ok().flatten();
-    if let Err((code, msg)) = inspect_program(
+    let mut maint = match MaintenancePolicyState::from_env(
+        opts.fail_fast,
+        opts.maintenance_timeout_secs,
+        None,
+        env,
+    ) {
+        Ok(m) => m,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let (cap_info, _) = match check_capacity_with_maintenance(&client, &mut maint, "try", None) {
+        Ok(pair) => pair,
+        Err(err) => {
+            write_stderr_safe(&format!("{}\n", err.message));
+            return err.exit_code;
+        }
+    };
+    if let Err((code, msg)) = inspect_program_with_maintenance(
         &client,
         &captured,
         opts.app_map.as_deref(),
         cap_info.as_ref(),
+        &mut maint,
     ) {
         write_stderr_safe(&format!("{msg}\n"));
         if msg.contains("admitted-interface-unavailable") {
@@ -678,6 +730,7 @@ pub fn run_program_try(
         opts,
         initial_world.as_ref(),
         cap_info.as_ref(),
+        &mut maint,
     ) {
         Ok(pair) => pair,
         Err((code, msg)) => {
@@ -851,9 +904,35 @@ pub fn run_direct_program(
         }
     }
 
+    let mut maint = match MaintenancePolicyState::from_env(
+        opts.fail_fast,
+        opts.maintenance_timeout_secs,
+        None,
+        env,
+    ) {
+        Ok(m) => m,
+        Err((code, msg)) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return code;
+        }
+    };
+
     if session_id.is_none() {
-        let cap_info = client.check_capacity().ok().flatten();
-        if let Err((code, msg)) = inspect_program(&client, &captured, None, cap_info.as_ref()) {
+        let (cap_info, _) = match check_capacity_with_maintenance(&client, &mut maint, "try", None)
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
+            }
+        };
+        if let Err((code, msg)) = inspect_program_with_maintenance(
+            &client,
+            &captured,
+            None,
+            cap_info.as_ref(),
+            &mut maint,
+        ) {
             write_stderr_safe(&format!("{msg}\n"));
             if msg.contains("admitted-interface-unavailable") {
                 let story_slug = story_slug_for_prompt(&found, &rel_path);
@@ -873,6 +952,7 @@ pub fn run_direct_program(
             opts,
             initial_world.as_ref(),
             cap_info.as_ref(),
+            &mut maint,
         ) {
             Ok(pair) => pair,
             Err((code, msg)) => {

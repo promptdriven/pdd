@@ -274,6 +274,22 @@ pub fn is_production_surface_file(file_path: &str) -> bool {
     !re.is_match(file_path)
 }
 
+fn is_dedicated_verify_harness_script(tok: &str, paths: &[VerifyPathRecipe]) -> bool {
+    static PROD_ENTRYPOINT_DIR_RE: OnceLock<Regex> = OnceLock::new();
+    static DEDICATED_HARNESS_RE: OnceLock<Regex> = OnceLock::new();
+    let prod_re = PROD_ENTRYPOINT_DIR_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|/)(?:src|bin|lib|app|cmd|pkg|internal|crates)/").expect("re")
+    });
+    let harness_re = DEDICATED_HARNESS_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:(?:.+/)?(?:verify|tests?|__tests__|e2e|harness)/|(?:.+/)?scripts/(?:verify|check|smoke|prove|e2e|integration|test)(?:[-_./]|$)|verify[-_.][^/]+$)")
+            .expect("re")
+    });
+    if prod_re.is_match(tok) || !harness_re.is_match(tok) {
+        return false;
+    }
+    !paths.iter().any(|recipe| recipe.matches_file(tok))
+}
+
 fn extract_verify_harness_scripts(paths: &[VerifyPathRecipe]) -> HashSet<String> {
     static SCRIPT_EXT_RE: OnceLock<Regex> = OnceLock::new();
     let ext_re = SCRIPT_EXT_RE
@@ -284,14 +300,15 @@ fn extract_verify_harness_scripts(paths: &[VerifyPathRecipe]) -> HashSet<String>
             .run()
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
         {
-            let tok = raw_tok
-                .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
-                .strip_prefix("./")
-                .unwrap_or_else(|| raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | '`')));
+            let trimmed = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+            let tok = trimmed.strip_prefix("./").unwrap_or(trimmed);
             if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
-            if is_canonical_repo_path(tok) && ext_re.is_match(tok) {
+            if is_canonical_repo_path(tok)
+                && ext_re.is_match(tok)
+                && is_dedicated_verify_harness_script(tok, paths)
+            {
                 scripts.insert(tok.to_string());
             }
         }
@@ -375,186 +392,169 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
     let mut paths = Vec::new();
     let mut seen_ids = HashSet::new();
     if let Some(paths_val) = sec_obj.get("paths") {
-        let Some(arr) = paths_val.as_array() else {
-            errors.push(format!(
-                "{source_path}: \"verify.paths\" must be an array of path recipe objects."
-            ));
-            let configured = test.is_some()
-                || report.is_some()
-                || formal_command.is_some()
-                || mutation_command.is_some()
-                || !errors.is_empty();
-            return VerifyConfig {
-                configured,
-                source: Some(source_path.to_string()),
-                test,
-                report,
-                formal_command,
-                mutation_command,
-                paths,
-                external: Vec::new(),
-                perf: Vec::new(),
-                integration_exclude_parts: Vec::new(),
-                formal_targets: Vec::new(),
-                errors,
-                load_status: VerifyLoadStatus::Invalid,
-            };
-        };
-        if arr.len() > MAX_VERIFY_PATHS {
-            errors.push(format!(
-                "{source_path}: \"verify.paths\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
-            ));
-        } else {
-            for (i, item) in arr.iter().enumerate() {
-                let Some(obj) = item.as_object() else {
-                    errors.push(format!(
-                        "{source_path}: verify.paths[{i}] must be an object."
-                    ));
-                    continue;
-                };
-                let id = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !id_re.is_match(id) {
-                    errors.push(format!(
-                        "{source_path}: verify.paths[{i}].id must be a valid identifier."
-                    ));
-                    continue;
-                }
-                if !seen_ids.insert(id.to_string()) {
-                    errors.push(format!(
-                        "{source_path}: duplicate verify.paths id \"{id}\"."
-                    ));
-                    continue;
-                }
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(id)
-                    .to_string();
-
-                let raw_when: Option<Vec<String>> = match obj.get("when") {
-                    Some(Value::String(s)) => Some(vec![s.clone()]),
-                    Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => {
-                        Some(
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(String::from)
-                                .collect(),
-                        )
-                    }
-                    _ => None,
-                };
-                let Some(when_list) = raw_when else {
-                    errors.push(format!(
-                        "{source_path}: verify.paths[\"{id}\"].when must be a non-empty glob or array of globs."
-                    ));
-                    continue;
-                };
-                let matchers: Option<Vec<GlobMatcher>> =
-                    when_list.iter().map(|g| compile_glob_matcher(g)).collect();
-                let Some(compiled_matchers) = matchers else {
-                    errors.push(format!(
-                        "{source_path}: verify.paths[\"{id}\"].when contains an invalid or oversized glob."
-                    ));
-                    continue;
-                };
-
-                let run = obj
-                    .get("run")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if run.is_empty() {
-                    errors.push(format!(
-                        "{source_path}: verify.paths[\"{id}\"].run must be a nonblank command string."
-                    ));
-                    continue;
-                }
-
-                let mut scope = None;
-                if let Some(sc_val) = obj.get("scope") {
-                    match sc_val.as_str().map(str::trim).filter(|s| id_re.is_match(s)) {
-                        Some(s) => scope = Some(s.to_ascii_lowercase()),
-                        None => {
-                            errors.push(format!(
-                                "{source_path}: verify.paths[\"{id}\"].scope must be a valid identifier."
-                            ));
-                            continue;
-                        }
-                    }
-                }
-
-                let mut tier = None;
-                if let Some(tier_val) = obj.get("tier") {
-                    let norm_tier = tier_val
-                        .as_str()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if !PROOF_TIERS.contains(&norm_tier.as_str()) {
+        if let Some(arr) = paths_val.as_array() {
+            if arr.len() > MAX_VERIFY_PATHS {
+                errors.push(format!(
+                    "{source_path}: \"verify.paths\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
+                ));
+            } else {
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(obj) = item.as_object() else {
                         errors.push(format!(
-                            "{source_path}: verify.paths[\"{id}\"].tier must be one of \"simulated\", \"real-host\", or \"adversarial\"."
+                            "{source_path}: verify.paths[{i}] must be an object."
+                        ));
+                        continue;
+                    };
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !id_re.is_match(id) {
+                        errors.push(format!(
+                            "{source_path}: verify.paths[{i}].id must be a valid identifier."
                         ));
                         continue;
                     }
-                    tier = Some(norm_tier);
-                }
+                    if !seen_ids.insert(id.to_string()) {
+                        errors.push(format!(
+                            "{source_path}: duplicate verify.paths id \"{id}\"."
+                        ));
+                        continue;
+                    }
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id)
+                        .to_string();
 
-                let mut needs = Vec::new();
-                if let Some(needs_val) = obj.get("needs") {
-                    let raw_needs: Option<Vec<&str>> = match needs_val {
-                        Value::String(s) => Some(vec![s.as_str()]),
-                        Value::Array(a) => {
-                            let mut v = Vec::with_capacity(a.len());
-                            let mut ok = true;
-                            for entry in a {
-                                if let Some(s) = entry.as_str() {
-                                    v.push(s);
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                Some(v)
-                            } else {
-                                None
-                            }
+                    let raw_when: Option<Vec<String>> = match obj.get("when") {
+                        Some(Value::String(s)) => Some(vec![s.clone()]),
+                        Some(Value::Array(a))
+                            if !a.is_empty() && a.iter().all(Value::is_string) =>
+                        {
+                            Some(
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect(),
+                            )
                         }
                         _ => None,
                     };
-                    let valid_needs =
-                        raw_needs.filter(|list| list.iter().all(|c| id_re.is_match(c.trim())));
-                    let Some(list) = valid_needs else {
+                    let Some(when_list) = raw_when else {
                         errors.push(format!(
-                            "{source_path}: verify.paths[\"{id}\"].needs must be an array of capability identifiers."
+                            "{source_path}: verify.paths[\"{id}\"].when must be a non-empty glob or array of globs."
                         ));
                         continue;
                     };
-                    let mut seen_caps = HashSet::new();
-                    for c in list {
-                        let t = c.trim().to_string();
-                        if seen_caps.insert(t.clone()) {
-                            needs.push(t);
+                    let matchers: Option<Vec<GlobMatcher>> =
+                        when_list.iter().map(|g| compile_glob_matcher(g)).collect();
+                    let Some(compiled_matchers) = matchers else {
+                        errors.push(format!(
+                            "{source_path}: verify.paths[\"{id}\"].when contains an invalid or oversized glob."
+                        ));
+                        continue;
+                    };
+
+                    let run = obj
+                        .get("run")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if run.is_empty() {
+                        errors.push(format!(
+                            "{source_path}: verify.paths[\"{id}\"].run must be a nonblank command string."
+                        ));
+                        continue;
+                    }
+
+                    let mut scope = None;
+                    if let Some(sc_val) = obj.get("scope") {
+                        match sc_val.as_str().map(str::trim).filter(|s| id_re.is_match(s)) {
+                            Some(s) => scope = Some(s.to_ascii_lowercase()),
+                            None => {
+                                errors.push(format!(
+                                    "{source_path}: verify.paths[\"{id}\"].scope must be a valid identifier."
+                                ));
+                                continue;
+                            }
                         }
                     }
-                }
 
-                paths.push(VerifyPathRecipe {
-                    id: id.to_string(),
-                    name,
-                    scope,
-                    tier,
-                    when: when_list,
-                    matchers: compiled_matchers,
-                    run: run.to_string(),
-                    needs,
-                });
+                    let mut tier = None;
+                    if let Some(tier_val) = obj.get("tier") {
+                        let norm_tier = tier_val
+                            .as_str()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !PROOF_TIERS.contains(&norm_tier.as_str()) {
+                            errors.push(format!(
+                                "{source_path}: verify.paths[\"{id}\"].tier must be one of \"simulated\", \"real-host\", or \"adversarial\"."
+                            ));
+                            continue;
+                        }
+                        tier = Some(norm_tier);
+                    }
+
+                    let mut needs = Vec::new();
+                    if let Some(needs_val) = obj.get("needs") {
+                        let raw_needs: Option<Vec<&str>> = match needs_val {
+                            Value::String(s) => Some(vec![s.as_str()]),
+                            Value::Array(a) => {
+                                let mut v = Vec::with_capacity(a.len());
+                                let mut ok = true;
+                                for entry in a {
+                                    if let Some(s) = entry.as_str() {
+                                        v.push(s);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        let valid_needs =
+                            raw_needs.filter(|list| list.iter().all(|c| id_re.is_match(c.trim())));
+                        let Some(list) = valid_needs else {
+                            errors.push(format!(
+                                "{source_path}: verify.paths[\"{id}\"].needs must be an array of capability identifiers."
+                            ));
+                            continue;
+                        };
+                        let mut seen_caps = HashSet::new();
+                        for c in list {
+                            let t = c.trim().to_string();
+                            if seen_caps.insert(t.clone()) {
+                                needs.push(t);
+                            }
+                        }
+                    }
+
+                    paths.push(VerifyPathRecipe {
+                        id: id.to_string(),
+                        name,
+                        scope,
+                        tier,
+                        when: when_list,
+                        matchers: compiled_matchers,
+                        run: run.to_string(),
+                        needs,
+                    });
+                }
             }
+        } else {
+            errors.push(format!(
+                "{source_path}: \"verify.paths\" must be an array of path recipe objects."
+            ));
         }
     }
 
@@ -805,44 +805,30 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
 
     let mut integration_exclude_parts = Vec::new();
     if let Some(raw_excl) = sec_obj.get("integration_exclude_parts") {
-        let Some(arr) = raw_excl.as_array() else {
-            errors.push(format!(
-                "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
-            ));
-            return VerifyConfig {
-                configured: true,
-                source: Some(source_path.to_string()),
-                test,
-                report,
-                formal_command,
-                mutation_command,
-                integration_exclude_parts,
-                formal_targets: Vec::new(),
-                paths,
-                external,
-                perf,
-                errors,
-                load_status: VerifyLoadStatus::Invalid,
-            };
-        };
-        let mut seen_excl = HashSet::new();
-        let mut bad = false;
-        for item in arr {
-            match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(s) => {
-                    let low = s.to_ascii_lowercase();
-                    if seen_excl.insert(low.clone()) {
-                        integration_exclude_parts.push(low);
+        if let Some(arr) = raw_excl.as_array() {
+            let mut seen_excl = HashSet::new();
+            let mut bad = false;
+            for item in arr {
+                match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => {
+                        let low = s.to_ascii_lowercase();
+                        if seen_excl.insert(low.clone()) {
+                            integration_exclude_parts.push(low);
+                        }
+                    }
+                    None => {
+                        bad = true;
+                        break;
                     }
                 }
-                None => {
-                    bad = true;
-                    break;
-                }
             }
-        }
-        if bad {
-            integration_exclude_parts.clear();
+            if bad {
+                integration_exclude_parts.clear();
+                errors.push(format!(
+                    "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
+                ));
+            }
+        } else {
             errors.push(format!(
                 "{source_path}: \"verify.integration_exclude_parts\" must be an array of nonblank part names."
             ));
@@ -1911,3 +1897,6 @@ pub fn format_proof_tiers_line(tiers: &ProofTiersSummary) -> String {
         tiers.adversarial.status
     )
 }
+
+#[cfg(test)]
+mod tests;

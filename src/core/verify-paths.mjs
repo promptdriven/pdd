@@ -24,14 +24,32 @@ const NON_SURFACE_PATH_RE = /^(?:docs|prompts|user_stories|pdd\/stories|contract
 export const isProductionSurfaceFile = filePath =>
   canonicalRepoPath(filePath) && !isTestOwnedPath(filePath) && !NON_SURFACE_PATH_RE.test(filePath);
 
+const PROD_ENTRYPOINT_DIR_RE = /(?:^|\/)(?:src|bin|lib|app|cmd|pkg|internal|crates)\//i;
+const DEDICATED_VERIFY_HARNESS_RE = /^(?:(?:.+\/)?(?:verify|tests?|__tests__|e2e|harness)\/|(?:.+\/)?scripts\/(?:verify|check|smoke|prove|e2e|integration|test)(?:[-_./]|$)|verify[-_.][^/]+$)/i;
+
+function isDedicatedVerifyHarnessScript(tok, paths) {
+  if (PROD_ENTRYPOINT_DIR_RE.test(tok) || !DEDICATED_VERIFY_HARNESS_RE.test(tok)) return false;
+  for (const recipe of paths) {
+    if (Array.isArray(recipe?.matchers) && recipe.matchers.some(m => m.test(tok))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function extractVerifyHarnessScripts(paths = []) {
+  const list = Array.isArray(paths) ? paths : [];
   const scripts = new Set();
-  for (const recipe of Array.isArray(paths) ? paths : []) {
+  for (const recipe of list) {
     const cmd = typeof recipe?.run === 'string' ? recipe.run : '';
     for (const rawTok of cmd.split(/[\s;&|()]+/)) {
       const tok = rawTok.replace(/^['"`]+|['"`]+$/g, '').replace(/^\.\//, '');
       if (!tok || tok.startsWith('-') || tok.includes('://')) continue;
-      if (canonicalRepoPath(tok) && /\.(?:sh|bash|zsh|py|mjs|js|cjs|rb|pl)$/i.test(tok)) {
+      if (
+        canonicalRepoPath(tok)
+        && /\.(?:sh|bash|zsh|py|mjs|js|cjs|rb|pl)$/i.test(tok)
+        && isDedicatedVerifyHarnessScript(tok, list)
+      ) {
         scripts.add(tok);
       }
     }
@@ -251,7 +269,7 @@ export function parseVerifyConfig(raw, { sourcePath = 'pdd.json' } = {}) {
   }
   const formalTargets = [];
   const collectTargets = (list, label) => {
-    if (!Array.isArray(list) || list.some(t => typeof t !== 'string' || !canonicalRepoPath(t.trim()))) {
+    if (!Array.isArray(list) || list.some(t => typeof t !== 'string' || !canonicalRepoPath(t.trim().replace(/^\.\//, '')))) {
       errors.push(`${sourcePath}: "${label}" must be an array of repository-relative file paths.`);
     } else {
       for (const t of list) {

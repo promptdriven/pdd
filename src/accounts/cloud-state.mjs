@@ -58,6 +58,15 @@ function normalizeActiveEntry(provider, entry) {
     five_hour_reset_at: typeof entry.five_hour_reset_at === 'string' ? entry.five_hour_reset_at : null,
     weekly_used_percent: typeof entry.weekly_used_percent === 'number' && Number.isFinite(entry.weekly_used_percent) ? entry.weekly_used_percent : null,
     weekly_reset_at: typeof entry.weekly_reset_at === 'string' ? entry.weekly_reset_at : null,
+    ...(typeof entry.plan === 'string' && entry.plan.trim() ? { plan: entry.plan.trim() } : {}),
+    ...(typeof entry.billing_status === 'string' && entry.billing_status.trim() ? { billing_status: entry.billing_status.trim() } : {}),
+    ...(typeof entry.billing_issue_message === 'string' && entry.billing_issue_message.trim() ? { billing_issue_message: entry.billing_issue_message.trim() } : {}),
+    ...(typeof entry.reset_credits_available === 'number' && Number.isInteger(entry.reset_credits_available) && entry.reset_credits_available >= 0
+      ? { reset_credits_available: entry.reset_credits_available }
+      : {}),
+    ...(typeof entry.next_reset_credit_expires_at === 'string' && entry.next_reset_credit_expires_at.trim()
+      ? { next_reset_credit_expires_at: entry.next_reset_credit_expires_at.trim() }
+      : {}),
   };
 }
 

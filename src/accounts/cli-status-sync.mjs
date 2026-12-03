@@ -29,12 +29,20 @@ import {
   formatExpiryRemaining,
   formatSeatAccess,
   formatStatusQuota,
+  formatUtcTimestamp,
   sanitizeStatusText,
   withLeftPercentActiveMap,
   withLeftPercentFields,
 } from './cli-format.mjs';
 import { summarizeCodexRuntimeStatus } from './codex-seat-visibility.mjs';
 import { applyMaterializedLease, hasLocalMaterializedFile } from './enroll-login.mjs';
+import {
+  extractAccountBillingStatus,
+  extractAccountResetCredits,
+  formatBillingStatusLine,
+  formatResetCreditCountdown,
+  summarizeAccountsResetStatus,
+} from './reset-advisory.mjs';
 import { readLiveCodexRuntimeLeases } from './runtime-session.mjs';
 import { fetchAccountsList } from './share-helpers.mjs';
 
@@ -136,8 +144,38 @@ export function runAutoCommand(mode, { env }, ports = {}) {
   return { exitCode: 2, message: 'Use pdd accounts auto on|off|status.' };
 }
 
+function copyOptionalStatusCacheFields(acc, fallback, nowMs) {
+  const credits = extractAccountResetCredits(acc, nowMs);
+  const billing = extractAccountBillingStatus(acc);
+  const extra = {};
+  if (billing.plan) extra.plan = billing.plan;
+  else if (typeof fallback?.plan === 'string' && fallback.plan) extra.plan = fallback.plan;
+  if (billing.known) {
+    extra.billing_status = billing.status ?? null;
+    extra.billing_issue_message = billing.has_issue && billing.detail ? billing.detail : null;
+  } else {
+    if (typeof fallback?.billing_status === 'string' && fallback.billing_status) {
+      extra.billing_status = fallback.billing_status;
+    }
+    if (typeof fallback?.billing_issue_message === 'string' && fallback.billing_issue_message) {
+      extra.billing_issue_message = fallback.billing_issue_message;
+    }
+  }
+  if (credits.known && Number.isInteger(credits.available_count)) {
+    extra.reset_credits_available = credits.available_count;
+    extra.next_reset_credit_expires_at = credits.earliest_expires_at ?? null;
+  } else if (Number.isInteger(fallback?.reset_credits_available)) {
+    extra.reset_credits_available = fallback.reset_credits_available;
+    if (typeof fallback?.next_reset_credit_expires_at === 'string' && fallback.next_reset_credit_expires_at) {
+      extra.next_reset_credit_expires_at = fallback.next_reset_credit_expires_at;
+    }
+  }
+  return extra;
+}
+
 export function reconcileListedState(accounts, current, { env }, ports = {}) {
-  const nowIso = new Date((ports.now ?? Date.now)()).toISOString();
+  const nowMs = (ports.now ?? Date.now)();
+  const nowIso = new Date(nowMs).toISOString();
   const accessible = accounts.filter(a => !a.revoked);
   const validIds = new Set(accessible.map(a => a.account_id).filter(Boolean));
   const nextProviders = [...new Set(accessible.map(a => a.provider).filter(Boolean))];
@@ -166,6 +204,7 @@ export function reconcileListedState(accounts, current, { env }, ports = {}) {
       five_hour_reset_at: acc.five_hour_reset_at ?? entry.five_hour_reset_at,
       weekly_used_percent: typeof acc.weekly_used_percent === 'number' ? acc.weekly_used_percent : entry.weekly_used_percent,
       weekly_reset_at: acc.weekly_reset_at ?? entry.weekly_reset_at,
+      ...copyOptionalStatusCacheFields(acc, entry, nowMs),
     } : entry;
   }
   const prevCodex = current.active?.codex;
@@ -178,6 +217,73 @@ export function reconcileListedState(accounts, current, { env }, ports = {}) {
   return { accessible, updatedState };
 }
 
+function renderResetCreditsSection(resetSummary) {
+  if (!resetSummary?.has_any_reset_data) return null;
+  const lines = ['Reset Credits'];
+  const rows = resetSummary.reset_credits.accounts.map(item => {
+    const countStr = `${item.available_count} reset${item.available_count === 1 ? '' : 's'}`;
+    const expUtc = item.earliest_expires_at ? formatUtcTimestamp(item.earliest_expires_at) : '';
+    const expStr = item.available_count > 0 && item.earliest_expires_in
+      ? (expUtc ? `expires in ${item.earliest_expires_in} (${expUtc})` : `expires in ${item.earliest_expires_in}`)
+      : (item.available_count > 0 ? 'no expiry' : '-');
+    const billingNote = item.billing_issue
+      ? `[billing: ${item.billing_status || 'issue'}]`
+      : (item.plan ? `(${item.plan})` : '');
+    return {
+      label: item.label,
+      stateTag: `[${item.state}]`,
+      countStr,
+      expStr,
+      billingNote,
+    };
+  });
+  if (rows.length > 0) {
+    const labelW = Math.max(...rows.map(r => r.label.length));
+    const stateW = Math.max(...rows.map(r => r.stateTag.length));
+    const countW = Math.max(...rows.map(r => r.countStr.length));
+    for (const row of rows) {
+      const parts = [
+        row.label.padEnd(labelW),
+        row.stateTag.padEnd(stateW),
+        row.countStr.padEnd(countW),
+        row.expStr,
+      ];
+      if (row.billingNote) parts.push(row.billingNote);
+      lines.push(`  ${parts.join('  ')}`.trimEnd());
+    }
+  }
+  const rec = resetSummary.recommended_next_reset;
+  if (rec) {
+    const cmdHint = rec.action === 'wait_until_exhausted'
+      ? 'advisory only'
+      : `advisory only: ${rec.command}`;
+    lines.push(`  Recommended next reset: ${rec.label} — ${rec.reason} (${cmdHint})`);
+  } else {
+    lines.push('  Recommended next reset: none (no eligible seats with available reset credits)');
+  }
+  return lines;
+}
+
+function formatExpiryAlertTag(tier) {
+  if (tier === '45m') return '[CRITICAL <=45m]';
+  if (tier === '3h') return '[URGENT <=3h]';
+  return '[WARNING <=24h]';
+}
+
+function renderExpiryAlertsSection(expiryAlerts) {
+  if (!Array.isArray(expiryAlerts) || expiryAlerts.length === 0) return null;
+  const lines = ['Expiry Alerts'];
+  const tags = expiryAlerts.map(a => formatExpiryAlertTag(a.tier));
+  const tagW = Math.max(...tags.map(t => t.length));
+  expiryAlerts.forEach((alert, idx) => {
+    const countStr = `${alert.available_count} reset${alert.available_count === 1 ? '' : 's'}`;
+    const utc = alert.expires_at ? formatUtcTimestamp(alert.expires_at) : '';
+    const whenStr = utc ? `expires in ${alert.expires_in} (${utc})` : `expires in ${alert.expires_in}`;
+    lines.push(`  ${tags[idx].padEnd(tagW)}  ${alert.label}: ${countStr}, ${whenStr} — ${alert.advisory}`);
+  });
+  return lines;
+}
+
 function renderStatusSections({
   current,
   accessible,
@@ -186,6 +292,7 @@ function renderStatusSections({
   activeAutoProfiles,
   codexRuntimeLines,
   reauthRequired,
+  resetSummary,
   nowMs,
 }) {
   const accessibleIds = new Set(accessible.map(a => a?.account_id).filter(Boolean));
@@ -241,6 +348,9 @@ function renderStatusSections({
         liveAcc?.access_token_expires_at ?? entry.access_token_expires_at ?? entry.expires_at,
         nowMs,
       );
+      const seatSource = liveAcc ?? entry;
+      const resetsLine = formatResetCreditCountdown(extractAccountResetCredits(seatSource, nowMs));
+      const billingLine = formatBillingStatusLine(extractAccountBillingStatus(seatSource));
       return {
         prov: sanitizeStatusText(prov) || 'unknown',
         label: sanitizeStatusText(entry.label) || sanitizeStatusText(entry.account_id) || '-',
@@ -248,6 +358,8 @@ function renderStatusSections({
         access,
         quota,
         leaseLine,
+        resetsLine,
+        billingLine,
       };
     });
     const provW = Math.max(...activeRows.map(r => r.prov.length));
@@ -261,19 +373,33 @@ function renderStatusSections({
       seatLines.push(`  ${headerParts.join('  ')}`.trimEnd());
       seatLines.push(`    ${'Quota:'.padEnd(10)}  ${row.quota}`);
       seatLines.push(`    ${'Lease:'.padEnd(10)}  ${row.leaseLine}`);
+      if (row.resetsLine) seatLines.push(`    ${'Resets:'.padEnd(10)}  ${row.resetsLine}`);
+      if (row.billingLine) seatLines.push(`    ${'Billing:'.padEnd(10)}  ${row.billingLine}`);
     });
     sections.push(seatLines);
   } else if (current.enrolled) {
     sections.push(['Active Seats', '  None']);
   }
 
-  if (reauthRequired.length > 0) {
+  const resetSection = renderResetCreditsSection(resetSummary);
+  if (resetSection) sections.push(resetSection);
+
+  const alertSection = renderExpiryAlertsSection(resetSummary?.expiry_alerts);
+  if (alertSection) sections.push(alertSection);
+
+  const billingIssues = Array.isArray(resetSummary?.billing_issues) ? resetSummary.billing_issues : [];
+  if (reauthRequired.length > 0 || billingIssues.length > 0) {
     const actionLines = ['Action Required'];
     for (const item of reauthRequired) {
       const prov = sanitizeStatusText(item.provider) || 'codex';
       const label = sanitizeStatusText(item.label) || sanitizeStatusText(item.account_id) || '-';
       actionLines.push(`  Re-authenticate "${label}" (${prov}):`);
       actionLines.push(`    pdd accounts add --provider ${prov} --label ${label}`);
+    }
+    for (const item of billingIssues) {
+      const detailText = formatBillingStatusLine({ known: true, ...item });
+      actionLines.push(`  Billing issue on "${item.label}" (${item.provider}): ${detailText}`);
+      actionLines.push('    Update payment method before using or resetting this seat.');
     }
     sections.push(actionLines);
   }
@@ -312,6 +438,26 @@ export async function runStatusCommand({ json = false, cwd, env }, ports = {}) {
     }
   }
 
+  const normalizedAccessible = accessible.map(a => {
+    const dispState = accountDisplayState(a, current.active?.[a.provider], current.reauth);
+    const credits = extractAccountResetCredits(a, nowMs);
+    const billing = extractAccountBillingStatus(a);
+    return withLeftPercentFields({
+      ...a,
+      state: dispState,
+      reset_credits_available: credits.available_count,
+      next_reset_credit_expires_at: credits.earliest_expires_at,
+      billing_status: billing.status,
+    });
+  });
+
+  const summarySourceAccounts = cloudReachable
+    ? normalizedAccessible
+    : Object.entries(current.active ?? {})
+      .filter(([, entry]) => entry && typeof entry === 'object')
+      .map(([prov, entry]) => ({ provider: prov, ...entry }));
+  const resetSummary = summarizeAccountsResetStatus(summarySourceAccounts, nowMs);
+
   if (json) {
     return {
       exitCode: 0,
@@ -321,7 +467,11 @@ export async function runStatusCommand({ json = false, cwd, env }, ports = {}) {
         auto_switch: { enabled: activeAutoProfiles.length > 0, profiles: activeAutoProfiles },
         codex_runtime: codexRuntime,
         active: withLeftPercentActiveMap(current.active), cooling: current.cooling, reauth_required: reauthRequired,
-        accounts: accessible.map(a => withLeftPercentFields({ ...a, state: accountDisplayState(a, current.active?.[a.provider], current.reauth) })),
+        billing_issues: resetSummary.billing_issues,
+        reset_credits: resetSummary.reset_credits,
+        expiry_alerts: resetSummary.expiry_alerts,
+        recommended_next_reset: resetSummary.recommended_next_reset,
+        accounts: normalizedAccessible,
         pending_invites: pendingInvites,
       }, null, 2)),
     };
@@ -335,6 +485,7 @@ export async function runStatusCommand({ json = false, cwd, env }, ports = {}) {
     activeAutoProfiles,
     codexRuntimeLines,
     reauthRequired,
+    resetSummary,
     nowMs,
   });
   return { exitCode: 0, message: redactSecrets(message) };

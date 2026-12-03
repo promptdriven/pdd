@@ -116,6 +116,7 @@ export function resolveNativeBinary(
     if (isExecutableFile(env.PDD_NATIVE_BIN, platform, arch)) {
       return { path: env.PDD_NATIVE_BIN, source: 'env:PDD_NATIVE_BIN', platform: plat?.key ?? `${platform}-${arch}` };
     }
+    return null;
   }
   if (env.PDD_NATIVE_BIN_DIR) {
     const candidate = path.join(env.PDD_NATIVE_BIN_DIR, binName);
@@ -207,17 +208,27 @@ function appendShadowRecord(record, env) {
   }
 }
 
+export function shouldForwardSigint(stdio = process) {
+  return !Boolean(stdio?.stdin?.isTTY || stdio?.stdout?.isTTY);
+}
+
 function spawnNative(binaryPath, args, env) {
   return new Promise(resolve => {
-    const child = spawn(binaryPath, args, {
-      stdio: 'inherit',
-      env: {
-        ...env,
-        PDD_LAUNCHER: env.PDD_LAUNCHER || 'npm-native',
-        PDD_PACKAGE_ROOT: env.PDD_PACKAGE_ROOT || resolvePackageRoot(),
-        ...(process.execPath ? { PDD_NODE_EXEC_PATH: env.PDD_NODE_EXEC_PATH || process.execPath } : {}),
-      },
-    });
+    let child;
+    try {
+      child = spawn(binaryPath, args, {
+        stdio: 'inherit',
+        env: {
+          ...env,
+          PDD_LAUNCHER: env.PDD_LAUNCHER || 'npm-native',
+          PDD_PACKAGE_ROOT: env.PDD_PACKAGE_ROOT || resolvePackageRoot(),
+          ...(process.execPath ? { PDD_NODE_EXEC_PATH: env.PDD_NODE_EXEC_PATH || process.execPath } : {}),
+        },
+      });
+    } catch (err) {
+      resolve({ exitCode: null, error: err });
+      return;
+    }
 
     const forwardSignal = sig => {
       try {
@@ -226,7 +237,9 @@ function spawnNative(binaryPath, args, env) {
         // Ignore already-exited child.
       }
     };
-    const onSigint = () => forwardSignal('SIGINT');
+    // When attached to a foreground TTY, interactive Ctrl+C delivers SIGINT directly to the
+    // child's process group; keep the parent alive by ignoring SIGINT without sending a second one.
+    const onSigint = shouldForwardSigint(process) ? () => forwardSignal('SIGINT') : () => {};
     const onSigterm = () => forwardSignal('SIGTERM');
     process.on('SIGINT', onSigint);
     process.on('SIGTERM', onSigterm);
@@ -254,7 +267,8 @@ function spawnNative(binaryPath, args, env) {
 }
 
 function spawnRustShadow(binaryPath, args, env, timeoutMs) {
-  return new Promise(resolve => {
+  let cancel = () => {};
+  const promise = new Promise(resolve => {
     const started = Date.now();
     const childEnv = {
       ...env,
@@ -270,16 +284,41 @@ function spawnRustShadow(binaryPath, args, env, timeoutMs) {
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(binaryPath, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: childEnv,
-    });
+    let child;
+    try {
+      child = spawn(binaryPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        error: err?.code || err?.message || 'spawn-error',
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        wall_ms: Date.now() - started,
+      });
+      return;
+    }
+
+    const killAndUnref = () => {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+      } catch {}
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref?.();
+      } catch {}
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {}
+      killAndUnref();
     }, timeoutMs);
     timer.unref?.();
 
@@ -288,6 +327,13 @@ function spawnRustShadow(binaryPath, args, env, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       resolve({ ...result, wall_ms: Date.now() - started });
+    };
+
+    cancel = () => {
+      timedOut = true;
+      clearTimeout(timer);
+      killAndUnref();
+      finish({ ok: false, error: 'timeout', exitCode: null, stdout, stderr, timedOut: true });
     };
 
     child.stdout?.on('data', chunk => {
@@ -304,6 +350,7 @@ function spawnRustShadow(binaryPath, args, env, timeoutMs) {
       finish({ ok: !timedOut, error: timedOut ? 'timeout' : null, exitCode, stdout, stderr, timedOut });
     });
   });
+  return { promise, cancel };
 }
 
 async function runJsWithCapture(runJs, captureOutput) {
@@ -353,17 +400,22 @@ export async function runNativeOrJs(command, args, env, runJs) {
       const timeoutMs = Number(activeEnv.PDD_SHADOW_TIMEOUT_MS || 5000);
       const waitMs = Number(activeEnv.PDD_SHADOW_WAIT_MS || 1500);
       const jsStart = Date.now();
-      const rustPromise = spawnRustShadow(native.path, args, activeEnv, timeoutMs);
+      const shadow = spawnRustShadow(native.path, args, activeEnv, timeoutMs);
       const jsResult = await runJsWithCapture(runJs, true);
       const jsWallMs = Date.now() - jsStart;
 
+      let waitTimer;
       const rustResult = await Promise.race([
-        rustPromise,
+        shadow.promise,
         new Promise(resolve => {
-          const t = setTimeout(() => resolve(null), waitMs);
-          t.unref?.();
+          waitTimer = setTimeout(() => {
+            shadow.cancel();
+            resolve(null);
+          }, waitMs);
+          waitTimer.unref?.();
         }),
       ]);
+      if (waitTimer !== undefined) clearTimeout(waitTimer);
 
       if (rustResult) {
         const normJsOut = normalizeShadowText(jsResult.stdout);

@@ -5,9 +5,15 @@ pub mod auth;
 pub mod clauses;
 pub mod contract_refs;
 pub mod js_json;
+pub mod maintenance;
 pub mod refusal;
 pub mod saved_evidence;
 pub mod state;
+
+pub use maintenance::{
+    extract_post_maintenance, is_future_iso_timestamp, parse_capacity_reply,
+    parse_iso_timestamp_utc, MaintenanceDetails,
+};
 
 pub use refusal::{
     extract_validation_field_summary, is_terminal_job_state, parse_sse_stream,
@@ -162,6 +168,16 @@ pub struct CapacityInfo {
     pub engine_sha: Option<String>,
     pub features: Vec<String>,
     pub retry_after_secs: Option<u64>,
+}
+
+impl CapacityInfo {
+    pub fn maintenance_details(&self) -> MaintenanceDetails {
+        MaintenanceDetails {
+            until: self.maintenance_until.clone(),
+            reason: self.maintenance_reason.clone(),
+            retry_after_secs: self.retry_after_secs,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -698,62 +714,7 @@ impl RuntimeClient {
             Err(_) => return Ok(None),
         };
         let reply = Self::read_response(resp, |_| {})?;
-        if reply.status == 404 || reply.status == 405 {
-            return Ok(None);
-        }
-        if let Some(err) =
-            classify_http_access_error(reply.status, reply.json(), self.identity.login())
-        {
-            return Err(err);
-        }
-        let Some(obj) = reply.json().and_then(Value::as_object) else {
-            return Ok(None);
-        };
-        let features = obj
-            .get("features")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let maint_obj = obj.get("maintenance").and_then(Value::as_object);
-        let maintenance = obj
-            .get("maintenance")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                maint_obj
-                    .and_then(|m| m.get("active").and_then(Value::as_bool))
-                    .unwrap_or(false)
-            });
-        let maintenance_until = obj
-            .get("maintenance_until")
-            .or_else(|| obj.get("until"))
-            .or_else(|| maint_obj.and_then(|m| m.get("until")))
-            .and_then(Value::as_str)
-            .map(String::from);
-        let maintenance_reason = obj
-            .get("reason")
-            .or_else(|| maint_obj.and_then(|m| m.get("reason").or_else(|| m.get("message"))))
-            .and_then(Value::as_str)
-            .map(String::from);
-        Ok(Some(CapacityInfo {
-            ok: obj
-                .get("ok")
-                .and_then(Value::as_bool)
-                .unwrap_or(reply.status == 200),
-            maintenance,
-            maintenance_until,
-            maintenance_reason,
-            engine_sha: obj
-                .get("engine_sha")
-                .and_then(Value::as_str)
-                .map(String::from),
-            features,
-            retry_after_secs: reply.retry_after_secs,
-        }))
+        parse_capacity_reply(&reply, self.identity.login(), chrono::Utc::now())
     }
 
     pub fn upload_source(&self, sha256_hex: &str, tar_bytes: &[u8]) -> bool {
