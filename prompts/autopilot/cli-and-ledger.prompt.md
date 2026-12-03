@@ -116,7 +116,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
 - [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
-
-## Native setup and dry publication
-
-The native CLI exposes `autopilot setup` and `autopilot doctor` using the [machine setup contract](rust-machine-config.prompt.md). Legacy Autopilot commands remain available. The native `start` and `tick` accept `--no-pr`, which retains the local build and verification path and suppresses GitHub write operations, including branch publication. When no operator provider override is given, use saved machine roles or the detected provider from a single normal CLI login for the bundled workflow. Trusted custom provider configurations remain usable.
+- [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native start and tick accept `--no-pr` to execute local stages without branch publication or other GitHub writes.
