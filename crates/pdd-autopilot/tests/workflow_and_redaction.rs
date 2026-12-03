@@ -238,3 +238,59 @@ fn redaction_strips_ansi_bidi_tokens_and_fails_closed_on_deep_json() {
     let fail_line = redact_json_line(&deep, &[]);
     assert!(fail_line.contains(FAIL_CLOSED_REDACTED) || fail_line.contains("redaction-failed"));
 }
+
+#[test]
+fn local_origin_lookalike_and_replacement_cannot_supply_workflow() {
+    let bundled = read_bundled_playbook("WORKFLOW.md").unwrap();
+    let (_tmp, work) = init_repo_with_origin(None);
+    fs::write(
+        work.join("WORKFLOW.md"),
+        bundled.replacen("mode: observe", "mode: auto", 1),
+    )
+    .unwrap();
+    run_git(&work, &["add", "WORKFLOW.md"]);
+    run_git(&work, &["commit", "-m", "local config"]);
+    run_git(&work, &["branch", "origin/main"]);
+    run_git(&work, &["replace", "refs/remotes/origin/main", "HEAD"]);
+    let loaded = load_workflow(&work, Some("main")).unwrap();
+    assert_eq!(loaded.config.mode, "observe");
+    assert_eq!(loaded.source, "bundled");
+}
+
+#[test]
+fn nextgen_workflow_refuses_malformed_config_by_field() {
+    let (config, _) =
+        parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    for (field, bad) in [
+        ("buffer_minutes", json!(-1)),
+        ("closed_history_days", json!(366)),
+        ("max_open_prs", json!(0)),
+        ("max_batch_size", json!(1.5)),
+        ("pr_style", json!("3-pr")),
+        ("appears_twice_action", json!("always")),
+        ("require_cross_family_in_auto", json!("true")),
+        ("deeper_context", json!({"sibling_repos": [""]})),
+    ] {
+        let mut candidate = config.clone();
+        candidate.insert(field.into(), bad);
+        let err = validate_workflow_config(&candidate).unwrap_err();
+        assert!(err.field.as_deref().unwrap_or_default().starts_with(field));
+    }
+}
+
+#[test]
+fn redact_plain_outbound_text_with_multiple_credential_formats() {
+    for secret in [
+        "ghp_exampleToken123456,gho_anotherToken123456",
+        "sk-testfixture123456789,AIzaTestfixture123456789",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-key-fixture\n-----END OPENSSH PRIVATE KEY-----",
+        "GEMINI_API_KEY=api-key-fixture",
+    ] {
+        let scrubbed = redact_outbound(&format!("Ordinary title\n{secret}\nOrdinary footer"), &[]);
+        for value in ["exampleToken123456", "anotherToken123456", "testfixture123456789",
+            "Testfixture123456789", "private-key-fixture", "api-key-fixture"] {
+            assert!(!scrubbed.contains(value));
+        }
+        assert!(scrubbed.contains("Ordinary title") && scrubbed.contains("Ordinary footer"));
+    }
+}

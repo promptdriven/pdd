@@ -649,6 +649,15 @@ fn cli_subcommands_eject_start_status_stop_cluster_tick_land_investigate() {
 
 #[test]
 fn full_tick_classify_solve_verify_break_it_review_and_open_pr() {
+    check_full_tick(false);
+}
+
+#[test]
+fn no_pr_runs_verification_without_git_or_github_writes() {
+    check_full_tick(true);
+}
+
+fn check_full_tick(no_pr: bool) {
     let (_tmp, repo) = init_test_repo("observe");
     let state_dir = TempDir::new().unwrap();
     let mut env = BTreeMap::new();
@@ -726,6 +735,9 @@ fn full_tick_classify_solve_verify_break_it_review_and_open_pr() {
 
     let mut flags = BTreeMap::new();
     flags.insert("json".into(), AutopilotFlag::Bool(true));
+    if no_pr {
+        flags.insert("no-pr".into(), AutopilotFlag::Bool(true));
+    }
     let reply = run_autopilot_command(&AutopilotCommandInput {
         subcommand: "tick",
         args: &[],
@@ -747,6 +759,18 @@ fn full_tick_classify_solve_verify_break_it_review_and_open_pr() {
         reply.stdout, reply.stderr
     );
     let body = reply.json.expect("json reply");
+    if no_pr {
+        assert_eq!(body["status"], "verified-local", "{body}");
+        assert!(gh.mutations.lock().unwrap().is_empty());
+        assert_eq!(
+            run_git(
+                &push_origin,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            ),
+            "refs/heads/main"
+        );
+        return;
+    }
     assert_eq!(body["pr"]["number"], json!(101));
     assert_eq!(body["status"], json!("held-observe"), "body={body}");
     assert_eq!(body["mergeGate"]["action"], json!("held-observe"));

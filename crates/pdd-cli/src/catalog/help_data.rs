@@ -48,6 +48,8 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
     HelpGroup {
         title: "Autopilot (pdd autopilot --help)",
         lines: &[
+            "  pdd autopilot setup            Configure machine limits and AI roles.",
+            "  pdd autopilot doctor           Check machine and login readiness.",
             "  pdd autopilot start|stop       Start or stop Autopilot for this repo.",
             "  pdd autopilot status           Show mode, runner, breaker & ledger.",
             "  pdd autopilot tick [--issue N] Run one bounded issue or PR tick.",

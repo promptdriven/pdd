@@ -237,6 +237,27 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     run_git(&repo, &["commit", "-m", "init"]);
     run_git(&repo, &["push", "-u", "origin", "main"]);
 
+    fs::write(repo.join("app.txt"), "dirty checkout\n").unwrap();
+    let push_hooks = WorkflowHooks {
+        after_create: "git push origin HEAD:refs/heads/unsafe-topic".to_string(),
+        before_remove: String::new(),
+    };
+    assert!(create_issue_worktree(
+        &repo,
+        98,
+        "main",
+        Some(&wt_root),
+        Some(&push_hooks),
+        false,
+        &base
+    )
+    .is_err());
+    assert!(!origin.join("refs/heads/unsafe-topic").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("app.txt")).unwrap(),
+        "dirty checkout\n"
+    );
+
     let good_hooks = WorkflowHooks {
         after_create: "touch hook_ran.txt".to_string(),
         before_remove: String::new(),
@@ -252,6 +273,43 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     )
     .expect("create wt");
     assert!(wt.worktree_path.join("hook_ran.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.worktree_path.join("app.txt")).unwrap(),
+        "v1\n"
+    );
+
+    let fake = tmp.path().join("codex");
+    fs::write(
+        &fake,
+        "#!/bin/sh\ncat > received-prompt\nprintf '%s\\n' completed\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut local = pcfg.clone();
+    local.cmd[0] = fake.display().to_string();
+    local.account_pool.clear();
+    let stage =
+        pdd_autopilot::runner::run_stage_in_worktree(&pdd_autopilot::runner::RunStageOptions {
+            stage: "solve",
+            worktree_path: &wt.worktree_path,
+            provider_name: "codex",
+            provider_config: &local,
+            read_only: false,
+            prompt: "Describe ghp_testfixture778899 in context.",
+            config: &cfg,
+            state_root: Some(tmp.path()),
+            env: &base,
+            model_override: None,
+            log_file_path: None,
+            timeout_ms_override: Some(5_000),
+            stall_timeout_ms_override: None,
+            now_override_ms: None,
+        })
+        .unwrap();
+    assert!(stage.ok, "{stage:?}");
+    let received = fs::read_to_string(wt.worktree_path.join("received-prompt")).unwrap();
+    assert!(received.contains("Describe"));
+    assert!(!received.contains("ghp_testfixture778899"));
     remove_issue_worktree(&repo, &wt.worktree_path, Some(&wt_root), None, &base)
         .expect("remove wt");
     assert!(!wt.worktree_path.exists());
@@ -272,4 +330,28 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     )
     .is_err());
     assert!(!wt_root.join("issue-100").exists());
+}
+
+#[test]
+fn child_disables_github_cli_credentials() {
+    let operator_env = std::collections::BTreeMap::from([
+        ("GH_TOKEN".to_string(), "test-gh-credential".to_string()),
+        (
+            "GITHUB_TOKEN".to_string(),
+            "test-github-credential".to_string(),
+        ),
+        (
+            "OPENAI_API_KEY".to_string(),
+            "test-provider-credential".to_string(),
+        ),
+    ]);
+    let child =
+        pdd_autopilot::runner::build_child_env(&operator_env, Some(&operator_env), Some("codex"));
+    for key in operator_env.keys() {
+        assert!(!child.contains_key(key), "{key}");
+    }
+    assert_eq!(
+        child.get("GH_CONFIG_DIR").map(String::as_str),
+        Some("/nonexistent")
+    );
 }

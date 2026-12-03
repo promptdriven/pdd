@@ -4,7 +4,7 @@
 use crate::breaker::{iso_from_ms, now_ms};
 use crate::providers::run_bounded_subprocess;
 use crate::redaction::{redact_outbound, register_env_secrets, FAIL_CLOSED_REDACTED};
-use crate::runner::build_child_env;
+use crate::runner::{build_child_env, restrict_git_transport};
 use crate::workflow::{is_valid_branch_ref, WorkflowConfig};
 use chrono::DateTime;
 use pdd_core::verify_paths::{
@@ -727,7 +727,8 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
         }
     }
 
-    let child_env = build_child_env(opts.env, None, None);
+    let mut child_env = build_child_env(opts.env, None, None);
+    restrict_git_transport(&mut child_env);
     let mut git_env = child_env.clone();
     git_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     let mut checks = Vec::new();

@@ -103,3 +103,7 @@ enabling auto-merge.
 - [Autopilot workflow and playbook loader](./workflow-loader.prompt.md)
 - [Autopilot external verification gate](./verify-gate.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native branch publication
+
+The Rust publication path accepts only a validated work branch distinct from main and the configured base. It sends a non-forced explicit source-to-destination refspec. A push failure prevents PR publication. Agent children do not publish directly.

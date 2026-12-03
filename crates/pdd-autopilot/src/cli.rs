@@ -494,6 +494,9 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
         .unwrap_or_else(|| autopilot_state_root(input.env));
 
     let res: Result<AutopilotCommandReply, (i32, String, String)> = match input.subcommand {
+        "setup" => crate::machine_config::setup(input, as_json)
+            .map_err(|message| (2, message, "invalid_machine_config".into())),
+        "doctor" => Ok(crate::machine_config::doctor(input, as_json)),
         "eject" => {
             let name = input
                 .args
@@ -610,7 +613,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                     );
                 }
             }
-            let wf = match load_workflow(input.cwd, input.base_ref) {
+            let mut wf = match load_workflow(input.cwd, input.base_ref) {
                 Ok(w) => w,
                 Err(e) => {
                     return make_reply(
@@ -632,6 +635,28 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                     );
                 }
             };
+            let settings = match crate::machine_config::machine_settings(input) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    return make_reply(
+                        2,
+                        &e,
+                        json!({"ok": false, "error": "invalid_machine_config", "message": e}),
+                        as_json,
+                    )
+                }
+            };
+            crate::machine_config::configure_workflow(&mut wf, settings.as_ref());
+            if let Err(message) =
+                crate::machine_config::ensure_bundled_provider(input, &wf, settings.as_ref())
+            {
+                return make_reply(
+                    2,
+                    &message,
+                    json!({"ok": false, "error": "invalid_provider", "message": message}),
+                    as_json,
+                );
+            }
             let provider_name = match validate_provider(
                 &wf.config,
                 flag_str(input.flags, &["provider", "agent"]),
@@ -659,7 +684,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
             ) {
                 Err((code, msg, key)) => Err((code, msg, key)),
                 Ok((_breaker, effective_mode)) => {
-                    let limits = match resolve_limits_for_repo(
+                    let mut limits = match resolve_limits_for_repo(
                         input.cwd,
                         Some(&wf.config.base),
                         &wf.config,
@@ -678,6 +703,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                             )
                         }
                     };
+                    crate::machine_config::cap_limits(&mut limits, settings.as_ref());
                     let runner_data = json!({
                         "v": 1,
                         "running": true,

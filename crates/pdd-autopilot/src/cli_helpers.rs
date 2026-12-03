@@ -83,6 +83,14 @@ pub(crate) fn flag_bool(flags: &BTreeMap<String, AutopilotFlag>, keys: &[&str]) 
     flag_of(flags, keys).is_some_and(AutopilotFlag::as_bool)
 }
 
+pub(crate) fn no_pr(input: &AutopilotCommandInput<'_>) -> bool {
+    flag_bool(input.flags, &["no-pr"])
+        || input
+            .env
+            .get("PDD_AUTOPILOT_NO_PR")
+            .is_some_and(|value| value == "1")
+}
+
 pub(crate) fn flag_str<'a>(
     flags: &'a BTreeMap<String, AutopilotFlag>,
     keys: &[&str],
@@ -366,6 +374,27 @@ pub(crate) fn run_stage(
     payload: &Value,
     state_root: &Path,
 ) -> Result<StageRunResult, String> {
+    let role = match stage {
+        "classify" => "fast",
+        "beef" | "cluster" => "intake",
+        "review" => "reviewer",
+        _ => "builder",
+    };
+    let selection = cfg.machine_roles.as_ref().map(|roles| &roles[role]);
+    let selected_cli = selection.and_then(|role| role["cli"].as_str());
+    let provider_name = if matches!(role, "fast" | "intake")
+        && flag_str(input.flags, &["provider", "agent"]).is_none()
+    {
+        selected_cli
+            .filter(|name| cfg.providers.entries.contains_key(*name))
+            .unwrap_or(provider_name)
+    } else {
+        provider_name
+    };
+    let model = selection
+        .filter(|_| selected_cli == Some(provider_name))
+        .and_then(|role| role["model"].as_str())
+        .filter(|model| !model.is_empty());
     if let Some(custom) = input.stage_runner {
         return custom(
             stage,
@@ -397,7 +426,7 @@ pub(crate) fn run_stage(
         config: cfg,
         state_root: Some(state_root),
         env: input.env,
-        model_override: None,
+        model_override: model,
         log_file_path: None,
         timeout_ms_override: None,
         stall_timeout_ms_override: None,
@@ -442,6 +471,39 @@ pub(crate) fn upsert_workpad(
     if let Some(cid) = created.get("id").and_then(Value::as_u64) {
         trusted_comments.push(json!({ "id": cid, "body": body }));
     }
+    Ok(())
+}
+
+fn validate_push_branch(branch: &str, base: &str) -> Result<(), String> {
+    let base = base.strip_prefix("origin/").unwrap_or(base);
+    if !crate::workflow::is_valid_branch_ref(branch) || branch == base || branch == "main" {
+        return Err("Refusing to push an invalid or protected branch".into());
+    }
+    Ok(())
+}
+
+fn push_work_branch(
+    worktree: &Path,
+    branch: &str,
+    base: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_push_branch(branch, base)?;
+    read_git(
+        worktree,
+        &[
+            "-c",
+            "remote.origin.mirror=false",
+            "-c",
+            "push.followTags=false",
+            "push",
+            "--no-force",
+            "-u",
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+        env,
+    )?;
     Ok(())
 }
 
@@ -525,11 +587,7 @@ pub(crate) fn open_or_update_pr(
         ),
         &[],
     );
-    let _ = read_git(
-        worktree_path,
-        &["push", "-u", "origin", &format!("HEAD:{branch_name}")],
-        env,
-    )?;
+    push_work_branch(worktree_path, branch_name, base_branch, env)?;
     let existing = gh
         .rest(
             "GET",
@@ -591,5 +649,58 @@ fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_refuses_main_base_and_non_fast_forward_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let remote = root.path().join("remote.git");
+        let env = BTreeMap::from([
+            ("GIT_AUTHOR_NAME".into(), "Tester".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "tester@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Tester".into()),
+            (
+                "GIT_COMMITTER_EMAIL".into(),
+                "tester@example.invalid".into(),
+            ),
+        ]);
+        let git = |cwd: &Path, args: &[&str]| read_git(cwd, args, &env).unwrap();
+        git(root.path(), &["init", "-b", "main", repo.to_str().unwrap()]);
+        git(root.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        for (branch, base) in [
+            ("main", "release"),
+            ("release", "origin/release"),
+            ("+new", "main"),
+            ("refs/heads/new", "main"),
+        ] {
+            assert!(
+                push_work_branch(&repo, branch, base, &env).is_err(),
+                "{branch}"
+            );
+        }
+        assert!(git(&remote, &["for-each-ref", "refs/heads"]).is_empty());
+        push_work_branch(&repo, "pdd/topic", "main", &env).unwrap();
+        git(&repo, &["commit", "--allow-empty", "-m", "advance"]);
+        push_work_branch(&repo, "pdd/topic", "main", &env).unwrap();
+        let advanced = git(&remote, &["rev-parse", "refs/heads/pdd/topic"]);
+        git(&repo, &["reset", "--hard", head.trim()]);
+        git(&repo, &["commit", "--allow-empty", "-m", "diverge"]);
+        assert!(push_work_branch(&repo, "pdd/topic", "main", &env).is_err());
+        assert_eq!(
+            git(&remote, &["rev-parse", "refs/heads/pdd/topic"]),
+            advanced
+        );
     }
 }

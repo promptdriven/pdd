@@ -93,3 +93,5 @@ In PDD, prompts are the source. Code follows the prompts.
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md) consume the catalog contract.
+
+The native catalog includes Autopilot machine setup, diagnostics and the local-only `--no-pr` invocation forms. Document the native forms in the CLI reference. JavaScript rollback retains its own existing routes.

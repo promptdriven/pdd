@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const PROFILE_NAMES: &[&str] = &["laptop", "vm", "custom"];
+const PROFILE_NAMES: &[&str] = &["laptop", "server", "vm", "custom"];
 const PDD_RES_KEYS: &[&str] = &[
     "profile",
     "maxParallel",
@@ -213,13 +213,14 @@ fn load_pdd_autopilot_resources(
     if !is_valid_branch_ref(branch) {
         return None;
     }
-    let git_ref = format!("origin/{branch}");
+    let git_ref = format!("refs/remotes/origin/{branch}");
     let ls = Command::new("git")
         .args(["ls-tree", "--full-tree", "-z", &git_ref, "--", "pdd.json"])
         .current_dir(cwd)
         .env_clear()
         .envs(env)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -245,6 +246,7 @@ fn load_pdd_autopilot_resources(
         .env_clear()
         .envs(env)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -383,7 +385,7 @@ pub fn resolve_limits_for_repo(
         Some(other) => {
             return Err((
                 2,
-                format!("Invalid profile \"{other}\": expected laptop, vm, or custom"),
+                format!("Invalid profile \"{other}\": expected laptop, server, vm, or custom"),
                 "invalid_flag".to_string(),
             ));
         }
@@ -391,11 +393,11 @@ pub fn resolve_limits_for_repo(
     if !PROFILE_NAMES.contains(&raw_profile.as_str()) {
         return Err((
             2,
-            format!("Invalid profile \"{raw_profile}\": expected laptop, vm, or custom"),
+            format!("Invalid profile \"{raw_profile}\": expected laptop, server, vm, or custom"),
             "invalid_flag".to_string(),
         ));
     }
-    let preset = if raw_profile == "vm" {
+    let preset = if matches!(raw_profile.as_str(), "server" | "vm") {
         VM_PRESET
     } else {
         LAPTOP_PRESET
@@ -743,7 +745,10 @@ pub fn prune_stale_worktrees(
     else {
         return res;
     };
-    if real_root == Path::new("/") || real_root == real_repo || real_repo.starts_with(&real_root) {
+    if real_root == Path::new("/")
+        || real_root.starts_with(&real_repo)
+        || real_repo.starts_with(&real_root)
+    {
         return res;
     }
 
@@ -807,8 +812,11 @@ pub fn prune_stale_worktrees(
             continue;
         };
         if canon == real_repo
-            || !canon.starts_with(&real_root)
-            || canon == real_root
+            || canon.parent() != Some(real_root.as_path())
+            || !canon
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("issue-"))
             || active_set.contains(&canon)
             || active_set.contains(&raw)
         {

@@ -61,6 +61,18 @@
         "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/autopilot/*.test.mjs"
       },
       {
+        "id": "native-autopilot",
+        "name": "Native Autopilot workflow, safety and machine CLI",
+        "when": [
+          "crates/pdd-autopilot/**",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/autopilot.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/tests/autopilot_machine.rs"
+        ],
+        "run": "cargo test -p pdd-autopilot && cargo test -p pdd-cli --test autopilot_machine"
+      },
+      {
         "id": "metrics",
         "name": "Universal Autopilot metrics model, timezone windowing, and CLI",
         "when": [

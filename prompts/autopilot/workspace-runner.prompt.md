@@ -116,3 +116,9 @@ activity watchdogs, resource caps, and outbound secret redaction.
 - [Autopilot pluggable providers](./providers.prompt.md)
 - [Autopilot account pool adapter](./account-pool-adapter.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native runner safety
+
+Use isolated linked Git worktrees rooted outside the operator checkout. Start from the trusted remote-tracking base commit. Keep an agent's environment free of inherited GitHub credentials and API keys and set `GH_CONFIG_DIR=/nonexistent`. Preserve provider-specific login directories. Agent Git commands cannot publish; the operator-side runner owns branch publication. Under `--no-pr`, suppress operator publication and GitHub writes while allowing the local stages.
+
+Start children in their own process group on Linux and macOS. On exceeding a limit send TERM, then KILL to surviving members; reap the direct child and close output pipes before returning. At the next run remove abandoned worktrees owned by the runner while preserving live workers and the user checkout. Do not require a non-POSIX shell.

@@ -38,6 +38,9 @@ pub(super) fn shepherd_open_pr(
     as_json: bool,
     eval_headroom: &dyn Fn() -> HeadroomReport,
 ) -> Option<Result<AutopilotCommandReply, (i32, String, String)>> {
+    if crate::cli_helpers::no_pr(input) {
+        return None;
+    }
     let raw_pulls = gh
         .rest(
             "GET",

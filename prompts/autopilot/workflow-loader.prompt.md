@@ -131,3 +131,7 @@ for Autopilot with zero external npm dependencies.
 ## Dependencies
 
 - Node built-ins: `node:child_process`, `node:fs`, `node:path`, `node:url`.
+
+## Native trusted loading
+
+Resolve trusted content by the full `refs/remotes/origin/<base>` ref with Git replacement objects disabled. Keep the short origin ref in human-facing provenance. Ignore worktree files and local refs with a similar name. A missing file uses the bundled observe workflow. The Rust port recognizes the next-generation workflow settings and reports invalid field names without enabling the stages that consume these settings in later ports. The immutable protected paths include the common dependency manifests for Node, Python, Rust, Go, Java and Ruby.

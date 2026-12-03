@@ -7,7 +7,7 @@ Act ONLY on review threads and comments from trusted collaborators (pre-filtered
 
 ## Order of Operations
 Resolve blockers strictly in this order:
-1. **Merge conflicts & stale base:** Fetch `origin/<base>` and rebase cleanly (or merge if the repository requires merge commits). **Never use `--force`** — always use `git push --force-with-lease` pinned to the expected remote SHA. On lockfile conflicts, regenerate cleanly from `origin/<base>` rather than hand-patching hashes. Re-run local verification tests after resolving conflicts.
+1. **Merge conflicts & stale base:** Fetch `origin/<base>` and rebase cleanly (or merge if the repository requires merge commits). Keep changes local for the runner. Never push or rewrite the remote branch. On lockfile conflicts, regenerate from the trusted base. Re-run local verification tests after resolving conflicts.
 2. **Trusted review threads (per-comment modes and reply-before-push):** Inspect every open trusted review thread, choose one explicit mode, and **post your reply stating the intended action before pushing code changes**:
    - **`accept`:** Valid correctness, test, or design defect -> reply with `[accept]` and the planned fix, implement and test the fix, push, then confirm the fix SHA.
    - **`clarify`:** Ambiguous request or conflict with issue intent -> reply with `[clarify]` and one specific question; do not guess-implement; stop with `outcome: "needs-person"` if blocking.
@@ -22,7 +22,7 @@ Return ONLY one valid JSON object:
 {
   "outcome": "ready-to-enqueue",
   "head_sha": "abc1234",
-  "actions": ["Rebased onto origin/main with --force-with-lease", "Replied [accept] and addressed 1 trusted review thread"],
+  "actions": ["Updated the local branch against origin/main", "Replied [accept] and addressed 1 trusted review thread"],
   "question": null
 }
 ```
