@@ -131,6 +131,16 @@ export function buildChildEnv(rawOpts = {}) {
   };
   copySafe(baseEnv, k => BASE_ALLOW_KEYS.has(k) || BASE_PREFIX_RE.test(k));
   copySafe(providerEnv, k => scopedAllow.has(k));
+  if (typeof out.HOME === 'string' && out.HOME.trim()) {
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const curParts = String(out.PATH ?? '').split(pathSep).filter(Boolean);
+    for (const relBin of ['.cargo/bin', '.local/bin']) {
+      const candidate = join(out.HOME, relBin);
+      const st = statSafe(candidate);
+      if (st && !st.isSymbolicLink() && st.isDirectory() && !curParts.includes(candidate)) curParts.push(candidate);
+    }
+    if (curParts.length > 0) out.PATH = curParts.join(pathSep);
+  }
   // Block child agent processes from inheriting operator ~/.config/gh/hosts.yml
   if (opts.isolateGh !== false) out.GH_CONFIG_DIR = '/nonexistent';
   if (opts.noPr === true) {

@@ -177,7 +177,7 @@ export async function runVerifyGate(rawOpts = {}) {
   const storyEdited = hasStoryChanges(changedFiles, hasRealGit ? worktreePath : null);
   const pddRepo = opts.isPddRepo ?? (hasRealGit ? isPddRepo(worktreePath) : true);
   const focused = opts.testMode !== 'full_local';
-  let pddProvePassed = false;
+  let pddProveRan = false;
   if (pddRepo || storyEdited) {
     checks.push((await step('pdd-lint', process.execPath, [pddBin, 'lint', '--diff', trustedBaseRef])).check);
     if (opts.runPddTest === true || (opts.runPddTest !== false && storyEdited)) {
@@ -188,11 +188,11 @@ export async function runVerifyGate(rawOpts = {}) {
     if (opts.runPddProve === true || (opts.runPddProve !== false && (!hasRealGit || hasTrustedVerify))) {
       const proveStep = await step('pdd-prove', process.execPath, [pddBin, 'prove', '--base', trustedBaseRef, ...(focused && baseVerifyCfg?.paths?.length > 0 ? ['--focused'] : [])]);
       checks.push(proveStep.check);
-      pddProvePassed = proveStep.passed;
+      pddProveRan = true;
     }
   }
   const rawVerify = own(config, 'verify_command'), hasExplicit = typeof rawVerify === 'string' && rawVerify.trim() !== '';
-  const shouldRunRepoTests = opts.runRepoTests !== false && (!pddProvePassed || hasExplicit);
+  const shouldRunRepoTests = opts.runRepoTests !== false && (!pddProveRan || hasExplicit);
   if (shouldRunRepoTests) {
     const resolvedVerify = hasExplicit ? rawVerify : detectRepoTestCommand(worktreePath, { env: childEnv });
     if (resolvedVerify) {

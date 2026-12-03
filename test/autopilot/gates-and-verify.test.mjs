@@ -193,7 +193,7 @@ test('#185 regressions: runRepoTests=false skips Code-Space npm test in Prompt S
   const diffCheck = psReceipt.checks.find(c => c.name === 'git-diff');
   assert.equal(diffCheck.summary, 'prompts/app.prompt.md, prompts/other.prompt.md', '#196: git-diff summary must join -z paths with ", " instead of NUL-gluing');
 
-  // 2. Code Space verify when pdd-prove passes and no explicit verify_command: skips duplicate repo-tests
+  // 2. Code Space verify when pdd-prove runs (pass OR fail) and no explicit verify_command: skips duplicate repo-tests
   const csReceipt = await runVerifyGate({
     worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha, config: {},
     isPddRepo: true, runPddProve: true,
@@ -202,4 +202,14 @@ test('#185 regressions: runRepoTests=false skips Code-Space npm test in Prompt S
   assert.equal(csReceipt.passed, true);
   assert.equal(csReceipt.checks.some(c => c.name === 'pdd-prove'), true);
   assert.equal(csReceipt.checks.some(c => c.name === 'repo-tests'), false, 'must not double-run auto-detected npm test after pdd-prove passed');
+
+  // 3. #226 regression: failing pdd-prove STILL skips duplicate auto-detected repo-tests
+  const csFailReceipt = await runVerifyGate({
+    worktreePath: dir, baseRef: 'main', expectedHeadSha: headSha, config: {},
+    isPddRepo: true, runPddProve: true,
+    execFn: async (bin, args) => ({ exitCode: args.includes('prove') ? 1 : 0, stdout: args.includes('prove') ? 'failed\n' : 'ok\n' }),
+  });
+  assert.equal(csFailReceipt.passed, false);
+  assert.equal(csFailReceipt.checks.some(c => c.name === 'pdd-prove'), true);
+  assert.equal(csFailReceipt.checks.some(c => c.name === 'repo-tests'), false, '#226: failing pdd-prove must not re-run duplicate auto-detected npm test');
 });

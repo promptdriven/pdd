@@ -265,4 +265,13 @@ test('#196 regression: runStageInWorktree auto-retries once without --effort whe
   assert.equal(seenArgvs.length, 2, 'must auto-retry once without burning a repair round');
   assert.equal(seenArgvs[0].includes('--effort'), true);
   assert.equal(seenArgvs[1].includes('--effort'), false);
+
+  // #226 regression: buildChildEnv appends existing ~/.cargo/bin and ~/.local/bin when missing from PATH
+  const homeDir = makeTmp(t, 'pdd-home-bins-');
+  const cargoBin = join(homeDir, '.cargo', 'bin'), localBin = join(homeDir, '.local', 'bin');
+  mkdirSync(cargoBin, { recursive: true });
+  mkdirSync(localBin, { recursive: true });
+  const envOut = buildChildEnv({ baseEnv: { HOME: homeDir, PATH: '/usr/bin:/bin' } });
+  assert.ok(envOut.PATH.split(':').includes(cargoBin), '#226: ~/.cargo/bin must be appended to child PATH');
+  assert.ok(envOut.PATH.split(':').includes(localBin), '#226: ~/.local/bin must be appended to child PATH');
 });
