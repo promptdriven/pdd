@@ -74,6 +74,8 @@ skills.
 
 ## Dependencies
 
+- [Request access](request-access.prompt.md)
+
 - [Compiled Story checker](compiled-test.prompt.md): required native generation and verification context for code-target dispatch.
 - [Adaptive AI prompt and Story lint engine](ai-lint.prompt.md): required native generation and verification context for `pdd lint --ai` and hidden host-plumbing dispatch.
 - [Blind build](blind-build.prompt.md): required native generation and verification context for blind-build dispatch.
@@ -160,7 +162,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55c65c9decc79b32ffc1f0559800cd985c45c1f9544841efbaf173bf6a328e3c",
+  "prose_sha256": "7c86e368df47a9b77f35942032dc22ad960f1e8e003770bef588fdf496f7c604",
   "entries": [
     {
       "operation": "runPdd",
@@ -1006,6 +1008,8 @@ Route `pdd test --target code` to the local compiled Story checker without conta
 Route `pdd test --blind-build` (before the `--target code` route) to [Blind build](blind-build.prompt.md) `runBlindBuild({root: cwd, words, builds, agent, timeout, resume, json}, {stdout, stderr, env})` without contacting the interpreter, with `--builds` (default 1), `--agent`, `--timeout` (default 30), `--resume`, `--json`, and optional `--target code`. Reject any other test option (including any `--target` value other than `code`) with exit 2, reject Story selections, `--builds` or `--agent` together with `--resume` with exit 2, and reject `--builds`, `--agent` or `--resume` on `pdd test` without `--blind-build` with exit 2 before contacting the interpreter.
 
 Route `pdd test --target both` to [Both targets](target-both.prompt.md) `runTargetBoth({root: cwd, words, options, json}, {stdout, stderr, env})`. Reject test options other than `--fresh`, `--max-calls`, `--timeout` and `--json` for this route with exit 2, before any run.
+
+Dispatch local `request-access` to the [Request access](request-access.prompt.md) command with injected Accounts authentication, HTTP, terminal and clock bindings. Use its stdout, stderr and exit code. Apply that prompt's enrollment guidance only to hosted test refusals classified as PDD Cloud enrollment gates.
 
 Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin}, accountsPorts)`. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
 

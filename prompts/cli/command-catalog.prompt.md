@@ -40,6 +40,8 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 
 ## Cloud accounts routes
 
+Expose `request-access` as an exact top-level route (ID and local disposition `request-access`) with no positional operands, boolean options `--status`, `--wait`, `--accept-terms`, and enum option `--use-case` (`personal`, `business`, `research`, `enterprise`). List it in root help, completion, and focused help. Focused help shows the interactive, noninteractive, status and wait forms from [Request access](request-access.prompt.md).
+
 Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts`, `accounts.list`, `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
 
 ## Product routes
@@ -90,6 +92,8 @@ In PDD, prompts are the source. Code follows the prompts.
 ```
 
 ## Dependencies
+
+- [Request access](request-access.prompt.md)
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md) consume the catalog contract.
