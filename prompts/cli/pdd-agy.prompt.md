@@ -24,7 +24,7 @@ Own the native `pdd-agy` binary, its session and proxy modules, and the npm laun
 ## Failure behavior
 
 - Invalid lease, local profile setup, CA creation or proxy startup errors fail before launching agy. Release any newly unused lease on failure. Do not include token material in errors.
-- Termination and child crashes tear down the proxy and remove the session directory, including private key and token. A separate cleanup process observes wrapper exit so abrupt wrapper death also releases its lease reference. On Unix the native wrapper watches the npm launcher and cleans up if it disappears. On Linux the agy child also receives a parent-death signal. If the separate cleanup process exits early, clean up inline. Use Cloud expiry when release is unavailable. Log listener accept errors and keep accepting after a short backoff.
+- Termination and child crashes tear down the proxy and remove the session directory, including private key and token. A separate cleanup process observes wrapper exit so abrupt wrapper death also releases its lease reference. On Unix the native wrapper watches the npm launcher and cleans up if it disappears. On Linux the agy child also receives a parent-death signal. If the separate cleanup process exits early, clean up inline. Use Cloud expiry when release is unavailable. Log the first listener accept error promptly and subsequent errors at most once per five seconds per listener. Continue accepting after a short backoff even when logging is suppressed.
 - Preserve Codex and Claude behavior and their existing lease files.
 
 ## Real-host verification

@@ -565,6 +565,46 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
     }
 }
 
+#[test]
+fn account_add_continues_if_an_abandoned_agy_home_cannot_be_removed() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let mut env = cloud.env(tmp.path());
+    let root = Path::new(&env["PDD_STATE_DIR"]).join("agy-enrollment");
+    let blocked = root.join("login-2147483647-0011223344556677");
+    let removable = root.join("login-2147483647-1122334455667788");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::create_dir(&removable).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let fake = fake_script(
+        tmp.path(),
+        &format!(
+            r#"mkdir -p "$HOME/.gemini/antigravity-cli"
+echo '{{"auth_method":"consumer","token":{{"refresh_token":"fake-sweep-test"}}}}' > "$HOME/{TOKEN_PATH}""#,
+        ),
+    );
+    env.insert("PDD_AGY_BIN".into(), fake.to_string_lossy().into_owned());
+    let outcome = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.add",
+        operands: &[],
+        options: &BTreeMap::from([("--provider".into(), AccountsOptionValue::Text("agy".into()))]),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: true,
+        stdout_is_tty: true,
+        stdin_text: None,
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    assert!(!removable.exists());
+    assert_eq!(cloud.captured.lock().unwrap().enrollments.len(), 1);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn parent_cleans_up_if_the_cleanup_process_dies_first() {

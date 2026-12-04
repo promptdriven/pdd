@@ -20,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -35,6 +35,7 @@ const GOOGLE_HOSTS: [&str; 4] = [
 const UPDATER: &str = "antigravity-cli-auto-updater-974169037036.us-central1.run.app";
 pub(super) const PLACEHOLDER: &str = "pdd-agy-placeholder";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
 
@@ -138,6 +139,7 @@ impl SessionProxy {
             .name("pdd-agy-proxy".into())
             .spawn(move || {
                 runtime.block_on(async {
+                    let mut next_accept_warning = Instant::now();
                     loop {
                         let result = tokio::select! {
                             _ = &mut stop => break,
@@ -146,7 +148,11 @@ impl SessionProxy {
                         let socket = match result {
                             Ok((socket, _)) => socket,
                             Err(error) => {
-                                eprintln!("pdd-agy: proxy accept failed: {error}");
+                                let now = Instant::now();
+                                if now >= next_accept_warning {
+                                    eprintln!("pdd-agy: proxy accept failed: {error}");
+                                    next_accept_warning = now + ACCEPT_WARNING_INTERVAL;
+                                }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
                             }

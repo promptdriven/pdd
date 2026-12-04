@@ -12,7 +12,7 @@ use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -149,22 +149,38 @@ pub(super) fn login_agy(
     result
 }
 
-pub(super) fn sweep_agy_login_directories(
-    env: &BTreeMap<String, String>,
-) -> Result<(), CloudAccountsError> {
+pub(super) fn sweep_agy_login_directories(env: &BTreeMap<String, String>) {
     let root = resolve_pdd_state_base(env).join("agy-enrollment");
     match fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        _ => (),
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => return warn_sweep_error(error),
     }
-    let root = assert_safe_runtime_dir(&root, true, None, "agy enrollment")?;
-    sweep_abandoned_logins(&root)
-        .map_err(|error| CloudAccountsError::new(error.to_string(), "io_error"))
+    let root = match assert_safe_runtime_dir(&root, true, None, "agy enrollment") {
+        Ok(root) => root,
+        Err(error) => return warn_sweep_error(error),
+    };
+    if let Err(error) = sweep_abandoned_logins(&root) {
+        warn_sweep_error(error);
+    }
+}
+
+fn warn_sweep_error(error: impl std::fmt::Display) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "pdd accounts add: agy enrollment cleanup failed: {error}"
+    );
 }
 
 fn sweep_abandoned_logins(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn_sweep_error(error);
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some((pid, suffix)) = name
             .to_str()
@@ -179,12 +195,18 @@ fn sweep_abandoned_logins(root: &Path) -> io::Result<()> {
         if suffix.len() == 16
             && suffix.bytes().all(|b| b.is_ascii_hexdigit())
             && !default_is_pid_alive(pid)
-            && entry.file_type()?.is_dir()
         {
-            match fs::remove_dir_all(entry.path()) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
+            let result = entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    fs::remove_dir_all(entry.path())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::NotFound {
+                    warn_sweep_error(error);
+                }
             }
         }
     }

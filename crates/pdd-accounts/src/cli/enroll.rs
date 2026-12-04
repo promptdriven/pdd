@@ -1782,7 +1782,7 @@ pub fn enroll_or_import_account(
     input: &EnrollCommandInput<'_>,
 ) -> Result<(i32, String), CloudAccountsError> {
     if input.mode == "add" {
-        sweep_agy_login_directories(input.env)?;
+        sweep_agy_login_directories(input.env);
     }
     let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
         Some(p) => p,
