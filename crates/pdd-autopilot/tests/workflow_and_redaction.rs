@@ -265,7 +265,6 @@ fn nextgen_workflow_refuses_malformed_config_by_field() {
         ("buffer_minutes", json!(-1)),
         ("closed_history_days", json!(366)),
         ("max_open_prs", json!(0)),
-        ("max_batch_size", json!(1.5)),
         ("pr_style", json!("3-pr")),
         ("appears_twice_action", json!("always")),
         ("require_cross_family_in_auto", json!("true")),

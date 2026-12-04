@@ -56,7 +56,7 @@ fail-closed safety enforcement and zero English-judgment regexes.
   `already-fixed`, `cross-repo`, `held-observe`, `held-protected`, `held-breaker`, `review-before-exec-hold`, `blocked`,
   `enqueue-mq`, `merge-squash`, `merge-commit`, `repair-exhausted`, `failed`, `land-failed`), re-enabling `needs-person` on
   a newer trusted non-claim/non-workpad comment. Orders candidates by `cfg.label` first then latest `cluster` `independent`
-  and `bundles` parents, and scans a bounded triage batch (`max_triage_per_tick`, default `10`): runs read-only
+  and `bundles` parents, and scans the eligible candidates: runs read-only
   `ISSUE-CLASSIFIER` (7 classes including `out-of-scope`, 3 modes) before claiming so `out-of-scope` records a quiet ledger
   skip (`issueUpdatedAt`, `hadLabel`, `reason`) with zero GitHub comments or labels; claims remaining candidates for
   `ISSUE-BEEFER` (`ready`/`needs-person`), workpad updates (with concise `classification.summary`), and `SOLVE`, releasing
@@ -116,6 +116,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
 - [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
-- [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native tick and start with `--once` accept `--no-pr` to execute local stages without branch publication or other GitHub writes. Refuse `--no-pr` on start without `--once` before saving runner state.
-
-Native tick text reports the selected reviewer and why it was chosen when review is reached. Parallel tick summaries include the review selections reported by their completed workers.
+- [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native tick and start with `--once` accept `--no-pr` to execute local stages without branch publication or other GitHub writes. Refuse `--no-pr` on start without `--once` before saving runner state. Native tick text reports the selected reviewer and why it was chosen when review is reached. Parallel tick summaries include the review selections reported by their completed workers.

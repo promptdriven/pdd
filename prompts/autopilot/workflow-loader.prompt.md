@@ -37,12 +37,12 @@ for Autopilot with zero external npm dependencies.
 - **Strict workflow schema validation.** Accepts only plain objects whose
   prototype is `Object.prototype` or `null` (rejecting custom prototypes,
   `Date`, `Map`, and `RegExp`) and reads all config, `hooks`, and `providers`
-  fields exclusively via own properties (`Object.hasOwn`). Accepts only 20
+  fields exclusively via own properties (`Object.hasOwn`). Accepts 19 active
   top-level keys: `mode`, `allow_same_family_in_observe`, `base`, `label`,
-  `require_label`, `exclude_labels`, `max_concurrent`, `max_triage_per_tick`,
+  `require_label`, `exclude_labels`, `max_concurrent`,
   `max_turns`, `timeout_minutes`, `max_cost_usd`, `max_repair_rounds`,
   `verify_command`, `merge_strategy`, `trusted_users`, `protected_paths`,
-  `hooks`, `metrics`, `resources`, and `providers`. Rejects unknown keys
+  `hooks`, `metrics`, `resources`, and `providers`. Accepts retired grouping limit fields in existing workflows and ignores their values. Rejects unknown keys
   at top level, in `hooks` (`after_create`, `before_remove`), in optional
   `metrics` (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`), in optional `resources`
   (`profile`, `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`,
@@ -58,8 +58,7 @@ for Autopilot with zero external npm dependencies.
   values), defaults `allow_same_family_in_observe` to `false`, defaults
   `require_label` to `false` (must be boolean when set), defaults
   `exclude_labels` to `[]` (array of non-empty trimmed control-free label
-  strings, deduplicated preserving order), defaults `max_triage_per_tick` to
-  `10` (int `1..50`), enforces numeric bounds (normalizing `-0` to `0`:
+  strings, deduplicated preserving order), enforces numeric bounds (normalizing `-0` to `0`:
   `max_concurrent` 1..16, `max_turns` 1..100, `timeout_minutes` 1..240,
   `max_cost_usd` >0..500, `max_repair_rounds` 0..5),
   validates git branch names via a strict positive allowlist

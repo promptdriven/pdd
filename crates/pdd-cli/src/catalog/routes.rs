@@ -638,7 +638,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--apply"), OptionSpec::text("--provider"), OptionSpec::integer("--limit", 1, 200), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]", description: "Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links)." }],
+        forms: &[HelpForm { form: "pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]", description: "Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, groups of related issues, and native blocked-by links (pass --apply to write GitHub blocked-by links)." }],
         hidden_forms: &[],
     },
     RouteSpec {

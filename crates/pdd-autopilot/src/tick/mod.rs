@@ -1875,17 +1875,8 @@ fn cmd_tick_locked(
             worktree_root: &ctx.wt_root,
             limits: &ctx.limits,
         };
-        let limit = if dry_run {
-            candidates.len()
-        } else {
-            cfg.max_triage_per_tick as usize
-        };
         return preview
-            .run(
-                &candidates[..candidates.len().min(limit)],
-                req_issue.is_some(),
-                &queue,
-            )
+            .run(&candidates, req_issue.is_some(), &queue)
             .map_err(|err| (1, err, "triage_failed".into()));
     }
 
@@ -1896,11 +1887,6 @@ fn cmd_tick_locked(
     let (repo_files, repo_files_truncated) = list_repo_files(input.cwd, input.env);
     let recent_commits = list_recent_commits(input.cwd, &cfg.base, input.env);
 
-    let max_triage: usize = if req_issue.is_some() {
-        1
-    } else {
-        cfg.max_triage_per_tick.max(1) as usize
-    };
     let mut triaged: Vec<Value> = Vec::new();
 
     if req_issue.is_none() && !dry_run && ctx.limits.max_parallel > 1 {
@@ -1910,9 +1896,6 @@ fn cmd_tick_locked(
                 check_candidate_eligibility(&ctx, cand, &bundles, &open_nums, req_issue)?
             {
                 eligible.push(*entry);
-                if eligible.len() >= max_triage {
-                    break;
-                }
             }
         }
         if eligible.len() >= 2 {
@@ -1964,18 +1947,13 @@ fn cmd_tick_locked(
             }
         }
     } else {
-        let mut triaged_count: usize = 0;
         for cand in &candidates {
-            if triaged_count >= max_triage {
-                break;
-            }
             let entry =
                 match check_candidate_eligibility(&ctx, cand, &bundles, &open_nums, req_issue)? {
                     EligibilityCheck::Eligible(e) => *e,
                     EligibilityCheck::NotEligible => continue,
                     EligibilityCheck::ExplicitSkip(rep) => return Ok(rep),
                 };
-            triaged_count += 1;
             let out = process_candidate(
                 &ctx,
                 entry,

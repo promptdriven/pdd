@@ -10,7 +10,7 @@ A cluster preview returns a plan with arrays ready, needs_beef, group_together, 
 
 Keep every candidate accounted for in the result. Keep collision information on grouped rows and defer groups that would overlap other work. Respect worker capacity and resource headroom before starting stages. Propagate provider failures instead of treating them as a decision.
 
-Previews hold the existing repository lock for the life of the checking process, honor the trusted buffer_minutes and max_open_prs settings, and exclude issues with open PRs without blocking unrelated issues. A positive cap counts open Autopilot PRs. Missing cap means unlimited. A missing buffer means zero. Record new trusted human review comments in the local queue. Status shows the queue. A conditional 304 preserves the previous issue snapshot and does not count against the GitHub request budget.
+Previews hold the existing repository lock for the life of the checking process, honor the trusted buffer_minutes and max_open_prs settings, and exclude issues with open PRs without blocking unrelated issues. A positive cap counts open Autopilot PRs independently of how many issues belong to each PR. Missing cap means unlimited. A missing buffer means zero. Record new trusted human review comments in the local queue. Status shows the queue. A conditional 304 preserves the previous issue snapshot and does not count against the GitHub request budget.
 
 Dry runs do not send GitHub writes or run investigation. For local-only triage, record a would-be short comment for a duplicate or a request for missing information at most once per issue per run. Out-of-scope issues have no comment and are counted in the tick ledger. Save provider input and output in the Part 2 run bundle, and use its bounded read-only caller for all stages. Providers with dedicated file tools read the stage data through those tools. Providers with a read-only shell can read the input through that shell.
 
@@ -18,7 +18,7 @@ Dry runs do not send GitHub writes or run investigation. For local-only triage, 
 
 Use installed release packages on the same repositories. Compare the old and candidate preview commands. Exercise the 30/31 boundary, two simultaneous ticks, trusted and untrusted comments, 304 accounting, PR caps, and unchanged GitHub objects during preview.
 
-Each ordinary bundled tick sends at most the trusted workflow's max_triage_per_tick candidates to the provider. Dry-run and cluster previews retain their backlog preview behavior. Reuse collaborator permission outcomes across issues during the current tick only, including failures that deny trust.
+Each ordinary bundled tick plans across all eligible issues. Group issues that share a root cause or belong to the same area in one pull request. Keep related issues together when sharding and preserve each proposed topic shard as one planner input. Reuse collaborator permission outcomes across issues during the current tick only, including failures that deny trust.
 
 Inspect the raw comment snapshot for the stable triage notice marker before filtering authors. A prior marker prevents another notice for the issue regardless of who posted it or whether permission lookup succeeds. Only the filtered comments may reach the provider. A tick that can post a notice reads the comment endpoint even when the issue listing reports zero comments. GitHub reads must succeed before a notice is sent.
 

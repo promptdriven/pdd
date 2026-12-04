@@ -733,10 +733,13 @@ fn partition(issues: &[Value], output: &Value) -> Vec<Vec<Value>> {
             .flatten()
             .filter_map(|number| remaining.remove(&number.as_u64()?))
             .collect();
-        groups.extend(rows.chunks(20).map(<[Value]>::to_vec));
+        if !rows.is_empty() {
+            groups.push(rows);
+        }
     }
-    let unassigned: Vec<_> = remaining.into_values().collect();
-    groups.extend(unassigned.chunks(20).map(<[Value]>::to_vec));
+    if !remaining.is_empty() {
+        groups.push(remaining.into_values().collect());
+    }
     groups
 }
 

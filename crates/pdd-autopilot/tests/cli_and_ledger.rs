@@ -960,7 +960,7 @@ fn preview_shards_only_above_thirty_and_preserves_all_issues() {
         tmp.path().join("runs").to_string_lossy().into_owned(),
     )]);
     let flags = BTreeMap::from([("json".into(), AutopilotFlag::Bool(true))]);
-    for count in [2, 30, 31] {
+    for count in [2, 30, 31, 32] {
         let gh = E2eGh::new(
             (1..=count)
                 .map(|n| json!({"number":n,"comments":0}))
@@ -968,23 +968,34 @@ fn preview_shards_only_above_thirty_and_preserves_all_issues() {
             vec![],
         );
         let sharder_calls = Mutex::new(0);
-        let runner =
-            |stage: &str, _: &str, _: &Path, provider: &str, read_only: bool, input: &Value| {
-                assert!(read_only);
-                let result = if stage == "topic-shard" {
-                    *sharder_calls.lock().unwrap() += 1;
-                    json!({"shards":[{"issues":[1,2]},{"issues":[2,3]}]})
+        let runner = |stage: &str,
+                      _: &str,
+                      _: &Path,
+                      provider: &str,
+                      read_only: bool,
+                      input: &Value| {
+            assert!(read_only);
+            let result = if stage == "topic-shard" {
+                *sharder_calls.lock().unwrap() += 1;
+                if count == 32 {
+                    json!({"shards":[{"issues":(1..=count).collect::<Vec<_>>()}]})
                 } else {
-                    let ready: Vec<_> = input["open_issues"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|issue| json!({"issue":issue["number"]}))
-                        .collect();
-                    json!({"ready":ready})
-                };
-                Ok(ok_stage(stage, provider, read_only, result))
+                    json!({"shards":[{"issues":[1,2]},{"issues":[2,3]}]})
+                }
+            } else if count == 32 {
+                assert_eq!(input["open_issues"].as_array().unwrap().len(), count);
+                json!({"group_together":[{"parent":1,"children":(2..=count).collect::<Vec<_>>()}]})
+            } else {
+                let ready: Vec<_> = input["open_issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|issue| json!({"issue":issue["number"]}))
+                    .collect();
+                json!({"ready":ready})
             };
+            Ok(ok_stage(stage, provider, read_only, result))
+        };
         let reply = run_autopilot_command(&AutopilotCommandInput {
             subcommand: "cluster",
             args: &[],
@@ -1002,7 +1013,17 @@ fn preview_shards_only_above_thirty_and_preserves_all_issues() {
         });
         assert_eq!(reply.exit_code, 0, "{}", reply.stderr);
         let result = reply.json.unwrap();
-        assert_eq!(result["plan"]["ready"].as_array().unwrap().len(), count);
+        if count == 32 {
+            assert_eq!(
+                result["plan"]["group_together"][0]["children"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count - 1
+            );
+        } else {
+            assert_eq!(result["plan"]["ready"].as_array().unwrap().len(), count);
+        }
         assert_eq!(*sharder_calls.lock().unwrap(), usize::from(count > 30));
         assert!(gh.mutations.lock().unwrap().is_empty());
     }
@@ -1249,7 +1270,7 @@ fn bundled_tick_posts_one_notice_per_issue_even_if_the_posting_account_is_untrus
         let runner =
             |stage: &str, _: &str, _: &Path, provider: &str, read_only: bool, payload: &Value| {
                 let planned = payload["open_issues"].as_array().unwrap();
-                assert_eq!(planned.len(), 10);
+                assert_eq!(planned.len(), 12);
                 for issue in planned {
                     assert_eq!(issue["comments"].as_array().unwrap().len(), 1);
                 }

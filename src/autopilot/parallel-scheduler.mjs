@@ -459,10 +459,10 @@ export function selectTickCandidates({ openIssues = [], openPulls = null, gqlPul
   return { candidates, latestCluster };
 }
 
-export async function executeTickBatch({ candidates = [], reqIssue = null, dryRun = false, maxTriage = 10, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr, evalHr, repoFullName, effectiveMode, log, makeReply, asJson, now = Date.now, triaged = [] } = {}) {
+export async function executeTickBatch({ candidates = [], reqIssue = null, dryRun = false, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr, evalHr, repoFullName, effectiveMode, log, makeReply, asJson, now = Date.now, triaged = [] } = {}) {
   if (reqIssue === null && !dryRun && limits.maxParallel > 1) {
-    const wantMax = maxTriage, eligible = [];
-    for (const cand of candidates) { const r = await nextEligible(cand); if (r.entry) eligible.push(r.entry); if (eligible.length >= wantMax) break; }
+    const eligible = [];
+    for (const cand of candidates) { const r = await nextEligible(cand); if (r.entry) eligible.push(r.entry); }
     if (eligible.length >= 2) {
       const pt = await executeParallelTick({ eligible, classifyEntry, processCandidate, limits, evalHr, repoFullName, effectiveMode, log, now, triaged });
       if (pt.noReady || (pt.delegate && eligible[0]?._triageItem)) { const prReply = await shepherdOpenPr(); if (prReply) return prReply; }
@@ -470,11 +470,9 @@ export async function executeTickBatch({ candidates = [], reqIssue = null, dryRu
     }
     if (eligible.length === 1) { const r = await processCandidate(eligible[0]); if (eligible[0]._triageItem) triaged.push(eligible[0]._triageItem); else if (!eligible[0]._claimSkipped) return r; }
   } else {
-    let triagedCount = 0;
     for (const cand of candidates) {
-      if (triagedCount >= maxTriage) break;
       const r = await nextEligible(cand); if (!r.entry) { if (r.skip) return r.skip; continue; }
-      triagedCount += 1; const res = await processCandidate(r.entry);
+      const res = await processCandidate(r.entry);
       if (r.entry._claimSkipped) { if (reqIssue !== null) return res; continue; }
       if (r.entry._triageItem) { if (reqIssue !== null) return res; triaged.push(r.entry._triageItem); continue; }
       return res;
