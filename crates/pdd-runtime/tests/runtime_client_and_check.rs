@@ -15,8 +15,9 @@ use pdd_runtime::check::{run_check, CheckOptions};
 use pdd_runtime::client::archive::{
     capture_source, executable_interface_text, CaptureSourceOptions,
 };
-use pdd_runtime::client::parse_sse_stream;
+use pdd_runtime::client::auth::RuntimeIdentity;
 use pdd_runtime::client::state::{acquire_slot, list_all_slots, SlotRecord};
+use pdd_runtime::client::{parse_sse_stream, MultipartJobRequest, RuntimeClient, WaitRunOptions};
 use pdd_runtime::compiled_test::run_compiled_test;
 use pdd_runtime::jobs::{format_jobs_output, run_jobs};
 use serde_json::{json, Value};
@@ -213,6 +214,215 @@ Adds numbers accurately.
 "#,
     )
     .unwrap();
+}
+
+#[test]
+fn appearance_assets_are_captured_for_every_reference_style() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_git_repo(root);
+    write_sample_short_project(root);
+    fs::write(root.join("prompts/layout.ui.svg"), "<svg/>").unwrap();
+    fs::write(root.join("prompts/layout.css"), "main {}").unwrap();
+    fs::write(root.join("prompts/credentials.md"), "fixture").unwrap();
+    fs::write(root.join("prompts/credentials.css"), "/* fixture */").unwrap();
+    let prompt = "prompts/calc.prompt.md";
+    let original = fs::read_to_string(root.join(prompt)).unwrap();
+    for heading in ["Appearance", "Dependencies"] {
+        for asset in [
+            "layout.ui.svg",
+            "layout.css",
+            "missing.ui.svg",
+            "missing.css",
+            "credentials.css",
+        ] {
+            for link in [
+                format!("[layout]({asset})"),
+                format!("![layout]({asset})"),
+                format!("[layout][view]\n\n[view]: {asset}"),
+                format!(r#"<img alt="layout" src="{asset}">"#),
+                format!("See `{asset}`."),
+            ] {
+                let prose = format!("# Layout\n\n## {heading}\n\n{link}\n");
+                fs::write(root.join(prompt), format!("{original}\n{prose}")).unwrap();
+                let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
+                let exists = !asset.starts_with("missing");
+                assert_eq!(
+                    captured
+                        .sources()
+                        .iter()
+                        .any(|f| f.path() == format!("prompts/{asset}")),
+                    exists && asset != "credentials.css",
+                    "{heading}: {link}"
+                );
+                assert_eq!(
+                    pdd_runtime::direct::is_plain_prose_ui_prompt_text(&prose),
+                    asset.ends_with(".ui.svg"),
+                    "{heading}: {link}"
+                );
+            }
+        }
+    }
+    fs::write(
+        root.join(prompt),
+        format!("{original}\n## Dependencies\n\n[Notes](credentials.md)\n"),
+    )
+    .unwrap();
+    let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
+    assert!(!captured
+        .sources()
+        .iter()
+        .any(|f| f.path() == "prompts/credentials.md"));
+    assert!(captured
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("credentials.md")));
+}
+
+#[test]
+fn appearance_mockup_opens_story_simulator_on_screen() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_git_repo(root);
+    write_sample_short_project(root);
+    fs::write(
+        root.join("prompts/calc.prompt.md"),
+        "# Calculator\n\n## Appearance\n\n[Layout](layout.ui.svg)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("prompts/layout.ui.svg"),
+        "<svg><text>Calculator layout</text></svg>",
+    )
+    .unwrap();
+    let server = MockRuntimeServer::start(2, |_, path, _| {
+        let response = match path {
+            "/v1/capacity" => json!({"ok": true}),
+            "/v1/try" => json!({"state": "completed", "result": {"session_id": "fixture-session"}}),
+            _ => return (404, "application/json".into(), "{}".into()),
+        };
+        (200, "application/json".into(), response.to_string())
+    });
+    let state = tempdir().unwrap();
+    let env = BTreeMap::from([
+        ("PDD_RUNTIME_URL".into(), server.origin.clone()),
+        (
+            "PDD_STATE_DIR".into(),
+            state.path().to_string_lossy().into_owned(),
+        ),
+        ("GH_TOKEN".into(), "ghp_mocktoken123456".into()),
+    ]);
+    let opts = pdd_runtime::direct::TryOptions {
+        no_open: true,
+        no_wait: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        pdd_runtime::direct::run_try(root, &["calc".into()], &opts, &env),
+        0
+    );
+    let requests = server.requests();
+    let open = requests.iter().find(|r| r.path == "/v1/try").unwrap();
+    assert!(open.body_text.contains("\"tab\":\"screen\""));
+    assert!(open.body_text.contains("<text>Calculator layout</text>"));
+}
+
+#[test]
+fn appearance_dependency_refusal_repairs_the_upload_at_most_once() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_git_repo(root);
+    write_sample_short_project(root);
+    for name in ["extra.css", "second.css", "third.css", ".env.css"] {
+        fs::write(root.join(name), format!("/* fixture {name} */")).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("extra.css", root.join("alias.css")).unwrap();
+
+    for (missing, queued, retries) in [
+        (&["extra.css", ".env.css", "second.css"][..], false, true),
+        (&["../extra.css", "extra.css", "second.css"][..], true, true),
+        (&[".env.css"][..], false, false),
+        #[cfg(unix)]
+        (&["alias.css"][..], false, false),
+        (&["../extra.css"][..], false, false),
+        (&["absent.css"][..], false, false),
+    ] {
+        let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
+        let refusals: Vec<_> = missing.iter().map(|path| json!({
+            "code": "dependency-file-unreadable",
+            "file": "prompts/calc.prompt.md",
+            "message": format!("Appearance stylesheet \"{path}\" is missing from the upload.")
+        })).collect();
+        let refusal = json!({"state": "refused", "result": {"refusals": refusals}});
+        let server = MockRuntimeServer::start(
+            1 + usize::from(queued) + usize::from(retries),
+            move |method, _, body| {
+                let (status, doc) = if body.contains("fixture extra.css") {
+                    (
+                        422,
+                        json!({"error": {
+                            "code": "dependency-file-unreadable",
+                            "details": {"path": "third.css"}
+                        }}),
+                    )
+                } else if method == "POST" && queued {
+                    (202, json!({"state": "queued"}))
+                } else {
+                    (if queued { 200 } else { 422 }, refusal.clone())
+                };
+                (status, "application/json".to_string(), doc.to_string())
+            },
+        );
+        let client = RuntimeClient::new(
+            server.origin.clone(),
+            RuntimeIdentity::new("fixture", None, "fixture"),
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        let body = json!({"requestId": "original", "source_sha256": captured.sha256()});
+        let reply = client
+            .post_scoped_job(
+                &MultipartJobRequest {
+                    command: "check",
+                    request_id: "original",
+                    request_json: &body,
+                    tar_bytes: captured.tar_bytes(),
+                    prefer_wait_secs: None,
+                    accept_sse: false,
+                },
+                &captured,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        let job = client
+            .wait_for_scoped_job(
+                "original",
+                "check",
+                &reply,
+                WaitRunOptions::default(),
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(job["state"], "refused");
+        let requests = server.requests();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1 + usize::from(retries), "{missing:?}");
+        if retries {
+            assert_ne!(job["requestId"], "original");
+            assert!(!posts[0].body_text.contains("fixture extra.css"));
+            assert!(posts[1].body_text.contains("fixture extra.css"));
+            assert!(posts[1].body_text.contains("fixture second.css"));
+            assert!(!posts[1].body_text.contains("fixture .env.css"));
+            assert!(!posts[1].body_text.contains("fixture third.css"));
+            assert!(!posts[1].body_text.contains(captured.sha256()));
+        }
+    }
 }
 
 #[test]

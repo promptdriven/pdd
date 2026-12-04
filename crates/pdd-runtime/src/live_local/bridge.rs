@@ -781,6 +781,10 @@ impl LocalCommandBridge {
         }
     }
 
+    pub(crate) fn can_retry_before_commands(&self) -> bool {
+        self.records.lock().is_ok_and(|records| records.is_empty())
+    }
+
     pub fn close(&self, client: &RuntimeClient, active_try_job: Option<&str>) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;

@@ -681,7 +681,7 @@ impl McpToolContext {
             let supports_blob_sync =
                 crate::client::capacity_has_feature(cap_info.as_ref(), "blob-sync-v1");
             let reply = client
-                .post_job_synced(
+                .post_scoped_job(
                     &MultipartJobRequest {
                         command: "try",
                         request_id: &req_id,
@@ -690,10 +690,10 @@ impl McpToolContext {
                         prefer_wait_secs: Some(25),
                         accept_sse: false,
                     },
-                    supports_blob_sync.then_some(captured.sources()),
+                    &captured,
+                    supports_blob_sync,
                     false,
                     true,
-                    |_| {},
                 )
                 .map_err(|e| e.message().to_string())?;
 
@@ -705,7 +705,7 @@ impl McpToolContext {
                     .is_some_and(|s| matches!(s, "queued" | "running"))
             {
                 client
-                    .wait_for_run_reply(
+                    .wait_for_scoped_job(
                         &req_id,
                         "try",
                         &reply,
@@ -736,8 +736,11 @@ impl McpToolContext {
                 return Err(redact_secrets(msg, &[]));
             }
 
-            let sid = extract_try_session_id(&doc, Some(&req_id))
-                .ok_or_else(|| "Prompt Interpreter did not return a Try session ID.".to_string())?;
+            let sid =
+                extract_try_session_id(&doc, Some(reply.retry_request_id().unwrap_or(&req_id)))
+                    .ok_or_else(|| {
+                        "Prompt Interpreter did not return a Try session ID.".to_string()
+                    })?;
             let res = doc.get("result").unwrap_or(&doc);
             let url = res
                 .get("url")
