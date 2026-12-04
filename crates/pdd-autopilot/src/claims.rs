@@ -30,7 +30,7 @@ fn open_options_nofollow_nonblock(opts: &mut OpenOptions) -> &mut OpenOptions {
         opts
     }
 }
-use pdd_infra::github::{github_origin_repository, github_reply, same_repo};
+use pdd_infra::github::{github_origin_repository, github_reply, same_repo, GithubReply};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -127,6 +127,16 @@ impl GhApiError {
 pub trait GhClient: Sync {
     fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, GhApiError>;
 
+    fn conditional_page(&self, path: &str, _etag: Option<&str>) -> Result<GithubReply, GhApiError> {
+        self.rest("GET", path, None).map(|value| GithubReply {
+            status: 200,
+            etag: None,
+            link: None,
+            rate: None,
+            body: value.to_string(),
+        })
+    }
+
     fn graphql(&self, query: &str, variables: &Value) -> Result<Value, GhApiError> {
         self.rest(
             "POST",
@@ -171,8 +181,14 @@ fn strip_interim_http(text: &str) -> &str {
     s
 }
 
-impl GhClient for NativeGhClient {
-    fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, GhApiError> {
+impl NativeGhClient {
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<GithubReply, GhApiError> {
         let clean = path.trim_start_matches('/');
         let mut cmd = Command::new("gh");
         cmd.args([
@@ -184,6 +200,9 @@ impl GhClient for NativeGhClient {
             "-H",
             "Accept: application/vnd.github+json",
         ]);
+        if let Some(etag) = etag.filter(|tag| !has_ctrl(tag)) {
+            cmd.args(["-H", &format!("If-None-Match: {etag}")]);
+        }
         if body.is_some() {
             cmd.args(["--input", "-"]);
         }
@@ -211,6 +230,12 @@ impl GhClient for NativeGhClient {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let text = strip_interim_http(&stdout);
         let parsed_reply = github_reply(text);
+        if parsed_reply
+            .as_ref()
+            .is_some_and(|reply| reply.status == 304)
+        {
+            return Ok(parsed_reply.unwrap());
+        }
         if !output.status.success() {
             let status = parsed_reply.as_ref().map(|r| r.status).or_else(|| {
                 static HTTP_RE: OnceLock<Regex> = OnceLock::new();
@@ -231,32 +256,41 @@ impl GhClient for NativeGhClient {
             };
             return Err(GhApiError::new(msg, status, "gh_api_error"));
         }
-        if let Some(rep) = parsed_reply {
-            if !(200..300).contains(&rep.status) {
-                return Err(GhApiError::new(
-                    format!("GitHub API HTTP {}", rep.status),
-                    Some(rep.status),
-                    "gh_api_error",
-                ));
-            }
-            if rep.status == 204 || rep.body.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&rep.body).map_err(|e| {
-                GhApiError::new(
-                    format!("parse gh json: {e}"),
-                    Some(rep.status),
-                    "invalid_response",
-                )
-            });
+        let reply = parsed_reply.unwrap_or_else(|| GithubReply {
+            status: 200,
+            etag: None,
+            link: None,
+            rate: None,
+            body: text.trim().to_string(),
+        });
+        if !(200..300).contains(&reply.status) {
+            return Err(GhApiError::new(
+                format!("GitHub API HTTP {}", reply.status),
+                Some(reply.status),
+                "gh_api_error",
+            ));
         }
-        if text.trim().is_empty() {
-            Ok(Value::Null)
-        } else {
-            serde_json::from_str(text).map_err(|e| {
-                GhApiError::new(format!("parse gh json: {e}"), None, "invalid_response")
-            })
+        Ok(reply)
+    }
+}
+
+impl GhClient for NativeGhClient {
+    fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, GhApiError> {
+        let reply = self.send(method, path, body, None)?;
+        if reply.status == 204 || reply.body.trim().is_empty() {
+            return Ok(Value::Null);
         }
+        serde_json::from_str(&reply.body).map_err(|e| {
+            GhApiError::new(
+                format!("parse gh json: {e}"),
+                Some(reply.status),
+                "invalid_response",
+            )
+        })
+    }
+
+    fn conditional_page(&self, path: &str, etag: Option<&str>) -> Result<GithubReply, GhApiError> {
+        self.send("GET", path, None, etag)
     }
 }
 

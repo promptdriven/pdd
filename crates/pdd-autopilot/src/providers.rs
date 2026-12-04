@@ -1198,9 +1198,15 @@ pub(crate) fn run_bounded_subprocess(
         .stderr(Stdio::piped());
     #[cfg(unix)]
     unsafe {
-        cmd.pre_exec(|| {
+        let low_priority = env
+            .get("PDD_AUTOPILOT_LOW_PRIORITY")
+            .is_some_and(|value| value == "1");
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if low_priority {
+                libc::nice(5);
             }
             Ok(())
         });

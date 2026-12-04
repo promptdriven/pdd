@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 pub const PLAYBOOK_NAMES: &[&str] = &[
     "WORKFLOW.md",
     "BACKLOG-PLANNER.md",
+    "TOPIC-SHARDER.md",
     "ISSUE-CLASSIFIER.md",
     "ISSUE-BEEFER.md",
     "SOLVE.md",
@@ -111,6 +112,13 @@ const PROVIDER_KEYS: &[&str] = &[
 pub fn read_bundled_playbook(name: &str) -> Option<&'static str> {
     match name {
         "WORKFLOW.md" => Some(include_str!("../../assets/playbooks/WORKFLOW.md")),
+        "TRIAGE-BACKLOG-PLANNER.md" => Some(include_str!(
+            "../../assets/playbooks/TRIAGE-BACKLOG-PLANNER.md"
+        )),
+        "TRIAGE-ISSUE-CLASSIFIER.md" => Some(include_str!(
+            "../../assets/playbooks/TRIAGE-ISSUE-CLASSIFIER.md"
+        )),
+        "TOPIC-SHARDER.md" => Some(include_str!("../../assets/playbooks/TOPIC-SHARDER.md")),
         "BACKLOG-PLANNER.md" => Some(include_str!("../../assets/playbooks/BACKLOG-PLANNER.md")),
         "ISSUE-CLASSIFIER.md" => Some(include_str!("../../assets/playbooks/ISSUE-CLASSIFIER.md")),
         "ISSUE-BEEFER.md" => Some(include_str!("../../assets/playbooks/ISSUE-BEEFER.md")),
@@ -214,6 +222,10 @@ pub struct WorkflowConfig {
     pub exclude_labels: Vec<String>,
     pub max_concurrent: i64,
     pub max_triage_per_tick: i64,
+    #[serde(default)]
+    pub buffer_minutes: i64,
+    #[serde(default)]
+    pub max_open_prs: Option<usize>,
     pub max_turns: i64,
     pub timeout_minutes: i64,
     pub max_cost_usd: f64,
@@ -228,6 +240,8 @@ pub struct WorkflowConfig {
     pub providers: ProvidersConfig,
     #[serde(skip)]
     pub(crate) machine_roles: Option<Value>,
+    #[serde(skip)]
+    pub(crate) os_low_priority: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1278,6 +1292,14 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         exclude_labels,
         max_concurrent: req_int(raw.get("max_concurrent"), 1, 16, "max_concurrent")?,
         max_triage_per_tick,
+        buffer_minutes: raw
+            .get("buffer_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        max_open_prs: raw
+            .get("max_open_prs")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
         max_turns: req_int(raw.get("max_turns"), 1, 100, "max_turns")?,
         timeout_minutes: req_int(raw.get("timeout_minutes"), 1, 240, "timeout_minutes")?,
         max_cost_usd: max_cost,
@@ -1290,6 +1312,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         metrics,
         resources,
         machine_roles: None,
+        os_low_priority: false,
         providers: ProvidersConfig {
             default: default_prov.to_string(),
             reviewer: reviewer_prov,

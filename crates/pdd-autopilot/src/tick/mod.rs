@@ -128,6 +128,7 @@ pub(crate) fn cmd_tick(
         &breaker,
         &effective_mode,
         settings.as_ref(),
+        wf.source == "bundled",
         req_issue,
         dry_run,
         as_json,
@@ -1657,6 +1658,7 @@ fn cmd_tick_locked(
     breaker: &BreakerState,
     effective_mode: &str,
     settings: Option<&Value>,
+    bundled_workflow: bool,
     req_issue: Option<u64>,
     dry_run: bool,
     as_json: bool,
@@ -1718,6 +1720,32 @@ fn cmd_tick_locked(
         .and_then(|e| e.get("bundles").and_then(Value::as_array).cloned())
         .unwrap_or_default();
 
+    let pulls = if req_issue.is_none() || cfg.max_open_prs.is_some() {
+        crate::triage::list_pages(gh, state_root, repo, "pulls", "state=open&", usize::MAX)
+            .map_err(|err| (1, err, "pull_read_failed".into()))?
+    } else {
+        Vec::new()
+    };
+    let queue = if req_issue.is_none() {
+        crate::triage::queue_reviews(gh, state_root, repo, cfg, &pulls)
+            .map_err(|err| (1, err, "review_queue_failed".into()))?
+    } else {
+        crate::triage::read_review_queue(state_root, repo)
+    };
+    if cfg.max_open_prs.is_some_and(|cap| {
+        pulls
+            .iter()
+            .filter(|pull| crate::triage::is_autopilot_pr(pull, repo))
+            .count()
+            >= cap
+    }) {
+        return Ok(make_reply(
+            0,
+            "Open Autopilot pull request limit reached.",
+            json!({"ok":true, "subcommand":"tick", "status":"throttled", "reason":"max-open-prs","queue":queue}),
+            as_json,
+        ));
+    }
     let (open_issues, candidates) = if let Some(num) = req_issue {
         let iss = gh
             .rest(
@@ -1733,31 +1761,8 @@ fn cmd_tick_locked(
         };
         (cands.clone(), cands)
     } else {
-        let raw = gh
-            .rest(
-                "GET",
-                &format!(
-                    "repos/{}/{}/issues?state=open&per_page=100",
-                    repo.owner, repo.repo
-                ),
-                None,
-            )
-            .map_err(|e| (1, e.message, e.code))?;
-        let opens: Vec<Value> = raw
-            .as_array()
-            .map(|a| a.iter().filter(|v| is_open_issue(v)).cloned().collect())
-            .unwrap_or_default();
-        let open_pulls = gh
-            .rest(
-                "GET",
-                &format!(
-                    "repos/{}/{}/pulls?state=open&per_page=100",
-                    repo.owner, repo.repo
-                ),
-                None,
-            )
-            .ok()
-            .and_then(|v| v.as_array().cloned());
+        let opens = crate::triage::open_issues(gh, state_root, repo, usize::MAX)
+            .map_err(|err| (1, err, "issue_read_failed".into()))?;
         let gql_pulls = gh
             .graphql(
                 OPEN_PR_CLOSES_QUERY,
@@ -1766,7 +1771,7 @@ fn cmd_tick_locked(
             .ok();
         let cands = select_tick_candidates(
             &opens,
-            open_pulls.as_deref(),
+            Some(&pulls),
             gql_pulls.as_ref(),
             &repo.full_name,
             cfg,
@@ -1774,6 +1779,53 @@ fn cmd_tick_locked(
         );
         (opens, cands)
     };
+
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|issue| {
+            cfg.buffer_minutes == 0
+                || issue["created_at"]
+                    .as_str()
+                    .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                    .is_none_or(|created| {
+                        current_epoch_ms(input.now_override_ms)
+                            .saturating_sub(created.timestamp_millis())
+                            >= cfg.buffer_minutes * 60_000
+                    })
+        })
+        .collect();
+    if dry_run || bundled_workflow {
+        if !candidates.is_empty() {
+            let capacity = eval_tick_headroom(
+                &ctx,
+                read_active_workers(state_root, &repo.full_name).len(),
+                &[],
+                0,
+            );
+            if !capacity.can_spawn {
+                return Ok(make_reply(
+                    0,
+                    &capacity.summary,
+                    json!({"ok":true,"subcommand":"tick","status":"throttled","capacity":capacity,"queue":queue}),
+                    as_json,
+                ));
+            }
+        }
+        let preview = crate::triage::Preview {
+            input,
+            gh,
+            state: state_root,
+            repo,
+            cfg,
+            provider: builder_name,
+            as_json,
+            worktree_root: &ctx.wt_root,
+            limits: &ctx.limits,
+        };
+        return preview
+            .run(&candidates, req_issue.is_some(), &queue)
+            .map_err(|err| (1, err, "triage_failed".into()));
+    }
 
     let open_nums: Vec<u64> = open_issues
         .iter()

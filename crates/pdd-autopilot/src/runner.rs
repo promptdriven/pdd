@@ -779,6 +779,10 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     }
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
     restrict_git_transport(&mut child_env, false);
+    child_env.remove("PDD_AUTOPILOT_LOW_PRIORITY");
+    if opts.config.os_low_priority {
+        child_env.insert("PDD_AUTOPILOT_LOW_PRIORITY".into(), "1".into());
+    }
     let extra_args = account.extra_args.clone();
     let started = std::time::Instant::now();
     let prompt = redact_outbound(opts.prompt, &[]);
