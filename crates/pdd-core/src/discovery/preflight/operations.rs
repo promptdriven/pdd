@@ -1,0 +1,332 @@
+// Prompt: prompts/cli/prose-operations.prompt.md
+
+use crate::discovery::PromptRead;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+// Keep these patterns and the section scan aligned with Prompt Runtime's
+// prompt_runtime/prose_calls.py, as exercised by the shared fixtures.
+macro_rules! patterns {
+    ($($name:ident = $pattern:literal;)*) => {
+        $(static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());)*
+    };
+}
+
+patterns! {
+    PDD_INTERFACE = r"(?is)<pdd-interface\b[^>]*>.*?</pdd-interface>";
+    DETAILS_INTERFACE = r"(?is)<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:</strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*</summary\s*>```json\b.*?```\s*</details\s*>";
+    LINE_ENDING = r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x{85}\x{2028}\x{2029}]";
+    FENCE = r"^ {0,3}(`{3,}|~{3,})(.*)$";
+    HEADING = r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$";
+    HEADING_CLOSE = r"[ \t]+#+[ \t]*$";
+    OPS_SECTION = r"(?i)^(?:public[ \t]+)?(?:operations|interface|api|commands|functions|methods|handlers)\b";
+    NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|resources|tools|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
+    OP_HEADING = r"^(?:Operation[ \t]+)?`?([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`?(?:\s*\([^)]*\))?(?:[ \t]*[:—–-].*)?$";
+    NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
+    TABLE_SEPARATOR = r"^[ \t]*:?-{1,}:?[ \t]*$";
+    TICKED_CELL = r"^`([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]*\([^)]*\))?`(?:[ \t]*(?:\([^)]*\))?(?:[ \t]*(?:->|=>|→).*)?)?$";
+    PLAIN_CELL = r"^([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:\([^)]*\))?$";
+    LIST_BULLET = r"^([ \t]*)(?:[-*+]|\p{Nd}+\.)[ \t]+(.*)$";
+    CALLS_FIELD = r"(?i)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?(?:(?:Peer|Child|Prompt)[ \t]+)?Calls(?:\*\*)?[ \t]*:";
+    PORTS_FIELD = r"(?i)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?(?:(?:External|Resource)[ \t]+)?(?:Ports|Resources)(?:\*\*)?[ \t]*:";
+    OPS_FIELD = r"(?i)^([ \t]*)(?:[-*+][ \t]+)?(?:\*\*)?(?:Public[ \t]+)?(?:Operations?|Commands?|Exports?)(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*(.*)$";
+    FIELD_LABEL_BULLET = r"(?i)^[ \t]*[-*+][ \t]+(?:\*\*)?(?:Inputs?|Outputs?|Returns?|Result|Errors?|Calls|Peer[ \t]+calls|Child[ \t]+calls|Prompt[ \t]+calls|Ports|Resources|Side[ \t]+effects?|Notes?|Arguments?|Parameters?|Behavior|Example|Examples|Purpose|Preconditions?|Postconditions?|Requires?|Produces?|Writes?|Reads?|State|Env|Environment|Exit[ \t]+codes?|Flags?|Options?)(?:\*\*)?[ \t]*:";
+    OP_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`(?:\*\*)?";
+    OP_SPAN = r"`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
+    BARE_OP = r"^[A-Za-z][A-Za-z0-9_-]{1,63}$";
+    INLINE_OP = r"(?i)\b(?:Operation|Export|Exposes?)[ \t]+`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
+    INLINE_SPAN = r"(?i)`(?:export|operation)[ \t]+([A-Za-z_$][\p{L}\p{N}_$-]{0,63})(?:[ \t]*\([^)]*\))?`";
+    INLINE_SIGNATURE = r"(?i)\b(?:export|operation)[ \t]+([A-Za-z_$][\p{L}\p{N}_$-]{0,63})\(";
+    MAIN_CLI = r"`?main\s*\(\s*(?:\{\s*)?argv\b";
+    CODE_SIGNATURE = r"^[ \t]*(?:async[ \t]+)?(?:def|function)[ \t]+([A-Za-z][A-Za-z0-9_]{1,63})\s*\(";
+}
+
+const HEADER_WORDS: &[&str] = &[
+    "operation",
+    "operations",
+    "op",
+    "ops",
+    "name",
+    "names",
+    "method",
+    "methods",
+    "port",
+    "ports",
+    "input",
+    "inputs",
+    "output",
+    "outputs",
+    "command",
+    "commands",
+    "field",
+    "fields",
+    "parameter",
+    "parameters",
+    "param",
+    "params",
+    "error",
+    "errors",
+    "status",
+    "type",
+    "types",
+    "description",
+    "call",
+    "calls",
+    "target",
+    "targets",
+    "action",
+    "actions",
+    "handler",
+    "handlers",
+    "function",
+    "functions",
+    "entry",
+    "entries",
+    "signature",
+    "endpoint",
+    "endpoints",
+    "export",
+    "exports",
+    "return",
+    "returns",
+    "result",
+    "none",
+    "na",
+    "null",
+];
+
+fn trim(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}'))
+}
+
+fn add_candidate(ops: &mut BTreeSet<String>, name: &str) {
+    if name.chars().count() >= 2
+        && !HEADER_WORDS.contains(&name.to_lowercase().as_str())
+        && ![".md", ".json", ".py", ".js", ".ts", ".mjs", ".svg"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        && (!name.contains('.') || name.starts_with(|ch: char| ch.is_uppercase()))
+    {
+        ops.insert(name.to_owned());
+    }
+}
+
+fn add_matches(ops: &mut BTreeSet<String>, pattern: &Regex, line: &str) {
+    for captures in pattern.captures_iter(line) {
+        add_candidate(ops, &captures[1]);
+    }
+}
+
+fn prose_lines(source: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut frontmatter = false;
+    let mut fence: Option<(u8, usize)> = None;
+    for (index, line) in LINE_ENDING.split(source).enumerate() {
+        if index == 0 && trim(line) == "---" {
+            frontmatter = true;
+        }
+        if frontmatter {
+            lines.push("");
+            if index > 0 && matches!(trim(line), "---" | "...") {
+                frontmatter = false;
+            }
+            continue;
+        }
+        let marker = FENCE.captures(line);
+        if let Some((character, length)) = fence {
+            lines.push("");
+            if let Some(marker) = marker {
+                if marker[1].as_bytes()[0] == character
+                    && marker[1].len() >= length
+                    && trim(&marker[2]).is_empty()
+                {
+                    fence = None;
+                }
+            }
+        } else if let Some(marker) = marker {
+            fence = Some((marker[1].as_bytes()[0], marker[1].len()));
+            lines.push("");
+        } else {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+fn first_cell(line: &str) -> Option<&str> {
+    let line = trim(line);
+    line.strip_prefix('|')
+        .unwrap_or(line)
+        .split_once('|')
+        .map(|(cell, _)| trim(cell))
+}
+
+fn is_separator(line: &str) -> bool {
+    let line = trim(line);
+    if !line.contains('-') || !line.contains('|') {
+        return false;
+    }
+    let line = line.strip_prefix('|').unwrap_or(line);
+    line.strip_suffix('|')
+        .unwrap_or(line)
+        .split('|')
+        .all(|cell| TABLE_SEPARATOR.is_match(cell))
+}
+
+fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
+    let cell = ["**", "__"]
+        .iter()
+        .find_map(|marker| cell.strip_prefix(marker)?.strip_suffix(marker))
+        .filter(|inner| !inner.is_empty())
+        .map_or(cell, trim);
+    if let Some(capture) = TICKED_CELL
+        .captures(cell)
+        .or_else(|| PLAIN_CELL.captures(cell))
+    {
+        add_candidate(ops, &capture[1]);
+    }
+}
+
+fn extract_prose_operations(source: &str) -> BTreeSet<String> {
+    let preserve_newlines = |matched: &regex::Captures<'_>| {
+        "\n".repeat(matched[0].bytes().filter(|byte| *byte == b'\n').count())
+    };
+    let source = DETAILS_INTERFACE.replace_all(source, preserve_newlines);
+    let source = PDD_INTERFACE.replace_all(&source, preserve_newlines);
+    let lines = prose_lines(&source);
+    let mut ops = BTreeSet::new();
+    let mut in_ops = false;
+    let mut ignored_depth = None;
+    let mut collecting_indent = None;
+    let mut table = None;
+    let mut lines = lines.into_iter().peekable();
+
+    while let Some(line) = lines.next() {
+        if let Some(heading) = HEADING.captures(line) {
+            let depth = heading[1].len();
+            let title = HEADING_CLOSE.replace(&heading[2], "");
+            let title = trim(&title);
+            collecting_indent = None;
+            table = None;
+            if depth <= 2 {
+                in_ops = depth == 2 && OPS_SECTION.is_match(title);
+                ignored_depth = None;
+            } else if in_ops {
+                if ignored_depth.is_some_and(|ignored| depth <= ignored) {
+                    ignored_depth = None;
+                }
+                if NON_OP_SUBHEADING.is_match(title) {
+                    ignored_depth = Some(depth);
+                } else if ignored_depth.is_none() {
+                    let prefix = title
+                        .split_once(':')
+                        .map_or(title, |(prefix, _)| trim(prefix));
+                    if title.contains(['`', '(']) || !prefix.contains(' ') {
+                        add_matches(&mut ops, &OP_HEADING, title);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !in_ops || ignored_depth.is_some() {
+            continue;
+        }
+        if trim(line).is_empty() {
+            table = None;
+            continue;
+        }
+        if table.is_none() && lines.peek().is_some_and(|next| is_separator(next)) {
+            if let Some(header) = first_cell(line) {
+                let header = header.replace(['`', '*', '_'], "");
+                table = Some(!NON_OP_TABLE.is_match(trim(&header)));
+                lines.next();
+                continue;
+            }
+        }
+        if is_separator(line) {
+            continue;
+        }
+        if let Some(operations_table) = table {
+            if line.contains('|') {
+                if operations_table {
+                    if let Some(cell) = first_cell(line) {
+                        add_table_cell(&mut ops, cell);
+                    }
+                }
+                continue;
+            }
+            table = None;
+        } else if line.trim_start_matches([' ', '\t']).starts_with('|') {
+            if let Some(cell) = first_cell(line) {
+                add_table_cell(&mut ops, cell);
+                continue;
+            }
+        }
+
+        if let Some(indent) = collecting_indent.take() {
+            if let Some(bullet) = LIST_BULLET.captures(line) {
+                if bullet[1].len() > indent {
+                    add_matches(&mut ops, &OP_SPAN, &bullet[2]);
+                    collecting_indent = Some(indent);
+                    continue;
+                }
+            }
+        }
+        if CALLS_FIELD.is_match(line) || PORTS_FIELD.is_match(line) {
+            continue;
+        }
+        if let Some(field) = OPS_FIELD.captures(line) {
+            let body = trim(&field[2]);
+            if body.is_empty() {
+                collecting_indent = Some(field[1].len());
+            } else if body.contains('`') {
+                add_matches(&mut ops, &OP_SPAN, body);
+            } else {
+                for part in body.trim_end_matches('.').split(',') {
+                    let name = trim(part.split('(').next().unwrap_or_default());
+                    if BARE_OP.is_match(name) {
+                        add_candidate(&mut ops, name);
+                    }
+                }
+            }
+            continue;
+        }
+        if FIELD_LABEL_BULLET.is_match(line) {
+            continue;
+        }
+        for pattern in [
+            &OP_BULLET,
+            &INLINE_OP,
+            &INLINE_SPAN,
+            &INLINE_SIGNATURE,
+            &CODE_SIGNATURE,
+        ] {
+            add_matches(&mut ops, pattern, line);
+        }
+        if MAIN_CLI.is_match(line) {
+            ops.insert("main".to_owned());
+        }
+    }
+
+    ops
+}
+
+pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> {
+    if let Some(entries) = prompt
+        .interface_obj()
+        .and_then(|interface| interface.get("entries"))
+        .and_then(Value::as_array)
+        .filter(|entries| !entries.is_empty())
+    {
+        return entries
+            .iter()
+            .filter_map(|entry| entry.get("operation").and_then(Value::as_str))
+            .filter(|operation| !operation.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    extract_prose_operations(prompt.text())
+}

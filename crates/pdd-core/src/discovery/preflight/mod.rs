@@ -1,4 +1,5 @@
 pub mod calls;
+mod operations;
 pub mod schema;
 pub mod test_check;
 
