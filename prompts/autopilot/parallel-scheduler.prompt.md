@@ -83,7 +83,7 @@ and executes bounded concurrent issue pools cleanly.
   non-ready `otherItems` through `processCandidate` even when `readyItems` is
   empty (delegating via `{ delegate }` only for a single non-ready stop, else
   returning `{ exitCode, message, json, noReady: true }` with `status: 'triaged-batch'`
-  and all `results`/`triaged` entries so zero non-ready candidates are dropped), and delegates directly to `processCandidate(readyItems[0])` when exactly one ready item exists with no preflight outage. `executeTickBatch` dispatches untargeted parallel ticks (`maxParallel > 1` with `>= 2` eligible items) via `executeParallelTick` and sequential/targeted/dry-run ticks via the bounded `maxTriage` loop, falling through to `shepherdOpenPr`, `triaged-batch`, or `idle` cleanly.
+  and all `results`/`triaged` entries so zero non-ready candidates are dropped), and delegates directly to `processCandidate(readyItems[0])` when exactly one ready item exists with no preflight outage. `executeTickBatch` dispatches untargeted parallel ticks (`maxParallel > 1` with `>= 2` eligible items) via `executeParallelTick` and sequential/targeted/dry-run ticks via the candidate loop, falling through to `shepherdOpenPr`, `triaged-batch`, or `idle` cleanly.
 
 ## Public contract
 
@@ -106,7 +106,7 @@ and executes bounded concurrent issue pools cleanly.
 - `hasFileConflict(candidateFiles, activeWorkers) -> { conflict: boolean, reason: string|null, matched: string[], conflictingIssue: number|null }`
 - `runParallelPool({ items, limits, evaluateHeadroom, deferConflicts = true, initialQuotaBackoffUntilMs = 0, initialQuotaBackoffs = 0, onConflictSkip?, onThrottle?, workerFn, now? }) -> Promise<{ results: Array<object>, deferred: Array<object>, throttled: Array<object>, quotaBackoffs: number, finalHeadroom: object|null }>`
 - `executeParallelTick({ eligible, classifyEntry, processCandidate, limits, evalHr, repoFullName, effectiveMode, log, now? }) -> Promise<{ delegate: object } | { exitCode: number, message: string, json: object, noReady?: boolean }>`
-- `executeTickBatch({ candidates, reqIssue?, dryRun?, maxTriage?, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr, evalHr, repoFullName, effectiveMode, log, makeReply, asJson, now?, triaged? }) -> Promise<object>`
+- `executeTickBatch({ candidates, reqIssue?, dryRun?, limits, nextEligible, classifyEntry, processCandidate, shepherdOpenPr, evalHr, repoFullName, effectiveMode, log, makeReply, asJson, now?, triaged? }) -> Promise<object>`
 
 ## Dependencies
 

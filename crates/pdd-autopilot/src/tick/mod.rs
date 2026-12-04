@@ -77,12 +77,16 @@ pub(crate) fn cmd_tick(
     };
     let settings = crate::machine_config::machine_settings(input)
         .map_err(|e| (2, e, "invalid_machine_config".into()))?;
+    let repo =
+        resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
+    if input.gh.is_none() && input.stage_runner.is_none() {
+        crate::triage::refresh_origin_base(input)
+            .map_err(|message| (1, message, "base_fetch_failed".into()))?;
+    }
     let mut wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
     crate::machine_config::configure_workflow(&mut wf, settings.as_ref());
     crate::machine_config::ensure_bundled_provider(input, &wf, settings.as_ref())
         .map_err(|message| (2, message, "invalid_provider".into()))?;
-    let repo =
-        resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
     let builder_name = validate_provider(&wf.config, flag_str(input.flags, &["provider", "agent"]))
         .map_err(|(c, m)| (c, m, "invalid_provider".to_string()))?;
     let (breaker, effective_mode) = resolve_mode_and_breaker(
@@ -101,7 +105,11 @@ pub(crate) fn cmd_tick(
         "{}.tick.lock",
         short_hash(&repo.full_name.to_ascii_lowercase())
     ));
-    let lock_ttl = (wf.config.timeout_minutes.max(30)) * 60_000;
+    let lock_ttl = if dry_run || wf.source == "bundled" {
+        i64::MAX
+    } else {
+        wf.config.timeout_minutes.max(30) * 60_000
+    };
     let lock = acquire_local_tick_lock(&lock_path, lock_ttl, input.now_override_ms, None)
         .map_err(|e| (1, e, "lock_error".to_string()))?;
     if !lock.acquired {
@@ -128,6 +136,7 @@ pub(crate) fn cmd_tick(
         &breaker,
         &effective_mode,
         settings.as_ref(),
+        wf.source == "bundled",
         req_issue,
         dry_run,
         as_json,
@@ -1702,6 +1711,7 @@ fn cmd_tick_locked(
     breaker: &BreakerState,
     effective_mode: &str,
     settings: Option<&Value>,
+    bundled_workflow: bool,
     req_issue: Option<u64>,
     dry_run: bool,
     as_json: bool,
@@ -1763,6 +1773,32 @@ fn cmd_tick_locked(
         .and_then(|e| e.get("bundles").and_then(Value::as_array).cloned())
         .unwrap_or_default();
 
+    let pulls = if req_issue.is_none() || cfg.max_open_prs.is_some() {
+        crate::triage::list_pages(gh, state_root, repo, "pulls", "state=open&", usize::MAX)
+            .map_err(|err| (1, err, "pull_read_failed".into()))?
+    } else {
+        Vec::new()
+    };
+    let queue = if req_issue.is_none() {
+        crate::triage::queue_reviews(gh, state_root, repo, cfg, &pulls)
+            .map_err(|err| (1, err, "review_queue_failed".into()))?
+    } else {
+        crate::triage::read_review_queue(state_root, repo)
+    };
+    if cfg.max_open_prs.is_some_and(|cap| {
+        pulls
+            .iter()
+            .filter(|pull| crate::triage::is_autopilot_pr(pull, repo))
+            .count()
+            >= cap
+    }) {
+        return Ok(make_reply(
+            0,
+            "Open Autopilot pull request limit reached.",
+            json!({"ok":true, "subcommand":"tick", "status":"throttled", "reason":"max-open-prs","queue":queue}),
+            as_json,
+        ));
+    }
     let (open_issues, candidates) = if let Some(num) = req_issue {
         let iss = gh
             .rest(
@@ -1778,31 +1814,8 @@ fn cmd_tick_locked(
         };
         (cands.clone(), cands)
     } else {
-        let raw = gh
-            .rest(
-                "GET",
-                &format!(
-                    "repos/{}/{}/issues?state=open&per_page=100",
-                    repo.owner, repo.repo
-                ),
-                None,
-            )
-            .map_err(|e| (1, e.message, e.code))?;
-        let opens: Vec<Value> = raw
-            .as_array()
-            .map(|a| a.iter().filter(|v| is_open_issue(v)).cloned().collect())
-            .unwrap_or_default();
-        let open_pulls = gh
-            .rest(
-                "GET",
-                &format!(
-                    "repos/{}/{}/pulls?state=open&per_page=100",
-                    repo.owner, repo.repo
-                ),
-                None,
-            )
-            .ok()
-            .and_then(|v| v.as_array().cloned());
+        let opens = crate::triage::open_issues(gh, state_root, repo, usize::MAX)
+            .map_err(|err| (1, err, "issue_read_failed".into()))?;
         let gql_pulls = gh
             .graphql(
                 OPEN_PR_CLOSES_QUERY,
@@ -1811,7 +1824,7 @@ fn cmd_tick_locked(
             .ok();
         let cands = select_tick_candidates(
             &opens,
-            open_pulls.as_deref(),
+            Some(&pulls),
             gql_pulls.as_ref(),
             &repo.full_name,
             cfg,
@@ -1820,6 +1833,53 @@ fn cmd_tick_locked(
         (opens, cands)
     };
 
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|issue| {
+            cfg.buffer_minutes == 0
+                || issue["created_at"]
+                    .as_str()
+                    .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                    .is_none_or(|created| {
+                        current_epoch_ms(input.now_override_ms)
+                            .saturating_sub(created.timestamp_millis())
+                            >= cfg.buffer_minutes * 60_000
+                    })
+        })
+        .collect();
+    if dry_run || bundled_workflow {
+        if !candidates.is_empty() {
+            let capacity = eval_tick_headroom(
+                &ctx,
+                read_active_workers(state_root, &repo.full_name).len(),
+                &[],
+                0,
+            );
+            if !capacity.can_spawn {
+                return Ok(make_reply(
+                    0,
+                    &capacity.summary,
+                    json!({"ok":true,"subcommand":"tick","status":"throttled","capacity":capacity,"queue":queue}),
+                    as_json,
+                ));
+            }
+        }
+        let preview = crate::triage::Preview {
+            input,
+            gh,
+            state: state_root,
+            repo,
+            cfg,
+            provider: builder_name,
+            as_json,
+            worktree_root: &ctx.wt_root,
+            limits: &ctx.limits,
+        };
+        return preview
+            .run(&candidates, req_issue.is_some(), &queue)
+            .map_err(|err| (1, err, "triage_failed".into()));
+    }
+
     let open_nums: Vec<u64> = open_issues
         .iter()
         .filter_map(|v| v.get("number").and_then(Value::as_u64))
@@ -1827,11 +1887,6 @@ fn cmd_tick_locked(
     let (repo_files, repo_files_truncated) = list_repo_files(input.cwd, input.env);
     let recent_commits = list_recent_commits(input.cwd, &cfg.base, input.env);
 
-    let max_triage: usize = if req_issue.is_some() {
-        1
-    } else {
-        cfg.max_triage_per_tick.max(1) as usize
-    };
     let mut triaged: Vec<Value> = Vec::new();
 
     if req_issue.is_none() && !dry_run && ctx.limits.max_parallel > 1 {
@@ -1841,9 +1896,6 @@ fn cmd_tick_locked(
                 check_candidate_eligibility(&ctx, cand, &bundles, &open_nums, req_issue)?
             {
                 eligible.push(*entry);
-                if eligible.len() >= max_triage {
-                    break;
-                }
             }
         }
         if eligible.len() >= 2 {
@@ -1895,18 +1947,13 @@ fn cmd_tick_locked(
             }
         }
     } else {
-        let mut triaged_count: usize = 0;
         for cand in &candidates {
-            if triaged_count >= max_triage {
-                break;
-            }
             let entry =
                 match check_candidate_eligibility(&ctx, cand, &bundles, &open_nums, req_issue)? {
                     EligibilityCheck::Eligible(e) => *e,
                     EligibilityCheck::NotEligible => continue,
                     EligibilityCheck::ExplicitSkip(rep) => return Ok(rep),
                 };
-            triaged_count += 1;
             let out = process_candidate(
                 &ctx,
                 entry,

@@ -3127,7 +3127,7 @@ test('PR C: status capacity headroom, start resource persistence, parallel multi
   assert.equal(bunRes.json.quotaBackoffs, 1, 'preflight classifier outage must propagate into quotaBackoffs');
 });
 
-test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded multi-skip loop, open-PR/label pre-filters, planner ordering, and workpad summaries', async t => {
+test('batch triage (#3781): quiet out-of-scope skip with re-trigger, multi-skip loop, open-PR/label pre-filters, planner ordering, and workpad summaries', async t => {
   const dir = makeTempDir(t, 'pdd-ap-triage-batch-');
   const bundledWf = readFileSync(join(REPO_ROOT, 'src/autopilot/playbooks/WORKFLOW.md'), 'utf8');
   const customWf = patch => {
@@ -3196,7 +3196,7 @@ test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded mul
   assert.equal(t5.json.status, 'idle');
   assert.equal(classifyCalls, 3, 'already-labeled unchanged out-of-scope issue must not loop infinitely');
 
-  // 2. Bounded multi-skip loop: skips out-of-scope, needs-person, cross-repo, releases claims, posts summary on workpad, and builds #4 in same tick
+  // 2. Multi-skip loop: skips out-of-scope, needs-person, cross-repo, releases claims, posts summary on workpad, and builds #4 in same tick
   const state2 = makeTempDir(t, 'pdd-ap-batch-state-');
   const ghBatch = makeMockGh({
     issues: [
@@ -3214,7 +3214,7 @@ test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded mul
     cwd: dir,
     deps: {
       stateRoot: state2,
-      gitExec: makeGitExec({ workflowRaw: customWf({ max_triage_per_tick: 5 }) }),
+      gitExec: makeGitExec({ workflowRaw: bundledWf }),
       ghApi: ghBatch.ghApi,
       ghGraphql: ghBatch.ghGraphql,
       createWorktree: async () => ({ worktreePath: dir, branchName: 'pdd/issue-4', baseSha: BASE_SHA }),
@@ -3252,33 +3252,7 @@ test('batch triage (#3781): quiet out-of-scope skip with re-trigger, bounded mul
   assert.ok(ghBatch.mutations.some(m => m.method === 'DELETE' && m.path.includes('/issues/2/labels/pdd%3Aworking')), 'claim on #2 must be released before continuing');
   assert.ok(ghBatch.mutations.some(m => m.method === 'DELETE' && m.path.includes('/issues/3/labels/pdd%3Aworking')), 'claim on #3 must be released before continuing');
 
-  // 3. Batch cap enforcement (max_triage_per_tick = 2 stops after 2 non-ready issues)
-  const stateCap = makeTempDir(t, 'pdd-ap-cap-state-');
-  const ghCap = makeMockGh({
-    issues: [10, 11, 12, 13].map(n => ({ number: n, node_id: `I_${n}`, title: `Ops ${n}`, body: 'ops', labels: [], updated_at: '2026-12-01T00:00:00Z' })),
-    commentsByIssue: { 10: [], 11: [], 12: [], 13: [] },
-  });
-  const capSeen = [];
-  const capRes = await runAutopilotCommand({
-    subcommand: 'tick',
-    flags: { provider: 'agy', mode: 'observe', json: true },
-    cwd: dir,
-    deps: {
-      stateRoot: stateCap,
-      gitExec: makeGitExec({ workflowRaw: customWf({ max_triage_per_tick: 2 }) }),
-      ghApi: ghCap.ghApi,
-      ghGraphql: ghCap.ghGraphql,
-      runStage: async ({ payload }) => {
-        capSeen.push(payload.issue.number);
-        return { ok: true, json: { class: 'out-of-scope', mode: 'small-change', summary: 'External ops', touched_files: [], blocked_by: [], bundle_with: null, duplicate_of: null, question: null } };
-      },
-    },
-  });
-  assert.equal(capRes.exitCode, 0, capRes.stderr);
-  assert.equal(capRes.json.status, 'triaged-batch');
-  assert.deepEqual(capSeen, [10, 11], 'max_triage_per_tick=2 must strictly cap triage calls per tick');
-
-  // 4. Open-PR skip (REST closing keyword, same-repo URL, issue-N branch, Autopilot title, GraphQL closingIssuesReferences; negative control: Refs #N & foreign URL NOT skipped), exclude_labels, require_label, and planner ordering
+  // 3. Open-PR skip (REST closing keyword, same-repo URL, issue-N branch, Autopilot title, GraphQL closingIssuesReferences; negative control: Refs #N & foreign URL NOT skipped), exclude_labels, require_label, and planner ordering
   const statePre = makeTempDir(t, 'pdd-ap-prefilt-state-');
   appendLedgerEntry({
     stateRoot: statePre,

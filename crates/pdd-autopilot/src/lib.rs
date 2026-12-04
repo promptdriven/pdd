@@ -16,6 +16,7 @@ pub mod run_bundle;
 pub mod runner;
 mod stage_probe;
 pub mod tick;
+mod triage;
 pub mod verify_gate;
 pub mod workflow;
 

@@ -39,7 +39,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn init_test_repo(max_triage: u32, max_concurrent: u32) -> (TempDir, PathBuf) {
+fn init_test_repo(max_concurrent: u32) -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let origin = tmp.path().join("origin.git");
     let repo = tmp.path().join("repo");
@@ -57,10 +57,6 @@ fn init_test_repo(max_triage: u32, max_concurrent: u32) -> (TempDir, PathBuf) {
         .replace("verify_command: \"\"", "verify_command: \"true\"")
         .replace("trusted_users: []", "trusted_users:\n  - alice")
         .replace("default: agy", "default: codex")
-        .replace(
-            "max_triage_per_tick: 10",
-            &format!("max_triage_per_tick: {max_triage}"),
-        )
         .replace(
             "max_concurrent: 2",
             &format!("max_concurrent: {max_concurrent}"),
@@ -401,7 +397,7 @@ fn headroom_pressure_quota_backoff_and_file_conflict_unit_invariants() {
 
 #[test]
 fn tick_low_ram_throttles_and_low_disk_prunes_stale_worktree_while_status_is_readonly() {
-    let (tmp, repo) = init_test_repo(5, 2);
+    let (tmp, repo) = init_test_repo(2);
     let state_root = tmp.path().join("state");
     fs::create_dir_all(&state_root).unwrap();
     let wt_root = default_worktree_root_for(&state_root, &repo);
@@ -593,7 +589,7 @@ fn tick_low_ram_throttles_and_low_disk_prunes_stale_worktree_while_status_is_rea
 
 #[test]
 fn tick_batch_triages_past_out_of_scope_and_tracks_active_worker_lifecycle() {
-    let (tmp, repo) = init_test_repo(5, 1);
+    let (tmp, repo) = init_test_repo(1);
     let state_root = tmp.path().join("state");
     fs::create_dir_all(&state_root).unwrap();
     let mut env = BTreeMap::new();
@@ -704,8 +700,8 @@ fn tick_batch_triages_past_out_of_scope_and_tracks_active_worker_lifecycle() {
         "active worker #23 must be unregistered after worktree cleanup"
     );
 
-    // Bounded max_triage_per_tick=2 with 3 out-of-scope issues returns triaged-batch of size 2
-    let (tmp2, repo2) = init_test_repo(2, 1);
+    // The tick reports every out-of-scope issue.
+    let (tmp2, repo2) = init_test_repo(1);
     let sr2 = tmp2.path().join("state");
     fs::create_dir_all(&sr2).unwrap();
     let gh2 = ParallelGh::new(vec![
@@ -735,16 +731,12 @@ fn tick_batch_triages_past_out_of_scope_and_tracks_active_worker_lifecycle() {
     assert_eq!(r2.exit_code, 0);
     let j2 = r2.json.as_ref().unwrap();
     assert_eq!(j2["status"].as_str(), Some("triaged-batch"), "j2={j2}");
-    assert_eq!(
-        j2["triaged"].as_array().unwrap().len(),
-        2,
-        "must bound to max_triage_per_tick=2: {j2}"
-    );
+    assert_eq!(j2["triaged"].as_array().unwrap().len(), 3, "{j2}");
 }
 
 #[test]
 fn tick_parallel_pool_runs_disjoint_issues_concurrently_and_defers_stem_and_unknown_conflicts() {
-    let (tmp, repo) = init_test_repo(10, 3);
+    let (tmp, repo) = init_test_repo(3);
     let state_root = tmp.path().join("state");
     fs::create_dir_all(&state_root).unwrap();
     let mut env = BTreeMap::new();
@@ -883,7 +875,7 @@ fn tick_parallel_pool_runs_disjoint_issues_concurrently_and_defers_stem_and_unkn
 
 #[test]
 fn tick_shepherd_throttles_on_low_ram_and_disk_before_claiming_pr() {
-    let (_tmp, repo) = init_test_repo(5, 1);
+    let (_tmp, repo) = init_test_repo(1);
     let state_root = _tmp.path().join("state");
     let mut env = BTreeMap::new();
     env.insert(

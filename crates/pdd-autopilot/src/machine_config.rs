@@ -386,6 +386,7 @@ pub(crate) fn ensure_bundled_provider(
 pub(crate) fn configure_workflow(workflow: &mut LoadedWorkflow, settings: Option<&Value>) {
     let Some(settings) = settings else { return };
     let config = &mut workflow.config;
+    config.os_low_priority = settings["os_low_priority"] == true;
     config.machine_roles = Some(settings["roles"].clone());
     for (role, target) in [
         ("builder", &mut config.providers.default),

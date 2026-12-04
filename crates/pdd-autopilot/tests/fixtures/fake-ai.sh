@@ -6,7 +6,7 @@ if [ "${1:-}" = login ] || [ "${1:-}" = auth ]; then
 fi
 
 fixture_dir=${0%/*}
-cat >/dev/null
+prompt=$(cat)
 if [ -n "${GH_TOKEN:-}${OPENAI_API_KEY:-}${CUSTOM_SECRET:-}${PDD_CODEX_GATEWAY_GRANT:-}" ]; then
     printf '%s\n' 'A credential reached the provider' >&2
     exit 6
@@ -14,6 +14,14 @@ fi
 
 mode=$(cat "$fixture_dir/mode" 2>/dev/null || true)
 case "$mode" in
+    triage)
+        for argument do
+            prompt="$prompt
+$argument"
+        done
+        printf '%s\n' "$prompt" | python3 "$fixture_dir/fake-triage.py"
+        exit
+        ;;
     hang)
         sleep 90 &
         printf '%s\n' "$!" >"$fixture_dir/child.pid"

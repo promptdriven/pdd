@@ -52,6 +52,82 @@ fn cmd_cluster(
         None => 50,
     };
     let apply = flag_bool(input.flags, &["apply"]);
+    if !apply || crate::cli_helpers::no_pr(input) {
+        let settings = crate::machine_config::machine_settings(input)
+            .map_err(|err| (2, err, "invalid_machine_config".into()))?;
+        let mut wf =
+            load_workflow(input.cwd, input.base_ref).map_err(|err| (2, err.message, err.code))?;
+        crate::machine_config::configure_workflow(&mut wf, settings.as_ref());
+        crate::machine_config::ensure_bundled_provider(input, &wf, settings.as_ref())
+            .map_err(|err| (2, err, "invalid_provider".into()))?;
+        let provider = validate_provider(&wf.config, flag_str(input.flags, &["provider", "agent"]))
+            .map_err(|(code, message)| (code, message, "invalid_provider".into()))?;
+        let repo =
+            resolve_pinned_repo(input.cwd).map_err(|err| (1, err, "invalid_pinned_repo".into()))?;
+        let native = NativeGhClient::new(input.env);
+        let gh = input.gh.unwrap_or(&native);
+        let mut limits = resolve_limits_for_repo(
+            input.cwd,
+            Some(&wf.config.base),
+            &wf.config,
+            input.flags,
+            None,
+            false,
+            input.env,
+        )?;
+        crate::machine_config::cap_limits(&mut limits, settings.as_ref());
+        let root = settings
+            .as_ref()
+            .and_then(|cfg| cfg["worktree_root"].as_str())
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
+            .unwrap_or(state_root);
+        let wt_root = crate::parallel::default_worktree_root_for(root, input.cwd);
+        let preview = crate::triage::Preview {
+            input,
+            gh,
+            state: state_root,
+            repo: &repo,
+            cfg: &wf.config,
+            provider: &provider,
+            as_json,
+            worktree_root: &wt_root,
+            limits: &limits,
+        };
+        let lock = crate::claims::acquire_local_tick_lock(
+            &state_root.join("locks").join(format!(
+                "{}.tick.lock",
+                pdd_infra::fs_safe::short_hash(&repo.full_name.to_ascii_lowercase())
+            )),
+            i64::MAX,
+            input.now_override_ms,
+            None,
+        )
+        .map_err(|err| (1, err, "lock_error".into()))?;
+        if !lock.acquired {
+            return Ok(make_reply(
+                0,
+                "Autopilot is already checking this repository.",
+                json!({"ok":true,"subcommand":"cluster","status":"skipped","reason":"local-lock-busy"}),
+                as_json,
+            ));
+        }
+        let active_paths: Vec<_> =
+            crate::parallel::read_active_workers(state_root, &repo.full_name)
+                .into_iter()
+                .map(|worker| std::path::PathBuf::from(worker.worktree_path))
+                .collect();
+        crate::parallel::prune_stale_worktrees(input.cwd, &wt_root, &active_paths, input.env);
+        let preview_limit = if flag_str(input.flags, &["limit"]).is_some() {
+            limit
+        } else {
+            usize::MAX
+        };
+        let result = crate::triage::open_issues(gh, state_root, &repo, preview_limit)
+            .and_then(|issues| preview.run(&issues, false, &[]));
+        crate::claims::release_local_tick_lock(&lock);
+        return result.map_err(|err| (1, err, "cluster_failed".into()));
+    }
     let wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
     let repo =
         resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
@@ -577,6 +653,10 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                         .and_then(|r| r.get("running"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let queue = repo
+                        .as_ref()
+                        .map(|repo| crate::triage::read_review_queue(&state_root, repo))
+                        .unwrap_or_default();
                     let capacity = compute_status_capacity(
                         input.cwd,
                         &state_root,
@@ -588,11 +668,12 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                     Ok(make_reply(
                         0,
                         &format!(
-                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, capacity={}, ledger={}.",
+                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, capacity={}, ledger={}, queued reviews={}.",
                             if running { "running" } else { "stopped" },
                             if breaker.active { "active" } else { "inactive" },
                             capacity.summary,
-                            recent_ledger.len()
+                            recent_ledger.len(),
+                            queue.len()
                         ),
                         json!({
                             "ok": true,
@@ -607,6 +688,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                             "runner": runner,
                             "capacity": capacity,
                             "recentLedger": recent_ledger,
+                            "queue": queue,
                         }),
                         as_json,
                     ))
@@ -725,9 +807,14 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                         }
                     };
                     crate::machine_config::cap_limits(&mut limits, settings.as_ref());
+                    let interval = settings
+                        .as_ref()
+                        .and_then(|cfg| cfg["check_interval_minutes"].as_i64())
+                        .unwrap_or(if limits.profile == "vm" { 5 } else { 15 });
                     let runner_data = json!({
                         "v": 1,
                         "running": true,
+                        "checkIntervalMinutes": interval,
                         "repo": repo.full_name,
                         "mode": effective_mode,
                         "provider": provider_name,
@@ -788,7 +875,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                 Ok(make_reply(
                                     0,
                                     &format!(
-                                        "Autopilot started for {} (mode={effective_mode}, provider={provider_name}, profile={}, maxParallel={}).",
+                                        "Autopilot registered for {} (mode={effective_mode}, provider={provider_name}, profile={}, maxParallel={}, configured interval {interval}m).",
                                         repo.full_name,
                                         limits.profile,
                                         limits.max_parallel
@@ -800,6 +887,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                         "mode": effective_mode,
                                         "provider": provider_name,
                                         "resources": limits,
+                                        "checkIntervalMinutes": interval,
                                         "stateFile": sf.to_string_lossy(),
                                     }),
                                     as_json,

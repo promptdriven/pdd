@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 pub const PLAYBOOK_NAMES: &[&str] = &[
     "WORKFLOW.md",
     "BACKLOG-PLANNER.md",
+    "TOPIC-SHARDER.md",
     "ISSUE-CLASSIFIER.md",
     "ISSUE-BEEFER.md",
     "SOLVE.md",
@@ -57,7 +58,6 @@ const TOP_KEYS: &[&str] = &[
     "appears_twice_action",
     "prompt_space_handoff",
     "pr_style",
-    "max_batch_size",
     "closed_history_days",
     "deeper_context",
     "allow_same_family_in_observe",
@@ -66,7 +66,6 @@ const TOP_KEYS: &[&str] = &[
     "require_label",
     "exclude_labels",
     "max_concurrent",
-    "max_triage_per_tick",
     "max_turns",
     "timeout_minutes",
     "max_cost_usd",
@@ -79,6 +78,9 @@ const TOP_KEYS: &[&str] = &[
     "metrics",
     "resources",
     "providers",
+    // Accepted for compatibility with existing WORKFLOW.md files.
+    "max_batch_size",
+    "max_triage_per_tick",
 ];
 const RESOURCES_KEYS: &[&str] = &[
     "profile",
@@ -111,6 +113,13 @@ const PROVIDER_KEYS: &[&str] = &[
 pub fn read_bundled_playbook(name: &str) -> Option<&'static str> {
     match name {
         "WORKFLOW.md" => Some(include_str!("../../assets/playbooks/WORKFLOW.md")),
+        "TRIAGE-BACKLOG-PLANNER.md" => Some(include_str!(
+            "../../assets/playbooks/TRIAGE-BACKLOG-PLANNER.md"
+        )),
+        "TRIAGE-ISSUE-CLASSIFIER.md" => Some(include_str!(
+            "../../assets/playbooks/TRIAGE-ISSUE-CLASSIFIER.md"
+        )),
+        "TOPIC-SHARDER.md" => Some(include_str!("../../assets/playbooks/TOPIC-SHARDER.md")),
         "BACKLOG-PLANNER.md" => Some(include_str!("../../assets/playbooks/BACKLOG-PLANNER.md")),
         "ISSUE-CLASSIFIER.md" => Some(include_str!("../../assets/playbooks/ISSUE-CLASSIFIER.md")),
         "ISSUE-BEEFER.md" => Some(include_str!("../../assets/playbooks/ISSUE-BEEFER.md")),
@@ -213,7 +222,10 @@ pub struct WorkflowConfig {
     pub require_label: bool,
     pub exclude_labels: Vec<String>,
     pub max_concurrent: i64,
-    pub max_triage_per_tick: i64,
+    #[serde(default)]
+    pub buffer_minutes: i64,
+    #[serde(default)]
+    pub max_open_prs: Option<usize>,
     pub max_turns: i64,
     pub timeout_minutes: i64,
     pub max_cost_usd: f64,
@@ -228,6 +240,8 @@ pub struct WorkflowConfig {
     pub providers: ProvidersConfig,
     #[serde(skip)]
     pub(crate) machine_roles: Option<Value>,
+    #[serde(skip)]
+    pub(crate) os_low_priority: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -714,7 +728,6 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         ("buffer_minutes", 0, 10080),
         ("closed_history_days", 1, 365),
         ("max_open_prs", 1, 500),
-        ("max_batch_size", 1, 50),
     ] {
         if let Some(value) = raw.get(field).filter(|v| !v.is_null()) {
             req_int(Some(value), min, max, field)?;
@@ -847,10 +860,6 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             }
         }
     }
-    let max_triage_per_tick = match raw.get("max_triage_per_tick") {
-        None => 10,
-        Some(v) => req_int(Some(v), 1, 50, "max_triage_per_tick")?,
-    };
     let base = raw.get("base").and_then(Value::as_str).unwrap_or("");
     if !is_valid_branch_ref(base) || base.starts_with("origin/") {
         return Err(WorkflowError::new(
@@ -1287,7 +1296,14 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         require_label,
         exclude_labels,
         max_concurrent: req_int(raw.get("max_concurrent"), 1, 16, "max_concurrent")?,
-        max_triage_per_tick,
+        buffer_minutes: raw
+            .get("buffer_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        max_open_prs: raw
+            .get("max_open_prs")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
         max_turns: req_int(raw.get("max_turns"), 1, 100, "max_turns")?,
         timeout_minutes: req_int(raw.get("timeout_minutes"), 1, 240, "timeout_minutes")?,
         max_cost_usd: max_cost,
@@ -1300,6 +1316,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         metrics,
         resources,
         machine_roles: None,
+        os_low_priority: false,
         providers: ProvidersConfig {
             default: default_prov.to_string(),
             reviewer: reviewer_prov,

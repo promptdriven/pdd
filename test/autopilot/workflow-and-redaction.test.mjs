@@ -1674,29 +1674,21 @@ test('validateWorkflowConfig supports optional resources mapping and rejects inv
   }
 });
 
-test('validateWorkflowConfig validates max_triage_per_tick, exclude_labels, and require_label with fail-closed bounds', () => {
+test('validateWorkflowConfig validates exclude_labels and require_label with fail-closed bounds', () => {
   const defaults = validateWorkflowConfig(validRawConfig());
-  assert.equal(defaults.max_triage_per_tick, 10);
   assert.equal(defaults.require_label, false);
   assert.deepEqual(defaults.exclude_labels, []);
   assert.equal(Object.isFrozen(defaults.exclude_labels), true);
 
   const custom = validateWorkflowConfig(validRawConfig({
-    max_triage_per_tick: 1,
     require_label: true,
     exclude_labels: ['hold', 'ops', 'hold'],
   }));
-  assert.equal(custom.max_triage_per_tick, 1);
   assert.equal(custom.require_label, true);
   assert.deepEqual(custom.exclude_labels, ['hold', 'ops']);
 
-  assert.equal(validateWorkflowConfig(validRawConfig({ max_triage_per_tick: 50 })).max_triage_per_tick, 50);
 
   const badCases = [
-    ['max_triage_per_tick 0', { max_triage_per_tick: 0 }, 'max_triage_per_tick'],
-    ['max_triage_per_tick 51', { max_triage_per_tick: 51 }, 'max_triage_per_tick'],
-    ['max_triage_per_tick float', { max_triage_per_tick: 2.5 }, 'max_triage_per_tick'],
-    ['max_triage_per_tick string', { max_triage_per_tick: '10' }, 'max_triage_per_tick'],
     ['require_label string', { require_label: 'true' }, 'require_label'],
     ['require_label number', { require_label: 1 }, 'require_label'],
     ['exclude_labels string', { exclude_labels: 'hold' }, 'exclude_labels'],
