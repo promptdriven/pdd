@@ -3,6 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pdd_accounts::cli::agy_auth::decode_agy_bundle;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,9 +24,16 @@ const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 #[derive(Default)]
 struct Captured {
     leases: Vec<Value>,
-    requests: Vec<(String, BTreeMap<String, String>, String)>,
+    requests: Vec<CapturedRequest>,
     releases: usize,
     enrollments: Vec<Value>,
+}
+
+struct CapturedRequest {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+    authorization_count: usize,
 }
 
 struct FakeCloud {
@@ -85,6 +93,7 @@ fn handle_http(
         return;
     };
     let mut headers = BTreeMap::new();
+    let mut authorization_count = 0;
     loop {
         line.clear();
         let count = reader.read_line(&mut line).unwrap_or(0);
@@ -92,6 +101,9 @@ fn handle_http(
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization_count += 1;
+            }
             headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
         }
     }
@@ -104,11 +116,12 @@ fn handle_http(
     ];
     reader.read_exact(&mut body).unwrap();
     if path.contains("/v1/agy-gateway/") {
-        captured
-            .lock()
-            .unwrap()
-            .requests
-            .push((path, headers, String::from_utf8(body).unwrap()));
+        captured.lock().unwrap().requests.push(CapturedRequest {
+            path,
+            headers,
+            body: String::from_utf8(body).unwrap(),
+            authorization_count,
+        });
         if let Some(ack) = ack {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nfirst\n\n\r\n").unwrap();
             socket.flush().unwrap();
@@ -240,13 +253,14 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     assert_eq!(calls.leases[0]["preferred_label"], "pool");
     assert_eq!(calls.leases[0]["auto_rotate"], false);
     assert_eq!(calls.releases, 1);
-    let [(path, headers, body)] = calls.requests.as_slice() else {
+    let [request] = calls.requests.as_slice() else {
         panic!("expected only the Google chat call")
     };
-    assert_eq!(path, &format!("/v1/agy-gateway/{LEASE}/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"));
-    assert_eq!(headers["authorization"], format!("Bearer {GRANT}"));
-    assert!(!headers.contains_key("proxy-authorization"));
-    assert_eq!(body, "synthetic prompt");
+    assert_eq!(request.path, format!("/v1/agy-gateway/{LEASE}/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"));
+    assert_eq!(request.authorization_count, 1);
+    assert_eq!(request.headers["authorization"], format!("Bearer {GRANT}"));
+    assert!(!request.headers.contains_key("proxy-authorization"));
+    assert_eq!(request.body, "synthetic prompt");
 }
 
 #[test]
@@ -260,7 +274,8 @@ fn proxy_child() {
     assert_eq!(mode(home.parent().unwrap()), 0o700);
     assert_eq!(mode(&home), 0o700);
     assert_eq!(mode(&home.join(TOKEN_PATH)), 0o600);
-    assert_eq!(mode(&ca.with_file_name("ca-key.pem")), 0o600);
+    assert_eq!(mode(&ca), 0o600);
+    assert!(!ca.with_file_name("ca-key.pem").exists());
     let token: Value = serde_json::from_slice(&fs::read(home.join(TOKEN_PATH)).unwrap()).unwrap();
     assert_eq!(token["token"]["access_token"], "pdd-agy-placeholder");
     assert_eq!(token["token"]["refresh_token"], "");
@@ -320,6 +335,56 @@ fn proxy_child() {
     )
     .0
     .contains("403"));
+    assert!(raw("daily-cloudcode-pa.googleapis.com:8443", true)
+        .0
+        .contains("403"));
+
+    let ca_pem = fs::read(&ca).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(&ca_pem).unwrap())
+        .unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    for (connect_host, host_header, path, expected) in [
+        (
+            "daily-cloudcode-pa.googleapis.com",
+            "www.googleapis.com",
+            "/v1internal:loadCodeAssist",
+            "400",
+        ),
+        (
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "/%2e%2e/%2e%2e/accounts",
+            "400",
+        ),
+        (
+            "oauth2.googleapis.com",
+            "oauth2.googleapis.com",
+            "/revoke",
+            "403",
+        ),
+    ] {
+        let (status, tunnel) = raw(&format!("{connect_host}:443"), true);
+        assert!(status.contains("200"));
+        let connection =
+            rustls::ClientConnection::new(tls.clone(), ServerName::try_from(connect_host).unwrap())
+                .unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, tunnel.into_inner());
+        write!(stream, "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        assert!(response.contains(expected), "{path}: {response}");
+    }
+
     let echo = TcpListener::bind("127.0.0.1:0").unwrap();
     let destination = echo.local_addr().unwrap().to_string();
     let echo_thread = thread::spawn(move || {
@@ -459,6 +524,13 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
         "AGY_TEST_LOGIN_HOME".into(),
         seen_home.to_string_lossy().into_owned(),
     );
+    let enrollment = Path::new(&env["PDD_STATE_DIR"]).join("agy-enrollment");
+    let abandoned = enrollment.join("login-2147483647-0011223344556677");
+    let live = enrollment.join(format!("login-{}-0011223344556677", std::process::id()));
+    fs::create_dir_all(abandoned.join(TOKEN_PATH).parent().unwrap()).unwrap();
+    fs::write(abandoned.join(TOKEN_PATH), &plaintext).unwrap();
+    fs::create_dir(&live).unwrap();
+    fs::set_permissions(&enrollment, fs::Permissions::from_mode(0o700)).unwrap();
     let options = BTreeMap::from([(
         "--provider".to_string(),
         AccountsOptionValue::Text("agy".into()),
@@ -474,14 +546,14 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
             stdout_is_tty: true,
             stdin_text: None,
         });
-        assert_eq!(outcome.exit_code(), 0, "{}", outcome.message());
-        assert!(
-            outcome.message().contains("fake@example.invalid"),
-            "{subcommand}: {}",
-            outcome.message()
-        );
+        assert_eq!(outcome.exit_code(), 0);
+        assert!(outcome.message().contains("fake@example.invalid"));
         assert!(!outcome.message().contains("fake-actual-refresh"));
+        assert_eq!(abandoned.exists(), subcommand == "accounts.import");
     }
+    assert!(!abandoned.exists());
+    assert!(live.is_dir());
+    assert_eq!(pdd_infra::redact::redact_secrets("Bearer", &[]), "Bearer");
     assert!(!Path::new(fs::read_to_string(seen_home).unwrap().trim()).exists());
     assert_eq!(fs::read_to_string(source).unwrap(), plaintext);
     let calls = cloud.captured.lock().unwrap();
@@ -491,4 +563,34 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
         assert_eq!(request["provider"], "agy");
         assert_eq!(request["bundle"], token);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_cleans_up_if_the_cleanup_process_dies_first() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let fixture = fake_script(tmp.path(), "touch \"$1\"\nexec sleep 30");
+    let ready = tmp.path().join("ready");
+    let mut wrapper = run_wrapper(&env, &fixture).arg(&ready).spawn().unwrap();
+    wait_for(|| ready.exists());
+    let pid = wrapper.id();
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+    let cleanup = children
+        .split_whitespace()
+        .find(|child| {
+            fs::read(format!("/proc/{child}/cmdline")).is_ok_and(|cmd| {
+                cmd.split(|b| *b == 0)
+                    .any(|arg| arg == b"--pdd-internal-agy-cleanup")
+            })
+        })
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(cleanup, libc::SIGKILL) }, 0);
+    signal(&mut wrapper, libc::SIGTERM);
+    assert_eq!(wrapper.wait().unwrap().code(), Some(143));
+    assert!(session_paths(&env).is_empty());
+    assert_eq!(cloud.captured.lock().unwrap().releases, 1);
 }

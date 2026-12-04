@@ -373,10 +373,22 @@ fn heartbeat(
     )
 }
 
-struct CleanupProcess(Child);
+struct CleanupProcess<'a> {
+    child: Child,
+    root: &'a Path,
+    session: &'a Path,
+    cwd: &'a Path,
+    env: &'a BTreeMap<String, String>,
+}
 
-impl CleanupProcess {
-    fn start(id: Uuid, cwd: &Path, env: &BTreeMap<String, String>) -> io::Result<Self> {
+impl<'a> CleanupProcess<'a> {
+    fn start(
+        id: Uuid,
+        root: &'a Path,
+        session: &'a Path,
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+    ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args([CLEANUP_FLAG, &id.to_string()])
@@ -392,14 +404,23 @@ impl CleanupProcess {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        command.spawn().map(Self)
+        Ok(Self {
+            child: command.spawn()?,
+            root,
+            session,
+            cwd,
+            env,
+        })
     }
 }
 
-impl Drop for CleanupProcess {
+impl Drop for CleanupProcess<'_> {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
+        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        drop(self.child.stdin.take());
+        if already_exited || !self.child.wait().is_ok_and(|status| status.success()) {
+            let _ = clean(self.root, self.session, self.cwd, self.env);
+        }
     }
 }
 
@@ -464,7 +485,7 @@ fn run_session(
     let id = Uuid::new_v4();
     let session = root.join(format!("session-{id}"));
     create_private_dir_atomic(&session, false).map_err(io_error)?;
-    let _cleanup = CleanupProcess::start(id, cwd, env).map_err(|error| {
+    let _cleanup = CleanupProcess::start(id, &root, &session, cwd, env).map_err(|error| {
         let _ = fs::remove_dir_all(&session);
         io_error(error)
     })?;

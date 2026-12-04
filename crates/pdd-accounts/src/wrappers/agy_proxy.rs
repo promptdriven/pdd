@@ -56,13 +56,6 @@ fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
     let cert_path = dir.join("ca.pem");
     pdd_infra::fs_safe::write_atomic_private(&cert_path, ca.pem().as_bytes(), 0o700, 0o600)
         .map_err(io::Error::other)?;
-    pdd_infra::fs_safe::write_atomic_private(
-        &dir.join("ca-key.pem"),
-        ca_key.serialize_pem().as_bytes(),
-        0o700,
-        0o600,
-    )
-    .map_err(io::Error::other)?;
 
     let issuer = Issuer::from_params(&ca_params, ca_key);
     let leaf_key = KeyPair::generate().map_err(io::Error::other)?;
@@ -150,7 +143,14 @@ impl SessionProxy {
                             _ = &mut stop => break,
                             result = listener.accept() => result,
                         };
-                        let Ok((socket, _)) = result else { break };
+                        let socket = match result {
+                            Ok((socket, _)) => socket,
+                            Err(error) => {
+                                eprintln!("pdd-agy: proxy accept failed: {error}");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        };
                         let router = router.clone();
                         tokio::spawn(async move {
                             let _ = http1::Builder::new()

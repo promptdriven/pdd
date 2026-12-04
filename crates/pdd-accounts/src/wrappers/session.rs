@@ -525,7 +525,7 @@ pub fn spawn_wrapped_binary(
     spawn_binary(command, args, cwd, env, false)
 }
 
-pub(super) fn spawn_session_binary(
+pub(crate) fn spawn_session_binary(
     command: &str,
     args: &[String],
     cwd: &Path,

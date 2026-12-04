@@ -250,10 +250,10 @@ Run `pdd test --explain-bindings STORY` before a check. It shows which test data
 
 More detail: [Explain resource bindings](cli-internals.md#explain-resource-bindings).
 
+Run `pdd-agy [AGY_ARGS...]` to use your Cloud Antigravity account. Use `pdd-agy --account LABEL [AGY_ARGS...]` to pin a seat and `pdd-agy --pdd-help` for wrapper help. The command requires the native package.
+
 ## More detail
 
 [CLI details](cli-internals.md) has the exact rules for agents and power users: limits, file formats, caches, waits and recovery steps.
 
 To run pdd from a source checkout, see [Contributing](../CONTRIBUTING.md).
-
-Run `pdd-agy [AGY_ARGS...]` to use your Cloud Antigravity account. Use `pdd-agy --account LABEL [AGY_ARGS...]` to pin a seat and `pdd-agy --pdd-help` for wrapper help. The command requires the native package.

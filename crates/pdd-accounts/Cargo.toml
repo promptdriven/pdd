@@ -17,16 +17,16 @@ name = "pdd-agy"
 path = "src/bin/pdd-agy.rs"
 
 [dependencies]
-base64 = "0.22"
-bytes = "1"
-futures-util = { version = "0.3", default-features = false }
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
@@ -42,4 +42,5 @@ toml.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
 
+[dev-dependencies]
 tempfile.workspace = true

@@ -2,7 +2,9 @@
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
-use super::agy_auth::{import_agy_bundle, login_agy, validate_agy_bundle};
+use super::agy_auth::{
+    import_agy_bundle, login_agy, sweep_agy_login_directories, validate_agy_bundle,
+};
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
     extract_codex_email, next_disambiguated_label, sanitize_label,
@@ -1779,6 +1781,9 @@ fn enroll_single_iteration(
 pub fn enroll_or_import_account(
     input: &EnrollCommandInput<'_>,
 ) -> Result<(i32, String), CloudAccountsError> {
+    if input.mode == "add" {
+        sweep_agy_login_directories(input.env)?;
+    }
     let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
         Some(p) => p,
         None => {

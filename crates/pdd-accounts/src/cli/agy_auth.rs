@@ -1,11 +1,13 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
+use super::enroll::{create_temp_private_dir, remove_temp_private_dir};
+use crate::cloud::client::remember_agy_bundle_secrets;
 use crate::core::types::CloudAccountsError;
 use crate::wrappers::agy_profile::{isolated_agy_env, TOKEN_PATH};
-use crate::wrappers::session::{spawn_wrapped_binary, WrapperSignalGuard};
+use crate::wrappers::session::{assert_safe_runtime_dir, spawn_session_binary, WrapperSignalGuard};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use pdd_infra::fs_safe::{open_options_nofollow, resolve_absolute};
-use pdd_infra::redact::remember_secrets_from_json;
+use pdd_infra::fs_safe::{open_options_nofollow, resolve_absolute, resolve_pdd_state_base};
+use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -13,7 +15,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub fn validate_agy_bundle(bundle: &Value) -> Result<(), CloudAccountsError> {
-    remember_secrets_from_json(&bundle["token"]);
+    remember_agy_bundle_secrets(bundle);
     if bundle["auth_method"] != "consumer"
         || !bundle
             .pointer("/token/refresh_token")
@@ -134,25 +136,77 @@ pub(super) fn login_agy(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<Result<Value, i32>, CloudAccountsError> {
-    let home = tempfile::Builder::new()
-        .prefix("pdd-agy-login-")
-        .tempdir()
-        .map_err(|error| CloudAccountsError::new(error.to_string(), "io_error"))?;
-    let child_env = isolated_agy_env(env, home.path());
+    let root = resolve_pdd_state_base(env).join("agy-enrollment");
+    let root = assert_safe_runtime_dir(&root, true, None, "agy enrollment")?;
+    let prefix = format!("login-{}-", std::process::id());
+    let home = create_temp_private_dir(&prefix, Some(&root), env)?;
+    let result = sign_in(cwd, env, &home);
+    remove_temp_private_dir(Some(&home));
+    result
+}
+
+pub(super) fn sweep_agy_login_directories(
+    env: &BTreeMap<String, String>,
+) -> Result<(), CloudAccountsError> {
+    let root = resolve_pdd_state_base(env).join("agy-enrollment");
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ => (),
+    }
+    let root = assert_safe_runtime_dir(&root, true, None, "agy enrollment")?;
+    sweep_abandoned_logins(&root)
+        .map_err(|error| CloudAccountsError::new(error.to_string(), "io_error"))
+}
+
+fn sweep_abandoned_logins(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((pid, suffix)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("login-"))
+            .and_then(|name| name.split_once('-'))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if suffix.len() == 16
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            && !default_is_pid_alive(pid)
+            && entry.file_type()?.is_dir()
+        {
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sign_in(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    home: &Path,
+) -> Result<Result<Value, i32>, CloudAccountsError> {
+    let child_env = isolated_agy_env(env, home);
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("agy");
     let signals = WrapperSignalGuard::install();
-    let result = spawn_wrapped_binary(command, &["acp".into(), "--login".into()], cwd, &child_env);
+    let result = spawn_session_binary(command, &["acp".into(), "--login".into()], cwd, &child_env);
     if let Some(signal) = signals.received_signal_name() {
         return Ok(Err(pdd_infra::subprocess::signal_to_exit_code(signal)));
     }
     if result.exit_code() != 0 {
         return Ok(Err(result.exit_code()));
     }
-    let bytes = read_token(&home.path().join(TOKEN_PATH)).map_err(|_| {
+    let bytes = read_token(&home.join(TOKEN_PATH)).map_err(|_| {
         CloudAccountsError::new(
             "agy sign-in did not create a token file.",
             "missing_local_login",

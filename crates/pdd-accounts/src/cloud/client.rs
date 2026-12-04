@@ -176,6 +176,17 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
     ))
 }
 
+pub(crate) fn remember_agy_bundle_secrets(bundle: &Value) {
+    let mut view = bundle.clone();
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("id_token_email");
+        if let Some(token) = fields.get_mut("token").and_then(Value::as_object_mut) {
+            token.remove("token_type");
+        }
+    }
+    remember_secrets_from_json(&view);
+}
+
 fn remember_lease_secrets(payload: &Value) {
     remember_secrets_from_json(payload);
     if let Some(lease) = payload.get("lease").and_then(Value::as_object) {
@@ -354,11 +365,7 @@ pub fn cloud_accounts_request(
     if let Some(body) = opts.body {
         // The imported agy account email can also be the public account label.
         if normalized_path == "/v1/accounts" && body["provider"] == "agy" {
-            let mut redaction_view = body["bundle"].clone();
-            if let Some(bundle) = redaction_view.as_object_mut() {
-                bundle.remove("id_token_email");
-            }
-            remember_secrets_from_json(&redaction_view);
+            remember_agy_bundle_secrets(&body["bundle"]);
         } else {
             remember_secrets_from_json(body);
         }
