@@ -4309,29 +4309,6 @@ function isPlainProseHybridUiPrompt(source) {
   return PLAIN_PROSE_RENDER_RE.test(source) && PLAIN_PROSE_HANDLE_EVENT_RE.test(source);
 }
 
-const MARKDOWN_HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$/;
-const UI_SVG_IMAGE_LINK_RE = /!\[[^\]\n]*\]\(\s*<?([^\s<>()]+\.ui\.svg)(?:[?#][^\s<>()]*)?>?(?:\s+"[^"\n]*")?\s*\)/gi;
-
-// #3868: an image link to a local `.ui.svg` under an h2/h3 `Appearance` heading marks a plain-prose UI screen.
-// `markdown` is the lazily imported prompt-metadata module (the seam keeps zero extra static imports).
-function linksAppearanceUiSvg(source, markdown) {
-  if (typeof source !== 'string' || !/\.ui\.svg/i.test(source) || interfaceBlocks(source).length > 0) return false;
-  if (source.includes('<summary>Runtime interface</summary>') || source.includes('<pdd-interface>')) return false;
-  const { proseLines } = markdown.scanMarkdownLinesAndFences(markdown.stripPromptMetadataPreservingLines(source));
-  let openLevel = 0;
-  for (const { text } of markdown.stripInlineCodeSpansPreservingLines(proseLines)) {
-    const heading = MARKDOWN_HEADING_RE.exec(text);
-    if (heading) {
-      const level = heading[1].length;
-      if (openLevel && level <= openLevel) openLevel = 0;
-      if ((level === 2 || level === 3) && heading[2].trim().toLowerCase() === 'appearance') openLevel = level;
-      continue;
-    }
-    if (openLevel && [...text.matchAll(UI_SVG_IMAGE_LINK_RE)].some(m => !m[1].includes(':') && !m[1].startsWith('/'))) return true;
-  }
-  return false;
-}
-
 function promptEntryHasCliOrHttpDoor(realRoot, visible, entryPath, promptSource, operation) {
   const blocks = interfaceBlocks(promptSource);
   if (!blocks.length) {
@@ -4422,7 +4399,7 @@ function wrapFilteredStream(baseStream, shouldSuppress) {
   });
 }
 
-function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay, markdown) {
+function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay) {
   const opts = input?.options ?? {};
   if (
     opts['--tab'] !== undefined ||
@@ -4471,6 +4448,7 @@ function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay, markdown) {
     const tests = normalizedWords.length
       ? (Array.isArray(selectedResult) ? selectedResult : selectedResult?.selected ?? [])
       : (found.tests ?? []);
+    if (!tests.length) return 'none';
 
     const promptCache = new Map();
     const readSafeVisiblePrompt = rel => {
@@ -4502,12 +4480,6 @@ function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay, markdown) {
       return text;
     };
 
-    if (normalizedWords.length === 1 && typeof normalizedWords[0] === 'string' && normalizedWords[0].endsWith('.prompt.md')
-      && linksAppearanceUiSvg(readSafeVisiblePrompt(normalizedWords[0]), markdown)) {
-      return 'inject';
-    }
-    if (!tests.length) return 'none';
-
     let sawPlainProseUiStep = false;
     let sawCoarsePlainProseUiFalsePositive = false;
     for (const item of tests) {
@@ -4520,7 +4492,7 @@ function classifyPlainProseScreenTab(input, cwd, ports, lazyOverlay, markdown) {
         const promptSource = readSafeVisiblePrompt(entryPath);
         if (promptSource === null) continue;
         if (promptEntryHasCliOrHttpDoor(realRoot, found.visible, entryPath, promptSource, op)) return 'none';
-        if ((op === 'render' || op === 'handle_event') && (isPlainProseHybridUiPrompt(promptSource) || linksAppearanceUiSvg(promptSource, markdown))) {
+        if ((op === 'render' || op === 'handle_event') && isPlainProseHybridUiPrompt(promptSource)) {
           sawPlainProseUiStep = true;
         } else if (
           interfaceBlocks(promptSource).length === 0 &&
@@ -4888,7 +4860,7 @@ export async function runTry(input = {}, ports = {}) {
   const skipSeamAutoScreenTab = typeof rawTryOverride !== 'function' && runtimeClientSupportsPlainProseUi();
   const screenTabMode = skipSeamAutoScreenTab
     ? 'none'
-    : classifyPlainProseScreenTab(runInput, cwd, forwardPorts, lazyOverlay, await import('./core/lint/prompt-metadata.mjs'));
+    : classifyPlainProseScreenTab(runInput, cwd, forwardPorts, lazyOverlay);
   if (screenTabMode === 'reopen') {
     const baseStderr = forwardPorts.stderr ?? process.stderr;
     const reopenStderr = wrapFilteredStream(baseStderr, text => text.includes(FORM_TAB_NOTICE));
