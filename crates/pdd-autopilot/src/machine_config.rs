@@ -40,13 +40,24 @@ fn env_path(env: &Env, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn config_path(env: &Env, cwd: &Path) -> PathBuf {
-    let path = env_path(env, "PDD_MACHINE_CONFIG").unwrap_or_else(|| {
-        env_path(env, "XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home(env).join(".config"))
-            .join("pdd/machine.json")
-    });
-    cwd.join(path)
+fn config_path(env: &Env) -> PathBuf {
+    let home = home(env);
+    if let Some(path) = env_path(env, "PDD_MACHINE_CONFIG") {
+        return home.join(path);
+    }
+    env_path(env, "XDG_CONFIG_HOME")
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("pdd/machine.json")
+}
+
+fn resolve_worktree_root(config: &mut Value, relative_to: &Path) {
+    if let Some(root) = config["worktree_root"]
+        .as_str()
+        .filter(|root| !root.is_empty())
+    {
+        config["worktree_root"] = json!(relative_to.join(root));
+    }
 }
 
 fn executable(env: &Env, name: &str) -> Option<PathBuf> {
@@ -327,11 +338,12 @@ fn load(path: &Path, clis: &[Cli], env: &Env) -> Result<(Value, bool), String> {
         config["v"] = json!(1);
     }
     validate(&config)?;
+    resolve_worktree_root(&mut config, &home(env));
     Ok((config, raw.is_some()))
 }
 
 pub(crate) fn machine_settings(input: &AutopilotCommandInput<'_>) -> Result<Option<Value>, String> {
-    let path = config_path(input.env, input.cwd);
+    let path = config_path(input.env);
     let check_status = input.gh.is_none() && input.stage_runner.is_none();
     let clis = detect(input.env, input.cwd, check_status.then_some(800));
     let (config, exists) = load(&path, &clis, input.env)?;
@@ -433,7 +445,7 @@ pub(crate) fn setup(
     input: &AutopilotCommandInput<'_>,
     as_json: bool,
 ) -> Result<AutopilotCommandReply, String> {
-    let path = config_path(input.env, input.cwd);
+    let path = config_path(input.env);
     read(&path)?;
     let clis = detect(input.env, input.cwd, Some(5000));
     let flag = |name| flag_str(input.flags, &[name]);
@@ -530,6 +542,7 @@ pub(crate) fn setup(
         }
     }
     validate(&config)?;
+    resolve_worktree_root(&mut config, input.cwd);
     let raw = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
     write_atomic_private(&path, format!("{raw}\n").as_bytes(), 0o700, 0o600)
         .map_err(|e| format!("Cannot save machine.json: {e}"))?;
@@ -553,7 +566,7 @@ pub(crate) fn setup(
 }
 
 pub(crate) fn doctor(input: &AutopilotCommandInput<'_>, as_json: bool) -> AutopilotCommandReply {
-    let path = config_path(input.env, input.cwd);
+    let path = config_path(input.env);
     let clis = detect(input.env, input.cwd, Some(5000));
     let loaded = load(&path, &clis, input.env);
     let mut checks = Vec::new();

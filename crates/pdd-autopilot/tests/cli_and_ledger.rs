@@ -781,3 +781,119 @@ fn check_full_tick(no_pr: bool) {
         .iter()
         .any(|(m, p)| m == "POST" && p.ends_with("/pulls")));
 }
+
+#[test]
+fn land_publishes_local_repairs_without_rewriting_diverged_pr_heads() {
+    for scenario in ["success", "needs-person", "unchanged", "diverged", "stale"] {
+        let (tmp, repo) = init_test_repo("observe");
+        let remote = tmp.path().join("origin.git");
+        let branch = "pdd/topic-88";
+        let head_ref = format!("refs/heads/{branch}");
+        let base = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["checkout", "-b", branch]);
+        run_git(&repo, &["commit", "--allow-empty", "-m", "open PR"]);
+        let pr_head = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(
+            &repo,
+            &[
+                "push",
+                remote.to_str().unwrap(),
+                &format!("HEAD:{head_ref}"),
+            ],
+        );
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{branch}"),
+                &pr_head,
+            ],
+        );
+        run_git(&repo, &["checkout", "main"]);
+        run_git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                remote.to_str().unwrap(),
+            ],
+        );
+        let gh = E2eGh::new(
+            Vec::new(),
+            vec![json!({
+                "number": 88, "state": "open", "draft": false, "mergeable": true,
+                "mergeable_state": "clean", "labels": [{"name": "pdd:auto"}],
+                "head": {"ref": branch, "sha": if scenario == "stale" { &base } else { &pr_head },
+                         "repo": {"full_name": "org/repo"}},
+                "base": {"ref": "main"},
+            })],
+        );
+        let repaired = Mutex::new(None);
+        let stage: &StageRunnerFn<'_> = &|name, _, worktree, provider, read_only, _| {
+            assert_eq!(name, "land");
+            assert_ne!(scenario, "stale");
+            if scenario != "unchanged" {
+                if scenario == "diverged" {
+                    run_git(worktree, &["reset", "--hard", &base]);
+                }
+                run_git(worktree, &["commit", "--allow-empty", "-m", "repair"]);
+                *repaired.lock().unwrap() = Some(run_git(worktree, &["rev-parse", "HEAD"]));
+            }
+            let outcome = if scenario == "needs-person" {
+                "needs-person"
+            } else {
+                "ready-to-enqueue"
+            };
+            Ok(ok_stage(
+                name,
+                provider,
+                read_only,
+                json!({"outcome": outcome}),
+            ))
+        };
+        let env = std::env::vars().collect();
+        let state = tmp.path().join("state");
+        let flags = BTreeMap::from([("json".into(), AutopilotFlag::Bool(true))]);
+        let available = ["codex".to_string()];
+        let reply = run_autopilot_command(&AutopilotCommandInput {
+            subcommand: "tick",
+            args: &[],
+            flags: &flags,
+            cwd: &repo,
+            env: &env,
+            state_root: Some(&state),
+            base_ref: Some("main"),
+            now_override_ms: None,
+            gh: Some(&gh),
+            stage_runner: Some(stage),
+            pdd_bin: None,
+            available_providers: Some(&available),
+            skip_live_health: true,
+        });
+        let published = run_git(&remote, &["rev-parse", &head_ref]);
+        let data = reply.json.as_ref().unwrap();
+        if scenario == "success" {
+            assert_eq!(reply.exit_code, 0, "{data}");
+            assert_eq!(
+                Some(&published),
+                repaired.lock().unwrap().as_ref(),
+                "{data}"
+            );
+            assert_eq!(data["headSha"], published);
+        } else {
+            assert_eq!(published, pr_head, "{scenario}: {data}");
+            if matches!(scenario, "diverged" | "stale") {
+                assert_ne!(reply.exit_code, 0, "{scenario}: {data}");
+            }
+        }
+        assert_eq!(run_git(&remote, &["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(
+            run_git(&repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    }
+}

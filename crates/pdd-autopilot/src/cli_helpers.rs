@@ -487,7 +487,7 @@ fn validate_push_branch(branch: &str, base: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn push_work_branch(
+pub(crate) fn push_work_branch(
     worktree: &Path,
     branch: &str,
     base: &str,

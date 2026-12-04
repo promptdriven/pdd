@@ -129,6 +129,8 @@ against an expected commit SHA.
 - `runVerifyGate({ worktreePath, baseRef?, expectedHeadSha, config?, pddBinPath?, reviewBeforeExecApproved?, execFn?, gitExec?, env?, now?, timeoutMs?, runPddTest?, runPddProve?, verifyConfig?, capabilities?, baseWorktreePath? }) -> Promise<VerifyReceipt>`
 - `verifyReceiptMatchesHead(receipt, headSha) -> { valid: boolean, reason: string }`
 
+In the native verify gate, child checks can use Git’s local `file` transport so suites with bare repository fixtures can run. The inherited environment blocks network Git transports as a best-effort guard.
+
 ## Dependencies
 
 - Node built-ins: `node:child_process`, `node:fs`, `node:path`, `node:url`.

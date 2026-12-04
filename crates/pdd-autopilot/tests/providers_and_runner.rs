@@ -199,6 +199,11 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     let (fm, _) = parse_yaml_frontmatter(md).unwrap();
     let cfg = validate_workflow_config(&fm).unwrap();
     let pcfg = cfg.providers.entries.get("codex").unwrap();
+    assert!(pcfg
+        .cmd
+        .iter()
+        .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"));
+    assert!(!pcfg.cmd.iter().any(|arg| arg == "--full-auto"));
     let tmp = TempDir::new().unwrap();
     let inline = vec![
         json!({ "id": "credit-1", "kind": "codex", "label": "credit", "credits": true }),
@@ -238,28 +243,8 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     run_git(&repo, &["push", "-u", "origin", "main"]);
 
     fs::write(repo.join("app.txt"), "dirty checkout\n").unwrap();
-    let push_hooks = WorkflowHooks {
-        after_create: "git push origin HEAD:refs/heads/unsafe-topic".to_string(),
-        before_remove: String::new(),
-    };
-    assert!(create_issue_worktree(
-        &repo,
-        98,
-        "main",
-        Some(&wt_root),
-        Some(&push_hooks),
-        false,
-        &base
-    )
-    .is_err());
-    assert!(!origin.join("refs/heads/unsafe-topic").exists());
-    assert_eq!(
-        fs::read_to_string(repo.join("app.txt")).unwrap(),
-        "dirty checkout\n"
-    );
-
     let good_hooks = WorkflowHooks {
-        after_create: "touch hook_ran.txt".to_string(),
+        after_create: "git ls-remote origin && touch hook_ran.txt".to_string(),
         before_remove: String::new(),
     };
     let wt = create_issue_worktree(
@@ -281,7 +266,7 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     let fake = tmp.path().join("codex");
     fs::write(
         &fake,
-        "#!/bin/sh\ncat > received-prompt\nprintf '%s\\n' completed\n",
+        "#!/bin/sh\ncat > received-prompt\nif git push origin HEAD:refs/heads/unsafe-topic; then exit 1; fi\nprintf '%s\\n' completed\n",
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
@@ -310,6 +295,10 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
         })
         .unwrap();
     assert!(stage.ok, "{stage:?}");
+    assert_eq!(
+        fs::read_to_string(repo.join("app.txt")).unwrap(),
+        "dirty checkout\n"
+    );
     let received = fs::read_to_string(wt.worktree_path.join("received-prompt")).unwrap();
     assert!(received.contains("Describe"));
     assert!(!received.contains("ghp_testfixture778899"));

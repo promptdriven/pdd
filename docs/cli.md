@@ -151,7 +151,7 @@ The native CLI also provides these forms.
 - `pdd autopilot doctor [--json]` Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock.
 - `pdd autopilot doctor --probe ROLE [--probe-timeout-ms N] [--json]` Run one read-only provider probe for intake, builder, reviewer or fast and save redacted evidence locally.
 
-- `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Add `--no-pr` to keep the tick local.
+- `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.
 - `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]` With `--no-pr`, Autopilot can build and verify without pushing a branch or writing to GitHub.
 
 Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
