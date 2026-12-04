@@ -98,6 +98,23 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
             .any(|w| w.contains("views/broken.ui.svg")),
         "malformed XML warning expected, got: {bad_warnings:?}"
     );
+
+    fs::write(
+        tmp.path().join(bad_prompt),
+        "# Notes\n\nProgress is 10%.\n\n<!-- ordinary -- comment -->\n",
+    )
+    .unwrap();
+    assert!(lint_svg_layouts(
+        &SvgLayoutRequest {
+            root: tmp.path(),
+            files: &bad_files,
+            prompt_paths: None,
+            skip_missing_drawing: false,
+        },
+        None,
+        None,
+    )
+    .is_empty());
 }
 
 #[test]

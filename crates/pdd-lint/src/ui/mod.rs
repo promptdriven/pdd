@@ -216,7 +216,25 @@ pub fn collect_svg_layout_findings(
         let Ok(raw_prompt) = read_repo_file(prompt, &policy) else {
             continue;
         };
-        if !raw_prompt.to_ascii_lowercase().contains(".ui.svg") && !raw_prompt.contains('%') {
+        let names_svg = raw_prompt.to_ascii_lowercase().contains(".ui.svg");
+        if !names_svg && !raw_prompt.contains('%') {
+            continue;
+        }
+        let mut resolved_by_drawing: BTreeMap<String, usize> = BTreeMap::new();
+        for (raw_link, line_no) in appearance_references(&raw_prompt) {
+            if raw_link.to_ascii_lowercase().ends_with(".ui.svg") {
+                let [relative, rooted] = appearance_path_candidates(&raw_link, prompt);
+                let drawing = if !allowed_set.contains(&relative) && allowed_set.contains(&rooted) {
+                    rooted
+                } else {
+                    relative
+                };
+                let first = resolved_by_drawing.entry(drawing).or_insert(line_no);
+                *first = (*first).min(line_no);
+            }
+        }
+
+        if !names_svg && resolved_by_drawing.is_empty() {
             continue;
         }
         if let Some(bad_comment) = find_malformed_markdown_comment(&raw_prompt) {
@@ -230,20 +248,6 @@ pub fn collect_svg_layout_findings(
                 format!("SVG layout {prompt}: source: {bad_comment}"),
                 format!("Fix the HTML comment syntax in {prompt}"),
             ));
-        }
-
-        let mut resolved_by_drawing: BTreeMap<String, usize> = BTreeMap::new();
-        for (raw_link, line_no) in appearance_references(&raw_prompt) {
-            if raw_link.to_ascii_lowercase().ends_with(".ui.svg") {
-                let [relative, rooted] = appearance_path_candidates(&raw_link, prompt);
-                let drawing = if !allowed_set.contains(&relative) && allowed_set.contains(&rooted) {
-                    rooted
-                } else {
-                    relative
-                };
-                let first = resolved_by_drawing.entry(drawing).or_insert(line_no);
-                *first = (*first).min(line_no);
-            }
         }
 
         for (drawing, line_no) in resolved_by_drawing {
