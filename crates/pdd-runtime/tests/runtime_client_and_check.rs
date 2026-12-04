@@ -224,6 +224,7 @@ fn appearance_assets_are_captured_for_every_reference_style() {
     write_sample_short_project(root);
     fs::write(root.join("prompts/layout.ui.svg"), "<svg/>").unwrap();
     fs::write(root.join("prompts/layout.css"), "main {}").unwrap();
+    fs::write(root.join("prompts/credentials.md"), "fixture").unwrap();
     fs::write(root.join("prompts/credentials.css"), "/* fixture */").unwrap();
     let prompt = "prompts/calc.prompt.md";
     let original = fs::read_to_string(root.join(prompt)).unwrap();
@@ -262,6 +263,20 @@ fn appearance_assets_are_captured_for_every_reference_style() {
             }
         }
     }
+    fs::write(
+        root.join(prompt),
+        format!("{original}\n## Dependencies\n\n[Notes](credentials.md)\n"),
+    )
+    .unwrap();
+    let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
+    assert!(!captured
+        .sources()
+        .iter()
+        .any(|f| f.path() == "prompts/credentials.md"));
+    assert!(captured
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("credentials.md")));
 }
 
 #[test]
@@ -318,38 +333,37 @@ fn appearance_dependency_refusal_repairs_the_upload_at_most_once() {
     let root = tmp.path();
     init_git_repo(root);
     write_sample_short_project(root);
-    for name in ["extra.css", "second.css", ".env.css"] {
+    for name in ["extra.css", "second.css", "third.css", ".env.css"] {
         fs::write(root.join(name), format!("/* fixture {name} */")).unwrap();
     }
+    #[cfg(unix)]
     std::os::unix::fs::symlink("extra.css", root.join("alias.css")).unwrap();
 
     for (missing, queued, retries) in [
-        ("extra.css", false, true),
-        ("extra.css", true, true),
-        (".env.css", false, false),
-        ("alias.css", false, false),
-        ("../extra.css", false, false),
-        ("absent.css", false, false),
+        (&["extra.css", ".env.css", "second.css"][..], false, true),
+        (&["../extra.css", "extra.css", "second.css"][..], true, true),
+        (&[".env.css"][..], false, false),
+        #[cfg(unix)]
+        (&["alias.css"][..], false, false),
+        (&["../extra.css"][..], false, false),
+        (&["absent.css"][..], false, false),
     ] {
         let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
-        let refusal = json!({
-            "state": "refused",
-            "result": {"refusals": [{
-                "code": "dependency-file-unreadable",
-                "file": "prompts/calc.prompt.md",
-                "message": format!("Appearance stylesheet \"{missing}\" is missing from the upload.")
-            }]},
-        });
+        let refusals: Vec<_> = missing.iter().map(|path| json!({
+            "code": "dependency-file-unreadable",
+            "file": "prompts/calc.prompt.md",
+            "message": format!("Appearance stylesheet \"{path}\" is missing from the upload.")
+        })).collect();
+        let refusal = json!({"state": "refused", "result": {"refusals": refusals}});
         let server = MockRuntimeServer::start(
             1 + usize::from(queued) + usize::from(retries),
             move |method, _, body| {
                 let (status, doc) = if body.contains("fixture extra.css") {
-                    assert!(!body.contains("fixture second.css"));
                     (
                         422,
                         json!({"error": {
                             "code": "dependency-file-unreadable",
-                            "details": {"path": "second.css"}
+                            "details": {"path": "third.css"}
                         }}),
                     )
                 } else if method == "POST" && queued {
@@ -384,7 +398,7 @@ fn appearance_dependency_refusal_repairs_the_upload_at_most_once() {
             )
             .unwrap();
         let job = client
-            .wait_for_run_reply(
+            .wait_for_scoped_job(
                 "original",
                 "check",
                 &reply,
@@ -398,11 +412,14 @@ fn appearance_dependency_refusal_repairs_the_upload_at_most_once() {
             .iter()
             .filter(|request| request.method == "POST")
             .collect();
-        assert_eq!(posts.len(), 1 + usize::from(retries), "{missing}");
+        assert_eq!(posts.len(), 1 + usize::from(retries), "{missing:?}");
         if retries {
             assert_ne!(job["requestId"], "original");
             assert!(!posts[0].body_text.contains("fixture extra.css"));
             assert!(posts[1].body_text.contains("fixture extra.css"));
+            assert!(posts[1].body_text.contains("fixture second.css"));
+            assert!(!posts[1].body_text.contains("fixture .env.css"));
+            assert!(!posts[1].body_text.contains("fixture third.css"));
             assert!(!posts[1].body_text.contains(captured.sha256()));
         }
     }

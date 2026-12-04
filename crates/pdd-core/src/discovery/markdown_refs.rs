@@ -845,27 +845,40 @@ pub fn markdown_context_paths(
     from_path: &str,
     visible_set: &HashSet<String>,
 ) -> Vec<String> {
+    markdown_context_paths_with_skips(text, from_path, visible_set, |_| {})
+}
+
+pub fn markdown_context_paths_with_skips(
+    text: &str,
+    from_path: &str,
+    visible_set: &HashSet<String>,
+    mut on_secret_path: impl FnMut(&str),
+) -> Vec<String> {
+    let mut allowed = |path: &str| {
+        if is_blocked_secret_path(&path.to_ascii_lowercase()) {
+            on_secret_path(path);
+            false
+        } else {
+            true
+        }
+    };
     let mut seen = BTreeSet::new();
     for raw in markdown_context_raw(text) {
         if let Some(resolved) = resolve_context_path(&raw, from_path, visible_set) {
-            seen.insert(resolved);
+            if allowed(&resolved) {
+                seen.insert(resolved);
+            }
         }
     }
     for path in appearance_references(text).into_keys() {
         if let Some(candidate) = appearance_path_candidates(&path, from_path)
             .into_iter()
-            .find(|p| {
-                is_canonical_repo_path(p)
-                    && !is_blocked_secret_path(&p.to_ascii_lowercase())
-                    && visible_set.contains(p)
-            })
+            .find(|p| is_canonical_repo_path(p) && visible_set.contains(p) && allowed(p))
         {
             seen.insert(candidate);
         }
     }
-    seen.into_iter()
-        .filter(|path| !is_blocked_secret_path(&path.to_ascii_lowercase()))
-        .collect()
+    seen.into_iter().collect()
 }
 
 /// Collect Git-visible `contracts/**/*.md` files referenced via `contracts/foo.md#Type` or

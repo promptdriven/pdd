@@ -4,9 +4,8 @@
 use crate::client::auth::sha256_hex;
 use crate::client::clauses::{build_clause_table, PromptClause};
 use crate::client::contract_refs::{collect_contract_seed_sim_refs, expand_source, ExpandFormat};
-use pdd_core::discovery::{
-    contract_alias_context, discover_project, markdown_context_paths, read_prompt, select_tests,
-};
+use pdd_core::discovery::markdown_refs::markdown_context_paths_with_skips;
+use pdd_core::discovery::{contract_alias_context, discover_project, read_prompt, select_tests};
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
 use pdd_core::workspace::load_workspace_policy;
@@ -1207,7 +1206,13 @@ pub fn capture_source(
         }
     }
 
-    // BFS prompt & markdown dependency closure (using scoped markdown_context_paths + contract_alias_context).
+    let mut skipped_secret_paths = BTreeSet::new();
+    let mut context_paths = |text: &str, path: &str| {
+        markdown_context_paths_with_skips(text, path, found.visible_set(), |secret| {
+            skipped_secret_paths.insert(secret.to_string());
+        })
+    };
+    // Follow prompt and Markdown dependencies breadth first.
     loop {
         while let Some(prompt_path) = prompt_queue.pop_front() {
             if !found.visible_set().contains(&prompt_path)
@@ -1222,7 +1227,7 @@ pub fn capture_source(
                 &prompt_path,
                 found.workspace(),
             ) {
-                for target in markdown_context_paths(pr.text(), &prompt_path, found.visible_set()) {
+                for target in context_paths(pr.text(), &prompt_path) {
                     if target.ends_with(".prompt.md") {
                         if visited_prompts.insert(target.clone()) {
                             prompt_queue.push_back(target);
@@ -1290,7 +1295,7 @@ pub fn capture_source(
             read_regular_bytes(&real_root, &md_path, DEFAULT_MAX_FILE_BYTES, false)
         {
             if let Ok(text) = String::from_utf8(bytes) {
-                for target in markdown_context_paths(&text, &md_path, found.visible_set()) {
+                for target in context_paths(&text, &md_path) {
                     if target.ends_with(".prompt.md") {
                         if visited_prompts.insert(target.clone()) {
                             prompt_queue.push_back(target);
@@ -1314,6 +1319,11 @@ pub fn capture_source(
         }
     }
 
+    warnings.extend(
+        skipped_secret_paths
+            .into_iter()
+            .map(|path| format!("Skipped linked secret path {path:?} in source upload.")),
+    );
     // Build captured file map.
     let mut by_path: BTreeMap<String, CapturedFile> = BTreeMap::new();
     let mut raw_prompt_hashes: BTreeMap<String, String> = BTreeMap::new();

@@ -308,8 +308,6 @@ mod maintenance_tests {
             retry_after_secs,
             body_text: body.to_string(),
             json,
-            recovery: None,
-            retry_request_id: None,
         }
     }
 

@@ -36,9 +36,9 @@ Every browser preview event uses `event.kind` (not `event.type`) and `event.targ
 
 Draw a realistic `.ui.svg` mockup (`views/<state>[--<variant>]__<layout-mode>.ui.svg`) populated with concrete domain values for every primary UI screen unless the person asks to skip it:
 
-- Link under `## Appearance` using Markdown image syntax `![Alt text](views/...)` (never plain `[label](...)` outside `## Dependencies`).
+- Link under `## Appearance`. Markdown image syntax `![Alt text](views/...)` works with both CLI implementations. Native Rust also uploads local mockups and stylesheets linked with plain Markdown, reference links, HTML image sources, or backticked paths.
 - SVG owns layout, hierarchy, realistic sample copy, and intent `id`s (`viewBox`, `<title>`, `<desc>`, `data-context-only="true"` for non-compared surroundings; no scripts, `on*`, external fonts/URLs, or base64). Prose owns behavior and dynamic data.
-- **Local `pdd lint` (`<150ms`, 0 AI calls):** checks upload-compatible link syntax, exact-case files, inert XML, and sane `viewBox`; it does **not** require `<text>` samples to be duplicated in prose.
+- **Local `pdd lint` (`<150ms`, 0 AI calls):** checks exact-case files, inert XML, and sane `viewBox`; it does **not** require `<text>` samples to be duplicated in prose.
 - **Illustrative vs. comparison reference:** declare fidelity (**Relational**, **Measured**, or **Exact**). `pdd test --screen URL --drawing PATH [--look]` matches every visible non-`context-only` `id` and `<text>` literally, so comparison drawings must match seeded preview values.
 
 ## 3. HTML checks and Prompt Interpreter rules

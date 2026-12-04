@@ -1012,7 +1012,7 @@ pub fn run_check_ext(
             }
             break (attempt_id, r);
         };
-        let job = match client.wait_for_run_reply(
+        let job = match client.wait_for_scoped_job(
             &req_id,
             "lint",
             &reply,
@@ -1438,7 +1438,7 @@ pub fn run_check_ext(
                     )
                     .map_err(|e| crate::client::RuntimeHttpError::new(3, e.code(), e.message()))
                 } else {
-                    worker_client.wait_for_run_reply(
+                    worker_client.wait_for_scoped_job(
                         &req_id,
                         "check",
                         &reply,
@@ -1456,7 +1456,7 @@ pub fn run_check_ext(
             } else {
                 let mut last_stage_key = String::new();
                 let test_name = test.path();
-                worker_client.wait_for_run_reply(
+                worker_client.wait_for_scoped_job(
                     &req_id,
                     "check",
                     &reply,
@@ -1523,11 +1523,11 @@ pub fn run_check_ext(
                 && bridge
                     .as_ref()
                     .is_some_and(LocalCommandBridge::can_retry_before_commands)
-                && crate::client::missing_dependency_paths(&job).any(|path| {
-                    captured
-                        .recovery
-                        .add_missing(path, &captured.recovery.extra_paths())
-                })
+                && crate::client::add_missing_dependencies(
+                    &captured.recovery,
+                    &job,
+                    &captured.recovery.extra_paths(),
+                )
             {
                 repaired_live_dependency = true;
                 continue;

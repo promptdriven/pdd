@@ -105,7 +105,7 @@ pub fn is_plain_prose_hybrid_ui_prompt(source: &str) -> bool {
     plain_prose_render_re().is_match(source) && plain_prose_handle_event_re().is_match(source)
 }
 
-/// Port of `runtime-client.mjs::isPlainProseUiPromptText`.
+/// Detect plain-prose UI prompts from rendering cues or a linked SVG mockup.
 pub fn is_plain_prose_ui_prompt_text(source: &str) -> bool {
     if source.is_empty()
         || !interface_blocks(source).is_empty()
@@ -1542,11 +1542,11 @@ fn open_new_try(
     let repair_live_dependency = |doc: &Value| {
         live_bridge.is_some()
             && !captured.recovery.has_extra()
-            && crate::client::missing_dependency_paths(doc).any(|path| {
-                captured
-                    .recovery
-                    .add_missing(path, &std::collections::HashSet::new())
-            })
+            && crate::client::add_missing_dependencies(
+                &captured.recovery,
+                doc,
+                &std::collections::HashSet::new(),
+            )
     };
     let doc = if matches!(reply.status(), 200 | 202)
         && reply
@@ -1556,7 +1556,7 @@ fn open_new_try(
             .is_some_and(|s| matches!(s, "queued" | "running"))
     {
         client
-            .wait_for_run_reply(
+            .wait_for_scoped_job(
                 &req_id,
                 "try",
                 &reply,
@@ -1753,7 +1753,7 @@ fn open_standalone_prompt_cli_door(
             .and_then(Value::as_str)
             .is_some_and(|s| matches!(s, "queued" | "running"))
     {
-        match client.wait_for_run_reply(
+        match client.wait_for_scoped_job(
             &req_id,
             "try",
             &reply,

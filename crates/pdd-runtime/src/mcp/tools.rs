@@ -705,7 +705,7 @@ impl McpToolContext {
                     .is_some_and(|s| matches!(s, "queued" | "running"))
             {
                 client
-                    .wait_for_run_reply(
+                    .wait_for_scoped_job(
                         &req_id,
                         "try",
                         &reply,
