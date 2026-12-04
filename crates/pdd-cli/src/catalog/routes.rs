@@ -207,6 +207,16 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         hidden_forms: &[],
     },
     RouteSpec {
+        id: "request-access",
+        prefix: &["request-access"],
+        local: "request-access",
+        quiet: &[], removed: &[], implies: &[], passthrough: false, topics: &[],
+        operands: &[],
+        options: &[OptionSpec::flag("--status"), OptionSpec::flag("--wait"), OptionSpec::flag("--accept-terms"), OptionSpec::text_with_choices("--use-case", &["personal", "business", "research", "enterprise"])],
+        forms: &[HelpForm { form: "pdd request-access [--accept-terms --use-case CASE | --status | --wait]", description: "Request PDD Cloud access, check status, or wait for manual review." }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
         id: "accounts",
         prefix: &["accounts"],
         local: "accounts",

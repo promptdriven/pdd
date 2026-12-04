@@ -4,6 +4,7 @@
 mod authoring;
 mod autopilot;
 mod ecosystem;
+mod request_access;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -462,6 +463,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "upgrade" => dispatch_upgrade(&plan, opts),
         "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
+        "request-access" => request_access::run(&plan.options, opts),
         "metrics" => dispatch_metrics(&plan, opts),
         other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
         _ => {

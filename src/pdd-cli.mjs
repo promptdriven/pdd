@@ -451,6 +451,10 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         return res.exitCode;
       } catch (error) { line(stderr, `Metrics failed.${reason(error)}`); return 1; }
     }
+    case 'request-access': {
+      const { runRequestAccess } = await import('./accounts/request-access.mjs');
+      return runRequestAccess(plan.options, { cwd, env, stdin, stdout, stderr });
+    }
     case 'accounts': {
       try {
         const module = accountsCli ?? await import('./accounts-cli.mjs');
@@ -1013,7 +1017,12 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         const runtime = await import('./runtime-seam.mjs');
         const forwardOptions = { ...plan.options };
         const action = plan.local === 'runtime-try' ? 'runTry' : 'check';
-        return await runtime[action]({ words: [...plan.operands], options: forwardOptions, cwd }, { stdout, stderr, env });
+        const accessGuidance = plan.local === 'runtime-check'
+          ? (await import('./accounts/request-access.mjs')).accessGuidanceFetch
+          : undefined;
+        return await runtime[action]({ words: [...plan.operands], options: forwardOptions, cwd }, {
+          stdout, stderr, env, ...(accessGuidance ? { fetch: accessGuidance } : {}),
+        });
       } catch (error) {
         line(stderr, `pdd stopped with an internal error. If it sent checks, read them with pdd test --read. Do not send them again.${reason(error)}`);
         return 3;
