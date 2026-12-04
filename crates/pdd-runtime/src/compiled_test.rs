@@ -1,5 +1,5 @@
 //! Compiled Code Test Runner (`pdd test --target code` and `pdd test --target both`):
-//! Runs Story scenarios directly against declared `cli`, `http`, or `mcp` code targets
+//! Runs Story scenarios directly against declared `cli`, `http`, `mcp`, or `door` code targets
 //! (`pdd.json` `code.targets` / `code.entries` / `code.commands` or interface `implementation`),
 //! supporting `--ports real`, `shell: false`, stateful HTTP/MCP sessions, `$step_result`
 //! chaining, and exact arbitrary-precision `BigInt` JSON (`#3650`, `#3651`, `#3777`).
@@ -7,6 +7,7 @@
 pub mod binding;
 pub mod blind_build;
 pub mod checks;
+mod door;
 pub mod exact_json;
 pub mod target_both;
 pub mod transports;
@@ -16,9 +17,10 @@ use crate::check::ergonomics::{
 };
 use binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeBinding};
 use checks::{
-    evaluate_code_check, resolve_step_input_refs, CodeCheckResult, PriorStepOutcome,
-    StepObservation,
+    evaluate_code_check, evaluate_door_check, resolve_step_input_refs, CodeCheckResult,
+    PriorStepOutcome, StepObservation,
 };
+use door::{step_simulation, DoorSession};
 use exact_json::{
     parse_exact_json, stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue,
 };
@@ -78,15 +80,16 @@ pub fn parse_safe_cli_command(command: &str) -> Option<Vec<String>> {
 }
 
 fn unrun_step(step_id: &str, reason: &str) -> ExactValue {
+    step_with_reason(step_id, "not run", reason)
+}
+
+fn step_with_reason(step_id: &str, status: &str, reason: &str) -> ExactValue {
     ExactValue::Object(vec![
         (
             "step_id".to_string(),
             ExactValue::String(step_id.to_string()),
         ),
-        (
-            "status".to_string(),
-            ExactValue::String("not run".to_string()),
-        ),
+        ("status".to_string(), ExactValue::String(status.to_string())),
         ("reason".to_string(), ExactValue::String(reason.to_string())),
     ])
 }
@@ -284,7 +287,8 @@ fn validate_step_plan(
         .and_then(ExactValue::as_array)
         .unwrap_or(&[]);
 
-    if ports_mode != "real" {
+    let kind = resolved_binding.binding.as_ref().map(|b| b.kind.as_str());
+    if kind != Some("door") && ports_mode != "real" {
         if let Some(ov) = step.get("simulation_overrides") {
             if !ov.as_object().is_some_and(|m| m.is_empty()) {
                 return Err(unrun_step(
@@ -331,14 +335,7 @@ fn validate_step_plan(
         }
     }
 
-    let kind = resolved_binding.binding.as_ref().map(|b| b.kind.as_str());
-    if kind == Some("door") {
-        return Err(unrun_step(
-            step_id,
-            "Door target execution requires a scenario kernel door runtime.",
-        ));
-    }
-    if !plain && is_cli_conv && kind.is_some() && kind != Some("cli") {
+    if !plain && is_cli_conv && kind.is_some() && !matches!(kind, Some("cli" | "door")) {
         return Err(unrun_step(
             step_id,
             "CLI implementation command is missing or unsupported.",
@@ -442,11 +439,16 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
                 None
             }
         }
+        "door" => None,
         other => Some(format!("Unsupported target kind \"{other}\".")),
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+fn grade_step_checks(
+    step: &ExactValue,
+    obs: &StepObservation<'_>,
+    evaluate: impl Fn(&ExactValue, &StepObservation<'_>) -> CodeCheckResult,
+) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)
@@ -456,7 +458,7 @@ fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue
         .and_then(ExactValue::as_array)
         .unwrap_or(&[])
         .iter()
-        .map(|c| evaluate_code_check(c, obs))
+        .map(|c| evaluate(c, obs))
         .collect();
 
     let expected_error = step.has_key("expected_error");
@@ -1060,6 +1062,12 @@ pub fn execute_code_test_report(
 
         let mut sessions: HashMap<String, ActiveSession> = HashMap::new();
         let mut prior_results: HashMap<String, PriorStepOutcome> = HashMap::new();
+        let mut door_session = None;
+        let mut door_failure: Option<String> = None;
+        let mut world = doc
+            .get("initial_world")
+            .cloned()
+            .unwrap_or_else(|| ExactValue::Object(vec![]));
 
         for step in doc
             .get("steps")
@@ -1130,6 +1138,57 @@ pub fn execute_code_test_report(
                     Some(test.path().to_string()),
                     unrun_step(step_id, "Selection only."),
                 ));
+                continue;
+            }
+
+            if plan.kind == "door" {
+                let graded = if let Some(ref reason) = door_failure {
+                    unrun_step(step_id, reason)
+                } else {
+                    let session = door_session
+                        .get_or_insert_with(|| DoorSession::start(&plan.binding, &run_in, env));
+                    let reply = match session {
+                        Ok(session) => session.invoke(
+                            &plan.binding,
+                            step,
+                            &resolved_input,
+                            &world,
+                            step_simulation(&doc, step),
+                        ),
+                        Err(reason) => Err(reason.clone()),
+                    };
+                    match reply {
+                        Ok(reply) => {
+                            world = reply.world;
+                            let prior = match (&reply.result, &reply.error) {
+                                (Some(result), _) => PriorStepOutcome::Result(result.clone()),
+                                (_, Some(error)) => PriorStepOutcome::Error(error.clone()),
+                                _ => unreachable!("door reply has a result or an error"),
+                            };
+                            prior_results.insert(step_id.to_string(), prior);
+                            let obs = StepObservation {
+                                result: reply.result.as_ref(),
+                                error: reply.error.as_ref(),
+                                has_error: reply.error.is_some(),
+                                input: &resolved_input,
+                                world: Some(&world),
+                                calls: Some(&reply.calls),
+                                world_available: true,
+                                calls_available: true,
+                            };
+                            grade_step_checks(step, &obs, evaluate_door_check)
+                        }
+                        Err(reason) => {
+                            door_session = None;
+                            door_failure = Some(format!(
+                                "Door harness stopped after an earlier failed exchange: {reason}"
+                            ));
+                            prior_results.insert(step_id.to_string(), PriorStepOutcome::NotRun);
+                            step_with_reason(step_id, "failed", &reason)
+                        }
+                    }
+                };
+                steps_out.push((Some(test.path().to_string()), graded));
                 continue;
             }
 
@@ -1209,7 +1268,10 @@ pub fn execute_code_test_report(
                         world_available: false,
                         calls_available: false,
                     };
-                    steps_out.push((Some(test.path().to_string()), grade_step_checks(step, &obs)));
+                    steps_out.push((
+                        Some(test.path().to_string()),
+                        grade_step_checks(step, &obs, evaluate_code_check),
+                    ));
                 }
                 TransportOutcome::Error { error, .. } => {
                     prior_results
@@ -1224,11 +1286,17 @@ pub fn execute_code_test_report(
                         world_available: false,
                         calls_available: false,
                     };
-                    steps_out.push((Some(test.path().to_string()), grade_step_checks(step, &obs)));
+                    steps_out.push((
+                        Some(test.path().to_string()),
+                        grade_step_checks(step, &obs, evaluate_code_check),
+                    ));
                 }
             }
         }
 
+        if let Some(Ok(session)) = door_session {
+            session.finish();
+        }
         for mut sess in sessions.into_values() {
             sess.close();
         }
@@ -1382,7 +1450,9 @@ pub fn run_compiled_test_with_verbose(
                     .and_then(ExactValue::as_array)
                     .unwrap_or(&[]);
                 if let Some(reason) = step.get("reason").and_then(ExactValue::as_str) {
-                    if checks.is_empty() {
+                    if step.get("status").and_then(ExactValue::as_str) == Some("failed") {
+                        check_details.push(format!("  {step_id}: failed: {reason}\n"));
+                    } else if checks.is_empty() {
                         if verbose {
                             check_details.push(format!("  {step_id}: not run: {reason}\n"));
                         } else {
@@ -1460,7 +1530,7 @@ pub fn run_compiled_test_with_verbose(
         }
         if any_not_run {
             let _ = write_stdout_epipe_safe(
-                "Hint: --target code is for stateless CLI prompts; use pdd prove or pdd test for UI/stateful Stories.\n",
+                "Hint: --target code can run local code, including stateful Stories with a door harness.\n",
             );
         }
         if raw_commit.is_none() && exec.exit == 0 {

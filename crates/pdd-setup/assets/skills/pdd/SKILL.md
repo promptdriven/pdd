@@ -63,6 +63,7 @@ Load [references/verification.md](references/verification.md) before finalizing 
 | Stories, compact scenario JSON, targets, operators, schemas & budgets | [references/stories.md](references/stories.md) |
 | Multi-part product maps, plans, contracts & `--through prompt-pr` | [references/product.md](references/product.md) |
 | External fakes, DB/HTTP/CLI, `--live-local`, 3-Port Rule, telemetry & `pdd mcp` | [references/ports-and-cli.md](references/ports-and-cli.md) |
+| Stateful Story checks against native code and starter harnesses | [references/door-harness.md](references/door-harness.md) |
 | Plain-prose UI screens, realistic `.ui.svg` mockups, preview self-check & direct `pdd` | [references/ui-and-screens.md](references/ui-and-screens.md) |
 | Visual hierarchy, typography (`>= 16px`), scoped CSS & multi-view tokens/nav/charts | [references/design-craft.md](references/design-craft.md) |
 | Native tests, Feature Map (`verify.paths`), `pdd prove` & Deliberate-Break Probe | [references/verification.md](references/verification.md) |

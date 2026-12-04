@@ -90,3 +90,7 @@ pdd test <STORY> --live-local --command-manifest /path/to/local-commands.json --
 
 - **Expanded manifest (`pdd.live-local-manifest.v1`):** Also accepted when you need explicit `selection.resources`, per-parameter bounds (`enum`, `pattern`, `maxLength`, `minimum`, `maximum`), `cwd`, or stream/timeout caps.
 - **Safety rules:** Writes require both `--allow-live-writes` and an interactive terminal `yes` confirmation (headless/piped input fails closed). Every variable listed in `env` is registered as sensitive and redacted/blocked in receipts (list only credentials or narrow auth variables, not short flags like `1`). Output is redacted locally before upload, live reports are private by default, and `--read` / `--retry` on saved live batches stay strictly observational (zero new local commands run).
+
+## 5. Stateful code targets
+
+Use a [door harness](door-harness.md) to run Story vectors with world state and simulated ports against real code using the Rust CLI.

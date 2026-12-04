@@ -254,6 +254,11 @@ fn read_target_value(
 
     let resolved = match resolve_json_pointer(base, path) {
         PointerLookup::Found(v) => v,
+        PointerLookup::Missing if target == "calls" => {
+            return TargetRead::Unavailable(format!(
+                "unknown call target {path}: not in the harness call list"
+            ));
+        }
         _ => return TargetRead::Missing,
     };
 
@@ -493,6 +498,37 @@ fn build_result(
 }
 
 pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> CodeCheckResult {
+    evaluate_check(check, obs, false)
+}
+
+pub(super) fn evaluate_door_check(
+    check: &ExactValue,
+    obs: &StepObservation<'_>,
+) -> CodeCheckResult {
+    evaluate_check(check, obs, true)
+}
+
+fn contains(
+    value: &ExactValue,
+    expected: &ExactValue,
+    collections: bool,
+    negated: bool,
+) -> Option<bool> {
+    match value {
+        ExactValue::String(value) => Some(value.contains(expected.as_str()?)),
+        ExactValue::Array(items) if collections => {
+            Some(items.iter().any(|item| exact_deep_eq(item, expected)))
+        }
+        ExactValue::Object(_) if collections && !negated => Some(value.has_key(expected.as_str()?)),
+        _ => None,
+    }
+}
+
+fn evaluate_check(
+    check: &ExactValue,
+    obs: &StepObservation<'_>,
+    collections: bool,
+) -> CodeCheckResult {
     let raw_expected = check.get("value").cloned().unwrap_or(ExactValue::Null);
     if let Some(reason) = check_support_error(check) {
         return build_result(
@@ -624,30 +660,13 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
                 None,
             )
         }
-        "contains" => {
-            let passed = present
-                && ref_found
+        "contains" | "not_contains" => {
+            let negated = op == "not_contains";
+            let passed = ref_found
                 && value
                     .as_ref()
-                    .and_then(ExactValue::as_str)
-                    .zip(expected.as_str())
-                    .is_some_and(|(v, e)| v.contains(e));
-            build_result(
-                check,
-                if passed { "passed" } else { "failed" },
-                expected,
-                Some(value.unwrap_or_else(missing_actual)),
-                None,
-            )
-        }
-        "not_contains" => {
-            let passed = present
-                && ref_found
-                && value
-                    .as_ref()
-                    .and_then(ExactValue::as_str)
-                    .zip(expected.as_str())
-                    .is_some_and(|(v, e)| !v.contains(e));
+                    .and_then(|value| contains(value, &expected, collections, negated))
+                    .is_some_and(|matched| matched != negated);
             build_result(
                 check,
                 if passed { "passed" } else { "failed" },

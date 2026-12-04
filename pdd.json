@@ -3,6 +3,17 @@
     "test": "npm test",
     "paths": [
       {
+        "id": "code-door",
+        "name": "Rust Story checks through a local door harness",
+        "when": [
+          "crates/pdd-runtime/src/compiled_test.rs",
+          "crates/pdd-runtime/src/compiled_test/**",
+          "crates/pdd-runtime/tests/door.rs",
+          "examples/door/**"
+        ],
+        "run": "cargo test --locked -p pdd-runtime --test door"
+      },
+      {
         "id": "cli-surface",
         "name": "CLI parser, help catalog, status, setup, init and changed-map",
         "when": [
