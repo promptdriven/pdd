@@ -26,7 +26,6 @@ Your agent reads these files. They are the full rules.
 - [Product roadmaps](../skills/pdd/references/product.md): maps, plans and contracts for a product with several parts.
 - [Ports and CLI](../skills/pdd/references/ports-and-cli.md): fakes for outside services, command-line programs and `pdd mcp`.
 - [UI and screens](../skills/pdd/references/ui-and-screens.md): screens, `.ui.svg` drawings and previews.
-- [UI design craft](../skills/pdd/references/design-craft.md): layout, type, colors and realistic sample data.
 - [Verification](../skills/pdd/references/verification.md): real-path tests and `pdd prove`.
 - [Formal verification](../skills/pdd/references/formal.md): checks for modules with strict rules.
 

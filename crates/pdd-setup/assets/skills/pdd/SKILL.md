@@ -30,7 +30,7 @@ In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned mo
 
 - **Root fix + missing guard:** Always fix both the defect and the test or guard that missed it.
 - **Pure code bugs:** Check ownership first and state `Defect:` and `Not caught because:`. If the owning prompt is already right (a pure code bug), skip Step 3's pre-code pause and go straight to Red→Green TDD (failing regression test on unpatched code → fix → pass).
-- **Features and prompt bugs:** Load [references/prompting.md](references/prompting.md) and [references/stories.md](references/stories.md) on demand (plus [references/ports-and-cli.md](references/ports-and-cli.md) for external ports/CLIs, and [references/ui-and-screens.md](references/ui-and-screens.md) with [references/design-craft.md](references/design-craft.md) scoped to app size for UI screens).
+- **Features and prompt bugs:** Load [references/prompting.md](references/prompting.md) and [references/stories.md](references/stories.md) on demand (plus [references/ports-and-cli.md](references/ports-and-cli.md) for external ports/CLIs, and [references/ui-and-screens.md](references/ui-and-screens.md) for UI screens).
 - Keep **100% Truth**: an owned file's `.prompt.md` covers 100% of that file with a top-of-file `// Prompt: <path>` header (first 4 KiB, followed by a blank line). Hybrid brownfield PRs may pair clean PDD modules with surgical unowned legacy wiring verified natively.
 - Run offline `pdd lint` first (blocking structural facts), optional advisory `pdd lint --ai` (exits `0` on AI warnings; inside `/pdd`, run `--ai-emit-pack` / `--ai-emit-verify` / `--ai-apply` with a native fresh read-only subagent instead of spawning nested CLIs), then `pdd test` (inspect receipts with `pdd test --read --details`). Expected values come from the Story and the person — never weaken a criterion or test to force a pass.
 - **Two-strike service stop rule:** If `pdd test` fails twice for a non-prompt/service reason (exit `5` unavailable/auth/quota, unfixable server exit `4`, or unresolved exit `3` after `--read`), stop retrying and report the command, exit code, and sanitized error (`Not proved`). Keep normal repair loops for behavior failures (exit `1`) and fixable local scenario/lint refusals.
@@ -63,8 +63,7 @@ Load [references/verification.md](references/verification.md) before finalizing 
 | Stories, compact scenario JSON, targets, operators, schemas & budgets | [references/stories.md](references/stories.md) |
 | Multi-part product maps, plans, contracts & `--through prompt-pr` | [references/product.md](references/product.md) |
 | External fakes, DB/HTTP/CLI, `--live-local`, 3-Port Rule, telemetry & `pdd mcp` | [references/ports-and-cli.md](references/ports-and-cli.md) |
-| Plain-prose UI screens, realistic `.ui.svg` mockups, preview self-check & direct `pdd` | [references/ui-and-screens.md](references/ui-and-screens.md) |
-| Visual hierarchy, typography (`>= 16px`), scoped CSS & multi-view tokens/nav/charts | [references/design-craft.md](references/design-craft.md) |
+| UI screens: prose, `.ui.svg` mockups, timers, keys & previews | [references/ui-and-screens.md](references/ui-and-screens.md) |
 | Native tests, Feature Map (`verify.paths`), `pdd prove` & Deliberate-Break Probe | [references/verification.md](references/verification.md) |
 | Code-bound formal verification (zero-install PRNG/grid default, 3-tier stack & mutation control) | [references/formal.md](references/formal.md) |
 | Root-cause issue fixing, 10-line Fork Cards & real-artifact verification | [references/SOLVE.md](references/SOLVE.md) |

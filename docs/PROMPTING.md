@@ -82,8 +82,12 @@ Own the Tic-Tac-Toe game state and screen.
 
 ## Screen
 
-- Show status text: `"Player X's turn"`, `"Player O's turn"`, `"Player X wins!"`, `"Player O wins!"`, or `"Draw!"`.
-- Render a 3x3 grid of cell buttons (`cell-0` through `cell-8`) and a `"New Game"` button below the board.
+- Show the status in a paragraph with id `status`: `"Player X's turn"`, `"Player O's turn"`, `"Player X wins!"`, `"Player O wins!"` or `"Draw!"`.
+- Show the 9 squares as buttons with ids `cell-0` to `cell-8`. Show a `"New Game"` button with id `new-game` below the board.
+
+## Appearance
+
+![Empty board, X to play](views/board__stacked.ui.svg)
 ```
 
 A good prompt:
@@ -147,7 +151,7 @@ Your agent writes these cases in `tests/<slug>.json` and shows you a plain summa
     {
       "id": "x-plays-top-left",
       "op": "handle_event",
-      "input": { "state": { "$step": "open-board#/state" }, "event": { "id": "cell-0" } },
+      "input": { "state": { "$step": "open-board#/state" }, "event": { "kind": "button", "target": "cell-0", "value": null } },
       "checks": {
         "2": [
           ["html_text", "button#cell-0", "=", "X"],
@@ -205,7 +209,7 @@ Your coding agent follows stricter technical contracts bundled inside `/pdd`. Yo
 
 - [Prompting specification for agents](../skills/pdd/references/prompting.md) — Module ownership, `// Prompt:` headers, 100% Truth, `kind: native-only`, and approvals.
 - [Story specification for agents](../skills/pdd/references/stories.md) — Stories, compact JSON test format, check targets, and operators.
-- [UI screens and design craft](../skills/pdd/references/ui-and-screens.md) — Plain-prose UI screens, `.ui.svg` mockups, and HTML checks.
+- [UI screens](../skills/pdd/references/ui-and-screens.md) — Screens in plain prose with a `.ui.svg` mockup, timers and keys.
 - [The `/pdd` skill](../skills/pdd/SKILL.md) — The workflow your agent follows.
 
 In your terminal, `pdd help prompting` prints a short reminder and the paths to the installed guides.
