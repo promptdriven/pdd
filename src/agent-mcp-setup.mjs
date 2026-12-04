@@ -14,7 +14,7 @@ const same = (actual, wanted) => object(actual) && Object.entries(wanted).every(
 const displayPath = (filePath, home) => shortenHomePath(filePath, home);
 
 // Recognize a previously registered PDD MCP server (e.g. pointing to an older Node or package path)
-// so setup updates stale entries cleanly instead of failing on upgrades.
+// so setup updates stale entries cleanly instead of failing on updates.
 function isStalePddEntry(entry) {
   if (!object(entry)) return false;
   const cmd = typeof entry.command === 'string' ? entry.command : '';
@@ -97,8 +97,8 @@ function replaceTomlPddSection(before, wantedBlock) {
   return merged.endsWith('\n') ? merged : `${merged}\n`;
 }
 
-function planConfig({ name, file, boundary, wanted, toml, home, upgradeOnly = false }) {
-  if (upgradeOnly) {
+function planConfig({ name, file, boundary, wanted, toml, home, updateOnly = false }) {
+  if (updateOnly) {
     let st;
     try { st = lstatSync(file); }
     catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
@@ -110,16 +110,16 @@ function planConfig({ name, file, boundary, wanted, toml, home, upgradeOnly = fa
   const jsonText = before ? before.replace(/^\uFEFF/, '') : '';
   try { data = toml ? parse(before ?? '') : (jsonText.trim() ? JSON.parse(jsonText) : {}); }
   catch {
-    if (upgradeOnly && !/\bpdd\b/i.test(before ?? '')) return null;
+    if (updateOnly && !/\bpdd\b/i.test(before ?? '')) return null;
     throw new Error(`${file} contains malformed ${toml ? 'TOML' : 'JSON'}; fix it before running pdd setup again.`);
   }
   if (!object(data)) {
-    if (upgradeOnly) return null;
+    if (updateOnly) return null;
     throw new Error(`${file} must contain an object.`);
   }
   const key = toml ? 'mcp_servers' : 'mcpServers';
   if (data[key] !== undefined && !object(data[key])) {
-    if (upgradeOnly) return null;
+    if (updateOnly) return null;
     throw new Error(`${file}: ${key} must be an object.`);
   }
   const existing = data[key]?.pdd;
@@ -127,11 +127,11 @@ function planConfig({ name, file, boundary, wanted, toml, home, upgradeOnly = fa
   if (existing !== undefined) {
     if (same(existing, wanted)) return null;
     if (!isStalePddEntry(existing)) {
-      if (upgradeOnly) return null;
+      if (updateOnly) return null;
       throw new Error(`${file} already has a different pdd MCP server; resolve that entry manually before running pdd setup again.`);
     }
     updating = true;
-  } else if (upgradeOnly) {
+  } else if (updateOnly) {
     return null;
   }
 
@@ -174,7 +174,7 @@ export async function setupAgentMcp(
     confirm,
     interactive = Boolean(confirm) || Boolean(stdin.isTTY && stdout.isTTY),
     yes = false,
-    upgradeOnly = false,
+    updateOnly = false,
   } = {},
 ) {
   const say = value => stdout.write(`${value}\n`);
@@ -227,7 +227,7 @@ export async function setupAgentMcp(
   let hadError = false;
   for (const candidate of candidates) {
     try {
-      const planned = planConfig({ ...candidate, home, upgradeOnly });
+      const planned = planConfig({ ...candidate, home, updateOnly });
       if (planned) changes.push(planned);
     } catch (error) {
       const warning = error.code === 'PDD_MCP_SYMLINK';
@@ -237,7 +237,7 @@ export async function setupAgentMcp(
   }
 
   if (!changes.length) {
-    if (!hadError && !upgradeOnly) {
+    if (!hadError && !updateOnly) {
       say(candidates.length
         ? 'PDD MCP tools already registered. No config change.'
         : 'No Codex, Claude Code, Gemini or Antigravity installation found. No config change.');
@@ -245,7 +245,7 @@ export async function setupAgentMcp(
     return hadError ? 1 : 0;
   }
 
-  if (!upgradeOnly) {
+  if (!updateOnly) {
     const padWidth = Math.max(14, ...changes.map(change => change.name.length + 2));
     say('MCP tools to register (pdd mcp):');
     for (const change of changes) {

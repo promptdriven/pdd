@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { collectDoctorReport, formatDoctorReport, runDoctor } from '../src/setup/doctor.mjs';
-import { runCliUpgrade } from '../src/setup/cli-upgrade.mjs';
+import { runCliUpdate } from '../src/setup/cli-update.mjs';
 import { setupSkills } from '../src/shared/skills-install.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -201,7 +201,7 @@ test('Test B (Login vs interactive shell PATH split): catches older 0.1.42 in lo
   assert.deepEqual(snapshotTree(fx.home), beforeHome, 'live doctor wrote 0 files to $HOME');
 });
 
-test('Test C (Dual installs across Volta + nvm + conda/Python): doctor, setup, and upgrade detect every duplicate and emit exact per-manager cleanup commands', async t => {
+test('Test C (Dual installs across Volta + nvm + conda/Python): doctor, setup, and update detect every duplicate and emit exact per-manager cleanup commands', async t => {
   const fx = makeHealthyLaptop(t);
 
   // Stale Volta install
@@ -261,7 +261,7 @@ test('Test C (Dual installs across Volta + nvm + conda/Python): doctor, setup, a
   assert.match(setupRes.stderr, /npm uninstall -g @promptdriven\/pdd --prefix/);
   assert.match(setupRes.stderr, /pip uninstall pdd-cli/);
 
-  // 3. `pdd upgrade` (`runCliUpgrade`) proactively warns on stderr when competing installs exist!
+  // 3. `pdd update` (`runCliUpdate`) proactively warns on stderr when competing installs exist!
   const fakePrefix = join(fx.root, 'npm-global');
   const fakePkgRoot = join(fakePrefix, 'lib/node_modules/@promptdriven/pdd');
   mkdirSync(join(fakePkgRoot, 'bin'), { recursive: true });
@@ -269,7 +269,7 @@ test('Test C (Dual installs across Volta + nvm + conda/Python): doctor, setup, a
   writeFileSync(join(fakePkgRoot, 'bin/pdd.mjs'), '#!/usr/bin/env node\n', { mode: 0o755 });
   let upOut = '';
   let upErr = '';
-  const upRes = await runCliUpgrade(
+  const upRes = await runCliUpdate(
     {
       packageRoot: fakePkgRoot,
       cwd: fx.cwd,

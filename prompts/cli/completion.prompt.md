@@ -1,6 +1,6 @@
 # Local shell completion
 
-Own `src/completion.mjs`; export `renderCompletion(shell)`. Derive suggestions only from the local [Command catalog](command-catalog.prompt.md), including supported option names, option choices, and shell operands. Return a newline-terminated `bash` or `zsh` script, otherwise `TypeError`. Shell scripts must be usable when loaded by that shell. Do not suggest excluded, hidden, quiet, or removed commands (`check`, `try`, `sim`, `simulate`, `workflow`, `approve`, `files`, `update`), and do not invoke any application or backend during completion.
+Own `src/completion.mjs`; export `renderCompletion(shell)`. Derive suggestions only from the local [Command catalog](command-catalog.prompt.md), including supported option names, option choices, and shell operands. Return a newline-terminated `bash` or `zsh` script, otherwise `TypeError`. Shell scripts must be usable when loaded by that shell. Do not suggest excluded, hidden, quiet, or removed commands (`check`, `try`, `sim`, `simulate`, `workflow`, `approve`, `files`), and do not invoke any application or backend during completion.
 
 ## Domain decisions
 

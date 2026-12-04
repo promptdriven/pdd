@@ -618,7 +618,7 @@ jobs:
           echo "Timed out waiting for npm to serve $EXPECTED_VERSION" >&2
           exit 1
 
-      - name: Install live from npm, run expect checks, and verify real upgrade
+      - name: Install live from npm, run expect checks, and verify real update
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}
@@ -654,14 +654,14 @@ jobs:
           git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
           (cd "$smoke_dir/harbor" && "$pdd" lint --json >/dev/null && "$pdd" status --json >/dev/null && "$pdd" status --files --json >/dev/null)
 
-          # Real upgrade verification from previous release (stable) or latest -> next (rc).
+          # Real update verification from previous release (stable) or latest -> next (rc).
           export HOME="$smoke_dir/upg-home" PDD_STATE_DIR="$smoke_dir/upg-state" PATH="$smoke_dir/upg/bin:$orig_path"
           mkdir -p "$HOME/.gemini/config" "$PDD_STATE_DIR"
           if [ "$IS_PRERELEASE" = "true" ]; then
             npm install --global --prefix "$smoke_dir/upg" --ignore-scripts --no-audit --no-fund "@promptdriven/pdd@latest"
             "$smoke_dir/upg/bin/pdd" setup --yes >/dev/null
             npm install --global --prefix "$smoke_dir/upg" --ignore-scripts --no-audit --no-fund "@promptdriven/pdd@$DIST_TAG"
-            "$smoke_dir/upg/bin/pdd" setup --upgrade
+            "$smoke_dir/upg/bin/pdd" setup --update
           else
             prev_ver=$(npm view @promptdriven/pdd versions --json --registry https://registry.npmjs.org \
               | node --input-type=module -e '
@@ -673,7 +673,13 @@ jobs:
             test -n "$prev_ver"
             npm install --global --prefix "$smoke_dir/upg" --ignore-scripts --no-audit --no-fund "@promptdriven/pdd@$prev_ver"
             "$smoke_dir/upg/bin/pdd" setup --yes >/dev/null
-            env -u PDD_NO_UPDATE_CHECK "$smoke_dir/upg/bin/pdd" upgrade
+            if "$smoke_dir/upg/bin/pdd" update --help >/dev/null 2>&1; then
+              env -u PDD_NO_UPDATE_CHECK "$smoke_dir/upg/bin/pdd" update
+            else
+              # PDD 0.1.60 and earlier use the old command for the handoff.
+              env -u PDD_NO_UPDATE_CHECK "$smoke_dir/upg/bin/pdd" upgrade
+              "$smoke_dir/upg/bin/pdd" setup --update
+            fi
           fi
           test "$(PDD_REQUIRE_RUST=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/upg-ver.err"
@@ -751,7 +757,7 @@ jobs:
             "$smoke_dir/venv/bin/pdd" setup --yes >"$smoke_dir/setup.out"
             grep -q "Done!" "$smoke_dir/setup.out"
             upg_status=0
-            "$smoke_dir/venv/bin/pdd" upgrade >"$smoke_dir/upg.out" 2>"$smoke_dir/upg.err" || upg_status=$?
+            "$smoke_dir/venv/bin/pdd" update >"$smoke_dir/upg.out" 2>"$smoke_dir/upg.err" || upg_status=$?
             test "$upg_status" -eq 1
             grep -q "pip install -U pdd-cli" "$smoke_dir/upg.err"
           fi

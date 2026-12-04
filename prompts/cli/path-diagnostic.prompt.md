@@ -36,7 +36,7 @@ All exported functions are strictly read-only: they never write files, delete bi
   - **Actionable single-command remediation & output sanitization:** compute a copy-pasteable, shell-safe cleanup command for every non-current install based on kind (`volta uninstall @promptdriven/pdd` / `volta uninstall pdd`, `npm uninstall -g @promptdriven/pdd [--prefix '...']`, `npm uninstall -g pdd [--prefix '...']`, `pnpm remove -g @promptdriven/pdd`, `brew uninstall pdd`, `uv tool uninstall pdd-cli`, `pipx uninstall pdd-cli`, `pip uninstall pdd-cli`, Git-checkout PATH removal hint, or `rm -f <quoted-path>`). Never wrap `~` inside single quotes; quote paths safely (using ANSI-C `$'...'` escaping when control characters are present) and strip ANSI/control characters from all formatted warning lines. Handle missing or empty `$HOME` cleanly without scanning relative `cwd` paths.
 - **Proactive warnings (`formatDualInstallWarnings` & `formatHostInstallWarnings`):**
   - Return `[]` when `diagnosis.hasConflict` is `false`.
-  - Otherwise return concise warning lines naming each duplicate install, login-shell split, or unscoped npm `"pdd"` conflict with its single-command remediation and a pointer to `pdd doctor`. Used by `pdd setup` and `pdd upgrade` (never by `pdd --version`).
+  - Otherwise return concise warning lines naming each duplicate install, login-shell split, or unscoped npm `"pdd"` conflict with its single-command remediation and a pointer to `pdd doctor`. Used by `pdd setup` and `pdd update` (never by `pdd --version`).
 
 ## Public contract
 
@@ -56,4 +56,4 @@ All exported functions are strictly read-only: they never write files, delete bi
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - Uses [CLI format helpers](cli-format.prompt.md) (re-exporting `shortenHomePath`), [install kind](install-kind.prompt.md) (`classifyInstallKind`, `quoteShellArg`, `resolveInstalledRoot`), and `src/shared/package-root.mjs`.
-- Navigation only: [CLI](pdd-cli.prompt.md), [Host doctor](doctor.prompt.md), and [CLI upgrade](cli-upgrade.prompt.md) consume these helpers.
+- Navigation only: [CLI](pdd-cli.prompt.md), [Host doctor](doctor.prompt.md), and [CLI update](cli-update.prompt.md) consume these helpers.

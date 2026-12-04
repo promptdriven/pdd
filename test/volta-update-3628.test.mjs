@@ -17,7 +17,7 @@ import {
   resolveVoltaNpmBin,
   scrubVoltaEnv,
 } from '../src/shared/install-kind.mjs';
-import { runCliUpgrade as runSetupCliUpgrade } from '../src/setup/cli-upgrade.mjs';
+import { runCliUpdate as runSetupCliUpdate } from '../src/setup/cli-update.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PY_NO_BYTECODE_ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
@@ -140,7 +140,7 @@ test('#3628 scrubVoltaEnv strips _VOLTA_TOOL_RECURSION, VOLTA_UNSAFE_GLOBAL, and
   assert.equal(cleaned.HOME, '/home/dev');
 });
 
-test('#3628 src/setup/cli-upgrade.mjs upgrades scoped Volta install via <voltaHome>/bin/npm without --prefix and scrubs Volta env', async t => {
+test('#3628 src/setup/cli-update.mjs updates scoped Volta install via <voltaHome>/bin/npm without --prefix and scrubs Volta env', async t => {
   const { voltaHome, home, stateDir, pkgRoot } = makeVoltaFixture(t, { packageName: '@promptdriven/pdd', version: '0.1.40' });
   const env = {
     HOME: home,
@@ -153,7 +153,7 @@ test('#3628 src/setup/cli-upgrade.mjs upgrades scoped Volta install via <voltaHo
   const calls = [];
   let syncedRoot = null;
   let out = '', err = '';
-  const res = await runSetupCliUpgrade(
+  const res = await runSetupCliUpdate(
     {
       packageRoot: pkgRoot,
       env,
@@ -186,10 +186,10 @@ test('#3628 src/setup/cli-upgrade.mjs upgrades scoped Volta install via <voltaHo
   assert.equal('npm_config_prefix' in calls[0].env, false);
   assert.equal(calls[0].env.VOLTA_HOME, voltaHome);
   assert.equal(syncedRoot, pkgRoot);
-  assert.match(out, /Upgraded pdd 0\.1\.40 -> 0\.2\.0/);
+  assert.match(out, /Updated pdd 0\.1\.40 -> 0\.2\.0/);
 });
 
-test('#3628 src/setup/cli-upgrade.mjs migrates legacy unscoped pdd -> @promptdriven/pdd under Volta without --prefix and formats Volta-safe recovery', async t => {
+test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriven/pdd under Volta without --prefix and formats Volta-safe recovery', async t => {
   const { voltaHome, home, stateDir, pkgRoot } = makeVoltaFixture(t, { packageName: 'pdd', version: '0.2.0' });
   const env = {
     HOME: home,
@@ -202,7 +202,7 @@ test('#3628 src/setup/cli-upgrade.mjs migrates legacy unscoped pdd -> @promptdri
   const calls = [];
   let syncedRoot = null;
   let out = '', err = '';
-  const res = await runSetupCliUpgrade(
+  const res = await runSetupCliUpdate(
     {
       packageRoot: pkgRoot,
       env,
@@ -243,11 +243,11 @@ test('#3628 src/setup/cli-upgrade.mjs migrates legacy unscoped pdd -> @promptdri
     assert.equal(call.env.VOLTA_HOME, voltaHome);
   }
   assert.equal(syncedRoot, scopedRoot, 'targetPkgRoot re-resolved to scoped packages/@promptdriven/pdd');
-  assert.match(out, /Upgraded pdd 0\.2\.0 -> 0\.2\.0/);
+  assert.match(out, /Updated pdd 0\.2\.0 -> 0\.2\.0/);
 
   // Failure recovery messages under Volta must NEVER contain `--prefix`.
   let failErr = '';
-  const failRes = await runSetupCliUpgrade(
+  const failRes = await runSetupCliUpdate(
     {
       packageRoot: scopedRoot,
       env,
@@ -263,13 +263,13 @@ test('#3628 src/setup/cli-upgrade.mjs migrates legacy unscoped pdd -> @promptdri
   assert.match(failErr, /npm install -g --ignore-scripts @promptdriven\/pdd@0\.3\.0 && pdd setup/);
 });
 
-test('#3628/#3645 runCliUpgrade upgrades Volta installs without --prefix, scrubs env, and delegates setup --upgrade to newly installed binary', async t => {
+test('#3628/#3645 runCliUpdate updates Volta installs without --prefix, scrubs env, and delegates setup --update to newly installed binary', async t => {
   const { voltaHome, home, stateDir, pkgRoot: scopedRoot } = makeVoltaFixture(t, { packageName: '@promptdriven/pdd', version: '0.2.0' });
 
-  // runSetupCliUpgrade on scoped Volta install delegates `setup --upgrade` with scrubbed Volta env + Volta-safe failure text.
+  // runSetupCliUpdate on scoped Volta install delegates `setup --update` with scrubbed Volta env + Volta-safe failure text.
   const cliCalls = [];
   let cliOut = '', cliErr = '';
-  const cliOk = await runSetupCliUpgrade(
+  const cliOk = await runSetupCliUpdate(
     {
       packageRoot: scopedRoot,
       env: { HOME: home, PDD_STATE_DIR: stateDir, _VOLTA_TOOL_RECURSION: '1', VOLTA_UNSAFE_GLOBAL: '1', npm_config_prefix: '/bad' },
@@ -289,7 +289,7 @@ test('#3628/#3645 runCliUpgrade upgrades Volta installs without --prefix, scrubs
   assert.equal(cliCalls.length, 2);
   assert.equal(cliCalls[0].cmd, join(voltaHome, 'bin', 'npm'));
   assert.equal(cliCalls[1].cmd, process.execPath);
-  assert.deepEqual(cliCalls[1].args, [join(scopedRoot, 'bin/pdd.mjs'), 'setup', '--upgrade']);
+  assert.deepEqual(cliCalls[1].args, [join(scopedRoot, 'bin/pdd.mjs'), 'setup', '--update']);
   for (const call of cliCalls) {
     assert.equal(call.args.includes('--prefix'), false);
     assert.equal('_VOLTA_TOOL_RECURSION' in call.env, false);
@@ -300,7 +300,7 @@ test('#3628/#3645 runCliUpgrade upgrades Volta installs without --prefix, scrubs
 
   // Failure recovery under Volta falls back npm -> github tag and NEVER prints `--prefix`.
   let failErr = '';
-  const cliFail = await runSetupCliUpgrade(
+  const cliFail = await runSetupCliUpdate(
     {
       packageRoot: scopedRoot,
       env: { HOME: home, PDD_STATE_DIR: stateDir, _VOLTA_TOOL_RECURSION: '1', VOLTA_UNSAFE_GLOBAL: '1', npm_config_prefix: '/bad' },
@@ -332,7 +332,7 @@ test('#3628/#3645 runCliUpgrade upgrades Volta installs without --prefix, scrubs
 
   // 2. Signal-killed child (`status: null, signal: 'SIGKILL'`) fails with exitCode 1 (never treated as 0).
   let sigErr = '';
-  const sigRes = await runSetupCliUpgrade({
+  const sigRes = await runSetupCliUpdate({
     packageRoot: scopedRoot,
     env: { HOME: home, PDD_STATE_DIR: stateDir },
     stdout: { write() {} },

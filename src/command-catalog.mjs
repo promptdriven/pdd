@@ -25,7 +25,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
       "  pdd prove [--base REF]         Run lint, tests & verify paths before a PR.",
       "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-      "  pdd upgrade [--main]           Update global pdd & installed /pdd skill.",
+      "  pdd update [--main]            Update global pdd & installed /pdd skill.",
     ]),
     group("Product (pdd product --help)", [
       "  pdd product status|next|start  Plan and track multi-part products.",
@@ -122,8 +122,8 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  2  Invalid options or outside a Git repository",
       "  3  Not proved (missing runner, capability, base ref, or unmapped edit)",
     ].join('\n'),
-    upgrade: [
-      "Usage: pdd upgrade [--main]",
+    update: [
+      "Usage: pdd update [--main]",
       "",
       "Update a global npm or Volta @promptdriven/pdd install and refresh skills.",
       "Pass --main to install the latest commit on promptdriven/pdd main.",
@@ -239,7 +239,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
 });
 const routes = [
   // Core PDD workflow
-  { id: 'setup', prefix: ['setup'], local: 'setup', operands: [], options: [{ name: '--yes', kind: 'flag' }, { name: '--skills-dir', kind: 'text' }, { name: '--upgrade', kind: 'flag', hidden: true }],
+  { id: 'setup', prefix: ['setup'], local: 'setup', operands: [], options: [{ name: '--yes', kind: 'flag' }, { name: '--skills-dir', kind: 'text' }, { name: '--update', kind: 'flag', hidden: true }],
     forms: [form('pdd setup [--yes] [--skills-dir PATH]', 'Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting.')] },
   { id: 'init', prefix: ['init'], local: 'init', operands: [], options: [],
     forms: [form('pdd init', "Add or refresh the 4-line PDD block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore.")] },
@@ -371,8 +371,8 @@ const routes = [
     forms: [form('pdd jobs', 'List active and waiting interpreter jobs on this machine without contacting the interpreter.')] },
   { id: 'mcp', prefix: ['mcp'], local: 'mcp', operands: [], options: [],
     forms: [form('pdd mcp', 'Serve the current repository’s Try tools over stdio MCP.')] },
-  { id: 'upgrade', prefix: ['upgrade'], local: 'upgrade', operands: [], options: [{ name: '--main', kind: 'flag' }],
-    forms: [form('pdd upgrade [--main]', 'Upgrade a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills.')] },
+  { id: 'update', prefix: ['update'], local: 'update', operands: [], options: [{ name: '--main', kind: 'flag' }],
+    forms: [form('pdd update [--main]', 'Update a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills.')] },
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },
   // Cloud accounts
@@ -507,7 +507,6 @@ export const REMOVED_COMMANDS = Object.freeze([
   retired(['contracts'], 'Link contracts/*.md under ## Dependencies and run pdd lint instead.'),
   retired(['product', 'contracts'], 'Link contracts/*.md under ## Dependencies and run pdd lint instead.'),
   retired(['files'], 'Run pdd status --files instead.'),
-  retired(['update'], 'Run pdd status --changed instead (or pdd upgrade to update pdd).'),
 ]);
 export const PUBLIC_COMMAND_ROUTES = Object.freeze(routes.map(route => Object.freeze({ ...route,
   prefix: Object.freeze(route.prefix), ...(route.quiet ? { quiet: Object.freeze(route.quiet) } : {}),

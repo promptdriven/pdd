@@ -1635,18 +1635,18 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
 }
 
 #[test]
-fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
-    // 1. #3802 removed `pdd upgrade --check`; parser accepts `pdd upgrade --main` and rejects `--check`.
-    assert!(parse_argv(&["upgrade".to_string(), "--check".to_string()], |_| None).is_err());
+fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
+    // 1. #3802 removed `pdd update --check`; parser accepts `pdd update --main` and rejects `--check`.
+    assert!(parse_argv(&["update".to_string(), "--check".to_string()], |_| None).is_err());
     let plan =
-        parse_argv(&["upgrade".to_string(), "--main".to_string()], |_| None).expect("parse --main");
-    assert_eq!(plan.command_id, "upgrade");
+        parse_argv(&["update".to_string(), "--main".to_string()], |_| None).expect("parse --main");
+    assert_eq!(plan.command_id, "update");
     assert!(plan.options.contains_key("--main"));
 
-    let help = render_help(&["upgrade".to_string()], "");
+    let help = render_help(&["update".to_string()], "");
     assert!(
-        help.contains("pdd upgrade [--main]"),
-        "upgrade --help missing 0.1.57 form: {help}"
+        help.contains("pdd update [--main]"),
+        "update --help missing the --main form: {help}"
     );
 
     // 2. Real compiled binary with `PDD_PACKAGE_ROOT` pointing at an npm-global JS dir + canary `npm` on PATH.
@@ -1681,9 +1681,9 @@ fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
         fs::set_permissions(&npm_spy, perms).unwrap();
 
         let pdd_bin = env!("CARGO_BIN_EXE_pdd");
-        // Verify `pdd upgrade` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
+        // Verify `pdd update` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
         let out = Command::new(pdd_bin)
-            .args(["upgrade", "--help"])
+            .args(["update", "--help"])
             .current_dir(tmp.path())
             .env_clear()
             .env("HOME", &home)
@@ -1695,7 +1695,7 @@ fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
         assert_ne!(
             out.status.code(),
             Some(2),
-            "pdd upgrade --check must be recognized, stderr={}",
+            "pdd update --help must be recognized, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(

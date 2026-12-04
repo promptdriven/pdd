@@ -31,9 +31,9 @@ try {
   console.error(`mcp_config.json invalid JSON after setup: ${err.message}`);
   process.exit(1);
 }
-const upg = spawnSync(cmd, ['setup', '--upgrade'], { encoding: 'utf8', timeout: 60_000 });
-if (upg.status !== 0) {
-  console.error(`setup --upgrade failed (exit ${upg.status}): ${(upg.stderr || upg.stdout || '').trim()}`);
-  process.exit(upg.status ?? 1);
+const update = spawnSync(cmd, ['setup', '--update'], { encoding: 'utf8', timeout: 60_000 });
+if (update.status !== 0) {
+  console.error(`setup --update failed (exit ${update.status}): ${(update.stderr || update.stdout || '').trim()}`);
+  process.exit(update.status ?? 1);
 }
 console.log('MESSY_HOME_OK');
