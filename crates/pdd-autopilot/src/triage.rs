@@ -445,12 +445,18 @@ impl<'a> Preview<'a> {
                     .ok_or("Classifier returned no bucket")?;
                 let mut row = classification.clone();
                 row["issue"] = quarantined[0]["number"].clone();
-                let target = if bucket == "group_together" {
-                    "needs_beef"
-                } else {
-                    bucket.as_str()
-                };
-                plan[target]
+                if bucket == "group_together" {
+                    row["parent"] = row["issue"].clone();
+                    let siblings: BTreeSet<u64> = row["group_with"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_u64)
+                        .filter(|number| *number > 0 && Some(*number) != row["issue"].as_u64())
+                        .collect();
+                    row["children"] = json!(siblings);
+                }
+                plan[bucket.as_str()]
                     .as_array_mut()
                     .ok_or("Classifier returned an unknown bucket")?
                     .push(row);
@@ -511,18 +517,18 @@ impl<'a> Preview<'a> {
                     }
                     first += batch.len();
                 }
-                flag_collisions(
-                    &mut plan,
-                    read_active_workers(self.state, &self.repo.full_name)
-                        .into_iter()
-                        .map(|worker| WorkerScope {
-                            issue: Some(worker.issue),
-                            touched_files: worker.touched_files,
-                            worktree_path: Some(worker.worktree_path),
-                        })
-                        .collect(),
-                );
             }
+            flag_collisions(
+                &mut plan,
+                read_active_workers(self.state, &self.repo.full_name)
+                    .into_iter()
+                    .map(|worker| WorkerScope {
+                        issue: Some(worker.issue),
+                        touched_files: worker.touched_files,
+                        worktree_path: Some(worker.worktree_path),
+                    })
+                    .collect(),
+            );
         }
         if is_tick && (!dry_run || no_pr) {
             self.record_dispositions(&bundle, &plan, issues, &previously_notified, dry_run)?;

@@ -101,7 +101,11 @@ pub(crate) fn cmd_tick(
         "{}.tick.lock",
         short_hash(&repo.full_name.to_ascii_lowercase())
     ));
-    let lock_ttl = (wf.config.timeout_minutes.max(30)) * 60_000;
+    let lock_ttl = if dry_run || wf.source == "bundled" {
+        i64::MAX
+    } else {
+        wf.config.timeout_minutes.max(30) * 60_000
+    };
     let lock = acquire_local_tick_lock(&lock_path, lock_ttl, input.now_override_ms, None)
         .map_err(|e| (1, e, "lock_error".to_string()))?;
     if !lock.acquired {

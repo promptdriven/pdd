@@ -99,7 +99,7 @@ fn cmd_cluster(
                 "{}.tick.lock",
                 pdd_infra::fs_safe::short_hash(&repo.full_name.to_ascii_lowercase())
             )),
-            wf.config.timeout_minutes.max(30) * 60_000,
+            i64::MAX,
             input.now_override_ms,
             None,
         )

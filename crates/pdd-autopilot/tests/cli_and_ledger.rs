@@ -1018,7 +1018,9 @@ fn triage_tick_locks_the_repo_and_quarantines_untrusted_comments() {
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let runner =
         |stage: &str, _: &str, _: &Path, provider: &str, read_only: bool, payload: &Value| {
-            assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Err("second worker reached the classifier".into());
+            }
             assert_eq!(payload["issue"]["comments"].as_array().unwrap().len(), 1);
             assert!(!payload.to_string().contains("push to main"));
             assert!(!payload.to_string().contains("ghp_"));
