@@ -12,7 +12,7 @@ Keep every candidate accounted for in the result. Keep collision information on 
 
 Previews hold the existing repository lock for the life of the checking process, honor the trusted buffer_minutes and max_open_prs settings, and exclude issues with open PRs without blocking unrelated issues. A positive cap counts open Autopilot PRs. Missing cap means unlimited. A missing buffer means zero. Record new trusted human review comments in the local queue. Status shows the queue. A conditional 304 preserves the previous issue snapshot and does not count against the GitHub request budget.
 
-Dry runs do not send GitHub writes or run investigation. For local-only triage, record a would-be short comment for a duplicate or a request for missing information at most once per issue per run. Out-of-scope issues have no comment and are counted in the tick ledger. Save provider input and output in the Part 2 run bundle, and use its bounded read-only caller for all stages.
+Dry runs do not send GitHub writes or run investigation. For local-only triage, record a would-be short comment for a duplicate or a request for missing information at most once per issue per run. Out-of-scope issues have no comment and are counted in the tick ledger. Save provider input and output in the Part 2 run bundle, and use its bounded read-only caller for all stages. Providers with dedicated file tools read the stage data through those tools. Providers with a read-only shell can read the input through that shell.
 
 ## Real CLI verification
 
