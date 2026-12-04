@@ -362,7 +362,7 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     fs::write(
         &machine,
         json!({"roles": {
-            "builder": {"cli":"codex", "model":"configured-model"},
+            "builder": {"cli":"codex", "model":"configured-model", "effort":"medium"},
             "reviewer": {"cli":"codex"}
         }})
         .to_string(),
@@ -371,7 +371,8 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     let grant = "opaque-fixture-grant-round-one";
     fs::write(bin.join("grant"), grant).unwrap();
     let invoke = |role: &str, timeout: &str| {
-        Command::new(env!("CARGO_BIN_EXE_pdd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdd"));
+        command
             .env_clear()
             .current_dir(&repo)
             .env("HOME", home)
@@ -382,17 +383,11 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
             .env("PDD_CODEX_GATEWAY_GRANT", grant)
             .env("PDD_STAGE_OUT", "ambient.json")
             .env("PDD_MACHINE_CONFIG", &machine)
-            .args([
-                "autopilot",
-                "doctor",
-                "--probe",
-                role,
-                "--probe-timeout-ms",
-                timeout,
-                "--json",
-            ])
-            .output()
-            .unwrap()
+            .args(["autopilot", "doctor", "--probe", role, "--json"]);
+        if !timeout.is_empty() {
+            command.args(["--probe-timeout-ms", timeout]);
+        }
+        command.output().unwrap()
     };
     let command_args = |dir: &Path| {
         fs::read_to_string(dir.join("events.jsonl"))
@@ -470,11 +465,9 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     let out = invoke("reviewer", "2000");
     let result = output_json(&out);
     assert!(out.status.success(), "{result}");
-    assert_eq!(result["provider"], "claude");
-    assert_eq!(result["crossFamily"], true);
-    assert_eq!(result["reviewerReason"], "auto-cross-family");
-    let dir = Path::new(result["runDir"].as_str().unwrap());
-    assert!(command_args(dir)[0].contains(&json!("--no-session-persistence")));
+    assert_eq!(result["provider"], "codex");
+    assert_eq!(result["crossFamily"], false);
+    assert_eq!(result["reviewerReason"], "configured-reviewer");
 
     fs::write(
         &machine,
@@ -497,24 +490,20 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     assert!(!args[1].contains(&json!("--effort")));
     assert!(args[1].contains(&json!("--no-session-persistence")));
 
-    let fallback = output_json(&invoke("fast", "2000"));
-    // The default fast role follows detection while the explicit unavailable reviewer is reported.
-    assert!(fallback["ok"].as_bool().unwrap());
     fs::remove_file(bin.join("claude")).unwrap();
-    let fallback = output_json(&invoke("reviewer", "2000"));
-    assert_eq!(fallback["provider"], "codex");
-    assert!(fallback["providerFallback"]
-        .as_str()
-        .unwrap()
-        .contains("claude"));
+    assert_eq!(invoke("reviewer", "2000").status.code(), Some(2));
     let auto = workflow.replace("mode: observe", "mode: auto");
     save_workflow(&auto);
     assert_eq!(invoke("reviewer", "2000").status.code(), Some(2));
-    let auto = auto.replace(
-        "require_cross_family_in_auto: true",
-        "require_cross_family_in_auto: false",
-    );
-    save_workflow(&auto);
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex"},
+            "reviewer": {"cli":"codex"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let out = invoke("reviewer", "2000");
     assert!(out.status.success(), "{}", output_json(&out));
     assert_eq!(output_json(&out)["crossFamily"], false);
@@ -538,6 +527,13 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
         .join("worktree")
         .exists());
 
+    fs::write(&machine, r#"{"stop_frozen_after_hours":0.00005,"roles":{"builder":{"cli":"codex"},"reviewer":{"cli":"codex"}}}"#).unwrap();
+    let frozen = invoke("builder", "");
+    let frozen_result = output_json(&frozen);
+    assert_eq!(frozen.status.code(), Some(1), "{frozen_result}");
+    assert_eq!(frozen_result["failure"], "stalled");
+    assert!(frozen_result["durationMs"].as_u64().unwrap() < 1700);
+
     fs::write(bin.join("mode"), "outage").unwrap();
     let out = invoke("builder", "2000");
     assert_eq!(out.status.code(), Some(1));
@@ -552,10 +548,10 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     fs::write(
         &machine,
         json!({"roles": {
-            "builder": {"cli":"codex", "command":"pdd-codex", "model":"wrapped-model"},
+            "builder": {"cli":"codex", "command":"pdd-codex", "model":"wrapped-model", "effort":"medium"},
             "reviewer": {"cli":"claude", "command":custom},
             "intake": {"cli":"claude", "command":"pdd-claude"},
-            "fast": {"cli":"agy", "command":"pdd-agy"},
+            "fast": {"cli":"agy", "command":"pdd-agy", "effort":"low"},
         }})
         .to_string(),
     )

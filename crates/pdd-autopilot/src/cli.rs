@@ -144,6 +144,7 @@ fn cmd_cluster(
         true,
         &payload,
         state_root,
+        None,
     )
     .map_err(|e| (1, e, "cluster_failed".to_string()))?;
 
@@ -404,6 +405,7 @@ fn cmd_investigate(
             true,
             &json!({ "repo": repo_key, "breaker": breaker, "health": health, "recent_ledger": recent_ledger }),
             state_root,
+            None,
         )
         .map_err(|e| (1, e, "investigate_failed".to_string()))?;
         let valid_report = res.ok
@@ -481,6 +483,44 @@ fn cmd_investigate(
             "breaker": breaker,
             "report": report,
         }),
+        as_json,
+    ))
+}
+
+fn stop_issue(
+    input: &AutopilotCommandInput<'_>,
+    state_root: &Path,
+    as_json: bool,
+) -> Result<AutopilotCommandReply, (i32, String, String)> {
+    let issue = parse_int_flag(&input.args[0], 1, 1_000_000_000, "issue")
+        .map_err(|(code, msg)| (code, msg, "invalid_issue".into()))?;
+    if flag_bool(input.flags, &["clear-breaker", "clearBreaker"]) {
+        return Err((
+            2,
+            "An issue stop cannot clear the repository breaker.".into(),
+            "invalid_flag".into(),
+        ));
+    }
+    let repo =
+        resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
+    let id = crate::parallel::read_active_workers(state_root, &repo.full_name)
+        .into_iter()
+        .find(|worker| worker.issue == issue)
+        .and_then(|worker| worker.job_id)
+        .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+        .ok_or_else(|| {
+            (
+                1,
+                format!("No active Autopilot job for issue #{issue}."),
+                "job_not_found".into(),
+            )
+        })?;
+    crate::job_control::JobControl::request_stop(state_root, id)
+        .map_err(|e| (1, e, "job_state_error".into()))?;
+    Ok(make_reply(
+        0,
+        &format!("Stop requested for issue #{issue}."),
+        json!({"ok":true, "subcommand":"stop", "issue":issue, "stopRequested":true}),
         as_json,
     ))
 }
@@ -587,10 +627,36 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                         runner.as_ref(),
                         input.env,
                     );
+                    let jobs: Vec<_> = crate::parallel::read_active_workers(&state_root, &repo_key)
+                        .into_iter()
+                        .map(|worker| {
+                            let (activity, stop_requested) = worker.job_id.and_then(|id| uuid::Uuid::parse_str(&id).ok()).map(|id|
+                                crate::job_control::JobControl::status(&state_root, id)
+                            ).unwrap_or_default();
+                            let last_activity = activity.unwrap_or_else(|| {
+                                worker.started_at.parse().map(iso_from_ms).unwrap_or(worker.started_at)
+                            });
+                            json!({"issue":worker.issue, "lastActivity":last_activity, "stopRequested":stop_requested})
+                        }).collect();
+                    let job_text: String = jobs
+                        .iter()
+                        .map(|job| {
+                            format!(
+                                "\nIssue #{} last active {}{}.",
+                                job["issue"],
+                                job["lastActivity"].as_str().unwrap_or("unknown"),
+                                if job["stopRequested"] == true {
+                                    " (stop requested)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect();
                     Ok(make_reply(
                         0,
                         &format!(
-                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, capacity={}, ledger={}.",
+                            "Autopilot ({repo_key}): mode={effective_mode}, runner={}, breaker={}, capacity={}, ledger={}.{job_text}",
                             if running { "running" } else { "stopped" },
                             if breaker.active { "active" } else { "inactive" },
                             capacity.summary,
@@ -608,6 +674,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                             "breaker": breaker,
                             "runner": runner,
                             "capacity": capacity,
+                            "jobs": jobs,
                             "recentLedger": recent_ledger,
                         }),
                         as_json,
@@ -812,6 +879,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                 }
             }
         }
+        "stop" if !input.args.is_empty() => stop_issue(input, &state_root, as_json),
         "stop" => {
             let repo = resolve_pinned_repo(input.cwd).ok();
             let repo_key = repo

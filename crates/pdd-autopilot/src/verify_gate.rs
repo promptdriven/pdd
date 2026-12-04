@@ -526,19 +526,7 @@ fn run_step(
     let mut cmd_parts = vec![bin.to_string()];
     cmd_parts.extend_from_slice(args);
     let command = redact_outbound(&cmd_parts.join(" "), &[]);
-    let res = run_bounded_subprocess(
-        bin,
-        args,
-        cwd,
-        env,
-        "",
-        timeout_ms,
-        None,
-        500,
-        8 * 1024 * 1024,
-        None,
-        None,
-    );
+    let res = run_bounded_subprocess(bin, args, cwd, env, "", timeout_ms, 500, 8 * 1024 * 1024);
     let passed = res.exit_code == Some(0)
         && !res.timed_out
         && res.exit_signal.is_none()

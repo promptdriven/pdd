@@ -57,6 +57,8 @@ fn init_test_repo(max_triage: u32, max_concurrent: u32) -> (TempDir, PathBuf) {
         .replace("verify_command: \"\"", "verify_command: \"true\"")
         .replace("trusted_users: []", "trusted_users:\n  - alice")
         .replace("default: agy", "default: codex")
+        .replace("default: claude", "default: codex")
+        .replace("reviewer: \"\"", "reviewer: claude")
         .replace(
             "max_triage_per_tick: 10",
             &format!("max_triage_per_tick: {max_triage}"),
@@ -441,6 +443,7 @@ fn tick_low_ram_throttles_and_low_disk_prunes_stale_worktree_while_status_is_rea
         &state_root,
         "org/repo",
         ActiveWorkerRecord {
+            job_id: None,
             issue: 888,
             pid: std::process::id(),
             worktree_path: active_wt.to_string_lossy().into_owned(),
@@ -450,6 +453,10 @@ fn tick_low_ram_throttles_and_low_disk_prunes_stale_worktree_while_status_is_rea
     );
 
     let mut env = BTreeMap::new();
+    env.insert(
+        "HOME".into(),
+        repo.parent().unwrap().to_string_lossy().into_owned(),
+    );
     env.insert(
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_default(),
@@ -597,6 +604,10 @@ fn tick_batch_triages_past_out_of_scope_and_tracks_active_worker_lifecycle() {
     let state_root = tmp.path().join("state");
     fs::create_dir_all(&state_root).unwrap();
     let mut env = BTreeMap::new();
+    env.insert(
+        "HOME".into(),
+        repo.parent().unwrap().to_string_lossy().into_owned(),
+    );
     env.insert(
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_default(),
@@ -749,6 +760,10 @@ fn tick_parallel_pool_runs_disjoint_issues_concurrently_and_defers_stem_and_unkn
     fs::create_dir_all(&state_root).unwrap();
     let mut env = BTreeMap::new();
     env.insert(
+        "HOME".into(),
+        repo.parent().unwrap().to_string_lossy().into_owned(),
+    );
+    env.insert(
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_default(),
     );
@@ -886,6 +901,10 @@ fn tick_shepherd_throttles_on_low_ram_and_disk_before_claiming_pr() {
     let (_tmp, repo) = init_test_repo(5, 1);
     let state_root = _tmp.path().join("state");
     let mut env = BTreeMap::new();
+    env.insert(
+        "HOME".into(),
+        repo.parent().unwrap().to_string_lossy().into_owned(),
+    );
     env.insert(
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_default(),

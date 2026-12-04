@@ -4,7 +4,7 @@ use pdd_autopilot::workflow::{
 };
 
 #[test]
-fn cross_family_requirement_holds_for_all_installed_sets() {
+fn configured_reviewer_wins_for_all_installed_sets() {
     let (raw, _) = parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
     let mut config = validate_workflow_config(&raw).unwrap();
     let names = ["codex", "claude", "agy", "gemini"];
@@ -19,34 +19,21 @@ fn cross_family_requirement_holds_for_all_installed_sets() {
                     .filter(|(index, _)| mask & (1 << index) != 0)
                     .map(|(_, name)| name.to_string())
                     .collect();
-                let has_other_family = available
-                    .iter()
-                    .any(|name| config.providers.entries[name].family != *family);
-                for require_cross in [true, false] {
-                    config.require_cross_family_in_auto = require_cross;
-                    for mode in ["observe", "auto"] {
-                        for allow_same in [false, true] {
-                            let result = select_reviewer_provider(
-                                &config,
-                                Some(builder),
-                                Some(mode),
-                                Some(allow_same),
-                                Some(&available),
-                            );
-                            if available.is_empty()
-                                || (!has_other_family
-                                    && match mode {
-                                        "auto" => require_cross,
-                                        _ => !allow_same && available.len() > 1,
-                                    })
-                            {
-                                assert!(result.is_err());
-                            } else {
-                                let chosen = result.unwrap();
-                                assert!(available.contains(&chosen.reviewer_name));
-                                assert_eq!(chosen.cross_family, has_other_family);
-                                assert_eq!(chosen.provider.family != *family, has_other_family);
-                            }
+                for mode in ["observe", "auto"] {
+                    for allow_same in [false, true] {
+                        let result = select_reviewer_provider(
+                            &config,
+                            Some(builder),
+                            Some(mode),
+                            Some(allow_same),
+                            Some(&available),
+                        );
+                        if !available.iter().any(|name| name == preferred) {
+                            assert!(result.is_err());
+                        } else {
+                            let chosen = result.unwrap();
+                            assert_eq!(chosen.reviewer_name, preferred);
+                            assert_eq!(chosen.cross_family, chosen.provider.family != *family);
                         }
                     }
                 }

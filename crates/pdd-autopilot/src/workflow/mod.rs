@@ -225,6 +225,8 @@ pub struct WorkflowConfig {
     pub providers: ProvidersConfig,
     #[serde(skip)]
     pub(crate) machine_roles: Option<Value>,
+    #[serde(skip)]
+    pub(crate) stop_frozen_after_hours: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1235,6 +1237,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         metrics,
         resources,
         machine_roles: None,
+        stop_frozen_after_hours: 0.0,
         providers: ProvidersConfig {
             default: default_prov.to_string(),
             reviewer: reviewer_prov,

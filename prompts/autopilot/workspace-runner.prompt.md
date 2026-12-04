@@ -131,3 +131,6 @@ Start children in their own process group on Linux and macOS. On exceeding a lim
 - When file handoff is enabled, give each attempt a fresh worktree-relative destination in `PDD_STAGE_OUT`. Clear that destination before launch, read only that attempt's bounded regular JSON object and remove the raw file after the process ends. Persist only redacted output in the bundle.
 - Register scoped account secrets, including Codex gateway grants, before writing commands or collecting agent output. Log a warning when the runner retries after a provider rejects an injected reasoning effort setting.
 - An explicit role command or shipped wrapper manages authentication itself. It uses no outer Autopilot account lease.
+
+
+Native agent jobs have no default time limit and no output or turn cap. A positive machine setting `stop_frozen_after_hours` stops a provider that emits no output for that interval. Zero disables the freeze timer. Explicit diagnostic timeouts and bounded non-agent helper commands retain their own limits. Continue using the configured spending limit and existing redaction. The [job control boundary](rust-job-control.prompt.md) supplies the cancellation signal and last-activity updates. An operator stop kills the provider group and returns an aborted stage.

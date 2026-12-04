@@ -21,9 +21,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub message: String,
@@ -254,7 +251,7 @@ pub fn select_reviewer_provider(
     config: &WorkflowConfig,
     builder_name: Option<&str>,
     mode_override: Option<&str>,
-    allow_same_override: Option<bool>,
+    _allow_same_override: Option<bool>,
     available_providers: Option<&[String]>,
 ) -> Result<ReviewerSelection, ProviderError> {
     let mode = mode_override.unwrap_or(&config.mode);
@@ -264,7 +261,6 @@ pub fn select_reviewer_provider(
             "invalid_mode",
         ));
     }
-    let allow_same = allow_same_override.unwrap_or(config.allow_same_family_in_observe);
     let builder_key = builder_name.unwrap_or(&config.providers.default);
     let Some(builder) = config.providers.entries.get(builder_key) else {
         return Err(ProviderError::new(
@@ -297,45 +293,37 @@ pub fn select_reviewer_provider(
         None => config.providers.entries.keys().cloned().collect(),
     };
     let configured = config.providers.reviewer.trim();
-    let mut candidates = avail_list.iter().map(String::as_str).filter_map(|name| {
-        let provider = &config.providers.entries[name];
-        let family = builtin_family(name).unwrap_or(&provider.family).trim();
-        (!family.is_empty()).then_some((name, provider, !family.eq_ignore_ascii_case(&builder_fam)))
-    });
-    let preferred = candidates.clone().find(|(name, _, _)| *name == configured);
-    let alternate = preferred
-        .filter(|(_, _, cross)| *cross)
-        .or_else(|| candidates.clone().find(|(_, _, cross)| *cross));
-    let allowed = if mode == "auto" {
-        !config.require_cross_family_in_auto
+    let name = if configured.is_empty() {
+        avail_list
+            .iter()
+            .find(|name| name.as_str() == builder_key)
+            .or_else(|| avail_list.first())
+            .map(String::as_str)
     } else {
-        allow_same || avail_list.len() == 1
-    };
-    let selected = alternate.or_else(|| {
-        allowed
-            .then(|| {
-                preferred
-                    .or_else(|| candidates.clone().find(|(name, _, _)| *name == builder_key))
-                    .or_else(|| candidates.next())
-            })
-            .flatten()
-    });
-    let Some((name, provider, cross_family)) = selected else {
-        return Err(if avail_list.is_empty() {
-            ProviderError::new("no available reviewer provider", "reviewer_unavailable")
-        } else {
-            ProviderError::new(
-                "cross-family reviewer is required",
-                "cross_family_reviewer_required",
-            )
-        });
-    };
-    let reason = match (cross_family, name == configured, mode) {
-        (true, true, _) => "configured-cross-family",
-        (true, false, _) => "auto-cross-family",
-        (false, _, "auto") => "auto-single-cli-override",
-        (false, _, _) if allow_same => "observe-same-family-allowed",
-        (false, _, _) => "observe-single-provider",
+        avail_list
+            .iter()
+            .find(|name| name.as_str() == configured)
+            .map(String::as_str)
+    }
+    .ok_or_else(|| {
+        ProviderError::new(
+            if configured.is_empty() {
+                "no available reviewer provider".into()
+            } else {
+                format!("Configured reviewer {configured} is unavailable")
+            },
+            "reviewer_unavailable",
+        )
+    })?;
+    let provider = &config.providers.entries[name];
+    let family = builtin_family(name).unwrap_or(&provider.family);
+    let cross_family = !family.trim().eq_ignore_ascii_case(&builder_fam);
+    let reason = if !configured.is_empty() {
+        "configured-reviewer"
+    } else if name == builder_key {
+        "builder-provider"
+    } else {
+        "available-provider"
     };
     let mut provider = provider.clone();
     if let Some(family) = builtin_family(name) {
@@ -350,19 +338,21 @@ pub fn select_reviewer_provider(
 }
 
 impl ReviewerSelection {
-    pub(crate) fn description(&self, configured: &str) -> String {
+    pub(crate) fn description(&self) -> String {
         let reason = match self.reason.as_str() {
-            "configured-cross-family" => "configured reviewer is from a different family".into(),
-            "auto-cross-family" if !configured.is_empty() => {
-                format!("a different family took priority over {configured}. The selected CLI uses its own model and effort settings")
-            }
-            "auto-cross-family" => "a different family was available".into(),
-            "auto-single-cli-override" => {
-                "auto mode allows same-family review by configuration".into()
-            }
-            _ => "observe mode allows a fresh same-family review".into(),
+            "configured-reviewer" => "it is the configured reviewer",
+            "builder-provider" => "no separate reviewer is configured",
+            _ => "it is the first available reviewer",
         };
-        format!("Reviewer {} selected because {reason}.", self.reviewer_name)
+        let family = if self.cross_family {
+            "different family"
+        } else {
+            "same family"
+        };
+        format!(
+            "Reviewer {} selected because {reason} ({family}).",
+            self.reviewer_name
+        )
     }
 }
 
@@ -1187,6 +1177,7 @@ pub(crate) struct ProcessRunOutcome {
     pub stderr: String,
     pub timed_out: bool,
     pub stalled: bool,
+    pub aborted: bool,
     pub output_limit_exceeded: bool,
     pub cap_exceeded: Option<String>,
     pub spawn_error: Option<String>,
@@ -1248,12 +1239,50 @@ pub(crate) fn run_bounded_subprocess(
     env: &BTreeMap<String, String>,
     stdin_text: &str,
     timeout_ms: u64,
-    stall_timeout_ms: Option<u64>,
     grace_ms: u64,
     max_bytes: usize,
-    max_turns: Option<i64>,
-    max_cost_usd: Option<f64>,
 ) -> ProcessRunOutcome {
+    run_process(
+        bin,
+        args,
+        cwd,
+        env,
+        stdin_text,
+        ProcessLimits {
+            timeout_ms: Some(timeout_ms),
+            grace_ms,
+            max_bytes: Some(max_bytes),
+            ..ProcessLimits::default()
+        },
+        None,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessLimits {
+    pub timeout_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub grace_ms: u64,
+    pub max_bytes: Option<usize>,
+    pub max_cost_usd: Option<f64>,
+}
+
+pub(crate) fn run_process(
+    bin: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin_text: &str,
+    limits: ProcessLimits,
+    job: Option<&crate::job_control::JobControl>,
+) -> ProcessRunOutcome {
+    let ProcessLimits {
+        timeout_ms,
+        idle_ms,
+        grace_ms,
+        max_bytes,
+        max_cost_usd,
+    } = limits;
     use std::sync::{Arc, Mutex};
 
     let start = Instant::now();
@@ -1299,6 +1328,7 @@ pub(crate) fn run_bounded_subprocess(
                 stderr: String::new(),
                 timed_out: false,
                 stalled: false,
+                aborted: false,
                 output_limit_exceeded: false,
                 cap_exceeded: None,
                 spawn_error: Some(e.to_string()),
@@ -1329,7 +1359,6 @@ pub(crate) fn run_bounded_subprocess(
     let out_handle = thread::spawn(move || {
         let mut collected = Vec::new();
         let mut line_buf = String::new();
-        let mut stream_turns = 0i64;
         if let Some(mut pipe) = stdout_pipe {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
@@ -1340,7 +1369,9 @@ pub(crate) fn run_bounded_subprocess(
                     *g = Instant::now();
                 }
                 use std::sync::atomic::Ordering;
-                if bytes_out.fetch_add(n, Ordering::Relaxed).saturating_add(n) > max_bytes {
+                if max_bytes.is_some_and(|limit| {
+                    bytes_out.fetch_add(n, Ordering::Relaxed).saturating_add(n) > limit
+                }) {
                     exc_out.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut c) = cap_out.lock() {
                         if c.is_none() {
@@ -1350,32 +1381,13 @@ pub(crate) fn run_bounded_subprocess(
                     break;
                 }
                 collected.extend_from_slice(&buf[..n]);
-                if max_turns.is_some() || max_cost_usd.is_some() {
+                if max_cost_usd.is_some() {
                     line_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
                     while let Some(nl) = line_buf.find('\n') {
                         let line = line_buf[..nl].trim().to_string();
                         line_buf.drain(..=nl);
                         if line.starts_with('{') {
                             if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                                if obj.get("type").and_then(Value::as_str) == Some("turn.completed")
-                                {
-                                    stream_turns += 1;
-                                }
-                                let turns = obj
-                                    .pointer("/result/num_turns")
-                                    .or_else(|| obj.get("num_turns"))
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(stream_turns);
-                                if let Some(mt) = max_turns {
-                                    if turns > mt {
-                                        if let Ok(mut c) = cap_out.lock() {
-                                            if c.is_none() {
-                                                *c = Some("max_turns".to_string());
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
                                 let cost = obj
                                     .get("total_cost_usd")
                                     .or_else(|| obj.get("cost_usd"))
@@ -1416,11 +1428,12 @@ pub(crate) fn run_bounded_subprocess(
                     *g = Instant::now();
                 }
                 use std::sync::atomic::Ordering;
-                if output_bytes
-                    .fetch_add(n, Ordering::Relaxed)
-                    .saturating_add(n)
-                    > max_bytes
-                {
+                if max_bytes.is_some_and(|limit| {
+                    output_bytes
+                        .fetch_add(n, Ordering::Relaxed)
+                        .saturating_add(n)
+                        > limit
+                }) {
                     exc_err.store(true, Ordering::SeqCst);
                     if let Ok(mut cap) = cap_err.lock() {
                         cap.get_or_insert_with(|| "output_limit_exceeded".into());
@@ -1435,6 +1448,11 @@ pub(crate) fn run_bounded_subprocess(
 
     let mut timed_out = false;
     let mut stalled = false;
+    let mut aborted = false;
+    let mut published_activity = start;
+    if let Some(job) = job {
+        job.record_activity();
+    }
     let mut sent_term = false;
     let mut term_at: Option<Instant> = None;
     let signal_before_reap = loop {
@@ -1449,14 +1467,14 @@ pub(crate) fn run_bounded_subprocess(
             break false;
         }
         let elapsed = start.elapsed().as_millis() as u64;
-        if !sent_term && elapsed >= timeout_ms {
+        if !sent_term && timeout_ms.is_some_and(|limit| elapsed >= limit) {
             timed_out = true;
             sent_term = true;
             term_at = Some(Instant::now());
             kill_process_group(child_pid, false);
         }
         if !sent_term {
-            if let Some(st_ms) = stall_timeout_ms {
+            if let Some(st_ms) = idle_ms {
                 let idle = last_activity
                     .lock()
                     .map(|t| t.elapsed().as_millis() as u64)
@@ -1467,6 +1485,22 @@ pub(crate) fn run_bounded_subprocess(
                     term_at = Some(Instant::now());
                     kill_process_group(child_pid, false);
                 }
+            }
+        }
+        if let Some(job) = job {
+            if !sent_term && job.stopped() {
+                aborted = true;
+                sent_term = true;
+                term_at = Some(Instant::now());
+                kill_process_group(child_pid, false);
+            }
+            if published_activity.elapsed() >= Duration::from_secs(1)
+                && last_activity
+                    .lock()
+                    .is_ok_and(|last| *last > published_activity)
+            {
+                job.record_activity();
+                published_activity = Instant::now();
             }
         }
         if !sent_term && cap_hit.lock().ok().and_then(|c| c.clone()).is_some() {
@@ -1501,6 +1535,10 @@ pub(crate) fn run_bounded_subprocess(
     let cap_exceeded = cap_hit.lock().ok().and_then(|c| c.clone());
     let output_limit_exceeded = out_exceeded.load(std::sync::atomic::Ordering::SeqCst);
 
+    if let Some(job) = job {
+        job.record_activity();
+    }
+
     ProcessRunOutcome {
         exit_code,
         exit_signal,
@@ -1508,6 +1546,7 @@ pub(crate) fn run_bounded_subprocess(
         stderr,
         timed_out,
         stalled,
+        aborted,
         output_limit_exceeded,
         cap_exceeded,
         spawn_error: None,
@@ -1543,28 +1582,21 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         log_file_path: opts.log_file_path,
         extra_args: opts.extra_args,
     })?;
-    let timeout_ms = opts
-        .timeout_ms
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_TIMEOUT_MS);
-    let max_bytes = opts
-        .max_bytes
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MAX_BYTES);
     let grace_ms = opts.grace_ms.map(|v| v.clamp(10, 10_000)).unwrap_or(500);
     register_env_secrets(opts.env, &[]);
 
-    let proc = run_bounded_subprocess(
+    let proc = run_process(
         &inv.bin,
         &inv.args,
         opts.cwd,
         opts.env,
         &inv.stdin_text,
-        timeout_ms,
-        None,
-        grace_ms,
-        max_bytes,
-        None,
+        ProcessLimits {
+            timeout_ms: opts.timeout_ms.filter(|limit| *limit > 0),
+            max_bytes: opts.max_bytes.filter(|limit| *limit > 0),
+            grace_ms,
+            ..ProcessLimits::default()
+        },
         None,
     );
     if let Some(ref pf) = inv.prompt_file_to_cleanup {
@@ -1605,13 +1637,10 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         let raw = proc
             .spawn_error
             .clone()
-            .or_else(|| {
-                proc.timed_out
-                    .then(|| format!("provider timed out after {timeout_ms}ms"))
-            })
+            .or_else(|| proc.timed_out.then(|| "provider timed out".to_string()))
             .or_else(|| {
                 proc.output_limit_exceeded
-                    .then(|| format!("provider output exceeded {max_bytes} bytes"))
+                    .then(|| "provider output exceeded its byte limit".to_string())
             })
             .or_else(|| {
                 proc.exit_signal
@@ -1688,11 +1717,8 @@ mod process_tests {
             &BTreeMap::new(),
             "",
             100,
-            None,
             100,
             4096,
-            None,
-            None,
         );
         assert!(result.timed_out);
         std::thread::sleep(Duration::from_millis(800));
@@ -1712,11 +1738,8 @@ mod process_tests {
             &BTreeMap::new(),
             "",
             5000,
-            None,
             100,
             4096,
-            None,
-            None,
         );
         assert_eq!(result.exit_code, Some(7));
         std::thread::sleep(Duration::from_millis(800));
@@ -1730,7 +1753,7 @@ mod process_tests {
             let _ = run_bounded_subprocess(
                 "/bin/sh",
                 &["-c".into(), "trap '' TERM; (trap '' TERM; /bin/sleep 2; touch escaped) & touch started; wait".into()],
-                Path::new(&root), &BTreeMap::new(), "", 5000, None, 100, 4096, None, None,
+                Path::new(&root), &BTreeMap::new(), "", 5000, 100, 4096,
             );
             return;
         }

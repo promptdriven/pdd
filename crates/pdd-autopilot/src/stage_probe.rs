@@ -22,8 +22,7 @@ pub(crate) fn probe(
     }
     let timeout_ms = flag_str(input.flags, &["probe-timeout-ms"])
         .map(|raw| parse_int_flag(raw, 10, 120_000, "--probe-timeout-ms").map_err(|(_, err)| err))
-        .transpose()?
-        .unwrap_or(30_000) as u64;
+        .transpose()?;
     let settings = machine_settings(input)?;
     let repo = git_root(input.cwd).ok_or("Provider probe requires a Git checkout")?;
     let base = input
@@ -43,7 +42,7 @@ pub(crate) fn probe(
     let (name, cross_family, reviewer_reason, selection_note) = if role == "reviewer" {
         let selected = select_reviewer_provider(&config, None, None, None, Some(&available))
             .map_err(|e| e.message)?;
-        let note = selected.description(&config.providers.reviewer);
+        let note = selected.description();
         (
             selected.reviewer_name,
             Some(selected.cross_family),
@@ -129,8 +128,8 @@ pub(crate) fn probe(
         accept_file_handoff: true,
         bundle: Some(&bundle),
         log_file_path: None,
-        timeout_ms_override: Some(timeout_ms.min(config.timeout_minutes as u64 * 60_000)),
-        stall_timeout_ms_override: None,
+        timeout_ms_override: timeout_ms,
+        job: None,
         now_override_ms: input.now_override_ms,
     });
     remove_issue_worktree(&repo, &worktree, Some(bundle.dir()), None, input.env)?;

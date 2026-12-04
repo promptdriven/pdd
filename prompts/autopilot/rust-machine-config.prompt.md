@@ -23,3 +23,5 @@
 
 - Supply validated settings and workflow command availability to the [provider probe](rust-stage-probe.prompt.md). The special doctor probe runs separately from the normal readiness checks.
 - Apply machine role choices to bundled and repository workflows through the same configuration operation. A provider name must exist in the trusted workflow command catalog. Preserve repository worker limits and apply the machine cost cap.
+
+- Advanced settings expose `stop_frozen_after_hours`, a finite nonnegative number of idle hours. Zero is the default. A positive value stops an agent after that long without stdout or stderr activity.

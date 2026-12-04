@@ -6,6 +6,7 @@ pub mod breaker;
 pub mod claims;
 pub mod cli;
 pub mod cli_helpers;
+pub mod job_control;
 pub mod ledger;
 mod machine_config;
 pub mod merge_gate;

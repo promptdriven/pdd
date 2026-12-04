@@ -6,7 +6,7 @@ use crate::account_pool::{
 };
 use crate::providers::{
     build_stage_invocation, is_shipped_wrapper, parse_provider_output, run_bounded_subprocess,
-    BuildInvocationOptions, ParsedProviderOutput,
+    run_process, BuildInvocationOptions, ParsedProviderOutput, ProcessLimits,
 };
 use crate::redaction::{
     autopilot_state_root, redact_json_line, redact_outbound, register_env_secrets,
@@ -350,11 +350,8 @@ pub fn create_issue_worktree(
             &child_env,
             "",
             60_000,
-            Some(60_000),
             500,
             2 * 1024 * 1024,
-            None,
-            None,
         );
         let failed = hr.exit_code != Some(0)
             || hr.exit_signal.is_some()
@@ -470,11 +467,8 @@ pub fn remove_issue_worktree(
             &child_env,
             "",
             30_000,
-            Some(30_000),
             500,
             2 * 1024 * 1024,
-            None,
-            None,
         );
         hook_result = Some(HookOutcome {
             exit_code: hr.exit_code,
@@ -684,7 +678,7 @@ pub struct RunStageOptions<'a> {
     pub bundle: Option<&'a RunBundle>,
     pub log_file_path: Option<&'a str>,
     pub timeout_ms_override: Option<u64>,
-    pub stall_timeout_ms_override: Option<u64>,
+    pub job: Option<&'a crate::job_control::JobControl>,
     pub now_override_ms: Option<i64>,
 }
 
@@ -711,15 +705,9 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .map(Path::to_path_buf)
         .unwrap_or_else(|| autopilot_state_root(opts.env));
 
-    let max_turns = opts.config.max_turns.clamp(1, 1000);
-    let timeout_ms = opts
-        .timeout_ms_override
-        .unwrap_or_else(|| (opts.config.timeout_minutes.clamp(1, 240) as u64) * 60_000)
-        .clamp(10, 240 * 60_000);
-    let stall_timeout_ms = opts
-        .stall_timeout_ms_override
-        .unwrap_or_else(|| timeout_ms.min(10 * 60_000))
-        .clamp(10, timeout_ms);
+    let timeout_ms = opts.timeout_ms_override;
+    let frozen_ms = (opts.config.stop_frozen_after_hours > 0.0)
+        .then(|| (opts.config.stop_frozen_after_hours * 3_600_000.0).ceil() as u64);
     let max_cost_usd = opts.config.max_cost_usd.clamp(0.0001, 500.0);
 
     let mut provider_env = opts.env.clone();
@@ -729,7 +717,9 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     } else {
         &opts.provider_config.cmd
     };
-    let manages_login = opts.command_override.is_some()
+    let manages_login = opts
+        .command_override
+        .is_some_and(|cmd| cmd != opts.provider_name)
         || unwrap_env_argv(argv, None).is_ok_and(|command| is_shipped_wrapper(&command.exe));
     let without_pool;
     let provider_config = if manages_login && !opts.provider_config.account_pool.is_empty() {
@@ -818,7 +808,13 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     let extra_args = account.extra_args.clone();
     let started = std::time::Instant::now();
     let prompt = redact_outbound(opts.prompt, &[]);
-    let execute = |effort, remaining, output_bytes| {
+    let execute = |effort, remaining| {
+        if opts
+            .job
+            .is_some_and(crate::job_control::JobControl::stopped)
+        {
+            return Err("Job was stopped by the operator".into());
+        }
         let mut attempt_env = child_env.clone();
         let handoff = opts
             .accept_file_handoff
@@ -854,18 +850,20 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
                         .clone(),
                 )?;
             }
-            Ok::<_, String>(run_bounded_subprocess(
+            Ok::<_, String>(run_process(
                 &inv.bin,
                 &inv.args,
                 opts.worktree_path,
                 &attempt_env,
                 &inv.stdin_text,
-                remaining,
-                Some(stall_timeout_ms.min(remaining)),
-                500,
-                output_bytes,
-                Some(max_turns),
-                Some(max_cost_usd),
+                ProcessLimits {
+                    timeout_ms: remaining,
+                    idle_ms: frozen_ms,
+                    grace_ms: 500,
+                    max_cost_usd: Some(max_cost_usd),
+                    ..ProcessLimits::default()
+                },
+                opts.job,
             ))
         })();
         if let Some(pf) = inv.prompt_file_to_cleanup {
@@ -896,10 +894,9 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     };
 
     static EFFORT_ERROR: OnceLock<Regex> = OnceLock::new();
-    let result = execute(opts.effort, timeout_ms, MAX_OUTPUT_BYTES).and_then(|first| {
+    let result = execute(opts.effort, timeout_ms).and_then(|first| {
         let (proc, parsed, injected) = &first;
-        let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-        let bytes = MAX_OUTPUT_BYTES.saturating_sub(proc.stdout.len() + proc.stderr.len());
+        let remaining = timeout_ms.map(|limit| limit.saturating_sub(started.elapsed().as_millis() as u64));
         let unsupported = EFFORT_ERROR.get_or_init(|| {
             Regex::new(r"(?ix)
                 (?:unknown|unexpected|unrecognized)\s+(?:argument|option|flag)[^\r\n]*--effort
@@ -915,11 +912,11 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             && !proc.output_limit_exceeded
             && !proc.timed_out
             && !proc.stalled
+            && !proc.aborted
             && parsed.json.is_none()
             && parsed.usage.is_none()
             && parsed.num_turns.unwrap_or(0) == 0
-            && remaining >= 10
-            && bytes > 0
+            && remaining.is_none_or(|ms| ms >= 10)
             && (unsupported.is_match(&proc.stderr) || unsupported.is_match(&proc.stdout))
         {
             let warning = "Provider rejected the configured effort. Retrying with its default effort.";
@@ -929,7 +926,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
                         .as_object().unwrap().clone(),
                 )?;
             }
-            let (proc, mut parsed, injected) = execute(None, remaining, bytes)?;
+            let (proc, mut parsed, injected) = execute(None, remaining)?;
             parsed.warnings.push(warning.into());
             Ok((proc, parsed, injected))
         } else {
@@ -946,9 +943,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         }
     };
     let mut cap_exceeded = proc.cap_exceeded.clone();
-    if cap_exceeded.is_none() && parsed.num_turns.is_some_and(|nt| nt > max_turns) {
-        cap_exceeded = Some("max_turns".to_string());
-    }
     if cap_exceeded.is_none()
         && parsed
             .usage
@@ -964,6 +958,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         && !proc.output_limit_exceeded
         && !proc.timed_out
         && !proc.stalled
+        && !proc.aborted
         && cap_exceeded.is_none()
         && proc.spawn_error.is_none();
 
@@ -994,7 +989,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             None,
             proc.timed_out,
             proc.stalled,
-            false,
+            proc.aborted,
             proc.output_limit_exceeded,
             cap_exceeded.as_deref(),
         ))
@@ -1045,11 +1040,15 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             .spawn_error
             .or_else(|| {
                 proc.timed_out
-                    .then(|| format!("stage timed out after {timeout_ms}ms"))
+                    .then(|| "stage reached its diagnostic timeout".to_string())
             })
             .or_else(|| {
                 proc.stalled
-                    .then(|| format!("stage stalled after {stall_timeout_ms}ms"))
+                    .then(|| "stage reached its configured idle limit".to_string())
+            })
+            .or_else(|| {
+                proc.aborted
+                    .then(|| "stage stopped by operator".to_string())
             })
             .or_else(|| cap_exceeded.as_ref().map(|c| format!("cap exceeded: {c}")))
             .or_else(|| {
@@ -1072,7 +1071,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         exit_signal: proc.exit_signal,
         timed_out: proc.timed_out,
         stalled: proc.stalled,
-        aborted: false,
+        aborted: proc.aborted,
         output_limit_exceeded: proc.output_limit_exceeded,
         cap_exceeded,
         duration_ms: started.elapsed().as_millis() as u64,

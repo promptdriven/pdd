@@ -393,7 +393,14 @@ pub(crate) fn run_stage(
     read_only: bool,
     payload: &Value,
     state_root: &Path,
+    job: Option<&crate::job_control::JobControl>,
 ) -> Result<StageRunResult, String> {
+    if let Some(job) = job {
+        if job.stopped() {
+            return Err("Job was stopped by the operator".into());
+        }
+        job.record_activity();
+    }
     let role = match stage {
         "classify" => "fast",
         "beef" | "cluster" => "intake",
@@ -453,7 +460,7 @@ pub(crate) fn run_stage(
         bundle: None,
         log_file_path: None,
         timeout_ms_override: None,
-        stall_timeout_ms_override: None,
+        job,
         now_override_ms: input.now_override_ms,
     })
 }

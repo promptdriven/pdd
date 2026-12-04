@@ -596,9 +596,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         implies: &[],
         passthrough: false,
         topics: &[],
-        operands: &[],
+        operands: &[OperandSpec { name: "issue", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[OptionSpec::flag("--clear-breaker"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot stop [--clear-breaker] [--json]", description: "Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker." }],
+        forms: &[HelpForm { form: "pdd autopilot stop [--clear-breaker] [--json]", description: "Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker." }, HelpForm { form: "pdd autopilot stop ISSUE [--json]", description: "Stop one active issue job." }],
         hidden_forms: &[],
     },
     RouteSpec {

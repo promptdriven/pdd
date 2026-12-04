@@ -44,18 +44,16 @@ fn reviewer_cross_family_policy_invocation_and_output_parsers() {
     let (fm, _) = parse_yaml_frontmatter(&md).unwrap();
     let cfg = validate_workflow_config(&fm).unwrap();
 
-    // Cross-family reviewer chosen in auto mode
     let avail = vec!["codex".to_string(), "claude".to_string()];
     let rev = select_reviewer_provider(&cfg, Some("codex"), Some("auto"), None, Some(&avail))
-        .expect("cross-family");
-    assert!(rev.cross_family);
-    assert_eq!(rev.reviewer_name, "claude");
+        .expect("builder is the default reviewer");
+    assert!(!rev.cross_family);
+    assert_eq!(rev.reviewer_name, "codex");
 
-    // Same-family rejected in auto mode when no other family exists
     let only_codex = vec!["codex".to_string()];
     assert!(
         select_reviewer_provider(&cfg, Some("codex"), Some("auto"), None, Some(&only_codex))
-            .is_err()
+            .is_ok()
     );
 
     // Allowed in observe mode when allow_same_family_in_observe is true
@@ -292,7 +290,7 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
             bundle: None,
             log_file_path: None,
             timeout_ms_override: Some(5_000),
-            stall_timeout_ms_override: None,
+            job: None,
             now_override_ms: None,
         })
         .unwrap();
@@ -351,7 +349,7 @@ fn child_disables_github_cli_credentials() {
 }
 
 #[test]
-fn fresh_review_prefers_an_installed_different_family() {
+fn fresh_review_keeps_the_configured_family() {
     let (mut raw, _) =
         parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
     raw["providers"]["reviewer"] = json!("codex");
@@ -361,8 +359,8 @@ fn fresh_review_prefers_an_installed_different_family() {
         let review =
             select_reviewer_provider(&cfg, Some("codex"), Some("auto"), None, Some(&available))
                 .unwrap();
-        assert!(review.cross_family);
-        assert_eq!(review.reviewer_name, candidates[1]);
+        assert!(!review.cross_family);
+        assert_eq!(review.reviewer_name, "codex");
     }
 
     let mut provider = cfg.providers.entries["codex"].clone();
@@ -622,11 +620,61 @@ printf '%s\n' '{"wrapped":true}'
             bundle: None,
             log_file_path: None,
             timeout_ms_override: Some(1000),
-            stall_timeout_ms_override: None,
+            job: None,
             now_override_ms: None,
         })
         .unwrap();
         assert!(result.ok, "{result:?}");
         assert_eq!(result.json.unwrap()["wrapped"], true);
     }
+}
+
+#[test]
+fn agent_stage_keeps_large_output_and_over_configured_turn_count() {
+    use pdd_autopilot::runner::{run_stage_in_worktree, RunStageOptions};
+    use pdd_autopilot::workflow::ProviderConfig;
+
+    let temp = TempDir::new().unwrap();
+    let (raw, _) = parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    let mut config = validate_workflow_config(&raw).unwrap();
+    config.max_turns = 1;
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"head -c 8500000 /dev/zero | tr '\000' x >&2; printf '%s\n' '{"type":"result","num_turns":20,"result":"{\"complete\":true}"}'"#
+        .into(),
+    ];
+    let provider = ProviderConfig {
+        family: "test".into(),
+        cmd: command.clone(),
+        read_only_cmd: command,
+        prompt_via: "stdin".into(),
+        model: String::new(),
+        account_pool: String::new(),
+    };
+    let env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+    let result = run_stage_in_worktree(&RunStageOptions {
+        stage: "work",
+        worktree_path: temp.path(),
+        provider_name: "custom",
+        provider_config: &provider,
+        read_only: false,
+        prompt: "Work",
+        config: &config,
+        state_root: Some(temp.path()),
+        env: &env,
+        model_override: None,
+        command_override: None,
+        effort: None,
+        accept_file_handoff: false,
+        bundle: None,
+        log_file_path: None,
+        timeout_ms_override: None,
+        job: None,
+        now_override_ms: None,
+    })
+    .unwrap();
+    assert!(result.ok, "{:?}", result.error);
+    assert_eq!(result.stderr.len(), 8_500_000);
+    assert_eq!(result.parsed.unwrap().num_turns, Some(20));
 }

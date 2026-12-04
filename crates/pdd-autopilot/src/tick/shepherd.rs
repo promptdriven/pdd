@@ -426,6 +426,7 @@ pub(super) fn shepherd_open_pr(
                 false,
                 &payload,
                 state_root,
+                None,
             )
             .map_err(|e| (1, e, "stage_error".into()))?;
             let mut published_head = pr_sha.clone();

@@ -771,7 +771,7 @@ fn check_full_tick(no_pr: bool) {
     );
     if no_pr {
         assert!(reply.stdout.contains("Reviewer"));
-        assert!(reply.stdout.contains("different family"));
+        assert!(reply.stdout.contains("configured reviewer"));
         assert!(reply.stdout.contains("codex"));
     }
     let body = reply.json.expect("json reply");
