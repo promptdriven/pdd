@@ -498,6 +498,26 @@ fn item3_3825_vector_export_help_visibility_and_step_chain_preservation() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn lint_refuses_invalid_workspace_policy() {
+    let tmp = tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    init_git(&dir);
+    write_file(&dir, "prompts/hello.prompt.md", "# Hello\n\nSay hello.\n");
+    for (policy, expected) in [
+        ("{invalid", 2),
+        (r#"{"allowed_paths":"prompts/"}"#, 2),
+        (r#"{"allowed_paths":["prompts/"]}"#, 0),
+    ] {
+        write_file(&dir, "pdd-workspace.json", policy);
+        let (code, out, err) = run_pdd(&dir, &["lint"], &[]);
+        assert_eq!(code, expected, "{out}\n{err}");
+        if expected == 2 {
+            assert!(err.contains("workspace-config-invalid"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_story() {
     let tmp = tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();

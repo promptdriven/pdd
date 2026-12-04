@@ -94,80 +94,6 @@ fn normalize_key(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
-    static OPEN_RE: OnceLock<Regex> = OnceLock::new();
-    static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
-    let open_re = OPEN_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").expect("re"));
-    let close_re = CLOSE_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})\s*$").expect("re"));
-
-    let cleaned = strip_prompt_metadata_preserving_lines(raw_text);
-    let mut fence: Option<(char, usize)> = None;
-    let mut outside: Vec<&str> = Vec::new();
-    for raw_line in cleaned.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((fch, flen)) = fence {
-            if let Some(cap) = close_re.captures(line) {
-                let m = &cap[1];
-                if m.starts_with(fch) && m.len() >= flen {
-                    fence = None;
-                }
-            }
-            outside.push("");
-            continue;
-        }
-        if let Some(cap) = open_re.captures(line) {
-            let m = &cap[1];
-            let rest = &cap[2];
-            let fch = m.chars().next().unwrap_or('`');
-            if !(fch == '`' && rest.contains('`')) {
-                fence = Some((fch, m.len()));
-                outside.push("");
-                continue;
-            }
-        }
-        outside.push(line);
-    }
-    static BLANK_LINE: OnceLock<Regex> = OnceLock::new();
-    let blank_line = BLANK_LINE.get_or_init(|| Regex::new(r"\n[ \t]*\n").expect("re"));
-    let text = outside.join("\n");
-    let mut pos = 0usize;
-    while pos < text.len() {
-        let Some(rel_start) = text[pos..].find("<!--") else {
-            break;
-        };
-        let start = pos + rel_start;
-        if let Some(tick) = text[pos..start].find('`') {
-            let span = &text[pos + tick..];
-            let content = span.trim_start_matches('`');
-            let opening_len = span.len() - content.len();
-            let paragraph = &content[..blank_line
-                .find(content)
-                .map_or(content.len(), |m| m.start())];
-            let mut rest = paragraph;
-            pos += tick + opening_len;
-            while let Some(close) = rest.find('`') {
-                let run = &rest[close..];
-                rest = run.trim_start_matches('`');
-                if run.len() - rest.len() == opening_len {
-                    pos += paragraph.len() - rest.len();
-                    break;
-                }
-            }
-            continue;
-        }
-        let Some(rel_end) = text[start + 4..].find("-->") else {
-            return Some("unterminated HTML comment");
-        };
-        let end = start + 4 + rel_end;
-        let body = &text[start + 4..end];
-        if body.contains("<!--") || body.contains("--") || body.ends_with('-') {
-            return Some("malformed HTML comment");
-        }
-        pos = end + 3;
-    }
-    None
-}
-
 fn is_local_svg(value: &str) -> bool {
     static NON_LOCAL_RE: OnceLock<Regex> = OnceLock::new();
     static EXT_RE: OnceLock<Regex> = OnceLock::new();
@@ -397,19 +323,6 @@ pub fn collect_svg_layout_findings(
         if !raw_prompt.to_ascii_lowercase().contains(".ui.svg") {
             continue;
         }
-        if let Some(bad_comment) = find_malformed_markdown_comment(&raw_prompt) {
-            findings.push(SvgLayoutFinding::new(
-                prompt,
-                1,
-                5,
-                "svg-invalid-xml",
-                "svg layout",
-                "warn",
-                format!("SVG layout {prompt}: source: {bad_comment}"),
-                format!("Fix the HTML comment syntax in {prompt}"),
-            ));
-        }
-
         let (all_links, upload_captured) = extract_svg_link_info(&raw_prompt);
         let mut resolved_by_drawing: BTreeMap<String, usize> = BTreeMap::new();
         let mut captured_drawings: HashSet<String> = HashSet::new();

@@ -146,7 +146,7 @@ test('SVG exports with inert <!DOCTYPE svg> and data:image/png;base64, pass clea
   assert.ok(entityReport.findings.some(f => f.code === 'svg-unsafe-content' && f.severity === 'error'));
 });
 
-test('lint ignores valid comments without reconstructing markup and warns on malformed comments', t => {
+test('lint checks drawing comment syntax and ignores prompt comment syntax', t => {
   const prose = '![drawing](game.ui.svg)\nVisible\n<!-- Missing -->';
   assert.deepEqual(lintSvgLayouts(drawing(t, prose, '<svg viewBox="0 0 100 50"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>')), []);
   assert.deepEqual(lintSvgLayouts(drawing(t, '<!-- ![ignored](missing.ui.svg) -->\n' + prose, '<svg viewBox="0 0 100 50"><text>Visible</text></svg>')), []);
@@ -156,7 +156,7 @@ test('lint ignores valid comments without reconstructing markup and warns on mal
     const badDrawing = lintSvgLayouts(drawing(t, prose, `<svg>${comment}<text>Visible</text></svg>`));
     assert.equal(badDrawing.length, 1); assert.match(badDrawing[0], /drawing:.*comment|drawing:.*malformed/i);
     const badPrompt = lintSvgLayouts(drawing(t, `${prose}\n${comment}`, '<svg viewBox="0 0 100 50"><text>Visible</text></svg>'));
-    assert.equal(badPrompt.length, 1); assert.match(badPrompt[0], /source:.*comment/i);
+    assert.deepEqual(badPrompt, []);
   }
   const literal = lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)\n<script>', '<svg viewBox="0 0 100 50"><text><![CDATA[<script>]]></text></svg>'));
   assert.deepEqual(literal, []);

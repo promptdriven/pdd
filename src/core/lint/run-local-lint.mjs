@@ -316,13 +316,12 @@ export function runOfflineLintCore(
 
   // 5. Runtime preflight parity through the injected port (only plain `pdd lint` supplies it).
   const preflightNotes = [];
+  const loadError = ports.runtimePreflightLoadError;
+  if (loadError !== undefined) {
+    preflightNotes.push(`Note: runtime preflight unavailable: ${loadError?.message || String(loadError)}`);
+  }
   if (ports.runtimePreflight) {
-    let raw = [];
-    try {
-      raw = collectRuntimePreflightFindings({ root, files: repoFiles, scope, port: ports.runtimePreflight });
-    } catch (err) {
-      preflightNotes.push(`Note: runtime preflight unavailable: ${err?.message || String(err)}`);
-    }
+    const raw = collectRuntimePreflightFindings({ root, files: repoFiles, scope, port: ports.runtimePreflight });
     const offlineErrorPaths = new Set(project.findings.filter(f => f.severity === 'error').map(f => f.path));
     for (const item of raw) {
       if (disabled.has(item.code) || (item.ownTest && item.defaultSeverity === 'error' && offlineErrorPaths.has(item.filePath))) continue;

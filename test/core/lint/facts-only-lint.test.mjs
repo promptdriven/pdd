@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runLocalLint, runOfflineLintCore } from '../../../src/core/lint/run-local-lint.mjs';
+import { runOfflineLintCore } from '../../../src/core/lint/run-local-lint.mjs';
 
 const PDD_BIN = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'bin', 'pdd.mjs');
 
@@ -31,7 +31,6 @@ const lintJson = (repo, home, ...args) => {
   return { status: res.status, doc: JSON.parse(res.stdout) };
 };
 const codes = (doc, code) => doc.findings.filter(f => f.code === code);
-const sink = () => { let text = ''; return { write(s) { text += String(s); }, get text() { return text; } }; };
 
 const greetStory = '# Greet\n\nAs a user, I want a greeting.\n\n## Acceptance criteria\n\n1. Greeting Ada returns "Hello, Ada".\n';
 const greetStep = id => ({
@@ -105,10 +104,25 @@ test('runtime preflight port: one finding per cause, warnings stay warnings, fix
   assert.equal(relaxed.problems.length, 2);
   assert.equal(relaxed.findings.filter(f => f.code === 'interface-stale' && f.severity === 'warn').length, 1);
 
-  const out = sink(), err = sink();
-  const broken = { findTests: () => { throw new Error('boom'); }, preflight: () => ({ rows: [] }) };
-  assert.equal(runLocalLint({ cwd: repo, json: true }, { stdout: out, stderr: err, runtimePreflight: broken }), 0);
-  assert.equal(JSON.parse(out.text).notes.length, 1);
+  const refusal = new Error('workspace-config-invalid');
+  const broken = { ...port, findTests: () => { throw refusal; } };
+  assert.throws(() => runOfflineLintCore({ cwd: repo }, { runtimePreflight: broken }), error => error === refusal);
+});
+
+test('lint rejects invalid workspace policy and accepts a valid policy', t => {
+  const { repo, home } = makeRepo(t, { 'prompts/greet.prompt.md': greetPrompt });
+  for (const [policy, exit] of [
+    ['{invalid', 2],
+    ['{"allowed_paths":"prompts/"}', 2],
+    ['{"allowed_paths":["prompts/"]}', 0],
+  ]) {
+    writeFileSync(join(repo, 'pdd-workspace.json'), policy);
+    const result = spawnSync(process.execPath, [PDD_BIN, 'lint'], {
+      cwd: repo, env: { ...process.env, HOME: home, PDD_NO_UPDATE_CHECK: '1' }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, exit, `${result.stdout}\n${result.stderr}`);
+    if (exit === 2) assert.match(result.stderr, /\bworkspace-config-invalid\b/);
+  }
 });
 
 test('a runtime refusal on a prompt still shows when offline lint also has an error on that prompt', t => {
@@ -150,7 +164,7 @@ test('graph rules report one finding per real cause: direct native-only links an
   assert.deepEqual(cycles.map(f => f.path).sort(), ['prompts/a.prompt.md', 'prompts/d.prompt.md']);
 });
 
-test('SVG prompt comment check skips inline code spans but still flags a real broken comment', t => {
+test('lint validates the SVG drawing and ignores HTML comment syntax in prompt prose', t => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text x="1" y="20">OK</text></svg>\n';
   const promptText = extra => `# Screen\n\n![Screen](screen.ui.svg)\n\nA comment starts with \`<!--\` and ends with \`-->\`; \`\`<!-- x\`\` is code too.\n${extra}\n## Dependencies\n\nNone.\n`;
   const { repo, home } = makeRepo(t, { 'prompts/screen.ui.svg': svg, 'prompts/screen.prompt.md': promptText('') });
@@ -158,7 +172,12 @@ test('SVG prompt comment check skips inline code spans but still flags a real br
   assert.equal(svgXml(lintJson(repo, home).doc).length, 0);
 
   writeFileSync(join(repo, 'prompts/screen.prompt.md'), promptText('\n<!-- never closed\n'));
-  assert.equal(svgXml(lintJson(repo, home).doc).length, 1);
+  assert.equal(svgXml(lintJson(repo, home).doc).length, 0);
+
+  writeFileSync(join(repo, 'prompts/screen.ui.svg'), '<svg><!-- unclosed</svg>');
+  const { status, doc } = lintJson(repo, home);
+  assert.equal(status, 1);
+  assert.deepEqual(svgXml(doc).map(f => f.path), ['prompts/screen.ui.svg']);
 });
 
 test('scenario size comes from the runtime warning only; old lint.scenario config is ignored with a note', t => {

@@ -5,6 +5,7 @@ use crate::rules::{
     ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::discover_project_with_files;
+use pdd_core::workspace::WorkspaceError;
 use pdd_infra::git::{git_files, git_root, walk_workspace_files};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -503,7 +504,10 @@ fn run_lint(
                     findings.push(finding);
                 }
             }
-            Err(note) => notes.push(note),
+            Err(error) => {
+                stderr_buf.push_str(&format!("Local lint failed. Reason: {}\n", error.message()));
+                return 2;
+            }
         }
     }
 
@@ -563,9 +567,8 @@ fn runtime_findings(
     files: &[String],
     scope: &LintScope,
     project: &ProjectLintResult,
-) -> Result<Vec<LintFinding>, String> {
-    let found = discover_project_with_files(root, Some(files), true)
-        .map_err(|e| format!("Note: runtime preflight unavailable ({}).", e.message()))?;
+) -> Result<Vec<LintFinding>, WorkspaceError> {
+    let found = discover_project_with_files(root, Some(files), true)?;
     let offline_errors: HashSet<_> = project
         .findings()
         .iter()

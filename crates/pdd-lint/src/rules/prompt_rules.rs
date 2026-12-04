@@ -503,6 +503,12 @@ where
     }
 
     impl Components {
+        fn visit_unseen(&mut self, node: &str, neighbors: &mut impl FnMut(&str) -> Vec<String>) {
+            if !self.indices.contains_key(node) {
+                self.visit(node.to_string(), neighbors);
+            }
+        }
+
         fn visit(
             &mut self,
             node: String,
@@ -540,11 +546,9 @@ where
 
     let mut components = Components::default();
     for prompt in target_prompts {
-        if !components.indices.contains_key(prompt) {
-            components.visit(prompt.clone(), &mut |node| {
-                get_adj(node, &mut adj, &mut edge_line, &mut get_prompt_text)
-            });
-        }
+        components.visit_unseen(prompt, &mut |node| {
+            get_adj(node, &mut adj, &mut edge_line, &mut get_prompt_text)
+        });
     }
     let targets: HashSet<_> = target_prompts.iter().collect();
     for mut group in components.groups {
