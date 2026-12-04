@@ -122,3 +122,9 @@ activity watchdogs, resource caps, and outbound secret redaction.
 Use isolated linked Git worktrees rooted outside the operator checkout. Start from the trusted remote-tracking base commit. Keep an agent's environment free of inherited GitHub credentials and API keys and set `GH_CONFIG_DIR=/nonexistent`. Preserve provider-specific login directories. Agent Git commands cannot publish; the operator-side runner owns branch publication. Under `--no-pr`, suppress operator publication and GitHub writes while allowing the local stages.
 
 Start children in their own process group on Linux and macOS. On exceeding a limit send TERM, then KILL to surviving members; reap the direct child and close output pipes before returning. At the next run remove abandoned worktrees owned by the runner while preserving live workers and the user checkout. Do not require a non-POSIX shell.
+
+## Native stage execution
+
+- Reuse the bounded Rust process runner and optional account adapter. The normal login requires no pool. An explicitly configured pool cannot enable reset credits.
+- If an injected effort option is rejected as unsupported by the CLI before it performs the stage, retry once without the injected option using the same stage time budget and account lease. Do not retry a cap, unrelated failure, or successful process.
+- Accept a bounded regular JSON object written to an explicitly supplied stage output path in preference to stdout scraping. Use the redactor for structured output, diagnostics and persisted command/output records.

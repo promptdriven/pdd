@@ -427,6 +427,11 @@ pub(crate) fn run_stage(
         state_root: Some(state_root),
         env: input.env,
         model_override: model,
+        effort: selection
+            .filter(|_| selected_cli == Some(provider_name))
+            .and_then(|role| role["effort"].as_str()),
+        out_json_relative: None,
+        bundle: None,
         log_file_path: None,
         timeout_ms_override: None,
         stall_timeout_ms_override: None,

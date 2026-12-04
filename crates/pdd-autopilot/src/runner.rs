@@ -5,20 +5,21 @@ use crate::account_pool::{
     acquire_provider_account, release_provider_account, AcquireProviderAccountOptions,
 };
 use crate::providers::{
-    build_provider_invocation, parse_provider_output, run_bounded_subprocess,
-    BuildInvocationOptions, ParsedProviderOutput,
+    build_stage_invocation, parse_provider_output, run_bounded_subprocess, BuildInvocationOptions,
+    ParsedProviderOutput,
 };
 use crate::redaction::{
     autopilot_state_root, redact_json_line, redact_outbound, register_env_secrets,
 };
+use crate::run_bundle::{parse_output_object, RunBundle, MAX_OUTPUT_BYTES};
 use crate::workflow::{
     is_valid_branch_ref, unwrap_env_argv, ProviderConfig, WorkflowConfig, WorkflowHooks,
 };
-use pdd_infra::fs_safe::set_unix_mode;
 use pdd_infra::fs_safe::short_hash;
+use pdd_infra::fs_safe::{read_safe_utf8, set_unix_mode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,7 +174,7 @@ pub(crate) fn restrict_git_transport(env: &mut BTreeMap<String, String>) {
     env.insert("GIT_ALLOW_PROTOCOL".into(), String::new());
 }
 
-fn run_git_env(
+pub(crate) fn run_git_env(
     repo_root: &Path,
     args: &[&str],
     env: &BTreeMap<String, String>,
@@ -669,6 +670,9 @@ pub struct RunStageOptions<'a> {
     pub state_root: Option<&'a Path>,
     pub env: &'a BTreeMap<String, String>,
     pub model_override: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub out_json_relative: Option<&'a str>,
+    pub bundle: Option<&'a RunBundle>,
     pub log_file_path: Option<&'a str>,
     pub timeout_ms_override: Option<u64>,
     pub stall_timeout_ms_override: Option<u64>,
@@ -773,55 +777,113 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
     restrict_git_transport(&mut child_env);
     let extra_args = account.extra_args.clone();
-    let inv = match build_provider_invocation(&BuildInvocationOptions {
-        provider_name: opts.provider_name,
-        provider_config: opts.provider_config,
-        read_only: opts.read_only,
-        prompt: &redact_outbound(opts.prompt, &[]),
-        prompt_file_path: None,
-        temp_dir: None,
-        model_override: opts.model_override,
-        log_file_path: opts.log_file_path,
-        extra_args: &extra_args,
-    }) {
-        Ok(i) => i,
-        Err(e) => {
+    let started = std::time::Instant::now();
+    let prompt = redact_outbound(opts.prompt, &[]);
+    let execute = |effort, remaining, output_bytes| {
+        let (inv, injected) = build_stage_invocation(
+            &BuildInvocationOptions {
+                provider_name: opts.provider_name,
+                provider_config: opts.provider_config,
+                read_only: opts.read_only,
+                prompt: &prompt,
+                prompt_file_path: None,
+                temp_dir: None,
+                model_override: opts.model_override,
+                log_file_path: opts.log_file_path,
+                extra_args: &extra_args,
+            },
+            effort,
+            opts.bundle.map(RunBundle::dir),
+        )
+        .map_err(|e| e.message)?;
+        let mut full_argv = vec![inv.bin.clone()];
+        full_argv.extend_from_slice(&inv.args);
+        let proc = (|| {
+            if let Some(bundle) = opts.bundle {
+                bundle.append_event(
+                    json!({"event":"provider-command", "stage":opts.stage, "argv":full_argv})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )?;
+            }
+            Ok::<_, String>(run_bounded_subprocess(
+                &inv.bin,
+                &inv.args,
+                opts.worktree_path,
+                &child_env,
+                &inv.stdin_text,
+                remaining,
+                Some(stall_timeout_ms.min(remaining)),
+                500,
+                output_bytes,
+                Some(max_turns),
+                Some(max_cost_usd),
+            ))
+        })();
+        if let Some(pf) = inv.prompt_file_to_cleanup {
+            let _ = fs::remove_file(pf);
+        }
+        let proc = proc?;
+        let exe = unwrap_env_argv(&full_argv, None)
+            .map(|u| u.exe)
+            .unwrap_or_default();
+        let parsed = parse_provider_output(
+            opts.provider_name,
+            Some(&exe),
+            &proc.stdout,
+            &proc.stderr,
+            proc.exit_code,
+        );
+        Ok::<_, String>((proc, parsed, injected))
+    };
+
+    static EFFORT_ERROR: OnceLock<Regex> = OnceLock::new();
+    let result = execute(opts.effort, timeout_ms, MAX_OUTPUT_BYTES).and_then(|first| {
+        let (proc, parsed, injected) = &first;
+        let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        let bytes = MAX_OUTPUT_BYTES.saturating_sub(proc.stdout.len() + proc.stderr.len());
+        let unsupported = EFFORT_ERROR.get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:(?:unknown|unexpected|unrecognized) (?:argument|option|flag)[^
+]*--effort|--effort (?:is not supported|is not recognized)|invalid model selection[^
+]*--effort)",
+            )
+            .expect("effort error regex")
+        });
+        if *injected
+            && proc.exit_code.is_some_and(|code| code != 0)
+            && proc.cap_exceeded.is_none()
+            && !proc.output_limit_exceeded
+            && !proc.timed_out
+            && !proc.stalled
+            && parsed.usage.is_none()
+            && parsed.num_turns.unwrap_or(0) == 0
+            && remaining >= 10
+            && bytes > 0
+            && (unsupported.is_match(&proc.stderr) || unsupported.is_match(&proc.stdout))
+        {
+            execute(None, remaining, bytes)
+        } else {
+            Ok(first)
+        }
+    });
+    let (proc, mut parsed, _) = match result {
+        Ok(output) => output,
+        Err(err) => {
             if let Some(ref mut lease) = account.lease {
                 let _ = release_provider_account(lease, false, None, None, opts.now_override_ms);
             }
-            return Err(e.message);
+            return Err(redact_outbound(&err, &[]));
         }
     };
-
-    let proc = run_bounded_subprocess(
-        &inv.bin,
-        &inv.args,
-        opts.worktree_path,
-        &child_env,
-        &inv.stdin_text,
-        timeout_ms,
-        Some(stall_timeout_ms),
-        500,
-        8 * 1024 * 1024,
-        Some(max_turns),
-        Some(max_cost_usd),
-    );
-    if let Some(ref pf) = inv.prompt_file_to_cleanup {
-        let _ = fs::remove_file(pf);
+    if let Some(value) = opts
+        .out_json_relative
+        .and_then(|path| read_safe_utf8(opts.worktree_path, path, MAX_OUTPUT_BYTES))
+        .and_then(|raw| parse_output_object(&raw))
+    {
+        parsed.json = Some(value);
     }
-
-    let mut full_argv = vec![inv.bin.clone()];
-    full_argv.extend_from_slice(&inv.args);
-    let exe = unwrap_env_argv(&full_argv, None)
-        .map(|u| u.exe)
-        .unwrap_or_default();
-    let mut parsed = parse_provider_output(
-        opts.provider_name,
-        Some(&exe),
-        &proc.stdout,
-        &proc.stderr,
-        proc.exit_code,
-    );
     let mut cap_exceeded = proc.cap_exceeded.clone();
     if cap_exceeded.is_none() && parsed.num_turns.is_some_and(|nt| nt > max_turns) {
         cap_exceeded = Some("max_turns".to_string());
@@ -916,6 +978,19 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .and_then(|j| serde_json::from_str(&redact_json_line(j, &[])).ok());
     parsed.text = redacted_text.clone();
     parsed.json = safe_json.clone();
+    parsed.status = redact_outbound(&parsed.status, &[]);
+    if let Some(error) = &mut parsed.error {
+        *error = redact_outbound(error, &[]);
+    }
+    if let Some(id) = &mut parsed.conversation_id {
+        *id = redact_outbound(id, &[]);
+    }
+    for warning in &mut parsed.warnings {
+        *warning = redact_outbound(warning, &[]);
+    }
+    for action in &mut parsed.denied_actions {
+        *action = serde_json::from_str(&redact_json_line(action, &[])).unwrap_or(Value::Null);
+    }
 
     let err_out = if ok {
         None
@@ -954,7 +1029,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         aborted: false,
         output_limit_exceeded: proc.output_limit_exceeded,
         cap_exceeded,
-        duration_ms: proc.duration_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
         parsed: Some(parsed),
         text: redacted_text,
         json: safe_json,

@@ -206,6 +206,8 @@ pub struct WorkflowResources {
 pub struct WorkflowConfig {
     pub mode: String,
     pub allow_same_family_in_observe: bool,
+    #[serde(default = "default_require_cross_family")]
+    pub require_cross_family_in_auto: bool,
     pub base: String,
     pub label: String,
     pub require_label: bool,
@@ -682,6 +684,10 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
         model,
         account_pool,
     })
+}
+
+fn default_require_cross_family() -> bool {
+    true
 }
 
 fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError> {
@@ -1262,6 +1268,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
     Ok(WorkflowConfig {
         mode,
         allow_same_family_in_observe: allow_same,
+        require_cross_family_in_auto: raw
+            .get("require_cross_family_in_auto")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         base: base.to_string(),
         label: label.to_string(),
         require_label,

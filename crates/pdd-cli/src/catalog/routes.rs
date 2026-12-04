@@ -538,8 +538,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot doctor [--json]", description: "Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock." }],
+        options: &[OptionSpec::flag("--json"), OptionSpec::value("--probe", &["intake", "builder", "reviewer", "fast"]), OptionSpec::integer("--probe-timeout-ms", 10, 120000)],
+        forms: &[HelpForm { form: "pdd autopilot doctor [--json]", description: "Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock." }, HelpForm { form: "pdd autopilot doctor --probe ROLE [--probe-timeout-ms N] [--json]", description: "Run one read-only provider probe for intake, builder, reviewer or fast. The local run directory holds the redacted result." }],
         hidden_forms: &[],
     },
     RouteSpec {

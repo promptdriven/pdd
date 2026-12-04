@@ -251,94 +251,53 @@ pub fn select_reviewer_provider(
         }
         None => config.providers.entries.keys().cloned().collect(),
     };
-    let avail_set: BTreeSet<&str> = avail_list.iter().map(String::as_str).collect();
     let configured = config.providers.reviewer.trim();
-    if !configured.is_empty() {
-        let Some(rev) = config.providers.entries.get(configured) else {
-            return Err(ProviderError::new(
-                format!("configured reviewer \"{configured}\" is unavailable"),
-                "reviewer_unavailable",
-            ));
-        };
-        let rev_fam = rev.family.trim().to_ascii_lowercase();
-        if rev_fam.is_empty() || !avail_set.contains(configured) {
-            return Err(ProviderError::new(
-                format!("configured reviewer \"{configured}\" is unavailable"),
-                "reviewer_unavailable",
-            ));
-        }
-        if rev_fam != builder_fam {
-            return Ok(ReviewerSelection {
-                reviewer_name: configured.to_string(),
-                provider: rev.clone(),
-                cross_family: true,
-                reason: "configured-cross-family".to_string(),
-            });
-        }
-        if mode == "auto" || !allow_same {
-            return Err(ProviderError::new(
+    let mut candidates = avail_list.iter().map(String::as_str).filter_map(|name| {
+        let provider = &config.providers.entries[name];
+        let family = provider.family.trim();
+        (!family.is_empty()).then_some((name, provider, !family.eq_ignore_ascii_case(&builder_fam)))
+    });
+    let preferred = candidates.clone().find(|(name, _, _)| *name == configured);
+    let alternate = preferred
+        .filter(|(_, _, cross)| *cross)
+        .or_else(|| candidates.clone().find(|(_, _, cross)| *cross));
+    let allowed = if mode == "auto" {
+        !config.require_cross_family_in_auto
+    } else {
+        allow_same || avail_list.len() == 1
+    };
+    let selected = alternate.or_else(|| {
+        allowed
+            .then(|| {
+                preferred
+                    .or_else(|| candidates.clone().find(|(name, _, _)| *name == builder_key))
+                    .or_else(|| candidates.next())
+            })
+            .flatten()
+    });
+    let Some((name, provider, cross_family)) = selected else {
+        return Err(if avail_list.is_empty() {
+            ProviderError::new("no available reviewer provider", "reviewer_unavailable")
+        } else {
+            ProviderError::new(
                 "cross-family reviewer is required",
                 "cross_family_reviewer_required",
-            ));
-        }
-        return Ok(ReviewerSelection {
-            reviewer_name: configured.to_string(),
-            provider: rev.clone(),
-            cross_family: false,
-            reason: "observe-same-family-allowed".to_string(),
+            )
         });
-    }
-
-    for name in &avail_list {
-        if let Some(prov) = config.providers.entries.get(name) {
-            let fam = prov.family.trim().to_ascii_lowercase();
-            if !fam.is_empty() && fam != builder_fam {
-                return Ok(ReviewerSelection {
-                    reviewer_name: name.clone(),
-                    provider: prov.clone(),
-                    cross_family: true,
-                    reason: "auto-cross-family".to_string(),
-                });
-            }
-        }
-    }
-    if mode == "auto" {
-        return Err(ProviderError::new(
-            "cross-family reviewer is required in auto mode",
-            "cross_family_reviewer_required",
-        ));
-    }
-    if allow_same {
-        let pick = if avail_set.contains(builder_key) {
-            Some(builder_key)
-        } else {
-            avail_list.first().map(String::as_str)
-        };
-        let Some(pick_name) = pick else {
-            return Err(ProviderError::new(
-                "no available reviewer provider",
-                "reviewer_unavailable",
-            ));
-        };
-        return Ok(ReviewerSelection {
-            reviewer_name: pick_name.to_string(),
-            provider: config.providers.entries[pick_name].clone(),
-            cross_family: false,
-            reason: "observe-same-family-allowed".to_string(),
-        });
-    }
-    if avail_list.len() == 1 && avail_list[0] == builder_key {
-        return Ok(ReviewerSelection {
-            reviewer_name: builder_key.to_string(),
-            provider: builder.clone(),
-            cross_family: false,
-            reason: "observe-single-provider".to_string(),
-        });
-    }
-    Err(ProviderError::new(
-        "cross-family reviewer is required",
-        "cross_family_reviewer_required",
-    ))
+    };
+    let reason = match (cross_family, name == configured, mode) {
+        (true, true, _) => "configured-cross-family",
+        (true, false, _) => "auto-cross-family",
+        (false, _, "auto") => "auto-single-cli-override",
+        (false, _, _) if allow_same => "observe-same-family-allowed",
+        (false, _, _) => "observe-single-provider",
+    };
+    Ok(ReviewerSelection {
+        reviewer_name: name.to_owned(),
+        provider: provider.clone(),
+        cross_family,
+        reason: reason.into(),
+    })
 }
 
 pub struct BuildInvocationOptions<'a> {
@@ -356,6 +315,14 @@ pub struct BuildInvocationOptions<'a> {
 pub fn build_provider_invocation(
     opts: &BuildInvocationOptions<'_>,
 ) -> Result<ProviderInvocation, ProviderError> {
+    build_stage_invocation(opts, None, None).map(|(inv, _)| inv)
+}
+
+pub(crate) fn build_stage_invocation(
+    opts: &BuildInvocationOptions<'_>,
+    effort: Option<&str>,
+    run_dir: Option<&Path>,
+) -> Result<(ProviderInvocation, bool), ProviderError> {
     let base_argv = if opts.read_only {
         &opts.provider_config.read_only_cmd
     } else {
@@ -365,6 +332,76 @@ pub fn build_provider_invocation(
     let unwrapped = unwrap_env_argv(&argv, None)
         .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
     let cmd_start = unwrapped.cmd_start;
+    let exe = unwrapped.exe.as_str();
+    let rest = &argv[cmd_start + 1..];
+    let has_flag = |flag: &str| {
+        rest.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
+    };
+    let (blank, resume): (Option<&str>, &[&str]) = match exe {
+        "claude" => (
+            Some("--no-session-persistence"),
+            &[
+                "--continue",
+                "-c",
+                "--resume",
+                "-r",
+                "--session-id",
+                "--fork-session",
+            ],
+        ),
+        "codex" | "pdd-codex" => (Some("--ephemeral"), &["resume", "fork"]),
+        "agy" => (
+            None,
+            &["--continue", "-c", "--conversation", "--resume", "-r"],
+        ),
+        "gemini" => (None, &["--resume", "-r", "--session-file"]),
+        _ => (None, &[]),
+    };
+    if opts.read_only && resume.iter().any(|flag| has_flag(flag)) {
+        return Err(ProviderError::new(
+            "read-only provider command must start a fresh session",
+            "invalid_provider_command",
+        ));
+    }
+    let blank = blank.filter(|flag| opts.read_only && !has_flag(flag));
+    let effort_flags = effort
+        .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+        .and_then(|effort| match exe {
+            "codex" | "pdd-codex"
+                if !rest
+                    .iter()
+                    .any(|arg| arg.contains("model_reasoning_effort")) =>
+            {
+                Some(["-c".into(), format!("model_reasoning_effort={effort}")])
+            }
+            "claude" | "agy" if !has_flag("--effort") => {
+                let mapped = if exe == "claude" && effort == "xhigh" {
+                    "high"
+                } else {
+                    effort
+                };
+                Some(["--effort".into(), mapped.into()])
+            }
+            _ => None,
+        });
+    let add_dir = run_dir.and_then(Path::to_str).filter(|path| {
+        !path.starts_with('-')
+            && !has_ctrl(path)
+            && !has_flag("--add-dir")
+            && (exe == "agy" || (!opts.read_only && matches!(exe, "codex" | "pdd-codex")))
+    });
+    if let Some(flag) = blank {
+        argv = splice_flags(&argv, &[flag.into()], cmd_start);
+    }
+    if let Some(path) = add_dir {
+        argv = splice_flags(&argv, &["--add-dir".into(), path.into()], cmd_start);
+    }
+    let injected_effort = effort_flags.is_some();
+    if let Some(flags) = effort_flags {
+        argv = splice_flags(&argv, &flags, cmd_start);
+    }
     if opts.prompt.trim().is_empty() {
         return Err(ProviderError::new(
             "prompt must be a non-empty string",
@@ -430,12 +467,15 @@ pub fn build_provider_invocation(
     }
     if prompt_via == "stdin" {
         let fin = assert_valid_provider_command(opts.provider_name, &argv)?;
-        return Ok(ProviderInvocation {
-            bin: fin[0].clone(),
-            args: fin[1..].to_vec(),
-            stdin_text: opts.prompt.to_string(),
-            prompt_file_to_cleanup: None,
-        });
+        return Ok((
+            ProviderInvocation {
+                bin: fin[0].clone(),
+                args: fin[1..].to_vec(),
+                stdin_text: opts.prompt.to_string(),
+                prompt_file_to_cleanup: None,
+            },
+            injected_effort,
+        ));
     }
     if !argv[1..].iter().any(|a| a.contains("{prompt_file}")) {
         return Err(ProviderError::new(
@@ -483,12 +523,15 @@ pub fn build_provider_invocation(
         replaced.push(a.replace("{prompt_file}", &target_str));
     }
     match assert_valid_provider_command(opts.provider_name, &replaced) {
-        Ok(fin) => Ok(ProviderInvocation {
-            bin: fin[0].clone(),
-            args: fin[1..].to_vec(),
-            stdin_text: String::new(),
-            prompt_file_to_cleanup: Some(target),
-        }),
+        Ok(fin) => Ok((
+            ProviderInvocation {
+                bin: fin[0].clone(),
+                args: fin[1..].to_vec(),
+                stdin_text: String::new(),
+                prompt_file_to_cleanup: Some(target),
+            },
+            injected_effort,
+        )),
         Err(err) => {
             let _ = fs::remove_file(&target);
             Err(err)
@@ -989,7 +1032,21 @@ pub fn parse_provider_output(
     } else {
         structured_json.or_else(|| extract_last_json_object(&text))
     };
-    if !denied_actions.is_empty() {
+    let recovered_denial = agy_prov
+        && !denied_actions.is_empty()
+        && exit_code == Some(0)
+        && !plan_ignored
+        && frame_error.is_none()
+        && json
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| !obj.is_empty());
+    if recovered_denial {
+        warnings.push(format!(
+            "provider soft-denied {} action(s) and recovered",
+            denied_actions.len()
+        ));
+    } else if !denied_actions.is_empty() {
         status = "denied".to_string();
         if frame_error.is_none() {
             frame_error = Some(format!(
@@ -1008,8 +1065,10 @@ pub fn parse_provider_output(
     {
         status = "error".to_string();
     }
-    let ok =
-        exit_code == Some(0) && denied_actions.is_empty() && !plan_ignored && frame_error.is_none();
+    let ok = exit_code == Some(0)
+        && (denied_actions.is_empty() || recovered_denial)
+        && !plan_ignored
+        && frame_error.is_none();
     let raw_err = if ok {
         None
     } else {

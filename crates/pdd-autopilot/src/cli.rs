@@ -496,7 +496,19 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
     let res: Result<AutopilotCommandReply, (i32, String, String)> = match input.subcommand {
         "setup" => crate::machine_config::setup(input, as_json)
             .map_err(|message| (2, message, "invalid_machine_config".into())),
-        "doctor" => Ok(crate::machine_config::doctor(input, as_json)),
+        "doctor" => {
+            if let Some(role) = flag_str(input.flags, &["probe"]) {
+                crate::stage_probe::probe(input, role, as_json).map_err(|message| {
+                    (
+                        2,
+                        redact_outbound(&message, &[]),
+                        "provider_probe_failed".into(),
+                    )
+                })
+            } else {
+                Ok(crate::machine_config::doctor(input, as_json))
+            }
+        }
         "eject" => {
             let name = input
                 .args

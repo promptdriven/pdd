@@ -114,3 +114,10 @@ executes providers with process-group cleanup and outbound secret redaction.
 - Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`.
 - [Autopilot workflow and playbook loader](./workflow-loader.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native next-generation invocation
+
+- The Rust invocation accepts a role effort alongside its existing model override. Add Codex reasoning effort through `-c`, Claude and Antigravity through `--effort` (Claude maps `xhigh` to `high`). Preserve command-supplied values. Insert flags before a terminating stdin operand or argument separator.
+- Read-only Claude and Codex calls add their blank-session option. Antigravity and Gemini start a fresh headless invocation without any resume selector. Refuse a read-only command that requests a previous session. The trusted custom CLI supplies its own read-only and fresh invocation.
+- On review, an executable cross-family command takes precedence over a same-family configured preference. Same-family in auto requires explicit trusted `require_cross_family_in_auto: false`.
+- When a runner supplies a run directory, allow workspace access to it for Antigravity and writable Codex calls. A successful Antigravity result with structured JSON can recover from a soft tool denial. Keep the redacted denial and a warning for audit, and fail if the refusal invalidated plan mode or the provider reports a terminal error.

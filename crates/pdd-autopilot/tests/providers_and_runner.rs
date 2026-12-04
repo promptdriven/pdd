@@ -300,6 +300,9 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
             state_root: Some(tmp.path()),
             env: &base,
             model_override: None,
+            effort: None,
+            out_json_relative: None,
+            bundle: None,
             log_file_path: None,
             timeout_ms_override: Some(5_000),
             stall_timeout_ms_override: None,
@@ -354,4 +357,77 @@ fn child_disables_github_cli_credentials() {
         child.get("GH_CONFIG_DIR").map(String::as_str),
         Some("/nonexistent")
     );
+}
+
+#[test]
+fn fresh_review_prefers_an_installed_different_family() {
+    let (mut raw, _) =
+        parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    raw["providers"]["reviewer"] = json!("codex");
+    let cfg = validate_workflow_config(&raw).unwrap();
+    for candidates in [["codex", "claude"], ["codex", "gemini"]] {
+        let available = candidates.map(str::to_owned);
+        let review =
+            select_reviewer_provider(&cfg, Some("codex"), Some("auto"), None, Some(&available))
+                .unwrap();
+        assert!(review.cross_family);
+        assert_eq!(review.reviewer_name, candidates[1]);
+    }
+
+    let mut provider = cfg.providers.entries["codex"].clone();
+    provider.read_only_cmd.retain(|arg| arg != "--ephemeral");
+    let inv = build_provider_invocation(&BuildInvocationOptions {
+        provider_name: "codex",
+        provider_config: &provider,
+        read_only: true,
+        prompt: "Review",
+        prompt_file_path: None,
+        temp_dir: None,
+        model_override: None,
+        log_file_path: None,
+        extra_args: &[],
+    })
+    .unwrap();
+    assert!(inv.args.iter().any(|arg| arg == "--ephemeral"));
+}
+
+#[test]
+fn private_run_bundle_saves_redacted_json_and_audit_events() {
+    use pdd_autopilot::run_bundle::RunBundle;
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let env = BTreeMap::from([(
+        "PDD_AUTOPILOT_RUNS_DIR".into(),
+        root.path().join("runs").to_string_lossy().into_owned(),
+    )]);
+    let bundle = RunBundle::create(&env, "promptdriven/pdd", true).unwrap();
+    let dir = bundle.stage_paths("review").unwrap();
+    assert!(bundle.stage_paths("../outside").is_err());
+    assert!(bundle.write_text("../outside", "invalid").is_err());
+    symlink(outside.path(), bundle.dir().join("escape")).unwrap();
+    assert!(bundle.write_text("escape/file", "invalid").is_err());
+
+    let token = "ghp_1234567890abcdef1234567890abcdef1234";
+    let row = json!({"type":"open-pr", "token":token});
+    bundle.write_json("stages/review/out.json", &row).unwrap();
+    assert_eq!(bundle.read_stage_out("review").unwrap()["type"], "open-pr");
+    assert_ne!(bundle.read_stage_out("review").unwrap()["token"], token);
+    let file = dir.join("out.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(&file).unwrap();
+    symlink(outside.path().join("out.json"), file).unwrap();
+    assert!(bundle.read_stage_out("review").is_none());
+
+    bundle
+        .record_would_be_write(row.as_object().unwrap().clone())
+        .unwrap();
+    let audit = fs::read_to_string(bundle.dir().join("would-be-github-writes.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&audit).unwrap();
+    assert_eq!(event["intercepted"], true);
+    assert!(!audit.contains(token));
 }
