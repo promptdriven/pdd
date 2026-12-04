@@ -6,6 +6,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const [oldCmd, candSpec, sbx] = process.argv.slice(2);
 if (!oldCmd || !candSpec || !sbx) { console.error('Usage: pdd-upgrade.mjs <old-cmd> <cand-art> <sandbox>'); process.exit(2); }
@@ -54,28 +55,59 @@ import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2).map(a =>
   /^(?:github:promptdriven\\/pdd|@promptdriven\\/pdd(?:@|$))/.test(a) ? ${JSON.stringify(targetTarball)} : a
 );
-const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit', env: process.env });
+const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit' });
 process.exit(r.status ?? 1);
 `);
 chmodSync(npmShim, 0o755);
 
-const fetchShim = join(shimDir, 'fetch-shim.mjs');
-writeFileSync(fetchShim, `
-const origFetch = globalThis.fetch;
-globalThis.fetch = async (url, init) => {
-  if (String(url).includes('api.github.com/repos/promptdriven/pdd/releases')) {
-    return new Response(JSON.stringify([{
-      tag_name: 'alpha-v${targetVersion}',
-      draft: false,
-      prerelease: false,
-      published_at: '2026-11-25T00:00:00Z',
-    }]), { status: 200, headers: { 'content-type': 'application/json' } });
+const releaseList = JSON.stringify([{
+  tag_name: `alpha-v${targetVersion}`,
+  draft: false,
+  prerelease: false,
+}]);
+const preload = join(shimDir, 'upgrade-preload.mjs');
+writeFileSync(preload, `
+if (process.argv[2] === 'upgrade') {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('api.github.com/repos/promptdriven/pdd/releases')) {
+      return new Response(${JSON.stringify(releaseList)}, { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return origFetch(url, init);
+  };
+} else {
+  // npm, gh, and the installed CLI's setup run with the original environment.
+  for (const [key, value] of Object.entries(JSON.parse(process.env.PDD_EVIDENCE_UPGRADE_ENV))) {
+    if (value === null) delete process.env[key];
+    else process.env[key] = value;
   }
-  return origFetch(url, init);
-};
+  delete process.env.PDD_EVIDENCE_UPGRADE_ENV;
+}
 `);
 
-const env = { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, NODE_OPTIONS: `--import=${fetchShim}` };
+// Rust does its own HTTPS request. Fail that request so it uses its gh API fallback.
+const ghShim = join(shimDir, 'gh');
+writeFileSync(ghShim, `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args[0] === 'api' && args[1] === 'repos/promptdriven/pdd/releases?per_page=10') {
+  console.log(${JSON.stringify(releaseList)});
+} else {
+  process.exit(spawnSync('gh', args, { stdio: 'inherit' }).status ?? 1);
+}
+`, { mode: 0o755 });
+
+const proxy = 'http://127.0.0.1:1';
+const overrides = {
+  PATH: `${shimDir}:${process.env.PATH}`,
+  NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(preload)}`].filter(Boolean).join(' '),
+  HTTPS_PROXY: proxy,
+  https_proxy: proxy,
+  NO_PROXY: '',
+  no_proxy: '',
+};
+const original = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key] ?? null]));
+const env = { ...process.env, ...overrides, PDD_EVIDENCE_UPGRADE_ENV: JSON.stringify(original) };
 delete env.PDD_NO_UPDATE_CHECK;
 
 const res = spawnSync(oldCmd, ['upgrade'], { env, encoding: 'utf8', timeout: 180_000 });

@@ -360,7 +360,10 @@ pub fn classify_http_access_error(
         };
         return Some(RuntimeHttpError::new(5, code, msg));
     }
-    if code == "cloud-check-failed" || code == "access-check-unavailable" {
+    if matches!(
+        code,
+        "cloud-unavailable" | "cloud-check-failed" | "access-check-unavailable"
+    ) {
         return Some(RuntimeHttpError::new(
             5,
             code,
