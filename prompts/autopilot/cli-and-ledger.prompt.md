@@ -117,7 +117,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
 - [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
 - [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, config (including scripted worker edits), doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native tick and start with `--once` accept `--no-pr` to execute local stages without branch publication or other GitHub writes. Refuse `--no-pr` on start without `--once` before saving runner state.
-
-Native tick text reports the selected reviewer and why it was chosen when review is reached. Parallel tick summaries include the review selections reported by their completed workers.
-
-Native `autopilot stop ISSUE [--json]` requests cancellation of that active issue job. The existing stop form controls the repository runner. Native status lists issues and last activity in text and JSON.
+- Native [job control](./rust-job-control.prompt.md) governs per-issue stop and activity in status. Tick text explains the reviewer choice, including in parallel summaries.
