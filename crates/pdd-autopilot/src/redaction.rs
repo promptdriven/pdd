@@ -18,7 +18,7 @@ pub fn autopilot_state_root(env: &BTreeMap<String, String>) -> PathBuf {
 fn env_secret_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$|webhook|private[_-]?key|signing[_-]?key|access[_-]?key|dsn")
+        Regex::new(r"(?i)^pdd_codex_gateway_grant$|token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$|webhook|private[_-]?key|signing[_-]?key|access[_-]?key|dsn")
             .expect("valid re")
     })
 }

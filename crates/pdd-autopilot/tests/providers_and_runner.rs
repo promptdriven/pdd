@@ -519,3 +519,31 @@ fn fresh_invocation_refuses_resume_from_account_arguments() {
         assert_eq!(error.code, "invalid_provider_command");
     }
 }
+
+#[test]
+fn gateway_grant_is_scoped_to_codex_provider_environment() {
+    let key = "PDD_CODEX_GATEWAY_GRANT";
+    let provider = BTreeMap::from([(key.into(), "gateway-fixture-grant".into())]);
+    let ambient = BTreeMap::from([(key.into(), "ambient-fixture-grant".into())]);
+    let codex = build_child_env(&ambient, Some(&provider), Some("codex"));
+    assert_eq!(
+        codex.get(key).map(String::as_str),
+        Some("gateway-fixture-grant")
+    );
+    assert!(!build_child_env(&ambient, None, Some("codex")).contains_key(key));
+    for name in [
+        Some("claude"),
+        Some("gemini"),
+        Some("agy"),
+        Some("custom"),
+        Some(""),
+        None,
+    ] {
+        assert!(!build_child_env(&ambient, Some(&provider), name).contains_key(key));
+    }
+    pdd_autopilot::redaction::register_env_secrets(&provider, &[]);
+    assert!(
+        !pdd_autopilot::redaction::redact_outbound("failure gateway-fixture-grant", &[])
+            .contains("gateway-fixture-grant")
+    );
+}

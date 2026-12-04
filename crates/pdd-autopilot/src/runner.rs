@@ -112,7 +112,12 @@ fn provider_scoped_keys(provider_name: Option<&str>) -> &'static [&'static str] 
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("codex") => &["CODEX_HOME", "OPENAI_BASE_URL", "PDD_CLOUD_STEP_ISOLATED"],
+        Some("codex") => &[
+            "CODEX_HOME",
+            "PDD_CODEX_GATEWAY_GRANT",
+            "OPENAI_BASE_URL",
+            "PDD_CLOUD_STEP_ISOLATED",
+        ],
         Some("claude") => &[
             "CLAUDE_CONFIG_DIR",
             "ANTHROPIC_BASE_URL",
@@ -774,8 +779,13 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         opts.provider_name
     };
     let mut provider_env = opts.env.clone();
+    provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
     if let Some(account_env) = &account.env {
         provider_env.extend(account_env.clone());
+    }
+    // A custom provider can reuse a pool login directory but not its Codex grant.
+    if prov_lo != "codex" {
+        provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
     }
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
     restrict_git_transport(&mut child_env, false);

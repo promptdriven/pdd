@@ -492,3 +492,21 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     assert_eq!(count_runs(), count);
     assert_eq!(git(&["worktree", "list", "--porcelain"]), before);
 }
+
+#[test]
+fn setup_refuses_symlinked_machine_config_parent() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    let destination = home.join("destination");
+    fs::create_dir(&destination).unwrap();
+    let shortcut = home.join("shortcut");
+    std::os::unix::fs::symlink(&destination, &shortcut).unwrap();
+    let path = shortcut.join("machine.json");
+    let out = cli(
+        home,
+        &[("PDD_MACHINE_CONFIG", path.as_path())],
+        &["autopilot", "setup", "--yes", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!destination.join("machine.json").exists());
+}

@@ -6,7 +6,7 @@ use crate::parallel::{read_live_machine_observation, ResourceLimits};
 use crate::providers::run_bounded_subprocess;
 use crate::runner::build_child_env;
 use crate::workflow::LoadedWorkflow;
-use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
+use pdd_infra::fs_safe::{assert_safe_private_dir, read_bounded_utf8, write_atomic_private};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -170,23 +170,38 @@ fn profile(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-fn defaults(profile: &str, clis: &[Cli], env: &Env) -> Value {
-    let server = profile == "server";
+fn default_roles(clis: &[Cli], preferred: Option<&str>) -> Value {
     let mut pool: Vec<_> = clis.iter().filter(|cli| cli.logged_in_hint).collect();
     if pool.is_empty() {
         pool.extend(clis);
     }
-    let primary = pool.first().map(|c| c.name).unwrap_or("");
+    let primary = preferred
+        .or_else(|| pool.first().map(|cli| cli.name))
+        .unwrap_or("");
+    let primary_family = clis
+        .iter()
+        .find(|cli| cli.name == primary)
+        .map(|cli| cli.family);
     let reviewer = pool
         .iter()
-        .find(|c| c.family != pool[0].family)
-        .map(|c| c.name)
+        .find(|cli| cli.name != primary && Some(cli.family) != primary_family)
+        .map(|cli| cli.name)
         .unwrap_or(primary);
     let fast = pool
         .iter()
-        .find(|c| matches!(c.name, "gemini" | "claude"))
-        .map(|c| c.name)
+        .find(|cli| matches!(cli.name, "gemini" | "claude"))
+        .map(|cli| cli.name)
         .unwrap_or(primary);
+    json!({
+        "intake": {"cli": primary, "model": "", "effort": "high"},
+        "builder": {"cli": primary, "model": "", "effort": "medium"},
+        "reviewer": {"cli": reviewer, "model": "", "effort": "high"},
+        "fast": {"cli": fast, "model": "", "effort": "low"}
+    })
+}
+
+fn defaults(profile: &str, clis: &[Cli], env: &Env) -> Value {
+    let server = profile == "server";
     json!({
         "v": 1, "profile": profile,
         "test_mode": if server { "full_local" } else { "fast_local" },
@@ -201,12 +216,7 @@ fn defaults(profile: &str, clis: &[Cli], env: &Env) -> Value {
             "mode": "subscription", "daily_usd": if server { 150 } else { 25 },
             "per_issue_usd": if server { 15 } else { 8 }, "cooldown_minutes": 15
         },
-        "roles": {
-            "intake": {"cli": primary, "model": "", "effort": "high"},
-            "builder": {"cli": primary, "model": "", "effort": "medium"},
-            "reviewer": {"cli": reviewer, "model": "", "effort": "high"},
-            "fast": {"cli": fast, "model": "", "effort": "low"}
-        },
+        "roles": default_roles(clis, None),
         "metrics": {"timezone": "", "day_start": "", "window": ""}
     })
 }
@@ -485,7 +495,9 @@ pub(crate) fn setup(
         };
         let answer = ask(&format!("2/3 AI CLIs: {choices}. Enter a primary CLI or comma-separated role=CLI[:MODEL[:EFFORT]] choices [{primary}]"))?;
         if !answer.is_empty() && !answer.contains('=') {
-            for role in ROLES {
+            let primary = answer.split(':').next().unwrap_or_default().trim();
+            config["roles"] = default_roles(&clis, Some(primary));
+            for role in ["intake", "builder"] {
                 set_role(&mut config, role, &answer);
             }
         } else if !answer.is_empty() {
@@ -544,6 +556,10 @@ pub(crate) fn setup(
     validate(&config)?;
     resolve_worktree_root(&mut config, input.cwd);
     let raw = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or("Machine config path has no parent directory")?;
+    assert_safe_private_dir(parent, true, None, "PDD machine config")?;
     write_atomic_private(&path, format!("{raw}\n").as_bytes(), 0o700, 0o600)
         .map_err(|e| format!("Cannot save machine.json: {e}"))?;
     let note = if clis.is_empty() {
@@ -633,14 +649,34 @@ pub(crate) fn doctor(input: &AutopilotCommandInput<'_>, as_json: bool) -> Autopi
         n.map(|n| format!("{n:.1} GiB"))
             .unwrap_or_else(|| "unknown".into())
     };
-    let headroom = loaded.as_ref().is_ok_and(|(cfg, _)| {
-        ram.is_none_or(|n| n >= cfg["min_free_ram_gb"].as_f64().unwrap_or_default())
-            && disk.is_none_or(|n| n >= cfg["min_free_disk_gb"].as_f64().unwrap_or_default())
-    });
+    let laptop_defaults;
+    let headroom_config = match &loaded {
+        Ok((config, _)) => config,
+        Err(_) => {
+            laptop_defaults = defaults("laptop", &[], input.env);
+            &laptop_defaults
+        }
+    };
+    let min_ram = headroom_config["min_free_ram_gb"]
+        .as_f64()
+        .unwrap_or_default();
+    let min_disk = headroom_config["min_free_disk_gb"]
+        .as_f64()
+        .unwrap_or_default();
+    let headroom = ram.is_none_or(|n| n >= min_ram) && disk.is_none_or(|n| n >= min_disk);
     add(
         "headroom",
         headroom,
-        format!("Free RAM {}, free disk {}", describe(ram), describe(disk)),
+        format!(
+            "Free RAM {} (min {min_ram} GiB), free disk {} (min {min_disk} GiB){}",
+            describe(ram),
+            describe(disk),
+            if loaded.is_err() {
+                " using Laptop thresholds"
+            } else {
+                ""
+            }
+        ),
     );
     add(
         "reset-credits-lock",
@@ -671,4 +707,29 @@ pub(crate) fn doctor(input: &AutopilotCommandInput<'_>, as_json: bool) -> Autopi
         "detectedClis": clis}),
         as_json,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_the_primary_keeps_a_signed_in_cross_family_reviewer() {
+        let provider = |name, family, logged_in_hint| Cli {
+            name,
+            family,
+            bin_path: PathBuf::from(name),
+            logged_in_hint,
+        };
+        let clis = [
+            provider("claude", "anthropic", true),
+            provider("codex", "openai", true),
+            provider("gemini", "google", false),
+        ];
+        for (builder, reviewer) in [("claude", "codex"), ("codex", "claude")] {
+            let roles = default_roles(&clis, Some(builder));
+            assert_eq!(roles["builder"]["cli"], builder);
+            assert_eq!(roles["reviewer"]["cli"], reviewer);
+        }
+    }
 }
