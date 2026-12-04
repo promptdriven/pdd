@@ -508,13 +508,18 @@ pub(super) fn evaluate_door_check(
     evaluate_check(check, obs, true)
 }
 
-fn contains(value: &ExactValue, expected: &ExactValue, collections: bool) -> Option<bool> {
+fn contains(
+    value: &ExactValue,
+    expected: &ExactValue,
+    collections: bool,
+    negated: bool,
+) -> Option<bool> {
     match value {
         ExactValue::String(value) => Some(value.contains(expected.as_str()?)),
         ExactValue::Array(items) if collections => {
             Some(items.iter().any(|item| exact_deep_eq(item, expected)))
         }
-        ExactValue::Object(_) if collections => Some(value.has_key(expected.as_str()?)),
+        ExactValue::Object(_) if collections && !negated => Some(value.has_key(expected.as_str()?)),
         _ => None,
     }
 }
@@ -656,11 +661,12 @@ fn evaluate_check(
             )
         }
         "contains" | "not_contains" => {
+            let negated = op == "not_contains";
             let passed = ref_found
                 && value
                     .as_ref()
-                    .and_then(|value| contains(value, &expected, collections))
-                    .is_some_and(|matched| matched == (op == "contains"));
+                    .and_then(|value| contains(value, &expected, collections, negated))
+                    .is_some_and(|matched| matched != negated);
             build_result(
                 check,
                 if passed { "passed" } else { "failed" },

@@ -4,8 +4,9 @@ use super::binding::CodeBinding;
 use super::exact_json::{
     is_valid_json_pointer, parse_strict_exact_json, stringify_exact_json, BigInt, ExactValue,
 };
+use pdd_core::scenario::checks::normalize_calls_path;
 use pdd_infra::subprocess::signal_process_group;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -85,42 +86,27 @@ pub(super) fn step_simulation(scenario: &ExactValue, step: &ExactValue) -> Exact
     ExactValue::Object(bindings.into_iter().collect())
 }
 
-enum CallName {
-    Resource(String),
-    EntryResource(String),
-    Internal(String),
-}
-
-impl CallName {
-    fn parse(raw: &str) -> Option<Self> {
-        if let Some(path) = raw.strip_prefix('/') {
-            let (bucket, token) = path.split_once('/')?;
-            if token.is_empty() || token.contains('/') || !is_valid_json_pointer(raw) {
-                return None;
-            }
-            let key = token.replace("~1", "/").replace("~0", "~");
-            return match bucket {
-                "resources" => Some(Self::Resource(key)),
-                "internal" => Some(Self::Internal(key)),
-                _ => None,
-            };
-        }
-        if let Some(node) = raw.strip_prefix("internal:") {
-            return (!node.is_empty()).then(|| Self::Internal(node.to_owned()));
-        }
-        let parts: Vec<_> = raw.split('.').collect();
-        match parts.as_slice() {
-            [port, operation] if !port.is_empty() && !operation.is_empty() => {
-                Some(Self::EntryResource(format!("{port}-{operation}")))
-            }
-            [node, port, operation]
-                if !node.is_empty() && !port.is_empty() && !operation.is_empty() =>
-            {
-                Some(Self::Resource(format!("{node}-{port}-{operation}")))
-            }
-            _ => None,
-        }
+// Check pointers may select a whole bucket. A call event must identify one counter.
+fn call_counter(name: &str, entry_path: &str) -> Result<(bool, String), String> {
+    let path = normalize_calls_path(name, entry_path)?;
+    let Some((bucket, token)) = path.strip_prefix('/').and_then(|p| p.split_once('/')) else {
+        return Err(format!(
+            "Door harness call name {name} must identify one counter."
+        ));
+    };
+    if !matches!(bucket, "resources" | "internal")
+        || token.is_empty()
+        || token.contains('/')
+        || !is_valid_json_pointer(&path)
+    {
+        return Err(format!(
+            "Door harness call name {name} must identify one counter."
+        ));
     }
+    Ok((
+        bucket == "internal",
+        token.replace("~1", "/").replace("~0", "~"),
+    ))
 }
 
 pub(super) struct DoorReply {
@@ -134,7 +120,7 @@ pub(super) struct DoorSession {
     child: Child,
     requests: Option<SyncSender<String>>,
     replies: Receiver<Result<ExactValue, String>>,
-    names: BTreeMap<String, CallName>,
+    names: BTreeSet<String>,
     next_id: u64,
     command: Vec<String>,
     env: BTreeMap<String, String>,
@@ -194,7 +180,7 @@ impl DoorSession {
             child,
             requests: Some(requests),
             replies,
-            names: BTreeMap::new(),
+            names: BTreeSet::new(),
             next_id: 1,
             command: words.to_vec(),
             env: binding.env.clone(),
@@ -232,9 +218,7 @@ impl DoorSession {
             let raw = value
                 .as_str()
                 .ok_or_else(|| "Door harness hello call names must be strings.".to_owned())?;
-            let name = CallName::parse(raw)
-                .ok_or_else(|| format!("Invalid door harness call name {raw}."))?;
-            session.names.insert(raw.to_owned(), name);
+            session.names.insert(raw.to_owned());
         }
         Ok(session)
     }
@@ -272,6 +256,11 @@ impl DoorSession {
             .get("operation")
             .and_then(ExactValue::as_str)
             .unwrap_or("");
+        let names = self
+            .names
+            .iter()
+            .map(|name| call_counter(name, entry_path).map(|counter| (name.as_str(), counter)))
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let id = integer(self.next_id);
         self.next_id += 1;
         let request = object([
@@ -318,7 +307,7 @@ impl DoorSession {
             result,
             error,
             world: world.clone(),
-            calls: self.count_calls(entry_path, calls)?,
+            calls: Self::count_calls(names, calls)?,
         })
     }
 
@@ -331,13 +320,16 @@ impl DoorSession {
         }
     }
 
-    fn count_calls(&self, entry_path: &str, calls: &[ExactValue]) -> Result<ExactValue, String> {
+    fn count_calls(
+        names: BTreeMap<&str, (bool, String)>,
+        calls: &[ExactValue],
+    ) -> Result<ExactValue, String> {
         let mut reported = BTreeMap::<&str, u64>::new();
         for event in calls {
             let name = event
                 .as_str()
                 .ok_or_else(|| "Door harness call events must be names.".to_owned())?;
-            if !self.names.contains_key(name) {
+            if !names.contains_key(name) {
                 return Err(format!(
                     "Door harness reported undeclared call target {name}."
                 ));
@@ -345,16 +337,14 @@ impl DoorSession {
             *reported.entry(name).or_default() += 1;
         }
 
-        let filename = entry_path.rsplit('/').next().unwrap_or(entry_path);
-        let stem = filename.strip_suffix(".prompt.md").unwrap_or(filename);
         let mut resources = BTreeMap::new();
         let mut internal = BTreeMap::new();
-        for (name, call) in &self.names {
-            let count = reported.get(name.as_str()).copied().unwrap_or_default();
-            let (bucket, key) = match call {
-                CallName::Resource(key) => (&mut resources, key.clone()),
-                CallName::EntryResource(key) => (&mut resources, format!("{stem}-{key}")),
-                CallName::Internal(key) => (&mut internal, key.clone()),
+        for (name, (is_internal, key)) in names {
+            let count = reported.get(name).copied().unwrap_or_default();
+            let bucket = if is_internal {
+                &mut internal
+            } else {
+                &mut resources
             };
             *bucket.entry(key).or_insert(0) += count;
         }

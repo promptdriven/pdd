@@ -220,3 +220,34 @@ fn door_grades_the_expected_error_against_the_reply() {
     assert_eq!(exit, 1, "{report}");
     assert_eq!(report["stories"][0]["steps"][1]["status"], "failed");
 }
+
+#[test]
+fn door_not_contains_on_object_fails_for_missing_key() {
+    let scenario = SCENARIO.replace(
+        r#"["result","","contains","n"]"#,
+        r#"["world","","not_contains","absent"]"#,
+    );
+    let (exit, report, _) = run(&fixture("python3", PYTHON, &scenario, 2000));
+    assert_eq!(exit, 1, "{report}");
+    let checks = report["stories"][0]["steps"][0]["checks"]
+        .as_array()
+        .unwrap();
+    assert!(checks.iter().any(|check| check["op"] == "not_contains"
+        && check["path"] == ""
+        && check["status"] == "failed"));
+}
+
+#[test]
+fn door_call_names_use_scenario_shorthand() {
+    let source = PYTHON
+        .replace(
+            r#"["pay.charge","internal:receipt","audit.write"]"#,
+            r#"["pay.charge"," internal: receipt "," tally.pay.charge "]"#,
+        )
+        .replace(
+            r#"["pay.charge", "pay.charge"]"#,
+            r#"["pay.charge", " tally.pay.charge "]"#,
+        );
+    let (exit, report, _) = run(&fixture("python3", &source, SCENARIO, 2000));
+    assert_eq!(exit, 0, "{report}");
+}

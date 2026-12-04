@@ -1194,30 +1194,11 @@ fn parse_html_selector(
     Ok(ExactJson::Object(out))
 }
 
-fn normalize_calls_path(
-    raw_path: &ExactJson,
-    entry_path: &str,
-    section: &str,
-    step: Option<usize>,
-) -> Result<String, ScenarioRefusal> {
-    let Some(s) = raw_path.as_str() else {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "A calls check needs a nonblank path such as \"/resources/node-store-save\" or \"store.save\".",
-            None,
-            step,
-        ));
-    };
-    let path = s.trim();
+/// Resolve an authored calls target to its scenario check pointer.
+pub fn normalize_calls_path(raw_path: &str, entry_path: &str) -> Result<String, String> {
+    let path = raw_path.trim();
     if path.is_empty() {
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            "A calls check needs a nonblank path such as \"/resources/node-store-save\" or \"store.save\".",
-            None,
-            step,
-        ));
+        return Err("A calls check needs a nonblank path such as \"/resources/node-store-save\" or \"store.save\".".to_owned());
     }
     if path.starts_with('/') {
         return Ok(path.to_string());
@@ -1225,13 +1206,7 @@ fn normalize_calls_path(
     if let Some(rest) = path.strip_prefix("internal:") {
         let node = rest.trim();
         if node.is_empty() {
-            return Err(ScenarioRefusal::new(
-                "invalid-check",
-                section,
-                format!("Invalid internal call target \"{s}\"."),
-                None,
-                step,
-            ));
+            return Err(format!("Invalid internal call target \"{raw_path}\"."));
         }
         return Ok(format!("/internal/{node}"));
     }
@@ -1243,24 +1218,12 @@ fn normalize_calls_path(
         if let Some(stem) = posix_basename(entry_path).strip_suffix(".prompt.md") {
             return Ok(format!("/resources/{stem}-{}-{}", parts[0], parts[1]));
         }
-        return Err(ScenarioRefusal::new(
-            "invalid-check",
-            section,
-            format!(
-                "Cannot infer prompt node for calls shorthand \"{s}\" without a .prompt.md entry_path."
-            ),
-            None,
-            step,
+        return Err(format!(
+            "Cannot infer prompt node for calls shorthand \"{raw_path}\" without a .prompt.md entry_path."
         ));
     }
-    Err(ScenarioRefusal::new(
-        "invalid-check",
-        section,
-        format!(
-            "Invalid calls path \"{s}\". Use \"/resources/<node>-<resource>-<op>\", \"/internal/<node>\", \"<resource>.<op>\", or \"internal:<node>\"."
-        ),
-        None,
-        step,
+    Err(format!(
+        "Invalid calls path \"{raw_path}\". Use \"/resources/<node>-<resource>-<op>\", \"/internal/<node>\", \"<resource>.<op>\", or \"internal:<node>\"."
     ))
 }
 
@@ -1509,7 +1472,9 @@ where
         ));
     }
     let path = if head == "calls" {
-        normalize_calls_path(&tuple[1], entry_path, section, step)?
+        normalize_calls_path(tuple[1].as_str().unwrap_or_default(), entry_path).map_err(
+            |message| ScenarioRefusal::new("invalid-check", section, message, None, step),
+        )?
     } else {
         match tuple[1].as_str() {
             Some(s) if s.is_empty() || s.starts_with('/') => s.to_string(),
