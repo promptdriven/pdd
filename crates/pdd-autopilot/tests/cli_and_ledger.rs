@@ -665,6 +665,16 @@ fn check_full_tick(no_pr: bool) {
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_default(),
     );
+    let machine = state_dir.path().join("machine.json");
+    fs::write(
+        &machine,
+        br#"{"roles":{"builder":{"cli":"codex"},"reviewer":{"cli":"codex"}}}"#,
+    )
+    .unwrap();
+    env.insert(
+        "PDD_MACHINE_CONFIG".into(),
+        machine.to_string_lossy().into_owned(),
+    );
     let avail = vec!["codex".to_string(), "claude".to_string()];
 
     // Point origin to a local bare remote for push? Actually open_or_update_pr does `git push`!
@@ -703,6 +713,7 @@ fn check_full_tick(no_pr: bool) {
             }),
         )),
         "solve" => {
+            assert_eq!(prov, "codex");
             fs::write(wt.join("app.txt"), "hello\nworld\n").unwrap();
             run_git(wt, &["add", "app.txt"]);
             run_git(wt, &["commit", "-m", "Add world line"]);
@@ -734,7 +745,7 @@ fn check_full_tick(no_pr: bool) {
     };
 
     let mut flags = BTreeMap::new();
-    flags.insert("json".into(), AutopilotFlag::Bool(true));
+    flags.insert("json".into(), AutopilotFlag::Bool(!no_pr));
     if no_pr {
         flags.insert("no-pr".into(), AutopilotFlag::Bool(true));
     }
@@ -758,7 +769,13 @@ fn check_full_tick(no_pr: bool) {
         "full tick failed: stdout={} stderr={}",
         reply.stdout, reply.stderr
     );
+    if no_pr {
+        assert!(reply.stdout.contains("Reviewer"));
+        assert!(reply.stdout.contains("different family"));
+        assert!(reply.stdout.contains("codex"));
+    }
     let body = reply.json.expect("json reply");
+    assert!(body["reviewerSelection"].is_string());
     if no_pr {
         assert_eq!(body["status"], "verified-local", "{body}");
         assert!(gh.mutations.lock().unwrap().is_empty());

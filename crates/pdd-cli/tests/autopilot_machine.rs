@@ -346,6 +346,8 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
         .to_string(),
     )
     .unwrap();
+    let grant = "opaque-fixture-grant-round-one";
+    fs::write(bin.join("grant"), grant).unwrap();
     let invoke = |role: &str, timeout: &str| {
         Command::new(env!("CARGO_BIN_EXE_pdd"))
             .env_clear()
@@ -355,6 +357,8 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
             .env("GH_TOKEN", "gh-probe-test-credential")
             .env("OPENAI_API_KEY", "provider-probe-test-credential")
             .env("CUSTOM_SECRET", "probe-test-secret")
+            .env("PDD_CODEX_GATEWAY_GRANT", grant)
+            .env("PDD_STAGE_OUT", "ambient.json")
             .env("PDD_MACHINE_CONFIG", &machine)
             .args([
                 "autopilot",
@@ -399,10 +403,40 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     for text in [handoff, log] {
         assert!(!text.contains("1234567890abcdef"));
         assert!(text.contains("[redacted]"));
+        assert!(!text.contains(grant));
     }
     for path in ["issue.json", "brief.md", "verify-proof.md"] {
         assert!(dir.join(path).is_file());
     }
+
+    let prompt = fs::read_to_string(dir.join("stages/builder/starter-prompt.md")).unwrap();
+    assert!(!prompt.contains("fixtures"));
+    assert!(!prompt.contains(".pdd-stage-"));
+
+    fs::write(bin.join("mode"), "codex-effort").unwrap();
+    let out = invoke("builder", "2000");
+    let retried = output_json(&out);
+    assert!(out.status.success(), "{retried}");
+    let dir = Path::new(retried["runDir"].as_str().unwrap());
+    let args = command_args(dir);
+    assert_eq!(args.len(), 2);
+    assert!(!args[1]
+        .iter()
+        .any(|arg| arg.as_str().unwrap().starts_with("model_reasoning_effort=")));
+    let attempts = fs::read_to_string(bin.join("attempts")).unwrap();
+    let paths: Vec<_> = attempts.lines().collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths.iter().all(|path| path.starts_with(".pdd-stage-")));
+    assert_ne!(paths[0], paths[1]);
+    let out_json: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("stages/builder/out.json")).unwrap())
+            .unwrap();
+    assert_eq!(out_json["source"], "stdout");
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert!(events.lines().any(|line| {
+        serde_json::from_str::<Value>(line).unwrap()["event"] == "provider-warning"
+    }));
+    fs::remove_file(bin.join("mode")).unwrap();
 
     let result = output_json(&invoke("reviewer", "2000"));
     assert_eq!(result["crossFamily"], false);
@@ -416,6 +450,7 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     assert!(out.status.success(), "{result}");
     assert_eq!(result["provider"], "claude");
     assert_eq!(result["crossFamily"], true);
+    assert_eq!(result["reviewerReason"], "auto-cross-family");
     let dir = Path::new(result["runDir"].as_str().unwrap());
     assert!(command_args(dir)[0].contains(&json!("--no-session-persistence")));
 
@@ -440,7 +475,16 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     assert!(!args[1].contains(&json!("--effort")));
     assert!(args[1].contains(&json!("--no-session-persistence")));
 
+    let fallback = output_json(&invoke("fast", "2000"));
+    // The default fast role follows detection while the explicit unavailable reviewer is reported.
+    assert!(fallback["ok"].as_bool().unwrap());
     fs::remove_file(bin.join("claude")).unwrap();
+    let fallback = output_json(&invoke("reviewer", "2000"));
+    assert_eq!(fallback["provider"], "codex");
+    assert!(fallback["providerFallback"]
+        .as_str()
+        .unwrap()
+        .contains("claude"));
     let auto = workflow.replace("mode: observe", "mode: auto");
     save_workflow(&auto);
     assert_eq!(invoke("reviewer", "2000").status.code(), Some(2));

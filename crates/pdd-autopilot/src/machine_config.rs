@@ -383,19 +383,19 @@ pub(crate) fn ensure_bundled_provider(
 pub(crate) fn configure_workflow(workflow: &mut LoadedWorkflow, settings: Option<&Value>) {
     let Some(settings) = settings else { return };
     let config = &mut workflow.config;
-    if workflow.source == "bundled" {
-        config.machine_roles = Some(settings["roles"].clone());
-        for (role, target) in [
-            ("builder", &mut config.providers.default),
-            ("reviewer", &mut config.providers.reviewer),
-        ] {
-            if let Some(name) = settings["roles"][role]["cli"]
-                .as_str()
-                .filter(|name| config.providers.entries.contains_key(*name))
-            {
-                *target = name.into();
-            }
+    config.machine_roles = Some(settings["roles"].clone());
+    for (role, target) in [
+        ("builder", &mut config.providers.default),
+        ("reviewer", &mut config.providers.reviewer),
+    ] {
+        if let Some(name) = settings["roles"][role]["cli"]
+            .as_str()
+            .filter(|name| config.providers.entries.contains_key(*name))
+        {
+            *target = name.into();
         }
+    }
+    if workflow.source == "bundled" {
         config.max_concurrent = settings["max_parallel_workers"]
             .as_i64()
             .unwrap_or(config.max_concurrent);

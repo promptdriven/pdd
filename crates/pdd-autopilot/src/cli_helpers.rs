@@ -430,7 +430,7 @@ pub(crate) fn run_stage(
         effort: selection
             .filter(|_| selected_cli == Some(provider_name))
             .and_then(|role| role["effort"].as_str()),
-        out_json_relative: None,
+        accept_file_handoff: false,
         bundle: None,
         log_file_path: None,
         timeout_ms_override: None,
