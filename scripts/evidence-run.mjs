@@ -140,7 +140,7 @@ async function main() {
           if (b.exit === 0 || (p.symptom && !new RegExp(p.symptom).test(`${b.out}\n${b.err}`))) row.reason = 'repro did not fail on base';
           else { const c = runProbe(p, target, candSide, 'fc'); row.cand = pick(c); row.status = c.exit === 0 ? 'pass' : 'fail'; row.reason = c.exit === 0 ? 'flipped fail->pass' : `still fails (exit ${c.exit})`; }
         }
-      } else if (p.judge === 'upgrade') {
+      } else if (p.judge === 'update') {
         if (!baseSide) row.reason = 'no base';
         else {
           const { sbx, cwd } = prepSandbox(runDir, `u${++seq}`, target, suiteDir), uBase = installInto(sbx, args.base, suite);
@@ -152,12 +152,12 @@ async function main() {
             if (p.handoff) hRes = observe(p.handoff, { sbx, cwd, env, timeout: 180_000, masks: suite.masks, vars });
             else { try { installInto(sbx, args.cand, suite); } catch (e) { hRes = { exit: 1, ms: 0, out: '', err: e.message }; } }
             const msg = (hRes.err || hRes.out).split('\n').find(Boolean)?.slice(0, 96) || '';
-            if (hRes.exit === 3) { row.cand = pick(hRes); row.reason = msg || 'upgrade not proved'; }
-            else if (hRes.exit !== 0) { row.status = 'fail'; row.cand = pick(hRes); row.reason = `upgrade handoff failed (exit ${hRes.exit}): ${msg}`; }
+            if (hRes.exit === 3) { row.cand = pick(hRes); row.reason = msg || 'update not proved'; }
+            else if (hRes.exit !== 0) { row.status = 'fail'; row.cand = pick(hRes); row.reason = `update handoff failed (exit ${hRes.exit}): ${msg}`; }
             else {
               const newCmd = suite.sides?.install && !isExec(candSide.spec) ? sub(suite.sides.cmd, { sandbox: sbx }) : candSide.cmd;
               const c = observe(p.run, { sbx, cwd, env, timeout: p.timeout, masks: suite.masks, vars: { ...vars, cmd: newCmd } });
-              row.cand = pick(c); row.status = c.exit === 0 ? 'pass' : 'fail'; row.reason = c.exit === 0 ? 'upgraded cleanly' : `post-upgrade failed (exit ${c.exit})`;
+              row.cand = pick(c); row.status = c.exit === 0 ? 'pass' : 'fail'; row.reason = c.exit === 0 ? 'updated cleanly' : `post-update failed (exit ${c.exit})`;
             }
           }
         }

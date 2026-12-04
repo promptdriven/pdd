@@ -271,7 +271,7 @@ test('#3646 MCP setup treats 0-byte, whitespace-only, and BOM-only JSON config f
   assert.deepEqual(bomParsed.mcpServers.pdd, pinned);
 });
 
-test('#3645 setupAgentMcp upgradeOnly silently refreshes only already-registered stale PDD entries and never touches unregistered agents', async t => {
+test('#3645 setupAgentMcp updateOnly silently refreshes only already-registered stale PDD entries and never touches unregistered agents', async t => {
   const f = fixture(t);
   const bin = join(f.home, 'bin');
   mkdirSync(bin);
@@ -286,8 +286,8 @@ test('#3645 setupAgentMcp upgradeOnly silently refreshes only already-registered
 
   assert.equal(await setupAgentMcp({ env }, {
     ...f.ports,
-    upgradeOnly: true,
-    confirm: () => { throw new Error('upgradeOnly must never prompt'); },
+    updateOnly: true,
+    confirm: () => { throw new Error('updateOnly must never prompt'); },
   }), 0, f.errors());
   assert.equal(f.errors(), '');
 
@@ -313,12 +313,12 @@ test('#3645 setupAgentMcp upgradeOnly silently refreshes only already-registered
     stdin: { isTTY: false },
     stdout: { write: s => { out2 += s; } },
     stderr: { write: s => { err2 += s; } },
-    upgradeOnly: true,
+    updateOnly: true,
   }), 0);
   assert.equal(out2, '');
   assert.equal(err2, '');
 
-  // Unregistered malformed/JSONC file (no `pdd` reference), non-object JSON (`[]`, `{"mcpServers":null}`), symlinked unregistered config, and ENOTDIR are skipped silently in upgradeOnly mode.
+  // Unregistered malformed/JSONC file (no `pdd` reference), non-object JSON (`[]`, `{"mcpServers":null}`), symlinked unregistered config, and ENOTDIR are skipped silently in updateOnly mode.
   const fBad = fixture(t);
   writeFileSync(fBad.files[2], '{ /* user jsonc comment */ "theme": "dark", }\n');
   const extTarget = join(fBad.home, 'dotfiles-claude.json');
@@ -331,7 +331,7 @@ test('#3645 setupAgentMcp upgradeOnly silently refreshes only already-registered
     stdin: { isTTY: false },
     stdout: { write: s => { out3 += s; } },
     stderr: { write: s => { err3 += s; } },
-    upgradeOnly: true,
+    updateOnly: true,
   }), 0, err3);
   assert.equal(out3, '');
   assert.equal(err3, '');
@@ -344,7 +344,7 @@ test('#3645 setupAgentMcp upgradeOnly silently refreshes only already-registered
     stdin: { isTTY: false },
     stdout: { write: s => { out4 += s; } },
     stderr: { write: s => { err4 += s; } },
-    upgradeOnly: true,
+    updateOnly: true,
   }), 0, err4);
   assert.equal(out4, '');
   assert.equal(err4, '');

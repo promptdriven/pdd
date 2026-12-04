@@ -201,7 +201,7 @@ test('analyzeChangedMap maps working-tree, --from range, and explicit files to o
   assert.equal(existsSync(join(root, '.pdd/sync')), false, 'read-only changed-map must never create .pdd/sync');
 });
 
-test('pdd status --changed delegates to changed-map, supports --check, and removed files/update return exit 2 pointers', async t => {
+test('pdd status --changed delegates to changed-map, supports --check, and the removed files command returns an exit 2 pointer', async t => {
   const promptText = '# App\n\nOwn `src/app.mjs`.\n';
   const hash = promptHeaderHash(promptText);
   const root = makeRepo(t, {
@@ -244,11 +244,6 @@ test('pdd status --changed delegates to changed-map, supports --check, and remov
   assert.equal(checkStaleStatus.changed_map.drifted[0].status, 'prompt-stale');
   writeFileSync(join(root, 'prompts/app.prompt.md'), promptText);
 
-  // Removed `pdd files` and `pdd update` refuse cleanly with exit 2 and zero writes.
-  const removedUpdate = await cli(['update', 'src/app.mjs'], root);
-  assert.equal(removedUpdate.code, 2);
-  assert.equal(removedUpdate.out, '');
-  assert.equal(removedUpdate.err, 'pdd update was removed. Run pdd status --changed instead (or pdd upgrade to update pdd).\n');
   const removedFiles = await cli(['files', '--json'], root);
   assert.equal(removedFiles.code, 2);
   assert.equal(removedFiles.out, '');

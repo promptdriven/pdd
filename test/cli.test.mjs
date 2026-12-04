@@ -18,14 +18,14 @@ const capture = () => ({ text: '', write(value) { this.text += value; } });
 
 // Wrong: deleting the adapter leaves private catalog/validator routes or unknown help succeeds.
 test('ALPHA1: only local plans are admitted without Host disposition or forwarded arguments', () => {
-  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor', 'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
+  assert.deepEqual(PUBLIC_COMMAND_IDS, ['setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'update', 'doctor', 'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use', 'accounts.next', 'accounts.reset', 'accounts.codex', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause', 'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log', 'product.status', 'product.next', 'product.start', 'autopilot.start', 'autopilot.stop', 'autopilot.status', 'autopilot.tick', 'autopilot.cluster', 'autopilot.investigate', 'autopilot.eject', 'metrics', 'completion', 'help', 'version', 'version.detailed']);
   for (const argv of [[], ['--help'], ['-h'], ['help'], ['--version'], ['completion', 'bash'],
     ['completion', 'zsh'], ['doctor'], ['doctor', '--json'], ['request-access', '--status'], ['autopilot', 'status'], ['metrics'], ['metrics', '--repo', 'a/b', '--repo', 'c/d', '--tz', 'UTC', '--day-start', '09:00', '--window', '24h', '--json'], ['jobs'], ['mcp'], ['setup'], ['setup', '--skills-dir', '/tmp/s'], ['init'], ['status'], ['status', '--files'], ['status', '--files', '--all'], ['status', '--changed', '--json'], ['status', '--changed', '--branch', '--check', '--json'], ['prompts/app.prompt.md'], ['.'], ['--stop', 'demo'], ['product'], ['product', '--help'], ['autopilot', '--help'], ['metrics', '--help']]) {
     const input = [...argv], plan = parseArgv(input);
     assert.equal(plan.hostArgv, undefined); assert.equal(plan.host, undefined); assert.deepEqual(input, argv);
   }
   // G1: people call the skills in their own chat; pdd starts no session and no named-workflow chat.
-  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['files'], ['files', '--json'], ['help', 'files'], ['update'], ['update', '--check'], ['help', 'update'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
+  for (const argv of [['interface', 'draft'], ['approve', 'prompts/foo.prompt.md'], ['approve', '--help'], ['help', 'approve'], ['files'], ['files', '--json'], ['help', 'files'], ['update', '--check'], ['session'], ['session','--agent','claude','Draft a prompt'], ['workflow','feature'], ['workflow','bug','--agent','claude'], ['workflow','small-change','Fix it'], ['workflow','list'], ['workflow','run','bug','1'],
     ['sim', 'demo'], ['simulate', 'demo'],
     ['graph'], ['graph', '--open'], ['graph', '--help'], ['help', 'graph'], ['autopilot', 'graph'],
     ['contracts'], ['contracts', 'sync'], ['contracts', '--help'], ['help', 'contracts'], ['product', 'contracts'], ['help', 'product', 'contracts'],
@@ -36,6 +36,15 @@ test('ALPHA1: only local plans are admitted without Host disposition or forwarde
     ['completion'], ['--version', 'extra'], ['--skill'], ['--skill', '--json'], ['help', 'runtime'], ['--help', 'extra'], ['\0']]) {
     assert.throws(() => parseArgv(argv), CommandInputError, JSON.stringify(argv));
   }
+});
+
+test('pdd update selects the requested release channel', async () => {
+  const channels = [];
+  const cliUpdate = { runCliUpdate({ main }) { channels.push(main); return 0; } };
+  for (const options of [[], ['--main']]) {
+    assert.equal(await runPdd(['update', ...options], { cliUpdate, stdout: capture(), stderr: capture() }), 0);
+  }
+  assert.deepEqual(channels, [false, true]);
 });
 
 // Wrong: source-only smoke passes while packed dependencies, bin mappings or bundled guidance fail in a clean consumer.

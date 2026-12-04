@@ -33,9 +33,9 @@ test('3444 check route exposes --max-total-calls and --no-restart-replacement in
   );
 });
 
-test('C1/S1 catalog exposes setup --skills-dir, --upgrade, init, status, direct prompt execution, and refuses sim/simulate', () => {
-  assert.deepEqual(parseArgv(['setup', '--yes', '--skills-dir', '/tmp/skills', '--upgrade']), {
-    commandId: 'setup', local: 'setup', operands: [], options: { '--yes': true, '--skills-dir': '/tmp/skills', '--upgrade': true },
+test('C1/S1 catalog exposes setup --skills-dir, --update, init, status, direct prompt execution, and refuses sim/simulate', () => {
+  assert.deepEqual(parseArgv(['setup', '--yes', '--skills-dir', '/tmp/skills', '--update']), {
+    commandId: 'setup', local: 'setup', operands: [], options: { '--yes': true, '--skills-dir': '/tmp/skills', '--update': true },
   });
   assert.deepEqual(parseArgv(['init']), {
     commandId: 'init', local: 'init', operands: [], options: {},

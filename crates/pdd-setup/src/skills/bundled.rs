@@ -41,10 +41,6 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/skills/pdd/references/adversarial-audit.md"),
     ),
     (
-        "references/design-craft.md",
-        include_bytes!("../../assets/skills/pdd/references/design-craft.md"),
-    ),
-    (
         "references/formal.md",
         include_bytes!("../../assets/skills/pdd/references/formal.md"),
     ),

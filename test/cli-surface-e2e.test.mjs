@@ -952,7 +952,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Discovery, help, version, completion
   'help', 'version', 'version.detailed', 'completion',
   // Core PDD workflow
-  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor',
+  'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'update', 'doctor',
   // Cloud accounts
   'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
@@ -982,7 +982,7 @@ test('every public command renders focused --help via real bin/pdd.mjs subproces
   const helpTargets = PUBLIC_COMMAND_ROUTES.filter(
     route => !['help', 'version', 'version.detailed'].includes(route.id),
   );
-  const compactOnlyRoutes = new Set(['setup', 'init', 'doctor', 'prove', 'upgrade']);
+  const compactOnlyRoutes = new Set(['setup', 'init', 'doctor', 'prove', 'update']);
   const expandAllRoutes = new Set(['check', 'try']);
   const results = await runPool(helpTargets, 8, async route => {
     const prefix = route.prefix.length ? route.prefix : ['.'];
@@ -1071,7 +1071,7 @@ test('discovery, help, version, and shell completion commands work end-to-end', 
   markExecuted('completion');
 });
 
-test('core local authoring commands: setup, init, status, files, owner, jobs, mcp, upgrade', async () => {
+test('core local authoring commands: setup, init, status, files, owner, jobs, mcp, update', async () => {
   const fx = makeIsolatedFixture('core-local');
 
   // setup --yes: laptop-only — installs global skills to temp HOME without touching repo files
@@ -1197,13 +1197,13 @@ test('core local authoring commands: setup, init, status, files, owner, jobs, mc
   const rootHelpBody = rootHelp.stdout.split('\n').filter(line => !/^(?:Skill|Prompting guide): /.test(line)).join('\n');
   assert.doesNotMatch(rootHelpBody, /\bapprove\b/i);
 
-  // upgrade & upgrade --main: refuses source Git checkout cleanly without touching npm or network
-  for (const args of [['upgrade'], ['upgrade', '--main']]) {
+  // update & update --main: refuses source Git checkout cleanly without touching npm or network
+  for (const args of [['update'], ['update', '--main']]) {
     const res = await fx.cli(args);
     assert.equal(res.code, 1);
     assert.match(res.stderr, /user-owned global npm installation/);
   }
-  markExecuted('upgrade');
+  markExecuted('update');
 
   // doctor & doctor --json: read-only host health check returns structured pdd.doctor.v1 JSON
   const docJson = await fx.cli(['doctor', '--json']);
@@ -1713,10 +1713,7 @@ test('removed commands, quiet aliases, and invalid flag/operand errors return ex
     { args: ['product', 'contracts'], match: /pdd product contracts was removed/ },
     { args: ['files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
     { args: ['files', '--json'], match: /pdd files was removed\. Run pdd status --files instead\./ },
-    { args: ['update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
-    { args: ['update', '--check'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     { args: ['help', 'files'], match: /pdd files was removed\. Run pdd status --files instead\./ },
-    { args: ['help', 'update'], match: /pdd update was removed\. Run pdd status --changed instead \(or pdd upgrade to update pdd\)\./ },
     // Unknown commands & unknown/duplicate flags
     { args: ['not-a-real-command'], match: /Unknown command "not-a-real-command"/ },
     { args: ['--no-such-flag'], match: /Unsupported command or options/ },

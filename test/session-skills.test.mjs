@@ -48,7 +48,7 @@ for (const local of [false, true]) test(`INSTALL10: stale skill names and versio
   assert.match(mixed.stderr, /pdd is 0\.1\.20/);
 
   if (!local) {
-    // User-folder copy carrying `pdd-skills: 0.1.20` frontmatter is auto-upgraded by `pdd setup` with `.pdd-skill.json`.
+    // User-folder copy carrying `pdd-skills: 0.1.20` frontmatter is auto-updated by `pdd setup` with `.pdd-skill.json`.
     const setupRes = run(['setup']);
     assert.equal(setupRes.status, 0, setupRes.stderr);
     assert.match(setupRes.stdout, /Updated 1 PDD skill in .*\.agents\/skills: pdd/);
@@ -309,7 +309,7 @@ test('INSTALL9: the SKILL.md version line decides older or different, and pdd --
     assert.match(readFileSync(join(home, '.agents/skills', name, 'SKILL.md'), 'utf8').split('\n---\n')[0], /^metadata:\n  pdd-skills: \S+$/m, name);
   }
   const source = readFileSync(skillMd, 'utf8'), stderrOf = () => run(['--version']).stderr.split('\n').filter(text => text.startsWith('PDD skills'));
-  // Same version line, other files: --version stays quiet; setup auto-upgrades the pdd-skills:-tagged copy with a clean marker.
+  // Same version line, other files: --version stays quiet; setup auto-updates the pdd-skills:-tagged copy with a clean marker.
   writeFileSync(skillMd, `${withLine(source, version())}\nA local edit.\n`);
   assert.deepEqual(stderrOf(), []);
   const repairedDiff = run(['setup']);
@@ -486,7 +486,7 @@ test('INSTALL14: #3424 setupSkills updates marked secondary .codex/skills and $C
   assert.equal(run(['--version'], { CODEX_HOME: customCodex }).stderr, '');
 });
 
-test('INSTALL15: #3424 syncOwnedUserSkills and post-upgrade CLI auto-sync write zero files on empty/unmarked HOME or discovery/--json routes, and sync marked folders once per version', async t => {
+test('INSTALL15: #3424 syncOwnedUserSkills and post-update CLI auto-sync write zero files on empty/unmarked HOME or discovery/--json routes, and sync marked folders once per version', async t => {
   const { pkg, home, project, sandbox } = packageCopy(t);
   const stateRoot = join(sandbox, 'state-pdd');
   const claudeConfig = join(sandbox, 'claude-cfg');

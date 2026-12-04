@@ -125,7 +125,7 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /packages-dir:\s*dist\/pypi\//);
   assert.match(workflow, /password:\s*\$\{\{\s*secrets\.PYPI_API_TOKEN\s*\}\}[\s\S]*?attestations:\s*false/);
   assert.match(workflow, /verify-published-npm:/);
-  assert.match(workflow, /verify-published-npm:[\s\S]*?Install live from npm, run expect checks, and verify real upgrade[\s\S]*?GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
+  assert.match(workflow, /verify-published-npm:[\s\S]*?Install live from npm, run expect checks, and verify real update[\s\S]*?GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
   assert.match(workflow, /verify-published-pypi:/);
   assert.match(workflow, /os:\s*\[ubuntu-latest,\s*macos-latest\]/);
   assert.doesNotMatch(workflow, /uses:\s*[^\s@]+@[0-9a-f]{40}/, 'no new action SHA hash pins');

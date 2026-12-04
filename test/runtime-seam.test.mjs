@@ -959,7 +959,7 @@ registerHooks({
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
     'metrics',
-    'accounts', 'request-access', 'upgrade', 'doctor',
+    'accounts', 'request-access', 'update', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
     assert.ok(coveredLocals.has(route.local), `PUBLIC_COMMAND_ROUTES local ${route.local} (${route.id}) must be covered in SEAM5`);

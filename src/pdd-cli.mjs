@@ -226,7 +226,7 @@ const SKIP_SKILL_SYNC_ROUTES = new Set([
   'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
   'metrics',
   'file-owner', 'status', 'init', 'lint', 'prove', 'vector-export',
-  'mcp', 'setup', 'doctor', 'upgrade',
+  'mcp', 'setup', 'doctor', 'update',
 ]);
 
 function resolveLintRoot(cwd) {
@@ -404,7 +404,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, product, productPorts, gitContext,
   setupSkills,
   setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
-  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpgrade, cliUpgradePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
+  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpdate, cliUpdatePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
   let plan;
   try { plan = parseArgv(argv, { resolveTarget: word => resolveLocalDirectTarget(word, cwd) }); }
   catch (error) {
@@ -536,10 +536,10 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
       // Laptop-wide setup: non-blocking PDD account hint, global skills sync, optional Prompt Interpreter MCP registration.
       // Never probes coding-agent logins, never edits repositories, and never prompts for Autopilot settings.
       const yes = plan.options['--yes'] === true;
-      const upgrade = plan.options['--upgrade'] === true;
+      const update = plan.options['--update'] === true;
       const interactive = Boolean(confirm) || Boolean(stdin?.isTTY && stdout?.isTTY);
       let code = 0;
-      if (!upgrade) {
+      if (!update) {
         const account = checkPddAccountNonBlocking(env);
         if (account.connected) line(stdout, 'GitHub CLI (gh) sign-in detected (for promptdriven.ai).');
         else if (!account.installed) line(stdout, 'GitHub CLI (gh) is not installed — install it from https://cli.github.com and run `gh auth login` (needed for live previews; continuing setup).');
@@ -563,7 +563,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         for (const result of skillsFn(skillOpts)) {
           if (result.removed?.length) line(stdout, `Removed retired PDD skills from ${showPath(result.root)}: ${formatRetiredNames(result.removed)}`);
           if (result.pluginManaged) {
-            if (!upgrade) line(stdout, `PDD skills for ${result.agent} are managed by an installed plugin (${showPath(result.found)}). Skipping duplicate copy.`);
+            if (!update) line(stdout, `PDD skills for ${result.agent} are managed by an installed plugin (${showPath(result.found)}). Skipping duplicate copy.`);
             if (result.error) { line(stderr, `pdd setup: the PDD skills could not be cleaned in ${showPath(result.root)} (${result.error.code ?? result.error.message}).`); code = 1; }
             continue;
           }
@@ -572,11 +572,11 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
             reportedStaleRoots.add(canonicalFolder(result.found));
             const version = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).version;
             line(stdout, staleLine(result, version, cwd, setupHome));
-          } else if (result.found && !upgrade) line(stdout, `PDD skills found in ${showPath(result.found)}`);
+          } else if (result.found && !update) line(stdout, `PDD skills found in ${showPath(result.found)}`);
           else if (result.installed.length) line(stdout, `Installed ${skillCount(result.installed)} to ${showPath(result.root)}: ${skillNames(result.installed)}`);
           if (result.error) { line(stderr, `pdd setup: the PDD skills could not be installed in ${showPath(result.root)} (${result.error.code ?? result.error.message}).`); code = 1; }
         }
-        if (upgrade && !setupSkills && plan.options['--skills-dir'] === undefined) {
+        if (update && !setupSkills && plan.options['--skills-dir'] === undefined) {
           const findFn = findSkills ?? skillsMod?.findSkills;
           if (typeof findFn === 'function') {
             try {
@@ -595,15 +595,15 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
                   line(stdout, retiredLine(row, version, cwd, setupHome));
                 }
               }
-            } catch { /* Read-only post-upgrade discovery never fails setup --upgrade. */ }
+            } catch { /* Read-only post-update discovery never fails setup --update. */ }
           }
         }
       } catch (error) { line(stderr, `pdd setup: skills sync failed.${reason(error)}`); code = 1; }
       try {
         const action = setupAgentMcp ?? (await import('./agent-mcp-setup.mjs')).setupAgentMcp;
-        if (await action({ env, packageRoot }, { stdin, stdout, stderr, confirm: interactive ? confirm : undefined, interactive, yes, upgradeOnly: upgrade })) code = 1;
+        if (await action({ env, packageRoot }, { stdin, stdout, stderr, confirm: interactive ? confirm : undefined, interactive, yes, updateOnly: update })) code = 1;
       } catch (error) { line(stderr, `pdd setup: MCP registration failed.${reason(error)}`); code = 1; }
-      if (!upgrade) {
+      if (!update) {
         try {
           if (pathDiagnostic && !hostInstallWarnings) {
             for (const message of pathDiagnostic({ packageRoot, cwd, env, mode: 'setup' })) line(stderr, message);
@@ -619,7 +619,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           }
         } catch { /* Advisory install warning never fails setup. */ }
       }
-      if (code === 0 && !upgrade) line(stdout, 'Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex).');
+      if (code === 0 && !update) line(stdout, 'Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex).');
       return code;
     }
     case 'doctor': {
@@ -682,10 +682,10 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         }, { stdout, stderr });
       } catch (error) { line(stderr, `pdd status failed.${reason(error)}`); return 1; }
     }
-    case 'upgrade': {
+    case 'update': {
       try {
-        const module = cliUpgrade ?? await import('./setup/cli-upgrade.mjs');
-        const result = await module.runCliUpgrade({
+        const module = cliUpdate ?? await import('./setup/cli-update.mjs');
+        const result = await module.runCliUpdate({
           env,
           stdout,
           stderr,
@@ -693,12 +693,12 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
           packageRoot,
           home: env.HOME || homedir(),
           cwd,
-        }, cliUpgradePorts);
+        }, cliUpdatePorts);
         if (typeof result === 'number') return result;
-        if (!result || !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255) throw Error('Invalid upgrade reply');
+        if (!result || !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255) throw Error('Invalid update reply');
         if (typeof result.message === 'string' && result.message) line(result.exitCode === 0 ? stdout : stderr, result.message);
         return result.exitCode;
-      } catch (error) { line(stderr, `pdd upgrade failed.${reason(error)}`); return 1; }
+      } catch (error) { line(stderr, `pdd update failed.${reason(error)}`); return 1; }
     }
     case 'runtime-jobs':
       try {
@@ -1062,9 +1062,9 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         if (metadata?.ok && typeof metadata.version === 'string' && metadata.version)
           line(stderr, `Updated PDD skills to ${metadata.version} (${updated.join(', ')}).`);
       }
-    } catch { /* Post-upgrade skill sync never blocks or fails a CLI command. */ }
+    } catch { /* Post-update skill sync never blocks or fails a CLI command. */ }
   }
-  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'upgrade', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
+  if (!['help', 'completion', 'version', 'version-detailed', 'mcp', 'update', 'setup', 'doctor', 'init', 'status', 'lint', 'prove', 'vector-export', 'metrics', 'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject'].includes(plan.local) && !quietDirect && !(plan.local === 'runtime-check' && plan.options['--files'] === true) && !(plan.local === 'accounts' && plan.options['--quiet'] === true) && plan.options['--json'] !== true && (stderr?.isTTY === true || Boolean(releaseNotice))) {
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {

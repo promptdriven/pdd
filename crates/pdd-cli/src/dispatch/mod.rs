@@ -18,7 +18,7 @@ use crate::dispatch::authoring::{
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_upgrade, dispatch_version,
+    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_update, dispatch_version,
 };
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::path::{posix_basename, rel_posix};
@@ -77,7 +77,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "mcp",
     "setup",
     "doctor",
-    "upgrade",
+    "update",
 ];
 
 pub struct RunCliOptions<'a> {
@@ -460,7 +460,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "setup" => dispatch_setup(&plan, opts),
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
-        "upgrade" => dispatch_upgrade(&plan, opts),
+        "update" => dispatch_update(&plan, opts),
         "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),
@@ -566,7 +566,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "version"
             | "version-detailed"
             | "mcp"
-            | "upgrade"
+            | "update"
             | "update-sync"
             | "project-files"
             | "setup"

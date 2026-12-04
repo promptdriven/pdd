@@ -4,7 +4,7 @@ Own `src/shared/install-kind.mjs`. Export `quoteShellArg(text)`, `resolveVoltaNp
 
 ## Domain decisions
 
-- **Layer-0 shared module:** imports only Node standard library (`node:fs`, `node:path`) so `src/setup/cli-upgrade.mjs` and other callers share one source of truth with zero layer violations.
+- **Layer-0 shared module:** imports only Node standard library (`node:fs`, `node:path`) so `src/setup/cli-update.mjs` and other callers share one source of truth with zero layer violations.
 - **Install safety guards and precedence (`classifyInstallKind`):**
   1. Reject non-string, missing, or non-directory `packageRoot` (`kind: 'invalid'`).
   2. Git checkout (`packageRoot/.git` exists) → `kind: 'git-checkout'`.

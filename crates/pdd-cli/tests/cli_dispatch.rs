@@ -6,6 +6,7 @@ use pdd_cli::dispatch::{
     resolve_help_doc_paths, resolve_local_direct_target,
 };
 use pdd_cli::{parse_argv, render_completion, render_help, run_cli, RunCliOptions};
+use pdd_runtime::check::render::exit_for;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -130,6 +131,29 @@ fn resolve_local_direct_target_handles_stories_prompts_and_ignores_fixtures() {
     let prompt = resolve_local_direct_target("solo_tool", tmp.path()).expect("prompt stem");
     assert_eq!(prompt.kind, "prompt");
     assert_eq!(prompt.operand, "prompts/solo_tool.prompt.md");
+}
+
+#[test]
+fn test_help_exit_rows_match_runtime_outcomes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["test", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+
+    for state in ["unknown", "refused", "not run"] {
+        let code = exit_for(state);
+        let description = help
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(char::is_whitespace))
+            .find(|(number, _)| number.parse::<i32>().ok() == Some(code))
+            .map(|(_, description)| description.to_ascii_lowercase());
+        assert!(
+            description.is_some_and(|description| description.contains(state)),
+            "exit {code} should describe {state}"
+        );
+    }
 }
 
 #[test]
@@ -1611,18 +1635,18 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
 }
 
 #[test]
-fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
-    // 1. #3802 removed `pdd upgrade --check`; parser accepts `pdd upgrade --main` and rejects `--check`.
-    assert!(parse_argv(&["upgrade".to_string(), "--check".to_string()], |_| None).is_err());
+fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
+    // 1. #3802 removed `pdd update --check`; parser accepts `pdd update --main` and rejects `--check`.
+    assert!(parse_argv(&["update".to_string(), "--check".to_string()], |_| None).is_err());
     let plan =
-        parse_argv(&["upgrade".to_string(), "--main".to_string()], |_| None).expect("parse --main");
-    assert_eq!(plan.command_id, "upgrade");
+        parse_argv(&["update".to_string(), "--main".to_string()], |_| None).expect("parse --main");
+    assert_eq!(plan.command_id, "update");
     assert!(plan.options.contains_key("--main"));
 
-    let help = render_help(&["upgrade".to_string()], "");
+    let help = render_help(&["update".to_string()], "");
     assert!(
-        help.contains("pdd upgrade [--main]"),
-        "upgrade --help missing 0.1.57 form: {help}"
+        help.contains("pdd update [--main]"),
+        "update --help missing the --main form: {help}"
     );
 
     // 2. Real compiled binary with `PDD_PACKAGE_ROOT` pointing at an npm-global JS dir + canary `npm` on PATH.
@@ -1657,9 +1681,9 @@ fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
         fs::set_permissions(&npm_spy, perms).unwrap();
 
         let pdd_bin = env!("CARGO_BIN_EXE_pdd");
-        // Verify `pdd upgrade` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
+        // Verify `pdd update` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
         let out = Command::new(pdd_bin)
-            .args(["upgrade", "--help"])
+            .args(["update", "--help"])
             .current_dir(tmp.path())
             .env_clear()
             .env("HOME", &home)
@@ -1671,7 +1695,7 @@ fn wave_c_upgrade_check_flag_and_pdd_package_root_native_guard() {
         assert_ne!(
             out.status.code(),
             Some(2),
-            "pdd upgrade --check must be recognized, stderr={}",
+            "pdd update --help must be recognized, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
