@@ -15,7 +15,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::io;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -148,10 +148,12 @@ impl SessionProxy {
                         let socket = match result {
                             Ok((socket, _)) => socket,
                             Err(error) => {
-                                let now = Instant::now();
-                                if now >= next_accept_warning {
-                                    eprintln!("pdd-agy: proxy accept failed: {error}");
-                                    next_accept_warning = now + ACCEPT_WARNING_INTERVAL;
+                                if Instant::now() >= next_accept_warning {
+                                    let _ = writeln!(
+                                        io::stderr().lock(),
+                                        "pdd-agy: proxy accept failed: {error}"
+                                    );
+                                    next_accept_warning = Instant::now() + ACCEPT_WARNING_INTERVAL;
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
