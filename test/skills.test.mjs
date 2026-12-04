@@ -16,6 +16,7 @@ const EXPECTED_REFERENCES = [
   'SOLVE.md',
   'adversarial-audit.md',
   'design-craft.md',
+  'door-harness.md',
   'formal.md',
   'ports-and-cli.md',
   'product.md',
