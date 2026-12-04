@@ -100,6 +100,7 @@ pub(crate) fn probe(
             "worktree",
             "add",
             "--detach",
+            "--no-checkout",
             path,
             &format!("refs/remotes/{trusted}"),
         ],

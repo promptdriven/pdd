@@ -493,3 +493,29 @@ fn agy_stream_recovers_with_structured_result_after_soft_denial() {
     );
     assert!(!parse_provider_output("agy", Some("agy"), &stream, "", Some(1)).ok);
 }
+
+#[test]
+fn fresh_invocation_refuses_resume_from_account_arguments() {
+    let (raw, _) = parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    let cfg = validate_workflow_config(&raw).unwrap();
+    for (name, args) in [
+        ("claude", vec!["--continue"]),
+        ("agy", vec!["--conversation=previous"]),
+        ("gemini", vec!["--resume", "latest"]),
+    ] {
+        let extra_args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let error = build_provider_invocation(&BuildInvocationOptions {
+            provider_name: name,
+            provider_config: &cfg.providers.entries[name],
+            read_only: true,
+            prompt: "Review the change",
+            prompt_file_path: None,
+            temp_dir: None,
+            model_override: None,
+            log_file_path: None,
+            extra_args: &extra_args,
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_provider_command");
+    }
+}

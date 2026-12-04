@@ -309,7 +309,23 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
         ]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     };
+    fs::write(
+        repo.join(".gitattributes"),
+        "asset.probe filter=probe
+",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("asset.probe"),
+        "asset
+",
+    )
+    .unwrap();
+    git(&["add", ".gitattributes", "asset.probe"]);
     save_workflow(workflow);
+    git(&["config", "filter.probe.smudge", "exit 19"]);
+    git(&["config", "filter.probe.clean", "cat"]);
+    git(&["config", "filter.probe.required", "true"]);
 
     let write_fake = |name: &str| {
         let script = bin.join(name);

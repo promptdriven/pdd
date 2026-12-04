@@ -318,6 +318,12 @@ pub fn build_provider_invocation(
     build_stage_invocation(opts, None, None).map(|(inv, _)| inv)
 }
 
+fn has_provider_flag(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
+}
+
 pub(crate) fn build_stage_invocation(
     opts: &BuildInvocationOptions<'_>,
     effort: Option<&str>,
@@ -333,12 +339,8 @@ pub(crate) fn build_stage_invocation(
         .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
     let cmd_start = unwrapped.cmd_start;
     let exe = unwrapped.exe.as_str();
-    let rest = &argv[cmd_start + 1..];
-    let has_flag = |flag: &str| {
-        rest.iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
-    };
+    let rest = &unwrapped.effective_argv[1..];
+    let has_flag = |flag| has_provider_flag(rest, flag);
     let (blank, resume): (Option<&str>, &[&str]) = match exe {
         "claude" => (
             Some("--no-session-persistence"),
@@ -359,12 +361,6 @@ pub(crate) fn build_stage_invocation(
         "gemini" => (None, &["--resume", "-r", "--session-file"]),
         _ => (None, &[]),
     };
-    if opts.read_only && resume.iter().any(|flag| has_flag(flag)) {
-        return Err(ProviderError::new(
-            "read-only provider command must start a fresh session",
-            "invalid_provider_command",
-        ));
-    }
     let blank = blank.filter(|flag| opts.read_only && !has_flag(flag));
     let effort_flags = effort
         .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
@@ -464,6 +460,19 @@ pub(crate) fn build_stage_invocation(
             ));
         }
         argv = splice_flags(&argv, opts.extra_args, cmd_start);
+    }
+    if opts.read_only && !resume.is_empty() {
+        let effective = unwrap_env_argv(&argv, None)
+            .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
+        if resume
+            .iter()
+            .any(|flag| has_provider_flag(&effective.effective_argv[1..], flag))
+        {
+            return Err(ProviderError::new(
+                "read-only provider command must start a fresh session",
+                "invalid_provider_command",
+            ));
+        }
     }
     if prompt_via == "stdin" {
         let fin = assert_valid_provider_command(opts.provider_name, &argv)?;
