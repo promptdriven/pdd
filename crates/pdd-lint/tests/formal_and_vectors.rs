@@ -12,11 +12,57 @@ use pdd_lint::ui::screen_design::{
     evaluate_screen_look, lint_screen_design, AppMapDesignInput, BoundingBox, LookBox,
     PromptDesignInput, ScreenDef, ScreenLookSnapshot, StylesheetInput,
 };
-use pdd_lint::ui::{lint_svg_layouts, SvgLayoutRequest};
+use pdd_lint::ui::{collect_svg_layout_findings, lint_svg_layouts, SvgLayoutRequest};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
+
+#[test]
+fn svg_layout_reports_hosted_allowlist_refusals_at_the_feature_line() {
+    let repo = tempdir().unwrap();
+    let files = ["game.prompt.md".to_string(), "game.ui.svg".to_string()];
+    fs::write(
+        repo.path().join(&files[0]),
+        "# Game\n\n## Appearance\n\n![Drawing](game.ui.svg)\n",
+    )
+    .unwrap();
+    let request = SvgLayoutRequest {
+        root: repo.path(),
+        files: &files,
+        prompt_paths: None,
+        skip_missing_drawing: false,
+    };
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../test/fixtures/svg-appearance-cases.json"
+    ))
+    .unwrap();
+    let mut failures = Vec::new();
+    for case in cases {
+        let declaration = case["declaration"].as_str().unwrap_or_default();
+        let svg = case["svg"].as_str().unwrap_or_default();
+        let source =
+            format!("{declaration}<svg xmlns=\"http://www.w3.org/2000/svg\">\n  {svg}\n</svg>\n");
+        fs::write(repo.path().join(&files[1]), source).unwrap();
+        let findings = collect_svg_layout_findings(&request, None, None);
+        let actual: Vec<_> = findings
+            .into_iter()
+            .map(|finding| finding.into_parts())
+            .collect();
+        if let Some(feature) = case["feature"].as_str() {
+            let line = case["line"].as_u64().unwrap() as usize;
+            if !matches!(actual.as_slice(), [(path, row, _, code, _, severity, detail, _)]
+                if path == &files[1] && *row == line && code == "svg-unsafe-content"
+                    && severity == "error" && detail.contains(feature))
+            {
+                failures.push(format!("{feature} on line {line}: {actual:?}"));
+            }
+        } else {
+            assert!(actual.is_empty(), "valid SVG: {actual:?}");
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
 
 #[test]
 fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {

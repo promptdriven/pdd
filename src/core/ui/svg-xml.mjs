@@ -3,6 +3,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
 import { runtimeWorkspaceSlice, workspace } from '../../shared/workspace-policy.mjs';
+import appearanceRules from './svg-appearance-rules.json' with { type: 'json' };
 
 const { requireRuntimePath } = runtimeWorkspaceSlice();
 
@@ -10,14 +11,17 @@ const MAX_VIEWBOX_ASPECT_RATIO = 50;
 const MAX_VIEWBOX_COORD = 1_000_000;
 const MIN_VIEWBOX_DIM = 1e-3;
 const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-const INERT_SVG_DOCTYPE_RE = /^<!DOCTYPE\s+svg(?:\s+(?:PUBLIC\s+(?:"[^"[\]]*"|'[^'[\]]*')\s+(?:"[^"[\]]*"|'[^'[\]]*')|SYSTEM\s+(?:"[^"[\]]*"|'[^'[\]]*')))?\s*>$/i;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_URL_REF_RE = /url\(\s*(['"]?)(?:#[^)'"\s]+|data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+)\1\s*\)/gi;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
-function svgError(message, code, part = 'drawing') {
+function svgError(message, code, part = 'drawing', line = 1) {
   const err = new Error(message);
   err.code = code;
   err.part = part;
+  err.line = line;
   return err;
 }
 
@@ -76,7 +80,7 @@ export function safeRead(root, path, policy = null, dirCache = null) {
 }
 
 export function markupTokens(source) {
-  const tokens = source.match(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<[^>]*>|[^<]+|</g) || [];
+  const tokens = source.match(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<(?:[^<>"']|"[^"]*"|'[^']*')*>|[^<]+|</g) || [];
   for (const token of tokens) {
     if (token.startsWith('<!--') && (!token.endsWith('-->') || token.slice(4, -3).includes('--') || token.slice(4, -3).endsWith('-'))) {
       throw svgError('malformed or nested markup comment', 'svg-invalid-xml');
@@ -125,71 +129,139 @@ export function validateSvgViewBox(rawViewBox) {
   return null;
 }
 
-// Inert XML validator: allows entity-free <!DOCTYPE svg> and safe data:image/*;base64, URIs;
-// forbids DTD entities, scripts, event handlers, active elements, and external resource loading.
-export function validateSvgXml(source) {
-  const tokens = markupTokens(source);
-  const active = tokens
-    .filter(token => !token.startsWith('<!--'))
-    .map(token => (token.startsWith('<![CDATA[') ? token.slice(9, -3) : token))
-    .join('\n');
-  if (/<!ENTITY\b/i.test(active)) {
-    throw svgError('unsafe SVG entity declaration', 'svg-unsafe-content');
+function breaks(text) {
+  return (text.match(/\r\n|[\r\n]/g) ?? []).length;
+}
+
+function refuseAppearance(feature, line) {
+  throw svgError(`unsafe SVG ${feature}`, 'svg-unsafe-content', 'drawing', line);
+}
+
+function validateStylesheet(css, line) {
+  if (/[<&]/.test(css)) refuseAppearance('content in element <style>', line);
+  if (/@import|url\s*\(/i.test(css.replace(SAFE_URL_REF_RE, ''))) {
+    throw svgError('external SVG stylesheet resources are not allowed in element <style>', 'svg-unsafe-content', 'drawing', line);
   }
-  for (const match of active.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
-    if (/@import|url\s*\(/i.test(match[1].replace(SAFE_URL_REF_RE, ''))) {
-      throw svgError('external SVG stylesheet resources are not allowed', 'svg-unsafe-content');
+}
+
+function trimAttributeWhitespace(value) {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
+
+function validDecoration(value) {
+  const tokens = trimAttributeWhitespace(value).toLowerCase().split(/\p{White_Space}+/u);
+  return (tokens.length === 1 && tokens[0] === 'none')
+    || tokens.every(token => appearanceRules.textDecoration.includes(token));
+}
+
+function validAppearanceAttribute(tag, name, namespace, value) {
+  if (namespace === XML_NS) {
+    if (name === 'space') return value === 'default' || value === 'preserve';
+    return name === 'lang' && (value === '' || /^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/.test(value));
+  }
+  if (namespace !== null && !(namespace === XLINK_NS && name === 'href')) return false;
+  if (name === 'dx' || name === 'dy') {
+    const offset = trimAttributeWhitespace(value).replace(/px$/, '');
+    return tag === 'tspan' && STRICT_NUMBER_RE.test(offset) && Number.isFinite(Number(offset));
+  }
+  if (!appearanceRules.attributes.includes(name)) return false;
+  if (name === 'aria-label') return true;
+  if (name === 'data-scope' && value !== 'context-only') return false;
+  if (name === 'text-decoration' && !validDecoration(value)) return false;
+  if (/@import|expression\p{White_Space}*\(|-moz-binding|behavior\p{White_Space}*:|\\|\/\*|\*\/|\b(?:var|env|attr|paint)\p{White_Space}*\(/iu.test(value)) return false;
+  if (appearanceRules.functionAttributes.includes(name)) {
+    for (const [, fn] of value.matchAll(/([a-zA-Z_-][a-zA-Z0-9_-]*)\p{White_Space}*\(/gu)) {
+      if (!appearanceRules.functions.includes(fn.toLowerCase())) return false;
     }
   }
+  if (name !== 'style') return true;
+  if (/[@<>]/.test(value)) return false;
+  return value.split(';').every(declaration => {
+    if (!trimAttributeWhitespace(declaration)) return true;
+    const colon = declaration.indexOf(':');
+    if (colon === -1) return false;
+    const property = trimAttributeWhitespace(declaration.slice(0, colon)).toLowerCase();
+    return appearanceRules.inlineStyle.includes(property)
+      && (property !== 'text-decoration' || validDecoration(declaration.slice(colon + 1)));
+  });
+}
+
+export function validateSvgXml(source) {
+  const xmlDeclaration = /^\uFEFF?<\?xml(?=\s)[\s\S]*?\?>/.exec(source);
+  const start = xmlDeclaration?.[0].length ?? 0;
+  const declaration = /<!\s*(DOCTYPE|ENTITY)|<\?([^\s?]*)/i.exec(source.slice(start));
+  if (declaration) {
+    const name = declaration[1]?.toUpperCase() ?? declaration[2];
+    refuseAppearance(`declaration ${name || '<?'}`, 1 + breaks(source.slice(0, start + declaration.index)));
+  }
+  source = source.replace(/^\uFEFF/, '');
+  const tokens = markupTokens(source);
   const stack = [];
   let roots = 0;
   let rootViewBox = undefined;
+  let nextLine = 1;
   for (const token of tokens) {
+    const line = nextLine;
+    nextLine += breaks(token);
     if (token.startsWith('<!--')) continue;
-    if (token.startsWith('<?')) {
-      if (!/^<\?xml\s[\s\S]*\?>$/.test(token)) throw svgError('unsafe SVG processing instruction', 'svg-unsafe-content');
-      continue;
-    }
-    if (/^<!DOCTYPE\b/i.test(token)) {
-      if (stack.length || roots > 0 || !INERT_SVG_DOCTYPE_RE.test(token)) {
-        throw svgError('unsafe SVG DOCTYPE declaration', 'svg-unsafe-content');
-      }
-      continue;
-    }
+    if (token.startsWith('<?xml')) continue;
+    const parent = stack.at(-1);
     if (token.startsWith('</')) {
       const close = /^<\/([\w:-]+)\s*>$/.exec(token);
       if (!close || stack.pop()?.tag !== close[1]) throw svgError('malformed XML closing tag', 'svg-invalid-xml');
+      if (parent.css !== undefined) validateStylesheet(parent.css.join(''), parent.line);
     } else if (token.startsWith('<') && !token.startsWith('<![CDATA[')) {
       const match = /^<([\w:-]+)((?:\s+[\s\S]*?)?)\s*(\/?)>$/.exec(token);
       if (!match) throw svgError('malformed XML element', 'svg-invalid-xml');
+      if (parent?.css !== undefined) refuseAppearance('content in element <style>', parent.line);
       const [, tag, raw, self] = match;
-      const attrs = {};
-      if (['script', 'foreignobject', 'iframe', 'object', 'embed'].includes(tag.split(':').at(-1).toLowerCase())) {
-        throw svgError('unsafe SVG content', 'svg-unsafe-content');
-      }
-      let remainder = raw.trim();
+      const attrs = Object.create(null);
+      const attrLines = Object.create(null);
+      const namespaces = Object.create(parent?.namespaces ?? null);
+      namespaces.xml = XML_NS;
+      let remainder = raw.trimStart();
+      let attrLine = line + breaks(raw.slice(0, raw.length - remainder.length));
       while (remainder) {
         const attr = /^([\w:-]+)\s*=\s*("[^"]*"|'[^']*')\s*/.exec(remainder);
         if (!attr || attr[1] in attrs) throw svgError('malformed XML attributes', 'svg-invalid-xml');
         attrs[attr[1]] = decodeXml(attr[2].slice(1, -1));
+        attrLines[attr[1]] = attrLine;
+        attrLine += breaks(attr[0]);
+        if (attr[1] === 'xmlns') namespaces[''] = attrs[attr[1]];
+        if (attr[1].startsWith('xmlns:')) namespaces[attr[1].slice(6)] = attrs[attr[1]];
         remainder = remainder.slice(attr[0].length);
       }
-      if (Object.keys(attrs).some(name => /^on/i.test(name))) throw svgError('unsafe SVG content', 'svg-unsafe-content');
+      const tagParts = tag.split(':');
+      const local = tagParts.pop();
+      const prefix = tagParts[0] ?? '';
       if (!stack.length) {
-        if (tag !== 'svg' || roots++) throw svgError('expected one SVG root', 'svg-invalid-xml');
+        if (local !== 'svg' || roots++) throw svgError('expected one SVG root', 'svg-invalid-xml');
         if (Object.hasOwn(attrs, 'viewBox')) rootViewBox = attrs.viewBox;
       }
-      const resourceValues = Object.values(attrs).join(' ').replace(SAFE_URL_REF_RE, '');
-      if (
-        Object.entries(attrs).some(([name, value]) => /^(?:href|xlink:href|src)$/i.test(name) && !value.startsWith('#') && !SAFE_DATA_IMAGE_RE.test(value.trim()))
-        || /(?:@import|url\s*\()/i.test(resourceValues)
-      ) {
-        throw svgError('external SVG resources are not allowed', 'svg-unsafe-content');
+      if (tagParts.length > 1 || namespaces[prefix] !== SVG_NS || !appearanceRules.elements.includes(local)) {
+        refuseAppearance(`content: element <${tag}>`, line);
       }
-      if (!self) stack.push({ tag });
+      for (const [name, value] of Object.entries(attrs)) {
+        if (name === 'xmlns' || name.startsWith('xmlns:')) continue;
+        const attrParts = name.split(':');
+        const localName = attrParts.pop();
+        const attrPrefix = attrParts[0] ?? null;
+        const namespace = attrPrefix === null ? null : namespaces[attrPrefix];
+        if (attrParts.length > 1 || !validAppearanceAttribute(local, localName, namespace, value)) {
+          refuseAppearance(`content: attribute "${name}" on <${tag}>`, attrLines[name]);
+        }
+        if (namespace === XML_NS || localName === 'aria-label') continue;
+        if ((localName === 'href' && !(value.startsWith('#') && value.length > 1
+          || (local === 'image' && SAFE_DATA_IMAGE_RE.test(value.trim()))))
+          || /url\s*\(/i.test(value.replace(SAFE_URL_REF_RE, ''))) {
+          throw svgError(`external SVG resources are not allowed in attribute "${name}" on <${tag}>`, 'svg-unsafe-content', 'drawing', attrLines[name]);
+        }
+      }
+      if (!self) stack.push({ tag, namespaces, line, css: local === 'style' ? [] : undefined });
     } else {
       const text = token.startsWith('<![CDATA[') ? token.slice(9, -3) : decodeXml(token);
-      if (!stack.length && text.trim()) throw svgError('text outside SVG root', 'svg-invalid-xml');
+      if (!parent && text.trim()) throw svgError('text outside SVG root', 'svg-invalid-xml');
+      parent?.css?.push(text);
     }
   }
   if (stack.length || roots !== 1 || tokens.join('') !== source) throw svgError('malformed SVG', 'svg-invalid-xml');

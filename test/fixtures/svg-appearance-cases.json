@@ -1,0 +1,17 @@
+[
+  { "svg": "<text\n    style=\"font-variant-numeric: tabular-nums\">Score</text>", "feature": "style", "line": 3 },
+  { "svg": "<text font-variant-numeric=\"tabular-nums\">Score</text>", "feature": "font-variant-numeric", "line": 2 },
+  { "declaration": "<!DOCTYPE svg>\n", "feature": "DOCTYPE", "line": 1 },
+  { "svg": "<defs>\r    <filter id=\"shadow\"/>\r\n  </defs>", "feature": "filter", "line": 3 },
+  { "svg": "<g data-state=\"ready\"/>", "feature": "data-state", "line": 2 },
+  { "svg": "<path fill-rule=\"evenodd\"/>", "feature": "fill-rule", "line": 2 },
+  { "svg": "<text dx=\"1\">Score</text>", "feature": "dx", "line": 2 },
+  { "svg": "<g data-scope=\"other\"/>", "feature": "data-scope", "line": 2 },
+  { "svg": "<text fill=\"var(--color)\">Score</text>", "feature": "fill", "line": 2 },
+  { "svg": "<text style=\"&#xfeff;font-weight:bold\">Score</text>", "feature": "style", "line": 2 },
+  { "svg": "<g transform=\"calc&#x85;(1)\"/>", "feature": "transform", "line": 2 },
+  { "svg": "<s:rect xmlns:s=\"http://example.test/not-svg\"/>", "feature": "rect", "line": 2 },
+  { "svg": "<use\n    href=\"other.svg#card\"/>", "feature": "href", "line": 3 },
+  { "svg": "<style>\n  @import 'local.css';\n</style>", "feature": "style", "line": 2 },
+  { "declaration": "<?xml version=\"1.0\"?>\n", "svg": "<style>g.card > rect { fill: #fff }</style><text aria-label=\"url(example) &gt; 3\" data-role=\"score\" xml:space=\"preserve\" style=\"font-weight: bold; fill: rgb(0,0,0)\"><tspan dx=\"1px\">Score</tspan></text>" }
+]

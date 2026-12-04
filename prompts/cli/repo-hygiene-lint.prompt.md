@@ -33,8 +33,8 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `invalid-json` | `error` | `pdd.json`, `pdd-bindings.json`, candidate scenario JSONs, and `app-map.json` / `app/maps/*.json` when present | Every PDD JSON file lint reads parses as valid JSON. |
 | `file-not-utf8` | `error` | `.prompt.md` and lintable Stories in scope | File contains valid UTF-8 text without NUL bytes / UTF-16 encoding. |
 | `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid JSON object shape for `lint.rules`, `lint.scenario`, and `lint.disable`. |
-| `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed inert XML (allowing inert entity-free `<!DOCTYPE svg>`). |
-| `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | No `<script>`, `on*`, `<iframe>`, `<object>`, `<embed>`, `<foreignObject>`, or external URLs (allowing `data:image/*;base64,` URIs). |
+| `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed SVG XML. |
+| `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | Enforce the [SVG appearance allowlist and resource checks](svg-layout.prompt.md#domain-decisions). Report the refused feature at its drawing line. |
 | `diff-focus-only` | `error` | `--diff` touched test files | No executable focus-only test markers: JS/TS `.only(` and statement-start `fit`/`fdescribe` with a string/template first argument (`const m = fit(x, y)` passes), Python `@pytest.mark.only`, and Ruby RSpec `focus: true` or statement-start string-arg `fit`/`fdescribe`/`fcontext`. |
 | `truncated-markdown-table` | `warn` | `.prompt.md` and lintable Stories in scope | Fires only when the last non-blank line of the file is an unclosed pipe-table row in a closed-pipe table. |
 | `story-no-criteria` | `warn` | Story in scope with NO paired scenario JSON | Story yields 0 criteria via `extractStoryCriteria` (prevents `user_stories/NOTES.md` from hard-failing). |

@@ -165,6 +165,7 @@ export function collectSvgLayoutFindings({
           missingOrCase: isMissing,
           code,
           part: error?.part || 'drawing',
+          line: error?.line ?? 1,
           message: error?.message || String(error),
         });
       }
@@ -211,7 +212,7 @@ export function collectSvgLayoutFindings({
         if (skipMissingDrawing && checked.missingOrCase) continue;
         const severity = checked.code === 'svg-invalid-viewbox' ? 'warn' : 'error';
         const targetPath = inRepo && !checked.missingOrCase ? drawing : prompt;
-        const targetLine = targetPath === prompt ? lineNo : 1;
+        const targetLine = targetPath === prompt ? lineNo : (checked.line ?? 1);
         findings.push({
           filePath: targetPath,
           line: targetLine,
@@ -224,7 +225,7 @@ export function collectSvgLayoutFindings({
           part: checked.part,
           detail: `SVG layout ${prompt} -> ${drawing}: ${checked.part}: ${checked.message}`,
           fix: checked.code === 'svg-unsafe-content'
-            ? `Remove active scripts, event handlers, unsafe DOCTYPE/entities, or external URLs from ${drawing}`
+            ? `Remove or replace the refused SVG feature in ${drawing}`
             : (checked.code === 'svg-invalid-viewbox'
               ? `Set a valid finite positive viewBox (e.g. viewBox="0 0 800 600") on the root <svg> in ${drawing}`
               : `Fix the XML syntax or drawing path in ${drawing}`),
