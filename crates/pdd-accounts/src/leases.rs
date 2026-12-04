@@ -279,6 +279,7 @@ fn candidate_cloud_providers(
     };
     let enrolled_allowed: Vec<String> = allowed
         .into_iter()
+        .filter(|provider| *provider != "agy")
         .filter(|p| saved.providers().iter().any(|sp| sp == p))
         .map(String::from)
         .collect();

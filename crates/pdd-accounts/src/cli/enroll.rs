@@ -2,6 +2,9 @@
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
+use super::agy_auth::{
+    import_agy_bundle, login_agy, sweep_agy_login_directories, validate_agy_bundle,
+};
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
     extract_codex_email, next_disambiguated_label, sanitize_label,
@@ -703,6 +706,9 @@ fn assert_valid_upload_bundle(provider: &str, bundle: &Value) -> Result<(), Clou
         }
         return Ok(());
     }
+    if provider == "agy" {
+        return validate_agy_bundle(bundle);
+    }
     if !bundle
         .get("oauth_token")
         .and_then(Value::as_str)
@@ -812,13 +818,27 @@ fn upload_account_with_conflict_and_retry(
         }
     }
 
+    let mut setup_approval = false;
+    let mut setup_offered = false;
     for _attempt in 0..12 {
-        let body = json!({
+        let mut body = json!({
             "label": candidate_label,
             "provider": p.provider,
             "plan": p.plan,
             "bundle": p.bundle,
         });
+        if p.provider == "agy"
+            && !p.label_was_explicit
+            && p.bundle["id_token_email"].as_str() == Some(candidate_label.as_str())
+        {
+            body.as_object_mut()
+                .expect("enrollment request object")
+                .remove("label");
+        }
+        let approve_setup = std::mem::take(&mut setup_approval);
+        if approve_setup {
+            body["approve_agy_setup"] = json!(true);
+        }
         let req_res = cloud_accounts_request(
             "POST",
             "/v1/accounts",
@@ -827,7 +847,7 @@ fn upload_account_with_conflict_and_retry(
                 cwd: p.cwd,
                 env: p.env,
                 timeout_ms: 20_000,
-                max_retries: None,
+                max_retries: approve_setup.then_some(0),
                 deadline_ms: None,
             },
         );
@@ -898,6 +918,28 @@ fn upload_account_with_conflict_and_retry(
                 });
             }
             Err(err) => {
+                if p.provider == "agy" && err.code() == "agy_setup_required" {
+                    if !p.interactive || setup_offered {
+                        return Err(err);
+                    }
+                    setup_offered = true;
+                    let answer = ask_prompt_raw(
+                        "Let Google finish setting up Antigravity for this account? [y/N] ",
+                    );
+                    if answer.is_some_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        setup_approval = true;
+                        continue;
+                    }
+                    return Ok(UploadOutcome::Skipped {
+                        candidate_label,
+                        message: "Skipped Antigravity account setup.".to_string(),
+                    });
+                }
+                if approve_setup && err.code() == "agy_setup_pending" {
+                    return Err(err);
+                }
                 if is_duplicate_label_conflict_error(&err) {
                     if p.known_accounts.is_none() {
                         if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
@@ -1535,9 +1577,31 @@ fn enroll_single_iteration(
         return run_res;
     }
 
-    // Claude enrollment / import
+    let agy_bundle = if provider != "agy" {
+        None
+    } else if mode == "import" {
+        Some(import_agy_bundle(cwd, env, from_option)?)
+    } else {
+        match login_agy(cwd, env)? {
+            Ok(bundle) => Some(bundle),
+            Err(exit_code) => {
+                return Ok(IterationOutcome {
+                    exit_code,
+                    aborted: exit_code == 130,
+                    skipped: false,
+                    duplicate: false,
+                    label: String::new(),
+                    message: "agy sign-in did not complete.".into(),
+                })
+            }
+        }
+    };
+
     let mut temp_claude_dir: Option<PathBuf> = None;
     let oauth_token_res = (|| -> Result<Option<String>, CloudAccountsError> {
+        if agy_bundle.is_some() {
+            return Ok(None);
+        }
         if mode == "add" {
             if loop_state.is_none() && !piped_stdin.trim().is_empty() {
                 return Ok(Some(extract_isolated_claude_setup_token(
@@ -1586,7 +1650,11 @@ fn enroll_single_iteration(
     })();
     remove_temp_private_dir(temp_claude_dir.as_deref());
 
-    let Some(oauth_token) = oauth_token_res? else {
+    let bundle = if let Some(bundle) = agy_bundle {
+        bundle
+    } else if let Some(oauth_token) = oauth_token_res? {
+        json!({ "oauth_token": oauth_token })
+    } else {
         return Ok(IterationOutcome {
             exit_code: 1,
             aborted: false,
@@ -1606,7 +1674,12 @@ fn enroll_single_iteration(
     } else if let Some(req_lbl) = requested_label.filter(|s| !s.trim().is_empty()) {
         sanitize_label(req_lbl, "")
     } else {
-        default_account_label("claude", None)
+        let fallback = default_account_label(provider, None);
+        bundle["id_token_email"]
+            .as_str()
+            .filter(|email| !email.trim().is_empty())
+            .unwrap_or(&fallback)
+            .to_owned()
     };
     if candidate_label.is_empty() {
         return Ok(IterationOutcome {
@@ -1619,14 +1692,13 @@ fn enroll_single_iteration(
         });
     }
 
-    let bundle = json!({ "oauth_token": oauth_token });
     let upload = upload_account_with_conflict_and_retry(UploadParams {
-        provider: "claude",
+        provider,
         initial_label: &candidate_label,
         base_label: &candidate_label,
         label_was_explicit,
         replace,
-        plan: "max",
+        plan: if provider == "agy" { "unknown" } else { "max" },
         bundle: &bundle,
         share_payloads,
         source_hint: None,
@@ -1670,7 +1742,7 @@ fn enroll_single_iteration(
         json!({
             "account_id": created.get("account_id").and_then(Value::as_str).unwrap_or(&resolved_label),
             "label": resolved_label,
-            "provider": "claude",
+            "provider": provider,
         })
     });
     let acc_id_str = acc
@@ -1683,7 +1755,9 @@ fn enroll_single_iteration(
             .as_deref()
             .is_some_and(|ls| !acc_id_str.is_empty() && ls.seen_account_ids.contains(&acc_id_str));
 
-    let _ = lease_and_sync_after_enroll("claude", &acc, &resolved_label, cwd, env, now_ms);
+    if provider == "claude" {
+        let _ = lease_and_sync_after_enroll(provider, &acc, &resolved_label, cwd, env, now_ms);
+    }
     let final_label = acc
         .get("label")
         .and_then(Value::as_str)
@@ -1718,7 +1792,8 @@ fn enroll_single_iteration(
             "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}"
         )
     } else {
-        format!("Enrolled Claude account \"{final_label}\" in PDD Cloud.{share_suffix}")
+        let name = if provider == "agy" { "agy" } else { "Claude" };
+        format!("Enrolled {name} account \"{final_label}\" in PDD Cloud.{share_suffix}")
     };
 
     Ok(IterationOutcome {
@@ -1734,6 +1809,9 @@ fn enroll_single_iteration(
 pub fn enroll_or_import_account(
     input: &EnrollCommandInput<'_>,
 ) -> Result<(i32, String), CloudAccountsError> {
+    if input.mode == "add" {
+        sweep_agy_login_directories(input.env);
+    }
     let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
         Some(p) => p,
         None => {
@@ -1744,7 +1822,7 @@ pub fn enroll_or_import_account(
             }
         }
     };
-    if input.device_auth && provider == "claude" {
+    if input.device_auth && provider != "codex" {
         return Ok((
             2,
             "--device-auth is only supported for Codex accounts.".to_string(),

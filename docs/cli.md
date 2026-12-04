@@ -196,8 +196,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts list [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
-| `pdd accounts add [--provider codex\|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder, upload the encrypted bundle to PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally enroll in a loop, replace an existing label, or share immediately. |
-| `pdd accounts import [--provider codex\|claude] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a local or external Codex auth.json or Claude token into PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally replace an existing label or share immediately. |
+| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd-agy to use an enrolled agy account. |
+| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd-agy to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. |
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
@@ -206,14 +206,14 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts auto on\|off\|status` | Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default). |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
-| `pdd accounts share LABEL [--provider codex\|claude] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
-| `pdd accounts share --all [--provider codex\|claude] --with USER\|ORG/TEAM[,...]` | Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets. |
+| `pdd accounts share LABEL [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
+| `pdd accounts share --all [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets. |
 | `pdd accounts accept INVITE` | Accept a pending Cloud account share invite. |
-| `pdd accounts unshare LABEL [--provider codex\|claude] --user USER` | Revoke shared access to LABEL for USER. |
-| `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
-| `pdd accounts leave LABEL [--provider codex\|claude]` | Leave a shared Cloud account. |
-| `pdd accounts remove LABEL [--provider codex\|claude]` | Delete LABEL from PDD Cloud and revoke active leases. |
-| `pdd accounts log LABEL [--provider codex\|claude] [--json]` | Show the lease and sharing audit log for LABEL. |
+| `pdd accounts unshare LABEL [--provider codex\|claude\|agy] --user USER` | Revoke shared access to LABEL for USER. |
+| `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude\|agy] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
+| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account. |
+| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete LABEL from PDD Cloud and revoke active leases. |
+| `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 
 Two launchers start your installed agent through a PDD Cloud account:
@@ -249,6 +249,8 @@ More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-inte
 Run `pdd test --explain-bindings STORY` before a check. It shows which test data each step uses, and it makes no paid call. Exit 4 means that a binding is missing. Exit 0 means that the local plan is complete.
 
 More detail: [Explain resource bindings](cli-internals.md#explain-resource-bindings).
+
+Run `pdd-agy [AGY_ARGS...]` to use your Cloud Antigravity account. Use `pdd-agy --account LABEL [AGY_ARGS...]` to pin a seat and `pdd-agy --pdd-help` for wrapper help. The command requires the native package.
 
 ## More detail
 

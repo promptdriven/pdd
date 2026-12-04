@@ -1,6 +1,9 @@
 //! Layer 5a: Dedicated native wrappers (`pdd-codex`, `pdd-claude`) and their shared
 //! runtime-session engine.
 
+pub mod agy;
+pub(crate) mod agy_profile;
+mod agy_proxy;
 pub mod claude;
 pub mod claude_args;
 pub mod codex;

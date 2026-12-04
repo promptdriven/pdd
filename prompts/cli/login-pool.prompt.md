@@ -96,7 +96,7 @@ retried blindly). Automated Autopilot pool selection still defaults to `reset: "
   `billing_issue_message`, `reset_credits_available`, and
   `next_reset_credit_expires_at` when populated) — never `refresh_token`, `access_token`, OAuth tokens or `pddg_*` grants.
   `isCloudAccountsActive({env, poolPath, provider})` returns `false` when an explicit
-  `poolPath` is supplied, when `provider` is neither `"codex"` nor `"claude"`, when
+  `poolPath` is supplied, when `provider` is outside `codex`, `claude`, and `agy`, when
   `!saved.enrolled`, or when `provider` is passed and absent from `saved.providers`;
   `selectCloudPoolLogin` only leases providers present in `saved.providers`.
 - `localCodexHome(env)` resolves `~/.codex` (or custom `$CODEX_HOME` when distinct from
@@ -276,3 +276,5 @@ as `reason: "expired"` even if `claude auth status --json` reports `loggedIn: tr
   primary/weekly rate-limit and usage-window checks.
 - [Secret redaction](secret-redaction.prompt.md) supplies `rememberSecrets` and
   `knownSecretValues`.
+
+- Cloud provider metadata, filters and lease responses recognize `agy`. Redact its gateway grant like a Codex or Claude grant. The native `pdd-agy` launcher owns client-side agy session routing. Legacy in-process Cloud step materialization continues to handle only providers with step overlays.

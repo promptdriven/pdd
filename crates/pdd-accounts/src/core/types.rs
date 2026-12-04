@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const KINDS: &[&str] = &["codex", "claude", "gemini", "agy"];
-pub const CLOUD_PROVIDERS: &[&str] = &["codex", "claude"];
+pub const CLOUD_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 pub const ALL_CONFIG_VARS: &[&str] = &[
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",

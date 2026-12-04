@@ -84,3 +84,5 @@ Run **recommended**, adaptive, advisory-only AI prompt and Story lint for `pdd l
 - [Agent adapters](agent-adapters.prompt.md): `runStepAgentProcess`.
 - [Agent config](agent-config.prompt.md): `loadAgentDefinitions`.
 - [Secret redaction](secret-redaction.prompt.md): `knownSecretValues`, `redactSecrets`.
+
+- Recognize `agy` in Cloud enrollment metadata. Preserve the existing lint provider choices and automatic selection order.

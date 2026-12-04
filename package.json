@@ -14,7 +14,8 @@
   "bin": {
     "pdd": "bin/pdd.mjs",
     "pdd-codex": "bin/pdd-codex.mjs",
-    "pdd-claude": "bin/pdd-claude.mjs"
+    "pdd-claude": "bin/pdd-claude.mjs",
+    "pdd-agy": "bin/pdd-agy.mjs"
   },
   "files": [
     "README.md",

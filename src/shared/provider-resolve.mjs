@@ -12,7 +12,7 @@ import { resolvePddStateBase } from './state-dir.mjs';
 export const KNOWN_PROVIDER_CHOICES = Object.freeze(['auto', 'codex', 'claude', 'gemini', 'pdd-codex', 'pdd-claude']);
 const PERSONAL_PROVIDERS = Object.freeze(['codex', 'claude', 'gemini']);
 const CLOUD_POOL_MAP = Object.freeze({ 'pdd-codex': 'codex', 'pdd-claude': 'claude' });
-const CLOUD_PROVIDERS = Object.freeze(['codex', 'claude']);
+const CLOUD_PROVIDERS = Object.freeze(['codex', 'claude', 'agy']);
 
 export function isExecutableOnPath(command, env = process.env, ports = {}) {
   if (typeof ports.hasExecutable === 'function') return Boolean(ports.hasExecutable(command, env));
@@ -216,7 +216,7 @@ export function resolveAiProvider({ requested = null, env = process.env, cwd = p
       };
     }
 
-    for (const kind of CLOUD_PROVIDERS) {
+    for (const kind of Object.values(CLOUD_POOL_MAP)) {
       if (cloudEnrolled(kind) && hasBin(kind)) {
         return {
           ok: true,

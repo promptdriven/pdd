@@ -2,7 +2,7 @@
 // Layer-1 pure pool environment isolation constants and classifiers shared by Cloud and local pools.
 
 export const KINDS = Object.freeze(['codex', 'claude', 'gemini', 'agy']);
-export const CLOUD_PROVIDERS = Object.freeze(['codex', 'claude']);
+export const CLOUD_PROVIDERS = Object.freeze(['codex', 'claude', 'agy']);
 export const CONFIG_VAR = Object.freeze({
   codex: 'CODEX_HOME',
   claude: 'CLAUDE_CONFIG_DIR',
