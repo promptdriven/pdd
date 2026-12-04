@@ -260,3 +260,21 @@ fn start_no_pr_requires_an_immediate_tick() {
     assert_eq!(output_json(&out)["error"], "no_pr_requires_once");
     assert!(!home.path().join(".local/state/pdd/autopilot").exists());
 }
+
+#[test]
+fn setup_refuses_symlinked_machine_config_parent() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    let destination = home.join("destination");
+    fs::create_dir(&destination).unwrap();
+    let shortcut = home.join("shortcut");
+    std::os::unix::fs::symlink(&destination, &shortcut).unwrap();
+    let path = shortcut.join("machine.json");
+    let out = cli(
+        home,
+        &[("PDD_MACHINE_CONFIG", path.as_path())],
+        &["autopilot", "setup", "--yes", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!destination.join("machine.json").exists());
+}
