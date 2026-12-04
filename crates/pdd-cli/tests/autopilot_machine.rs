@@ -521,6 +521,55 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(output_json(&out)["failureBucket"], "outage");
 
+    fs::remove_file(bin.join("mode")).unwrap();
+    fs::remove_file(bin.join("codex")).unwrap();
+    for wrapper in ["pdd-codex", "pdd-claude", "pdd-agy", "custom launcher"] {
+        write_fake(wrapper);
+    }
+    let custom = bin.join("custom launcher");
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex", "command":"pdd-codex", "model":"wrapped-model"},
+            "reviewer": {"cli":"claude", "command":custom},
+            "intake": {"cli":"claude", "command":"pdd-claude"},
+            "fast": {"cli":"agy", "command":"pdd-agy"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    for (role, provider, command, flag) in [
+        ("builder", "codex", "pdd-codex", "--ephemeral"),
+        (
+            "reviewer",
+            "claude",
+            custom.to_str().unwrap(),
+            "--no-session-persistence",
+        ),
+        ("intake", "claude", "pdd-claude", "--no-session-persistence"),
+        ("fast", "agy", "pdd-agy", "--effort"),
+    ] {
+        let out = invoke(role, "2000");
+        let report = output_json(&out);
+        assert!(out.status.success(), "{report}");
+        assert_eq!(report["provider"], provider);
+        let args = command_args(Path::new(report["runDir"].as_str().unwrap()));
+        assert_eq!(args[0][0], command);
+        assert!(args[0].contains(&json!(flag)));
+        if role == "reviewer" {
+            assert_eq!(report["crossFamily"], true);
+        }
+        if role == "builder" {
+            assert!(args[0].contains(&json!("wrapped-model")));
+            assert!(args[0].contains(&json!("model_reasoning_effort=medium")));
+        }
+    }
+
+    fs::remove_file(bin.join("pdd-codex")).unwrap();
+    let fast_only = output_json(&invoke("fast", "2000"));
+    assert_eq!(fast_only["provider"], "agy");
+    assert_eq!(fast_only["ok"], true);
+
     let before = git(&["worktree", "list", "--porcelain"]);
     let run_root = home.join(".cache/pdd/runs");
     let repo_runs = fs::read_dir(run_root)

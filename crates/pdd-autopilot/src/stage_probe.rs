@@ -1,7 +1,9 @@
 // Prompt: prompts/autopilot/rust-stage-probe.prompt.md
 
 use crate::cli::{AutopilotCommandInput, AutopilotCommandReply};
-use crate::cli_helpers::{flag_str, make_reply, parse_int_flag, probe_available_providers};
+use crate::cli_helpers::{
+    flag_str, make_reply, parse_int_flag, probe_available_providers, role_command, role_config,
+};
 use crate::machine_config::{configure_workflow, machine_settings};
 use crate::providers::select_reviewer_provider;
 use crate::run_bundle::{stage_relative, RunBundle};
@@ -32,26 +34,15 @@ pub(crate) fn probe(
     let mut workflow = load_workflow(&repo, Some(&base)).map_err(|e| e.message)?;
     configure_workflow(&mut workflow, settings.as_ref());
     let config = workflow.config;
-    let available = probe_available_providers(&config, input.env);
-    let matching_role = |name: &str| {
-        config.machine_roles.as_ref().and_then(|roles| {
-            roles[name]["cli"]
-                .as_str()
-                .and_then(|cli| available.iter().find(|candidate| *candidate == cli))
-        })
-    };
-    let builder = matching_role("builder")
-        .or_else(|| {
-            available
-                .iter()
-                .find(|cli| **cli == config.providers.default)
-        })
-        .or_else(|| available.first())
-        .ok_or("No executable provider from the machine and workflow settings")?;
+    let available = probe_available_providers(&config, role, input.env);
+    let requested_cli = config
+        .machine_roles
+        .as_ref()
+        .and_then(|roles| roles[role]["cli"].as_str())
+        .filter(|cli| !cli.is_empty());
     let (name, cross_family, reviewer_reason, selection_note) = if role == "reviewer" {
-        let selected =
-            select_reviewer_provider(&config, Some(builder), None, None, Some(&available))
-                .map_err(|e| e.message)?;
+        let selected = select_reviewer_provider(&config, None, None, None, Some(&available))
+            .map_err(|e| e.message)?;
         let note = selected.description(&config.providers.reviewer);
         (
             selected.reviewer_name,
@@ -60,26 +51,34 @@ pub(crate) fn probe(
             Some(note),
         )
     } else {
-        (
-            matching_role(role).unwrap_or(builder).to_string(),
-            None,
-            None,
-            None,
-        )
+        let requested = requested_cli
+            .or_else(|| (role == "builder").then_some(config.providers.default.as_str()))
+            .filter(|cli| available.iter().any(|candidate| candidate == *cli));
+        let name = if let Some(cli) = requested {
+            cli.to_owned()
+        } else {
+            let builders = probe_available_providers(&config, "builder", input.env);
+            builders
+                .iter()
+                .find(|cli| **cli == config.providers.default)
+                .or_else(|| builders.first())
+                .ok_or("No executable provider from the machine and workflow settings")?
+                .clone()
+        };
+        (name, None, None, None)
     };
-    let requested_cli = config
-        .machine_roles
-        .as_ref()
-        .and_then(|roles| roles[role]["cli"].as_str())
-        .filter(|cli| !cli.is_empty());
     let fallback_note = requested_cli
-        .filter(|cli| *cli != name && !available.iter().any(|provider| provider == *cli))
-        .map(|cli| format!("The {role} provider {cli} is unavailable. Using {name} with its own model and effort settings."));
-    let role_config = config
-        .machine_roles
-        .as_ref()
-        .map(|roles| &roles[role])
-        .filter(|_| requested_cli == Some(&name));
+        .filter(|cli| !available.iter().any(|provider| provider == *cli))
+        .map(|cli| {
+            let launcher = role_command(&config, role, cli).unwrap_or(cli);
+            format!("The {role} command {launcher} is unavailable. Using {name} with its own model and effort settings.")
+        });
+    let resolved_role = if role != "reviewer" && !available.iter().any(|cli| cli == &name) {
+        "builder"
+    } else {
+        role
+    };
+    let role_config = role_config(&config, resolved_role, &name);
     let mut provider = config.providers.entries[&name].clone();
     provider.account_pool.clear();
     let bundle = RunBundle::create(input.env, &repo.to_string_lossy(), true)?;
@@ -125,6 +124,7 @@ pub(crate) fn probe(
         state_root: input.state_root,
         env: input.env,
         model_override: role_config.and_then(|entry| entry["model"].as_str()),
+        command_override: role_command(&config, resolved_role, &name),
         effort: role_config.and_then(|entry| entry["effort"].as_str()),
         accept_file_handoff: true,
         bundle: Some(&bundle),

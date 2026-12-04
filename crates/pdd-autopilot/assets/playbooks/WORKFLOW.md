@@ -7,7 +7,6 @@ label: pdd:autopilot
 require_label: false
 exclude_labels: []
 max_concurrent: 2
-max_triage_per_tick: 10
 max_turns: 25
 timeout_minutes: 30
 max_cost_usd: 15
@@ -17,7 +16,6 @@ max_open_prs: null
 appears_twice_action: ask_human
 prompt_space_handoff: auto-continue
 pr_style: 2-pr
-max_batch_size: null
 closed_history_days: 120
 verify_command: ""
 merge_strategy: merge-queue

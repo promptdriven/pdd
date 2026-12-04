@@ -6,7 +6,6 @@ label: pdd:autopilot
 require_label: false
 exclude_labels: []
 max_concurrent: 2
-max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
 max_cost_usd: 15

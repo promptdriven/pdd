@@ -96,6 +96,7 @@ fn reviewer_cross_family_policy_invocation_and_output_parsers() {
         prompt_file_path: None,
         temp_dir: Some(tmp.path()),
         model_override: Some("o4-mini"),
+        command_override: None,
         log_file_path: None,
         extra_args: &[],
     })
@@ -285,6 +286,7 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
             state_root: Some(tmp.path()),
             env: &base,
             model_override: None,
+            command_override: None,
             effort: None,
             accept_file_handoff: false,
             bundle: None,
@@ -373,6 +375,7 @@ fn fresh_review_prefers_an_installed_different_family() {
         prompt_file_path: None,
         temp_dir: None,
         model_override: None,
+        command_override: None,
         log_file_path: None,
         extra_args: &[],
     })
@@ -512,6 +515,7 @@ fn fresh_invocation_refuses_resume_from_account_arguments() {
             prompt_file_path: None,
             temp_dir: None,
             model_override: None,
+            command_override: None,
             log_file_path: None,
             extra_args: &extra_args,
         })
@@ -550,4 +554,79 @@ fn gateway_grant_is_scoped_to_codex_provider_environment() {
         !pdd_autopilot::redaction::redact_outbound("failure gateway-fixture-grant", &[])
             .contains("gateway-fixture-grant")
     );
+}
+
+#[test]
+fn wrapper_uses_kind_arguments_and_its_own_authentication() {
+    use pdd_autopilot::runner::{run_stage_in_worktree, RunStageOptions};
+
+    let temp = TempDir::new().unwrap();
+    let config_dir = temp.path().join(".config/pdd");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("pool.json"), "not a pool").unwrap();
+    let env = BTreeMap::from([
+        ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+        (
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", temp.path().display()),
+        ),
+    ]);
+    let (mut raw, _) =
+        parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    raw["providers"]["codex"]["family"] = json!("anthropic");
+    let config = validate_workflow_config(&raw).unwrap();
+    assert_eq!(config.providers.entries["codex"].family, "openai");
+    let mut codex = config.providers.entries["codex"].clone();
+    codex.read_only_cmd.retain(|arg| arg != "--ephemeral");
+
+    for command in ["pdd-codex", "local launcher"] {
+        let path = temp.path().join(command);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+test "$1" = exec || exit 9
+for arg do
+    case "$arg" in
+        --ephemeral) fresh=1 ;;
+        model_reasoning_effort=low) effort=1 ;;
+    esac
+done
+test "${fresh:-}${effort:-}" = 11 || exit 8
+printf '%s\n' '{"wrapped":true}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let command_override = if command == "pdd-codex" {
+            // A trusted workflow may name the shipped executable directly.
+            codex.read_only_cmd[0] = command.into();
+            None
+        } else {
+            path.to_str()
+        };
+        let result = run_stage_in_worktree(&RunStageOptions {
+            stage: "review",
+            worktree_path: temp.path(),
+            provider_name: "codex",
+            provider_config: &codex,
+            read_only: true,
+            prompt: "Review",
+            config: &config,
+            state_root: Some(temp.path()),
+            env: &env,
+            model_override: None,
+            command_override,
+            effort: Some("low"),
+            accept_file_handoff: false,
+            bundle: None,
+            log_file_path: None,
+            timeout_ms_override: Some(1000),
+            stall_timeout_ms_override: None,
+            now_override_ms: None,
+        })
+        .unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.json.unwrap()["wrapped"], true);
+    }
 }

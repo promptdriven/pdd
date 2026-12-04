@@ -11,7 +11,7 @@ Read the supplied `input.json` with a dedicated read tool or a read-only shell. 
 - **No** -> `out_of_scope` (set `known_target_repo` ONLY if it clearly belongs in another known repository; otherwise `null` for quiet skip).
 - **Yes, duplicate of open issue** -> `duplicate` (set `duplicate_of`).
 - **Yes, asks for opposite behavior of another open issue** -> `conflict` (write concise plain-English `bounce_back_comment`).
-- **Yes, shares one root cause or tight batch with sibling open issue(s)** -> `group_together` (list the sibling issue numbers in `group_with`).
+- **Yes, shares a root cause or area with other open issues** -> `group_together` (list the sibling issue numbers in `group_with`).
 - **Yes, valid repo task needing codebase/history investigation or unclear repro** -> `needs_beef`.
 - **Yes, clear and ready to investigate/build** -> `ready`.
 

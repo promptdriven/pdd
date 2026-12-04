@@ -19,8 +19,10 @@ export const IMMUTABLE_PROTECTED_PATHS = Object.freeze([
 const PLAYBOOK_SET = new Set(PLAYBOOK_NAMES);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', '<<']);
 const TOP_KEYS = new Set([
-  'mode', 'allow_same_family_in_observe', 'base', 'label', 'require_label', 'exclude_labels', 'max_concurrent', 'max_triage_per_tick', 'max_turns', 'timeout_minutes',
+  'mode', 'allow_same_family_in_observe', 'base', 'label', 'require_label', 'exclude_labels', 'max_concurrent', 'max_turns', 'timeout_minutes',
   'max_cost_usd', 'max_repair_rounds', 'verify_command', 'merge_strategy', 'trusted_users', 'protected_paths', 'hooks', 'metrics', 'resources', 'providers',
+  // Accepted for compatibility with existing WORKFLOW.md files.
+  'max_batch_size', 'max_triage_per_tick',
 ]);
 const HOOK_KEYS = new Set(['after_create', 'before_remove']);
 const METRICS_KEYS = new Set(['timezone', 'day_start', 'window', 'days', 'weeks', 'by', 'scope']);
@@ -311,7 +313,6 @@ export function validateWorkflowConfig(raw) {
   const rawExclVal = own(raw, 'exclude_labels'), rawExcl = rawExclVal === undefined ? [] : rawExclVal, exclLabels = [];
   if (!Array.isArray(rawExcl)) fail('exclude_labels must be an array of non-empty trimmed strings', 'invalid_field', 'exclude_labels');
   for (let i = 0; i < rawExcl.length; i += 1) { const l = own(rawExcl, i); if (typeof l !== 'string' || !l || l !== l.trim() || hasCtrl(l)) fail('exclude_labels must be an array of non-empty trimmed strings', 'invalid_field', 'exclude_labels'); exclLabels.push(l); }
-  const rawMaxTriage = own(raw, 'max_triage_per_tick'), maxTriage = rawMaxTriage === undefined ? 10 : reqInt(rawMaxTriage, 1, 50, 'max_triage_per_tick');
   const base = own(raw, 'base'), label = own(raw, 'label'), maxCost = own(raw, 'max_cost_usd'), mergeStrategy = own(raw, 'merge_strategy');
   if (!isValidBranchRef(base) || base.startsWith('origin/')) fail('base must be a valid git branch name', 'invalid_field', 'base');
   if (typeof label !== 'string' || !label || label !== label.trim() || hasCtrl(label)) fail('label is invalid', 'invalid_field', 'label');
@@ -371,7 +372,7 @@ export function validateWorkflowConfig(raw) {
   if (providers.reviewer && !defined.has(providers.reviewer)) fail(`providers.reviewer "${providers.reviewer}" is not defined`, 'invalid_field', 'providers.reviewer');
   return deepFreeze({
     mode, allow_same_family_in_observe: allowSame, base, label, require_label: requireLabel, exclude_labels: [...new Set(exclLabels)],
-    max_concurrent: reqInt(own(raw, 'max_concurrent'), 1, 16, 'max_concurrent'), max_triage_per_tick: maxTriage, max_turns: reqInt(own(raw, 'max_turns'), 1, 100, 'max_turns'),
+    max_concurrent: reqInt(own(raw, 'max_concurrent'), 1, 16, 'max_concurrent'), max_turns: reqInt(own(raw, 'max_turns'), 1, 100, 'max_turns'),
     timeout_minutes: reqInt(own(raw, 'timeout_minutes'), 1, 240, 'timeout_minutes'), max_cost_usd: maxCost,
     max_repair_rounds: reqInt(own(raw, 'max_repair_rounds'), 0, 5, 'max_repair_rounds'), verify_command: verifyCmd,
     merge_strategy: mergeStrategy, trusted_users: [...new Set(rawUsers)],

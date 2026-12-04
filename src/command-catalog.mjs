@@ -452,7 +452,7 @@ const routes = [
     forms: [form('pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--json]', 'Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging.')] },
   { id: 'autopilot.cluster', prefix: ['autopilot', 'cluster'], local: 'autopilot-cluster', operands: [],
     options: [{ name: '--apply', kind: 'flag' }, { name: '--provider', kind: 'text' }, { name: '--limit', kind: 'integer', min: 1, max: 200 }, { name: '--json', kind: 'flag' }],
-    forms: [form('pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]', 'Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, small same-file bundles, and native blocked-by links (pass --apply to write GitHub blocked-by links).')] },
+    forms: [form('pdd autopilot cluster [--apply] [--provider NAME] [--limit N] [--json]', 'Analyze open issues with the read-only BACKLOG-PLANNER playbook to group independent work, groups of related issues, and native blocked-by links (pass --apply to write GitHub blocked-by links).')] },
   { id: 'autopilot.investigate', prefix: ['autopilot', 'investigate'], local: 'autopilot-investigate', operands: [],
     options: [{ name: '--provider', kind: 'text' }, { name: '--json', kind: 'flag' }],
     forms: [form('pdd autopilot investigate [--provider NAME] [--json]', 'Inspect post-merge CI health, circuit breaker state, and recent Autopilot ledger entries with the read-only INVESTIGATE playbook.')] },

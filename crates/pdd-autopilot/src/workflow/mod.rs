@@ -61,7 +61,6 @@ const TOP_KEYS: &[&str] = &[
     "appears_twice_action",
     "prompt_space_handoff",
     "pr_style",
-    "max_batch_size",
     "closed_history_days",
     "deeper_context",
     "allow_same_family_in_observe",
@@ -70,7 +69,6 @@ const TOP_KEYS: &[&str] = &[
     "require_label",
     "exclude_labels",
     "max_concurrent",
-    "max_triage_per_tick",
     "max_turns",
     "timeout_minutes",
     "max_cost_usd",
@@ -83,6 +81,9 @@ const TOP_KEYS: &[&str] = &[
     "metrics",
     "resources",
     "providers",
+    // Accepted for compatibility with existing WORKFLOW.md files.
+    "max_batch_size",
+    "max_triage_per_tick",
 ];
 const RESOURCES_KEYS: &[&str] = &[
     "profile",
@@ -227,7 +228,6 @@ pub struct WorkflowConfig {
     pub require_label: bool,
     pub exclude_labels: Vec<String>,
     pub max_concurrent: i64,
-    pub max_triage_per_tick: i64,
     #[serde(default)]
     pub buffer_minutes: i64,
     #[serde(default)]
@@ -583,7 +583,11 @@ fn validate_argv(val: Option<&Value>, field: &str) -> Result<Vec<String>, Workfl
                 Some(field),
             ));
         };
-        if has_ctrl(s) || (i == 0 && (s.is_empty() || s.chars().any(char::is_whitespace))) {
+        if has_ctrl(s)
+            || (i == 0
+                && (s.is_empty()
+                    || (!Path::new(s).is_absolute() && s.chars().any(char::is_whitespace))))
+        {
             return Err(WorkflowError::new(
                 format!("{field}[{i}] is invalid"),
                 "invalid_field",
@@ -615,8 +619,14 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
         ));
     }
     check_keys(obj, PROVIDER_KEYS, &format!("{f}."))?;
-    let family = obj.get("family").and_then(Value::as_str).unwrap_or("");
-    if !ident_re.is_match(family) {
+    let family = crate::providers::builtin_family(name)
+        .or_else(|| obj.get("family").and_then(Value::as_str))
+        .unwrap_or("");
+    if !ident_re.is_match(family)
+        || obj
+            .get("family")
+            .is_some_and(|declared| !declared.as_str().is_some_and(|s| ident_re.is_match(s)))
+    {
         return Err(WorkflowError::new(
             format!("{f}.family is invalid"),
             "invalid_field",
@@ -735,7 +745,6 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         ("buffer_minutes", 0, 10080),
         ("closed_history_days", 1, 365),
         ("max_open_prs", 1, 500),
-        ("max_batch_size", 1, 50),
     ] {
         if let Some(value) = raw.get(field).filter(|v| !v.is_null()) {
             req_int(Some(value), min, max, field)?;
@@ -840,10 +849,6 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             }
         }
     }
-    let max_triage_per_tick = match raw.get("max_triage_per_tick") {
-        None => 10,
-        Some(v) => req_int(Some(v), 1, 50, "max_triage_per_tick")?,
-    };
     let base = raw.get("base").and_then(Value::as_str).unwrap_or("");
     if !is_valid_branch_ref(base) || base.starts_with("origin/") {
         return Err(WorkflowError::new(
@@ -1280,7 +1285,6 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         require_label,
         exclude_labels,
         max_concurrent: req_int(raw.get("max_concurrent"), 1, 16, "max_concurrent")?,
-        max_triage_per_tick,
         buffer_minutes: raw
             .get("buffer_minutes")
             .and_then(Value::as_i64)
