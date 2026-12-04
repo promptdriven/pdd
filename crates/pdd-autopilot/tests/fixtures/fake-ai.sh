@@ -14,7 +14,7 @@ fi
 
 mode=$(cat "$fixture_dir/mode" 2>/dev/null || true)
 case "$mode" in
-    triage)
+    triage|local-build)
         for argument do
             prompt="$prompt
 $argument"

@@ -17,3 +17,5 @@ Dry runs do not send GitHub writes or run investigation. For local-only triage, 
 ## Real CLI verification
 
 Use installed release packages on the same repositories. Compare the old and candidate preview commands. Exercise the 30/31 boundary, two simultaneous ticks, trusted and untrusted comments, 304 accounting, PR caps, and unchanged GitHub objects during preview.
+
+A non-preview local-only tick passes eligible ready and grouped rows and missing-detail cases to the [investigation and build coordinator](rust-local-build.prompt.md). The coordinator shares the existing triage notice marker with duplicate and missing-detail dispositions. Preview and cluster continue to stop at triage.

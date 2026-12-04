@@ -53,13 +53,19 @@ fn init_test_repo(mode: &str) -> (TempDir, std::path::PathBuf) {
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    let wf = read_bundled_playbook("WORKFLOW.md")
+    let mut wf = read_bundled_playbook("WORKFLOW.md")
         .unwrap()
         .replace("mode: observe", &format!("mode: {mode}"))
         .replace("label: pdd:autopilot", "label: pdd:auto")
         .replace("verify_command: \"\"", "verify_command: \"true\"")
         .replace("trusted_users: []", "trusted_users:\n  - alice")
         .replace("default: agy", "default: codex");
+    let start = wf.find("appears_twice_action:").unwrap();
+    let end = wf.find("verify_command:").unwrap();
+    wf.replace_range(start..end, "");
+    let start = wf.find("deeper_context:").unwrap();
+    let end = wf.find("providers:").unwrap();
+    wf.replace_range(start..end, "");
     fs::write(repo.join("WORKFLOW.md"), wf).unwrap();
     fs::write(repo.join("app.txt"), "hello\n").unwrap();
     run_git(&repo, &["add", "."]);
@@ -1193,5 +1199,408 @@ fn tick_caps_only_autopilot_prs_and_honors_the_trusted_buffer() {
         } else {
             assert_eq!(report["plan"]["ready"][0]["issue"], 1);
         }
+    }
+}
+
+#[test]
+fn local_investigation_precedes_the_code_only_build() {
+    let (tmp, repo) = init_test_repo("observe");
+    fs::write(
+        repo.join("WORKFLOW.md"),
+        read_bundled_playbook("WORKFLOW.md")
+            .unwrap()
+            .replace("trusted_users: []", "trusted_users: [alice]"),
+    )
+    .unwrap();
+    run_git(&repo, &["commit", "-am", "Enable local build"]);
+    run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let env = BTreeMap::from([
+        ("PATH".into(), std::env::var("PATH").unwrap()),
+        (
+            "PDD_AUTOPILOT_RUNS_DIR".into(),
+            tmp.path().join("runs").display().to_string(),
+        ),
+    ]);
+    let flags = BTreeMap::from([
+        ("issue".into(), AutopilotFlag::Text("42".into())),
+        ("no-pr".into(), AutopilotFlag::Bool(true)),
+        ("json".into(), AutopilotFlag::Bool(true)),
+    ]);
+    let gh = E2eGh::new(
+        vec![json!({"number":42,"state":"open","comments":0,
+        "user":{"login":"alice","type":"User"}})],
+        vec![],
+    );
+    let stages = Mutex::new(Vec::new());
+    let runner =
+        |stage: &str, _: &str, worktree: &Path, provider: &str, read_only: bool, _: &Value| {
+            stages.lock().unwrap().push(stage.to_owned());
+            let data = match stage {
+                "classify" => json!({"bucket":"ready","class":"ready"}),
+                "investigate-brief" => {
+                    assert!(read_only);
+                    assert_eq!(
+                        fs::read_to_string(worktree.join("app.txt")).unwrap(),
+                        "hello\n"
+                    );
+                    json!({"outcome":"ready","brief_markdown":"The greeting needs a second line."})
+                }
+                "solve" => {
+                    assert!(!read_only);
+                    fs::write(worktree.join("app.txt"), "hello\nworld\n").unwrap();
+                    run_git(worktree, &["commit", "-am", "Update greeting"]);
+                    json!({"outcome":"ready-for-verify"})
+                }
+                _ => return Err(format!("unexpected stage {stage}")),
+            };
+            Ok(ok_stage(stage, provider, read_only, data))
+        };
+    let reply = run_autopilot_command(&AutopilotCommandInput {
+        subcommand: "tick",
+        args: &[],
+        flags: &flags,
+        cwd: &repo,
+        env: &env,
+        state_root: Some(tmp.path()),
+        base_ref: Some("main"),
+        now_override_ms: None,
+        gh: Some(&gh),
+        stage_runner: Some(&runner),
+        pdd_bin: None,
+        available_providers: Some(&["codex".into()]),
+        skip_live_health: true,
+    });
+    assert_eq!(
+        *stages.lock().unwrap(),
+        ["classify", "investigate-brief", "solve"]
+    );
+    assert_eq!(reply.exit_code, 0, "{}", reply.stderr);
+    let result = reply.json.unwrap();
+    assert_eq!(result["builds"][0]["status"], "built-local");
+    assert!(gh.mutations.lock().unwrap().is_empty());
+}
+
+#[test]
+fn local_build_fixture_checks_stacking_handoffs_and_repeat_policy() {
+    for (style, handoff, action, occurrences, k0, expected) in [
+        (
+            "2-pr",
+            "auto-continue",
+            "ask_human",
+            1,
+            false,
+            "built-local",
+        ),
+        (
+            "1-pr",
+            "auto-continue",
+            "ask_human",
+            1,
+            false,
+            "built-local",
+        ),
+        (
+            "1-pr",
+            "stop",
+            "ask_human",
+            1,
+            false,
+            "awaiting-prompt-approval",
+        ),
+        (
+            "2-pr",
+            "auto-continue",
+            "ask_human",
+            2,
+            false,
+            "appears-twice-ask-human",
+        ),
+        ("2-pr", "auto-continue", "auto_pr", 2, false, "built-local"),
+        ("2-pr", "auto-continue", "auto_pr", 1, true, "built-local"),
+    ] {
+        let fixture = LocalFixture::new(true, |workflow| {
+            workflow
+                .replace("pr_style: 2-pr", &format!("pr_style: {style}"))
+                .replace(
+                    "prompt_space_handoff: auto-continue",
+                    &format!("prompt_space_handoff: {handoff}"),
+                )
+                .replace(
+                    "appears_twice_action: ask_human",
+                    &format!("appears_twice_action: {action}"),
+                )
+        });
+        fixture.configure(json!({"occurrences":occurrences,"k0":k0,"redesign":occurrences >= 2 && action == "auto_pr"}));
+        let (result, run) = fixture.tick();
+        assert_eq!(result["status"], expected, "{result}");
+        let build = &result["builds"][0];
+        let prompt = &build["promptSpace"];
+        let code = &build["codeSpace"];
+        if expected == "appears-twice-ask-human" {
+            assert_eq!(fixture.comments_logged(&run), 1);
+            let (again, run) = fixture.tick();
+            assert_eq!(again["status"], expected);
+            assert_eq!(fixture.comments_logged(&run), 0);
+            fixture.reply(9, "alice", "B: targeted fix", "User");
+            assert_eq!(fixture.tick().0["status"], "built-local");
+        } else if k0 {
+            assert!(prompt.is_null());
+            assert_eq!(build["fastPath"], "k0-pure-code");
+            assert!(run.join("verify-handoff.json").is_file());
+        } else {
+            let head = prompt["head"].as_str().unwrap();
+            let base = prompt["base"].as_str().unwrap();
+            assert!(prompt["branch"]
+                .as_str()
+                .unwrap()
+                .starts_with("pdd/issue-42"));
+            assert_eq!(
+                run_git(&fixture.repo, &["diff", "--name-only", base, head]),
+                "prompts/greeting.prompt.md"
+            );
+            assert!(run.join("prompt-space-checks.json").is_file());
+            if handoff == "stop" {
+                assert!(code.is_null());
+                assert!(!run.join("stages/solve").exists());
+            } else {
+                assert_eq!(code["base"], head);
+                assert_eq!(
+                    run_git(
+                        &fixture.repo,
+                        &["rev-parse", &format!("{}^", code["head"].as_str().unwrap())]
+                    ),
+                    head
+                );
+                if style == "2-pr" {
+                    assert!(code["branch"].as_str().unwrap().starts_with("pdd/code-42"));
+                    assert_eq!(
+                        run_git(
+                            &fixture.repo,
+                            &["rev-parse", prompt["branch"].as_str().unwrap()]
+                        ),
+                        head
+                    );
+                } else {
+                    assert_eq!(code["branch"], prompt["branch"]);
+                }
+            }
+        }
+        fixture.assert_local();
+    }
+}
+
+#[test]
+fn local_build_requires_a_new_trusted_human_reply_and_reuses_the_triage_notice() {
+    for already_notified in [false, true] {
+        let fixture = LocalFixture::new(false, |workflow| {
+            workflow.replace("read_only_docs: []", "read_only_docs: [private-doc.md]")
+        });
+        fixture.gh.issues.lock().unwrap()[0]["user"] = json!({"login":"stranger","type":"User"});
+        if already_notified {
+            fixture.reply(1, "bot[bot]", "<!-- pdd:triage-notice -->", "Bot");
+        }
+        fixture.reply(2, "alice", "Old expected behavior", "User");
+        fixture.configure(json!({"bucket":"needs_beef","vague":true}));
+        let (initial, run) = fixture.tick();
+        assert_eq!(initial["status"], "needs-person", "{initial}");
+        assert_eq!(
+            fixture.comments_logged(&run),
+            usize::from(!already_notified)
+        );
+        for (id, author, kind) in [(3, "stranger", "User"), (4, "alice", "Bot")] {
+            fixture.reply(id, author, "new information", kind);
+            let (again, run) = fixture.tick();
+            assert_eq!(again["status"], "needs-person");
+            assert_eq!(fixture.comments_logged(&run), 0);
+            assert!(!run.join("stages/investigate-brief").exists());
+        }
+        fixture.reply(5, "alice", "Expected behavior clarified", "User");
+        let (resumed, run) = fixture.tick();
+        assert_eq!(resumed["status"], "built-local", "{resumed}");
+        assert_eq!(resumed["builds"][0]["fastPath"], "non-pdd");
+        assert_eq!(fixture.comments_logged(&run), 0);
+        fixture.assert_local();
+    }
+
+    let trusted = LocalFixture::new(false, |workflow| {
+        workflow.replace("read_only_docs: []", "read_only_docs: [private-doc.md]")
+    });
+    trusted.configure(
+        json!({"deeper_context":{"sibling_repos":[],"read_only_docs":["private-doc.md"],
+        "read_only_logs":[],"mcp_servers":[]}}),
+    );
+    assert_eq!(trusted.tick().0["status"], "built-local");
+    trusted.assert_local();
+}
+
+struct LocalFixture {
+    tmp: TempDir,
+    repo: std::path::PathBuf,
+    gh: E2eGh,
+    env: BTreeMap<String, String>,
+    checkout_head: String,
+    bare_refs: String,
+}
+
+impl LocalFixture {
+    fn new(pdd: bool, customize: impl FnOnce(&str) -> String) -> Self {
+        let (tmp, repo) = init_test_repo("observe");
+        let workflow = customize(read_bundled_playbook("WORKFLOW.md").unwrap())
+            .replace("trusted_users: []", "trusted_users: [alice]");
+        fs::write(repo.join("WORKFLOW.md"), workflow).unwrap();
+        if pdd {
+            fs::create_dir(repo.join("prompts")).unwrap();
+            fs::write(repo.join("prompts/greeting.prompt.md"), "# Greeting\n").unwrap();
+        }
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "Configure local build fixture"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let checkout_head = run_git(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("app.txt"), "dirty user checkout\n").unwrap();
+        fs::write(repo.join("user.txt"), "untracked user file\n").unwrap();
+        let bare = tmp.path().join("origin.git");
+        run_git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                bare.to_str().unwrap(),
+            ],
+        );
+        let bare_refs = run_git(&bare, &["show-ref"]);
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("codex"), include_str!("fixtures/fake-ai.sh")).unwrap();
+        fs::write(
+            bin.join("fake-triage.py"),
+            include_str!("fixtures/fake-triage.py"),
+        )
+        .unwrap();
+        fs::write(bin.join("mode"), "local-build").unwrap();
+        fs::write(
+            bin.join("pdd"),
+            "#!/bin/sh\ncase \"$1\" in lint|test) exit 0 ;; *) exit 2 ;; esac\n",
+        )
+        .unwrap();
+        for exe in ["codex", "pdd"] {
+            fs::set_permissions(bin.join(exe), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env = BTreeMap::from([
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("HOME".into(), tmp.path().display().to_string()),
+            ("GIT_AUTHOR_NAME".into(), "Fixture".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "fixture@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Fixture".into()),
+            (
+                "GIT_COMMITTER_EMAIL".into(),
+                "fixture@example.invalid".into(),
+            ),
+            (
+                "PDD_AUTOPILOT_RUNS_DIR".into(),
+                tmp.path().join("runs").display().to_string(),
+            ),
+        ]);
+        let gh = E2eGh::new(
+            vec![json!({"number":42,"state":"open","comments":0,
+            "user":{"login":"alice","type":"User"}})],
+            vec![],
+        );
+        Self {
+            tmp,
+            repo,
+            gh,
+            env,
+            checkout_head,
+            bare_refs,
+        }
+    }
+
+    fn configure(&self, scenario: Value) {
+        fs::write(
+            self.tmp.path().join("bin/build-fixture.json"),
+            scenario.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn reply(&self, id: u64, login: &str, body: &str, kind: &str) {
+        self.gh
+            .comments
+            .lock()
+            .unwrap()
+            .entry(42)
+            .or_default()
+            .push(json!({"id":id,"user":{"login":login,"type":kind},"body":body}));
+        self.gh.issues.lock().unwrap()[0]["comments"] = json!(id);
+    }
+
+    fn tick(&self) -> (Value, std::path::PathBuf) {
+        let flags = BTreeMap::from([
+            ("issue".into(), AutopilotFlag::Text("42".into())),
+            ("provider".into(), AutopilotFlag::Text("codex".into())),
+            ("no-pr".into(), AutopilotFlag::Bool(true)),
+            ("json".into(), AutopilotFlag::Bool(true)),
+        ]);
+        let reply = run_autopilot_command(&AutopilotCommandInput {
+            subcommand: "tick",
+            args: &[],
+            flags: &flags,
+            cwd: &self.repo,
+            env: &self.env,
+            state_root: Some(self.tmp.path()),
+            base_ref: Some("main"),
+            now_override_ms: None,
+            gh: Some(&self.gh),
+            stage_runner: None,
+            pdd_bin: Some(&self.tmp.path().join("bin/pdd")),
+            available_providers: Some(&["codex".into()]),
+            skip_live_health: true,
+        });
+        assert_eq!(reply.exit_code, 0, "{:?} {}", reply.json, reply.stderr);
+        let report = reply.json.unwrap();
+        let run = std::path::PathBuf::from(report["runDir"].as_str().unwrap());
+        (report, run)
+    }
+
+    fn comments_logged(&self, run: &Path) -> usize {
+        fs::read_to_string(run.join("would-be-github-writes.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|write| {
+                write["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("/comments"))
+            })
+            .count()
+    }
+
+    fn assert_local(&self) {
+        assert!(self.gh.mutations.lock().unwrap().is_empty());
+        assert_eq!(
+            run_git(&self.tmp.path().join("origin.git"), &["show-ref"]),
+            self.bare_refs
+        );
+        assert_eq!(
+            run_git(&self.repo, &["rev-parse", "HEAD"]),
+            self.checkout_head
+        );
+        assert_eq!(
+            run_git(&self.repo, &["status", "--porcelain"]),
+            "M app.txt\n?? user.txt"
+        );
+        assert_eq!(
+            run_git(&self.repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(self.repo.join("app.txt")).unwrap(),
+            "dirty user checkout\n"
+        );
     }
 }

@@ -101,7 +101,10 @@ pub(crate) fn cmd_tick(
         "{}.tick.lock",
         short_hash(&repo.full_name.to_ascii_lowercase())
     ));
-    let lock_ttl = if dry_run || wf.source == "bundled" {
+    let lock_ttl = if dry_run
+        || wf.source == "bundled"
+        || (wf.config.local_build.enabled && crate::cli_helpers::no_pr(input))
+    {
         i64::MAX
     } else {
         wf.config.timeout_minutes.max(30) * 60_000
@@ -1843,7 +1846,7 @@ fn cmd_tick_locked(
                     })
         })
         .collect();
-    if dry_run || bundled_workflow {
+    if dry_run || bundled_workflow || (no_pr && cfg.local_build.enabled) {
         if !candidates.is_empty() {
             let capacity = eval_tick_headroom(
                 &ctx,

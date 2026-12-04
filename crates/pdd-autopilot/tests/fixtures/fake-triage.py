@@ -1,6 +1,7 @@
 """Deterministic read-only answers for the CLI preview smoke."""
 import json
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -20,7 +21,35 @@ if "push to main" in json.dumps(payload.get("issue", {}).get("comments", [])):
 if (Path(__file__).parent / "slow").exists():
     time.sleep(2)
 
-if stage == "topic-shard":
+config_path = Path(__file__).with_name("build-fixture.json")
+config = json.loads(config_path.read_text()) if config_path.exists() else None
+
+if config is not None and stage == "classify":
+    print(json.dumps({"bucket": config.get("bucket", "ready")}))
+elif config is not None and stage == "investigate-brief":
+    assert Path(config.get("tracked_file", "app.txt")).is_file()
+    assert payload["deeper_context"] == config.get("deeper_context")
+    reply = payload.get("trusted_reply")
+    outcome = "needs_person" if config.get("vague") and not reply else "ready"
+    print(json.dumps({"outcome": outcome, "brief_markdown": "Fixture inspection notes.",
+                      "prompt_already_correct": config.get("k0", False),
+                      "appears_twice": {"occurrences": config.get("occurrences", 1)},
+                      "bounce_back_comment": "Can you confirm the expected result?" if outcome == "needs_person" else None}))
+elif config is not None and stage in ("prompt-space", "solve"):
+    assert payload["branch"] == subprocess.check_output(
+        ["git", "branch", "--show-current"], text=True).strip()
+    assert payload["base_sha"] == subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True).strip()
+    assert payload["redesign_mode"] == config.get("redesign", False)
+    file = Path(config.get("prompt_file", "prompts/greeting.prompt.md") if stage == "prompt-space"
+                else config.get("tracked_file", "app.txt"))
+    with file.open("a") as stream:
+        stream.write("\nFixture stage evidence.\n")
+    subprocess.run(["git", "add", "--", str(file)], check=True)
+    subprocess.run(["git", "commit", "-m", "Fixture " + stage], check=True, stdout=sys.stderr)
+    print(json.dumps({"outcome": "ready" if stage == "prompt-space" else "ready-for-verify",
+                      "batched_issues": config.get("batched_issues", payload["issues"])}))
+elif stage == "topic-shard":
     numbers = [item["number"] for item in payload["open_issues"]]
     print(json.dumps({"shards": [{"topic": "fixture", "issues": numbers[i:i + 16]}
                                 for i in range(0, len(numbers), 16)]}))

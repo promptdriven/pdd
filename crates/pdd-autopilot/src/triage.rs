@@ -32,6 +32,8 @@ const BUCKETS: [&str; 6] = [
     "out_of_scope",
 ];
 
+pub(crate) const NOTICE_MARKER: &str = "<!-- pdd:triage-notice -->";
+
 pub(crate) fn list_pages(
     gh: &dyn GhClient,
     state: &Path,
@@ -39,6 +41,18 @@ pub(crate) fn list_pages(
     resource: &str,
     suffix: &str,
     limit: usize,
+) -> Result<Vec<Value>, String> {
+    list_pages_until(gh, state, repo, resource, suffix, limit, None)
+}
+
+pub(crate) fn list_pages_until(
+    gh: &dyn GhClient,
+    state: &Path,
+    repo: &PinnedRepo,
+    resource: &str,
+    suffix: &str,
+    limit: usize,
+    oldest_update: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<Value>, String> {
     let now = now_ms();
     let ledger = GithubLedger::new(state, &repo.full_name);
@@ -80,8 +94,14 @@ pub(crate) fn list_pages(
         };
         let rows: Vec<Value> = serde_json::from_str(&body)
             .map_err(|err| format!("Invalid cached GitHub {resource} page: {err}"))?;
+        let reached_cutoff = oldest_update.is_some_and(|cutoff| {
+            rows.last()
+                .and_then(|row| row["updated_at"].as_str())
+                .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                .is_some_and(|date| date < cutoff)
+        });
         items.extend(rows);
-        if items.len() >= limit || !links.contains("rel=\"next\"") {
+        if reached_cutoff || items.len() >= limit || !links.contains("rel=\"next\"") {
             break;
         }
     }
@@ -251,7 +271,7 @@ impl<'a> Preview<'a> {
         })
     }
 
-    fn stage(
+    pub(crate) fn stage(
         &self,
         bundle: &RunBundle,
         worktree: &Path,
@@ -266,7 +286,7 @@ impl<'a> Preview<'a> {
             worktree,
             self.cfg,
             self.provider,
-            true,
+            !matches!(playbook, "PROMPT-SPACE.md" | "CODE-SPACE.md"),
             input,
             self.state,
             Some(bundle),
@@ -333,6 +353,7 @@ impl<'a> Preview<'a> {
         let is_tick = self.input.subcommand != "cluster";
         let dry_run = crate::cli_helpers::flag_bool(self.input.flags, &["dry-run", "dryRun"]);
         let command = if is_tick { "tick" } else { "cluster" };
+        let build = is_tick && no_pr && !dry_run && self.cfg.local_build.enabled;
         let deadline = read_safe_utf8(
             &self.state.join("triage-backoff"),
             &queue_path(self.repo),
@@ -351,6 +372,7 @@ impl<'a> Preview<'a> {
         let bundle = RunBundle::create(self.input.env, &self.repo.full_name, no_pr)?;
         let mut quarantined = Vec::with_capacity(issues.len());
         let mut stripped = 0;
+        let mut candidate_comments = BTreeMap::new();
         let mut previously_notified = BTreeSet::new();
         for issue in issues {
             let number = issue["number"].as_u64().ok_or("Issue lacks a number")?;
@@ -376,7 +398,7 @@ impl<'a> Preview<'a> {
             if trusted.trusted_comments.iter().any(|comment| {
                 comment["body"]
                     .as_str()
-                    .is_some_and(|body| body.contains("<!-- pdd:triage-notice -->"))
+                    .is_some_and(|body| body.contains(NOTICE_MARKER))
             }) {
                 previously_notified.insert(number);
             }
@@ -391,6 +413,9 @@ impl<'a> Preview<'a> {
                 .chars()
                 .take(4000)
                 .collect();
+            if build {
+                candidate_comments.insert(number, trusted.trusted_comments.clone());
+            }
             quarantined.push(json!({
                 "number": number, "title":issue["title"].as_str().unwrap_or(""),
                 "body":body, "labels":labels, "comments":fmt_comments(&trusted.trusted_comments),
@@ -402,7 +427,10 @@ impl<'a> Preview<'a> {
             json!(quarantined)
         };
         bundle.write_json("issue.json", &issue_data)?;
-        let worker_capacity = if issues.is_empty() || self.input.stage_runner.is_some() {
+        let worker_capacity = if issues.is_empty()
+            || self.input.stage_runner.is_some()
+            || self.input.gh.is_some()
+        {
             self.limits.max_parallel as usize
         } else {
             let active = read_active_workers(self.state, &self.repo.full_name).len();
@@ -484,7 +512,7 @@ impl<'a> Preview<'a> {
                     )?;
                     partition(&quarantined, &output)
                 } else {
-                    vec![quarantined]
+                    vec![quarantined.clone()]
                 };
                 shards = groups.len();
                 let mut first = 0;
@@ -542,15 +570,39 @@ impl<'a> Preview<'a> {
             );
         }
         if is_tick && (!dry_run || no_pr) {
-            self.record_dispositions(&bundle, &plan, issues, &previously_notified, dry_run)?;
+            self.record_dispositions(&bundle, &plan, issues, &previously_notified, dry_run, build)?;
         }
-        bundle.write_json("summary.json", &plan)?;
+        let builds = if build {
+            crate::local_build::run(
+                self,
+                &plan,
+                issues,
+                &quarantined,
+                &candidate_comments,
+                &previously_notified,
+                &bundle,
+                worker_capacity,
+            )?
+        } else {
+            Vec::new()
+        };
         let mut report = json!({"ok":true,"subcommand":command,"status":if issues.is_empty() {"idle"} else {"triaged"},
             "repo":self.repo.full_name,"dryRun":dry_run,"noPr":no_pr,"runDir":bundle.dir(),"shards":shards,
             "plan":plan,"queue":queue,"strippedUntrustedComments":stripped,"linked":[]});
         if explicit && !issues.is_empty() {
             report["classification"] = classification;
             report["issue"] = issues[0]["number"].clone();
+        }
+        if build {
+            report["builds"] = json!(builds);
+            if explicit {
+                if let Some(status) = builds.first().and_then(|result| result.get("status")) {
+                    report["status"] = status.clone();
+                }
+            }
+            bundle.write_json("summary.json", &report)?;
+        } else {
+            bundle.write_json("summary.json", &plan)?;
         }
         let counts = BUCKETS
             .iter()
@@ -576,8 +628,12 @@ impl<'a> Preview<'a> {
         issues: &[Value],
         previously_notified: &BTreeSet<u64>,
         dry_run: bool,
+        build: bool,
     ) -> Result<(), String> {
         for bucket in ["duplicate", "needs_beef", "out_of_scope"] {
+            if build && bucket == "needs_beef" {
+                continue;
+            }
             for row in plan[bucket].as_array().into_iter().flatten() {
                 let Some(number) = row["issue"].as_u64() else {
                     continue;
@@ -616,7 +672,7 @@ impl<'a> Preview<'a> {
                         .to_owned()
                 };
                 let path = format!("repos/{}/issues/{number}/comments", self.repo.full_name);
-                let body = format!("{body}\n\n<!-- pdd:triage-notice -->");
+                let body = format!("{body}\n\n{NOTICE_MARKER}");
                 if bundle.no_pr() {
                     let action = json!({"method":"POST","path":path,"issue":number,"bucket":bucket,"body":body});
                     bundle.record_would_be_write(action.as_object().unwrap().clone())?;

@@ -232,6 +232,50 @@ pub fn create_issue_worktree(
     prior_pr_closed_or_merged: bool,
     env: &BTreeMap<String, String>,
 ) -> Result<CreatedWorktree, String> {
+    create_worktree(
+        repo_root,
+        issue_number,
+        base_ref,
+        worktree_root,
+        hooks,
+        prior_pr_closed_or_merged,
+        None,
+        env,
+    )
+}
+
+pub(crate) fn create_code_worktree(
+    repo_root: &Path,
+    issue_number: u64,
+    base_ref: &str,
+    worktree_root: &Path,
+    hooks: &WorkflowHooks,
+    prompt_head: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<CreatedWorktree, String> {
+    create_worktree(
+        repo_root,
+        issue_number,
+        base_ref,
+        Some(worktree_root),
+        Some(hooks),
+        false,
+        Some(prompt_head),
+        env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_worktree(
+    repo_root: &Path,
+    issue_number: u64,
+    base_ref: &str,
+    worktree_root: Option<&Path>,
+    hooks: Option<&WorkflowHooks>,
+    prior_pr_closed_or_merged: bool,
+    prompt_head: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Result<CreatedWorktree, String> {
     if issue_number == 0 {
         return Err("issueNumber must be a positive integer".to_string());
     }
@@ -251,13 +295,11 @@ pub fn create_issue_worktree(
     if after_create.contains('\0') {
         return Err("hooks.after_create must not contain NUL bytes".to_string());
     }
+    let trusted_ref = format!("refs/remotes/origin/{branch}");
+    let base = prompt_head.unwrap_or(&trusted_ref);
     let base_sha = run_git_env(
         &real_repo,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/remotes/origin/{branch}^{{commit}}"),
-        ],
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
         env,
     )?
     .trim()
@@ -306,8 +348,13 @@ pub fn create_issue_worktree(
         false
     };
 
-    let mut branch_name = format!("pdd/issue-{issue_number}");
-    let mut wt_path = real_root.join(format!("issue-{issue_number}"));
+    let (branch_kind, dir_kind) = if prompt_head.is_some() {
+        ("code", "issue-code")
+    } else {
+        ("issue", "issue")
+    };
+    let mut branch_name = format!("pdd/{branch_kind}-{issue_number}");
+    let mut wt_path = real_root.join(format!("{dir_kind}-{issue_number}"));
     if prior_pr_closed_or_merged
         || ref_exists(&branch_name)
         || fs::symlink_metadata(&wt_path).is_ok()
@@ -315,8 +362,8 @@ pub fn create_issue_worktree(
         let mut picked = false;
         for _ in 0..5 {
             let nonce = &Uuid::new_v4().simple().to_string()[..8];
-            let cand_b = format!("pdd/issue-{issue_number}-{nonce}");
-            let cand_p = real_root.join(format!("issue-{issue_number}-{nonce}"));
+            let cand_b = format!("pdd/{branch_kind}-{issue_number}-{nonce}");
+            let cand_p = real_root.join(format!("{dir_kind}-{issue_number}-{nonce}"));
             if !ref_exists(&cand_b) && fs::symlink_metadata(&cand_p).is_err() {
                 branch_name = cand_b;
                 wt_path = cand_p;
