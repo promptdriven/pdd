@@ -6,6 +6,7 @@ pub mod clauses;
 pub mod contract_refs;
 pub mod js_json;
 pub mod maintenance;
+mod recovery;
 pub mod refusal;
 pub mod saved_evidence;
 pub mod state;
@@ -14,6 +15,9 @@ pub use maintenance::{
     extract_post_maintenance, is_future_iso_timestamp, parse_capacity_reply,
     parse_iso_timestamp_utc, MaintenanceDetails,
 };
+
+pub(crate) use recovery::add_missing_dependencies;
+pub use recovery::ScopedJobReply;
 
 pub use refusal::{
     extract_validation_field_summary, is_terminal_job_state, parse_sse_stream,
