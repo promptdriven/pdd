@@ -20,10 +20,21 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const globalPkg = join(prefix, 'lib/node_modules/@promptdriven/pdd');
   const home = join(sandbox, 'home');
   const repoDir = join(sandbox, 'repo');
+  const binDir = join(prefix, 'bin');
+  const competingPrefix = join(sandbox, 'competing');
+  const competingBin = join(competingPrefix, 'bin/pdd');
+  const env = { HOME: home, PATH: binDir };
+  const updatePorts = {
+    uid: process.getuid(),
+    // Install discovery also checks system directories and login shells outside PATH.
+    hostInstallPorts: { systemRoots: [competingBin], checkLoginShells: false },
+  };
   mkdirSync(globalPkg, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
   mkdirSync(home, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   for (const part of ['bin', 'src', 'skills']) cpSync(join(packageRoot, part), join(globalPkg, part), { recursive: true });
+  symlinkSync(join(globalPkg, 'bin/pdd.mjs'), join(binDir, 'pdd'));
   symlinkSync(join(packageRoot, 'node_modules'), join(globalPkg, 'node_modules'), 'dir');
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
 
@@ -74,10 +85,10 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const code1 = await runPdd(['update'], {
     cwd: repoDir,
     packageRoot: globalPkg,
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: out1,
     stderr: err1,
-    cliUpdatePorts: { uid: process.getuid() },
+    cliUpdatePorts: updatePorts,
     cliUpdate: {
       runCliUpdate: (opts, ports) => runCliUpdate({ ...opts, spawnSyncImpl, fetchImpl }, ports),
     },
@@ -105,7 +116,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   spawned.length = 0;
   const out2 = captureStream(), err2 = captureStream();
   const res2 = await runCliUpdate({
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: out2,
     stderr: err2,
     spawnSyncImpl,
@@ -113,8 +124,9 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(res2.exitCode, 0, err2.text);
+  assert.equal(err2.text, '');
   assert.equal(res2.cliUpdated, false);
   assert.deepEqual(res2.updatedSkills, []);
   assert.equal(spawned.some(cmd => cmd[0] === 'npm'), false, 'must not spawn npm when already up to date');
@@ -125,7 +137,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   writeFileSync(join(repoDir, '.agents/skills/pdd-bug/SKILL.md'), '---\nname: pdd-bug\nmetadata:\n  pdd-skills: 0.1.39\n---\n');
   const outProj = captureStream(), errProj = captureStream();
   const resProj = await runCliUpdate({
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: outProj,
     stderr: errProj,
     spawnSyncImpl,
@@ -133,7 +145,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resProj.exitCode, 0, errProj.text);
   assert.equal(outProj.text.includes('PDD skills are current.'), false, outProj.text);
   assert.match(outProj.text, /Retired PDD skills remain in .*repo\/\.agents\/skills/);
@@ -142,7 +154,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   // 3. `pdd update --main` pins exact 40-char commit SHA with --ignore-scripts (never mutable #main).
   const outMain = captureStream(), errMain = captureStream();
   const resMain = await runCliUpdate({
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: outMain,
     stderr: errMain,
     main: true,
@@ -151,17 +163,23 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resMain.exitCode, 0, errMain.text);
   assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('--allow-git=root') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
   assert.ok(!spawned.some(cmd => cmd.includes('github:promptdriven/pdd#main')));
+
+  // A distinct executable in the fixture's system bin still triggers a warning.
+  const competingPkg = join(competingPrefix, 'lib/node_modules/@promptdriven/pdd');
+  cpSync(globalPkg, competingPkg, { recursive: true });
+  mkdirSync(dirname(competingBin), { recursive: true });
+  symlinkSync(join(competingPkg, 'bin/pdd.mjs'), competingBin);
 
   // 4. Release channel registry failure falls back to github: tag WITH --allow-git=root (primary registry attempt has NO --allow-git).
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
   const fallbackNpmCalls = [];
   const outFb = captureStream(), errFb = captureStream();
   const resFb = await runCliUpdate({
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: outFb,
     stderr: errFb,
     fetchImpl,
@@ -183,13 +201,14 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resFb.exitCode, 0, errFb.text);
   assert.equal(fallbackNpmCalls.length, 2);
   assert.equal(fallbackNpmCalls[0].at(-1), `@promptdriven/pdd@${targetVersion}`);
   assert.equal(fallbackNpmCalls[0].some(a => a.startsWith('--allow-git')), false);
   assert.equal(fallbackNpmCalls[1].at(-1), `github:promptdriven/pdd#alpha-v${targetVersion}`);
   assert.ok(fallbackNpmCalls[1].includes('--allow-git=root'));
+  assert.ok(errFb.text.includes(competingBin), errFb.text);
 });
 
 test('#3424/#3645 pdd update passes env to skillsInstall port, handles exit-2 older binary fallback, reports failures, and refuses git checkout', async t => {
