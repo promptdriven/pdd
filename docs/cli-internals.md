@@ -533,7 +533,7 @@ For HTTP, declare the route in the prompt (for example `HTTP GET /api/books`), t
 `pdd <story> --serve 8080`. Call `curl 'http://127.0.0.1:8080/api/books?read=false'`. The prompt returns the
 HTTP status, headers and body. Unknown routes return 404. The listener stays on loopback; Ctrl-C closes it.
 When the Story has an app map, open `http://127.0.0.1:8080/` to use its real Screen. Click **Open the app**
-if needed; opening and taps use the same session budget and saved data. See [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md) for details.
+if needed; opening and taps use the same session budget and saved data.
 
 ## Ask your agent in the Prompt Interpreter
 
