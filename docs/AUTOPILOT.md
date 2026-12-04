@@ -12,7 +12,7 @@ Autopilot works on your GitHub issues without a chat. For each issue, it builds 
 - `pdd` is installed and set up ([Install](USAGE.md#1-install)). Autopilot requires **Node.js 22.20** or newer.
 - You are inside a Git clone of a GitHub repository where you have write access.
 - `gh auth login` is done.
-- One coding agent is installed and signed in: Antigravity (`agy`), Claude Code (`claude`), or Codex (`codex`).
+- Sign in to Antigravity (`agy`), Claude Code (`claude`), Codex (`codex login`), or Gemini (`gemini`). Run `pdd autopilot setup` on the native CLI and choose Personal computer or Dedicated server. Setup shows the available plain commands and PDD account-pool wrappers grouped by AI kind. Run `pdd autopilot doctor` to check readiness.
 
 ## Start in four steps
 

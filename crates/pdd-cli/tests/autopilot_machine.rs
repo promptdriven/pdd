@@ -62,17 +62,18 @@ fn setup_switches_profiles_and_keeps_workstation_config_private() {
     fake_cli(home, "codex", true);
     let xdg = home.join("xdg");
     let env = [("XDG_CONFIG_HOME", xdg.as_path())];
-    let laptop = cli(home, &env, &["autopilot", "setup", "--yes", "--json"]);
-    assert!(laptop.status.success());
-    let laptop = output_json(&laptop);
-    let config = &laptop["config"];
-    assert_eq!(config["profile"], "laptop");
+    let personal = cli(home, &env, &["autopilot", "setup", "--yes", "--json"]);
+    assert!(personal.status.success());
+    let personal = output_json(&personal);
+    let config = &personal["config"];
+    assert_eq!(config["profile"], "personal");
     assert_eq!(config["test_mode"], "fast_local");
     assert_eq!(config["max_parallel_workers"], 2);
     assert_eq!(config["check_interval_minutes"], 15);
     assert_eq!(config["os_low_priority"], true);
     for role in ["intake", "builder", "reviewer", "fast"] {
         assert_eq!(config["roles"][role]["cli"], "codex");
+        assert_eq!(config["roles"][role]["command"], "codex");
     }
     let default_file = xdg.join("pdd/machine.json");
     assert_eq!(
@@ -157,10 +158,8 @@ fn setup_detects_cli_counts_and_prefers_signed_in_families() {
     let home = home.path();
     let path = home.join("machine.json");
     let env = [("PDD_MACHINE_CONFIG", path.as_path())];
-    for count in [0, 1, 2, 4] {
-        if count >= 1 {
-            fake_cli(home, "codex", true);
-        }
+    for count in [1, 2, 4] {
+        fake_cli(home, "codex", true);
         if count >= 2 {
             fake_cli(home, "claude", false);
             fs::write(home.join(".claude.json"), r#"{"onboardingComplete":true}"#).unwrap();
@@ -173,27 +172,53 @@ fn setup_detects_cli_counts_and_prefers_signed_in_families() {
             fs::write(creds.join("oauth_creds.json"), "{}").unwrap();
         }
         let result = cli(home, &env, &["autopilot", "setup", "--json"]);
+        assert!(result.status.success());
         let result = output_json(&result);
         assert_eq!(result["detectedClis"].as_array().unwrap().len(), count);
-        assert_eq!(
-            result["config"]["roles"]["builder"]["cli"],
-            if count == 0 { "" } else { "codex" }
-        );
+        assert_eq!(result["config"]["roles"]["builder"]["cli"], "codex");
         assert_eq!(
             result["config"]["roles"]["reviewer"]["cli"],
-            match count {
-                0 => "",
-                4 => "gemini",
-                _ => "codex",
-            }
+            if count == 4 { "gemini" } else { "codex" }
         );
     }
+}
+
+#[test]
+fn no_usable_ai_refuses_to_create_or_overwrite_config() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    let path = home.join(".config/pdd/machine.json");
+    let args = ["autopilot", "setup", "--yes", "--json"];
+    assert!(!cli(home, &[], &args).status.success());
+    assert!(!path.exists());
+
+    fake_cli(home, "codex", false);
+    fake_cli(home, "claude", true);
+    // Claude can return a structured signed-out result with a zero exit.
+    fs::write(
+        home.join("bin/claude"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"loggedIn\":false}'\n",
+    )
+    .unwrap();
+    let auth = home.join(".codex");
+    fs::create_dir_all(&auth).unwrap();
+    fs::write(auth.join("auth.json"), "{}").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let saved = r#"{"profile":"laptop","roles":{"builder":{"cli":"codex"}}}"#;
+    fs::write(&path, saved).unwrap();
+    let out = cli(home, &[], &args);
+    assert!(!out.status.success());
+    let reply = output_json(&out);
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("codex login") && message.contains("claude"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
 }
 
 #[test]
 fn machine_paths_are_stable_across_repositories() {
     let home = TempDir::new().unwrap();
     let home = home.path();
+    fake_cli(home, "codex", true);
     let first = home.join("first");
     let second = home.join("second");
     fs::create_dir(&first).unwrap();
@@ -265,6 +290,7 @@ fn start_no_pr_requires_an_immediate_tick() {
 fn setup_refuses_symlinked_machine_config_parent() {
     let home = TempDir::new().unwrap();
     let home = home.path();
+    fake_cli(home, "codex", true);
     let destination = home.join("destination");
     fs::create_dir(&destination).unwrap();
     let shortcut = home.join("shortcut");
@@ -277,4 +303,92 @@ fn setup_refuses_symlinked_machine_config_parent() {
     );
     assert_eq!(out.status.code(), Some(2));
     assert!(!destination.join("machine.json").exists());
+}
+
+#[test]
+fn old_personal_profile_and_saved_signed_in_builder_remain_valid() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    fake_cli(home, "codex", true);
+    fake_cli(home, "claude", true);
+    let path = home.join("machine.json");
+    let env = [("PDD_MACHINE_CONFIG", path.as_path())];
+    fs::write(
+        &path,
+        r#"{"profile":"laptop","roles":{"builder":{"cli":"codex"}}}"#,
+    )
+    .unwrap();
+    let doctor = cli(home, &env, &["autopilot", "doctor", "--json"]);
+    assert_eq!(output_json(&doctor)["profile"], "personal");
+    let setup = cli(
+        home,
+        &env,
+        &["autopilot", "setup", "--profile", "laptop", "--json"],
+    );
+    assert!(setup.status.success());
+    let config = output_json(&setup)["config"].clone();
+    assert_eq!(config["profile"], "personal");
+    assert_eq!(config["roles"]["builder"]["command"], "codex");
+    assert_eq!(config["roles"]["reviewer"]["command"], "claude");
+}
+
+#[test]
+fn wrapper_probes_keep_the_command_separate_from_the_kind() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    fake_cli(home, "codex", true);
+    fake_cli(home, "pdd-codex", true);
+    fake_cli(home, "pdd-claude", false);
+    fs::write(
+        home.join("bin/pdd-codex"),
+        "#!/bin/sh\ntest \"$#\" = 1 && test \"$1\" = --pdd-status\n",
+    )
+    .unwrap();
+    let setup = || cli(home, &[], &["autopilot", "setup", "--yes", "--json"]);
+    let first = output_json(&setup());
+    assert_eq!(first["config"]["roles"]["builder"]["command"], "codex");
+    let commands = first["detectedClis"].as_array().unwrap();
+    assert!(commands
+        .iter()
+        .any(|c| c["name"] == "pdd-codex" && c["kind"] == "codex" && c["loggedInHint"] == true));
+    assert!(commands
+        .iter()
+        .any(|c| c["name"] == "pdd-claude" && c["loggedInHint"] == false));
+
+    fake_cli(home, "codex", false);
+    let only_wrapper = output_json(&setup());
+    assert_eq!(only_wrapper["config"]["roles"]["builder"]["cli"], "codex");
+    assert_eq!(
+        only_wrapper["config"]["roles"]["builder"]["command"],
+        "pdd-codex"
+    );
+    fake_cli(home, "codex", true);
+    fake_cli(home, "pdd-claude", true);
+    let preferred_plain = output_json(&setup());
+    for role in ["intake", "builder", "reviewer", "fast"] {
+        assert_eq!(preferred_plain["config"]["roles"][role]["command"], "codex");
+    }
+
+    let path = home.join("my custom wrapper");
+    let role = format!("codex@{}:model-x:high", path.display());
+    let configured = cli(
+        home,
+        &[],
+        &[
+            "autopilot",
+            "setup",
+            "--builder",
+            &role,
+            "--reviewer",
+            "codex@pdd-codex",
+            "--json",
+        ],
+    );
+    assert!(configured.status.success());
+    let roles = output_json(&configured)["config"]["roles"].clone();
+    assert_eq!(
+        roles["builder"],
+        json!({"cli": "codex", "command": path, "model": "model-x", "effort": "high"})
+    );
+    assert_eq!(roles["reviewer"]["command"], "pdd-codex");
 }

@@ -34,3 +34,5 @@ Own `bin/pdd-claude.mjs` and `src/pdd-claude.mjs`. Provide a dedicated `pdd-clau
 
 - [Cloud accounts and login pool](login-pool.prompt.md) supplies Cloud Accounts transport, Claude settings overlay, and gateway cleanup helpers.
 - [Secret redaction](secret-redaction.prompt.md) supplies secret registration and redaction.
+
+The isolated native wrapper accepts `--pdd-status` as its only argument. Use the read-only Cloud account roster for its provider with a short timeout and no retries. Exit zero if it reports a usable account without reset credits, otherwise exit nonzero. Emit no credential or account details, launch no model, and acquire no lease.

@@ -147,11 +147,11 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 
 The native CLI also provides these forms.
 
-- `pdd autopilot setup [--yes] [--profile laptop|server|custom] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]` Configure this machine. Use CLI[:MODEL[:EFFORT]] for each role.
-- `pdd autopilot doctor [--json]` Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock.
+- `pdd autopilot setup [--yes] [--profile personal|server|custom] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]` Configure a Personal computer or Dedicated server. Choose a signed-in AI or a usable pool wrapper. Use `KIND[@COMMAND][:MODEL[:EFFORT]]` for roles, for example `--builder codex@pdd-codex` or `--builder codex@/path/to/wrapper`. The `laptop` alias still works.
+- `pdd autopilot doctor [--json]` Check machine configuration, AI commands and logins, GitHub authentication, headroom and the reset-credit lock.
 
-- `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.
-- `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]` With `--no-pr`, Autopilot can build and verify without pushing a branch or writing to GitHub.
+- `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.
+- `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]` With `--no-pr`, Autopilot can build and verify without pushing a branch or writing to GitHub.
 
 Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
 

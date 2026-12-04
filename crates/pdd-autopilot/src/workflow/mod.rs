@@ -88,7 +88,7 @@ const RESOURCES_KEYS: &[&str] = &[
     "max_cpu_load",
     "quota_backoff_ms",
 ];
-const RESOURCE_PROFILES: &[&str] = &["laptop", "server", "vm", "custom"];
+const RESOURCE_PROFILES: &[&str] = &["personal", "laptop", "server", "vm", "custom"];
 const HOOK_KEYS: &[&str] = &["after_create", "before_remove"];
 const METRICS_KEYS: &[&str] = &[
     "timezone",
@@ -1147,7 +1147,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                     .unwrap_or_default();
                 if !RESOURCE_PROFILES.contains(&ps.as_str()) {
                     return Err(WorkflowError::new(
-                        "resources.profile must be laptop, server, vm, or custom",
+                        "resources.profile must be personal, server, or custom (laptop and vm are aliases)",
                         "invalid_field",
                         Some("resources.profile"),
                     ));

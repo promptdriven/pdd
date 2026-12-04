@@ -19,7 +19,7 @@ const CHOICES_7: &[&str] = &["prompt-pr", "code"];
 const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
 const CHOICES_9: &[&str] = &["observe", "auto"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
-const CHOICES_11: &[&str] = &["laptop", "vm", "custom"];
+const CHOICES_11: &[&str] = &["personal", "server", "laptop", "vm", "custom"];
 const CHOICES_12: &[&str] = &["day", "week"];
 const CHOICES_13: &[&str] = &["autopilot", "all"];
 
@@ -525,7 +525,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--yes"), OptionSpec::text("--profile"), OptionSpec::text("--intake"), OptionSpec::text("--builder"), OptionSpec::text("--reviewer"), OptionSpec::text("--fast"), OptionSpec::text("--budget-mode"), OptionSpec::text("--daily-usd"), OptionSpec::integer("--workers", 1, 16), OptionSpec::integer("--interval", 1, 1440), OptionSpec::text("--worktree-root"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot setup [--yes] [--profile laptop|server|custom] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]", description: "Configure this machine. Use CLI[:MODEL[:EFFORT]] for each role." }],
+        forms: &[HelpForm { form: "pdd autopilot setup [--yes] [--profile personal|server|custom] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]", description: "Configure a Personal computer or Dedicated server. Use KIND[@COMMAND][:MODEL[:EFFORT]] for roles. The laptop alias still works." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -565,7 +565,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
             OptionSpec::flag("--json"),
         ],
         forms: &[HelpForm {
-            form: "pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]",
+            form: "pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]",
             description: "Start Autopilot for this repository using trusted WORKFLOW.md configuration and optional machine resource limits; pass --once to run a single tick immediately.",
         }],
         hidden_forms: &[],
@@ -622,7 +622,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
             OptionSpec::flag("--json"),
         ],
         forms: &[HelpForm {
-            form: "pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile laptop|vm|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]",
+            form: "pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]",
             description: "Run one bounded Autopilot tick using trusted base playbooks, WORKFLOW.md, and live machine resource guards; defaults to observe mode without merging.",
         }],
         hidden_forms: &[],

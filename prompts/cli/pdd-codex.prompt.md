@@ -35,3 +35,5 @@ Own `bin/pdd-codex.mjs`, `src/pdd-codex.mjs`, and `src/accounts/runtime-session.
 - [Codex active seat visibility](codex-seat-visibility.prompt.md) supplies interactive startup notice classification and single-line seat notice formatting.
 - [Cloud accounts and login pool](login-pool.prompt.md) supplies Cloud Accounts transport, gateway CLI arguments, and Codex home symlink helpers.
 - [Secret redaction](secret-redaction.prompt.md) supplies secret registration and redaction.
+
+The isolated native wrapper accepts `--pdd-status` as its only argument. Use the read-only Cloud account roster for its provider with a short timeout and no retries. Exit zero if it reports a usable account without reset credits, otherwise exit nonzero. Emit no credential or account details, launch no model, and acquire no lease.
