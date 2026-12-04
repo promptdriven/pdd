@@ -206,14 +206,14 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts auto on\|off\|status` | Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default). |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
-| `pdd accounts share LABEL [--provider codex\|claude] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
-| `pdd accounts share --all [--provider codex\|claude] --with USER\|ORG/TEAM[,...]` | Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets. |
+| `pdd accounts share LABEL [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
+| `pdd accounts share --all [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets. |
 | `pdd accounts accept INVITE` | Accept a pending Cloud account share invite. |
-| `pdd accounts unshare LABEL [--provider codex\|claude] --user USER` | Revoke shared access to LABEL for USER. |
-| `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
-| `pdd accounts leave LABEL [--provider codex\|claude]` | Leave a shared Cloud account. |
-| `pdd accounts remove LABEL [--provider codex\|claude]` | Delete LABEL from PDD Cloud and revoke active leases. |
-| `pdd accounts log LABEL [--provider codex\|claude] [--json]` | Show the lease and sharing audit log for LABEL. |
+| `pdd accounts unshare LABEL [--provider codex\|claude\|agy] --user USER` | Revoke shared access to LABEL for USER. |
+| `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude\|agy] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
+| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account. |
+| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete LABEL from PDD Cloud and revoke active leases. |
+| `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 
 Two launchers start your installed agent through a PDD Cloud account:

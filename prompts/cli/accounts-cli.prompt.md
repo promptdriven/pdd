@@ -110,10 +110,10 @@ reset credits cleanly).
   `${XDG_CONFIG_HOME || ~/.config}/fish/config.fish` (creating `~/.config/fish` when needed).
   `off` removes the marked block cleanly. `status` reports `on` or `off`.
 - `pdd accounts pause LABEL [--provider codex|claude]`, `unpause LABEL [--provider codex|claude]`,
-  `share [LABEL] [--all] [--provider codex|claude] --with USER|ORG/TEAM[,...]`,
+  `share [LABEL] [--all] [--provider codex|claude|agy] --with USER|ORG/TEAM[,...]`,
   `accept INVITE`,
-  `unshare [LABEL] [--all] [--provider codex|claude] [--user USER] [--with USER|ORG/TEAM[,...]]`,
-  `leave LABEL [--provider codex|claude]`, `remove LABEL [--provider codex|claude]`, `log LABEL [--provider codex|claude] [--json]`:
+  `unshare [LABEL] [--all] [--provider codex|claude|agy] [--user USER] [--with USER|ORG/TEAM[,...]]`,
+  `leave LABEL [--provider codex|claude|agy]`, `remove LABEL [--provider codex|claude|agy]`, `log LABEL [--provider codex|claude|agy] [--json]`:
   Require either `LABEL` or `--all` (never both or neither, `exitCode: 2` otherwise) on `share`/`unshare`, allow `--provider` on both
   single-`LABEL` and `--all` operations, filter `--all` to owned accounts, skip duplicate share invites when
   a target already has an active or pending share on that account, verify `gh api users/USER` resolves
