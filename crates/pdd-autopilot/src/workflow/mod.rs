@@ -566,7 +566,11 @@ fn validate_argv(val: Option<&Value>, field: &str) -> Result<Vec<String>, Workfl
                 Some(field),
             ));
         };
-        if has_ctrl(s) || (i == 0 && (s.is_empty() || s.chars().any(char::is_whitespace))) {
+        if has_ctrl(s)
+            || (i == 0
+                && (s.is_empty()
+                    || (!Path::new(s).is_absolute() && s.chars().any(char::is_whitespace))))
+        {
             return Err(WorkflowError::new(
                 format!("{field}[{i}] is invalid"),
                 "invalid_field",
@@ -598,8 +602,14 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
         ));
     }
     check_keys(obj, PROVIDER_KEYS, &format!("{f}."))?;
-    let family = obj.get("family").and_then(Value::as_str).unwrap_or("");
-    if !ident_re.is_match(family) {
+    let family = crate::providers::builtin_family(name)
+        .or_else(|| obj.get("family").and_then(Value::as_str))
+        .unwrap_or("");
+    if !ident_re.is_match(family)
+        || obj
+            .get("family")
+            .is_some_and(|declared| !declared.as_str().is_some_and(|s| ident_re.is_match(s)))
+    {
         return Err(WorkflowError::new(
             format!("{f}.family is invalid"),
             "invalid_field",

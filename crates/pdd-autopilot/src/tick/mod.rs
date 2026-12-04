@@ -1146,7 +1146,7 @@ fn process_candidate(
         let avail_ref = match input.available_providers {
             Some(a) => Some(a),
             None if input.stage_runner.is_none() => {
-                probed = probe_available_providers(cfg, input.env);
+                probed = probe_available_providers(cfg, "reviewer", input.env);
                 (!probed.is_empty()).then_some(probed.as_slice())
             }
             None => None,
