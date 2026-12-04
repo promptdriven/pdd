@@ -12,7 +12,7 @@ Autopilot works on your GitHub issues without a chat. For each issue, it builds 
 - `pdd` is installed and set up ([Install](USAGE.md#1-install)). Autopilot requires **Node.js 22.20** or newer.
 - You are inside a Git clone of a GitHub repository where you have write access.
 - `gh auth login` is done.
-- One coding agent is installed and signed in: Antigravity (`agy`), Claude Code (`claude`), or Codex (`codex`).
+- Sign in to Antigravity (`agy`), Claude Code (`claude`), Codex (`codex login`), or Gemini (`gemini`). Run `pdd autopilot setup` on the native CLI and choose Personal computer or Dedicated server. Setup shows the available plain commands and PDD account-pool wrappers grouped by AI kind. Run `pdd autopilot doctor` to check readiness.
 
 ## Start in four steps
 
@@ -49,7 +49,7 @@ pdd autopilot status
 pdd autopilot stop
 ```
 
-The default builder agent is Antigravity (`agy`). Pass `--provider claude` or `--provider codex` to `tick` or `start` to use another agent.
+The native setup uses your selected AI for all jobs. Use `pdd autopilot config` to pick a different AI for review or change the model and effort for each job.
 
 ## What Autopilot does with each issue
 
@@ -75,7 +75,7 @@ Open Issue ─▶ Triage (read-only) ─▶ Solve (isolated worktree)
 
 **Guardrails that stay on even in `auto` mode:**
 
-- **Protected files always hold for a person:** Changes to `WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `.github/workflows/**`, `CODEOWNERS`, or your custom `protected_paths` never auto-merge.
+- **Protected files always hold for a person:** Changes to `WORKFLOW.md`, `.pdd/autopilot/**`, `pdd.json`, `package.json`, `.github/workflows/**`, or `CODEOWNERS` never auto-merge.
 - **Required GitHub reviews stay with a person.**
 - **Post-merge circuit breaker:** If base-branch CI fails after a merge, an Autopilot PR is reverted, or closed issues reopen, Autopilot drops back to `observe` mode automatically. Inspect and clear it once fixed:
 
@@ -84,13 +84,9 @@ pdd autopilot investigate
 pdd autopilot stop --clear-breaker
 ```
 
-## Change settings (`WORKFLOW.md`)
+## Change settings
 
-Autopilot works without any config file. To customize settings, copy the default file into your repository, commit it, and merge it into your base branch:
-
-```sh
-pdd autopilot eject WORKFLOW.md
-```
+Run `pdd autopilot config` to change settings for this computer. It controls AI, model and effort per job, concurrent issues, the polling interval, resource headroom, quick or full tests and the daily limit. Choose **Settings for this repo** to edit mode, Prompt Space handoff, PR style, the open PR limit, the repeated-problem action and the number of review rounds. The menu saves repository settings to a local `WORKFLOW.md`. Merge the file to your base branch to apply them.
 
 Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base branch on GitHub (`origin/<base>`)** — never from an open pull request or uncommitted files.
 
@@ -103,7 +99,6 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 | `max_cost_usd` | Stage cost cap in US dollars | `15` |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `providers` | Builder and reviewer agents | `agy` builds |
-| `protected_paths` | Extra file globs that always require human merge | Built-in policy list |
 
 <details>
 <summary>Metrics, custom playbooks, and cleanup</summary>

@@ -57,9 +57,7 @@ const TOP_KEYS: &[&str] = &[
     "appears_twice_action",
     "prompt_space_handoff",
     "pr_style",
-    "max_batch_size",
     "closed_history_days",
-    "deeper_context",
     "allow_same_family_in_observe",
     "base",
     "label",
@@ -74,7 +72,6 @@ const TOP_KEYS: &[&str] = &[
     "verify_command",
     "merge_strategy",
     "trusted_users",
-    "protected_paths",
     "hooks",
     "metrics",
     "resources",
@@ -88,7 +85,7 @@ const RESOURCES_KEYS: &[&str] = &[
     "max_cpu_load",
     "quota_backoff_ms",
 ];
-const RESOURCE_PROFILES: &[&str] = &["laptop", "server", "vm", "custom"];
+const RESOURCE_PROFILES: &[&str] = &["personal", "laptop", "server", "vm", "custom"];
 const HOOK_KEYS: &[&str] = &["after_create", "before_remove"];
 const METRICS_KEYS: &[&str] = &[
     "timezone",
@@ -267,6 +264,7 @@ fn has_ctrl(s: &str) -> bool {
 
 mod yaml;
 pub use yaml::parse_yaml_frontmatter;
+pub(crate) use yaml::replace_workflow_setting;
 
 pub fn is_valid_branch_ref(branch: &str) -> bool {
     static BRANCH_RE: OnceLock<Regex> = OnceLock::new();
@@ -714,7 +712,6 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         ("buffer_minutes", 0, 10080),
         ("closed_history_days", 1, 365),
         ("max_open_prs", 1, 500),
-        ("max_batch_size", 1, 50),
     ] {
         if let Some(value) = raw.get(field).filter(|v| !v.is_null()) {
             req_int(Some(value), min, max, field)?;
@@ -739,34 +736,6 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
             ));
         }
     }
-    if let Some(value) = raw.get("deeper_context").filter(|v| !v.is_null()) {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| invalid("deeper_context", "must be a mapping"))?;
-        let allowed = [
-            "sibling_repos",
-            "read_only_docs",
-            "read_only_logs",
-            "mcp_servers",
-        ];
-        check_keys(fields, &allowed, "deeper_context.")?;
-        for (name, value) in fields {
-            if !value.is_null()
-                && !value.as_array().is_some_and(|entries| {
-                    entries.iter().all(|entry| {
-                        entry
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty() && !has_ctrl(s))
-                    })
-                })
-            {
-                return Err(invalid(
-                    &format!("deeper_context.{name}"),
-                    "must be a list of strings",
-                ));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -782,7 +751,16 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         Regex::new(r"(?i)^(?:today|yesterday|([1-9]\d{0,3})([hdw]))$").expect("re")
     });
 
-    check_keys(raw, TOP_KEYS, "")?;
+    const RETIRED_KEYS: [&str; 3] = ["protected_paths", "max_batch_size", "deeper_context"];
+    if RETIRED_KEYS.iter().any(|key| raw.contains_key(*key)) {
+        let mut current = raw.clone();
+        for key in RETIRED_KEYS {
+            current.remove(key);
+        }
+        check_keys(&current, TOP_KEYS, "")?;
+    } else {
+        check_keys(raw, TOP_KEYS, "")?;
+    }
     validate_nextgen_fields(raw)?;
     let mode = match raw.get("mode") {
         None => "observe".to_string(),
@@ -932,53 +910,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             }
         }
     }
-    let Some(raw_prot) = raw.get("protected_paths").and_then(Value::as_array) else {
-        return Err(WorkflowError::new(
-            "protected_paths must be a non-empty array of repo-relative globs",
-            "invalid_field",
-            Some("protected_paths"),
-        ));
-    };
-    if raw_prot.is_empty() {
-        return Err(WorkflowError::new(
-            "protected_paths must be a non-empty array of repo-relative globs",
-            "invalid_field",
-            Some("protected_paths"),
-        ));
-    }
-    let mut prot_set = BTreeSet::new();
-    let mut protected_paths: Vec<String> = IMMUTABLE_PROTECTED_PATHS
+    let protected_paths = IMMUTABLE_PROTECTED_PATHS
         .iter()
-        .map(|s| {
-            prot_set.insert((*s).to_string());
-            (*s).to_string()
-        })
+        .map(|path| (*path).into())
         .collect();
-    for item in raw_prot {
-        let Some(p) = item.as_str() else {
-            return Err(WorkflowError::new(
-                "protected_paths must be a non-empty array of repo-relative globs",
-                "invalid_field",
-                Some("protected_paths"),
-            ));
-        };
-        if p.is_empty()
-            || p != p.trim()
-            || p.starts_with('/')
-            || p.contains('\\')
-            || has_ctrl(p)
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-        {
-            return Err(WorkflowError::new(
-                "protected_paths must be a non-empty array of repo-relative globs",
-                "invalid_field",
-                Some("protected_paths"),
-            ));
-        }
-        if prot_set.insert(p.to_string()) {
-            protected_paths.push(p.to_string());
-        }
-    }
     let hooks = match raw.get("hooks") {
         None => WorkflowHooks {
             after_create: String::new(),
@@ -1163,7 +1098,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                     .unwrap_or_default();
                 if !RESOURCE_PROFILES.contains(&ps.as_str()) {
                     return Err(WorkflowError::new(
-                        "resources.profile must be laptop, server, vm, or custom",
+                        "resources.profile must be personal, server, or custom (laptop and vm are aliases)",
                         "invalid_field",
                         Some("resources.profile"),
                     ));
@@ -1342,6 +1277,12 @@ fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<String, (bool, String)> {
             || lower.contains("not a git repository");
         Err((not_found, stderr))
     }
+}
+
+pub(crate) fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
+    let root = run_git_sync(cwd, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| "Run repository settings inside a Git working tree.".to_owned())?;
+    Ok(PathBuf::from(root.trim_end_matches(['\r', '\n'])))
 }
 
 pub fn detect_origin_branch(cwd: &Path) -> String {

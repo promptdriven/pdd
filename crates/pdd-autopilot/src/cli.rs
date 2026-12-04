@@ -509,6 +509,8 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                 Ok(crate::machine_config::doctor(input, as_json))
             }
         }
+        "config" => crate::machine_config::config(input, as_json)
+            .map_err(|message| (2, message, "invalid_autopilot_settings".into())),
         "eject" => {
             let name = input
                 .args

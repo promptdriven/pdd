@@ -265,11 +265,9 @@ fn nextgen_workflow_refuses_malformed_config_by_field() {
         ("buffer_minutes", json!(-1)),
         ("closed_history_days", json!(366)),
         ("max_open_prs", json!(0)),
-        ("max_batch_size", json!(1.5)),
         ("pr_style", json!("3-pr")),
         ("appears_twice_action", json!("always")),
         ("require_cross_family_in_auto", json!("true")),
-        ("deeper_context", json!({"sibling_repos": [""]})),
     ] {
         let mut candidate = config.clone();
         candidate.insert(field.into(), bad);
@@ -293,4 +291,25 @@ fn redact_plain_outbound_text_with_multiple_credential_formats() {
         }
         assert!(scrubbed.contains("Ordinary title") && scrubbed.contains("Ordinary footer"));
     }
+}
+
+#[test]
+fn legacy_workflows_load_with_only_built_in_protections() {
+    let (mut fields, _) =
+        parse_yaml_frontmatter(read_bundled_playbook("WORKFLOW.md").unwrap()).unwrap();
+    for key in ["protected_paths", "max_batch_size", "deeper_context"] {
+        assert!(!fields.contains_key(key));
+    }
+    fields.insert("protected_paths".into(), json!(["obsolete/**"]));
+    fields.insert("max_batch_size".into(), json!(1));
+    fields.insert("deeper_context".into(), json!({"sibling_repos": ["/old"]}));
+    let workflow = validate_workflow_config(&fields).unwrap();
+    assert!(workflow
+        .protected_paths
+        .iter()
+        .any(|path| path == "WORKFLOW.md"));
+    assert!(!workflow
+        .protected_paths
+        .iter()
+        .any(|path| path == "obsolete/**"));
 }

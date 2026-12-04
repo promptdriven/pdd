@@ -61,6 +61,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "completion",
     "autopilot-setup",
     "autopilot-doctor",
+    "autopilot-config",
     "autopilot-start",
     "autopilot-stop",
     "autopilot-status",

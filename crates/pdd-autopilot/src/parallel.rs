@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const PROFILE_NAMES: &[&str] = &["laptop", "server", "vm", "custom"];
+const PROFILE_NAMES: &[&str] = &["personal", "laptop", "server", "vm", "custom"];
 const PDD_RES_KEYS: &[&str] = &[
     "profile",
     "maxParallel",
@@ -385,7 +385,7 @@ pub fn resolve_limits_for_repo(
         Some(other) => {
             return Err((
                 2,
-                format!("Invalid profile \"{other}\": expected laptop, server, vm, or custom"),
+                format!("Invalid profile \"{other}\": expected personal, server, or custom (laptop and vm are aliases)"),
                 "invalid_flag".to_string(),
             ));
         }
@@ -393,7 +393,7 @@ pub fn resolve_limits_for_repo(
     if !PROFILE_NAMES.contains(&raw_profile.as_str()) {
         return Err((
             2,
-            format!("Invalid profile \"{raw_profile}\": expected laptop, server, vm, or custom"),
+            format!("Invalid profile \"{raw_profile}\": expected personal, server, or custom (laptop and vm are aliases)"),
             "invalid_flag".to_string(),
         ));
     }
