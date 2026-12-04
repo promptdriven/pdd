@@ -153,7 +153,7 @@ fn doctor_refuses_reset_credits_and_setup_cannot_overwrite_the_refused_config() 
 }
 
 #[test]
-fn setup_detects_cli_counts_and_prefers_signed_in_families() {
+fn setup_uses_one_ready_ai_for_all_jobs_by_default() {
     let home = TempDir::new().unwrap();
     let home = home.path();
     let path = home.join("machine.json");
@@ -176,10 +176,7 @@ fn setup_detects_cli_counts_and_prefers_signed_in_families() {
         let result = output_json(&result);
         assert_eq!(result["detectedClis"].as_array().unwrap().len(), count);
         assert_eq!(result["config"]["roles"]["builder"]["cli"], "codex");
-        assert_eq!(
-            result["config"]["roles"]["reviewer"]["cli"],
-            if count == 4 { "gemini" } else { "codex" }
-        );
+        assert_eq!(result["config"]["roles"]["reviewer"]["cli"], "codex");
     }
 }
 
@@ -329,7 +326,7 @@ fn old_personal_profile_and_saved_signed_in_builder_remain_valid() {
     let config = output_json(&setup)["config"].clone();
     assert_eq!(config["profile"], "personal");
     assert_eq!(config["roles"]["builder"]["command"], "codex");
-    assert_eq!(config["roles"]["reviewer"]["command"], "claude");
+    assert_eq!(config["roles"]["reviewer"]["command"], "codex");
 }
 
 #[test]
@@ -369,7 +366,8 @@ fn wrapper_probes_keep_the_command_separate_from_the_kind() {
         assert_eq!(preferred_plain["config"]["roles"][role]["command"], "codex");
     }
 
-    let path = home.join("my custom wrapper");
+    fake_cli(home, "my custom wrapper", true);
+    let path = home.join("bin/my custom wrapper");
     let role = format!("codex@{}:model-x:high", path.display());
     let configured = cli(
         home,
@@ -391,4 +389,53 @@ fn wrapper_probes_keep_the_command_separate_from_the_kind() {
         json!({"cli": "codex", "command": path, "model": "model-x", "effort": "high"})
     );
     assert_eq!(roles["reviewer"]["command"], "pdd-codex");
+}
+
+#[test]
+fn scripted_settings_preserve_jobs_and_reject_invalid_workers() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    fake_cli(home, "codex", true);
+    fake_cli(home, "claude", true);
+    let result = cli(
+        home,
+        &[],
+        &[
+            "autopilot",
+            "setup",
+            "--profile",
+            "server",
+            "--ai",
+            "codex",
+            "--reviewer",
+            "claude:model-x:high",
+            "--json",
+        ],
+    );
+    assert!(result.status.success());
+    let original = output_json(&result);
+    assert_eq!(original["config"]["roles"]["reviewer"]["cli"], "claude");
+    assert_eq!(original["config"]["roles"]["intake"]["cli"], "codex");
+    assert_eq!(original["config"]["roles"]["fast"]["model"], "");
+    let path = home.join(".config/pdd/machine.json");
+    let before = fs::read(&path).unwrap();
+    let set = |value| {
+        cli(
+            home,
+            &[],
+            &["autopilot", "config", "set", "workers", value, "--json"],
+        )
+    };
+    assert!(!set("17").status.success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let edited = set("4");
+    assert!(edited.status.success(), "{edited:?}");
+    let mut expected = original["config"].clone();
+    expected["max_parallel_workers"] = json!(4);
+    assert_eq!(output_json(&edited)["config"], expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        expected
+    );
+    assert!(!home.join("WORKFLOW.md").exists());
 }

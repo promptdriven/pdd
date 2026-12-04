@@ -50,6 +50,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
         lines: &[
             "  pdd autopilot setup            Choose a machine profile and AI commands.",
             "  pdd autopilot doctor           Check machine and login readiness.",
+            "  pdd autopilot config           Change computer and repo settings.",
             "  pdd autopilot start|stop       Start or stop Autopilot for this repo.",
             "  pdd autopilot status           Show mode, runner, breaker & ledger.",
             "  pdd autopilot tick [--issue N] Run one bounded issue or PR tick.",

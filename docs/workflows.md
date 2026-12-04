@@ -53,7 +53,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 | Start | Invoke `/pdd` (Claude Code) or `$pdd` (Codex) in your repo | `pdd autopilot tick --issue N` or `pdd autopilot start --mode observe\|auto` |
 | Isolation | Works directly in your checkout or chosen branch | Isolated Git worktree (`pdd/issue-<N>`) and single Workpad comment per issue |
 | Inspection | `pdd status`, `pdd lint`, `pdd owner`, `pdd prove` | `pdd autopilot status [--json]`, `pdd autopilot cluster`, `pdd autopilot investigate` |
-| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode; `protected_paths` and required GitHub branch reviews still need a person |
+| Approvals | Person reviews and approves prompts in chat or GitHub PR review | Trusted `WORKFLOW.md` on `origin/<base>` sets `observe` or `auto` mode. Built-in protected files and required GitHub branch reviews still need a person |
 | PRs and merges | Agent opens PRs and merges only on explicit human request | Autopilot opens one PR per issue; in `auto` mode merges or enqueues after verification, break-testing, cross-family blind review, and CI pass (in `observe` mode holds for a person to merge) |
 
 ## Headless Autopilot workflow (`pdd autopilot`)
@@ -63,7 +63,7 @@ Autopilot executes bounded, playbook-driven stages against GitHub issues using d
 1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook name such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository (`WORKFLOW.md` or `.pdd/autopilot/<NAME>.md`), then commit and push it to your base branch.
 2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to identify independent work, small same-file bundles, and native `blocked-by` links.
 3. **Run bounded ticks:** `pdd autopilot tick` (or `pdd autopilot start`) selects the next unblocked issue (prioritizing `pdd:autopilot`), strips untrusted external comments, runs read-only triage (`ISSUE-CLASSIFIER.md` and `ISSUE-BEEFER.md`), solves inside an isolated Git worktree (`SOLVE.md`), verifies deterministically (`verify-gate`), break-tests (`BREAK-IT.md`), and runs blind read-only review (`REVIEW.md`), updating one `## PDD Autopilot Workpad` comment in place.
-4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero `protected_paths` edits. If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
+4. **Land and guard post-merge health:** `LAND.md` handles open PR conflicts, trusted review threads, and CI fixes. In `auto` mode, Autopilot requires a cross-family reviewer provider, green checks on the exact `HEAD` SHA, and zero edits to built-in protected paths. If post-merge base CI fails, a merged PR is reverted, or closed issues reopen, the circuit breaker trips back to `observe` mode until you run `pdd autopilot investigate` and `pdd autopilot stop --clear-breaker`.
 5. **Inspect state:** `pdd autopilot status [--json]` reports the effective mode, workflow ref, runner state, circuit-breaker state, and recent JSONL ledger entries with zero AI calls.
 
 ## Product plans (`pdd product`)

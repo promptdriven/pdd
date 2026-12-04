@@ -147,7 +147,9 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 
 The native CLI also provides these forms.
 
-- `pdd autopilot setup [--yes] [--profile personal|server|custom] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]` Configure a Personal computer or Dedicated server. Choose a signed-in AI or a usable pool wrapper. Use `KIND[@COMMAND][:MODEL[:EFFORT]]` for roles, for example `--builder codex@pdd-codex` or `--builder codex@/path/to/wrapper`. The `laptop` alias still works.
+- `pdd autopilot setup [--yes] [--profile personal|server|custom] [--ai KIND[@COMMAND]] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]` Configure a Personal computer or Dedicated server. Choose a signed-in AI, a ready pool wrapper or Other command from the numbered list. The selected AI handles all jobs by default. Use `KIND[@COMMAND][:MODEL[:EFFORT]]` for roles, for example `--builder codex@pdd-codex` or `--builder codex@/path/to/wrapper`. The `laptop` alias still works.
+- `pdd autopilot config` Open advanced settings for this computer. Settings for this repo edits a local `WORKFLOW.md` that takes effect after merge to the base branch.
+- `pdd autopilot config set workers N [--json]` Change the number of issues Autopilot can work on at once from a script.
 - `pdd autopilot doctor [--json]` Check machine configuration, AI commands and logins, GitHub authentication, headroom and the reset-credit lock.
 
 - `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.

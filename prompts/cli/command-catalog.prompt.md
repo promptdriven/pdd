@@ -95,3 +95,5 @@ In PDD, prompts are the source. Code follows the prompts.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md) consume the catalog contract.
 
 The native catalog includes Autopilot machine setup, diagnostics and the local-only `--no-pr` invocation forms. Advertise personal and server as native profile names, accepting laptop and vm as compatibility aliases where previously supported. Autopilot setup role flags accept `KIND[@COMMAND][:MODEL[:EFFORT]]`. Document the native forms in the CLI reference. JavaScript rollback retains its own existing routes.
+
+Native Autopilot exposes `setup --ai KIND[@COMMAND]`, interactive `config` and noninteractive `config set workers N [--json]`. Keep both config forms in native help.

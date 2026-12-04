@@ -17,17 +17,10 @@ max_open_prs: null
 appears_twice_action: ask_human
 prompt_space_handoff: auto-continue
 pr_style: 2-pr
-max_batch_size: null
 closed_history_days: 120
 verify_command: ""
 merge_strategy: merge-queue
 trusted_users: []
-protected_paths:
-  - ".github/workflows/**"
-  - "CODEOWNERS"
-  - "WORKFLOW.md"
-  - ".pdd/autopilot/**"
-  - "pdd.json"
 hooks:
   after_create: ""
   before_remove: ""
@@ -35,11 +28,6 @@ metrics:
   timezone: ""
   day_start: ""
   window: ""
-deeper_context:
-  sibling_repos: []
-  read_only_docs: []
-  read_only_logs: []
-  mcp_servers: []
 providers:
   default: claude
   reviewer: ""

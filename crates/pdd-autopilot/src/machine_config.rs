@@ -1,9 +1,10 @@
 // Prompt: prompts/autopilot/rust-machine-config.prompt.md
 
 use crate::cli::{AutopilotCommandInput, AutopilotCommandReply};
-use crate::cli_helpers::{flag_bool, flag_str, make_reply};
+use crate::cli_helpers::{flag_str, make_reply};
 use crate::parallel::{read_live_machine_observation, ResourceLimits};
 use crate::providers::run_bounded_subprocess;
+use crate::redaction::redact_outbound;
 use crate::runner::build_child_env;
 use crate::workflow::LoadedWorkflow;
 use pdd_infra::fs_safe::{assert_safe_private_dir, read_bounded_utf8, write_atomic_private};
@@ -13,6 +14,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+#[path = "machine_settings_menu.rs"]
+mod menu;
 
 type Env = BTreeMap<String, String>;
 const ROLES: [&str; 4] = ["intake", "builder", "reviewer", "fast"];
@@ -245,38 +249,9 @@ fn default_cli<'a>(clis: &'a [Cli], saved: Option<&Value>) -> Option<&'a Cli> {
         })
 }
 
-fn default_roles(clis: &[Cli], preferred: Option<(&str, &str)>) -> Value {
-    let has_plain = clis
-        .iter()
-        .any(|cli| cli.logged_in_hint && !cli.account_pool);
-    let pool = || {
-        clis.iter()
-            .filter(|cli| cli.logged_in_hint && (!has_plain || !cli.account_pool))
-    };
-    let primary = preferred
-        .or_else(|| default_cli(clis, None).map(|cli| (cli.kind, cli.name)))
-        .unwrap_or(("", ""));
-    let family = clis
-        .iter()
-        .find(|cli| cli.kind == primary.0)
-        .map(|cli| cli.family);
-    let reviewer = pool()
-        .filter(|cli| cli.kind != primary.0 && Some(cli.family) != family)
-        .min_by_key(|cli| cli.account_pool)
-        .map(|cli| (cli.kind, cli.name))
-        .unwrap_or(primary);
-    let fast = pool()
-        .filter(|cli| matches!(cli.kind, "gemini" | "claude"))
-        .min_by_key(|cli| cli.account_pool)
-        .map(|cli| (cli.kind, cli.name))
-        .unwrap_or(primary);
-    let role = |(kind, command): (&str, &str), effort: &str| json!({"cli": kind, "command": command, "model": "", "effort": effort});
-    json!({
-        "intake": role(primary, "high"),
-        "builder": role(primary, "medium"),
-        "reviewer": role(reviewer, "high"),
-        "fast": role(fast, "low")
-    })
+fn default_roles(kind: &str, command: &str) -> Value {
+    let role = json!({"cli": kind, "command": command, "model": "", "effort": ""});
+    json!({"intake": role, "builder": role, "reviewer": role, "fast": role})
 }
 
 fn ai_status(clis: &[Cli]) -> String {
@@ -325,7 +300,10 @@ fn defaults(profile: &str, clis: &[Cli], env: &Env) -> Value {
             "mode": "subscription", "daily_usd": if server { 150 } else { 25 },
             "per_issue_usd": if server { 15 } else { 8 }, "cooldown_minutes": 15
         },
-        "roles": default_roles(clis, None),
+        "roles": default_cli(clis, None).map_or_else(
+            || default_roles("", ""),
+            |cli| default_roles(cli.kind, cli.name),
+        ),
         "metrics": {"timezone": "", "day_start": "", "window": ""}
     })
 }
@@ -444,20 +422,29 @@ fn read(path: &Path) -> Result<Option<Value>, String> {
 
 fn load(path: &Path, clis: &[Cli], env: &Env) -> Result<(Value, bool), String> {
     let raw = read(path)?;
-    let selected_profile = match raw.as_ref().and_then(|v| v.get("profile")) {
+    let config = effective_config(raw.as_ref(), clis, env)?;
+    Ok((config, raw.is_some()))
+}
+
+fn effective_config(raw: Option<&Value>, clis: &[Cli], env: &Env) -> Result<Value, String> {
+    let selected_profile = match raw.and_then(|v| v.get("profile")) {
         None | Some(Value::Null) => "personal",
         Some(Value::String(value)) => profile(value)?,
         _ => return Err("profile must be a string".into()),
     };
     let mut config = defaults(selected_profile, clis, env);
-    if let Some(value) = &raw {
+    if let Some(value) = raw {
         let normalized_profile = config["profile"].clone();
         let detected_roles = config["roles"].clone();
         overlay(&mut config, value);
         if let Some(roles) = config["roles"].as_object_mut() {
             for role in ROLES {
                 if roles[role]["cli"] == "" {
-                    roles.get_mut(role).unwrap()["cli"] = detected_roles[role]["cli"].clone();
+                    let role_config = roles.get_mut(role).expect("known role");
+                    role_config["cli"] = detected_roles[role]["cli"].clone();
+                    if role_config["command"] == "" {
+                        role_config["command"] = detected_roles[role]["command"].clone();
+                    }
                 }
                 if value["roles"]
                     .get(role)
@@ -473,7 +460,7 @@ fn load(path: &Path, clis: &[Cli], env: &Env) -> Result<(Value, bool), String> {
     }
     validate(&config)?;
     resolve_worktree_root(&mut config, &home(env));
-    Ok((config, raw.is_some()))
+    Ok(config)
 }
 
 pub(crate) fn machine_settings(input: &AutopilotCommandInput<'_>) -> Result<Option<Value>, String> {
@@ -552,18 +539,26 @@ pub(crate) fn cap_limits(limits: &mut ResourceLimits, settings: Option<&Value>) 
     }
 }
 
-fn ask(question: &str) -> Result<String, String> {
-    print!("{question} ");
+fn read_answer(question: &str) -> Result<Option<String>, String> {
+    print!("{} ", redact_outbound(question, &[]));
     io::stdout().flush().map_err(|err| err.to_string())?;
     let mut line = String::new();
     let read = io::stdin()
         .read_line(&mut line)
         .map_err(|err| err.to_string())?;
-    if read == 0 {
-        Err("Setup input ended before the configuration was saved".into())
-    } else {
-        Ok(line.trim().to_owned())
+    Ok((read > 0).then(|| line.trim().to_owned()))
+}
+
+fn ask(question: &str) -> Result<String, String> {
+    read_answer(question)?.ok_or_else(|| "Input ended before the change was saved.".into())
+}
+
+fn read_choice(question: &str, default: usize) -> Result<usize, String> {
+    let answer = ask(question)?;
+    if answer.is_empty() {
+        return Ok(default);
     }
+    answer.parse().map_err(|_| "Enter a menu number.".into())
 }
 
 fn split_role_command(choice: &str) -> (&str, &str) {
@@ -621,63 +616,139 @@ fn check_custom_command(
 }
 
 fn choose_primary(
-    config: &mut Value,
+    preferred: &Cli,
     clis: &[Cli],
     input: &AutopilotCommandInput<'_>,
-) -> Result<(), String> {
-    let primary = config["roles"]["builder"]["command"]
-        .as_str()
-        .unwrap_or_default();
-    let choice = ask(&format!("2/3 Which AI should Autopilot use?\n{}\nPress Enter for {primary}, or type another command.", ai_status(clis)))?;
-    if !choice.is_empty() {
-        let known = clis
+) -> Result<(String, String), String> {
+    let mut choices: Vec<_> = clis.iter().collect();
+    choices.sort_by_key(|cli| (cli.kind != preferred.kind, cli.name != preferred.name));
+    let other = choices.len() + 1;
+    println!("2/3  Which AI should Autopilot use?");
+    for (index, cli) in choices.iter().enumerate() {
+        let status = match (cli.logged_in_hint, cli.account_pool) {
+            (true, true) => "signed in, uses the pdd account pool".into(),
+            (true, false) => "signed in".into(),
+            (false, true) => format!(
+                "account pool unavailable  (set up with: {})",
+                cli.sign_in_command
+            ),
+            (false, false) => format!("not signed in  (sign in with: {})", cli.sign_in_command),
+        };
+        println!("     {}) {:<13} {status}", index + 1, cli.name);
+    }
+    println!("     {other}) Other command...");
+    let choice = read_choice("     [1]:", 1)?;
+    if choice == other {
+        let command = ask("     Command or absolute path:")?;
+        if let Some(cli) = clis
             .iter()
-            .find(|cli| cli.name.eq_ignore_ascii_case(&choice));
-        if let Some(cli) = known {
+            .find(|cli| cli.name == command || Path::new(&command) == cli.bin_path)
+        {
             if !cli.logged_in_hint {
                 return Err(format!(
-                    "{} is unavailable. Run {} and try setup again.",
+                    "{} is unavailable. Run {} first.",
                     cli.name, cli.sign_in_command
                 ));
             }
-            config["roles"] = default_roles(clis, Some((cli.kind, cli.name)));
-        } else {
-            let guessed = guess_kind(&choice);
-            let kind = ask(&format!(
-                "What kind of AI is this? (claude, codex, agy, gemini, other) [{guessed}]"
-            ))?;
-            let kind = if kind.is_empty() { guessed } else { &kind };
-            if !matches!(kind, "claude" | "codex" | "agy" | "gemini" | "other") {
-                return Err("Choose claude, codex, agy, gemini or other.".into());
-            }
-            let bin = check_custom_command(&choice, input)?;
-            config["roles"] = default_roles(clis, Some((kind, &bin.to_string_lossy())));
         }
+        let guessed = guess_kind(&command);
+        let kind = ask(&format!(
+            "What kind of AI is this? (claude, codex, agy, gemini, other) [{guessed}]"
+        ))?;
+        let kind = if kind.is_empty() { guessed } else { &kind };
+        if !matches!(kind, "claude" | "codex" | "agy" | "gemini" | "other") {
+            return Err("Choose claude, codex, agy, gemini or other.".into());
+        }
+        let bin = check_custom_command(&command, input)?;
+        return Ok((kind.into(), bin.to_string_lossy().into_owned()));
     }
-    let builder = &config["roles"]["builder"];
-    let reviewer = &config["roles"]["reviewer"];
-    let suggestion = if reviewer["cli"] != builder["cli"] {
-        format!(
-            " Suggested reviewer is {}.",
-            reviewer["command"].as_str().unwrap_or_default()
-        )
+    let cli = choice
+        .checked_sub(1)
+        .and_then(|index| choices.get(index))
+        .ok_or("Choose a listed AI by number.")?;
+    if !cli.logged_in_hint {
+        return Err(format!(
+            "{} is unavailable. Run {} and try setup again.",
+            cli.name, cli.sign_in_command
+        ));
+    }
+    Ok((cli.kind.into(), cli.name.into()))
+}
+
+fn check_role_choice(
+    choice: &str,
+    clis: &[Cli],
+    input: &AutopilotCommandInput<'_>,
+    checked: &mut BTreeMap<String, PathBuf>,
+) -> Result<String, String> {
+    let (identity, options) = choice.split_once(':').unwrap_or((choice, ""));
+    let (kind, command) = split_role_command(identity);
+    let (kind, command) = if let Some(cli) = clis.iter().find(|cli| cli.name == command) {
+        if !cli.logged_in_hint {
+            return Err(format!(
+                "{} is unavailable. Run {} first.",
+                cli.name, cli.sign_in_command
+            ));
+        }
+        if identity.contains('@') && kind != cli.kind {
+            return Err(format!("{} belongs to the {} AI kind.", cli.name, cli.kind));
+        }
+        (cli.kind, cli.name.to_owned())
+    } else if identity.contains('@') && valid_command(command) && !kind.is_empty() {
+        if !checked.contains_key(command) {
+            checked.insert(command.into(), check_custom_command(command, input)?);
+        }
+        (kind, checked[command].to_string_lossy().into_owned())
+    } else {
+        return Err(format!("{command} is unavailable. Install and sign in to a supported AI or use KIND@COMMAND for a custom executable."));
+    };
+    let suffix = if choice.contains(':') {
+        format!(":{options}")
     } else {
         String::new()
     };
-    let overrides = ask(&format!("Use a different AI for some jobs? (builder, reviewer, intake, fast) [no].{suggestion} To customize, enter role=KIND[@COMMAND][:MODEL[:EFFORT]] choices separated by commas."))?;
-    if !overrides.is_empty() && !overrides.eq_ignore_ascii_case("no") {
-        for choice in overrides.split(',') {
-            let (role, value) = choice
-                .split_once('=')
-                .ok_or("Expected role=KIND[@COMMAND][:MODEL[:EFFORT]]")?;
-            let role = role.trim();
-            if !ROLES.contains(&role) {
-                return Err(format!("Unknown role {role}"));
+    Ok(format!("{kind}@{command}{suffix}"))
+}
+
+fn choose_budget(config: &mut Value, heading: &str) -> Result<(), String> {
+    let current = if config["budget"]["mode"] == "api" {
+        2
+    } else {
+        1
+    };
+    println!("{heading}\n     1) Subscription: wait when the limit is reached (never spends resets)\n     2) API key: stop at a dollar amount per day");
+    match read_choice(&format!("     [{current}]:"), current)? {
+        1 => config["budget"]["mode"] = json!("subscription"),
+        2 => {
+            let limit = ask(&format!(
+                "     Dollars per day [{}]:",
+                config["budget"]["daily_usd"]
+            ))?;
+            if !limit.is_empty() {
+                config["budget"]["daily_usd"] = json!(limit
+                    .parse::<f64>()
+                    .map_err(|_| "Expected a daily dollar amount.")?);
             }
-            set_role(config, role, value.trim());
+            config["budget"]["mode"] = json!("api");
         }
+        _ => return Err("Choose option 1 or 2.".into()),
     }
     Ok(())
+}
+
+fn save(path: &Path, config: &Value) -> Result<(), String> {
+    validate(config)?;
+    write_config(path, config)
+}
+
+fn write_config(path: &Path, config: &Value) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or("Machine config path has no parent directory")?;
+    assert_safe_private_dir(parent, true, None, "PDD machine config")?;
+    write_atomic_private(path, format!("{raw}\n").as_bytes(), 0o700, 0o600)
+        .map_err(|e| format!("Cannot save machine.json: {e}"))
 }
 
 pub(crate) fn setup(
@@ -688,64 +759,40 @@ pub(crate) fn setup(
     let previous = read(&path)?;
     let clis = detect(input.env, input.cwd, Some(5000), true);
     let flag = |name| flag_str(input.flags, &[name]);
-    let interactive = !as_json
-        && !flag_bool(input.flags, &["yes"])
-        && flag("profile").is_none()
-        && io::stdin().is_terminal();
+    let interactive = input.flags.is_empty() && !as_json && io::stdin().is_terminal();
     let preferred = default_cli(&clis, previous.as_ref());
-    // An explicit custom builder lets a script configure a wrapper-only machine.
-    let explicit = flag("builder")
-        .and_then(|value| value.split(':').next())
-        .and_then(|value| value.split_once('@'))
-        .filter(|(_, command)| !clis.iter().any(|cli| cli.name == *command));
-    let custom = if preferred.is_none() {
-        explicit
-            .map(|(kind, command)| check_custom_command(command, input).map(|bin| (kind, bin)))
-            .transpose()?
-    } else {
-        None
-    };
-    if preferred.is_none() && custom.is_none() {
+    let initial = flag("ai").or_else(|| flag("builder"));
+    if preferred.is_none() && initial.is_none_or(|choice| !choice.contains('@')) {
         let detail = ai_status(&clis);
-        let detail = if detail.is_empty() {
-            String::new()
-        } else {
-            format!("\n{detail}")
-        };
-        return Err(format!("No AI is signed in. Sign in to one first, for example, run claude or codex login. Then run setup again.{detail}"));
+        return Err(format!(
+            "No AI is signed in. Sign in to one first, then run setup again.\n{detail}"
+        ));
     }
-    let mut selected = flag("profile").unwrap_or("personal").to_owned();
+    let selected = if interactive {
+        match read_choice(
+            "1/3  Where does Autopilot run?\n     1) Personal computer\n     2) Dedicated server\n     [1]:",
+            1,
+        )? {
+            1 => "personal",
+            2 => "server",
+            _ => return Err("Choose option 1 or 2.".into()),
+        }
+    } else {
+        profile(flag("profile").unwrap_or("personal"))?
+    };
+    let mut config = defaults(selected, &clis, input.env);
+    let mut checked = BTreeMap::new();
     if interactive {
-        let answer = ask("1/3 Which machine is this? Personal computer (laptop or desktop) or Dedicated server [personal]")?;
-        if !answer.is_empty() {
-            selected = answer;
-        }
-    }
-    let mut config = defaults(profile(&selected)?, &clis, input.env);
-    let custom_path = custom.as_ref().map(|(_, path)| path.to_string_lossy());
-    let selection = preferred.map(|cli| (cli.kind, cli.name)).or_else(|| {
-        custom
-            .as_ref()
-            .zip(custom_path.as_deref())
-            .map(|((kind, _), path)| (*kind, path))
-    });
-    config["roles"] = default_roles(&clis, selection);
-    if interactive {
-        choose_primary(&mut config, &clis, input)?;
-        let default_daily = &config["budget"]["daily_usd"];
-        let answer = ask(&format!("3/3 Daily limit: subscription cooldowns or api USD/day [subscription, API default ${default_daily}]"))?;
-        let mut parts = answer.split_whitespace();
-        if let Some(mode) = parts.next() {
-            config["budget"]["mode"] = json!(mode.to_ascii_lowercase());
-        }
-        if let Some(amount) = parts.next() {
-            config["budget"]["daily_usd"] = json!(amount
-                .parse::<f64>()
-                .map_err(|_| "Expected a daily dollar amount")?);
-        }
-        if parts.next().is_some() {
-            return Err("Expected subscription or api USD/day".into());
-        }
+        let (kind, command) = choose_primary(preferred.expect("usable AI"), &clis, input)?;
+        config["roles"] = default_roles(&kind, &command);
+        choose_budget(&mut config, "3/3  Daily limit?")?;
+    } else if let Some(choice) = initial {
+        let base = choice.split(':').next().unwrap_or(choice);
+        let selection = check_role_choice(base, &clis, input, &mut checked)?;
+        let (kind, command) = split_role_command(&selection);
+        config["roles"] = default_roles(kind, command);
+    } else if let Some(cli) = preferred {
+        config["roles"] = default_roles(cli.kind, cli.name);
     }
     for (option, field) in [
         ("workers", "max_parallel_workers"),
@@ -770,31 +817,74 @@ pub(crate) fn setup(
     }
     for role in ROLES {
         if let Some(choice) = flag(role) {
-            set_role(&mut config, role, choice);
+            set_role(
+                &mut config,
+                role,
+                &check_role_choice(choice, &clis, input, &mut checked)?,
+            );
         }
     }
-    validate(&config)?;
     resolve_worktree_root(&mut config, input.cwd);
-    let raw = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    let parent = path
-        .parent()
-        .ok_or("Machine config path has no parent directory")?;
-    assert_safe_private_dir(parent, true, None, "PDD machine config")?;
-    write_atomic_private(&path, format!("{raw}\n").as_bytes(), 0o700, 0o600)
-        .map_err(|e| format!("Cannot save machine.json: {e}"))?;
-    let note = if !interactive && clis.iter().any(|cli| !cli.logged_in_hint) {
-        format!("\n{}", ai_status(&clis))
+    save(&path, &config)?;
+    let summary = format!(
+        "Saved.\n  Computer:  {}\n  AI:        {}\n  Limit:     {}",
+        profile_label(config["profile"].as_str().unwrap_or("")),
+        menu::ai_summary(&config, " for all jobs"),
+        menu::limit_summary(&config),
+    );
+    if interactive {
+        println!("{}", redact_outbound(&summary, &[]));
+        if read_answer("Open advanced settings? [no]:")?
+            .is_some_and(|answer| matches!(answer.to_ascii_lowercase().as_str(), "yes" | "y"))
+        {
+            menu::edit_machine(input, &path, &mut config)?;
+        }
+    }
+    let next = "Next: pdd autopilot doctor\nChange settings any time: pdd autopilot config";
+    let message = if interactive {
+        next.into()
     } else {
-        String::new()
+        format!("{summary}\n{next}")
     };
     Ok(make_reply(
         0,
-        &format!(
-            "Saved {} ({}).{note}",
-            path.display(),
-            profile_label(config["profile"].as_str().unwrap_or(""))
-        ),
+        &message,
         json!({"ok": true, "path": path, "config": config, "detectedClis": clis}),
+        as_json,
+    ))
+}
+
+pub(crate) fn config(
+    input: &AutopilotCommandInput<'_>,
+    as_json: bool,
+) -> Result<AutopilotCommandReply, String> {
+    let path = config_path(input.env);
+    let config =
+        match input.args {
+            [] if !as_json && io::stdin().is_terminal() => {
+                let clis = detect(input.env, input.cwd, Some(5000), true);
+                let (mut config, _) = load(&path, &clis, input.env)?;
+                menu::edit_machine(input, &path, &mut config)?;
+                config
+            }
+            [verb, key, value] if verb == "set" && key == "workers" => {
+                let mut raw = read(&path)?.unwrap_or_else(|| defaults("personal", &[], input.env));
+                raw["max_parallel_workers"] = json!(value
+                    .parse::<u64>()
+                    .map_err(|_| "Workers must be an integer.")?);
+                let config = effective_config(Some(&raw), &[], input.env)?;
+                write_config(&path, &raw)?;
+                config
+            }
+            _ => return Err(
+                "Use pdd autopilot config in a terminal, or pdd autopilot config set workers N."
+                    .into(),
+            ),
+        };
+    Ok(make_reply(
+        0,
+        &format!("Machine settings: {}", path.display()),
+        json!({"ok": true, "path": path, "config": config}),
         as_json,
     ))
 }
@@ -933,32 +1023,4 @@ pub(crate) fn doctor(input: &AutopilotCommandInput<'_>, as_json: bool) -> Autopi
         "detectedClis": clis}),
         as_json,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changing_the_primary_keeps_a_signed_in_cross_family_reviewer() {
-        let provider = |name, family, logged_in_hint| Cli {
-            name,
-            kind: name,
-            family,
-            bin_path: PathBuf::from(name),
-            logged_in_hint,
-            account_pool: false,
-            sign_in_command: name,
-        };
-        let clis = [
-            provider("claude", "anthropic", true),
-            provider("codex", "openai", true),
-            provider("gemini", "google", false),
-        ];
-        for (builder, reviewer) in [("claude", "codex"), ("codex", "claude")] {
-            let roles = default_roles(&clis, Some((builder, builder)));
-            assert_eq!(roles["builder"]["cli"], builder);
-            assert_eq!(roles["reviewer"]["cli"], reviewer);
-        }
-    }
 }
