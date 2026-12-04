@@ -6,6 +6,7 @@ use pdd_cli::dispatch::{
     resolve_help_doc_paths, resolve_local_direct_target,
 };
 use pdd_cli::{parse_argv, render_completion, render_help, run_cli, RunCliOptions};
+use pdd_runtime::check::render::exit_for;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -130,6 +131,29 @@ fn resolve_local_direct_target_handles_stories_prompts_and_ignores_fixtures() {
     let prompt = resolve_local_direct_target("solo_tool", tmp.path()).expect("prompt stem");
     assert_eq!(prompt.kind, "prompt");
     assert_eq!(prompt.operand, "prompts/solo_tool.prompt.md");
+}
+
+#[test]
+fn test_help_exit_rows_match_runtime_outcomes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["test", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+
+    for state in ["unknown", "refused", "not run"] {
+        let code = exit_for(state);
+        let description = help
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(char::is_whitespace))
+            .find(|(number, _)| number.parse::<i32>().ok() == Some(code))
+            .map(|(_, description)| description.to_ascii_lowercase());
+        assert!(
+            description.is_some_and(|description| description.contains(state)),
+            "exit {code} should describe {state}"
+        );
+    }
 }
 
 #[test]
