@@ -494,15 +494,7 @@ fn run_session(
 
     let proxy = SessionProxy::start(&session, lease.route, lease.grant).map_err(io_error)?;
     let mut child_env = isolated_agy_env(env, &home);
-    for name in ["HTTPS_PROXY", "https_proxy"] {
-        child_env.insert(name.into(), proxy.url.clone());
-    }
-    child_env.insert("NO_PROXY".into(), String::new());
-    child_env.insert("no_proxy".into(), String::new());
-    child_env.insert(
-        "AGY_CA_CERT".into(),
-        proxy.ca_cert.to_string_lossy().into_owned(),
-    );
+    proxy.configure_child(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)

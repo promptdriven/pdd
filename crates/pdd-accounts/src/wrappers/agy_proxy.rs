@@ -13,6 +13,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::Ipv4Addr;
@@ -91,13 +92,26 @@ struct Router {
 }
 
 pub(super) struct SessionProxy {
-    pub(super) url: String,
-    pub(super) ca_cert: PathBuf,
+    url: String,
+    ca_cert: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SessionProxy {
+    pub(super) fn configure_child(&self, env: &mut BTreeMap<String, String>) {
+        for name in ["HTTPS_PROXY", "https_proxy"] {
+            env.insert(name.into(), self.url.clone());
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            env.insert(name.into(), String::new());
+        }
+        env.insert(
+            "AGY_CA_CERT".into(),
+            self.ca_cert.to_string_lossy().into_owned(),
+        );
+    }
+
     pub(super) fn start(dir: &Path, route: Url, grant: String) -> io::Result<Self> {
         let (tls, ca_cert) = session_tls(dir)?;
         let upstream = reqwest::Client::builder()
