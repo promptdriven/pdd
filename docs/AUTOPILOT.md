@@ -94,6 +94,18 @@ pdd autopilot eject WORKFLOW.md
 
 Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base branch on GitHub (`origin/<base>`)** — never from an open pull request or uncommitted files.
 
+For the native local build, run `pdd autopilot tick --issue N --no-pr`. It investigates the issue, records proposed GitHub actions in the run bundle, and leaves local topic branches. Use `--dry-run` to preview triage. The local build stops at the verification handoff.
+
+| `WORKFLOW.md` setting | Local build behavior |
+| --- | --- |
+| `appears_twice_action` | `ask_human` asks a trusted person to choose a redesign or patch after a second occurrence. `auto_pr` builds the redesign locally. |
+| `prompt_space_handoff` | `auto-continue` continues to Code Space after the prompt checks. `pause-for-approval` stops with the Prompt Space branch. |
+| `pr_style` | `2-pr` stacks a Code Space branch on the Prompt Space branch. `1-pr` puts both commits on one branch. |
+| `max_batch_size` | Optional cap on the issue batch selected by the agent. |
+| `closed_history_days` | Investigation window for closed issues and merged pull requests. Defaults to 120 days. |
+| `deeper_context` | Optional lists of `sibling_repos`, `read_only_docs`, `read_only_logs`, and `mcp_servers`. These are read-only investigation inputs. On public repositories, they require a trusted issue author. |
+
+
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |

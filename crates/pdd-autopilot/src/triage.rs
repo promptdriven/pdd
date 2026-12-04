@@ -655,7 +655,11 @@ impl<'a> Preview<'a> {
             report["classification"] = classification;
             report["issue"] = issues[0]["number"].clone();
         }
+        let failed = builds
+            .iter()
+            .any(|result| result["status"] == "build-failed");
         if build {
+            report["ok"] = json!(!failed);
             report["builds"] = json!(builds);
             if explicit {
                 if let Some(status) = builds.first().and_then(|result| result.get("status")) {
@@ -671,7 +675,7 @@ impl<'a> Preview<'a> {
             .map(|key| format!("{key}={}", plan[key].as_array().map_or(0, Vec::len)))
             .collect::<Vec<_>>();
         Ok(make_reply(
-            0,
+            i32::from(failed),
             &format!(
                 "Triaged {} issue(s) across {shards} shard(s). {}\nEvidence: {}",
                 issues.len(),

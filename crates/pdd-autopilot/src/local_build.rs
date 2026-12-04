@@ -82,7 +82,13 @@ pub(crate) fn run(
             previously_notified: previously_notified.contains(&number),
             is_public,
         }
-        .run(&dir, &mut history)?;
+        .run(&dir, &mut history)
+        .unwrap_or_else(|error| {
+            json!({
+                "issue":number,"status":"build-failed","runDir":issue_bundle.dir(),
+                "error":crate::redaction::redact_outbound(&error, &[])
+            })
+        });
         issue_bundle.write_json("build.json", &result)?;
         results.push(result);
     }
