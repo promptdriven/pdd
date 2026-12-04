@@ -141,6 +141,12 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
             2,
         );
     }
+    if use_case
+        .as_deref()
+        .is_some_and(|value| !USE_CASES.contains(&value))
+    {
+        return fail("Choose personal, business, research, or enterprise.", 2);
+    }
     let request_timeout = Duration::from_secs(20);
     let mut snapshot = match send(opts, "GET", None, request_timeout) {
         Ok(snapshot) => snapshot,
@@ -220,5 +226,40 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
             0
         }
         Err(error) => service_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_arguments_return_usage_before_credentials_or_transport() {
+        let environment = BTreeMap::new();
+        let opts = RunCliOptions {
+            cwd: std::path::Path::new("."),
+            env: &environment,
+            package_root: None,
+            current_bin: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        for options in [
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("--status".to_owned(), OptionValue::Flag),
+                ("--wait".to_owned(), OptionValue::Flag),
+            ]),
+            BTreeMap::from([
+                ("--accept-terms".to_owned(), OptionValue::Flag),
+                (
+                    "--use-case".to_owned(),
+                    OptionValue::Text("invalid".to_owned()),
+                ),
+            ]),
+        ] {
+            assert_eq!(run(&options, &opts), 2);
+        }
     }
 }

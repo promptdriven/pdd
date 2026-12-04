@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { cloudAccountsRequest } from './cloud-client.mjs';
 
 const PATH = '/v1/accounts/request-access';
+const REQUEST_TIMEOUT_MS = 20_000;
 const TERMS = 'https://promptdriven.ai/terms-of-service';
 const USE_CASES = ['personal', 'business', 'research', 'enterprise'];
 const STATUSES = ['not_requested', 'pending', 'approved', 'rejected'];
@@ -49,8 +50,8 @@ export async function runRequestAccess(options, {
     if (snapshot.status === 'not_requested') stdout.write('Submit with pdd request-access.\n');
     if (snapshot.status === 'pending') stdout.write('Check later with pdd request-access --status.\n');
   };
-  const send = async (method, body) => {
-    const snapshot = await request(method, PATH, { cwd, env, body, maxRetries: 0 });
+  const send = async (method, body, timeoutMs = REQUEST_TIMEOUT_MS) => {
+    const snapshot = await request(method, PATH, { cwd, env, body, timeoutMs, maxRetries: 0 });
     if (!STATUSES.includes(snapshot?.status) || !snapshot.current_terms_version) {
       throw new Error('Invalid access snapshot');
     }
@@ -64,8 +65,9 @@ export async function runRequestAccess(options, {
         const remaining = deadline - now();
         if (remaining <= 0) return fail('Timed out while access was pending. Check with pdd request-access --status.');
         await pause(Math.min(15_000, remaining));
-        if (now() >= deadline) return fail('Timed out while access was pending. Check with pdd request-access --status.');
-        snapshot = await send('GET');
+        const remainingAfterPause = deadline - now();
+        if (remainingAfterPause <= 0) return fail('Timed out while access was pending. Check with pdd request-access --status.');
+        snapshot = await send('GET', undefined, Math.min(REQUEST_TIMEOUT_MS, remainingAfterPause));
       }
       show(snapshot);
       return snapshot.status === 'approved' ? 0 : 1;
@@ -110,27 +112,4 @@ export async function runRequestAccess(options, {
     if (error?.code === 'identity_conflict') return fail('Your GitHub identity has conflicting access records. Contact PDD support.');
     return fail('PDD Cloud could not complete this request. Check with pdd request-access --status.');
   }
-}
-
-// The interpreter owns admission. Convert its classified enrollment error
-// into CLI guidance at the HTTP seam, before the JS client formats it.
-export async function accessGuidanceFetch(input, init) {
-  const response = await fetch(input, init);
-  if (response.status !== 403) return response;
-  const type = response.headers.get('content-type') ?? '';
-  if (!type.includes('application/json')) return response;
-  const body = await response.clone().json().catch(() => null);
-  const error = body?.error;
-  const code = error?.code ?? body?.code;
-  if (!['no-cloud-access', 'signup-required'].includes(code)) return response;
-  const state = error?.details?.state ?? error?.details?.access_state ?? body.state;
-  const command = ['pending', 'rejected'].includes(state) ? 'pdd request-access --status' : 'pdd request-access';
-  const message = 'PDD Cloud access is required. Run ' + command + '.';
-  const headers = new Headers(response.headers);
-  headers.delete('content-length');
-  headers.delete('content-encoding');
-  return new Response(JSON.stringify({ ...body, error: { ...error, code: 'no-cloud-access', message } }), {
-    status: response.status,
-    headers,
-  });
 }

@@ -1261,6 +1261,17 @@ function wrapDirectProgramAdmittedFallbackStream(baseStderr, { cwd, promptArg, p
   });
 }
 
+function rewriteCloudAccessRefusal(body, status) {
+  if (status !== 403 || !isPlainObject(body)) return false;
+  const error = body.error;
+  const code = error?.code ?? body.code;
+  if (!['no-cloud-access', 'signup-required'].includes(code)) return false;
+  const state = error?.details?.state ?? error?.details?.access_state ?? body.state;
+  const command = ['pending', 'rejected'].includes(state) ? 'pdd request-access --status' : 'pdd request-access';
+  body.error = { ...error, code: 'no-cloud-access', message: `PDD Cloud access is required. Run ${command}.` };
+  return true;
+}
+
 function wrapFetchForLegacyCriteriaDiagnostic(baseFetch, cwd, ports) {
   if (typeof baseFetch !== 'function' || baseFetch.__pddLegacyCriteriaWrapped) return baseFetch;
   const wrapped = async (url, init) => {
@@ -1277,14 +1288,14 @@ function wrapFetchForLegacyCriteriaDiagnostic(baseFetch, cwd, ports) {
     }
     if (!bodyText) return res;
     const hasLegacyMismatch = bodyText.includes('story-criterion-mismatch');
-    if (!hasLegacyMismatch && !isRefusalStatus) return res;
+    if (!hasLegacyMismatch && !isRefusalStatus && res.status !== 403) return res;
     let parsed;
     try {
       parsed = JSON.parse(bodyText);
     } catch {
       return res;
     }
-    let mutated = false;
+    let mutated = rewriteCloudAccessRefusal(parsed, res.status);
     if (isRefusalStatus) {
       mutated = rewriteNestedErrorDetailsPayload(parsed, res.status) || mutated;
     }

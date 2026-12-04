@@ -1017,11 +1017,8 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         const runtime = await import('./runtime-seam.mjs');
         const forwardOptions = { ...plan.options };
         const action = plan.local === 'runtime-try' ? 'runTry' : 'check';
-        const accessGuidance = plan.local === 'runtime-check'
-          ? (await import('./accounts/request-access.mjs')).accessGuidanceFetch
-          : undefined;
         return await runtime[action]({ words: [...plan.operands], options: forwardOptions, cwd }, {
-          stdout, stderr, env, ...(accessGuidance ? { fetch: accessGuidance } : {}),
+          stdout, stderr, env,
         });
       } catch (error) {
         line(stderr, `pdd stopped with an internal error. If it sent checks, read them with pdd test --read. Do not send them again.${reason(error)}`);

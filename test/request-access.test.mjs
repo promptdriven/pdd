@@ -34,3 +34,20 @@ test('only an explicit submission sends consent and status remains read-only', a
   assert.deepEqual(calls.map(({ method }) => method), ['GET', 'POST', 'GET', 'GET']);
   assert.ok(messages.some((line) => line.includes('approved')));
 });
+
+test('the last wait poll is bounded by the remaining deadline', async () => {
+  let clock = 0;
+  const timeouts = [];
+  const io = {
+    stdin: { isTTY: false }, stdout: { write() {} }, stderr: { write() {} },
+    now: () => clock,
+    pause: async () => { clock = 599_500; },
+    request: async (method, path, options) => {
+      assert.equal(method, 'GET');
+      timeouts.push(options.timeoutMs);
+      return { status: timeouts.length === 1 ? 'pending' : 'approved', current_terms_version: 'v1' };
+    },
+  };
+  assert.equal(await runRequestAccess({ '--wait': true }, io), 0);
+  assert.deepEqual(timeouts, [20_000, 500]);
+});
