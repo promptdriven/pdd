@@ -31,6 +31,7 @@ use crate::live_local::{
     compile_local_manifest, manifest_is_in_source, parse_local_json,
     prompt_terminal_write_confirmation, validate_live_local_cli_options, LiveLocalOptions,
 };
+use pdd_core::discovery::markdown_refs::mask_markdown_prose;
 use pdd_core::discovery::{discover_project, read_prompt, select_tests, MatchedTest};
 use pdd_core::ownership::normalize_candidate_rel;
 use pdd_core::prompt_meta::interface_blocks;
@@ -105,7 +106,8 @@ pub fn is_plain_prose_hybrid_ui_prompt(source: &str) -> bool {
     plain_prose_render_re().is_match(source) && plain_prose_handle_event_re().is_match(source)
 }
 
-/// Port of `runtime-client.mjs::isPlainProseUiPromptText`.
+/// Port of `runtime-client.mjs::isPlainProseUiPromptText`, plus the `## Appearance`
+/// `.ui.svg` image-link signal (#3868).
 pub fn is_plain_prose_ui_prompt_text(source: &str) -> bool {
     if source.is_empty()
         || !interface_blocks(source).is_empty()
@@ -119,6 +121,47 @@ pub fn is_plain_prose_ui_prompt_text(source: &str) -> bool {
         || low.contains("<main")
         || low.contains("html")
         || low.contains("data-pdd-op")
+        || (low.contains(".ui.svg") && links_appearance_ui_svg(source))
+}
+
+fn markdown_heading_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$").expect("re"))
+}
+
+fn ui_svg_image_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)!\[[^\]\n]*\]\(\s*<?([^\s<>()]+\.ui\.svg)(?:[?#][^\s<>()]*)?>?(?:\s+"[^"\n]*")?\s*\)"#)
+            .expect("re")
+    })
+}
+
+/// #3868: an image link to a local `.ui.svg` under an h2/h3 `Appearance` heading
+/// (outside code fences, comments and code spans) marks a plain-prose UI screen.
+fn links_appearance_ui_svg(source: &str) -> bool {
+    let masked = mask_markdown_prose(source);
+    let mut open_level: Option<usize> = None;
+    for line in masked.lines() {
+        if let Some(caps) = markdown_heading_re().captures(line) {
+            let level = caps[1].len();
+            if open_level.is_some_and(|open| level <= open) {
+                open_level = None;
+            }
+            if (level == 2 || level == 3) && caps[2].trim().eq_ignore_ascii_case("appearance") {
+                open_level = Some(level);
+            }
+            continue;
+        }
+        if open_level.is_some()
+            && ui_svg_image_link_re()
+                .captures_iter(line)
+                .any(|caps| !caps[1].contains(':') && !caps[1].starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn http_route_title_re() -> &'static Regex {
