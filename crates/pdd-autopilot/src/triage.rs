@@ -11,6 +11,7 @@ use crate::parallel::{
     evaluate_machine_headroom, extract_touched_files, has_file_conflict, read_active_workers,
     ResourceLimits, WorkerScope,
 };
+use crate::redaction::redact_outbound;
 use crate::run_bundle::{stage_relative, RunBundle};
 use crate::runner::{remove_issue_worktree, run_git_env};
 use crate::workflow::WorkflowConfig;
@@ -353,7 +354,7 @@ impl<'a> Preview<'a> {
         let mut previously_notified = BTreeSet::new();
         for issue in issues {
             let number = issue["number"].as_u64().ok_or("Issue lacks a number")?;
-            let comments = if issue["comments"].as_u64() == Some(0) {
+            let comments = if !is_tick || issue["comments"].as_u64() == Some(0) {
                 Vec::new()
             } else {
                 list_pages(
@@ -380,10 +381,20 @@ impl<'a> Preview<'a> {
                 previously_notified.insert(number);
             }
             stripped += trusted.stripped_count;
-            quarantined.push(
-                json!({"number": number, "title":issue["title"], "body":issue["body"],
-                "labels":issue["labels"],"comments":fmt_comments(&trusted.trusted_comments)}),
-            );
+            let labels: Vec<_> = issue["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label.as_str().or_else(|| label["name"].as_str()))
+                .collect();
+            let body: String = redact_outbound(issue["body"].as_str().unwrap_or(""), &[])
+                .chars()
+                .take(4000)
+                .collect();
+            quarantined.push(json!({
+                "number": number, "title":issue["title"].as_str().unwrap_or(""),
+                "body":body, "labels":labels, "comments":fmt_comments(&trusted.trusted_comments),
+            }));
         }
         let issue_data = if explicit {
             quarantined.first().cloned().unwrap_or(Value::Null)
@@ -426,8 +437,8 @@ impl<'a> Preview<'a> {
                 self.input.env,
             )?;
             let context = json!({"repo":self.repo.full_name,"base_branch":self.cfg.base,
-                "repo_files":files.lines().take(2000).collect::<Vec<_>>(),
-                "recent_commits":list_recent_commits(self.input.cwd, &self.cfg.base, self.input.env)});
+                "repo_files":files.lines().take(400).collect::<Vec<_>>(),
+                "recent_commits":list_recent_commits(self.input.cwd, &self.cfg.base, self.input.env).into_iter().take(25).collect::<Vec<_>>()});
             if explicit {
                 let mut payload = context.clone();
                 payload["issue"] = quarantined[0].clone();

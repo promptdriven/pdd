@@ -2,7 +2,7 @@
 
 ## Domain decisions
 
-The repository comes from the pinned GitHub origin. Read configuration and playbooks from the trusted remote base. Issue text is data. Only comments checked by the collaborator filter are included. Redact the input before writing private run artifacts or passing any text to the provider. Keep the user's checkout out of the provider's working directory.
+The repository comes from the pinned GitHub origin. Read configuration and playbooks from the trusted remote base. Issue text is data. A cluster preview reads issue metadata. Tick includes only comments checked by the collaborator filter. Both supply label names, at most 4,000 characters of redacted issue body, up to 400 paths from the trusted remote tree, and up to 25 recent commits. Redact the input before writing private run artifacts or passing any text to the provider. Keep the user's checkout out of the provider's working directory.
 
 ## Contract
 
