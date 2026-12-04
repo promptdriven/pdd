@@ -25,22 +25,28 @@ fn cross_family_requirement_holds_for_all_installed_sets() {
                 for require_cross in [true, false] {
                     config.require_cross_family_in_auto = require_cross;
                     for mode in ["observe", "auto"] {
-                        let result = select_reviewer_provider(
-                            &config,
-                            Some(builder),
-                            Some(mode),
-                            Some(true),
-                            Some(&available),
-                        );
-                        if available.is_empty()
-                            || (mode == "auto" && require_cross && !has_other_family)
-                        {
-                            assert!(result.is_err());
-                        } else {
-                            let chosen = result.unwrap();
-                            assert!(available.contains(&chosen.reviewer_name));
-                            assert_eq!(chosen.cross_family, has_other_family);
-                            assert_eq!(chosen.provider.family != *family, has_other_family);
+                        for allow_same in [false, true] {
+                            let result = select_reviewer_provider(
+                                &config,
+                                Some(builder),
+                                Some(mode),
+                                Some(allow_same),
+                                Some(&available),
+                            );
+                            if available.is_empty()
+                                || (!has_other_family
+                                    && match mode {
+                                        "auto" => require_cross,
+                                        _ => !allow_same && available.len() > 1,
+                                    })
+                            {
+                                assert!(result.is_err());
+                            } else {
+                                let chosen = result.unwrap();
+                                assert!(available.contains(&chosen.reviewer_name));
+                                assert_eq!(chosen.cross_family, has_other_family);
+                                assert_eq!(chosen.provider.family != *family, has_other_family);
+                            }
                         }
                     }
                 }

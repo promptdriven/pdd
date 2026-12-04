@@ -18,7 +18,7 @@ pub fn autopilot_state_root(env: &BTreeMap<String, String>) -> PathBuf {
 fn env_secret_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$|webhook|private[_-]?key|signing[_-]?key|access[_-]?key|dsn")
+        Regex::new(r"(?i)^pdd_codex_gateway_grant$|token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$|webhook|private[_-]?key|signing[_-]?key|access[_-]?key|dsn")
             .expect("valid re")
     })
 }
@@ -115,7 +115,7 @@ fn scrub_prefixed_kv(text: &str) -> String {
     static KV_RE: OnceLock<Regex> = OnceLock::new();
     let re = KV_RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(^|[^A-Za-z0-9_])((?:[A-Za-z0-9_][A-Za-z0-9_-]{0,63})?_(?:token|secret|password|passwd|credential|cookie|auth|(?:api|private|signing|access|secret|encryption|master|auth|session|webhook)[_-]key)|(?:api|private|signing|access|secret|encryption|master|auth|session|webhook)[_-]key)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;&"'<>]+)"#,
+            r#"(?i)(^|[^A-Za-z0-9_])(pdd_codex_gateway_grant|(?:[A-Za-z0-9_][A-Za-z0-9_-]{0,63})?_(?:token|secret|password|passwd|credential|cookie|auth|(?:api|private|signing|access|secret|encryption|master|auth|session|webhook)[_-]key)|(?:api|private|signing|access|secret|encryption|master|auth|session|webhook)[_-]key)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;&"'<>]+)"#,
         )
         .expect("valid kv re")
     });

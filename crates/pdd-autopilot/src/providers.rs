@@ -300,6 +300,23 @@ pub fn select_reviewer_provider(
     })
 }
 
+impl ReviewerSelection {
+    pub(crate) fn description(&self, configured: &str) -> String {
+        let reason = match self.reason.as_str() {
+            "configured-cross-family" => "configured reviewer is from a different family".into(),
+            "auto-cross-family" if !configured.is_empty() => {
+                format!("a different family took priority over {configured}. The selected CLI uses its own model and effort settings")
+            }
+            "auto-cross-family" => "a different family was available".into(),
+            "auto-single-cli-override" => {
+                "auto mode allows same-family review by configuration".into()
+            }
+            _ => "observe mode allows a fresh same-family review".into(),
+        };
+        format!("Reviewer {} selected because {reason}.", self.reviewer_name)
+    }
+}
+
 pub struct BuildInvocationOptions<'a> {
     pub provider_name: &'a str,
     pub provider_config: &'a ProviderConfig,
@@ -315,7 +332,7 @@ pub struct BuildInvocationOptions<'a> {
 pub fn build_provider_invocation(
     opts: &BuildInvocationOptions<'_>,
 ) -> Result<ProviderInvocation, ProviderError> {
-    build_stage_invocation(opts, None, None).map(|(inv, _)| inv)
+    build_stage_invocation(opts, None).map(|(inv, _)| inv)
 }
 
 fn has_provider_flag(args: &[String], flag: &str) -> bool {
@@ -327,7 +344,6 @@ fn has_provider_flag(args: &[String], flag: &str) -> bool {
 pub(crate) fn build_stage_invocation(
     opts: &BuildInvocationOptions<'_>,
     effort: Option<&str>,
-    run_dir: Option<&Path>,
 ) -> Result<(ProviderInvocation, bool), ProviderError> {
     let base_argv = if opts.read_only {
         &opts.provider_config.read_only_cmd
@@ -353,7 +369,7 @@ pub(crate) fn build_stage_invocation(
                 "--fork-session",
             ],
         ),
-        "codex" | "pdd-codex" => (Some("--ephemeral"), &["resume", "fork"]),
+        "codex" => (Some("--ephemeral"), &["resume", "fork"]),
         "agy" => (
             None,
             &["--continue", "-c", "--conversation", "--resume", "-r"],
@@ -365,7 +381,7 @@ pub(crate) fn build_stage_invocation(
     let effort_flags = effort
         .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
         .and_then(|effort| match exe {
-            "codex" | "pdd-codex"
+            "codex"
                 if !rest
                     .iter()
                     .any(|arg| arg.contains("model_reasoning_effort")) =>
@@ -382,17 +398,8 @@ pub(crate) fn build_stage_invocation(
             }
             _ => None,
         });
-    let add_dir = run_dir.and_then(Path::to_str).filter(|path| {
-        !path.starts_with('-')
-            && !has_ctrl(path)
-            && !has_flag("--add-dir")
-            && (exe == "agy" || (!opts.read_only && matches!(exe, "codex" | "pdd-codex")))
-    });
     if let Some(flag) = blank {
         argv = splice_flags(&argv, &[flag.into()], cmd_start);
-    }
-    if let Some(path) = add_dir {
-        argv = splice_flags(&argv, &["--add-dir".into(), path.into()], cmd_start);
     }
     let injected_effort = effort_flags.is_some();
     if let Some(flags) = effort_flags {

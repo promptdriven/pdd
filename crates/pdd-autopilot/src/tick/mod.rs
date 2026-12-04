@@ -172,6 +172,36 @@ struct CandidateEntry {
     touched_files: Vec<String>,
 }
 
+fn with_reviewer_selection(
+    mut reply: AutopilotCommandReply,
+    selection: Option<&str>,
+    as_json: bool,
+) -> AutopilotCommandReply {
+    if let Some(selection) = selection {
+        if let Some(Value::Object(payload)) = reply.json.as_mut() {
+            payload.insert("reviewerSelection".into(), json!(selection));
+            if as_json {
+                let body = serde_json::to_string_pretty(payload).unwrap_or_default();
+                if reply.exit_code == 0 {
+                    reply.stdout = body;
+                } else {
+                    reply.stderr = body;
+                }
+            }
+        }
+        if !as_json {
+            let stream = if reply.exit_code == 0 {
+                &mut reply.stdout
+            } else {
+                &mut reply.stderr
+            };
+            stream.push('\n');
+            stream.push_str(selection);
+        }
+    }
+    reply
+}
+
 struct CandidateOutcome {
     reply: AutopilotCommandReply,
     is_triage_item: bool,
@@ -913,6 +943,7 @@ fn process_candidate(
     let mut final_head: Option<String> = None;
     let mut final_changed: Vec<String> = Vec::new();
     let mut final_receipts: Option<GateReceipts> = None;
+    let mut reviewer_selection = None;
     let mut solve_summary = String::new();
     let mut early_reply: Option<AutopilotCommandReply> = None;
 
@@ -1132,6 +1163,7 @@ fn process_candidate(
                 return Err((1, e.message, e.code));
             }
         };
+        reviewer_selection = Some(rev_sel.description(&cfg.providers.reviewer));
         let rev_res = run_stage(
             input,
             "review",
@@ -1207,10 +1239,14 @@ fn process_candidate(
             }
             drop(worker_guard);
             return Ok(CandidateOutcome {
-                reply: make_reply(
-                    0,
-                    &format!("Local verification completed for #{issue_num}."),
-                    json!({"ok": true, "status": "verified-local", "issue": issue_num, "headSha": head_sha}),
+                reply: with_reviewer_selection(
+                    make_reply(
+                        0,
+                        &format!("Local verification completed for #{issue_num}."),
+                        json!({"ok": true, "status": "verified-local", "issue": issue_num, "headSha": head_sha}),
+                        as_json,
+                    ),
+                    reviewer_selection.as_deref(),
                     as_json,
                 ),
                 is_triage_item: false,
@@ -1317,6 +1353,7 @@ fn process_candidate(
     drop(worker_guard);
     finish_claim();
     reply.map(|rep| {
+        let rep = with_reviewer_selection(rep, reviewer_selection.as_deref(), as_json);
         let outage = rep
             .json
             .as_ref()
@@ -1622,14 +1659,22 @@ fn execute_parallel_tick(
     m.insert("prunedWorktrees".to_string(), json!(all_pruned));
     log_tick_entry(ctx, m);
 
+    let mut summary = format!(
+        "Parallel tick complete: {} completed, {} deferred, {} throttled.",
+        outcomes.len(),
+        deferred.len(),
+        throttled.len()
+    );
+    if !ctx.as_json {
+        for outcome in &outcomes {
+            if let Some(selection) = outcome["reviewerSelection"].as_str() {
+                summary.push_str(&format!("\nIssue #{}: {selection}", outcome["issue"]));
+            }
+        }
+    }
     Ok(ParallelTickResult::Reply(make_reply(
         if all_failed { 1 } else { 0 },
-        &format!(
-            "Parallel tick complete: {} completed, {} deferred, {} throttled.",
-            outcomes.len(),
-            deferred.len(),
-            throttled.len()
-        ),
+        &summary,
         json!({
             "ok": !all_failed,
             "subcommand": "tick",

@@ -31,16 +31,7 @@ pub(crate) fn probe(
     let trusted = normalize_base_ref(&base).map_err(|e| e.message)?;
     let mut workflow = load_workflow(&repo, Some(&base)).map_err(|e| e.message)?;
     configure_workflow(&mut workflow, settings.as_ref());
-    let mut config = workflow.config;
-    if let Some(settings) = &settings {
-        config.machine_roles = Some(settings["roles"].clone());
-        if let Some(preferred) = settings["roles"]["reviewer"]["cli"]
-            .as_str()
-            .filter(|name| config.providers.entries.contains_key(*name))
-        {
-            config.providers.reviewer = preferred.into();
-        }
-    }
+    let config = workflow.config;
     let available = probe_available_providers(&config, input.env);
     let matching_role = |name: &str| {
         config.machine_roles.as_ref().and_then(|roles| {
@@ -57,19 +48,38 @@ pub(crate) fn probe(
         })
         .or_else(|| available.first())
         .ok_or("No executable provider from the machine and workflow settings")?;
-    let (name, cross_family) = if role == "reviewer" {
+    let (name, cross_family, reviewer_reason, selection_note) = if role == "reviewer" {
         let selected =
             select_reviewer_provider(&config, Some(builder), None, None, Some(&available))
                 .map_err(|e| e.message)?;
-        (selected.reviewer_name, Some(selected.cross_family))
+        let note = selected.description(&config.providers.reviewer);
+        (
+            selected.reviewer_name,
+            Some(selected.cross_family),
+            Some(selected.reason),
+            Some(note),
+        )
     } else {
-        (matching_role(role).unwrap_or(builder).to_string(), None)
+        (
+            matching_role(role).unwrap_or(builder).to_string(),
+            None,
+            None,
+            None,
+        )
     };
+    let requested_cli = config
+        .machine_roles
+        .as_ref()
+        .and_then(|roles| roles[role]["cli"].as_str())
+        .filter(|cli| !cli.is_empty());
+    let fallback_note = requested_cli
+        .filter(|cli| *cli != name && !available.iter().any(|provider| provider == *cli))
+        .map(|cli| format!("The {role} provider {cli} is unavailable. Using {name} with its own model and effort settings."));
     let role_config = config
         .machine_roles
         .as_ref()
         .map(|roles| &roles[role])
-        .filter(|entry| entry["cli"].as_str() == Some(&name));
+        .filter(|_| requested_cli == Some(&name));
     let mut provider = config.providers.entries[&name].clone();
     provider.account_pool.clear();
     let bundle = RunBundle::create(input.env, &repo.to_string_lossy(), true)?;
@@ -81,12 +91,10 @@ pub(crate) fn probe(
         "Read-only provider probe. Report probe success as JSON.\n",
     )?;
     bundle.write_json(&stage_relative(role, "input.json")?, &payload)?;
-    let raw_output = format!(".pdd-probe-{}.json", uuid::Uuid::new_v4().simple());
     let prompt = format!(
         "This is a read-only PDD provider probe for the {role} role.\n\
          Read no files and use no tools.\n\
-         Print this JSON object on stdout: {{\"probe\":true}}\n\
-         The runner also recognizes a stage handoff at {raw_output} for CLI fixtures.\n"
+         Print this JSON object on stdout: {{\"probe\":true}}\n"
     );
     bundle.write_text(&stage_relative(role, "starter-prompt.md")?, &prompt)?;
 
@@ -118,7 +126,7 @@ pub(crate) fn probe(
         env: input.env,
         model_override: role_config.and_then(|entry| entry["model"].as_str()),
         effort: role_config.and_then(|entry| entry["effort"].as_str()),
-        out_json_relative: Some(&raw_output),
+        accept_file_handoff: true,
         bundle: Some(&bundle),
         log_file_path: None,
         timeout_ms_override: Some(timeout_ms.min(config.timeout_minutes as u64 * 60_000)),
@@ -153,20 +161,24 @@ pub(crate) fn probe(
     let report = json!({
         "ok":ok, "role":role, "provider":name, "crossFamily":cross_family,
         "runDir":bundle.dir(), "failure":failure, "durationMs":result.duration_ms,
+        "reviewerReason":reviewer_reason, "reviewerSelection":selection_note, "providerFallback":fallback_note,
         "failureBucket":result.failure.as_ref().map(|f| f.bucket.as_str()),
     });
     let mut event = report.as_object().cloned().unwrap_or_default();
     event.insert("event".into(), Value::String("provider-probe".into()));
     bundle.append_event(event)?;
-    let message = if let Some(reason) = failure {
+    let mut message = if let Some(reason) = failure {
         format!("{name} {role} probe failed ({reason})")
     } else {
         format!("{name} {role} probe passed")
     };
+    for note in [fallback_note, selection_note].into_iter().flatten() {
+        message.push_str(&format!("\n{note}"));
+    }
     bundle.write_text("verify-proof.md", &format!("{message}\n"))?;
     Ok(make_reply(
         if ok { 0 } else { 1 },
-        &format!("{message}. Evidence is in {}.", stage_dir.display()),
+        &format!("{message}\nEvidence is in {}.", stage_dir.display()),
         report,
         as_json,
     ))

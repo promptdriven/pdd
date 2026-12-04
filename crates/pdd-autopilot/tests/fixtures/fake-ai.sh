@@ -6,13 +6,14 @@ if [ "${1:-}" = login ] || [ "${1:-}" = auth ]; then
 fi
 
 fixture_dir=${0%/*}
-prompt=$(cat)
-if [ -n "${GH_TOKEN:-}${OPENAI_API_KEY:-}${CUSTOM_SECRET:-}" ]; then
+cat >/dev/null
+if [ -n "${GH_TOKEN:-}${OPENAI_API_KEY:-}${CUSTOM_SECRET:-}${PDD_CODEX_GATEWAY_GRANT:-}" ]; then
     printf '%s\n' 'A credential reached the provider' >&2
     exit 6
 fi
 
-case "$(cat "$fixture_dir/mode" 2>/dev/null || true)" in
+mode=$(cat "$fixture_dir/mode" 2>/dev/null || true)
+case "$mode" in
     hang)
         sleep 90 &
         printf '%s\n' "$!" >"$fixture_dir/child.pid"
@@ -26,6 +27,18 @@ case "$(cat "$fixture_dir/mode" 2>/dev/null || true)" in
             fi
         done
         ;;
+    codex-effort)
+        printf '%s\n' "${PDD_STAGE_OUT:-}" >>"$fixture_dir/attempts"
+        for arg do
+            case "$arg" in
+                model_reasoning_effort=*)
+                    printf '%s\n' '{"probe":true,"source":"stale"}' >"$PDD_STAGE_OUT"
+                    printf '%s\n' '{"type": "error", "message": "Configured value is not supported by this model", "param": "reasoning.effort"}' >&2
+                    exit 2
+                    ;;
+            esac
+        done
+        ;;
     outage)
         printf '%s\n' 'HTTP 429' >&2
         exit 1
@@ -33,9 +46,11 @@ case "$(cat "$fixture_dir/mode" 2>/dev/null || true)" in
 esac
 
 token=ghp_1234567890abcdef1234567890abcdef1234
-handoff=$(printf '%s\n' "$prompt" | sed -n 's/.* at \(\.pdd-probe-[a-f0-9]*\.json\) for CLI fixtures\..*/\1/p')
-if [ -n "$handoff" ]; then
-    printf '{"probe":true,"source":"file","token":"%s"}\n' "$token" >"$handoff"
+if [ -n "${PDD_STAGE_OUT:-}" ] && [ "$mode" != codex-effort ]; then
+    printf '{"probe":true,"source":"file","token":"%s"}\n' "$token" >"$PDD_STAGE_OUT"
+fi
+if [ -f "$fixture_dir/grant" ]; then
+    cat "$fixture_dir/grant" >&2
 fi
 printf 'fixture stderr: %s\n' "$token" >&2
 printf '{"probe":true,"source":"stdout","token":"%s"}\n' "$token"

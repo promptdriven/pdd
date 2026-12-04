@@ -112,7 +112,12 @@ fn provider_scoped_keys(provider_name: Option<&str>) -> &'static [&'static str] 
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("codex") => &["CODEX_HOME", "OPENAI_BASE_URL", "PDD_CLOUD_STEP_ISOLATED"],
+        Some("codex") => &[
+            "CODEX_HOME",
+            "PDD_CODEX_GATEWAY_GRANT",
+            "OPENAI_BASE_URL",
+            "PDD_CLOUD_STEP_ISOLATED",
+        ],
         Some("claude") => &[
             "CLAUDE_CONFIG_DIR",
             "ANTHROPIC_BASE_URL",
@@ -674,12 +679,20 @@ pub struct RunStageOptions<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub model_override: Option<&'a str>,
     pub effort: Option<&'a str>,
-    pub out_json_relative: Option<&'a str>,
+    pub accept_file_handoff: bool,
     pub bundle: Option<&'a RunBundle>,
     pub log_file_path: Option<&'a str>,
     pub timeout_ms_override: Option<u64>,
     pub stall_timeout_ms_override: Option<u64>,
     pub now_override_ms: Option<i64>,
+}
+
+fn remove_stage_handoff(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not clear stage handoff: {error}")),
+    }
 }
 
 pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResult, String> {
@@ -708,10 +721,12 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .clamp(10, timeout_ms);
     let max_cost_usd = opts.config.max_cost_usd.clamp(0.0001, 500.0);
 
+    let mut provider_env = opts.env.clone();
+    provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
     let mut account = acquire_provider_account(&AcquireProviderAccountOptions {
         provider_config: opts.provider_config,
         cwd: opts.worktree_path,
-        env: opts.env,
+        env: &provider_env,
         state_root: Some(&state_root),
         pool_path: None,
         holder_id: "autopilot",
@@ -773,11 +788,15 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     } else {
         opts.provider_name
     };
-    let mut provider_env = opts.env.clone();
     if let Some(account_env) = &account.env {
         provider_env.extend(account_env.clone());
     }
+    // A custom provider can reuse a pool login directory but not its Codex grant.
+    if prov_lo != "codex" {
+        provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
+    }
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
+    register_env_secrets(&child_env, &[]);
     restrict_git_transport(&mut child_env, false);
     child_env.remove("PDD_AUTOPILOT_LOW_PRIORITY");
     if opts.config.os_low_priority {
@@ -787,6 +806,14 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     let started = std::time::Instant::now();
     let prompt = redact_outbound(opts.prompt, &[]);
     let execute = |effort, remaining, output_bytes| {
+        let mut attempt_env = child_env.clone();
+        let handoff = opts
+            .accept_file_handoff
+            .then(|| format!(".pdd-stage-{}.json", Uuid::new_v4().simple()));
+        if let Some(relative) = &handoff {
+            remove_stage_handoff(&opts.worktree_path.join(relative))?;
+            attempt_env.insert("PDD_STAGE_OUT".into(), relative.clone());
+        }
         let (inv, injected) = build_stage_invocation(
             &BuildInvocationOptions {
                 provider_name: opts.provider_name,
@@ -800,7 +827,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
                 extra_args: &extra_args,
             },
             effort,
-            opts.bundle.map(RunBundle::dir),
         )
         .map_err(|e| e.message)?;
         let mut full_argv = vec![inv.bin.clone()];
@@ -818,7 +844,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
                 &inv.bin,
                 &inv.args,
                 opts.worktree_path,
-                &child_env,
+                &attempt_env,
                 &inv.stdin_text,
                 remaining,
                 Some(stall_timeout_ms.min(remaining)),
@@ -835,13 +861,23 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         let exe = unwrap_env_argv(&full_argv, None)
             .map(|u| u.exe)
             .unwrap_or_default();
-        let parsed = parse_provider_output(
+        let mut parsed = parse_provider_output(
             opts.provider_name,
             Some(&exe),
             &proc.stdout,
             &proc.stderr,
             proc.exit_code,
         );
+        if let Some(relative) = handoff {
+            let file_json = (proc.exit_code == Some(0))
+                .then(|| read_safe_utf8(opts.worktree_path, &relative, MAX_OUTPUT_BYTES))
+                .flatten()
+                .and_then(|raw| parse_output_object(&raw));
+            remove_stage_handoff(&opts.worktree_path.join(relative))?;
+            if let Some(value) = file_json {
+                parsed.json = Some(value);
+            }
+        }
         Ok::<_, String>((proc, parsed, injected))
     };
 
@@ -851,12 +887,13 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
         let bytes = MAX_OUTPUT_BYTES.saturating_sub(proc.stdout.len() + proc.stderr.len());
         let unsupported = EFFORT_ERROR.get_or_init(|| {
-            Regex::new(
-                r"(?i)(?:(?:unknown|unexpected|unrecognized) (?:argument|option|flag)[^
-]*--effort|--effort (?:is not supported|is not recognized)|invalid model selection[^
-]*--effort)",
-            )
-            .expect("effort error regex")
+            Regex::new(r"(?ix)
+                (?:unknown|unexpected|unrecognized)\s+(?:argument|option|flag)[^\r\n]*--effort
+                | --effort\s+is\s+(?:not\s+supported|not\s+recognized)
+                | invalid\s+model\s+selection[^\r\n]*--effort
+                | (?:model_reasoning_effort|reasoning[.\x20_-]+effort)[^\r\n]*(?:invalid|unsupported|not\s+(?:supported|allowed)|unknown)
+                | (?:invalid|unsupported|unknown|unrecognized|not\s+(?:supported|allowed)|does\s+not\s+support)[^\r\n]*(?:model_reasoning_effort|reasoning[.\x20_-]+effort)
+            ").expect("effort error regex")
         });
         if *injected
             && proc.exit_code.is_some_and(|code| code != 0)
@@ -864,13 +901,23 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             && !proc.output_limit_exceeded
             && !proc.timed_out
             && !proc.stalled
+            && parsed.json.is_none()
             && parsed.usage.is_none()
             && parsed.num_turns.unwrap_or(0) == 0
             && remaining >= 10
             && bytes > 0
             && (unsupported.is_match(&proc.stderr) || unsupported.is_match(&proc.stdout))
         {
-            execute(None, remaining, bytes)
+            let warning = "Provider rejected the configured effort. Retrying with its default effort.";
+            if let Some(bundle) = opts.bundle {
+                bundle.append_event(
+                    json!({"event":"provider-warning", "stage":opts.stage, "warning":warning})
+                        .as_object().unwrap().clone(),
+                )?;
+            }
+            let (proc, mut parsed, injected) = execute(None, remaining, bytes)?;
+            parsed.warnings.push(warning.into());
+            Ok((proc, parsed, injected))
         } else {
             Ok(first)
         }
@@ -884,13 +931,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             return Err(redact_outbound(&err, &[]));
         }
     };
-    if let Some(value) = opts
-        .out_json_relative
-        .and_then(|path| read_safe_utf8(opts.worktree_path, path, MAX_OUTPUT_BYTES))
-        .and_then(|raw| parse_output_object(&raw))
-    {
-        parsed.json = Some(value);
-    }
     let mut cap_exceeded = proc.cap_exceeded.clone();
     if cap_exceeded.is_none() && parsed.num_turns.is_some_and(|nt| nt > max_turns) {
         cap_exceeded = Some("max_turns".to_string());
