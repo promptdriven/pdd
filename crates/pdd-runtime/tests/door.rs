@@ -57,12 +57,15 @@ fn run(repo: &TempDir) -> (i32, Value, String) {
 
 const SCENARIO: &str = r#"{
     "entry_path":"prompts/tally.prompt.md",
-    "initial_world":{"total":922337203685477580800},
+    "initial_world":{"total":922337203685477580800,"tags":[922337203685477580801]},
     "simulation":{"pay.charge":{"action":"fixture.lookup","cases":[{"result":3}]}},
     "steps":[
         {"id":"add","op":"add","input":{"n":922337203685477580801},
          "checks":{"1":[["result","/n","=",922337203685477580801],
                          ["world","/total","=",1844674407370955161601],
+                         ["world","/tags","contains",922337203685477580801],
+                         ["world","/tags","not_contains",922337203685477580802],
+                         ["result","","contains","n"],
                          ["calls","pay.charge","=",2],
                          ["calls","internal:receipt","=",0],
                          ["calls","/resources","count",1]]}},

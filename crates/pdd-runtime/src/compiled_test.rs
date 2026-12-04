@@ -17,8 +17,8 @@ use crate::check::ergonomics::{
 };
 use binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeBinding};
 use checks::{
-    evaluate_code_check, resolve_step_input_refs, CodeCheckResult, PriorStepOutcome,
-    StepObservation,
+    evaluate_code_check, evaluate_door_check, resolve_step_input_refs, CodeCheckResult,
+    PriorStepOutcome, StepObservation,
 };
 use door::{step_simulation, DoorSession};
 use exact_json::{
@@ -444,7 +444,11 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+fn grade_step_checks(
+    step: &ExactValue,
+    obs: &StepObservation<'_>,
+    evaluate: impl Fn(&ExactValue, &StepObservation<'_>) -> CodeCheckResult,
+) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)
@@ -454,7 +458,7 @@ fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue
         .and_then(ExactValue::as_array)
         .unwrap_or(&[])
         .iter()
-        .map(|c| evaluate_code_check(c, obs))
+        .map(|c| evaluate(c, obs))
         .collect();
 
     let expected_error = step.has_key("expected_error");
@@ -1172,7 +1176,7 @@ pub fn execute_code_test_report(
                                 world_available: true,
                                 calls_available: true,
                             };
-                            grade_step_checks(step, &obs)
+                            grade_step_checks(step, &obs, evaluate_door_check)
                         }
                         Err(reason) => {
                             door_session = None;
@@ -1264,7 +1268,10 @@ pub fn execute_code_test_report(
                         world_available: false,
                         calls_available: false,
                     };
-                    steps_out.push((Some(test.path().to_string()), grade_step_checks(step, &obs)));
+                    steps_out.push((
+                        Some(test.path().to_string()),
+                        grade_step_checks(step, &obs, evaluate_code_check),
+                    ));
                 }
                 TransportOutcome::Error { error, .. } => {
                     prior_results
@@ -1279,7 +1286,10 @@ pub fn execute_code_test_report(
                         world_available: false,
                         calls_available: false,
                     };
-                    steps_out.push((Some(test.path().to_string()), grade_step_checks(step, &obs)));
+                    steps_out.push((
+                        Some(test.path().to_string()),
+                        grade_step_checks(step, &obs, evaluate_code_check),
+                    ));
                 }
             }
         }
