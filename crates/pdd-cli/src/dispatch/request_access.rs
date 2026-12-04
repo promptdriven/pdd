@@ -147,7 +147,7 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
     {
         return fail("Choose personal, business, research, or enterprise.", 2);
     }
-    let request_timeout = Duration::from_secs(20);
+    let request_timeout = Duration::from_secs(65);
     let mut snapshot = match send(opts, "GET", None, request_timeout) {
         Ok(snapshot) => snapshot,
         Err(error) => return service_error(error),
