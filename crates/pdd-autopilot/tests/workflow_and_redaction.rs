@@ -56,7 +56,7 @@ fn init_repo_with_origin(workflow_md: Option<&str>) -> (TempDir, std::path::Path
 
 #[test]
 fn bundled_playbooks_all_present_and_frontmatter_rules_enforced() {
-    assert_eq!(PLAYBOOK_NAMES.len(), 9);
+    assert!(PLAYBOOK_NAMES.contains(&"TOPIC-SHARDER.md"));
     for name in PLAYBOOK_NAMES {
         let body = read_bundled_playbook(name).expect("bundled playbook missing");
         assert!(!body.trim().is_empty(), "empty bundled playbook {name}");

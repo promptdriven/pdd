@@ -94,11 +94,39 @@ fn cmd_cluster(
             worktree_root: &wt_root,
             limits: &limits,
         };
-        let issues = crate::triage::open_issues(gh, state_root, &repo, limit)
-            .map_err(|err| (1, err, "issue_read_failed".into()))?;
-        return preview
-            .run(&issues, false, &[])
-            .map_err(|err| (1, err, "cluster_failed".into()));
+        let lock = crate::claims::acquire_local_tick_lock(
+            &state_root.join("locks").join(format!(
+                "{}.tick.lock",
+                pdd_infra::fs_safe::short_hash(&repo.full_name.to_ascii_lowercase())
+            )),
+            wf.config.timeout_minutes.max(30) * 60_000,
+            input.now_override_ms,
+            None,
+        )
+        .map_err(|err| (1, err, "lock_error".into()))?;
+        if !lock.acquired {
+            return Ok(make_reply(
+                0,
+                "Autopilot is already checking this repository.",
+                json!({"ok":true,"subcommand":"cluster","status":"skipped","reason":"local-lock-busy"}),
+                as_json,
+            ));
+        }
+        let active_paths: Vec<_> =
+            crate::parallel::read_active_workers(state_root, &repo.full_name)
+                .into_iter()
+                .map(|worker| std::path::PathBuf::from(worker.worktree_path))
+                .collect();
+        crate::parallel::prune_stale_worktrees(input.cwd, &wt_root, &active_paths, input.env);
+        let preview_limit = if flag_str(input.flags, &["limit"]).is_some() {
+            limit
+        } else {
+            usize::MAX
+        };
+        let result = crate::triage::open_issues(gh, state_root, &repo, preview_limit)
+            .and_then(|issues| preview.run(&issues, false, &[]));
+        crate::claims::release_local_tick_lock(&lock);
+        return result.map_err(|err| (1, err, "cluster_failed".into()));
     }
     let wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
     let repo =

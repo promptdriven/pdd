@@ -144,7 +144,9 @@ pub(crate) fn queue_reviews(
             ("conversation", format!("issues/{pr}/comments")),
             ("review", format!("pulls/{pr}/reviews")),
         ] {
-            let rows = list_pages(gh, state, repo, &resource, "", usize::MAX)?;
+            let Ok(rows) = list_pages(gh, state, repo, &resource, "", usize::MAX) else {
+                continue;
+            };
             let human: Vec<_> = rows
                 .into_iter()
                 .filter(|comment| {
@@ -370,8 +372,11 @@ impl<'a> Preview<'a> {
                 &self.cfg.trusted_users,
                 self.gh,
             );
-            if trusted.trusted_comments.iter().any(|comment| comment["body"].as_str()
-                .is_some_and(|body| body.contains("<!-- pdd:triage-notice -->"))) {
+            if trusted.trusted_comments.iter().any(|comment| {
+                comment["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains("<!-- pdd:triage-notice -->"))
+            }) {
                 previously_notified.insert(number);
             }
             stripped += trusted.stripped_count;
@@ -590,7 +595,8 @@ impl<'a> Preview<'a> {
                     };
                     format!("This appears to duplicate #{target}.")
                 } else {
-                    "Could you share the expected behavior and a short example or reproduction?".to_owned()
+                    "Could you share the expected behavior and a short example or reproduction?"
+                        .to_owned()
                 };
                 let path = format!("repos/{}/issues/{number}/comments", self.repo.full_name);
                 let body = format!("{body}\n\n<!-- pdd:triage-notice -->");
@@ -598,9 +604,10 @@ impl<'a> Preview<'a> {
                     let action = json!({"method":"POST","path":path,"issue":number,"bucket":bucket,"body":body});
                     bundle.record_would_be_write(action.as_object().unwrap().clone())?;
                 } else if !dry_run {
-                    self.gh.rest("POST", &path, Some(&json!({"body":body}))).map_err(|err| err.message)?;
+                    self.gh
+                        .rest("POST", &path, Some(&json!({"body":body})))
+                        .map_err(|err| err.message)?;
                 }
-
             }
         }
         Ok(())

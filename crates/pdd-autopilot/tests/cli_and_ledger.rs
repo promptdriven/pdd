@@ -1135,7 +1135,9 @@ fn tick_caps_only_autopilot_prs_and_honors_the_trusted_buffer() {
     let config = fs::read_to_string(&workflow).unwrap();
     fs::write(
         &workflow,
-        config.replace("buffer_minutes: 0", "buffer_minutes: 5").replace("max_open_prs: null", "max_open_prs: 1"),
+        config
+            .replace("buffer_minutes: 0", "buffer_minutes: 5")
+            .replace("max_open_prs: null", "max_open_prs: 1"),
     )
     .unwrap();
     run_git(&repo, &["add", "WORKFLOW.md"]);
