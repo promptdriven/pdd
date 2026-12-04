@@ -196,8 +196,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts list [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
-| `pdd accounts add [--provider codex\|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder, upload the encrypted bundle to PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally enroll in a loop, replace an existing label, or share immediately. |
-| `pdd accounts import [--provider codex\|claude] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a local or external Codex auth.json or Claude token into PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally replace an existing label or share immediately. |
+| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd-agy to use an enrolled agy account. |
+| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd-agy to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. |
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
@@ -255,3 +255,5 @@ More detail: [Explain resource bindings](cli-internals.md#explain-resource-bindi
 [CLI details](cli-internals.md) has the exact rules for agents and power users: limits, file formats, caches, waits and recovery steps.
 
 To run pdd from a source checkout, see [Contributing](../CONTRIBUTING.md).
+
+Run `pdd-agy [AGY_ARGS...]` to use your Cloud Antigravity account. Use `pdd-agy --account LABEL [AGY_ARGS...]` to pin a seat and `pdd-agy --pdd-help` for wrapper help. The command requires the native package.

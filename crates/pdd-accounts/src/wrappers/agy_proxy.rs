@@ -1,0 +1,359 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http_body_util::{combinators::UnsyncBoxBody, BodyDataStream, BodyExt, Full, StreamBody};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION};
+use hyper::http::uri::Authority;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::convert::Infallible;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_rustls::TlsAcceptor;
+use url::Url;
+
+const GOOGLE_HOSTS: [&str; 4] = [
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "www.googleapis.com",
+    "oauth2.googleapis.com",
+];
+const UPDATER: &str = "antigravity-cli-auto-updater-974169037036.us-central1.run.app";
+pub(super) const PLACEHOLDER: &str = "pdd-agy-placeholder";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
+
+fn respond(status: StatusCode) -> Response<ProxyBody> {
+    let mut response = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() = status;
+    response
+}
+
+fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    let ca_key = KeyPair::generate().map_err(io::Error::other)?;
+    let ca = ca_params.self_signed(&ca_key).map_err(io::Error::other)?;
+    let cert_path = dir.join("ca.pem");
+    pdd_infra::fs_safe::write_atomic_private(&cert_path, ca.pem().as_bytes(), 0o700, 0o600)
+        .map_err(io::Error::other)?;
+    pdd_infra::fs_safe::write_atomic_private(
+        &dir.join("ca-key.pem"),
+        ca_key.serialize_pem().as_bytes(),
+        0o700,
+        0o600,
+    )
+    .map_err(io::Error::other)?;
+
+    let issuer = Issuer::from_params(&ca_params, ca_key);
+    let leaf_key = KeyPair::generate().map_err(io::Error::other)?;
+    let leaf = CertificateParams::new(GOOGLE_HOSTS.map(String::from).to_vec())
+        .and_then(|params| params.signed_by(&leaf_key, &issuer))
+        .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .and_then(|builder| {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key)
+    })
+    .map_err(io::Error::other)?;
+    Ok((TlsAcceptor::from(Arc::new(config)), cert_path))
+}
+
+struct Router {
+    upstream: reqwest::Client,
+    route: Url,
+    grant: String,
+    proxy_auth: String,
+    tls: TlsAcceptor,
+}
+
+pub(super) struct SessionProxy {
+    pub(super) url: String,
+    pub(super) ca_cert: PathBuf,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SessionProxy {
+    pub(super) fn start(dir: &Path, route: Url, grant: String) -> io::Result<Self> {
+        let (tls, ca_cert) = session_tls(dir)?;
+        let upstream = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(HANDSHAKE_TIMEOUT)
+            .build()
+            .map_err(io::Error::other)?;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let listener = {
+            let _entered = runtime.enter();
+            TcpListener::from_std(listener)?
+        };
+        let password = uuid::Uuid::new_v4().simple().to_string();
+        let proxy_auth = format!("Basic {}", STANDARD.encode(format!("pdd-agy:{password}")));
+        let url = format!("http://pdd-agy:{password}@{addr}");
+        let (shutdown, mut stop) = oneshot::channel();
+        let router = Arc::new(Router {
+            upstream,
+            route,
+            grant,
+            proxy_auth,
+            tls,
+        });
+        let thread = thread::Builder::new()
+            .name("pdd-agy-proxy".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    loop {
+                        let result = tokio::select! {
+                            _ = &mut stop => break,
+                            result = listener.accept() => result,
+                        };
+                        let Ok((socket, _)) = result else { break };
+                        let router = router.clone();
+                        tokio::spawn(async move {
+                            let _ = http1::Builder::new()
+                                .timer(TokioTimer::new())
+                                .serve_connection(
+                                    TokioIo::new(socket),
+                                    service_fn(move |req| router.clone().connect(req)),
+                                )
+                                .with_upgrades()
+                                .await;
+                        });
+                    }
+                });
+            })?;
+        Ok(Self {
+            url,
+            ca_cert,
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for SessionProxy {
+    fn drop(&mut self) {
+        if let Some(stop) = self.shutdown.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Router {
+    async fn connect(
+        self: Arc<Self>,
+        mut req: Request<Incoming>,
+    ) -> Result<Response<ProxyBody>, Infallible> {
+        let response = self.handle_connect(&mut req).await;
+        Ok(response)
+    }
+
+    async fn handle_connect(self: Arc<Self>, req: &mut Request<Incoming>) -> Response<ProxyBody> {
+        if req.method() != Method::CONNECT {
+            return respond(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if !req
+            .headers()
+            .get(PROXY_AUTHORIZATION)
+            .is_some_and(|auth| auth.as_bytes() == self.proxy_auth.as_bytes())
+        {
+            let mut response = respond(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+            response.headers_mut().insert(
+                "proxy-authenticate",
+                hyper::header::HeaderValue::from_static("Basic realm=\"pdd-agy\""),
+            );
+            return response;
+        }
+        let Some(target) = req.uri().authority().cloned() else {
+            return respond(StatusCode::BAD_REQUEST);
+        };
+        let host = target.host().trim_end_matches('.').to_ascii_lowercase();
+        let Some(port) = target.port_u16().filter(|p| *p != 0) else {
+            return respond(StatusCode::BAD_REQUEST);
+        };
+        if target.as_str().contains('@') {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        if matches!(host.as_str(), "play.googleapis.com" | UPDATER) {
+            return respond(StatusCode::FORBIDDEN);
+        }
+        let upgrade = hyper::upgrade::on(req);
+        if GOOGLE_HOSTS.contains(&host.as_str()) {
+            if port != 443 {
+                return respond(StatusCode::FORBIDDEN);
+            }
+            tokio::spawn(async move {
+                let Ok(transport) = upgrade.await else { return };
+                let Ok(Ok(tls)) = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    self.tls.accept(TokioIo::new(transport)),
+                )
+                .await
+                else {
+                    return;
+                };
+                let _ = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(move |req| {
+                            let host = host.clone();
+                            let router = self.clone();
+                            async move { Ok::<_, Infallible>(router.forward(&host, req).await) }
+                        }),
+                    )
+                    .await;
+            });
+        } else {
+            let Ok(Ok(mut upstream)) = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                TcpStream::connect((target.host().trim_matches(['[', ']']), port)),
+            )
+            .await
+            else {
+                return respond(StatusCode::BAD_GATEWAY);
+            };
+            tokio::spawn(async move {
+                if let Ok(transport) = upgrade.await {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut TokioIo::new(transport), &mut upstream)
+                            .await;
+                }
+            });
+        }
+        respond(StatusCode::OK)
+    }
+
+    async fn forward(&self, host: &str, req: Request<Incoming>) -> Response<ProxyBody> {
+        let host_matches = req
+            .headers()
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Authority>().ok())
+            .is_some_and(|target| {
+                target
+                    .host()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(host)
+                    && target.port_u16().unwrap_or(443) == 443
+            });
+        if !host_matches || req.uri().authority().is_some() || !req.uri().path().starts_with('/') {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        if host == "oauth2.googleapis.com" {
+            if req.method() != Method::POST || req.uri().path() != "/token" {
+                return respond(StatusCode::FORBIDDEN);
+            }
+            let body = serde_json::json!({
+                "access_token": PLACEHOLDER, "token_type": "Bearer", "expires_in": 3600,
+            })
+            .to_string();
+            let mut response = Response::new(
+                Full::new(Bytes::from(body))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            );
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            return response;
+        }
+
+        let (parts, body) = req.into_parts();
+        let suffix = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        let prefix = format!("{}/{host}", self.route.as_str().trim_end_matches('/'));
+        let Ok(url) = Url::parse(&format!("{prefix}{suffix}")) else {
+            return respond(StatusCode::BAD_REQUEST);
+        };
+        if !url.as_str().starts_with(&format!("{prefix}/")) || url.fragment().is_some() {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        let mut headers = filtered_headers(&parts.headers);
+        headers.remove(HOST);
+        headers.remove(AUTHORIZATION);
+        headers.remove("cookie");
+        let request = self
+            .upstream
+            .request(parts.method, url)
+            .headers(headers)
+            .bearer_auth(&self.grant);
+        // A bodyless GET stays bodyless. Send other bodies as they arrive.
+        let request = if body.is_end_stream() {
+            request
+        } else {
+            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
+        };
+        let Ok(upstream) = request.send().await else {
+            return respond(StatusCode::BAD_GATEWAY);
+        };
+        let status = upstream.status();
+        let mut headers = filtered_headers(upstream.headers());
+        for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
+            headers.remove(name);
+        }
+        let mut response = Response::new(
+            StreamBody::new(upstream.bytes_stream().map(|chunk| chunk.map(Frame::data)))
+                .boxed_unsync(),
+        );
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    }
+}
+
+fn filtered_headers(source: &HeaderMap) -> HeaderMap {
+    let mut headers = source.clone();
+    for value in source.get_all(CONNECTION) {
+        if let Ok(value) = value.to_str() {
+            for name in value.split(',') {
+                headers.remove(name.trim());
+            }
+        }
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    headers
+}

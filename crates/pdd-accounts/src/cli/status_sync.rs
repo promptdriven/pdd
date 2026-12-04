@@ -75,7 +75,7 @@ pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
     let mut messages = Vec::new();
     let mut codex_healthy_home = String::new();
 
-    for provider in providers {
+    for provider in providers.into_iter().filter(|provider| provider != "agy") {
         let cached = saved.active_for(&provider);
         let cached_acc_id = cached
             .and_then(|c| c.get("account_id").and_then(Value::as_str))
@@ -797,6 +797,19 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         let mut rt_section = vec!["Running pdd-codex".to_string()];
         rt_section.extend(ctx.codex_runtime_lines.iter().cloned());
         sections.push(rt_section);
+    }
+
+    let agy_seats: Vec<_> = ctx
+        .accessible
+        .iter()
+        .filter(|account| account["provider"] == "agy")
+        .filter_map(|account| account["label"].as_str())
+        .map(|label| format!("  {}", sanitize_status_text(Some(label))))
+        .collect();
+    if !agy_seats.is_empty() {
+        let mut section = vec!["Antigravity accounts".to_string()];
+        section.extend(agy_seats);
+        sections.push(section);
     }
 
     let active_entries: Vec<(&String, &Map<String, Value>)> = ctx

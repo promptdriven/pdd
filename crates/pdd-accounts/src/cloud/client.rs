@@ -182,6 +182,7 @@ fn remember_lease_secrets(payload: &Value) {
         for key in [
             "claude_oauth_token",
             "codex_gateway_token",
+            "agy_gateway_token",
             "gateway_bearer_token",
         ] {
             if let Some(s) = lease.get(key).and_then(Value::as_str) {
@@ -351,7 +352,16 @@ pub fn cloud_accounts_request(
     let identity = resolve_machine_identity(opts.env, None);
 
     if let Some(body) = opts.body {
-        remember_secrets_from_json(body);
+        // The imported agy account email can also be the public account label.
+        if normalized_path == "/v1/accounts" && body["provider"] == "agy" {
+            let mut redaction_view = body["bundle"].clone();
+            if let Some(bundle) = redaction_view.as_object_mut() {
+                bundle.remove("id_token_email");
+            }
+            remember_secrets_from_json(&redaction_view);
+        } else {
+            remember_secrets_from_json(body);
+        }
     }
     let serialized_body = opts
         .body

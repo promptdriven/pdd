@@ -14,6 +14,7 @@ const CHOICES_3: &[&str] = &[
 ];
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
+const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const CHOICES_6: &[&str] = &["on", "off", "status"];
 const CHOICES_7: &[&str] = &["prompt-pr", "code"];
 const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
@@ -258,8 +259,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder, upload the encrypted bundle to PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally enroll in a loop, replace an existing label, or share immediately." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd-agy to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -272,8 +273,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a local or external Codex auth.json or Claude token into PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally replace an existing label or share immediately." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a Codex, Claude, or agy login into PDD Cloud. Run pdd-agy to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {

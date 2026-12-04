@@ -93,3 +93,5 @@ In PDD, prompts are the source. Code follows the prompts.
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md) consume the catalog contract.
+
+- The `accounts add` and `accounts import` provider choices include `agy` for native agy enrollment and import. Describe isolated sign-in or import and Cloud upload in their help forms.

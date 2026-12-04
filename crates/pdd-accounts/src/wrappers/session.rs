@@ -522,6 +522,25 @@ pub fn spawn_wrapped_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> SpawnWrappedResult {
+    spawn_binary(command, args, cwd, env, false)
+}
+
+pub(super) fn spawn_session_binary(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> SpawnWrappedResult {
+    spawn_binary(command, args, cwd, env, true)
+}
+
+fn spawn_binary(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stop_on_parent_death: bool,
+) -> SpawnWrappedResult {
     let _auto_guard =
         (WRAPPER_SIGNAL_GUARD_DEPTH.load(Ordering::SeqCst) <= 0).then(WrapperSignalGuard::install);
     let prev_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
@@ -534,6 +553,26 @@ pub fn spawn_wrapped_binary(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+
+    #[cfg(target_os = "linux")]
+    if stop_on_parent_death {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = std::process::id() as libc::pid_t;
+        // Check parent identity after arming the signal to close the fork/prctl race.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stop_on_parent_death;
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

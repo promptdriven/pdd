@@ -52,6 +52,7 @@ async function handleUse(operands, options, { cwd, env }, ports) {
   const { account, accounts } = await resolveAccount(operands[0], { cwd, env, provider: options['--provider'] || null }, ports);
   const reauthMsg = `Account "${account.label}" requires re-authentication (state: reauth_required). Run pdd accounts add --provider ${account.provider} --label ${account.label}.`;
   if (isReauthRequiredAccount(account)) { markLocalAccountReauthRequired(account.account_id, { env }, ports); return { exitCode: 1, message: reauthMsg }; }
+  if (account.provider === 'agy') return { exitCode: 2, message: 'Select an agy account with pdd-agy --account LABEL.' };
   let reply;
   try {
     reply = await leaseCloudAccount({
@@ -197,6 +198,7 @@ async function handleReset(operands, options, { cwd, env, stdin, stdout }, ports
 async function handleNext(options, { cwd, env }, ports) {
   const saved = readCloudAccountsState({ env }, ports);
   const provider = options['--provider'] || (saved.providers.length === 1 ? saved.providers[0] : 'codex');
+  if (provider === 'agy') return { exitCode: 2, message: 'Select an agy account with pdd-agy --account LABEL.' };
   const currentId = saved.active?.[provider]?.account_id ?? null;
   const skipIds = currentId ? [currentId] : [];
   let reply = null;
@@ -288,7 +290,7 @@ async function handleAccept(operands, { cwd, env }, ports) {
   const fs = ports.fs ?? nativeFs, nowMs = (ports.now ?? Date.now)();
   const existingActive = provider ? current.active?.[provider] : null;
   const existingExpMs = existingActive?.expires_at ? Date.parse(existingActive.expires_at) : NaN;
-  const needsActivation = Boolean(provider && (!existingActive?.account_id || existingActive.state === 'reauth_required' || Boolean(current.reauth?.[existingActive.account_id]) || !Number.isFinite(existingExpMs) || existingExpMs <= nowMs || !hasLocalMaterializedFile(fs, provider, env)));
+  const needsActivation = Boolean(provider && provider !== 'agy' && (!existingActive?.account_id || existingActive.state === 'reauth_required' || Boolean(current.reauth?.[existingActive.account_id]) || !Number.isFinite(existingExpMs) || existingExpMs <= nowMs || !hasLocalMaterializedFile(fs, provider, env)));
   let syncWarning = '';
   if (needsActivation) {
     try {
@@ -341,12 +343,14 @@ export async function runAccountsCli({
       case 'status':
         return await runStatusCommand({ json: options['--json'] === true, cwd, env }, ports);
       case 'add':
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
         return await enrollOrImportAccount('add', {
           provider: options['--provider'], label: options['--label'], replace: options['--replace'] === true,
           loop: options['--loop'] === true, deviceAuth: options['--device-auth'] === true, withTargets: options['--with'] ?? '',
           cwd, env, stdin,
         }, ports);
       case 'import':
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
         return await enrollOrImportAccount('import', {
           provider: options['--provider'], from: options['--from'] ?? null, label: options['--label'],
           replace: options['--replace'] === true, withTargets: options['--with'] ?? '', cwd, env, stdin,
