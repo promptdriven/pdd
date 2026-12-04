@@ -35,21 +35,14 @@ pub(crate) fn probe(
     configure_workflow(&mut workflow, settings.as_ref());
     let config = workflow.config;
     let available = probe_available_providers(&config, role, input.env);
-    let available_builders = probe_available_providers(&config, "builder", input.env);
-    let builder = available_builders
-        .iter()
-        .find(|cli| **cli == config.providers.default)
-        .or_else(|| available_builders.first())
-        .ok_or("No executable provider from the machine and workflow settings")?;
     let requested_cli = config
         .machine_roles
         .as_ref()
         .and_then(|roles| roles[role]["cli"].as_str())
         .filter(|cli| !cli.is_empty());
     let (name, cross_family, reviewer_reason, selection_note) = if role == "reviewer" {
-        let selected =
-            select_reviewer_provider(&config, Some(builder), None, None, Some(&available))
-                .map_err(|e| e.message)?;
+        let selected = select_reviewer_provider(&config, None, None, None, Some(&available))
+            .map_err(|e| e.message)?;
         let note = selected.description(&config.providers.reviewer);
         (
             selected.reviewer_name,
@@ -58,15 +51,21 @@ pub(crate) fn probe(
             Some(note),
         )
     } else {
-        (
-            requested_cli
-                .filter(|cli| available.iter().any(|candidate| candidate == *cli))
-                .unwrap_or(builder)
-                .to_string(),
-            None,
-            None,
-            None,
-        )
+        let requested = requested_cli
+            .or_else(|| (role == "builder").then_some(config.providers.default.as_str()))
+            .filter(|cli| available.iter().any(|candidate| candidate == *cli));
+        let name = if let Some(cli) = requested {
+            cli.to_owned()
+        } else {
+            let builders = probe_available_providers(&config, "builder", input.env);
+            builders
+                .iter()
+                .find(|cli| **cli == config.providers.default)
+                .or_else(|| builders.first())
+                .ok_or("No executable provider from the machine and workflow settings")?
+                .clone()
+        };
+        (name, None, None, None)
     };
     let fallback_note = requested_cli
         .filter(|cli| !available.iter().any(|provider| provider == *cli))

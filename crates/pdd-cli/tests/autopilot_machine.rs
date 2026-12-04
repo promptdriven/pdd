@@ -565,6 +565,11 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
         }
     }
 
+    fs::remove_file(bin.join("pdd-codex")).unwrap();
+    let fast_only = output_json(&invoke("fast", "2000"));
+    assert_eq!(fast_only["provider"], "agy");
+    assert_eq!(fast_only["ok"], true);
+
     let before = git(&["worktree", "list", "--porcelain"]);
     let run_root = home.join(".cache/pdd/runs");
     let repo_runs = fs::read_dir(run_root)
