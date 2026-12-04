@@ -16,7 +16,7 @@ macro_rules! patterns {
 
 patterns! {
     PDD_INTERFACE = r"(?is)<pdd-interface\b[^>]*>.*?</pdd-interface>";
-    DETAILS_INTERFACE = r"(?is)<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:</strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*</summary\s*>```json\b.*?```\s*</details\s*>";
+    DETAILS_INTERFACE = r"(?is)<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:</strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*</summary\s*>\s*```json\b.*?```\s*</details\s*>";
     LINE_ENDING = r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x{85}\x{2028}\x{2029}]";
     FENCE = r"^ {0,3}(`{3,}|~{3,})(.*)$";
     HEADING = r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$";

@@ -19,9 +19,9 @@
 <details>
 <summary><strong>Runtime interface: legacy</strong></summary>
 
-```json
-{}
-```
+    ```json
+    Operation `json_inline_op`
+    ```
 </details>
 
 <!--

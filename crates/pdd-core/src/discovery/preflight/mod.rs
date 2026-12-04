@@ -502,28 +502,43 @@ pub fn plain_markdown_calls_problems(
             );
             continue;
         };
-        let target_ops = cache.ops_for_prompt(root, visible_set, workspace, &target_path);
-        if let Some(ops) = target_ops {
-            if !ops.is_empty() && !ops.contains(op) {
-                let list: Vec<&str> = ops.iter().map(String::as_str).collect();
-                let joined = list.join(", ");
-                problems.push(
-                    PreflightProblem::new(
-                        prompt_path,
-                        "unknown-target-operation",
-                        "Operations and ports.Calls",
-                        format!(
-                            "{prompt_path} Operations and ports.Calls: Unknown target operation {} — {target_path} declares {joined}.",
-                            show_str(full)
-                        ),
-                    )
-                    .with_hint(format!(
-                        "Call one of the operations declared in {target_path} ({joined}), or add {} to {target_path}.",
-                        show_str(op)
-                    )),
-                );
-            }
+        let Some(ops) = cache.ops_for_prompt(root, visible_set, workspace, &target_path) else {
+            continue;
+        };
+        if ops.contains(op) {
+            continue;
         }
+        let (detail, hint) = if ops.is_empty() {
+            (
+                format!("could not read operations from {target_path}"),
+                format!(
+                    "Declare {} in {target_path}, or call a peer that declares it.",
+                    show_str(op)
+                ),
+            )
+        } else {
+            let list: Vec<&str> = ops.iter().map(String::as_str).collect();
+            let joined = list.join(", ");
+            (
+                format!("{target_path} declares {joined}"),
+                format!(
+                    "Call one of the operations declared in {target_path} ({joined}), or add {} to {target_path}.",
+                    show_str(op)
+                ),
+            )
+        };
+        problems.push(
+            PreflightProblem::new(
+                prompt_path,
+                "unknown-target-operation",
+                "Operations and ports.Calls",
+                format!(
+                    "{prompt_path} Operations and ports.Calls: Unknown target operation {} — {detail}.",
+                    show_str(full)
+                ),
+            )
+            .with_hint(hint),
+        );
     }
     problems
 }

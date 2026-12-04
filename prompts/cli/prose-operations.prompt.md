@@ -31,7 +31,12 @@ bullets contribute no names. Apply the authority's candidate rules for naming,
 case, length, reserved words, file suffixes, and dotted handle methods.
 
 Use the authority's preprocessing for leading frontmatter, runtime interface
-blocks, and fenced code. Preserve other source text for the declaration scan.
+blocks, and fenced code. Recognized details-style Runtime interface blocks allow
+whitespace between the summary and the JSON fence, including an indented fence.
+Preserve other source text for the declaration scan.
+
 The parser reads its input only and returns an empty set when it finds no names.
-Call parsing, port parsing, and the conditions under which preflight raises a
-refusal remain the responsibility of their existing modules.
+A readable, resolved peer with an empty declaration set has no valid call
+targets. The existing Calls validator uses this set to refuse any requested
+operation absent from that peer, including when the set is empty. Call parsing,
+port parsing, and target resolution remain in their existing modules.
