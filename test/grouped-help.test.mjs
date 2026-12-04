@@ -13,6 +13,22 @@ async function runHelp(argv, packageRoot = '/opt/pdd') {
   return { exit, stdout: stdout.text, stderr: stderr.text };
 }
 
+test('root help aligns the update description with the neighboring commands', async () => {
+  const { stdout } = await runHelp(['--help']);
+  const lines = stdout.split('\n');
+  const [update, ...neighbors] = [
+    '  pdd update [--main]',
+    '  pdd owner <file...>',
+    '  pdd prove [--base REF]',
+    '  pdd vector export [INPUT]',
+  ].map(command => {
+    const line = lines.find(row => row.startsWith(command));
+    assert.ok(line, command);
+    return line.length - line.slice(command.length).trimStart().length;
+  });
+  assert.deepEqual(neighbors, [update, update, update]);
+});
+
 test('3496: root help is concise, grouped human-first, chronological, 80-column wrapped, and identical across aliases', async () => {
   const aliases = [[], ['--help'], ['-h'], ['-help'], ['help'], ['help', '--help'], ['help', '-h']];
   const results = await Promise.all(aliases.map(argv => runHelp(argv)));

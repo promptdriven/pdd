@@ -39,6 +39,23 @@ fn commit_all(dir: &Path, msg: &str) {
 }
 
 #[test]
+fn root_help_aligns_the_update_description() {
+    let help = render_help(&[], "/pkg");
+    let description_column = |command: &str| {
+        let line = help.lines().find(|line| line.starts_with(command)).unwrap();
+        line.len() - line[command.len()..].trim_start().len()
+    };
+    let update = description_column("  pdd update [--main]");
+    for neighbor in [
+        "  pdd owner <file...>",
+        "  pdd prove [--base REF]",
+        "  pdd vector export [INPUT]",
+    ] {
+        assert_eq!(description_column(neighbor), update, "{neighbor}");
+    }
+}
+
+#[test]
 fn unknown_command_diagnostics_also_apply_to_help_requests() {
     let cwd = tempdir().unwrap();
     for name in ["upgrade", "statis"] {

@@ -37,7 +37,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
             "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
             "  pdd prove [--base REF]         Run lint, tests & verify paths before a PR.",
             "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-            "  pdd update [--main]           Update global pdd & installed /pdd skill.",
+            "  pdd update [--main]            Update global pdd & installed /pdd skill.",
         ],
     },
     HelpGroup {

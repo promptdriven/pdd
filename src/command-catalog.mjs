@@ -25,7 +25,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
       "  pdd prove [--base REF]         Run lint, tests & verify paths before a PR.",
       "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-      "  pdd update [--main]           Update global pdd & installed /pdd skill.",
+      "  pdd update [--main]            Update global pdd & installed /pdd skill.",
     ]),
     group("Product (pdd product --help)", [
       "  pdd product status|next|start  Plan and track multi-part products.",
