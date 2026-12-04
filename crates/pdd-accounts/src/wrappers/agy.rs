@@ -501,11 +501,16 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
+    let email = if lease.email.trim().is_empty() {
+        "agy@pdd.invalid"
+    } else {
+        &lease.email
+    };
     write_json(
         &home.join(TOKEN_PATH),
         &json!({
             "auth_method": "consumer",
-            "id_token_email": lease.email,
+            "id_token_email": email,
             "token": {
                 "access_token": PLACEHOLDER, "refresh_token": "", "token_type": "Bearer",
                 "expiry": "2099-01-01T00:00:00Z",

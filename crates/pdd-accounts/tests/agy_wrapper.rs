@@ -145,7 +145,7 @@ fn handle_http(
             socket,
             json!({
                 "state": "leased",
-                "account": {"provider":"agy", "label":"pool", "email":"fake@example.invalid"},
+                "account": {"provider":"agy", "label":"pool"},
                 "lease": {"lease_id":LEASE, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
                     "agy_gateway_url":format!("{origin}/v1/agy-gateway/{LEASE}"), "expires_at":"2099-01-01T00:00:00Z"},
             }),
@@ -214,6 +214,17 @@ fn proxy_preserves_profile_and_streams_sse() {
     fs::create_dir_all(&profile).unwrap();
     fs::write(personal.join(TOKEN_PATH), "untouched-personal-token").unwrap();
     fs::write(profile.join("settings.json"), "{}").unwrap();
+    fs::create_dir_all(profile.join("cache")).unwrap();
+    fs::write(
+        profile.join("cache/onboarding.json"),
+        r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        profile.join("cache/acp-auth-state.json"),
+        "personal sign-in cache",
+    )
+    .unwrap();
     symlink(personal.join(TOKEN_PATH), profile.join("mcp_config.json")).unwrap();
     let fixture = fake_script(
         tmp.path(),
@@ -246,6 +257,12 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
         fs::read_to_string(profile.join("settings.json")).unwrap(),
         r#"{"changed":true}"#
     );
+    let onboarding: Value =
+        serde_json::from_slice(&fs::read(profile.join("cache/onboarding.json")).unwrap()).unwrap();
+    assert_eq!(
+        onboarding,
+        json!({"onboardingComplete":true,"consumerOnboardingComplete":true})
+    );
     assert!(session_paths(&env).is_empty());
     let calls = cloud.captured.lock().unwrap();
     assert_eq!(calls.leases.len(), 1);
@@ -270,6 +287,12 @@ fn proxy_child() {
     };
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let ca = PathBuf::from(std::env::var_os("AGY_CA_CERT").unwrap());
+    let onboarding = home.join(".gemini/antigravity-cli/cache/onboarding.json");
+    assert_eq!(
+        fs::read_to_string(&onboarding).unwrap(),
+        r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#
+    );
+    assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(home.parent().unwrap()), 0o700);
     assert_eq!(mode(&home), 0o700);
@@ -279,7 +302,7 @@ fn proxy_child() {
     let token: Value = serde_json::from_slice(&fs::read(home.join(TOKEN_PATH)).unwrap()).unwrap();
     assert_eq!(token["token"]["access_token"], "pdd-agy-placeholder");
     assert_eq!(token["token"]["refresh_token"], "");
-    assert_eq!(token["id_token_email"], "fake@example.invalid");
+    assert_eq!(token["id_token_email"], "agy@pdd.invalid");
     assert!(!home
         .join(".gemini/antigravity-cli/mcp_config.json")
         .exists());
@@ -430,6 +453,11 @@ fn proxy_child() {
     fs::write(
         home.join(".gemini/antigravity-cli/settings.json"),
         r#"{"changed":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        onboarding,
+        r#"{"onboardingComplete":true,"consumerOnboardingComplete":false}"#,
     )
     .unwrap();
 }
