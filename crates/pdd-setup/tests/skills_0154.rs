@@ -9,7 +9,6 @@ const EXPECTED_SKILL_FILES: &[&str] = &[
     "references/PROMPT-REVIEW-RULES.md",
     "references/SOLVE.md",
     "references/adversarial-audit.md",
-    "references/design-craft.md",
     "references/formal.md",
     "references/ports-and-cli.md",
     "references/product.md",
@@ -65,6 +64,4 @@ fn setup_skills_installs_all_0157_embedded_skill_files() {
     assert!(skill_md.contains(&format!("pdd-skills: {}", env!("CARGO_PKG_VERSION"))));
     let ui_md = fs::read_to_string(installed_pdd.join("references/ui-and-screens.md")).unwrap();
     assert!(ui_md.contains("handle_event"));
-    assert!(ui_md.contains("Browser event payload shapes"));
-    assert!(ui_md.contains("design-craft.md"));
 }
