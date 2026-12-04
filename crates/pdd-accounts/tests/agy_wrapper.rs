@@ -217,7 +217,7 @@ fn proxy_preserves_profile_and_streams_sse() {
     fs::create_dir_all(profile.join("cache")).unwrap();
     fs::write(
         profile.join("cache/onboarding.json"),
-        r#"{"onboardingComplete":false}"#,
+        r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#,
     )
     .unwrap();
     fs::write(
@@ -257,9 +257,11 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
         fs::read_to_string(profile.join("settings.json")).unwrap(),
         r#"{"changed":true}"#
     );
+    let onboarding: Value =
+        serde_json::from_slice(&fs::read(profile.join("cache/onboarding.json")).unwrap()).unwrap();
     assert_eq!(
-        fs::read_to_string(profile.join("cache/onboarding.json")).unwrap(),
-        r#"{"onboardingComplete":true}"#
+        onboarding,
+        json!({"onboardingComplete":true,"consumerOnboardingComplete":true})
     );
     assert!(session_paths(&env).is_empty());
     let calls = cloud.captured.lock().unwrap();
@@ -288,7 +290,7 @@ fn proxy_child() {
     let onboarding = home.join(".gemini/antigravity-cli/cache/onboarding.json");
     assert_eq!(
         fs::read_to_string(&onboarding).unwrap(),
-        r#"{"onboardingComplete":false}"#
+        r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#
     );
     assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -453,7 +455,11 @@ fn proxy_child() {
         r#"{"changed":true}"#,
     )
     .unwrap();
-    fs::write(onboarding, r#"{"onboardingComplete":true}"#).unwrap();
+    fs::write(
+        onboarding,
+        r#"{"onboardingComplete":true,"consumerOnboardingComplete":false}"#,
+    )
+    .unwrap();
 }
 
 fn session_paths(env: &BTreeMap<String, String>) -> Vec<PathBuf> {

@@ -2,6 +2,7 @@
 
 use super::session::strip_pdd_env;
 use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write_atomic_private};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata, OpenOptions};
@@ -9,10 +10,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub(crate) const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+const ONBOARDING_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
 
 const MIRRORED_PATHS: &[&str] = &[
     ".gemini/antigravity-cli/settings.json",
-    ".gemini/antigravity-cli/cache/onboarding.json",
+    ONBOARDING_PATH,
     ".gemini/antigravity-cli/mcp_config.json",
     ".gemini/antigravity-cli/skills",
     ".gemini/antigravity-cli/conversations",
@@ -144,6 +146,36 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(result)
 }
 
+fn preserve_completed_onboarding(previous: &[u8], changed: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let Ok(before) = serde_json::from_slice::<Map<String, Value>>(previous) else {
+        return changed;
+    };
+    let complete: Vec<_> = [
+        "onboardingComplete",
+        "consumerOnboardingComplete",
+        "enterpriseOnboardingComplete",
+    ]
+    .into_iter()
+    .filter(|key| before.get(*key).and_then(Value::as_bool) == Some(true))
+    .collect();
+    if complete.is_empty() {
+        return changed;
+    }
+    let Some(bytes) = changed else {
+        return Some(previous.to_vec());
+    };
+    let Ok(mut after) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
+        return Some(previous.to_vec());
+    };
+    for key in complete {
+        after.insert(key.into(), Value::Bool(true));
+    }
+    if after == before {
+        return Some(previous.to_vec());
+    }
+    Some(serde_json::to_vec(&after).unwrap_or(bytes))
+}
+
 pub(super) struct Profile {
     personal: PathBuf,
     isolated: PathBuf,
@@ -172,7 +204,7 @@ impl Profile {
         let all: BTreeSet<_> = self.initial.keys().chain(after.iter()).collect();
         for relative in all {
             let before = self.initial.get(relative).copied();
-            let changed = if after.contains(relative) {
+            let mut changed = if after.contains(relative) {
                 Some(read_file(&self.isolated.join(relative))?)
             } else {
                 // A replacement with a symlink or non-regular file is not a deletion.
@@ -194,14 +226,23 @@ impl Profile {
                 Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
                 Err(err) => return Err(err),
             };
-            let current_hash = match personal_metadata {
-                Some(ref meta) if meta.is_file() => {
-                    Some(Sha256::digest(read_file(&personal_path)?).into())
-                }
+            let current_bytes = match personal_metadata {
+                Some(ref meta) if meta.is_file() => Some(read_file(&personal_path)?),
                 None => None,
                 _ => continue,
             };
+            let current_hash = current_bytes
+                .as_ref()
+                .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
             if current_hash != before {
+                continue;
+            }
+            if relative.as_path() == Path::new(ONBOARDING_PATH) {
+                if let Some(bytes) = &current_bytes {
+                    changed = preserve_completed_onboarding(bytes, changed);
+                }
+            }
+            if changed == current_bytes {
                 continue;
             }
             if let Some(bytes) = changed {
