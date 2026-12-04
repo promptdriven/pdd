@@ -1,18 +1,20 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-use super::enroll::{create_temp_private_dir, remove_temp_private_dir};
 use crate::cloud::client::remember_agy_bundle_secrets;
 use crate::core::types::CloudAccountsError;
 use crate::wrappers::agy_profile::{isolated_agy_env, TOKEN_PATH};
 use crate::wrappers::session::{assert_safe_runtime_dir, spawn_session_binary, WrapperSignalGuard};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use pdd_infra::fs_safe::{open_options_nofollow, resolve_absolute, resolve_pdd_state_base};
+use pdd_infra::fs_safe::{
+    create_private_dir_atomic, open_options_nofollow, resolve_absolute, resolve_pdd_state_base,
+};
 use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub fn validate_agy_bundle(bundle: &Value) -> Result<(), CloudAccountsError> {
     remember_agy_bundle_secrets(bundle);
@@ -138,10 +140,12 @@ pub(super) fn login_agy(
 ) -> Result<Result<Value, i32>, CloudAccountsError> {
     let root = resolve_pdd_state_base(env).join("agy-enrollment");
     let root = assert_safe_runtime_dir(&root, true, None, "agy enrollment")?;
-    let prefix = format!("login-{}-", std::process::id());
-    let home = create_temp_private_dir(&prefix, Some(&root), env)?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let home = root.join(format!("login-{}-{}", std::process::id(), &suffix[..16]));
+    create_private_dir_atomic(&home, false)
+        .map_err(|error| CloudAccountsError::new(error.to_string(), "io_error"))?;
     let result = sign_in(cwd, env, &home);
-    remove_temp_private_dir(Some(&home));
+    let _ = fs::remove_dir_all(&home);
     result
 }
 
