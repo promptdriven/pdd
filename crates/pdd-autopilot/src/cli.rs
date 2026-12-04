@@ -602,6 +602,15 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
             }
         }
         "start" => {
+            let once = flag_bool(input.flags, &["once"]);
+            if crate::cli_helpers::no_pr(input) && !once {
+                return make_reply(
+                    2,
+                    "Use --once with pdd autopilot start --no-pr.",
+                    json!({"ok": false, "error": "no_pr_requires_once"}),
+                    as_json,
+                );
+            }
             let req_mode = flag_str(input.flags, &["mode"]);
             if let Some(m) = req_mode {
                 if m != "observe" && m != "auto" {
@@ -724,7 +733,6 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                     match state_file {
                         Err(e) => Err(e),
                         Ok(sf) => {
-                            let once = flag_bool(input.flags, &["once"]);
                             let mut entry = Map::new();
                             entry.insert("event".to_string(), json!("start"));
                             entry.insert("mode".to_string(), json!(effective_mode));

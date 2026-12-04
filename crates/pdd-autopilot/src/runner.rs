@@ -167,10 +167,12 @@ pub fn build_child_env(
     out
 }
 
-// Agent and hook git commands have local Git access. Only the operator-side
-// publication path may use a Git transport.
-pub(crate) fn restrict_git_transport(env: &mut BTreeMap<String, String>) {
-    env.insert("GIT_ALLOW_PROTOCOL".into(), String::new());
+// Inherited Git policy for subprocesses. Hooks and checks can use local remotes.
+pub(crate) fn restrict_git_transport(env: &mut BTreeMap<String, String>, allow_file: bool) {
+    env.insert(
+        "GIT_ALLOW_PROTOCOL".into(),
+        if allow_file { "file" } else { "" }.into(),
+    );
 }
 
 fn run_git_env(
@@ -333,7 +335,7 @@ pub fn create_issue_worktree(
     let mut hook_result = None;
     if !after_create.is_empty() {
         let mut child_env = build_child_env(env, None, None);
-        restrict_git_transport(&mut child_env);
+        restrict_git_transport(&mut child_env, true);
         let hr = run_bounded_subprocess(
             "/bin/sh",
             &["-c".to_string(), after_create.to_string()],
@@ -453,7 +455,7 @@ pub fn remove_issue_worktree(
     let mut hook_result = None;
     if !before_remove.is_empty() && exists {
         let mut child_env = build_child_env(env, None, None);
-        restrict_git_transport(&mut child_env);
+        restrict_git_transport(&mut child_env, true);
         let hr = run_bounded_subprocess(
             "/bin/sh",
             &["-c".to_string(), before_remove.to_string()],
@@ -771,7 +773,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         provider_env.extend(account_env.clone());
     }
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
-    restrict_git_transport(&mut child_env);
+    restrict_git_transport(&mut child_env, false);
     let extra_args = account.extra_args.clone();
     let inv = match build_provider_invocation(&BuildInvocationOptions {
         provider_name: opts.provider_name,

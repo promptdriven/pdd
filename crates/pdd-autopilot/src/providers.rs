@@ -1061,6 +1061,29 @@ pub(crate) fn kill_process_group(pid: u32, force_kill: bool) {
 }
 
 #[cfg(unix)]
+fn child_exited(pid: u32) -> std::io::Result<bool> {
+    loop {
+        // WNOWAIT keeps the leader's PID reserved until group cleanup completes.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn start_process_watchdog(group: u32) -> std::io::Result<std::process::Child> {
     // EOF means that the Rust parent died before completing its normal cleanup.
     // The watchdog survives a terminal hangup and never inherits provider secrets.
@@ -1184,7 +1207,6 @@ pub(crate) fn run_bounded_subprocess(
                             *c = Some("output_limit_exceeded".to_string());
                         }
                     }
-                    kill_process_group(child_pid, false);
                     break;
                 }
                 collected.extend_from_slice(&buf[..n]);
@@ -1211,7 +1233,6 @@ pub(crate) fn run_bounded_subprocess(
                                                 *c = Some("max_turns".to_string());
                                             }
                                         }
-                                        kill_process_group(child_pid, false);
                                         break;
                                     }
                                 }
@@ -1228,7 +1249,6 @@ pub(crate) fn run_bounded_subprocess(
                                                 *c = Some("max_cost_usd".to_string());
                                             }
                                         }
-                                        kill_process_group(child_pid, false);
                                         break;
                                     }
                                 }
@@ -1265,9 +1285,16 @@ pub(crate) fn run_bounded_subprocess(
     let mut stalled = false;
     let mut sent_term = false;
     let mut term_at: Option<Instant> = None;
-    let status = loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            break Some(st);
+    let signal_before_reap = loop {
+        #[cfg(unix)]
+        match child_exited(child_pid) {
+            Ok(true) => break true,
+            Ok(false) => {}
+            Err(_) => break false,
+        }
+        #[cfg(not(unix))]
+        if let Ok(Some(_)) = child.try_wait() {
+            break false;
         }
         let elapsed = start.elapsed().as_millis() as u64;
         if !sent_term && elapsed >= timeout_ms {
@@ -1297,23 +1324,24 @@ pub(crate) fn run_bounded_subprocess(
         }
         if let Some(t_at) = term_at {
             if t_at.elapsed().as_millis() as u64 >= grace_ms {
-                kill_process_group(child_pid, true);
-                let _ = child.kill();
-                break child.wait().ok();
+                break true;
             }
         }
         thread::sleep(Duration::from_millis(10));
     };
 
-    // A leader can exit on TERM while its descendants still hold the pipes.
-    // Finish the process group before waiting for the readers to see EOF.
-    kill_process_group(child_pid, true);
+    // Descendants can hold output pipes after the leader exits.
+    if signal_before_reap {
+        kill_process_group(child_pid, true);
+        let _ = child.kill();
+    }
     if let Some(mut watchdog) = watchdog {
         if let Some(mut input) = watchdog.stdin.take() {
             let _ = input.write_all(b"done\n");
         }
         let _ = watchdog.wait();
     }
+    let status = child.wait().ok();
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     let exit_code = status.and_then(|s| s.code());
@@ -1510,6 +1538,30 @@ mod process_tests {
             None,
         );
         assert!(result.timed_out);
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!tmp.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn normal_exit_retains_status_and_cleans_background_group_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = run_bounded_subprocess(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "(trap '' TERM; /bin/sleep 0.7; touch escaped) & exit 7".into(),
+            ],
+            tmp.path(),
+            &BTreeMap::new(),
+            "",
+            5000,
+            None,
+            100,
+            4096,
+            None,
+            None,
+        );
+        assert_eq!(result.exit_code, Some(7));
         std::thread::sleep(Duration::from_millis(800));
         assert!(!tmp.path().join("escaped").exists());
     }

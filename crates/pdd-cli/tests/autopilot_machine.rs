@@ -8,12 +8,16 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn cli(home: &Path, env: &[(&str, &Path)], args: &[&str]) -> Output {
+    cli_at(home, home, env, args)
+}
+
+fn cli_at(home: &Path, cwd: &Path, env: &[(&str, &Path)], args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdd"))
         .env_clear()
         .env("HOME", home)
         .env("PATH", home.join("bin"))
         .envs(env.iter().copied())
-        .current_dir(home)
+        .current_dir(cwd)
         .args(args)
         .output()
         .unwrap()
@@ -184,4 +188,75 @@ fn setup_detects_cli_counts_and_prefers_signed_in_families() {
             }
         );
     }
+}
+
+#[test]
+fn machine_paths_are_stable_across_repositories() {
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    let first = home.join("first");
+    let second = home.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let env = [("XDG_CONFIG_HOME", Path::new("relative-xdg"))];
+    let out = cli_at(
+        home,
+        &first,
+        &env,
+        &[
+            "autopilot",
+            "setup",
+            "--profile",
+            "server",
+            "--worktree-root",
+            "relative-root",
+            "--json",
+        ],
+    );
+    assert!(out.status.success());
+    let expected = home.join(".config/pdd/machine.json");
+    let config: Value = serde_json::from_str(&fs::read_to_string(&expected).unwrap()).unwrap();
+    assert_eq!(config["worktree_root"], json!(first.join("relative-root")));
+    assert_eq!(
+        output_json(&cli_at(
+            home,
+            &second,
+            &env,
+            &["autopilot", "doctor", "--json"]
+        ))["machineConfigPath"],
+        json!(expected)
+    );
+
+    let env = [("PDD_MACHINE_CONFIG", Path::new("shared/autopilot.json"))];
+    let out = cli_at(
+        home,
+        &first,
+        &env,
+        &["autopilot", "setup", "--yes", "--json"],
+    );
+    assert!(out.status.success());
+    let expected = home.join("shared/autopilot.json");
+    assert!(expected.is_file());
+    assert_eq!(
+        output_json(&cli_at(
+            home,
+            &second,
+            &env,
+            &["autopilot", "doctor", "--json"]
+        ))["machineConfigPath"],
+        json!(expected)
+    );
+}
+
+#[test]
+fn start_no_pr_requires_an_immediate_tick() {
+    let home = TempDir::new().unwrap();
+    let out = cli(
+        home.path(),
+        &[],
+        &["autopilot", "start", "--no-pr", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(output_json(&out)["error"], "no_pr_requires_once");
+    assert!(!home.path().join(".local/state/pdd/autopilot").exists());
 }

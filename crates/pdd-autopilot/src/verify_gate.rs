@@ -728,7 +728,7 @@ pub fn run_verify_gate(opts: &RunVerifyGateOptions<'_>) -> VerifyReceipt {
     }
 
     let mut child_env = build_child_env(opts.env, None, None);
-    restrict_git_transport(&mut child_env);
+    restrict_git_transport(&mut child_env, true);
     let mut git_env = child_env.clone();
     git_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     let mut checks = Vec::new();

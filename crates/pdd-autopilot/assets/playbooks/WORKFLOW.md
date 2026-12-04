@@ -45,7 +45,7 @@ providers:
   reviewer: ""
   codex:
     family: openai
-    cmd: ["codex", "exec", "--full-auto", "--json", "-"]
+    cmd: ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "-"]
     read_only_cmd: ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--json", "-"]
     prompt_via: stdin
     account_pool: codex

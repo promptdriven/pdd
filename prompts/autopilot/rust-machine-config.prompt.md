@@ -2,7 +2,7 @@
 
 ## Domain decisions
 
-- The operator's machine configuration is independent of repository settings. Resolve its path from nonblank, control-free `PDD_MACHINE_CONFIG`, then `XDG_CONFIG_HOME/pdd/machine.json`, then `HOME/.config/pdd/machine.json`. A missing file uses detected laptop defaults. Malformed or unreadable configuration is an error.
+- The operator's machine configuration is independent of repository settings. Resolve its path from nonblank, control-free `PDD_MACHINE_CONFIG`, then an absolute `XDG_CONFIG_HOME/pdd/machine.json`, then `HOME/.config/pdd/machine.json`. Resolve a relative `PDD_MACHINE_CONFIG` against home, ignoring a relative XDG value. Resolve a nonempty relative worktree root against the setup directory when saving, and against home when loading an existing configuration. A missing file uses detected laptop defaults. Malformed or unreadable configuration is an error.
 - Save validated JSON atomically with private file permissions (0600 on Unix). The boolean `allow_reset_credits` must be false, including when omitted. Refuse true or non-boolean input before any write or agent run.
 - Laptop uses fast local checks, two workers, a 15-minute interval, 6 GiB RAM, 15 GiB disk, 60% CPU, low OS priority and daily/per-issue defaults of $25/$8. Dedicated Server uses full local tests, six workers, a five-minute interval, 4 GiB RAM, 25 GiB disk, 85% CPU, normal priority and $150/$15.
 

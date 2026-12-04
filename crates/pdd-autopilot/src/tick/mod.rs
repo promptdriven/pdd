@@ -1678,7 +1678,7 @@ fn cmd_tick_locked(
         .and_then(|cfg| cfg["worktree_root"].as_str())
         .filter(|s| !s.is_empty());
     let wt_root = match root {
-        Some(root) => default_worktree_root_for(&input.cwd.join(root), input.cwd),
+        Some(root) => default_worktree_root_for(Path::new(root), input.cwd),
         None => default_worktree_root_for(state_root, input.cwd),
     };
     let active_paths: Vec<_> = read_active_workers(state_root, &repo.full_name)

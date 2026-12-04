@@ -116,4 +116,4 @@ fail-closed safety enforcement and zero English-judgment regexes.
 - [Autopilot merge and protected-path gate](./merge-and-protected-gate.prompt.md)
 - [Autopilot post-merge circuit breaker](./post-merge-breaker.prompt.md)
 - [Autopilot parallel scheduler and machine resource guard](./parallel-scheduler.prompt.md)
-- [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native start and tick accept `--no-pr` to execute local stages without branch publication or other GitHub writes.
+- [Native machine configuration](./rust-machine-config.prompt.md) supplies setup, doctor and bundled-workflow role defaults. Preserve legacy commands and trusted custom providers. Native tick and start with `--once` accept `--no-pr` to execute local stages without branch publication or other GitHub writes. Refuse `--no-pr` on start without `--once` before saving runner state.

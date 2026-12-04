@@ -4,8 +4,8 @@ use crate::claims::{
     claim_issue, filter_trusted_comments, release_claim, GhClient, PinnedRepo, DEFAULT_LEASE_TTL_MS,
 };
 use crate::cli_helpers::{
-    default_machine_id, fmt_comments, has_label, make_reply, run_stage, upsert_workpad,
-    AutopilotCommandInput, AutopilotCommandReply,
+    default_machine_id, fmt_comments, has_label, make_reply, push_work_branch, read_git, run_stage,
+    upsert_workpad, AutopilotCommandInput, AutopilotCommandReply,
 };
 use crate::ledger::{append_ledger_entry, should_skip_handled_issue};
 use crate::parallel::HeadroomReport;
@@ -408,17 +408,60 @@ pub(super) fn shepherd_open_pr(
                 "failed_checks": failed_summary,
             }
         });
-        let land_res = run_stage(
-            input,
-            "land",
-            "LAND.md",
-            &wt.worktree_path,
-            cfg,
-            builder_name,
-            false,
-            &payload,
-            state_root,
-        );
+        let land_res = (|| {
+            if !wt.base_sha.eq_ignore_ascii_case(&pr_sha) {
+                return Err((
+                    1,
+                    "PR head changed before LAND could run.".into(),
+                    "land_stale_head".into(),
+                ));
+            }
+            let result = run_stage(
+                input,
+                "land",
+                "LAND.md",
+                &wt.worktree_path,
+                cfg,
+                builder_name,
+                false,
+                &payload,
+                state_root,
+            )
+            .map_err(|e| (1, e, "stage_error".into()))?;
+            let mut published_head = pr_sha.clone();
+            if result.ok
+                && result.json.as_ref().is_some_and(|value| {
+                    value.is_object()
+                        && value.get("outcome").and_then(Value::as_str) != Some("needs-person")
+                })
+            {
+                let head = read_git(
+                    &wt.worktree_path,
+                    &["rev-parse", "--verify", "HEAD"],
+                    input.env,
+                )
+                .map_err(|e| (1, e, "land_publish_failed".into()))?;
+                let head = head.trim();
+                if !head.eq_ignore_ascii_case(&pr_sha) {
+                    read_git(
+                        &wt.worktree_path,
+                        &["merge-base", "--is-ancestor", &pr_sha, head],
+                        input.env,
+                    )
+                    .map_err(|_| {
+                        (
+                            1,
+                            "LAND repair rewrote the PR's published history.".into(),
+                            "land_publish_failed".into(),
+                        )
+                    })?;
+                    push_work_branch(&wt.worktree_path, &head_ref, &cfg.base, input.env)
+                        .map_err(|e| (1, e, "land_publish_failed".into()))?;
+                    published_head = head.into();
+                }
+            }
+            Ok((result, published_head))
+        })();
         let _ = remove_issue_worktree(
             input.cwd,
             &wt.worktree_path,
@@ -439,9 +482,9 @@ pub(super) fn shepherd_open_pr(
             gh,
         );
 
-        let land_res = match land_res {
-            Ok(r) => r,
-            Err(e) => return Some(Err((1, e, "stage_error".to_string()))),
+        let (land_res, published_head) = match land_res {
+            Ok(result) => result,
+            Err(error) => return Some(Err(error)),
         };
         let outage = !land_res.ok
             && land_res
@@ -494,8 +537,10 @@ pub(super) fn shepherd_open_pr(
         };
         let next_text = if status == "needs-person" {
             "Awaiting human resolution."
-        } else {
+        } else if ok_json {
             "PR shepherded (merge gate runs separately)."
+        } else {
+            "LAND did not complete."
         };
         let mut wp_comments = filt_iss.trusted_comments;
         let _ = upsert_workpad(
@@ -508,7 +553,7 @@ pub(super) fn shepherd_open_pr(
                 "stage": "land",
                 "status": status,
                 "prNumber": pr_num,
-                "headSha": pr_sha,
+                "headSha": published_head,
                 "checks": checks_text,
                 "next": next_text,
                 "question": question,
@@ -519,7 +564,7 @@ pub(super) fn shepherd_open_pr(
         le.insert("event".to_string(), json!("tick"));
         le.insert("stage".to_string(), json!("land"));
         le.insert("prNumber".to_string(), json!(pr_num));
-        le.insert("headSha".to_string(), json!(pr_sha));
+        le.insert("headSha".to_string(), json!(published_head));
         le.insert("mode".to_string(), json!(effective_mode));
         le.insert("status".to_string(), json!(status));
         le.insert("strippedUntrustedComments".to_string(), json!(stripped));
@@ -539,7 +584,7 @@ pub(super) fn shepherd_open_pr(
                 "subcommand": "tick",
                 "stage": "land",
                 "prNumber": pr_num,
-                "headSha": pr_sha,
+                "headSha": published_head,
                 "mode": effective_mode,
                 "status": status,
                 "strippedUntrustedComments": stripped,

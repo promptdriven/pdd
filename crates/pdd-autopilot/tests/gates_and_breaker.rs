@@ -120,7 +120,7 @@ fn verify_gate_script_detection_command_parser_and_git_repo_checks() {
     run_git(&repo, &["commit", "-m", "fix app"]);
     let head = run_git(&repo, &["rev-parse", "HEAD"]);
 
-    let cfg = make_config("observe", "true");
+    let cfg = make_config("observe", "git ls-remote origin");
     let mut env = BTreeMap::new();
     env.insert(
         "PATH".to_string(),
