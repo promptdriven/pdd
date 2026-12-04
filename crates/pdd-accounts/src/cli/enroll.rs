@@ -818,6 +818,8 @@ fn upload_account_with_conflict_and_retry(
         }
     }
 
+    let mut setup_approval = false;
+    let mut setup_offered = false;
     for _attempt in 0..12 {
         let mut body = json!({
             "label": candidate_label,
@@ -833,6 +835,10 @@ fn upload_account_with_conflict_and_retry(
                 .expect("enrollment request object")
                 .remove("label");
         }
+        let approve_setup = std::mem::take(&mut setup_approval);
+        if approve_setup {
+            body["approve_agy_setup"] = json!(true);
+        }
         let req_res = cloud_accounts_request(
             "POST",
             "/v1/accounts",
@@ -841,7 +847,7 @@ fn upload_account_with_conflict_and_retry(
                 cwd: p.cwd,
                 env: p.env,
                 timeout_ms: 20_000,
-                max_retries: None,
+                max_retries: approve_setup.then_some(0),
                 deadline_ms: None,
             },
         );
@@ -912,6 +918,28 @@ fn upload_account_with_conflict_and_retry(
                 });
             }
             Err(err) => {
+                if p.provider == "agy" && err.code() == "agy_setup_required" {
+                    if !p.interactive || setup_offered {
+                        return Err(err);
+                    }
+                    setup_offered = true;
+                    let answer = ask_prompt_raw(
+                        "Let Google finish setting up Antigravity for this account? [y/N] ",
+                    );
+                    if answer.is_some_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        setup_approval = true;
+                        continue;
+                    }
+                    return Ok(UploadOutcome::Skipped {
+                        candidate_label,
+                        message: "Skipped Antigravity account setup.".to_string(),
+                    });
+                }
+                if approve_setup && err.code() == "agy_setup_pending" {
+                    return Err(err);
+                }
                 if is_duplicate_label_conflict_error(&err) {
                     if p.known_accounts.is_none() {
                         if let Ok(fetched) = fetch_accounts_list(p.cwd, p.env, false) {
