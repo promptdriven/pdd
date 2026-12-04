@@ -17,3 +17,9 @@ Dry runs do not send GitHub writes or run investigation. For local-only triage, 
 ## Real CLI verification
 
 Use installed release packages on the same repositories. Compare the old and candidate preview commands. Exercise the 30/31 boundary, two simultaneous ticks, trusted and untrusted comments, 304 accounting, PR caps, and unchanged GitHub objects during preview.
+
+Each ordinary bundled tick sends at most the trusted workflow's max_triage_per_tick candidates to the provider. Dry-run and cluster previews retain their backlog preview behavior. Reuse collaborator permission outcomes across issues during the current tick only, including failures that deny trust.
+
+Inspect the raw comment snapshot for the stable triage notice marker before filtering authors. A prior marker prevents another notice for the issue regardless of who posted it or whether permission lookup succeeds. Only the filtered comments may reach the provider. A tick that can post a notice reads the comment endpoint even when the issue listing reports zero comments. GitHub reads must succeed before a notice is sent.
+
+The triage worktree has no checked-out files. Predict file collisions using the trusted base path inventory and recent commit summaries. Before reading workflow configuration, a native tick fetches the pinned origin base into its remote-tracking ref without checking out or updating the user's branch. A failed fetch stops that tick before provider calls or GitHub writes.

@@ -21,7 +21,7 @@ pub(crate) fn probe(
     let timeout_ms = flag_str(input.flags, &["probe-timeout-ms"])
         .map(|raw| parse_int_flag(raw, 10, 120_000, "--probe-timeout-ms").map_err(|(_, err)| err))
         .transpose()?
-        .unwrap_or(30_000) as u64;
+        .unwrap_or(30_000);
     let settings = machine_settings(input)?;
     let repo = git_root(input.cwd).ok_or("Provider probe requires a Git checkout")?;
     let base = input

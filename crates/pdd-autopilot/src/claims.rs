@@ -468,10 +468,27 @@ pub fn filter_trusted_comments(
     trusted_users: &[String],
     gh: &dyn GhClient,
 ) -> FilteredComments {
+    filter_trusted_comments_with_cache(
+        owner,
+        repo,
+        comments,
+        trusted_users,
+        gh,
+        &mut BTreeMap::new(),
+    )
+}
+
+pub(crate) fn filter_trusted_comments_with_cache(
+    owner: &str,
+    repo: &str,
+    comments: &[Value],
+    trusted_users: &[String],
+    gh: &dyn GhClient,
+    cache: &mut BTreeMap<String, TrustResult>,
+) -> FilteredComments {
     let mut trusted_comments = Vec::new();
     let mut stripped_authors = Vec::new();
     let mut seen_stripped = BTreeSet::new();
-    let mut cache: BTreeMap<String, TrustResult> = BTreeMap::new();
     let mut stripped_count = 0usize;
 
     let mut note = |n: Option<&str>| {

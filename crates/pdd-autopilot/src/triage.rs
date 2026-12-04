@@ -1,7 +1,9 @@
 // Prompt: prompts/autopilot/rust-triage.prompt.md
 
 use crate::breaker::now_ms;
-use crate::claims::{filter_trusted_comments, GhClient, PinnedRepo};
+use crate::claims::{
+    filter_trusted_comments, filter_trusted_comments_with_cache, GhClient, PinnedRepo,
+};
 use crate::cli_helpers::{
     fmt_comments, is_open_issue, list_recent_commits, make_reply, read_git, run_stage_with_bundle,
     AutopilotCommandInput, AutopilotCommandReply,
@@ -23,6 +25,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+const NOTICE_MARKER: &str = "<!-- pdd:triage-notice -->";
+
 const BUCKETS: [&str; 6] = [
     "ready",
     "needs_beef",
@@ -31,6 +35,64 @@ const BUCKETS: [&str; 6] = [
     "conflict",
     "out_of_scope",
 ];
+
+pub(crate) fn refresh_origin_base(input: &AutopilotCommandInput<'_>) -> Result<(), String> {
+    let detected;
+    let base = match input.base_ref {
+        Some(base) => base,
+        None => {
+            detected = crate::workflow::detect_origin_branch(input.cwd);
+            &detected
+        }
+    };
+    let tracking = crate::workflow::normalize_base_ref(base).map_err(|err| err.message)?;
+    let branch = tracking.strip_prefix("origin/").unwrap_or(&tracking);
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{tracking}");
+    let args = [
+        "-c",
+        "credential.helper=!gh auth git-credential",
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "origin",
+        &refspec,
+    ]
+    .map(str::to_owned);
+    let mut env = input.env.clone();
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let result = crate::providers::run_bounded_subprocess(
+        "git",
+        &args,
+        input.cwd,
+        &env,
+        "",
+        30_000,
+        None,
+        500,
+        64 * 1024,
+        None,
+        None,
+    );
+    if result.exit_code != Some(0) {
+        let detail = result
+            .spawn_error
+            .as_deref()
+            .unwrap_or(result.stderr.trim());
+        return Err(if result.timed_out {
+            format!("Timed out fetching {tracking}")
+        } else if detail.is_empty() {
+            format!("Could not fetch {tracking}")
+        } else {
+            format!(
+                "Could not fetch {tracking}: {}",
+                redact_outbound(detail, &[])
+            )
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn list_pages(
     gh: &dyn GhClient,
@@ -303,7 +365,7 @@ impl<'a> Preview<'a> {
                     .unwrap_or_else(now_ms)
                     .saturating_add(cooldown * 60_000);
                 write_atomic_private(
-                    &dir.join(&queue_path(self.repo)),
+                    &dir.join(queue_path(self.repo)),
                     next.to_string().as_bytes(),
                     0o700,
                     0o600,
@@ -352,9 +414,10 @@ impl<'a> Preview<'a> {
         let mut quarantined = Vec::with_capacity(issues.len());
         let mut stripped = 0;
         let mut previously_notified = BTreeSet::new();
+        let mut trust_cache = BTreeMap::new();
         for issue in issues {
             let number = issue["number"].as_u64().ok_or("Issue lacks a number")?;
-            let comments = if !is_tick || issue["comments"].as_u64() == Some(0) {
+            let comments = if !is_tick || (dry_run && issue["comments"].as_u64() == Some(0)) {
                 Vec::new()
             } else {
                 list_pages(
@@ -366,20 +429,21 @@ impl<'a> Preview<'a> {
                     usize::MAX,
                 )?
             };
-            let trusted = filter_trusted_comments(
+            if comments.iter().any(|comment| {
+                comment["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(NOTICE_MARKER))
+            }) {
+                previously_notified.insert(number);
+            }
+            let trusted = filter_trusted_comments_with_cache(
                 &self.repo.owner,
                 &self.repo.repo,
                 &comments,
                 &self.cfg.trusted_users,
                 self.gh,
+                &mut trust_cache,
             );
-            if trusted.trusted_comments.iter().any(|comment| {
-                comment["body"]
-                    .as_str()
-                    .is_some_and(|body| body.contains("<!-- pdd:triage-notice -->"))
-            }) {
-                previously_notified.insert(number);
-            }
             stripped += trusted.stripped_count;
             let labels: Vec<_> = issue["labels"]
                 .as_array()
@@ -616,7 +680,7 @@ impl<'a> Preview<'a> {
                         .to_owned()
                 };
                 let path = format!("repos/{}/issues/{number}/comments", self.repo.full_name);
-                let body = format!("{body}\n\n<!-- pdd:triage-notice -->");
+                let body = format!("{body}\n\n{NOTICE_MARKER}");
                 if bundle.no_pr() {
                     let action = json!({"method":"POST","path":path,"issue":number,"bucket":bucket,"body":body});
                     bundle.record_would_be_write(action.as_object().unwrap().clone())?;
@@ -762,6 +826,74 @@ mod tests {
     use crate::claims::GhApiError;
     use pdd_infra::github::{GithubRate, GithubReply};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn fetch_updates_only_the_trusted_remote_tracking_ref() {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream");
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir(&upstream).unwrap();
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let git = |cwd: &Path, args: &[&str]| run_git_env(cwd, args, &env).unwrap();
+        git(&upstream, &["init", "-b", "main"]);
+        git(
+            &upstream,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Initial",
+            ],
+        );
+        git(root.path(), &["clone", "--no-tags", "upstream", "checkout"]);
+        let initial = git(&checkout, &["rev-parse", "HEAD"]);
+        std::fs::write(checkout.join("unfinished.txt"), "local edit").unwrap();
+        git(
+            &upstream,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Remote update",
+            ],
+        );
+        git(&upstream, &["tag", "untouched-tag"]);
+        let expected = git(&upstream, &["rev-parse", "HEAD"]);
+        let input = AutopilotCommandInput {
+            subcommand: "tick",
+            args: &[],
+            flags: &BTreeMap::new(),
+            cwd: &checkout,
+            env: &env,
+            state_root: None,
+            base_ref: Some("main"),
+            now_override_ms: None,
+            gh: None,
+            stage_runner: None,
+            pdd_bin: None,
+            available_providers: None,
+            skip_live_health: true,
+        };
+        refresh_origin_base(&input).unwrap();
+        assert_eq!(
+            git(&checkout, &["rev-parse", "refs/remotes/origin/main"]),
+            expected
+        );
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), initial);
+        assert!(git(&checkout, &["tag", "--list"]).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("unfinished.txt")).unwrap(),
+            "local edit"
+        );
+    }
 
     #[test]
     fn not_modified_reuses_the_page_and_records_304_instead_of_a_counted_read() {

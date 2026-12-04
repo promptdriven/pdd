@@ -875,7 +875,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                 Ok(make_reply(
                                     0,
                                     &format!(
-                                        "Autopilot started for {} (mode={effective_mode}, provider={provider_name}, profile={}, every {interval}m, maxParallel={}).",
+                                        "Autopilot registered for {} (mode={effective_mode}, provider={provider_name}, profile={}, maxParallel={}, configured interval {interval}m).",
                                         repo.full_name,
                                         limits.profile,
                                         limits.max_parallel
@@ -887,6 +887,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
                                         "mode": effective_mode,
                                         "provider": provider_name,
                                         "resources": limits,
+                                        "checkIntervalMinutes": interval,
                                         "stateFile": sf.to_string_lossy(),
                                     }),
                                     as_json,
