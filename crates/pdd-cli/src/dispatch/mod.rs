@@ -65,6 +65,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "autopilot-stop",
     "autopilot-status",
     "autopilot-tick",
+    "autopilot-go",
     "autopilot-cluster",
     "autopilot-investigate",
     "autopilot-eject",
@@ -581,6 +582,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             | "autopilot-stop"
             | "autopilot-status"
             | "autopilot-tick"
+            | "autopilot-go"
             | "autopilot-cluster"
             | "autopilot-investigate"
             | "autopilot-eject"

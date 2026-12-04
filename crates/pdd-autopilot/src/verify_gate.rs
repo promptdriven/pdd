@@ -515,7 +515,7 @@ pub struct RunVerifyGateOptions<'a> {
     pub base_worktree_path: Option<&'a Path>,
 }
 
-fn run_step(
+pub(crate) fn run_step(
     name: &str,
     bin: &str,
     args: &[String],

@@ -33,11 +33,6 @@ metrics:
   timezone: ""
   day_start: ""
   window: ""
-deeper_context:
-  sibling_repos: []
-  read_only_docs: []
-  read_only_logs: []
-  mcp_servers: []
 providers:
   default: claude
   reviewer: ""

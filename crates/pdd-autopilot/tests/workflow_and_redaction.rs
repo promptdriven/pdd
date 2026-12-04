@@ -268,7 +268,6 @@ fn nextgen_workflow_refuses_malformed_config_by_field() {
         ("pr_style", json!("3-pr")),
         ("appears_twice_action", json!("always")),
         ("require_cross_family_in_auto", json!("true")),
-        ("deeper_context", json!({"sibling_repos": [""]})),
     ] {
         let mut candidate = config.clone();
         candidate.insert(field.into(), bad);

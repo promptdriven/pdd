@@ -131,3 +131,7 @@ Start children in their own process group on Linux and macOS. On exceeding a lim
 - When file handoff is enabled, give each attempt a fresh worktree-relative destination in `PDD_STAGE_OUT`. Clear that destination before launch, read only that attempt's bounded regular JSON object and remove the raw file after the process ends. Persist only redacted output in the bundle.
 - Register scoped account secrets, including Codex gateway grants, before writing commands or collecting agent output. Log a warning when the runner retries after a provider rejects an injected reasoning effort setting.
 - An explicit role command or shipped wrapper manages authentication itself. It uses no outer Autopilot account lease.
+
+A local stacked Code Space worktree can specify the verified Prompt Space commit as its start point. Allocate its `pdd/code-N` branch with the same collision and cleanup behavior as issue branches. The original worktree operation still resolves its base from the trusted remote-tracking ref. Both use separate working directories and retain committed local topic refs after cleanup.
+
+A suspended single-branch build may reopen its existing local issue branch in a new worktree, provided the branch still points to the verified Prompt Space commit. Compare the attached head again before executing Code Space. The numbered worktree path remains under the existing private worktree root and participates in ordinary cleanup.

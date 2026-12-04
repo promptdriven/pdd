@@ -68,7 +68,13 @@ pub(crate) fn cmd_tick(
         }
     }
     let dry_run = flag_bool(input.flags, &["dryRun", "dry-run"]);
-    let req_issue = match flag_str(input.flags, &["issue"]) {
+    let go = input.subcommand == "go";
+    let issue = if go {
+        input.args.first().map(String::as_str)
+    } else {
+        flag_str(input.flags, &["issue"])
+    };
+    let req_issue = match issue {
         Some(raw) => Some(
             parse_int_flag(raw, 1, 1_000_000_000, "--issue")
                 .map_err(|(c, m)| (c, m, "invalid_flag".to_string()))?,
@@ -79,7 +85,7 @@ pub(crate) fn cmd_tick(
         .map_err(|e| (2, e, "invalid_machine_config".into()))?;
     let repo =
         resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
-    if input.gh.is_none() && input.stage_runner.is_none() {
+    if !go && input.gh.is_none() && input.stage_runner.is_none() {
         crate::triage::refresh_origin_base(input)
             .map_err(|message| (1, message, "base_fetch_failed".into()))?;
     }
@@ -105,7 +111,11 @@ pub(crate) fn cmd_tick(
         "{}.tick.lock",
         short_hash(&repo.full_name.to_ascii_lowercase())
     ));
-    let lock_ttl = if dry_run || wf.source == "bundled" {
+    let lock_ttl = if go
+        || dry_run
+        || wf.source == "bundled"
+        || (wf.config.local_build.enabled && crate::cli_helpers::no_pr(input))
+    {
         i64::MAX
     } else {
         wf.config.timeout_minutes.max(30) * 60_000
@@ -1761,6 +1771,54 @@ fn cmd_tick_locked(
         as_json,
     };
 
+    let preview = crate::triage::Preview {
+        input,
+        gh,
+        state: state_root,
+        repo,
+        cfg,
+        provider: builder_name,
+        as_json,
+        worktree_root: &ctx.wt_root,
+        limits: &ctx.limits,
+    };
+    let go = input.subcommand == "go";
+    if !dry_run && (go || (no_pr && cfg.local_build.enabled)) {
+        let pending = crate::local_build::waiting_prompts(&preview, req_issue)
+            .map_err(|err| (1, err, "prompt_handoff_read_failed".into()))?;
+        if go || !pending.is_empty() {
+            let capacity = if pending.is_empty() {
+                0
+            } else {
+                let report = eval_tick_headroom(
+                    &ctx,
+                    read_active_workers(state_root, &repo.full_name).len(),
+                    &[],
+                    0,
+                );
+                if !report.can_spawn {
+                    return Ok(make_reply(
+                        0,
+                        &report.summary,
+                        json!({"ok":true,"subcommand":input.subcommand,"status":"throttled","capacity":report}),
+                        as_json,
+                    ));
+                }
+                if go {
+                    pending.len()
+                } else {
+                    report.allowed_new as usize
+                }
+            };
+            if let Some(reply) =
+                crate::local_build::resume_waiting(&preview, &pending, capacity, go)
+                    .map_err(|err| (1, err, "prompt_handoff_resume_failed".into()))?
+            {
+                return Ok(reply);
+            }
+        }
+    }
+
     let recent_ledger =
         read_ledger(Some(state_root), &repo.full_name, 30, input.env).unwrap_or_default();
     let bundles: Vec<Value> = recent_ledger
@@ -1847,7 +1905,7 @@ fn cmd_tick_locked(
                     })
         })
         .collect();
-    if dry_run || bundled_workflow {
+    if dry_run || bundled_workflow || (no_pr && cfg.local_build.enabled) {
         if !candidates.is_empty() {
             let capacity = eval_tick_headroom(
                 &ctx,
@@ -1864,17 +1922,6 @@ fn cmd_tick_locked(
                 ));
             }
         }
-        let preview = crate::triage::Preview {
-            input,
-            gh,
-            state: state_root,
-            repo,
-            cfg,
-            provider: builder_name,
-            as_json,
-            worktree_root: &ctx.wt_root,
-            limits: &ctx.limits,
-        };
         return preview
             .run(&candidates, req_issue.is_some(), &queue)
             .map_err(|err| (1, err, "triage_failed".into()));

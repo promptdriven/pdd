@@ -955,7 +955,7 @@ pub fn run_autopilot_command(input: &AutopilotCommandInput<'_>) -> AutopilotComm
             }
         }
         "cluster" => cmd_cluster(input, &state_root, as_json),
-        "tick" => cmd_tick(input, &state_root, as_json),
+        "tick" | "go" => cmd_tick(input, &state_root, as_json),
         "investigate" => cmd_investigate(input, &state_root, as_json),
         other => Ok(make_reply(
             2,

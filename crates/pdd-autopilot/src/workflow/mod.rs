@@ -19,6 +19,9 @@ pub const PLAYBOOK_NAMES: &[&str] = &[
     "TOPIC-SHARDER.md",
     "ISSUE-CLASSIFIER.md",
     "ISSUE-BEEFER.md",
+    "INVESTIGATE-BRIEF.md",
+    "PROMPT-SPACE.md",
+    "CODE-SPACE.md",
     "SOLVE.md",
     "BREAK-IT.md",
     "REVIEW.md",
@@ -123,6 +126,9 @@ pub fn read_bundled_playbook(name: &str) -> Option<&'static str> {
         "BACKLOG-PLANNER.md" => Some(include_str!("../../assets/playbooks/BACKLOG-PLANNER.md")),
         "ISSUE-CLASSIFIER.md" => Some(include_str!("../../assets/playbooks/ISSUE-CLASSIFIER.md")),
         "ISSUE-BEEFER.md" => Some(include_str!("../../assets/playbooks/ISSUE-BEEFER.md")),
+        "INVESTIGATE-BRIEF.md" => Some(include_str!("../../assets/playbooks/INVESTIGATE-BRIEF.md")),
+        "PROMPT-SPACE.md" => Some(include_str!("../../assets/playbooks/PROMPT-SPACE.md")),
+        "CODE-SPACE.md" => Some(include_str!("../../assets/playbooks/CODE-SPACE.md")),
         "SOLVE.md" => Some(include_str!("../../assets/playbooks/SOLVE.md")),
         "BREAK-IT.md" => Some(include_str!("../../assets/playbooks/BREAK-IT.md")),
         "REVIEW.md" => Some(include_str!("../../assets/playbooks/REVIEW.md")),
@@ -226,6 +232,8 @@ pub struct WorkflowConfig {
     pub buffer_minutes: i64,
     #[serde(default)]
     pub max_open_prs: Option<usize>,
+    #[serde(skip)]
+    pub(crate) local_build: LocalBuildConfig,
     pub max_turns: i64,
     pub timeout_minutes: i64,
     pub max_cost_usd: f64,
@@ -242,6 +250,15 @@ pub struct WorkflowConfig {
     pub(crate) machine_roles: Option<Value>,
     #[serde(skip)]
     pub(crate) os_low_priority: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LocalBuildConfig {
+    pub enabled: bool,
+    pub auto_redesign: bool,
+    pub stop_after_prompts: bool,
+    pub single_branch: bool,
+    pub history_days: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -734,12 +751,12 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         }
     }
     for (field, choices) in [
-        ("appears_twice_action", ["ask_human", "auto_pr"]),
+        ("appears_twice_action", ["ask_human", "auto_pr"].as_slice()),
         (
             "prompt_space_handoff",
-            ["auto-continue", "pause-for-approval"],
+            ["auto-continue", "wait-for-go", "pause-for-approval", "stop"].as_slice(),
         ),
-        ("pr_style", ["2-pr", "1-pr"]),
+        ("pr_style", ["2-pr", "1-pr"].as_slice()),
     ] {
         if raw
             .get(field)
@@ -748,36 +765,8 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         {
             return Err(invalid(
                 field,
-                &format!("must be {} or {}", choices[0], choices[1]),
+                &format!("must be one of {}", choices.join(", ")),
             ));
-        }
-    }
-    if let Some(value) = raw.get("deeper_context").filter(|v| !v.is_null()) {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| invalid("deeper_context", "must be a mapping"))?;
-        let allowed = [
-            "sibling_repos",
-            "read_only_docs",
-            "read_only_logs",
-            "mcp_servers",
-        ];
-        check_keys(fields, &allowed, "deeper_context.")?;
-        for (name, value) in fields {
-            if !value.is_null()
-                && !value.as_array().is_some_and(|entries| {
-                    entries.iter().all(|entry| {
-                        entry
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty() && !has_ctrl(s))
-                    })
-                })
-            {
-                return Err(invalid(
-                    &format!("deeper_context.{name}"),
-                    "must be a list of strings",
-                ));
-            }
         }
     }
     Ok(())
@@ -1304,6 +1293,24 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             .get("max_open_prs")
             .and_then(Value::as_u64)
             .map(|n| n as usize),
+        local_build: LocalBuildConfig {
+            enabled: [
+                "appears_twice_action",
+                "prompt_space_handoff",
+                "pr_style",
+                "closed_history_days",
+            ]
+            .iter()
+            .any(|key| raw.contains_key(*key)),
+            auto_redesign: raw.get("appears_twice_action").and_then(Value::as_str)
+                == Some("auto_pr"),
+            stop_after_prompts: matches!(
+                raw.get("prompt_space_handoff").and_then(Value::as_str),
+                Some("wait-for-go" | "pause-for-approval" | "stop")
+            ),
+            single_branch: raw.get("pr_style").and_then(Value::as_str) == Some("1-pr"),
+            history_days: raw.get("closed_history_days").and_then(Value::as_i64),
+        },
         max_turns: req_int(raw.get("max_turns"), 1, 100, "max_turns")?,
         timeout_minutes: req_int(raw.get("timeout_minutes"), 1, 240, "timeout_minutes")?,
         max_cost_usd: max_cost,

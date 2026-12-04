@@ -23,3 +23,7 @@ Each ordinary bundled tick plans across all eligible issues. Group issues that s
 Inspect the raw comment snapshot for the stable triage notice marker before filtering authors. A prior marker prevents another notice for the issue regardless of who posted it or whether permission lookup succeeds. Only the filtered comments may reach the provider. A tick that can post a notice reads the comment endpoint even when the issue listing reports zero comments. GitHub reads must succeed before a notice is sent.
 
 The triage worktree has no checked-out files. Predict file collisions using the trusted base path inventory and recent commit summaries. Before reading workflow configuration, a native tick fetches the pinned origin base into its remote-tracking ref without checking out or updating the user's branch. A failed fetch stops that tick before provider calls or GitHub writes.
+
+A non-preview local-only tick passes eligible ready and grouped rows and missing-detail cases to the [investigation and build coordinator](rust-local-build.prompt.md). The coordinator shares the existing triage notice marker with duplicate and missing-detail dispositions. Preview and cluster continue to stop at triage.
+
+Before a local build tick plans new work, it checks for trusted approvals of pending Prompt Space branches, subject to existing machine capacity. `go` uses the same local tick lock and capacity checks and reads only the local pending builds for this repository. Both paths continue directly with Code Space. A dry run does not consume an approval.
