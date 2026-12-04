@@ -515,7 +515,7 @@ export function syncOwnedUserSkills({ packageRoot, home, claudeConfigDir, codexH
   return { updated };
 }
 
-// Read-only discovery, stale check, and stranded retired-skill check across project and user folders (for `pdd --version` and `pdd upgrade`).
+// Read-only discovery, stale check, and stranded retired-skill check across project and user folders (for `pdd --version` and `pdd update`).
 export function findSkills(options) {
   const { packageRoot, cwd = process.cwd(), home, claudeConfigDir, codexHome } = options;
   const { version, skills } = loadBundledSkills(packageRoot);

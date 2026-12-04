@@ -129,7 +129,7 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
             cwd: &cwd,
             env: &env,
             yes: true,
-            upgrade: false,
+            update: false,
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,

@@ -163,11 +163,10 @@ export function isShadowSafeCommand(command, args, env = process.env) {
   const readOnlyTop = new Set(['status', 'owner', 'files', 'doctor', 'metrics', 'graph', 'jobs']);
   if (readOnlyTop.has(first)) return true;
   if (first === 'lint') return args.includes('--local') || args.includes('--diff') || args.includes('--help');
-  if (first === 'update') return args.includes('--check') || args.includes('--help');
   if (first === 'product') return args[1] === 'status' || args.includes('--help');
   if (first === 'autopilot') return args[1] === 'status' || args.includes('--help');
   if (first === 'accounts') return args[1] === 'list' || args[1] === 'status' || args.includes('--help');
-  if (first === 'prove' || first === 'upgrade' || first === 'setup') return args.includes('--help');
+  if (first === 'prove' || first === 'update' || first === 'setup') return args.includes('--help');
   return false;
 }
 

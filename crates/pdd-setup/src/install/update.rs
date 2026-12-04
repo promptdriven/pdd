@@ -109,7 +109,7 @@ fn query_github_json(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpgradeTarget {
+pub struct UpdateTarget {
     pub channel: String,
     pub r#ref: String,
     pub version: Option<String>,
@@ -225,12 +225,12 @@ fn find_picked_release_object(payload: &Value, tag: &str) -> Value {
     }
 }
 
-fn resolve_release_upgrade_target_with_release(
+fn resolve_release_update_target_with_release(
     env: &BTreeMap<String, String>,
     cwd: &Path,
     fetch_override: Option<GithubFetchFn<'_>>,
     spawn_override: Option<ProbeSpawnFn<'_>>,
-) -> Result<(UpgradeTarget, Value), String> {
+) -> Result<(UpdateTarget, Value), String> {
     let payload = query_github_json(
         "repos/promptdriven/pdd/releases?per_page=10",
         env,
@@ -244,7 +244,7 @@ fn resolve_release_upgrade_target_with_release(
     let npm_spec = format!("@promptdriven/pdd@{}", picked.version);
     let fallback_spec = format!("github:promptdriven/pdd#{}", picked.tag);
     Ok((
-        UpgradeTarget {
+        UpdateTarget {
             channel: "release".to_string(),
             r#ref: picked.tag,
             version: Some(picked.version),
@@ -257,13 +257,13 @@ fn resolve_release_upgrade_target_with_release(
     ))
 }
 
-pub fn resolve_release_upgrade_target(
+pub fn resolve_release_update_target(
     env: &BTreeMap<String, String>,
     cwd: &Path,
     fetch_override: Option<GithubFetchFn<'_>>,
     spawn_override: Option<ProbeSpawnFn<'_>>,
-) -> Result<UpgradeTarget, String> {
-    resolve_release_upgrade_target_with_release(env, cwd, fetch_override, spawn_override)
+) -> Result<UpdateTarget, String> {
+    resolve_release_update_target_with_release(env, cwd, fetch_override, spawn_override)
         .map(|(target, _)| target)
 }
 
@@ -272,7 +272,7 @@ pub fn resolve_main_commit_target(
     cwd: &Path,
     fetch_override: Option<GithubFetchFn<'_>>,
     spawn_override: Option<ProbeSpawnFn<'_>>,
-) -> Result<UpgradeTarget, String> {
+) -> Result<UpdateTarget, String> {
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
     let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("valid regex"));
     let payload = query_github_json(
@@ -289,7 +289,7 @@ pub fn resolve_main_commit_target(
         .ok_or_else(|| "Could not read promptdriven/pdd main commit".to_string())?
         .to_string();
     let spec = format!("github:promptdriven/pdd#{sha}");
-    Ok(UpgradeTarget {
+    Ok(UpdateTarget {
         channel: "main".to_string(),
         r#ref: sha.clone(),
         version: None,
@@ -358,7 +358,7 @@ pub struct FailedSkillItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct CliUpgradeResult {
+pub struct CliUpdateResult {
     pub exit_code: i32,
     pub cli_updated: bool,
     pub from_version: Option<String>,
@@ -375,7 +375,7 @@ struct ParsedSetupOutput {
     updated_mcp: Vec<String>,
 }
 
-fn parse_setup_upgrade_output(raw_stdout: &str) -> ParsedSetupOutput {
+fn parse_setup_update_output(raw_stdout: &str) -> ParsedSetupOutput {
     static INSTALLED_RE: OnceLock<Regex> = OnceLock::new();
     static REMOVED_RE: OnceLock<Regex> = OnceLock::new();
     static STALE_RE: OnceLock<Regex> = OnceLock::new();
@@ -458,7 +458,7 @@ fn parse_setup_upgrade_output(raw_stdout: &str) -> ParsedSetupOutput {
     }
 }
 
-pub struct CliUpgradeOptions<'a> {
+pub struct CliUpdateOptions<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub main: bool,
     pub package_root: &'a Path,
@@ -486,11 +486,9 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// Classify the active CLI install, checking the running native executable BEFORE
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
-fn resolve_upgrade_install(
-    opts: &CliUpgradeOptions<'_>,
-) -> (InstallClassification, Option<PathBuf>) {
+fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
     // When invoked through the npm/Node wrapper (`bin/pdd.mjs`), `PDD_LAUNCHER=npm-native`
-    // is set so `pdd upgrade` classifies the wrapper package root (e.g. `git-checkout` or
+    // is set so `pdd update` classifies the wrapper package root (e.g. `git-checkout` or
     // `npm-global`). Standalone native binaries never set `PDD_LAUNCHER=npm-native` and
     // always resolve as `native-binary` first (preserving wave-C item 3).
     let launched_via_npm_wrapper =
@@ -551,7 +549,7 @@ fn resolve_native_current_version(real_pkg_root: &Path) -> String {
         .unwrap_or_else(|| BUNDLED_VERSION.to_string())
 }
 
-fn clear_release_check_cache(opts: &CliUpgradeOptions<'_>, state_root: &Path) {
+fn clear_release_check_cache(opts: &CliUpdateOptions<'_>, state_root: &Path) {
     let mut cache_paths = HashSet::new();
     if !state_root.as_os_str().is_empty() {
         cache_paths.insert(state_root.join("release-check.json"));
@@ -567,7 +565,7 @@ fn clear_release_check_cache(opts: &CliUpgradeOptions<'_>, state_root: &Path) {
 
 fn sync_user_skills_in_process(
     skill_pkg_root: Option<&Path>,
-    opts: &CliUpgradeOptions<'_>,
+    opts: &CliUpdateOptions<'_>,
     resolved_home: &Path,
     state_root: &Path,
     updated_skills: &mut Vec<String>,
@@ -710,15 +708,15 @@ fn download_and_replace_native_binary(
     write_atomic_private(&real_bin, &bytes, 0o755, 0o755)
 }
 
-/// Read-only release check (`pdd upgrade --check`) that works cleanly for both native Rust
+/// Read-only release check (`pdd update --check`) that works cleanly for both native Rust
 /// binaries and global npm/Volta installs without ever modifying the installation or suggesting
 /// `npm install -g` for a native binary.
-pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
-    opts: &CliUpgradeOptions<'_>,
+pub fn check_cli_update<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
     stdout: &mut WOut,
     stderr: &mut WErr,
-) -> CliUpgradeResult {
-    let (install, _detected_bin) = resolve_upgrade_install(opts);
+) -> CliUpdateResult {
+    let (install, _detected_bin) = resolve_update_install(opts);
     let real_pkg_root = install
         .real_package_root
         .as_deref()
@@ -745,7 +743,7 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
         resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
             .map(|t| (t, Value::Null))
     } else {
-        resolve_release_upgrade_target_with_release(
+        resolve_release_update_target_with_release(
             opts.env,
             opts.cwd,
             opts.fetch_override,
@@ -763,15 +761,15 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
             if is_native {
                 let _ = writeln!(
                     stderr,
-                    "pdd upgrade --check could not check releases ({detail}). Inspect releases at https://github.com/promptdriven/pdd/releases."
+                    "pdd update --check could not check releases ({detail}). Inspect releases at https://github.com/promptdriven/pdd/releases."
                 );
             } else {
                 let _ = writeln!(
                     stderr,
-                    "pdd upgrade --check could not check releases ({detail})."
+                    "pdd update --check could not check releases ({detail})."
                 );
             }
-            return CliUpgradeResult {
+            return CliUpdateResult {
                 exit_code: 1,
                 cli_updated: false,
                 from_version: Some(current_version.clone()),
@@ -790,7 +788,7 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
             "Latest promptdriven/pdd main commit: {short_sha} (installed: pdd {current_version}, {}).",
             install.kind
         );
-        return CliUpgradeResult {
+        return CliUpdateResult {
             exit_code: 0,
             cli_updated: false,
             from_version: Some(current_version),
@@ -822,7 +820,7 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
         } else {
             let _ = writeln!(
                 stdout,
-                "Update available: pdd {current_version} -> {latest_version} ({}). Run `pdd upgrade`.",
+                "Update available: pdd {current_version} -> {latest_version} ({}). Run `pdd update`.",
                 target.r#ref
             );
         }
@@ -830,7 +828,7 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
         let _ = writeln!(stdout, "pdd {current_version} is already up to date.");
     }
 
-    CliUpgradeResult {
+    CliUpdateResult {
         exit_code: 0,
         cli_updated: false,
         from_version: Some(current_version),
@@ -841,14 +839,14 @@ pub fn check_cli_upgrade<WOut: Write, WErr: Write>(
     }
 }
 
-fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
+fn run_native_binary_update<WOut: Write, WErr: Write>(
     install: &InstallClassification,
     detected_bin: Option<&Path>,
-    opts: &CliUpgradeOptions<'_>,
+    opts: &CliUpdateOptions<'_>,
     resolved_home: &Path,
     stdout: &mut WOut,
     stderr: &mut WErr,
-) -> CliUpgradeResult {
+) -> CliUpdateResult {
     let real_pkg_root = install
         .real_package_root
         .as_deref()
@@ -866,7 +864,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
 
     let fail_native = |stderr: &mut WErr, msg: &str, to: Option<String>| {
         let _ = writeln!(stderr, "{msg}");
-        CliUpgradeResult {
+        CliUpdateResult {
             exit_code: 1,
             cli_updated: false,
             from_version: Some(current_version.clone()),
@@ -893,12 +891,12 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
         })
         .unwrap_or_default();
         let msg = format!(
-            "pdd upgrade --main is not supported for a native binary installation ({bin_display}){sha_note}.\n  Invariant: native Rust pdd binaries are never overwritten via npm.\n  Fix: Run `pdd upgrade` for the latest release, or build from https://github.com/promptdriven/pdd.\n  Rerun: pdd --version"
+            "pdd update --main is not supported for a native binary installation ({bin_display}){sha_note}.\n  Invariant: native Rust pdd binaries are never overwritten via npm.\n  Fix: Run `pdd update` for the latest release, or build from https://github.com/promptdriven/pdd.\n  Rerun: pdd --version"
         );
         return fail_native(stderr, &msg, Some(current_version.clone()));
     }
 
-    let (target, release_obj) = match resolve_release_upgrade_target_with_release(
+    let (target, release_obj) = match resolve_release_update_target_with_release(
         opts.env,
         opts.cwd,
         opts.fetch_override,
@@ -912,7 +910,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
                 &err
             };
             let msg = format!(
-                "pdd upgrade could not check releases ({detail}). To update manually, download the latest native release from https://github.com/promptdriven/pdd/releases and run: pdd setup"
+                "pdd update could not check releases ({detail}). To update manually, download the latest native release from https://github.com/promptdriven/pdd/releases and run: pdd setup"
             );
             return fail_native(stderr, &msg, Some(current_version.clone()));
         }
@@ -942,7 +940,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
                     }
                     Err(err) => {
                         let msg = format!(
-                            "pdd upgrade failed to install native release {} ({err}).\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}\n  Fix: Download the native pdd binary for {os}/{arch} and replace {bin_display}, then run: pdd setup --upgrade",
+                            "pdd update failed to install native release {} ({err}).\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}\n  Fix: Download the native pdd binary for {os}/{arch} and replace {bin_display}, then run: pdd setup --update",
                             target.r#ref, target.r#ref
                         );
                         return fail_native(stderr, &msg, Some(target_version));
@@ -956,7 +954,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
                 .map(|a| format!("\n  Asset: {}", a.url))
                 .unwrap_or_default();
             let msg = format!(
-                "A newer PDD release is available ({current_version} -> {target_version}, {}), but no verified direct native binary asset for {os}/{arch} was installed automatically.\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}{asset_line}\n  Fix: Download the native pdd binary for {os}/{arch} (or build from source) and replace {bin_display}, then run: pdd setup --upgrade",
+                "A newer PDD release is available ({current_version} -> {target_version}, {}), but no verified direct native binary asset for {os}/{arch} was installed automatically.\n  Release: https://github.com/promptdriven/pdd/releases/tag/{}{asset_line}\n  Fix: Download the native pdd binary for {os}/{arch} (or build from source) and replace {bin_display}, then run: pdd setup --update",
                 target.r#ref, target.r#ref
             );
             return fail_native(stderr, &msg, Some(target_version));
@@ -989,7 +987,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
     if cli_updated {
         let _ = writeln!(
             stdout,
-            "Upgraded pdd {current_version} -> {to_version} ({}).",
+            "Updated pdd {current_version} -> {to_version} ({}).",
             target.r#ref
         );
     } else if updated_skills.is_empty() && skipped_skills.is_empty() && failed_skills.is_empty() {
@@ -1055,7 +1053,7 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
         }
     }
 
-    CliUpgradeResult {
+    CliUpdateResult {
         exit_code: if failed_skills.is_empty() { 0 } else { 1 },
         cli_updated,
         from_version: Some(current_version),
@@ -1066,11 +1064,11 @@ fn run_native_binary_upgrade<WOut: Write, WErr: Write>(
     }
 }
 
-pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
-    opts: &CliUpgradeOptions<'_>,
+pub fn run_cli_update<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
     stdout: &mut WOut,
     stderr: &mut WErr,
-) -> CliUpgradeResult {
+) -> CliUpdateResult {
     static EEXIST_RE: OnceLock<Regex> = OnceLock::new();
     let eexist_re = EEXIST_RE.get_or_init(|| Regex::new(r"\bEEXIST\b").expect("valid regex"));
 
@@ -1086,9 +1084,9 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
         .or_else(dirs::home_dir)
         .unwrap_or_default();
 
-    let (install, detected_bin) = resolve_upgrade_install(opts);
+    let (install, detected_bin) = resolve_update_install(opts);
     if install.kind == "native-binary" {
-        return run_native_binary_upgrade(
+        return run_native_binary_update(
             &install,
             detected_bin.as_deref(),
             opts,
@@ -1099,7 +1097,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
     }
     let fail = |stderr: &mut WErr, msg: &str, from: Option<String>, to: Option<String>| {
         let _ = writeln!(stderr, "{msg}");
-        CliUpgradeResult {
+        CliUpdateResult {
             exit_code: 1,
             cli_updated: false,
             from_version: from,
@@ -1120,7 +1118,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
             opts.home.map(|h| h.to_string_lossy()).as_deref(),
         );
         let msg = format!(
-            "pdd upgrade skips {} ({pkg_shown}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+            "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
             skip_label(&install.kind),
         );
         return fail(stderr, &msg, None, None);
@@ -1140,7 +1138,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
     else {
         return fail(
             stderr,
-            "pdd upgrade could not read the installed pdd version. To reinstall, run: npm install -g @promptdriven/pdd && pdd setup",
+            "pdd update could not read the installed pdd version. To reinstall, run: npm install -g @promptdriven/pdd && pdd setup",
             None,
             None,
         );
@@ -1149,13 +1147,13 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
     let target = if opts.main {
         resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
     } else {
-        resolve_release_upgrade_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
+        resolve_release_update_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
     };
     let target = match target {
         Ok(t) => t,
         Err(err) => {
             let msg = format!(
-                "pdd upgrade could not check releases ({}). To update manually, run: npm install -g @promptdriven/pdd && pdd setup",
+                "pdd update could not check releases ({}). To update manually, run: npm install -g @promptdriven/pdd && pdd setup",
                 if err.is_empty() { "lookup failed" } else { &err }
             );
             return fail(
@@ -1192,7 +1190,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
             );
             if !uninstall.ok {
                 let msg = format!(
-                    "pdd upgrade failed to remove the unscoped pdd package under Volta ({}). To migrate manually, run: {} && {} && pdd setup",
+                    "pdd update failed to remove the unscoped pdd package under Volta ({}). To migrate manually, run: {} && {} && pdd setup",
                     uninstall.detail,
                     format_npm_uninstall_command(&install),
                     format_npm_install_command(&install, &target.spec)
@@ -1226,7 +1224,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
                     .unwrap_or_else(|| Path::new(""))
                     .join("bin/pdd");
                 let msg = format!(
-                    "pdd upgrade hit an existing bin/pdd collision at {} ({}).\n  Invariant: global npm refuses to overwrite an unscoped \"pdd\" or foreign bin/pdd binary.\n  Fix: Run `npm uninstall -g pdd` to remove the conflicting package.\n  Rerun: {retry_install} && pdd setup",
+                    "pdd update hit an existing bin/pdd collision at {} ({}).\n  Invariant: global npm refuses to overwrite an unscoped \"pdd\" or foreign bin/pdd binary.\n  Fix: Run `npm uninstall -g pdd` to remove the conflicting package.\n  Rerun: {retry_install} && pdd setup",
                     prefix_bin.display(),
                     attempt.detail
                 );
@@ -1238,7 +1236,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
                 );
             }
             let msg = format!(
-                "pdd upgrade failed to install {spec} ({}). To retry, run: {retry_install} && pdd setup",
+                "pdd update failed to install {spec} ({}). To retry, run: {retry_install} && pdd setup",
                 attempt.detail
             );
             return fail(
@@ -1292,7 +1290,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
     let mut delegated_err = String::new();
 
     if let Some(ref entry) = bin_entry {
-        // Pure-native rule: never delegate `setup --upgrade` to `node` or `.mjs`/`.js` scripts;
+        // Pure-native rule: never delegate `setup --update` to `node` or `.mjs`/`.js` scripts;
         // fall through to the native Rust skill sync implementation instead.
         let is_js_script = entry
             .extension()
@@ -1322,13 +1320,22 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
             child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
 
             let cmd = entry.to_string_lossy().into_owned();
-            let args = vec!["setup".to_string(), "--upgrade".to_string()];
-            let setup_res = spawn_fn(&cmd, &args, opts.cwd, &child_env, 60000);
+            let run_setup = |flag: &str| {
+                let args = ["setup".to_string(), flag.to_string()];
+                spawn_fn(&cmd, &args, opts.cwd, &child_env, 60000)
+            };
+            let mut flag = "--update";
+            let mut setup_res = run_setup(flag);
+            if setup_res.exit_code() == Some(2) && setup_res.stderr().contains(flag) {
+                // PDD 0.1.60 and earlier used this flag for the same setup operation.
+                flag = "--upgrade";
+                setup_res = run_setup(flag);
+            }
             let setup_code = setup_res.exit_code().unwrap_or(1);
-            let unknown_flag = setup_code == 2 && setup_res.stderr().contains("--upgrade");
+            let unknown_flag = setup_code == 2 && setup_res.stderr().contains(flag);
             if !unknown_flag {
                 used_delegated_setup = true;
-                let parsed = parse_setup_upgrade_output(setup_res.stdout());
+                let parsed = parse_setup_update_output(setup_res.stdout());
                 delegated_lines = parsed.lines;
                 updated_skills = parsed.updated_skills;
                 skipped_skills = parsed.skipped_skills;
@@ -1350,7 +1357,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
                     .into_iter()
                     .find(|s| !s.is_empty())
                     .map(|s| s.lines().next().unwrap_or(s).to_string())
-                    .unwrap_or_else(|| format!("pdd setup --upgrade exited {setup_code}"));
+                    .unwrap_or_else(|| format!("pdd setup --update exited {setup_code}"));
                     let folder = if !resolved_home.as_os_str().is_empty() {
                         resolved_home.to_string_lossy().into_owned()
                     } else {
@@ -1382,7 +1389,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
         let label = if opts.main { "main" } else { &target.r#ref };
         let _ = writeln!(
             stdout,
-            "Upgraded pdd {current_version} -> {to_version} ({label})."
+            "Updated pdd {current_version} -> {to_version} ({label})."
         );
     } else if updated_skills.is_empty()
         && updated_mcp.is_empty()
@@ -1470,7 +1477,7 @@ pub fn run_cli_upgrade<WOut: Write, WErr: Write>(
         }
     }
 
-    CliUpgradeResult {
+    CliUpdateResult {
         exit_code: if failed_skills.is_empty() { 0 } else { 1 },
         cli_updated,
         from_version: Some(current_version),

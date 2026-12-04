@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 608" role="img" aria-label="Snake screen, ready to start">
+  <title>Snake, ready to start</title>
+  <desc>Relational drawing of the ready state. Sample values: score 0, a 3-cell snake in row 5 with the head in column 4, food in row 5, column 7.</desc>
+  <defs>
+    <pattern id="cell" x="20" y="76" width="32" height="32" patternUnits="userSpaceOnUse">
+      <rect x="1" y="1" width="30" height="30" rx="4" fill="#1e293b"/>
+    </pattern>
+  </defs>
+  <rect width="360" height="608" fill="#0f172a"/>
+  <g font-family="system-ui, sans-serif" font-size="16" fill="#f8fafc">
+    <g aria-label="Top bar">
+      <text x="20" y="48" font-size="26" font-weight="700">Snake</text>
+      <text x="168" y="47" fill="#94a3b8">Score</text>
+      <text id="score" x="218" y="47" font-size="20" font-weight="700">0</text>
+      <rect x="252" y="24" width="88" height="32" rx="16" fill="#334155"/>
+      <text id="status" x="296" y="46" text-anchor="middle">Ready</text>
+    </g>
+    <g aria-label="10 by 10 board">
+      <rect x="20" y="76" width="320" height="320" rx="8" fill="#0b1220"/>
+      <rect x="20" y="76" width="320" height="320" fill="url(#cell)"/>
+      <rect x="86" y="238" width="28" height="28" rx="6" fill="#22c55e" aria-label="Snake body"/>
+      <rect x="118" y="238" width="28" height="28" rx="6" fill="#22c55e" aria-label="Snake body"/>
+      <rect x="150" y="238" width="28" height="28" rx="6" fill="#15803d" aria-label="Snake head"/>
+      <circle cx="260" cy="252" r="10" fill="#ef4444" aria-label="Food"/>
+    </g>
+    <g id="start" aria-label="Start button">
+      <rect x="20" y="420" width="152" height="48" rx="10" fill="#22c55e"/>
+      <text x="96" y="450" text-anchor="middle" font-weight="700" fill="#052e16">Start</text>
+    </g>
+    <g id="pause" aria-label="Pause button">
+      <rect x="188" y="420" width="152" height="48" rx="10" fill="#334155"/>
+      <text x="264" y="450" text-anchor="middle" font-weight="700">Pause</text>
+    </g>
+    <g aria-label="Arrow buttons" font-weight="700">
+      <g id="up"><rect x="148" y="488" width="64" height="48" rx="10" fill="#334155"/><text x="180" y="518" text-anchor="middle">Up</text></g>
+      <g id="left"><rect x="76" y="544" width="64" height="48" rx="10" fill="#334155"/><text x="108" y="574" text-anchor="middle">Left</text></g>
+      <g id="down"><rect x="148" y="544" width="64" height="48" rx="10" fill="#334155"/><text x="180" y="574" text-anchor="middle">Down</text></g>
+      <g id="right"><rect x="220" y="544" width="64" height="48" rx="10" fill="#334155"/><text x="252" y="574" text-anchor="middle">Right</text></g>
+    </g>
+  </g>
+</svg>

@@ -1,6 +1,6 @@
 //! Permanent regression tests for Fix Wave A (`pdd-setup`):
-//! - [P0-02] Native Rust binary install detection (`"native-binary"`), safe `pdd upgrade` &
-//!   `check_cli_upgrade` (never invokes `npm install -g` to overwrite native binary!)
+//! - [P0-02] Native Rust binary install detection (`"native-binary"`), safe `pdd update` &
+//!   `check_cli_update` (never invokes `npm install -g` to overwrite native binary!)
 //! - [P0-02] Preserves `npm-global`, `volta`, `pnpm`, `pypi`, `git-checkout` classification
 //! - [P1-9 / P2-1] `pdd doctor` probes real `node --version` when on PATH, reports
 //!   `node_version: null` (and `"native binary"`) when absent, and exits 0 with 0 issues
@@ -8,8 +8,8 @@
 use pdd_infra::subprocess::run_direct_command;
 use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
 use pdd_setup::install::kind::{classify_install_kind, detect_native_pdd_binary, is_native_binary};
-use pdd_setup::install::upgrade::{
-    check_cli_upgrade, find_native_release_asset, run_cli_upgrade, CliUpgradeOptions,
+use pdd_setup::install::update::{
+    check_cli_update, find_native_release_asset, run_cli_update, CliUpdateOptions,
 };
 use pdd_setup::skills::BUNDLED_VERSION;
 use pdd_setup::{run_setup, RunSetupOptions};
@@ -108,7 +108,7 @@ fn p0_02_classify_native_binary_standalone_and_in_npm_prefix_while_preserving_no
 }
 
 #[test]
-fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current() {
+fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let bin_dir = tmp.path().join("bin");
@@ -129,20 +129,20 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
             spawn_count.fetch_add(1, Ordering::SeqCst);
             assert_ne!(
                 prog, "npm",
-                "pdd upgrade on native binary MUST NEVER spawn npm!"
+                "pdd update on native binary MUST NEVER spawn npm!"
             );
             run_direct_command(prog, args, cwd, e, t)
         };
 
-    // 1. Current == latest -> `run_cli_upgrade` exits 0, "already up to date", 0 npm calls
+    // 1. Current == latest -> `run_cli_update` exits 0, "already up to date", 0 npm calls
     let same_tag = format!("v{BUNDLED_VERSION}");
     let fetch_same = |_: &str| -> Result<Value, String> {
         Ok(json!([{ "tag_name": same_tag, "draft": false, "prerelease": false }]))
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let res = run_cli_upgrade(
-        &CliUpgradeOptions {
+    let res = run_cli_update(
+        &CliUpdateOptions {
             env: &env,
             main: false,
             package_root: &bin_dir,
@@ -169,7 +169,7 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
     assert!(!stderr.contains("npm install -g"));
     assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
 
-    // 2. `check_cli_upgrade` (`--check`) when newer release exists -> exits 0, zero npm advice
+    // 2. `check_cli_update` (`--check`) when newer release exists -> exits 0, zero npm advice
     let fetch_newer = |_: &str| -> Result<Value, String> {
         Ok(json!([{
             "tag_name": "v9.9.9",
@@ -184,8 +184,8 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
     };
     let mut chk_out = Vec::new();
     let mut chk_err = Vec::new();
-    let chk = check_cli_upgrade(
-        &CliUpgradeOptions {
+    let chk = check_cli_update(
+        &CliUpdateOptions {
             env: &env,
             main: false,
             package_root: &bin_dir,
@@ -212,7 +212,7 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
     assert!(chk_stdout.contains("9.9.9"), "stdout={chk_stdout}");
     assert!(!chk_stdout.contains("npm install -g"));
 
-    // 3. `run_cli_upgrade` on native binary placed inside npm prefix when newer version exists:
+    // 3. `run_cli_update` on native binary placed inside npm prefix when newer version exists:
     //    NEVER runs `npm`, NEVER suggests `npm install -g`!
     let npm_native_pkg = tmp.path().join("prefix/lib/node_modules/@promptdriven/pdd");
     write_fake_native_binary(&npm_native_pkg.join("bin/pdd"), b"\x7fELF");
@@ -224,8 +224,8 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
     .unwrap();
     let mut up_out = Vec::new();
     let mut up_err = Vec::new();
-    let up_res = run_cli_upgrade(
-        &CliUpgradeOptions {
+    let up_res = run_cli_update(
+        &CliUpdateOptions {
             env: &env,
             main: false,
             package_root: &npm_native_pkg,
@@ -250,7 +250,7 @@ fn p0_02_native_binary_upgrade_and_check_never_run_npm_and_exit_0_when_current()
     );
     assert!(
         !up_stderr.contains("npm install -g"),
-        "native upgrade must NEVER suggest npm install -g: {up_stderr}"
+        "native update must NEVER suggest npm install -g: {up_stderr}"
     );
     assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
 
@@ -305,7 +305,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
             cwd: &cwd,
             env: &env_no_node,
             yes: true,
-            upgrade: false,
+            update: false,
             interactive: false,
             skills_dir: None,
             skip_host_warnings: true,
@@ -488,11 +488,11 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
         Ok(json!([{ "tag_name": "v9.9.9", "draft": false, "prerelease": false }]))
     };
 
-    // 1. `run_cli_upgrade` with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
+    // 1. `run_cli_update` with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
     let mut up_out = Vec::new();
     let mut up_err = Vec::new();
-    let up_res = run_cli_upgrade(
-        &CliUpgradeOptions {
+    let up_res = run_cli_update(
+        &CliUpdateOptions {
             env: &env,
             main: false,
             package_root: &fake_npm_pkg,
@@ -517,11 +517,11 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     );
     assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
 
-    // 2. `check_cli_upgrade` (`--check`) with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
+    // 2. `check_cli_update` (`--check`) with `current_bin: Some(&native_bin)` and `package_root: &fake_npm_pkg`
     let mut chk_out = Vec::new();
     let mut chk_err = Vec::new();
-    let chk_res = check_cli_upgrade(
-        &CliUpgradeOptions {
+    let chk_res = check_cli_update(
+        &CliUpdateOptions {
             env: &env,
             main: false,
             package_root: &fake_npm_pkg,
@@ -586,7 +586,7 @@ fn wave_c_item4_version_metadata_enforces_single_total_deadline_across_headers_a
 }
 
 #[test]
-fn npm_native_launcher_skips_git_checkout_upgrade_while_standalone_stays_native_binary() {
+fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_binary() {
     let tmp = tempdir().unwrap();
     let repo = tmp.path().join("pdd-git-checkout");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -616,8 +616,8 @@ fn npm_native_launcher_skips_git_checkout_upgrade_while_standalone_stays_native_
     );
     let mut out1 = Vec::new();
     let mut err1 = Vec::new();
-    let standalone_res = run_cli_upgrade(
-        &CliUpgradeOptions {
+    let standalone_res = run_cli_update(
+        &CliUpdateOptions {
             env: &standalone_env,
             main: false,
             package_root: &repo,
@@ -642,13 +642,13 @@ fn npm_native_launcher_skips_git_checkout_upgrade_while_standalone_stays_native_
     );
 
     // 2. When launched via bin/pdd.mjs (PDD_LAUNCHER=npm-native) inside a Git checkout,
-    // upgrade skips the Git checkout with exit 1 matching JS `pdd upgrade`.
+    // update skips the Git checkout with exit 1 matching JS `pdd update`.
     let mut launcher_env = standalone_env.clone();
     launcher_env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
     let mut out2 = Vec::new();
     let mut err2 = Vec::new();
-    let launcher_res = run_cli_upgrade(
-        &CliUpgradeOptions {
+    let launcher_res = run_cli_update(
+        &CliUpdateOptions {
             env: &launcher_env,
             main: false,
             package_root: &repo,

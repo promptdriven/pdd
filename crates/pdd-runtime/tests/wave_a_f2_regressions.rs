@@ -810,6 +810,11 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
         .to_string(),
     )
     .unwrap();
+    fs::write(
+        sim_tmp.path().join("fallback.css"),
+        "/* recovered fixture */",
+    )
+    .unwrap();
     commit_all(sim_tmp.path());
     let manifest_dir = tempdir().unwrap();
     let manifest_file = manifest_dir.path().join("manifest.json");
@@ -852,6 +857,8 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
     });
     let try_req_wire_c = try_req_wire.clone();
 
+    let try_registrations = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let try_registrations_c = try_registrations.clone();
     let try_srv = TestHttpServer::start(30, move |req| {
         if req.path == "/v1/capacity" {
             return (
@@ -867,6 +874,11 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
         }
         if req.path == "/v1/local-commands/registrations" {
             let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let client_id = b["client_id"].as_str().unwrap();
+            try_registrations_c
+                .lock()
+                .unwrap()
+                .insert(client_id.to_string());
             return (
                 200,
                 "application/json".to_string(),
@@ -874,7 +886,7 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
                     "schema_version": "prompt-runtime.local-commands.v1",
                     "capability": "execute-command-v1",
                     "client_id": b["client_id"],
-                    "registration_id": "reg-try-1",
+                    "registration_id": format!("reg-{client_id}"),
                     "epoch": 1
                 })
                 .to_string(),
@@ -882,6 +894,11 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
         }
         if req.method == "POST" && req.path == "/v1/try" {
             let req_doc = extract_multipart_req_json(req);
+            if !String::from_utf8_lossy(&req.body).contains("/* recovered fixture */") {
+                return (422, "application/json".to_string(), json!({
+                    "error": {"code": "dependency-file-unreadable", "details": {"path": "fallback.css"}}
+                }).to_string());
+            }
             *try_open_rs_c.lock().unwrap() = req_doc["resource_setup"].clone();
             return (
                 200,
@@ -1036,6 +1053,7 @@ fn p0_07_live_local_try_services_commands_heartbeat_owner_check_and_cancel() {
         "local manifest resource entry missing: {rs}"
     );
     let replies = try_cmd_replies.lock().unwrap().clone();
+    assert_eq!(try_registrations.lock().unwrap().len(), 2);
     assert_eq!(replies.len(), 1, "standard Try --live-local must execute local command instead of immediately closing bridge");
     assert_eq!(replies[0]["outcome"]["stdout"], "cli-sub=hello\n");
 }
@@ -1845,6 +1863,11 @@ fn p1_11_p1_16_r14_r16_sse_early_stop_aimd_deadline_request_and_unreachable_json
         .to_string(),
     )
     .unwrap();
+    fs::write(
+        tmp.path().join("fallback.css"),
+        "/* recovered check fixture */",
+    )
+    .unwrap();
     let reg_count = Arc::new(AtomicUsize::new(0));
     let reg_count_c = Arc::clone(&reg_count);
     let fb_srv = TestHttpServer::start(20, move |req| {
@@ -1908,6 +1931,11 @@ fn p1_11_p1_16_r14_r16_sse_early_stop_aimd_deadline_request_and_unreachable_json
                         .to_string(),
                 );
             }
+            if !String::from_utf8_lossy(&req.body).contains("/* recovered check fixture */") {
+                return (422, "application/json".to_string(), json!({
+                    "error": {"code": "dependency-file-unreadable", "details": {"path": "fallback.css"}}
+                }).to_string());
+            }
             return (
                 200,
                 "application/json".to_string(),
@@ -1948,7 +1976,7 @@ fn p1_11_p1_16_r14_r16_sse_early_stop_aimd_deadline_request_and_unreachable_json
     assert_eq!(run_check_ext(tmp.path(), &[], &fb_ext, &fb_env), 0);
     assert_eq!(
         reg_count.load(Ordering::SeqCst),
-        2,
-        "clause_table 400 fallback MUST re-register live_bridge before retrying with new req_id"
+        3,
+        "each fallback must register a fresh bridge before retrying"
     );
 }

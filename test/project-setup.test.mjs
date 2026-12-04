@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectProjectStack, initProject, PDD_BLOCK } from '../src/project-setup.mjs';
-import { classifyInstallKind, detectGlobalInstallPrefix, runCliUpgrade } from '../src/setup/cli-upgrade.mjs';
+import { classifyInstallKind, detectGlobalInstallPrefix, runCliUpdate } from '../src/setup/cli-update.mjs';
 import { inspectStatus, runStatus } from '../src/core/status.mjs';
 import { runtimePreflightSlice } from '../src/runtime-seam.mjs';
 
@@ -99,7 +99,7 @@ test('S1 classifyInstallKind guards Git checkouts, PyPI pdd-cli, pnpm, npx, loca
   assert.deepEqual(detectGlobalInstallPrefix(homebrewPkg), { prefix: homebrewPrefix, realPackageRoot: homebrewPkg });
 });
 
-test('S1 runCliUpgrade tries npm @promptdriven/pdd@ver first, falls back to github tag, reports 4-part EEXIST hint, and clears release cache', async t => {
+test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to github tag, reports 4-part EEXIST hint, and clears release cache', async t => {
   const sandbox = temp(t, 'pdd-upg-run-');
   const globalPrefix = join(sandbox, 'npm-global');
   const globalPkg = join(globalPrefix, 'lib/node_modules/@promptdriven/pdd');
@@ -119,7 +119,7 @@ test('S1 runCliUpgrade tries npm @promptdriven/pdd@ver first, falls back to gith
   const specs = [];
   let synced = 0;
   let out1 = '', err1 = '';
-  const fallbackRes = await runCliUpgrade(
+  const fallbackRes = await runCliUpdate(
     {
       packageRoot: globalPkg,
       env,
@@ -150,12 +150,12 @@ test('S1 runCliUpgrade tries npm @promptdriven/pdd@ver first, falls back to gith
   assert.deepEqual(specs, ['@promptdriven/pdd@0.1.42', 'github:promptdriven/pdd#v0.1.42']);
   assert.equal(synced, 1);
   assert.equal(existsSync(join(stateDir, 'release-check.json')), false);
-  assert.match(out1, /Upgraded pdd 0\.1\.40 -> 0\.1\.42/);
+  assert.match(out1, /Updated pdd 0\.1\.40 -> 0\.1\.42/);
 
   // 2. EEXIST produces crisp 4-part agent-teaching fix hint without destructive rollback.
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.40' }));
   let err2 = '';
-  const eexistRes = await runCliUpgrade(
+  const eexistRes = await runCliUpdate(
     {
       packageRoot: globalPkg,
       env,
