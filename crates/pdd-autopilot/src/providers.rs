@@ -117,8 +117,48 @@ fn has_ctrl(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
 }
 
+fn known_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "codex" | "pdd-codex" => Some("codex"),
+        "claude" | "pdd-claude" => Some("claude"),
+        "agy" | "pdd-agy" => Some("agy"),
+        "gemini" => Some("gemini"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_shipped_wrapper(exe: &str) -> bool {
+    matches!(
+        normalize_exe(exe).as_str(),
+        "pdd-codex" | "pdd-claude" | "pdd-agy"
+    )
+}
+
+pub(crate) fn builtin_family(name: &str) -> Option<&'static str> {
+    match known_kind(name)? {
+        "codex" => Some("openai"),
+        "claude" => Some("anthropic"),
+        "agy" | "gemini" => Some("google"),
+        _ => None,
+    }
+}
+
+fn provider_kind(name: &str, exe: &str) -> Option<&'static str> {
+    known_kind(&name.trim().to_ascii_lowercase()).or_else(|| known_kind(exe))
+}
+
 fn is_agy(name: &str, exe: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("agy") || exe == "agy"
+    provider_kind(name, exe) == Some("agy")
+}
+
+fn valid_launcher(command: &str) -> bool {
+    !command.is_empty()
+        && !has_ctrl(command)
+        && !command.contains("{prompt_file}")
+        && (Path::new(command).is_absolute()
+            || (!command.starts_with('-')
+                && !command.contains(['/', '\\'])
+                && !command.chars().any(char::is_whitespace)))
 }
 
 fn plan_no_effect_re() -> &'static Regex {
@@ -164,7 +204,9 @@ pub fn assert_valid_provider_command(
             ));
         }
         if i == 0
-            && (a.is_empty() || a.chars().any(char::is_whitespace) || a.contains("{prompt_file}"))
+            && (a.is_empty()
+                || a.contains("{prompt_file}")
+                || (!Path::new(a).is_absolute() && a.chars().any(char::is_whitespace)))
         {
             return Err(ProviderError::new(
                 "provider executable argv[0] is invalid",
@@ -230,7 +272,10 @@ pub fn select_reviewer_provider(
             "invalid_builder",
         ));
     };
-    let builder_fam = builder.family.trim().to_ascii_lowercase();
+    let builder_fam = builtin_family(builder_key)
+        .unwrap_or(&builder.family)
+        .trim()
+        .to_ascii_lowercase();
     if builder_fam.is_empty() {
         return Err(ProviderError::new(
             "builder provider is missing or lacks family",
@@ -254,7 +299,7 @@ pub fn select_reviewer_provider(
     let configured = config.providers.reviewer.trim();
     let mut candidates = avail_list.iter().map(String::as_str).filter_map(|name| {
         let provider = &config.providers.entries[name];
-        let family = provider.family.trim();
+        let family = builtin_family(name).unwrap_or(&provider.family).trim();
         (!family.is_empty()).then_some((name, provider, !family.eq_ignore_ascii_case(&builder_fam)))
     });
     let preferred = candidates.clone().find(|(name, _, _)| *name == configured);
@@ -292,9 +337,13 @@ pub fn select_reviewer_provider(
         (false, _, _) if allow_same => "observe-same-family-allowed",
         (false, _, _) => "observe-single-provider",
     };
+    let mut provider = provider.clone();
+    if let Some(family) = builtin_family(name) {
+        provider.family = family.into();
+    }
     Ok(ReviewerSelection {
         reviewer_name: name.to_owned(),
-        provider: provider.clone(),
+        provider,
         cross_family,
         reason: reason.into(),
     })
@@ -325,6 +374,7 @@ pub struct BuildInvocationOptions<'a> {
     pub prompt_file_path: Option<&'a Path>,
     pub temp_dir: Option<&'a Path>,
     pub model_override: Option<&'a str>,
+    pub command_override: Option<&'a str>,
     pub log_file_path: Option<&'a str>,
     pub extra_args: &'a [String],
 }
@@ -351,14 +401,26 @@ pub(crate) fn build_stage_invocation(
         &opts.provider_config.cmd
     };
     let mut argv = assert_valid_provider_command(opts.provider_name, base_argv)?;
+    if let Some(command) = opts.command_override {
+        if !valid_launcher(command) {
+            return Err(ProviderError::new(
+                "Invalid provider launcher",
+                "invalid_provider_command",
+            ));
+        }
+        argv = unwrap_env_argv(&argv, None)
+            .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?
+            .effective_argv;
+        argv[0] = command.to_owned();
+    }
     let unwrapped = unwrap_env_argv(&argv, None)
         .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
     let cmd_start = unwrapped.cmd_start;
-    let exe = unwrapped.exe.as_str();
+    let kind = provider_kind(opts.provider_name, &unwrapped.exe);
     let rest = &unwrapped.effective_argv[1..];
     let has_flag = |flag| has_provider_flag(rest, flag);
-    let (blank, resume): (Option<&str>, &[&str]) = match exe {
-        "claude" => (
+    let (blank, resume): (Option<&str>, &[&str]) = match kind {
+        Some("claude") => (
             Some("--no-session-persistence"),
             &[
                 "--continue",
@@ -369,27 +431,27 @@ pub(crate) fn build_stage_invocation(
                 "--fork-session",
             ],
         ),
-        "codex" => (Some("--ephemeral"), &["resume", "fork"]),
-        "agy" => (
+        Some("codex") => (Some("--ephemeral"), &["resume", "fork"]),
+        Some("agy") => (
             None,
             &["--continue", "-c", "--conversation", "--resume", "-r"],
         ),
-        "gemini" => (None, &["--resume", "-r", "--session-file"]),
+        Some("gemini") => (None, &["--resume", "-r", "--session-file"]),
         _ => (None, &[]),
     };
     let blank = blank.filter(|flag| opts.read_only && !has_flag(flag));
     let effort_flags = effort
         .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
-        .and_then(|effort| match exe {
-            "codex"
+        .and_then(|effort| match kind {
+            Some("codex")
                 if !rest
                     .iter()
                     .any(|arg| arg.contains("model_reasoning_effort")) =>
             {
                 Some(["-c".into(), format!("model_reasoning_effort={effort}")])
             }
-            "claude" | "agy" if !has_flag("--effort") => {
-                let mapped = if exe == "claude" && effort == "xhigh" {
+            Some("claude" | "agy") if !has_flag("--effort") => {
+                let mapped = if kind == Some("claude") && effort == "xhigh" {
                     "high"
                 } else {
                     effort
@@ -1477,6 +1539,7 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         prompt_file_path: None,
         temp_dir: None,
         model_override: opts.model_override,
+        command_override: None,
         log_file_path: opts.log_file_path,
         extra_args: opts.extra_args,
     })?;
@@ -1572,7 +1635,11 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         warnings: parsed.warnings,
         error: err_text,
         provider: opts.provider_name.to_string(),
-        family: Some(opts.provider_config.family.clone()),
+        family: Some(
+            builtin_family(opts.provider_name)
+                .unwrap_or(&opts.provider_config.family)
+                .into(),
+        ),
         exit_code: proc.exit_code,
         exit_signal: proc.exit_signal,
         timed_out: proc.timed_out,

@@ -212,8 +212,28 @@ pub(crate) fn list_recent_commits(
     Vec::new()
 }
 
+pub(crate) fn role_config<'a>(
+    cfg: &'a WorkflowConfig,
+    role: &str,
+    provider: &str,
+) -> Option<&'a Value> {
+    let settings = &cfg.machine_roles.as_ref()?[role];
+    (settings["cli"].as_str() == Some(provider)).then_some(settings)
+}
+
+pub(crate) fn role_command<'a>(
+    cfg: &'a WorkflowConfig,
+    role: &str,
+    provider: &str,
+) -> Option<&'a str> {
+    role_config(cfg, role, provider)?["command"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+}
+
 pub(crate) fn probe_available_providers(
     cfg: &WorkflowConfig,
+    role: &str,
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let path_dirs: Vec<PathBuf> = env
@@ -237,12 +257,12 @@ pub(crate) fn probe_available_providers(
     };
     let mut out = Vec::new();
     for (name, pcfg) in &cfg.providers.entries {
-        if let Ok(unwrapped) = unwrap_env_argv(&pcfg.read_only_cmd, None) {
-            if let Some(first) = unwrapped.effective_argv.first() {
-                if can(first) {
-                    out.push(name.clone());
-                }
-            }
+        let configured = role_command(cfg, role, name);
+        let executable = unwrap_env_argv(&pcfg.read_only_cmd, None)
+            .ok()
+            .and_then(|argv| argv.effective_argv.into_iter().next());
+        if configured.or(executable.as_deref()).is_some_and(can) {
+            out.push(name.clone());
         }
     }
     out
@@ -391,8 +411,8 @@ pub(crate) fn run_stage(
     } else {
         provider_name
     };
+    let selection = role_config(cfg, role, provider_name);
     let model = selection
-        .filter(|_| selected_cli == Some(provider_name))
         .and_then(|role| role["model"].as_str())
         .filter(|model| !model.is_empty());
     if let Some(custom) = input.stage_runner {
@@ -427,9 +447,8 @@ pub(crate) fn run_stage(
         state_root: Some(state_root),
         env: input.env,
         model_override: model,
-        effort: selection
-            .filter(|_| selected_cli == Some(provider_name))
-            .and_then(|role| role["effort"].as_str()),
+        command_override: role_command(cfg, role, provider_name),
+        effort: selection.and_then(|role| role["effort"].as_str()),
         accept_file_handoff: false,
         bundle: None,
         log_file_path: None,

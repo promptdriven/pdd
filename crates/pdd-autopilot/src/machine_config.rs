@@ -339,6 +339,9 @@ fn load(path: &Path, clis: &[Cli], env: &Env) -> Result<(Value, bool), String> {
         overlay(&mut config, value);
         if let Some(roles) = config["roles"].as_object_mut() {
             for role in ROLES {
+                if let Some(command) = value["roles"][role].get("command") {
+                    roles.get_mut(role).unwrap()["command"] = command.clone();
+                }
                 if roles[role]["cli"] == "" {
                     roles.get_mut(role).unwrap()["cli"] = detected_roles[role]["cli"].clone();
                 }

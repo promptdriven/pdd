@@ -5,8 +5,8 @@ use crate::account_pool::{
     acquire_provider_account, release_provider_account, AcquireProviderAccountOptions,
 };
 use crate::providers::{
-    build_stage_invocation, parse_provider_output, run_bounded_subprocess, BuildInvocationOptions,
-    ParsedProviderOutput,
+    build_stage_invocation, is_shipped_wrapper, parse_provider_output, run_bounded_subprocess,
+    BuildInvocationOptions, ParsedProviderOutput,
 };
 use crate::redaction::{
     autopilot_state_root, redact_json_line, redact_outbound, register_env_secrets,
@@ -678,6 +678,7 @@ pub struct RunStageOptions<'a> {
     pub state_root: Option<&'a Path>,
     pub env: &'a BTreeMap<String, String>,
     pub model_override: Option<&'a str>,
+    pub command_override: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub accept_file_handoff: bool,
     pub bundle: Option<&'a RunBundle>,
@@ -723,8 +724,24 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
 
     let mut provider_env = opts.env.clone();
     provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
+    let argv = if opts.read_only {
+        &opts.provider_config.read_only_cmd
+    } else {
+        &opts.provider_config.cmd
+    };
+    let manages_login = opts.command_override.is_some()
+        || unwrap_env_argv(argv, None).is_ok_and(|command| is_shipped_wrapper(&command.exe));
+    let without_pool;
+    let provider_config = if manages_login && !opts.provider_config.account_pool.is_empty() {
+        let mut config = opts.provider_config.clone();
+        config.account_pool.clear();
+        without_pool = config;
+        &without_pool
+    } else {
+        opts.provider_config
+    };
     let mut account = acquire_provider_account(&AcquireProviderAccountOptions {
-        provider_config: opts.provider_config,
+        provider_config,
         cwd: opts.worktree_path,
         env: &provider_env,
         state_root: Some(&state_root),
@@ -819,6 +836,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
                 prompt_file_path: None,
                 temp_dir: None,
                 model_override: opts.model_override,
+                command_override: opts.command_override,
                 log_file_path: opts.log_file_path,
                 extra_args: &extra_args,
             },

@@ -18,3 +18,4 @@ The doctor probe exercises the one-shot provider layer with a small read-only pr
 ## Real-host verification
 
 Run the installed package against a real checkout with one fake and one real provider login. Check fresh review arguments, cross-family preference, refusal in auto mode, secret redaction, and process cleanup after timeout.
+- Check the configured command for the requested role when present, then apply the role kind's arguments. Report the kind even when an alternate executable runs it.
