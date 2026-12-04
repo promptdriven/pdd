@@ -1090,10 +1090,10 @@ pub fn parse_provider_output(
         .collect();
     ParsedProviderOutput {
         ok,
-        text,
-        json,
-        status,
-        conversation_id,
+        text: redact_outbound(&text, &[]),
+        json: json.and_then(|value| serde_json::from_str(&redact_json_line(&value, &[])).ok()),
+        status: redact_outbound(&status, &[]),
+        conversation_id: conversation_id.map(|id| redact_outbound(&id, &[])),
         num_turns,
         usage: usage.or(fallback_usage),
         denied_actions: redacted_denied,
@@ -1240,12 +1240,14 @@ pub(crate) fn run_bounded_subprocess(
     let cap_hit: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let out_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let la_out = Arc::clone(&last_activity);
     let cap_out = Arc::clone(&cap_hit);
     let exc_out = Arc::clone(&out_exceeded);
+    let bytes_out = Arc::clone(&output_bytes);
     let out_handle = thread::spawn(move || {
         let mut collected = Vec::new();
         let mut line_buf = String::new();
@@ -1259,7 +1261,8 @@ pub(crate) fn run_bounded_subprocess(
                 if let Ok(mut g) = la_out.lock() {
                     *g = Instant::now();
                 }
-                if collected.len() + n > max_bytes {
+                use std::sync::atomic::Ordering;
+                if bytes_out.fetch_add(n, Ordering::Relaxed).saturating_add(n) > max_bytes {
                     exc_out.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut c) = cap_out.lock() {
                         if c.is_none() {
@@ -1321,6 +1324,8 @@ pub(crate) fn run_bounded_subprocess(
     });
 
     let la_err = Arc::clone(&last_activity);
+    let cap_err = Arc::clone(&cap_hit);
+    let exc_err = Arc::clone(&out_exceeded);
     let err_handle = thread::spawn(move || {
         let mut collected = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
@@ -1332,9 +1337,19 @@ pub(crate) fn run_bounded_subprocess(
                 if let Ok(mut g) = la_err.lock() {
                     *g = Instant::now();
                 }
-                if collected.len() + n <= max_bytes {
-                    collected.extend_from_slice(&buf[..n]);
+                use std::sync::atomic::Ordering;
+                if output_bytes
+                    .fetch_add(n, Ordering::Relaxed)
+                    .saturating_add(n)
+                    > max_bytes
+                {
+                    exc_err.store(true, Ordering::SeqCst);
+                    if let Ok(mut cap) = cap_err.lock() {
+                        cap.get_or_insert_with(|| "output_limit_exceeded".into());
+                    }
+                    break;
                 }
+                collected.extend_from_slice(&buf[..n]);
             }
         }
         String::from_utf8_lossy(&collected).into_owned()

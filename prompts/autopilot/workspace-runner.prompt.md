@@ -127,4 +127,4 @@ Start children in their own process group on Linux and macOS. On exceeding a lim
 
 - Reuse the bounded Rust process runner and optional account adapter. The normal login requires no pool. An explicitly configured pool cannot enable reset credits.
 - If an injected effort option is rejected as unsupported by the CLI before it performs the stage, retry once without the injected option using the same stage time budget and account lease. Do not retry a cap, unrelated failure, or successful process.
-- Accept a bounded regular JSON object written to an explicitly supplied stage output path in preference to stdout scraping. Use the redactor for structured output, diagnostics and persisted command/output records.
+- Accept a bounded regular JSON object written to an explicitly supplied stage output path in preference to stdout scraping. Use the redactor for structured output, diagnostics and persisted command/output records. Count stdout and stderr against a shared capture limit, and classify output overflow as a cap on either stream.

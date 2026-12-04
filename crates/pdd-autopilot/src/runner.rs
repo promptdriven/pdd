@@ -65,6 +65,7 @@ const PROVIDER_SCOPED_ALL: &[&str] = &[
 ];
 
 const OUTAGE_ERR_CODES: &[&str] = &[
+    "provider_spawn_failed",
     "ECONNREFUSED",
     "ECONNRESET",
     "ETIMEDOUT",
@@ -928,11 +929,10 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             proc.exit_code,
             proc.exit_signal.as_deref(),
             &diag_text,
-            if !parsed.ok {
-                Some(parsed.status.as_str())
-            } else {
-                None
-            },
+            proc.spawn_error
+                .as_ref()
+                .map(|_| "provider_spawn_failed")
+                .or_else(|| (!parsed.ok).then_some(parsed.status.as_str())),
             None,
             proc.timed_out,
             proc.stalled,
@@ -980,20 +980,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .and_then(|j| serde_json::from_str(&redact_json_line(j, &[])).ok());
     parsed.text = redacted_text.clone();
     parsed.json = safe_json.clone();
-    parsed.status = redact_outbound(&parsed.status, &[]);
-    if let Some(error) = &mut parsed.error {
-        *error = redact_outbound(error, &[]);
-    }
-    if let Some(id) = &mut parsed.conversation_id {
-        *id = redact_outbound(id, &[]);
-    }
-    for warning in &mut parsed.warnings {
-        *warning = redact_outbound(warning, &[]);
-    }
-    for action in &mut parsed.denied_actions {
-        *action = serde_json::from_str(&redact_json_line(action, &[])).unwrap_or(Value::Null);
-    }
-
     let err_out = if ok {
         None
     } else {

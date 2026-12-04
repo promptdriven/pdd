@@ -420,3 +420,76 @@ fn private_run_bundle_saves_redacted_json_and_audit_events() {
     assert_eq!(event["intercepted"], true);
     assert!(!audit.contains(token));
 }
+
+#[test]
+fn provider_output_cap_counts_both_streams() {
+    use pdd_autopilot::providers::{run_provider, RunProviderOptions};
+    use pdd_autopilot::workflow::ProviderConfig;
+
+    let temp = TempDir::new().unwrap();
+    for script in [
+        "printf '%072d' 0 >&2",
+        "printf '%072d' 0",
+        "printf '%040d' 0; printf '%040d' 0 >&2",
+    ] {
+        let command = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let config = ProviderConfig {
+            family: "fixture".into(),
+            cmd: command.clone(),
+            read_only_cmd: command,
+            prompt_via: "stdin".into(),
+            model: String::new(),
+            account_pool: String::new(),
+        };
+        let result = run_provider(&RunProviderOptions {
+            provider_name: "custom",
+            provider_config: &config,
+            read_only: true,
+            prompt: "Cap probe",
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            model_override: None,
+            log_file_path: None,
+            extra_args: &[],
+            timeout_ms: Some(1000),
+            max_bytes: Some(64),
+            grace_ms: Some(50),
+        })
+        .unwrap();
+        assert!(!result.ok && result.output_limit_exceeded, "{result:?}");
+        assert!(result.stdout.len() + result.stderr.len() <= 64);
+    }
+}
+
+#[test]
+fn agy_stream_recovers_with_structured_result_after_soft_denial() {
+    let soft_denial = json!({
+        "event": "result",
+        "result": {
+            "status":"success",
+            "num_turns":2,
+            "denied_actions":[{"tool":"task"}],
+            "response":"Plan complete.\n{\"probe\":true}\nDone."
+        }
+    });
+    let stream = format!(
+        "{}\n{soft_denial}\n",
+        json!({"event":"init","conversation_id":"test"})
+    );
+    let recovered = parse_provider_output("agy", Some("agy"), &stream, "", Some(0));
+    assert!(recovered.ok, "{recovered:?}");
+    assert_eq!(recovered.num_turns, Some(2));
+    assert_eq!(recovered.denied_actions.len(), 1);
+    assert_eq!(recovered.json.unwrap()["probe"], true);
+    assert!(
+        !parse_provider_output(
+            "agy",
+            Some("agy"),
+            &stream,
+            "--mode plan has no effect",
+            Some(0),
+        )
+        .ok
+    );
+    assert!(!parse_provider_output("agy", Some("agy"), &stream, "", Some(1)).ok);
+}

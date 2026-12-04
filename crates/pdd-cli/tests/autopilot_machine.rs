@@ -442,6 +442,7 @@ fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
     let result = output_json(&out);
     assert_eq!(out.status.code(), Some(1), "{result}");
     assert_eq!(result["failureBucket"], "cap");
+    assert!(result["durationMs"].as_u64().unwrap() < 1700, "{result}");
     let child = fs::read_to_string(bin.join("child.pid")).unwrap();
     let ps = Command::new("ps")
         .args(["-o", "stat=", "-p", child.trim()])
