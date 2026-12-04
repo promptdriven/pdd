@@ -72,6 +72,8 @@ The forms that people use most:
 
 `pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd <PROMPT.md|STORY|.>` run on the PDD interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
 
+The Rust CLI can also run stateful Stories on local code through a [door harness](https://github.com/promptdriven/pdd/blob/main/skills/pdd/references/door-harness.md).
+
 <details>
 <summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd &lt;PROMPT.md|STORY|.&gt;</code></b></summary>
 

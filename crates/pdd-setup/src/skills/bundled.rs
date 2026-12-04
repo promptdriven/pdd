@@ -45,6 +45,10 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/skills/pdd/references/design-craft.md"),
     ),
     (
+        "references/door-harness.md",
+        include_bytes!("../../../../skills/pdd/references/door-harness.md"),
+    ),
+    (
         "references/formal.md",
         include_bytes!("../../assets/skills/pdd/references/formal.md"),
     ),

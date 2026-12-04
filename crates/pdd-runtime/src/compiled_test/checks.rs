@@ -254,6 +254,11 @@ fn read_target_value(
 
     let resolved = match resolve_json_pointer(base, path) {
         PointerLookup::Found(v) => v,
+        PointerLookup::Missing if target == "calls" => {
+            return TargetRead::Unavailable(format!(
+                "unknown call target {path}: not in the harness call list"
+            ));
+        }
         _ => return TargetRead::Missing,
     };
 
