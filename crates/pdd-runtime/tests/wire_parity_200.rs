@@ -188,6 +188,32 @@ fn version_endpoint_sends_x_pdd_features_and_gates_product_parts_v1() {
 }
 
 #[test]
+fn cloud_unavailable_503_uses_access_check_failure() {
+    let product_support_error = |code: &'static str| {
+        let srv = MockServer::start(
+            1,
+            Box::new(move |_| {
+                (
+                    503,
+                    "application/json".to_string(),
+                    json!({"error": {"code": code}}).to_string(),
+                )
+            }),
+        );
+        let error = srv.client().check_product_parts_support().unwrap_err();
+        srv.finish();
+        error
+    };
+
+    let cloud_unavailable = product_support_error("cloud-unavailable");
+    assert_eq!(cloud_unavailable.0, 5);
+    assert_eq!(
+        cloud_unavailable,
+        product_support_error("access-check-unavailable")
+    );
+}
+
+#[test]
 fn program_world_sync_and_screen_action_recovery_wire_contract() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_file = tmp.path().join("world.json");

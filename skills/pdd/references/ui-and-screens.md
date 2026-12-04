@@ -23,14 +23,14 @@ timer: 1000ms
 
 ## 3. Draw the mockup
 
-- Save it next to the prompt as `views/<state>[--<variant>]__<layout>.ui.svg`. Link it with image syntax under `## Appearance`, for example `![Snake board](views/ready__board.ui.svg)`.
+- Save it next to the prompt as `views/<state>[--<variant>]__<layout>.ui.svg`. Link it under `## Appearance`, for example `![Snake board](views/ready__board.ui.svg)`. Image syntax works with both CLI implementations. Native Rust also uploads mockups linked with plain Markdown, reference links, HTML image sources or backticked paths.
 - The mockup owns layout, hierarchy, colors and sample text. The prose owns behavior and real data.
 - Make it look real: believable sample data, text of 16 px or more, one palette with clear contrast, one main focus, tabs for separate views, and charts with labeled axes and a legend.
 - Cover every important state, such as empty, error and game over. Draw it, or say how it differs from a drawn view. Put each error next to its control.
 - Name regions with `<title>`, `<desc>` and `aria-label`. Mark regions that other prompts own with `data-context-only="true"`.
 - Draw with shapes, text, groups, gradients, patterns, masks and clip paths. The runtime refuses a DOCTYPE, `filter`, `marker`, `foreignObject`, scripts, external URLs, `version`, `fill-rule`, `tabindex`, `font-variant-numeric` and most `data-*` attributes.
 - Keep the views of one prompt under 64 KiB in total. The runtime reads at most 4. With more, add a state field `phase` that matches the file names.
-- `pdd lint` checks the link syntax, file-name case, inert XML and `viewBox` offline.
+- `pdd lint` checks file-name case, inert XML and `viewBox` offline.
 - **Illustrative vs. comparison reference:** declare fidelity (**Relational**, **Measured**, or **Exact**). `pdd test --screen URL --drawing PATH [--look]` matches every visible non-`context-only` `id` and `<text>` literally, so comparison drawings must match seeded preview values.
 
 ## 4. Try and test the screen

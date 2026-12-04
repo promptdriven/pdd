@@ -206,29 +206,6 @@ test('3459 CLI: sanitizes stale server pdd test --fill-hash hints from runtime o
   assert.doesNotMatch(combined, /--fill-hash/);
 });
 
-test('lintSvgLayouts warns when a .ui.svg is linked only via plain [label](...) outside ## Dependencies', t => {
-  const root = makeRepo(t, {
-    'views/game.ui.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><g id="board"><text>2048</text></g></svg>',
-    'prompts/game.prompt.md': [
-      '# 2048 Screen',
-      '',
-      '## Appearance',
-      '',
-      'Render region `board` with heading 2048 following [the screen reference](../views/game.ui.svg).',
-      '',
-      '## Dependencies',
-      '',
-      'None.',
-    ].join('\n'),
-  });
-  const warnings = lintSvgLayouts({ root, files: gitFiles(root) });
-  assert.ok(
-    warnings.some(w => w.includes('prompts/game.prompt.md -> views/game.ui.svg: link syntax:') && w.includes('dependency-file-unreadable')),
-    warnings.join('\n'),
-  );
-});
-
-
 test('3459 lint: embedded-interface read/write port resources, initial_world.$seed, standalone app/maps/*.json timers without maximum, and ## Caller navigation links produce zero warnings', t => {
   const embeddedServicePrompt = [
     '# Service lookup',

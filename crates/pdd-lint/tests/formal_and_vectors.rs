@@ -68,7 +68,7 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
     let bad_prompt = "prompts/broken_screens.prompt.md";
     fs::write(
         tmp.path().join(bad_prompt),
-        "# Broken\n\n## Appearance\n\n![NoViewBox](../views/no_viewbox.ui.svg)\n![Broken](../views/broken.ui.svg)\n",
+        "# Broken\n\n## Appearance\n\n<img src=\"../views/no_viewbox.ui.svg\">\n`../views/broken.ui.svg`\n",
     )
     .unwrap();
     let bad_files = vec![
@@ -98,6 +98,23 @@ fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
             .any(|w| w.contains("views/broken.ui.svg")),
         "malformed XML warning expected, got: {bad_warnings:?}"
     );
+
+    fs::write(
+        tmp.path().join(bad_prompt),
+        "# Notes\n\nProgress is 10%.\n\n<!-- ordinary -- comment -->\n",
+    )
+    .unwrap();
+    assert!(lint_svg_layouts(
+        &SvgLayoutRequest {
+            root: tmp.path(),
+            files: &bad_files,
+            prompt_paths: None,
+            skip_missing_drawing: false,
+        },
+        None,
+        None,
+    )
+    .is_empty());
 }
 
 #[test]

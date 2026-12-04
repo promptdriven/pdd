@@ -5,25 +5,36 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hasLegacyUnscopedPdd, runCliUpgrade } from '../src/setup/cli-upgrade.mjs';
+import { hasLegacyUnscopedPdd, runCliUpdate } from '../src/setup/cli-update.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { PDD_SKILL_NAMES } from '../src/skills-install.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const captureStream = () => ({ text: '', write(s) { this.text += s; } });
 
-test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly installed binary setup --upgrade, clears release-check.json, handles repeated upgrades, and pins --main SHA', async t => {
-  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-cli-upgrade-')));
+test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly installed binary setup --update, clears release-check.json, handles repeated updates, and pins --main SHA', async t => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-cli-update-')));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
 
   const prefix = join(sandbox, 'global');
   const globalPkg = join(prefix, 'lib/node_modules/@promptdriven/pdd');
   const home = join(sandbox, 'home');
   const repoDir = join(sandbox, 'repo');
+  const binDir = join(prefix, 'bin');
+  const competingPrefix = join(sandbox, 'competing');
+  const competingBin = join(competingPrefix, 'bin/pdd');
+  const env = { HOME: home, PATH: binDir };
+  const updatePorts = {
+    uid: process.getuid(),
+    // Install discovery also checks system directories and login shells outside PATH.
+    hostInstallPorts: { systemRoots: [competingBin], checkLoginShells: false },
+  };
   mkdirSync(globalPkg, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
   mkdirSync(home, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   for (const part of ['bin', 'src', 'skills']) cpSync(join(packageRoot, part), join(globalPkg, part), { recursive: true });
+  symlinkSync(join(globalPkg, 'bin/pdd.mjs'), join(binDir, 'pdd'));
   symlinkSync(join(packageRoot, 'node_modules'), join(globalPkg, 'node_modules'), 'dir');
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
 
@@ -59,7 +70,7 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
       writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: targetVersion, bin: { pdd: 'bin/pdd.mjs' } }));
       return { status: 0, stdout: 'updated\n', stderr: '' };
     }
-    // Delegate real `node <globalPkg>/bin/pdd.mjs setup --upgrade` to the actual installed binary!
+    // Delegate real `node <globalPkg>/bin/pdd.mjs setup --update` to the actual installed binary!
     return realSpawnSync(file, args, opts);
   };
   const fetchImpl = async url => ({
@@ -69,27 +80,27 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
       : [{ tag_name: `alpha-v${targetVersion}`, draft: false, prerelease: true, published_at: '2026-11-15T12:00:00Z' }],
   });
 
-  // 1. Run `pdd upgrade` via CLI dispatcher.
+  // 1. Run `pdd update` via CLI dispatcher.
   const out1 = captureStream(), err1 = captureStream();
-  const code1 = await runPdd(['upgrade'], {
+  const code1 = await runPdd(['update'], {
     cwd: repoDir,
     packageRoot: globalPkg,
-    env: { HOME: home, PATH: '' },
+    env,
     stdout: out1,
     stderr: err1,
-    cliUpgradePorts: { uid: process.getuid() },
-    cliUpgrade: {
-      runCliUpgrade: (opts, ports) => runCliUpgrade({ ...opts, spawnSyncImpl, fetchImpl }, ports),
+    cliUpdatePorts: updatePorts,
+    cliUpdate: {
+      runCliUpdate: (opts, ports) => runCliUpdate({ ...opts, spawnSyncImpl, fetchImpl }, ports),
     },
   });
   assert.equal(code1, 0, err1.text);
   assert.equal(err1.text, '');
-  assert.ok(out1.text.includes(`Upgraded pdd 0.1.12 -> ${targetVersion} (alpha-v${targetVersion}).`), out1.text);
+  assert.ok(out1.text.includes(`Updated pdd 0.1.12 -> ${targetVersion} (alpha-v${targetVersion}).`), out1.text);
   assert.match(out1.text, /Updated 1 PDD skill in .*\.agents\/skills: pdd/);
   assert.match(out1.text, /Removed retired PDD skills from .*\.agents\/skills: pdd-check, pdd-feature/);
   assert.equal(existsSync(releaseCache), false);
   assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && !cmd.includes('--allow-git=root') && cmd.includes(`@promptdriven/pdd@${targetVersion}`)));
-  assert.ok(spawned.some(cmd => cmd[0] === process.execPath && cmd[1] === join(globalPkg, 'bin/pdd.mjs') && cmd[2] === 'setup' && cmd[3] === '--upgrade'));
+  assert.ok(spawned.some(cmd => cmd[0] === process.execPath && cmd[1] === join(globalPkg, 'bin/pdd.mjs') && cmd[2] === 'setup' && cmd[3] === '--update'));
 
   for (const rel of ['.agents/skills', '.codex/skills', '.claude/skills']) {
     for (const name of PDD_SKILL_NAMES) {
@@ -101,11 +112,11 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
   assert.equal(readFileSync(join(home, '.agents/skills/pdd-autopilot/SKILL.md'), 'utf8'), 'user custom autopilot\n');
   assert.equal(readFileSync(join(home, '.codex/skills/finish-pr/SKILL.md'), 'utf8'), 'user custom finish-pr\n');
 
-  // 2. Repeated upgrade skips npm and delegates cleanly to `setup --upgrade` (already current).
+  // 2. Repeated update skips npm and delegates cleanly to `setup --update` (already current).
   spawned.length = 0;
   const out2 = captureStream(), err2 = captureStream();
-  const res2 = await runCliUpgrade({
-    env: { HOME: home, PATH: '' },
+  const res2 = await runCliUpdate({
+    env,
     stdout: out2,
     stderr: err2,
     spawnSyncImpl,
@@ -113,19 +124,20 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(res2.exitCode, 0, err2.text);
+  assert.equal(err2.text, '');
   assert.equal(res2.cliUpdated, false);
   assert.deepEqual(res2.updatedSkills, []);
   assert.equal(spawned.some(cmd => cmd[0] === 'npm'), false, 'must not spawn npm when already up to date');
   assert.equal(out2.text, `pdd ${targetVersion} is already up to date. PDD skills are current.\n`);
 
-  // 2b. When project-local retired skills remain in cwd, `pdd upgrade` must NOT falsely say "PDD skills are current."!
+  // 2b. When project-local retired skills remain in cwd, `pdd update` must NOT falsely say "PDD skills are current."!
   mkdirSync(join(repoDir, '.agents/skills/pdd-bug'), { recursive: true });
   writeFileSync(join(repoDir, '.agents/skills/pdd-bug/SKILL.md'), '---\nname: pdd-bug\nmetadata:\n  pdd-skills: 0.1.39\n---\n');
   const outProj = captureStream(), errProj = captureStream();
-  const resProj = await runCliUpgrade({
-    env: { HOME: home, PATH: '' },
+  const resProj = await runCliUpdate({
+    env,
     stdout: outProj,
     stderr: errProj,
     spawnSyncImpl,
@@ -133,16 +145,16 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resProj.exitCode, 0, errProj.text);
   assert.equal(outProj.text.includes('PDD skills are current.'), false, outProj.text);
   assert.match(outProj.text, /Retired PDD skills remain in .*repo\/\.agents\/skills/);
   rmSync(join(repoDir, '.agents'), { recursive: true, force: true });
 
-  // 3. `pdd upgrade --main` pins exact 40-char commit SHA with --ignore-scripts (never mutable #main).
+  // 3. `pdd update --main` pins exact 40-char commit SHA with --ignore-scripts (never mutable #main).
   const outMain = captureStream(), errMain = captureStream();
-  const resMain = await runCliUpgrade({
-    env: { HOME: home, PATH: '' },
+  const resMain = await runCliUpdate({
+    env,
     stdout: outMain,
     stderr: errMain,
     main: true,
@@ -151,17 +163,23 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resMain.exitCode, 0, errMain.text);
   assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('--allow-git=root') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
   assert.ok(!spawned.some(cmd => cmd.includes('github:promptdriven/pdd#main')));
+
+  // A distinct executable in the fixture's system bin still triggers a warning.
+  const competingPkg = join(competingPrefix, 'lib/node_modules/@promptdriven/pdd');
+  cpSync(globalPkg, competingPkg, { recursive: true });
+  mkdirSync(dirname(competingBin), { recursive: true });
+  symlinkSync(join(competingPkg, 'bin/pdd.mjs'), competingBin);
 
   // 4. Release channel registry failure falls back to github: tag WITH --allow-git=root (primary registry attempt has NO --allow-git).
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
   const fallbackNpmCalls = [];
   const outFb = captureStream(), errFb = captureStream();
-  const resFb = await runCliUpgrade({
-    env: { HOME: home, PATH: '' },
+  const resFb = await runCliUpdate({
+    env,
     stdout: outFb,
     stderr: errFb,
     fetchImpl,
@@ -183,17 +201,18 @@ test('#3424/#3645 pdd upgrade updates global CLI via npm-first, spawns newly ins
     packageRoot: globalPkg,
     home,
     cwd: repoDir,
-  }, { uid: process.getuid() });
+  }, updatePorts);
   assert.equal(resFb.exitCode, 0, errFb.text);
   assert.equal(fallbackNpmCalls.length, 2);
   assert.equal(fallbackNpmCalls[0].at(-1), `@promptdriven/pdd@${targetVersion}`);
   assert.equal(fallbackNpmCalls[0].some(a => a.startsWith('--allow-git')), false);
   assert.equal(fallbackNpmCalls[1].at(-1), `github:promptdriven/pdd#alpha-v${targetVersion}`);
   assert.ok(fallbackNpmCalls[1].includes('--allow-git=root'));
+  assert.ok(errFb.text.includes(competingBin), errFb.text);
 });
 
-test('#3424/#3645 pdd upgrade passes env to skillsInstall port, handles exit-2 older binary fallback, reports failures, and refuses git checkout', async t => {
-  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-cli-upgrade-cases-')));
+test('#3424/#3645 pdd update passes env to skillsInstall port, handles exit-2 older binary fallback, reports failures, and refuses git checkout', async t => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-cli-update-cases-')));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
 
   const targetVersion = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).version;
@@ -215,7 +234,7 @@ test('#3424/#3645 pdd upgrade passes env to skillsInstall port, handles exit-2 o
   let receivedEnv = null;
   const outFail = captureStream(), errFail = captureStream();
   const testEnv = { HOME: homeA, XDG_STATE_HOME: join(sandbox, 'xdg-state') };
-  const resFail = await runCliUpgrade({
+  const resFail = await runCliUpdate({
     env: testEnv,
     stdout: outFail,
     stderr: errFail,
@@ -239,18 +258,23 @@ test('#3424/#3645 pdd upgrade passes env to skillsInstall port, handles exit-2 o
   assert.equal(receivedEnv, testEnv, 'syncOwnedUserSkills must receive env');
   assert.match(errFail.text, /Failed to update PDD skills in .*\.codex\/skills \(EACCES\)\. To recover, run: pdd setup/);
 
-  // Case B: Older target binary returning exit 2 for unknown `--upgrade` falls back cleanly to local skills sync.
+  // Case B: A target that rejects both setup flags falls back to local skills sync.
   const homeB = join(sandbox, 'home-b');
   cpSync(join(packageRoot, 'skills/pdd'), join(homeB, '.agents/skills/pdd'), { recursive: true });
   writeFileSync(join(homeB, '.agents/skills/pdd/.pdd-skill.json'), JSON.stringify({ package: 'pdd', version: '0.1.12', digest: 'old' }));
   const outB = captureStream(), errB = captureStream();
-  const resB = await runCliUpgrade({
+  const setupFlags = [];
+  const resB = await runCliUpdate({
     env: { HOME: homeB, PDD_STATE_DIR: join(sandbox, 'state-b') },
     stdout: outB,
     stderr: errB,
     fetchImpl,
     spawnSyncImpl: (file, args) => {
-      if (args.includes('--upgrade')) return { status: 2, stdout: '', stderr: 'Unknown option "--upgrade". Run pdd setup --help.\n' };
+      if (args[1] === 'setup') {
+        const flag = args[2];
+        setupFlags.push(flag);
+        return { status: 2, stdout: '', stderr: `Unknown option "${flag}". Run pdd setup --help.\n` };
+      }
       return { status: 0, stdout: '', stderr: '' };
     },
     packageRoot: globalPkg,
@@ -258,11 +282,12 @@ test('#3424/#3645 pdd upgrade passes env to skillsInstall port, handles exit-2 o
     cwd: join(sandbox, 'empty-cwd'),
   }, { uid: process.getuid() });
   assert.equal(resB.exitCode, 0, errB.text);
+  assert.deepEqual(setupFlags, ['--update', '--upgrade']);
   assert.equal(JSON.parse(readFileSync(join(homeB, '.agents/skills/pdd/.pdd-skill.json'), 'utf8')).version, targetVersion);
 
   // Case C: Git checkout / non-global packageRoot refuses cleanly with 4-part remediation.
   const outCheckout = captureStream(), errCheckout = captureStream();
-  const resCheckout = await runCliUpgrade({
+  const resCheckout = await runCliUpdate({
     env: { HOME: homeA },
     stdout: outCheckout,
     stderr: errCheckout,

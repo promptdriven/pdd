@@ -194,7 +194,7 @@ Autopilot works on your GitHub issues without a chat. It opens one verified, rev
 Update an npm install and its skill:
 
 ```sh
-pdd upgrade
+pdd update
 ```
 
 Update a uv install and its skill:

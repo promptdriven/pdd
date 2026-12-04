@@ -6,6 +6,7 @@ pub mod clauses;
 pub mod contract_refs;
 pub mod js_json;
 pub mod maintenance;
+mod recovery;
 pub mod refusal;
 pub mod saved_evidence;
 pub mod state;
@@ -14,6 +15,9 @@ pub use maintenance::{
     extract_post_maintenance, is_future_iso_timestamp, parse_capacity_reply,
     parse_iso_timestamp_utc, MaintenanceDetails,
 };
+
+pub(crate) use recovery::add_missing_dependencies;
+pub use recovery::ScopedJobReply;
 
 pub use refusal::{
     extract_validation_field_summary, is_terminal_job_state, parse_sse_stream,
@@ -329,7 +333,7 @@ pub fn classify_http_access_error(
 
     if status == 426 || code == "client-too-old" || code == "update-required" {
         let detail = if server_msg.is_empty() {
-            "Run `pdd upgrade` to update pdd.".to_string()
+            "Run `pdd update` to update pdd.".to_string()
         } else {
             server_msg
         };
@@ -356,7 +360,10 @@ pub fn classify_http_access_error(
         };
         return Some(RuntimeHttpError::new(5, code, msg));
     }
-    if code == "cloud-check-failed" || code == "access-check-unavailable" {
+    if matches!(
+        code,
+        "cloud-unavailable" | "cloud-check-failed" | "access-check-unavailable"
+    ) {
         return Some(RuntimeHttpError::new(
             5,
             code,

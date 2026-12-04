@@ -45,7 +45,6 @@ const wire = id => ({
 
 if (scenario === 'bridge') {
   const requests = new Map(['A', 'B'].map(id => [`request-${id}`, wire(id)]));
-  let replies = 0;
   const registration = { schema_version: 'prompt-runtime.local-commands.v1', capability: 'execute-command-v1', client_id: 'fixture-client', registration_id: 'fixture-registration', epoch: 1 };
   const response = (id, state, permitted = false, request = null, result = null) => ({ request_id: id, state, dispatch_permitted: permitted, request, outcome: null, result });
   const bridge = await createLocalCommandBridge({ manifest, root, origin: 'http://127.0.0.1', identity: { login: 'fixture-owner' }, kind: 'check', allow_writes: true }, {
@@ -54,13 +53,17 @@ if (scenario === 'bridge') {
       let json;
       if (path === '/v1/local-commands/registrations') json = registration;
       else if (path.endsWith('/connect')) { const { registration_id, ...connected } = registration; json = connected; }
-      else if (path === '/v1/runs/job-1') json = { id: 'job-1', command: 'check', state: replies === 2 ? 'passed' : 'running' };
+      else if (path === '/v1/runs/job-1') json = { id: 'job-1', command: 'check', state: requests.size ? 'running' : 'passed' };
       else if (path.includes('/pending?')) json = { request_ids: [...requests.keys()] };
       else if (path.endsWith('/events')) {
         const id = body.request_id;
         if (body.action === 'poll') json = response(id, 'claimed', false, requests.get(id));
         else if (body.action === 'started') { console.log('\nSTARTED', id); json = response(id, 'dispatched', true); }
-        else if (body.action === 'reply') { replies++; done(id.slice(-1), { confirmed: body.result.status === 'completed' }); json = response(id, 'completed', false, null, body.result); }
+        else if (body.action === 'reply') {
+          requests.delete(id);
+          done(id.slice(-1), { confirmed: body.result.status === 'completed' });
+          json = response(id, 'completed', false, null, body.result);
+        }
       } else if (path.endsWith('/revoke')) json = { revoked: true };
       assert.ok(json, `Unexpected fixture request: ${path}`);
       return { status: 200, json };

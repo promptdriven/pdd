@@ -177,7 +177,7 @@ pub struct RunSetupOptions<'a> {
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub yes: bool,
-    pub upgrade: bool,
+    pub update: bool,
     pub interactive: bool,
     pub skills_dir: Option<&'a str>,
     pub skip_host_warnings: bool,
@@ -213,7 +213,7 @@ where
         .unwrap_or_else(|| BUNDLED_VERSION.to_string());
 
     let mut code = 0;
-    if !opts.upgrade {
+    if !opts.update {
         let (gh_installed, gh_connected) = check_pdd_account_non_blocking(opts.env, &home_str);
         if gh_connected {
             let _ = writeln!(
@@ -272,7 +272,7 @@ where
                     );
                 }
                 if res.plugin_managed {
-                    if !opts.upgrade {
+                    if !opts.update {
                         let shown = res
                             .found
                             .as_deref()
@@ -319,7 +319,7 @@ where
                         )
                     );
                 } else if let Some(ref found) = res.found {
-                    if !opts.upgrade {
+                    if !opts.update {
                         let _ = writeln!(stdout, "PDD skills found in {}", show_path(found));
                     }
                 } else if !res.installed.is_empty() {
@@ -340,7 +340,7 @@ where
                     code = 1;
                 }
             }
-            if opts.upgrade && opts.skills_dir.is_none() {
+            if opts.update && opts.skills_dir.is_none() {
                 if let Ok(rows) = find_skills(
                     opts.package_root,
                     opts.cwd,
@@ -416,13 +416,13 @@ where
         pdd_args: vec!["mcp".to_string()],
         interactive: opts.interactive,
         yes: opts.yes,
-        upgrade_only: opts.upgrade,
+        update_only: opts.update,
     };
     if setup_agent_mcp(&mcp_opts, stdin, &mut *stdout, &mut *stderr) != 0 {
         code = 1;
     }
 
-    if !opts.upgrade && !opts.skip_host_warnings {
+    if !opts.update && !opts.skip_host_warnings {
         let diag_opts = DiagnoseHostOptions {
             package_root: opts.package_root,
             current_bin: opts.current_bin,
@@ -455,7 +455,7 @@ where
         }
     }
 
-    if code == 0 && !opts.upgrade {
+    if code == 0 && !opts.update {
         let _ = writeln!(
             stdout,
             "Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex)."
