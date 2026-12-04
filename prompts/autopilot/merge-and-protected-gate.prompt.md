@@ -103,3 +103,7 @@ enabling auto-merge.
 - [Autopilot workflow and playbook loader](./workflow-loader.prompt.md)
 - [Autopilot external verification gate](./verify-gate.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native branch publication
+
+The Rust publication path accepts only a validated work branch distinct from main and the configured base. It sends a non-forced explicit source-to-destination refspec. A push failure prevents PR publication. The operator publishes a successful LAND repair only when it produces a new commit on the PR’s expected head. A needs-person, failed, unchanged, or stale result leaves the remote branch intact. The agent’s inherited environment guard is described in the [workspace runner contract](workspace-runner.prompt.md).

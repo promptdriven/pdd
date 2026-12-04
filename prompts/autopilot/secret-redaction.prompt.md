@@ -73,3 +73,7 @@ pull request bodies, workpads, alerts, and JSONL ledger records.
 
 - Node built-in: `node:util` (`types`).
 - [Shared secret redaction](../cli/secret-redaction.prompt.md)
+
+## Native outbound boundaries
+
+The Rust runner applies the outbound scrubber before sending prompt text to the provider and before emitting diagnostics, logs and GitHub metadata. Cover adjacent tokens, structured credentials, API key assignments, PEM private keys, Codex gateway grants and values registered from the operator environment. Preserve ordinary text.

@@ -131,3 +131,11 @@ for Autopilot with zero external npm dependencies.
 ## Dependencies
 
 - Node built-ins: `node:child_process`, `node:fs`, `node:path`, `node:url`.
+
+## Native trusted loading
+
+Resolve trusted content by the full `refs/remotes/origin/<base>` ref with Git replacement objects disabled. Keep the short origin ref in human-facing provenance. Ignore worktree files and local refs with a similar name. A missing file uses the bundled observe workflow. The Rust port recognizes the next-generation workflow settings and reports invalid field names without enabling the stages that consume these settings in later ports. The immutable protected paths include the common dependency manifests for Node, Python, Rust, Go, Java and Ruby. The bundled Codex builder uses `codex exec --dangerously-bypass-approvals-and-sandbox` so it can commit through a linked worktree’s Git directory. Trusted provider overrides still apply.
+
+In native workflow resource overrides, `personal` selects the same preset as the legacy `laptop` profile.
+
+The native schema drops repository-provided protected globs, batch caps and extra read-only access. Ignore the legacy keys `protected_paths`, `max_batch_size` and `deeper_context` when reading existing workflows. The port keeps immutable merge-gate globs until that gate is migrated separately. Operator edits from [machine settings](./rust-machine-config.prompt.md#advanced-settings) only change the local workflow. Native validation retains `mode`, `prompt_space_handoff`, `pr_style`, nullable `max_open_prs`, `appears_twice_action` and `max_repair_rounds` with their documented values.

@@ -583,3 +583,82 @@ pub fn parse_yaml_frontmatter(
     };
     Ok((map, body))
 }
+
+pub(crate) fn replace_workflow_setting(
+    raw: &str,
+    key: &str,
+    value: &Value,
+) -> Result<String, WorkflowError> {
+    let (mut expected, body) = parse_yaml_frontmatter(raw)?;
+    expected.insert(key.into(), value.clone());
+    let mut updated = String::new();
+    let mut replaced = false;
+    let mut lines = raw.split_inclusive('\n').enumerate();
+    while let Some((index, line)) = lines.next() {
+        if index == 0 {
+            updated.push_str(line);
+            continue;
+        }
+        let content = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[content.len()..];
+        if content == "---" {
+            if !replaced {
+                let newline = if raw.starts_with("---\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                updated.push_str(&format!("{key}: {value}{newline}"));
+            }
+            updated.push_str(line);
+            for (_, remaining) in lines {
+                updated.push_str(remaining);
+            }
+            break;
+        }
+        let uncommented = strip_inline_comment(content, index + 1)?;
+        let entry = uncommented.trim_end();
+        if !entry.is_empty()
+            && !entry.starts_with(char::is_whitespace)
+            && split_key_value(entry, index + 1)?.0 == key
+        {
+            updated.push_str(&format!(
+                "{key}: {value}{}{ending}",
+                &content[entry.len()..]
+            ));
+            replaced = true;
+        } else {
+            updated.push_str(line);
+        }
+    }
+    let (actual, actual_body) = parse_yaml_frontmatter(&updated)?;
+    if actual != expected || actual_body != body {
+        return Err(WorkflowError::new(
+            "Could not edit the setting without changing other workflow content",
+            "invalid_field",
+            Some(key),
+        ));
+    }
+    super::validate_workflow_config(&actual)?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn repo_edit_preserves_comments_crlf_and_markdown() {
+        let raw = super::super::read_bundled_playbook("WORKFLOW.md")
+            .unwrap()
+            .replace("mode: observe\n", "'mode': observe  # owner's note\n")
+            .replace("max_open_prs: null\n", "")
+            .replace('\n', "\r\n");
+        let edited = replace_workflow_setting(&raw, "mode", &Value::String("auto".into())).unwrap();
+        assert_eq!(edited, raw.replace("'mode': observe", "mode: \"auto\""));
+        let with_limit =
+            replace_workflow_setting(&edited, "max_open_prs", &Value::from(4)).unwrap();
+        assert!(with_limit.contains("max_open_prs: 4\r\n---\r\n\r\n# PDD Autopilot Workflow"));
+        assert!(replace_workflow_setting(&edited, "max_open_prs", &Value::from(0)).is_err());
+    }
+}

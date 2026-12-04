@@ -168,7 +168,16 @@ pub fn build_child_env(
             }
         }
     }
+    out.insert("GH_CONFIG_DIR".into(), "/nonexistent".into());
     out
+}
+
+// Inherited Git policy for subprocesses. Hooks and checks can use local remotes.
+pub(crate) fn restrict_git_transport(env: &mut BTreeMap<String, String>, allow_file: bool) {
+    env.insert(
+        "GIT_ALLOW_PROTOCOL".into(),
+        if allow_file { "file" } else { "" }.into(),
+    );
 }
 
 fn run_git_env(
@@ -178,6 +187,7 @@ fn run_git_env(
 ) -> Result<String, String> {
     let mut git_env = build_child_env(env, None, None);
     git_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    git_env.insert("GIT_NO_REPLACE_OBJECTS".into(), "1".into());
     let out = Command::new("git")
         .args(args)
         .current_dir(repo_root)
@@ -244,7 +254,7 @@ pub fn create_issue_worktree(
         &[
             "rev-parse",
             "--verify",
-            &format!("origin/{branch}^{{commit}}"),
+            &format!("refs/remotes/origin/{branch}^{{commit}}"),
         ],
         env,
     )?
@@ -259,7 +269,10 @@ pub fn create_issue_worktree(
             .join("worktrees")
             .join(short_hash(&real_repo.to_string_lossy()))
     });
-    if raw_root == Path::new("/") || raw_root == real_repo {
+    if raw_root == Path::new("/")
+        || raw_root.starts_with(&real_repo)
+        || real_repo.starts_with(&raw_root)
+    {
         return Err("worktreeRoot cannot be / or repoRoot".to_string());
     }
     if let Ok(st) = fs::symlink_metadata(&raw_root) {
@@ -268,12 +281,16 @@ pub fn create_issue_worktree(
         }
     }
     fs::create_dir_all(&raw_root).map_err(|e| format!("mkdir worktreeRoot: {e}"))?;
-    let _ = set_unix_mode(&raw_root, 0o700);
     let real_root =
         fs::canonicalize(&raw_root).map_err(|e| format!("realpath worktreeRoot: {e}"))?;
-    if real_root == Path::new("/") || real_root == real_repo {
+    if real_root == Path::new("/")
+        || real_root.starts_with(&real_repo)
+        || real_repo.starts_with(&real_root)
+    {
         return Err("worktreeRoot resolves to unsafe path".to_string());
     }
+
+    set_unix_mode(&real_root, 0o700).map_err(|e| e.to_string())?;
 
     let ref_exists = |b: &str| -> bool {
         for r in [
@@ -322,7 +339,8 @@ pub fn create_issue_worktree(
 
     let mut hook_result = None;
     if !after_create.is_empty() {
-        let child_env = build_child_env(env, None, None);
+        let mut child_env = build_child_env(env, None, None);
+        restrict_git_transport(&mut child_env, true);
         let hr = run_bounded_subprocess(
             "/bin/sh",
             &["-c".to_string(), after_create.to_string()],
@@ -441,7 +459,8 @@ pub fn remove_issue_worktree(
     }
     let mut hook_result = None;
     if !before_remove.is_empty() && exists {
-        let child_env = build_child_env(env, None, None);
+        let mut child_env = build_child_env(env, None, None);
+        restrict_git_transport(&mut child_env, true);
         let hr = run_bounded_subprocess(
             "/bin/sh",
             &["-c".to_string(), before_remove.to_string()],
@@ -754,21 +773,23 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     } else {
         opts.provider_name
     };
-    let child_env = build_child_env(
-        opts.env,
-        if account.status == "ok" {
-            account.env.as_ref()
-        } else {
-            None
-        },
-        Some(env_scope),
-    );
+    let mut provider_env = opts.env.clone();
+    provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
+    if let Some(account_env) = &account.env {
+        provider_env.extend(account_env.clone());
+    }
+    // A custom provider can reuse a pool login directory but not its Codex grant.
+    if prov_lo != "codex" {
+        provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
+    }
+    let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
+    restrict_git_transport(&mut child_env, false);
     let extra_args = account.extra_args.clone();
     let inv = match build_provider_invocation(&BuildInvocationOptions {
         provider_name: opts.provider_name,
         provider_config: opts.provider_config,
         read_only: opts.read_only,
-        prompt: opts.prompt,
+        prompt: &redact_outbound(opts.prompt, &[]),
         prompt_file_path: None,
         temp_dir: None,
         model_override: opts.model_override,

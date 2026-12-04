@@ -40,6 +40,9 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
 
 pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let subcommand = match plan.local.as_str() {
+        "autopilot-setup" => "setup",
+        "autopilot-doctor" => "doctor",
+        "autopilot-config" => "config",
         "autopilot-start" => "start",
         "autopilot-stop" => "stop",
         "autopilot-status" => "status",

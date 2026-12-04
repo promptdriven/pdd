@@ -145,6 +145,16 @@ Autopilot works on your GitHub issues without a chat. Read the [Autopilot guide]
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
+The native CLI also provides these forms.
+
+- `pdd autopilot setup [--yes] [--profile personal|server|custom] [--ai KIND[@COMMAND]] [--intake ROLE] [--builder ROLE] [--reviewer ROLE] [--fast ROLE] [--budget-mode subscription|api] [--daily-usd N] [--workers N] [--interval N] [--worktree-root PATH] [--json]` Configure a Personal computer or Dedicated server. Choose a signed-in AI, a ready pool wrapper or Other command from the numbered list. The selected AI handles all jobs by default. Use `KIND[@COMMAND][:MODEL[:EFFORT]]` for roles, for example `--builder codex@pdd-codex` or `--builder codex@/path/to/wrapper`. The `laptop` alias still works.
+- `pdd autopilot config` Open advanced settings for this computer. Settings for this repo edits a local `WORKFLOW.md` that takes effect after merge to the base branch.
+- `pdd autopilot config set workers N [--json]` Change the number of issues Autopilot can work on at once from a script.
+- `pdd autopilot doctor [--json]` Check machine configuration, AI commands and logins, GitHub authentication, headroom and the reset-credit lock.
+
+- `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.
+- `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]` With `--no-pr`, Autopilot can build and verify without pushing a branch or writing to GitHub.
+
 Autopilot reads `WORKFLOW.md` and the files in `.pdd/autopilot/` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
 
 More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Tick pipeline](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Circuit breaker and local state](cli-internals.md#post-merge-circuit-breaker-and-local-state).

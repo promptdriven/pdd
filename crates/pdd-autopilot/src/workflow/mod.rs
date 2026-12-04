@@ -51,6 +51,13 @@ const MAX_ENV_SPLITS: usize = 16;
 const FORBIDDEN_KEYS: &[&str] = &["__proto__", "constructor", "prototype", "<<"];
 const TOP_KEYS: &[&str] = &[
     "mode",
+    "require_cross_family_in_auto",
+    "buffer_minutes",
+    "max_open_prs",
+    "appears_twice_action",
+    "prompt_space_handoff",
+    "pr_style",
+    "closed_history_days",
     "allow_same_family_in_observe",
     "base",
     "label",
@@ -65,7 +72,6 @@ const TOP_KEYS: &[&str] = &[
     "verify_command",
     "merge_strategy",
     "trusted_users",
-    "protected_paths",
     "hooks",
     "metrics",
     "resources",
@@ -79,7 +85,7 @@ const RESOURCES_KEYS: &[&str] = &[
     "max_cpu_load",
     "quota_backoff_ms",
 ];
-const RESOURCE_PROFILES: &[&str] = &["laptop", "vm", "custom"];
+const RESOURCE_PROFILES: &[&str] = &["personal", "laptop", "server", "vm", "custom"];
 const HOOK_KEYS: &[&str] = &["after_create", "before_remove"];
 const METRICS_KEYS: &[&str] = &[
     "timezone",
@@ -215,6 +221,8 @@ pub struct WorkflowConfig {
     pub metrics: WorkflowMetrics,
     pub resources: WorkflowResources,
     pub providers: ProvidersConfig,
+    #[serde(skip)]
+    pub(crate) machine_roles: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +262,7 @@ fn has_ctrl(s: &str) -> bool {
 
 mod yaml;
 pub use yaml::parse_yaml_frontmatter;
+pub(crate) use yaml::replace_workflow_setting;
 
 pub fn is_valid_branch_ref(branch: &str) -> bool {
     static BRANCH_RE: OnceLock<Regex> = OnceLock::new();
@@ -673,6 +682,47 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
     })
 }
 
+fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError> {
+    let invalid = |field: &str, rule: &str| {
+        WorkflowError::new(format!("{field} {rule}"), "invalid_field", Some(field))
+    };
+    if raw
+        .get("require_cross_family_in_auto")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        return Err(invalid("require_cross_family_in_auto", "must be a boolean"));
+    }
+    for (field, min, max) in [
+        ("buffer_minutes", 0, 10080),
+        ("closed_history_days", 1, 365),
+        ("max_open_prs", 1, 500),
+    ] {
+        if let Some(value) = raw.get(field).filter(|v| !v.is_null()) {
+            req_int(Some(value), min, max, field)?;
+        }
+    }
+    for (field, choices) in [
+        ("appears_twice_action", ["ask_human", "auto_pr"]),
+        (
+            "prompt_space_handoff",
+            ["auto-continue", "pause-for-approval"],
+        ),
+        ("pr_style", ["2-pr", "1-pr"]),
+    ] {
+        if raw
+            .get(field)
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.as_str().is_some_and(|s| choices.contains(&s)))
+        {
+            return Err(invalid(
+                field,
+                &format!("must be {} or {}", choices[0], choices[1]),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConfig, WorkflowError> {
     static LOGIN_RE: OnceLock<Regex> = OnceLock::new();
     static DAY_START_RE: OnceLock<Regex> = OnceLock::new();
@@ -685,7 +735,17 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         Regex::new(r"(?i)^(?:today|yesterday|([1-9]\d{0,3})([hdw]))$").expect("re")
     });
 
-    check_keys(raw, TOP_KEYS, "")?;
+    const RETIRED_KEYS: [&str; 3] = ["protected_paths", "max_batch_size", "deeper_context"];
+    if RETIRED_KEYS.iter().any(|key| raw.contains_key(*key)) {
+        let mut current = raw.clone();
+        for key in RETIRED_KEYS {
+            current.remove(key);
+        }
+        check_keys(&current, TOP_KEYS, "")?;
+    } else {
+        check_keys(raw, TOP_KEYS, "")?;
+    }
+    validate_nextgen_fields(raw)?;
     let mode = match raw.get("mode") {
         None => "observe".to_string(),
         Some(Value::String(s)) if s == "observe" || s == "auto" => s.clone(),
@@ -834,53 +894,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             }
         }
     }
-    let Some(raw_prot) = raw.get("protected_paths").and_then(Value::as_array) else {
-        return Err(WorkflowError::new(
-            "protected_paths must be a non-empty array of repo-relative globs",
-            "invalid_field",
-            Some("protected_paths"),
-        ));
-    };
-    if raw_prot.is_empty() {
-        return Err(WorkflowError::new(
-            "protected_paths must be a non-empty array of repo-relative globs",
-            "invalid_field",
-            Some("protected_paths"),
-        ));
-    }
-    let mut prot_set = BTreeSet::new();
-    let mut protected_paths: Vec<String> = IMMUTABLE_PROTECTED_PATHS
+    let protected_paths = IMMUTABLE_PROTECTED_PATHS
         .iter()
-        .map(|s| {
-            prot_set.insert((*s).to_string());
-            (*s).to_string()
-        })
+        .map(|path| (*path).into())
         .collect();
-    for item in raw_prot {
-        let Some(p) = item.as_str() else {
-            return Err(WorkflowError::new(
-                "protected_paths must be a non-empty array of repo-relative globs",
-                "invalid_field",
-                Some("protected_paths"),
-            ));
-        };
-        if p.is_empty()
-            || p != p.trim()
-            || p.starts_with('/')
-            || p.contains('\\')
-            || has_ctrl(p)
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-        {
-            return Err(WorkflowError::new(
-                "protected_paths must be a non-empty array of repo-relative globs",
-                "invalid_field",
-                Some("protected_paths"),
-            ));
-        }
-        if prot_set.insert(p.to_string()) {
-            protected_paths.push(p.to_string());
-        }
-    }
     let hooks = match raw.get("hooks") {
         None => WorkflowHooks {
             after_create: String::new(),
@@ -1065,7 +1082,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                     .unwrap_or_default();
                 if !RESOURCE_PROFILES.contains(&ps.as_str()) {
                     return Err(WorkflowError::new(
-                        "resources.profile must be laptop, vm, or custom",
+                        "resources.profile must be personal, server, or custom (laptop and vm are aliases)",
                         "invalid_field",
                         Some("resources.profile"),
                     ));
@@ -1197,6 +1214,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         hooks,
         metrics,
         resources,
+        machine_roles: None,
         providers: ProvidersConfig {
             default: default_prov.to_string(),
             reviewer: reviewer_prov,
@@ -1222,6 +1240,7 @@ fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<String, (bool, String)> {
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| (false, e.to_string()))?;
@@ -1240,6 +1259,12 @@ fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<String, (bool, String)> {
     }
 }
 
+pub(crate) fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
+    let root = run_git_sync(cwd, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| "Run repository settings inside a Git working tree.".to_owned())?;
+    Ok(PathBuf::from(root.trim_end_matches(['\r', '\n'])))
+}
+
 pub fn detect_origin_branch(cwd: &Path) -> String {
     if let Ok(sym) = run_git_sync(
         cwd,
@@ -1252,7 +1277,7 @@ pub fn detect_origin_branch(cwd: &Path) -> String {
         }
     }
     for cand in ["main", "master"] {
-        let rev = format!("origin/{cand}^{{commit}}");
+        let rev = format!("refs/remotes/origin/{cand}^{{commit}}");
         if run_git_sync(cwd, &["rev-parse", "--verify", "--quiet", &rev]).is_ok() {
             return cand.to_string();
         }
@@ -1269,6 +1294,7 @@ fn verify_and_read_origin_blob(
     let ls_re = LS_TREE_RE.get_or_init(|| {
         Regex::new(r"^(\d{6}) (blob|tree|commit) ([0-9a-f]{4,64})\t(.+)$").expect("re")
     });
+    let full_ref = format!("refs/remotes/{trusted_ref}");
     let segs: Vec<&str> = repo_path.split('/').collect();
     let mut oid = None;
     for i in 0..segs.len() {
@@ -1276,7 +1302,7 @@ fn verify_and_read_origin_blob(
         let is_leaf = i == segs.len() - 1;
         let raw = match run_git_sync(
             cwd,
-            &["ls-tree", "--full-tree", "-z", trusted_ref, "--", &sub],
+            &["ls-tree", "--full-tree", "-z", &full_ref, "--", &sub],
         ) {
             Ok(s) => s,
             Err((true, _)) => return Ok(None),

@@ -75,7 +75,12 @@ pub(crate) fn cmd_tick(
         ),
         None => None,
     };
-    let wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
+    let settings = crate::machine_config::machine_settings(input)
+        .map_err(|e| (2, e, "invalid_machine_config".into()))?;
+    let mut wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
+    crate::machine_config::configure_workflow(&mut wf, settings.as_ref());
+    crate::machine_config::ensure_bundled_provider(input, &wf, settings.as_ref())
+        .map_err(|message| (2, message, "invalid_provider".into()))?;
     let repo =
         resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
     let builder_name = validate_provider(&wf.config, flag_str(input.flags, &["provider", "agent"]))
@@ -122,6 +127,7 @@ pub(crate) fn cmd_tick(
         &builder_name,
         &breaker,
         &effective_mode,
+        settings.as_ref(),
         req_issue,
         dry_run,
         as_json,
@@ -191,6 +197,8 @@ struct TickCtx<'a> {
     limits: ResourceLimits,
     wt_root: PathBuf,
     dry_run: bool,
+    no_pr: bool,
+    startup_pruned: Vec<String>,
     as_json: bool,
 }
 
@@ -203,7 +211,10 @@ fn current_epoch_ms(override_ms: Option<i64>) -> i64 {
     })
 }
 
-fn log_tick_entry(ctx: &TickCtx<'_>, entry: Map<String, Value>) {
+fn log_tick_entry(ctx: &TickCtx<'_>, mut entry: Map<String, Value>) {
+    if ctx.no_pr {
+        entry.insert("event".into(), json!("tick-local"));
+    }
     let _ = append_ledger_entry(
         Some(ctx.state_root),
         &ctx.repo.full_name,
@@ -244,11 +255,12 @@ fn eval_tick_headroom(
             cpu_count: Some(8),
             pressure_level: Some(0),
         };
-        let mut pruned = Vec::new();
+        let mut pruned = ctx.startup_pruned.clone();
         if 256.0 < ctx.limits.min_free_disk_gb {
-            pruned =
+            pruned.extend(
                 prune_stale_worktrees(ctx.input.cwd, &ctx.wt_root, &active_paths, ctx.input.env)
-                    .pruned;
+                    .pruned,
+            );
         }
         return evaluate_machine_headroom_with_obs(
             &obs,
@@ -259,7 +271,7 @@ fn eval_tick_headroom(
             pruned,
         );
     }
-    evaluate_machine_headroom_ext(&HeadroomEvalOptions {
+    let mut report = evaluate_machine_headroom_ext(&HeadroomEvalOptions {
         cwd: ctx.input.cwd,
         worktree_root: &ctx.wt_root,
         limits: &ctx.limits,
@@ -269,7 +281,11 @@ fn eval_tick_headroom(
         quota_backoff_until_ms,
         now_ms,
         env: ctx.input.env,
-    })
+    });
+    report
+        .pruned_worktrees
+        .extend(ctx.startup_pruned.iter().cloned());
+    report
 }
 
 fn reply_json_value(reply: &AutopilotCommandReply, issue_num: u64) -> Value {
@@ -728,20 +744,26 @@ fn process_candidate(
 
     let coordinator_id = Uuid::new_v4().to_string();
     let machine = default_machine_id();
-    let claim = claim_issue(
-        &repo.owner,
-        &repo.repo,
-        issue_num,
-        &coordinator_id,
-        &machine,
-        DEFAULT_LEASE_TTL_MS,
-        3,
-        input.now_override_ms,
-        &cfg.trusted_users,
-        gh,
-    )
-    .map_err(|e| (1, e, "claim_failed".to_string()))?;
-    if !claim.claimed {
+    let claim = if ctx.no_pr {
+        None
+    } else {
+        Some(
+            claim_issue(
+                &repo.owner,
+                &repo.repo,
+                issue_num,
+                &coordinator_id,
+                &machine,
+                DEFAULT_LEASE_TTL_MS,
+                3,
+                input.now_override_ms,
+                &cfg.trusted_users,
+                gh,
+            )
+            .map_err(|e| (1, e, "claim_failed".to_string()))?,
+        )
+    };
+    if let Some(claim) = claim.as_ref().filter(|claim| !claim.claimed) {
         return Ok(CandidateOutcome {
             reply: make_reply(
                 0,
@@ -767,6 +789,7 @@ fn process_candidate(
     }
 
     let finish_claim = || {
+        let Some(claim) = &claim else { return };
         let _ = release_claim(
             &repo.owner,
             &repo.repo,
@@ -782,21 +805,23 @@ fn process_candidate(
     };
 
     if cls != "ready" {
-        let _ = upsert_workpad(
-            gh,
-            &repo.owner,
-            &repo.repo,
-            issue_num,
-            &json!({
-                "mode": effective_mode,
-                "stage": "triage",
-                "status": cls,
-                "checks": "n/a",
-                "next": if cls == "needs-person" { "Awaiting human answer.".to_string() } else { format!("Stopped ({cls}).") },
-                "question": stop_question,
-            }),
-            &mut wp_comments,
-        );
+        if !ctx.no_pr {
+            let _ = upsert_workpad(
+                gh,
+                &repo.owner,
+                &repo.repo,
+                issue_num,
+                &json!({
+                    "mode": effective_mode,
+                    "stage": "triage",
+                    "status": cls,
+                    "checks": "n/a",
+                    "next": if cls == "needs-person" { "Awaiting human answer.".to_string() } else { format!("Stopped ({cls}).") },
+                    "question": stop_question,
+                }),
+                &mut wp_comments,
+            );
+        }
         let mut m = Map::new();
         m.insert("event".to_string(), json!("tick"));
         m.insert("issue".to_string(), json!(issue_num));
@@ -881,7 +906,7 @@ fn process_candidate(
         },
     );
 
-    let mut claim_record = claim.claim_record.clone();
+    let mut claim_record = claim.as_ref().and_then(|claim| claim.claim_record.clone());
     let mut round = 0i64;
     let mut prior_findings = Value::Null;
     let mut final_head: Option<String> = None;
@@ -891,7 +916,10 @@ fn process_candidate(
     let mut early_reply: Option<AutopilotCommandReply> = None;
 
     while round <= cfg.max_repair_rounds {
-        if let (Some(cid), Some(rec)) = (claim.comment_id.as_deref(), claim_record.as_ref()) {
+        if let (Some(cid), Some(rec)) = (
+            claim.as_ref().and_then(|claim| claim.comment_id.as_deref()),
+            claim_record.as_ref(),
+        ) {
             if let Ok(hb) = heartbeat_claim(
                 &repo.owner,
                 &repo.repo,
@@ -965,14 +993,16 @@ fn process_candidate(
         };
         if s_json.get("outcome").and_then(Value::as_str) == Some("needs-person") {
             let q = s_json.get("question").cloned();
-            let _ = upsert_workpad(
-                gh,
-                &repo.owner,
-                &repo.repo,
-                issue_num,
-                &json!({ "mode": effective_mode, "stage": "solve", "status": "needs-person", "question": q }),
-                &mut wp_comments,
-            );
+            if !ctx.no_pr {
+                let _ = upsert_workpad(
+                    gh,
+                    &repo.owner,
+                    &repo.repo,
+                    issue_num,
+                    &json!({ "mode": effective_mode, "stage": "solve", "status": "needs-person", "question": q }),
+                    &mut wp_comments,
+                );
+            }
             early_reply = Some(make_reply(
                 0,
                 &format!("Issue #{issue_num} needs human input during SOLVE."),
@@ -1168,6 +1198,26 @@ fn process_candidate(
     let reply = if let Some(early) = early_reply {
         Ok(early)
     } else if let (Some(head_sha), Some(receipts)) = (final_head, final_receipts) {
+        if ctx.no_pr {
+            if let Value::Object(entry) =
+                json!({"issue": issue_num, "status": "verified-local", "headSha": head_sha})
+            {
+                log_entry(entry);
+            }
+            drop(worker_guard);
+            return Ok(CandidateOutcome {
+                reply: make_reply(
+                    0,
+                    &format!("Local verification completed for #{issue_num}."),
+                    json!({"ok": true, "status": "verified-local", "issue": issue_num, "headSha": head_sha}),
+                    as_json,
+                ),
+                is_triage_item: false,
+                claim_skipped: false,
+                triage_summary: None,
+                outage: false,
+            });
+        }
         let pr_res = open_or_update_pr(
             gh,
             repo,
@@ -1606,6 +1656,7 @@ fn cmd_tick_locked(
     builder_name: &str,
     breaker: &BreakerState,
     effective_mode: &str,
+    settings: Option<&Value>,
     req_issue: Option<u64>,
     dry_run: bool,
     as_json: bool,
@@ -1613,7 +1664,7 @@ fn cmd_tick_locked(
     let native_gh = NativeGhClient::new(input.env);
     let gh: &dyn GhClient = input.gh.unwrap_or(&native_gh);
 
-    let limits = resolve_limits_for_repo(
+    let mut limits = resolve_limits_for_repo(
         input.cwd,
         Some(&cfg.base),
         cfg,
@@ -1622,7 +1673,22 @@ fn cmd_tick_locked(
         false,
         input.env,
     )?;
-    let wt_root = default_worktree_root_for(state_root, input.cwd);
+    crate::machine_config::cap_limits(&mut limits, settings);
+    let root = settings
+        .and_then(|cfg| cfg["worktree_root"].as_str())
+        .filter(|s| !s.is_empty());
+    let wt_root = match root {
+        Some(root) => default_worktree_root_for(Path::new(root), input.cwd),
+        None => default_worktree_root_for(state_root, input.cwd),
+    };
+    let active_paths: Vec<_> = read_active_workers(state_root, &repo.full_name)
+        .into_iter()
+        .filter(|worker| !worker.worktree_path.is_empty())
+        .map(|worker| PathBuf::from(worker.worktree_path))
+        .collect();
+    let startup_pruned =
+        prune_stale_worktrees(input.cwd, &wt_root, &active_paths, input.env).pruned;
+    let no_pr = crate::cli_helpers::no_pr(input);
     let ctx = TickCtx {
         input,
         gh,
@@ -1635,6 +1701,8 @@ fn cmd_tick_locked(
         limits,
         wt_root,
         dry_run,
+        no_pr,
+        startup_pruned,
         as_json,
     };
 

@@ -106,6 +106,7 @@ Usage:
   pdd-codex --account <label> [CODEX_ARGS...]
   pdd-codex logout
   pdd-codex --pdd-help
+  pdd-codex --pdd-status
 
 Behavior:
   - Never touches your personal ~/.codex/auth.json or stock `codex` command.
@@ -1143,6 +1144,9 @@ pub fn run_pdd_codex_cli_with_tty<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
     is_interactive_tty: bool,
 ) -> i32 {
+    if argv == ["--pdd-status"] {
+        return super::account_pool_status("codex", cwd, env);
+    }
     let codex_bin = env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())

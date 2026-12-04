@@ -57,6 +57,7 @@ Usage:
   pdd-claude --account <label> [CLAUDE_ARGS...]
   pdd-claude logout
   pdd-claude --pdd-help
+  pdd-claude --pdd-status
 
 Behavior:
   - Never modifies your personal ~/.claude/settings.json, ~/.claude.json, or stock `claude` login.
@@ -655,6 +656,9 @@ pub fn run_pdd_claude_cli<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> i32 {
+    if argv == ["--pdd-status"] {
+        return super::account_pool_status("claude", cwd, env);
+    }
     let claude_bin = env
         .get("PDD_CLAUDE_BIN")
         .map(|s| s.trim())

@@ -116,3 +116,9 @@ activity watchdogs, resource caps, and outbound secret redaction.
 - [Autopilot pluggable providers](./providers.prompt.md)
 - [Autopilot account pool adapter](./account-pool-adapter.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native runner safety
+
+Use isolated linked Git worktrees rooted outside the operator checkout. Start from the trusted remote-tracking base commit. Keep an agent's environment free of inherited GitHub credentials and API keys and set `GH_CONFIG_DIR=/nonexistent`. Preserve provider-specific login directories. The runner disables Git transports for agent commands through their child environment. Hooks allow the local `file` transport for test repositories and block network transports through the same environment control. This is a best-effort guard for inherited subprocesses. The operator-side runner owns publication. For Codex only, forward a gateway grant supplied by the acquired account overlay. Exclude ambient grants and strip the grant from outbound diagnostics and output. Under `--no-pr`, suppress operator publication and GitHub writes while allowing the local stages.
+
+Start children in their own process group on Linux and macOS. On exceeding a limit send TERM, then KILL to surviving members; finish process-group signaling and disarm the watchdog before reaping the group leader. Drain output pipes before returning. At the next run remove abandoned worktrees owned by the runner while preserving live workers and the user checkout. Do not require a non-POSIX shell.
