@@ -145,7 +145,7 @@ fn handle_http(
             socket,
             json!({
                 "state": "leased",
-                "account": {"provider":"agy", "label":"pool", "email":"fake@example.invalid"},
+                "account": {"provider":"agy", "label":"pool"},
                 "lease": {"lease_id":LEASE, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
                     "agy_gateway_url":format!("{origin}/v1/agy-gateway/{LEASE}"), "expires_at":"2099-01-01T00:00:00Z"},
             }),
@@ -302,7 +302,7 @@ fn proxy_child() {
     let token: Value = serde_json::from_slice(&fs::read(home.join(TOKEN_PATH)).unwrap()).unwrap();
     assert_eq!(token["token"]["access_token"], "pdd-agy-placeholder");
     assert_eq!(token["token"]["refresh_token"], "");
-    assert_eq!(token["id_token_email"], "fake@example.invalid");
+    assert_eq!(token["id_token_email"], "agy@pdd.invalid");
     assert!(!home
         .join(".gemini/antigravity-cli/mcp_config.json")
         .exists());
