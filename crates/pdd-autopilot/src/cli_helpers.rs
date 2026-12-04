@@ -84,7 +84,8 @@ pub(crate) fn flag_bool(flags: &BTreeMap<String, AutopilotFlag>, keys: &[&str]) 
 }
 
 pub(crate) fn no_pr(input: &AutopilotCommandInput<'_>) -> bool {
-    flag_bool(input.flags, &["no-pr"])
+    input.subcommand == "go"
+        || flag_bool(input.flags, &["no-pr"])
         || input
             .env
             .get("PDD_AUTOPILOT_NO_PR")
@@ -448,7 +449,9 @@ pub(crate) fn run_stage_with_bundle(
     let prompt = if let Some(bundle) = bundle {
         let relative = stage_relative(stage, "input.json")?;
         bundle.write_text(&stage_relative(stage, "playbook.md")?, &pb.content)?;
-        let tools = if read_only {
+        let tools = if safe_payload["investigation_access"] == "repo-only" {
+            "Read only the assigned checkout and this stage's handoff files. Do not access external paths or services."
+        } else if read_only {
             "Use read-only tools."
         } else {
             "Work only in your assigned local worktree. Keep all changes local."

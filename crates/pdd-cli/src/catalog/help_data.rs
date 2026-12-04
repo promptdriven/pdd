@@ -53,6 +53,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
             "  pdd autopilot start|stop       Start or stop Autopilot for this repo.",
             "  pdd autopilot status           Show mode, runner, breaker & ledger.",
             "  pdd autopilot tick [--issue N] Run one bounded issue or PR tick.",
+            "  pdd autopilot go [N]           Continue waiting Prompt Space builds locally.",
             "  pdd autopilot cluster          Plan backlog bundles & blocked-by links.",
             "  pdd autopilot investigate      Audit post-merge health & circuit breaker.",
             "  pdd autopilot eject PLAYBOOK   Copy a bundled playbook into this repo.",

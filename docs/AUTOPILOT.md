@@ -99,12 +99,13 @@ For the native local build, run `pdd autopilot tick --issue N --no-pr`. It inves
 | `WORKFLOW.md` setting | Local build behavior |
 | --- | --- |
 | `appears_twice_action` | `ask_human` asks a trusted person to choose a redesign or patch after a second occurrence. `auto_pr` builds the redesign locally. |
-| `prompt_space_handoff` | `auto-continue` continues to Code Space after the prompt checks. `pause-for-approval` stops with the Prompt Space branch. |
+| `prompt_space_handoff` | `auto-continue` continues to Code Space after the prompt checks. `wait-for-go` saves the Prompt Space branch for explicit approval. |
 | `pr_style` | `2-pr` stacks a Code Space branch on the Prompt Space branch. `1-pr` puts both commits on one branch. |
-| `max_batch_size` | Optional cap on the issue batch selected by the agent. |
 | `closed_history_days` | Investigation window for closed issues and merged pull requests. Defaults to 120 days. |
-| `deeper_context` | Optional lists of `sibling_repos`, `read_only_docs`, `read_only_logs`, and `mcp_servers`. These are read-only investigation inputs. On public repositories, they require a trusted issue author. |
 
+In wait-for-go mode, use `pdd autopilot go` for all waiting builds or `pdd autopilot go N` for one issue. During a local tick, a trusted collaborator can also continue a build by commenting `/autopilot go` on the open prompt PR for the pending commit. Code Space resumes from that verified commit.
+
+Investigation uses full read-only access by default. For an issue from a stranger on a public repository it works within the repository and its investigation handoff.
 
 | Setting | What it controls | Default |
 |---|---|---|

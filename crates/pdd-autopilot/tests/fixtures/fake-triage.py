@@ -28,7 +28,8 @@ if config is not None and stage == "classify":
     print(json.dumps({"bucket": config.get("bucket", "ready")}))
 elif config is not None and stage == "investigate-brief":
     assert Path(config.get("tracked_file", "app.txt")).is_file()
-    assert payload["deeper_context"] == config.get("deeper_context")
+    assert payload["investigation_access"] == config.get("investigation_access", "full")
+    assert "deeper_context" not in payload
     reply = payload.get("trusted_reply")
     outcome = "needs_person" if config.get("vague") and not reply else "ready"
     print(json.dumps({"outcome": outcome, "brief_markdown": "Fixture inspection notes.",

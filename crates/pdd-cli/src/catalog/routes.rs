@@ -628,6 +628,23 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         hidden_forms: &[],
     },
     RouteSpec {
+        id: "autopilot.go",
+        prefix: &["autopilot", "go"],
+        local: "autopilot-go",
+        quiet: &[],
+        removed: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "issue", ty: OperandType::Text, optional: true, repeat: false }],
+        options: &[OptionSpec::text("--provider"), OptionSpec::flag("--json")],
+        forms: &[HelpForm {
+            form: "pdd autopilot go [N] [--provider NAME] [--json]",
+            description: "Continue Code Space locally for all waiting Prompt Space builds or for issue N.",
+        }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
         id: "autopilot.cluster",
         prefix: &["autopilot", "cluster"],
         local: "autopilot-cluster",

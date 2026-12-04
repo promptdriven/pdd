@@ -46,6 +46,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         "autopilot-stop" => "stop",
         "autopilot-status" => "status",
         "autopilot-tick" => "tick",
+        "autopilot-go" => "go",
         "autopilot-cluster" => "cluster",
         "autopilot-investigate" => "investigate",
         "autopilot-eject" => "eject",

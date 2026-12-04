@@ -258,9 +258,7 @@ pub(crate) struct LocalBuildConfig {
     pub auto_redesign: bool,
     pub stop_after_prompts: bool,
     pub single_branch: bool,
-    pub max_batch_size: Option<usize>,
     pub history_days: Option<i64>,
-    pub deeper_context: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -747,7 +745,7 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
         ("appears_twice_action", ["ask_human", "auto_pr"].as_slice()),
         (
             "prompt_space_handoff",
-            ["auto-continue", "pause-for-approval", "stop"].as_slice(),
+            ["auto-continue", "wait-for-go", "pause-for-approval", "stop"].as_slice(),
         ),
         ("pr_style", ["2-pr", "1-pr"].as_slice()),
     ] {
@@ -760,34 +758,6 @@ fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError
                 field,
                 &format!("must be one of {}", choices.join(", ")),
             ));
-        }
-    }
-    if let Some(value) = raw.get("deeper_context").filter(|v| !v.is_null()) {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| invalid("deeper_context", "must be a mapping"))?;
-        let allowed = [
-            "sibling_repos",
-            "read_only_docs",
-            "read_only_logs",
-            "mcp_servers",
-        ];
-        check_keys(fields, &allowed, "deeper_context.")?;
-        for (name, value) in fields {
-            if !value.is_null()
-                && !value.as_array().is_some_and(|entries| {
-                    entries.iter().all(|entry| {
-                        entry
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty() && !has_ctrl(s))
-                    })
-                })
-            {
-                return Err(invalid(
-                    &format!("deeper_context.{name}"),
-                    "must be a list of strings",
-                ));
-            }
         }
     }
     Ok(())
@@ -1324,9 +1294,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                 "appears_twice_action",
                 "prompt_space_handoff",
                 "pr_style",
-                "max_batch_size",
                 "closed_history_days",
-                "deeper_context",
             ]
             .iter()
             .any(|key| raw.contains_key(*key)),
@@ -1334,24 +1302,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
                 == Some("auto_pr"),
             stop_after_prompts: matches!(
                 raw.get("prompt_space_handoff").and_then(Value::as_str),
-                Some("pause-for-approval" | "stop")
+                Some("wait-for-go" | "pause-for-approval" | "stop")
             ),
             single_branch: raw.get("pr_style").and_then(Value::as_str) == Some("1-pr"),
-            max_batch_size: raw
-                .get("max_batch_size")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
             history_days: raw.get("closed_history_days").and_then(Value::as_i64),
-            deeper_context: raw
-                .get("deeper_context")
-                .filter(|context| {
-                    context.as_object().is_some_and(|fields| {
-                        fields
-                            .values()
-                            .any(|field| field.as_array().is_some_and(|items| !items.is_empty()))
-                    })
-                })
-                .cloned(),
         },
         max_turns: req_int(raw.get("max_turns"), 1, 100, "max_turns")?,
         timeout_minutes: req_int(raw.get("timeout_minutes"), 1, 240, "timeout_minutes")?,

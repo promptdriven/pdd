@@ -63,9 +63,6 @@ fn init_test_repo(mode: &str) -> (TempDir, std::path::PathBuf) {
     let start = wf.find("appears_twice_action:").unwrap();
     let end = wf.find("verify_command:").unwrap();
     wf.replace_range(start..end, "");
-    let start = wf.find("deeper_context:").unwrap();
-    let end = wf.find("providers:").unwrap();
-    wf.replace_range(start..end, "");
     fs::write(repo.join("WORKFLOW.md"), wf).unwrap();
     fs::write(repo.join("app.txt"), "hello\n").unwrap();
     run_git(&repo, &["add", "."]);
@@ -1414,15 +1411,15 @@ fn local_build_fixture_checks_stacking_handoffs_and_repeat_policy() {
 #[test]
 fn local_build_requires_a_new_trusted_human_reply_and_reuses_the_triage_notice() {
     for already_notified in [false, true] {
-        let fixture = LocalFixture::new(false, |workflow| {
-            workflow.replace("read_only_docs: []", "read_only_docs: [private-doc.md]")
-        });
+        let fixture = LocalFixture::new(false, str::to_owned);
         fixture.gh.issues.lock().unwrap()[0]["user"] = json!({"login":"stranger","type":"User"});
         if already_notified {
             fixture.reply(1, "bot[bot]", "<!-- pdd:triage-notice -->", "Bot");
         }
         fixture.reply(2, "alice", "Old expected behavior", "User");
-        fixture.configure(json!({"bucket":"needs_beef","vague":true}));
+        fixture.configure(
+            json!({"bucket":"needs_beef","vague":true,"investigation_access":"repo-only"}),
+        );
         let (initial, run) = fixture.tick();
         assert_eq!(initial["status"], "needs-person", "{initial}");
         assert_eq!(
@@ -1444,13 +1441,8 @@ fn local_build_requires_a_new_trusted_human_reply_and_reuses_the_triage_notice()
         fixture.assert_local();
     }
 
-    let trusted = LocalFixture::new(false, |workflow| {
-        workflow.replace("read_only_docs: []", "read_only_docs: [private-doc.md]")
-    });
-    trusted.configure(
-        json!({"deeper_context":{"sibling_repos":[],"read_only_docs":["private-doc.md"],
-        "read_only_logs":[],"mcp_servers":[]}}),
-    );
+    let trusted = LocalFixture::new(false, str::to_owned);
+    trusted.configure(json!({"investigation_access":"full"}));
     assert_eq!(trusted.tick().0["status"], "built-local");
     trusted.assert_local();
 }
@@ -1559,15 +1551,26 @@ impl LocalFixture {
     }
 
     fn tick(&self) -> (Value, std::path::PathBuf) {
-        let flags = BTreeMap::from([
-            ("issue".into(), AutopilotFlag::Text("42".into())),
+        self.command("tick", Some(42))
+    }
+
+    fn command(&self, command: &str, issue: Option<u64>) -> (Value, std::path::PathBuf) {
+        let mut flags = BTreeMap::from([
             ("provider".into(), AutopilotFlag::Text("codex".into())),
             ("no-pr".into(), AutopilotFlag::Bool(true)),
             ("json".into(), AutopilotFlag::Bool(true)),
         ]);
+        let positional: Vec<_> = if command == "go" {
+            issue.map(|number| number.to_string()).into_iter().collect()
+        } else {
+            if let Some(number) = issue {
+                flags.insert("issue".into(), AutopilotFlag::Text(number.to_string()));
+            }
+            Vec::new()
+        };
         let reply = run_autopilot_command(&AutopilotCommandInput {
-            subcommand: "tick",
-            args: &[],
+            subcommand: command,
+            args: &positional,
             flags: &flags,
             cwd: &self.repo,
             env: &self.env,
@@ -1582,7 +1585,10 @@ impl LocalFixture {
         });
         assert_eq!(reply.exit_code, 0, "{:?} {}", reply.json, reply.stderr);
         let report = reply.json.unwrap();
-        let run = std::path::PathBuf::from(report["runDir"].as_str().unwrap());
+        let run = report["runDir"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
         (report, run)
     }
 
@@ -1717,4 +1723,90 @@ fn bundled_tick_posts_one_notice_per_issue_even_if_the_posting_account_is_untrus
             2
         );
     }
+}
+
+#[test]
+fn go_resumes_only_the_selected_waiting_build_then_all_remaining() {
+    let fixture = LocalFixture::new(true, |workflow| {
+        workflow.replace(
+            "prompt_space_handoff: auto-continue",
+            "prompt_space_handoff: pause-for-approval",
+        )
+    });
+    fixture
+        .gh
+        .issues
+        .lock()
+        .unwrap()
+        .push(json!({"number":43,"state":"open","comments":0,
+        "user":{"login":"alice","type":"User"}}));
+    fixture.configure(json!({}));
+    for number in [42, 43] {
+        assert_eq!(
+            fixture.command("tick", Some(number)).0["status"],
+            "awaiting-prompt-approval"
+        );
+    }
+    let (picked, run) = fixture.command("go", Some(43));
+    assert_eq!(picked["builds"][0]["issue"], 43);
+    assert_eq!(picked["builds"].as_array().unwrap().len(), 1);
+    assert!(run.join("stages/solve/out.json").is_file());
+    assert!(!run.join("stages/prompt-space").exists());
+    assert_eq!(fixture.command("go", None).0["builds"][0]["issue"], 42);
+    assert_eq!(fixture.command("go", None).0["status"], "idle");
+    fixture.assert_local();
+}
+
+#[test]
+fn go_comment_requires_a_trusted_human_on_the_exact_prompt_head() {
+    let fixture = LocalFixture::new(true, |workflow| {
+        workflow
+            .replace(
+                "prompt_space_handoff: auto-continue",
+                "prompt_space_handoff: pause-for-approval",
+            )
+            .replace("pr_style: 2-pr", "pr_style: 1-pr")
+    });
+    fixture.configure(json!({}));
+    let (paused, _) = fixture.tick();
+    let prompt = &paused["builds"][0]["promptSpace"];
+    let mut pull = json!({"number":111,"state":"open",
+        "head":{"ref":prompt["branch"],"sha":"stale","repo":{"full_name":"org/repo"}},
+        "base":{"ref":"main"}});
+    let comment = |login: &str, kind: &str| json!({"user":{"login":login,"type":kind},"body":"/autopilot go"});
+    fixture.gh.pulls.lock().unwrap().push(pull.clone());
+    fixture
+        .gh
+        .comments
+        .lock()
+        .unwrap()
+        .insert(111, vec![comment("alice", "User")]);
+    assert_eq!(fixture.tick().0["status"], "awaiting-prompt-approval");
+
+    pull["head"]["sha"] = prompt["head"].clone();
+    fixture.gh.pulls.lock().unwrap()[0] = pull;
+    fixture.gh.comments.lock().unwrap().insert(
+        111,
+        vec![comment("stranger", "User"), comment("alice", "Bot")],
+    );
+    fixture.reply(8, "alice", "/autopilot go", "User");
+    assert_eq!(fixture.tick().0["status"], "awaiting-prompt-approval");
+
+    fixture
+        .gh
+        .comments
+        .lock()
+        .unwrap()
+        .get_mut(&111)
+        .unwrap()
+        .push(comment("alice", "User"));
+    let (resumed, run) = fixture.tick();
+    assert_eq!(resumed["status"], "built-local");
+    assert_eq!(
+        resumed["builds"][0]["codeSpace"]["branch"],
+        prompt["branch"]
+    );
+    assert_eq!(resumed["builds"][0]["codeSpace"]["base"], prompt["head"]);
+    assert!(!run.join("stages/investigate-brief").exists());
+    fixture.assert_local();
 }

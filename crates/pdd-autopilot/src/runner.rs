@@ -223,6 +223,12 @@ pub struct CreatedWorktree {
     pub hook_result: Option<HookOutcome>,
 }
 
+enum WorktreeStart<'a> {
+    Remote,
+    Stack(&'a str),
+    Resume { branch: &'a str, head: &'a str },
+}
+
 pub fn create_issue_worktree(
     repo_root: &Path,
     issue_number: u64,
@@ -239,7 +245,7 @@ pub fn create_issue_worktree(
         worktree_root,
         hooks,
         prior_pr_closed_or_merged,
-        None,
+        WorktreeStart::Remote,
         env,
     )
 }
@@ -260,7 +266,28 @@ pub(crate) fn create_code_worktree(
         Some(worktree_root),
         Some(hooks),
         false,
-        Some(prompt_head),
+        WorktreeStart::Stack(prompt_head),
+        env,
+    )
+}
+
+pub(crate) fn reopen_issue_worktree(
+    repo_root: &Path,
+    issue_number: u64,
+    worktree_root: &Path,
+    hooks: &WorkflowHooks,
+    branch: &str,
+    head: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<CreatedWorktree, String> {
+    create_worktree(
+        repo_root,
+        issue_number,
+        branch,
+        Some(worktree_root),
+        Some(hooks),
+        false,
+        WorktreeStart::Resume { branch, head },
         env,
     )
 }
@@ -273,7 +300,7 @@ fn create_worktree(
     worktree_root: Option<&Path>,
     hooks: Option<&WorkflowHooks>,
     prior_pr_closed_or_merged: bool,
-    prompt_head: Option<&str>,
+    start: WorktreeStart<'_>,
     env: &BTreeMap<String, String>,
 ) -> Result<CreatedWorktree, String> {
     if issue_number == 0 {
@@ -295,8 +322,11 @@ fn create_worktree(
     if after_create.contains('\0') {
         return Err("hooks.after_create must not contain NUL bytes".to_string());
     }
-    let trusted_ref = format!("refs/remotes/origin/{branch}");
-    let base = prompt_head.unwrap_or(&trusted_ref);
+    let base = match start {
+        WorktreeStart::Remote => format!("refs/remotes/origin/{branch}"),
+        WorktreeStart::Stack(head) => head.to_owned(),
+        WorktreeStart::Resume { branch, .. } => format!("refs/heads/{branch}"),
+    };
     let base_sha = run_git_env(
         &real_repo,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -305,7 +335,12 @@ fn create_worktree(
     .trim()
     .to_string();
     if !sha_re().is_match(&base_sha) {
-        return Err(format!("Unable to resolve origin/{branch} commit SHA"));
+        return Err(format!("Unable to resolve {base} commit SHA"));
+    }
+    if let WorktreeStart::Resume { head, .. } = start {
+        if base_sha != head {
+            return Err("Prompt Space branch moved since verification".into());
+        }
     }
 
     let raw_root = worktree_root.map(Path::to_path_buf).unwrap_or_else(|| {
@@ -348,42 +383,40 @@ fn create_worktree(
         false
     };
 
-    let (branch_kind, dir_kind) = if prompt_head.is_some() {
-        ("code", "issue-code")
-    } else {
-        ("issue", "issue")
+    let (mut branch_name, dir_kind, new_branch) = match start {
+        WorktreeStart::Remote => (format!("pdd/issue-{issue_number}"), "issue", true),
+        WorktreeStart::Stack(_) => (format!("pdd/code-{issue_number}"), "issue-code", true),
+        WorktreeStart::Resume { branch, .. } => (branch.to_owned(), "issue-resume", false),
     };
-    let mut branch_name = format!("pdd/{branch_kind}-{issue_number}");
     let mut wt_path = real_root.join(format!("{dir_kind}-{issue_number}"));
     if prior_pr_closed_or_merged
-        || ref_exists(&branch_name)
+        || (new_branch && ref_exists(&branch_name))
         || fs::symlink_metadata(&wt_path).is_ok()
     {
-        let mut picked = false;
-        for _ in 0..5 {
-            let nonce = &Uuid::new_v4().simple().to_string()[..8];
-            let cand_b = format!("pdd/{branch_kind}-{issue_number}-{nonce}");
-            let cand_p = real_root.join(format!("{dir_kind}-{issue_number}-{nonce}"));
-            if !ref_exists(&cand_b) && fs::symlink_metadata(&cand_p).is_err() {
-                branch_name = cand_b;
-                wt_path = cand_p;
-                picked = true;
-                break;
-            }
-        }
-        if !picked {
-            return Err("Unable to allocate unique worktree branch/path".to_string());
+        let suffix = (0..5)
+            .find_map(|_| {
+                let nonce = &Uuid::new_v4().simple().to_string()[..8];
+                let path = real_root.join(format!("{dir_kind}-{issue_number}-{nonce}"));
+                let branch = format!("{branch_name}-{nonce}");
+                (fs::symlink_metadata(&path).is_err() && (!new_branch || !ref_exists(&branch)))
+                    .then_some((path, branch))
+            })
+            .ok_or("Unable to allocate unique worktree branch/path")?;
+        wt_path = suffix.0;
+        if new_branch {
+            branch_name = suffix.1;
         }
     }
     if wt_path.parent() != Some(real_root.as_path()) {
         return Err("Worktree path escaped worktreeRoot".to_string());
     }
     let wt_str = wt_path.to_string_lossy().into_owned();
-    run_git_env(
-        &real_repo,
-        &["worktree", "add", "-b", &branch_name, &wt_str, &base_sha],
-        env,
-    )?;
+    let args = if new_branch {
+        vec!["worktree", "add", "-b", &branch_name, &wt_str, &base_sha]
+    } else {
+        vec!["worktree", "add", &wt_str, &branch_name]
+    };
+    run_git_env(&real_repo, &args, env)?;
     let final_wt = fs::canonicalize(&wt_path).unwrap_or(wt_path);
 
     let mut hook_result = None;
@@ -424,7 +457,9 @@ fn create_worktree(
                 env,
             );
             let _ = run_git_env(&real_repo, &["worktree", "prune"], env);
-            let _ = run_git_env(&real_repo, &["branch", "-D", &branch_name], env);
+            if new_branch {
+                let _ = run_git_env(&real_repo, &["branch", "-D", &branch_name], env);
+            }
             return Err(redact_outbound(
                 &format!(
                     "hooks.after_create failed: {}",

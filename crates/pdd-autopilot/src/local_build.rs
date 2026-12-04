@@ -1,13 +1,14 @@
 // Prompt: prompts/autopilot/rust-local-build.prompt.md
 
 use crate::claims::is_trusted_collaborator;
+use crate::cli_helpers::{make_reply, AutopilotCommandReply};
 use crate::ledger::WORKPAD_HEADER;
 use crate::run_bundle::RunBundle;
 use crate::runner::{
     build_child_env, create_code_worktree, create_issue_worktree, remove_issue_worktree,
-    restrict_git_transport, run_git_env, CreatedWorktree,
+    reopen_issue_worktree, restrict_git_transport, run_git_env, CreatedWorktree,
 };
-use crate::triage::{list_pages_until, open_issues, Preview, NOTICE_MARKER};
+use crate::triage::{list_pages, list_pages_until, open_issues, Preview, NOTICE_MARKER};
 use crate::verify_gate::run_step;
 use chrono::{DateTime, Duration, Utc};
 use pdd_infra::fs_safe::{
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub(crate) fn run(
     preview: &Preview<'_>,
@@ -38,20 +40,12 @@ pub(crate) fn run(
             let safe = quarantined.iter().find(|row| row["number"] == number)?;
             Some((number, row, issue, safe))
         })
-        .take(capacity.min(preview.cfg.max_triage_per_tick as usize))
+        .take(capacity)
         .collect();
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let dir = assert_safe_private_dir(
-        &preview
-            .state
-            .join("local-build")
-            .join(short_hash(&preview.repo.full_name.to_ascii_lowercase())),
-        true,
-        None,
-        "Autopilot investigation state",
-    )?;
+    let dir = assert_safe_private_dir(&state_dir(preview), true, None, "Autopilot build state")?;
     let is_public = preview
         .gh
         .rest("GET", &format!("repos/{}", preview.repo.full_name), None)
@@ -95,6 +89,262 @@ pub(crate) fn run(
     Ok(results)
 }
 
+fn state_dir(preview: &Preview<'_>) -> PathBuf {
+    preview
+        .state
+        .join("local-build")
+        .join(short_hash(&preview.repo.full_name.to_ascii_lowercase()))
+}
+
+fn pending_path(dir: &Path, number: u64) -> PathBuf {
+    dir.join(format!("prompt-{number}.json"))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct WaitingPrompt {
+    issue: u64,
+    base_branch: String,
+    prompt_space: Value,
+    single_branch: bool,
+    payload: Value,
+}
+
+impl WaitingPrompt {
+    fn branch(&self) -> &str {
+        self.prompt_space["branch"].as_str().unwrap_or_default()
+    }
+
+    fn head(&self) -> &str {
+        self.prompt_space["head"].as_str().unwrap_or_default()
+    }
+
+    fn record(&self, dir: &Path) -> Result<(), String> {
+        let value = serde_json::to_value(self).map_err(|err| err.to_string())?;
+        let safe = crate::redaction::redact_json_line(&value, &[]);
+        write_atomic_private(
+            &pending_path(dir, self.issue),
+            safe.as_bytes(),
+            0o700,
+            0o600,
+        )
+    }
+
+    fn matches_pull(&self, pull: &Value, repo: &str) -> bool {
+        pull["state"] == "open"
+            && pull
+                .pointer("/head/repo/full_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+            && pull.pointer("/head/ref").and_then(Value::as_str) == Some(self.branch())
+            && pull.pointer("/head/sha").and_then(Value::as_str) == Some(self.head())
+            && pull.pointer("/base/ref").and_then(Value::as_str) == Some(&self.base_branch)
+    }
+
+    fn resume(&self, preview: &Preview<'_>, bundle: &RunBundle) -> Result<Value, String> {
+        let branch_ref = format!("refs/heads/{}^{{commit}}", self.branch());
+        let local_head = run_git_env(
+            preview.input.cwd,
+            &["rev-parse", "--verify", &branch_ref],
+            preview.input.env,
+        )?;
+        if local_head.trim() != self.head() {
+            return Err("Prompt Space branch moved since verification".into());
+        }
+        let wt = Working::new(
+            preview,
+            if self.single_branch {
+                reopen_issue_worktree(
+                    preview.input.cwd,
+                    self.issue,
+                    preview.worktree_root,
+                    &preview.cfg.hooks,
+                    self.branch(),
+                    self.head(),
+                    preview.input.env,
+                )?
+            } else {
+                create_code_worktree(
+                    preview.input.cwd,
+                    self.issue,
+                    &self.base_branch,
+                    preview.worktree_root,
+                    &preview.cfg.hooks,
+                    self.head(),
+                    preview.input.env,
+                )?
+            },
+        );
+        if wt.git(&["rev-parse", "--verify", "HEAD"])?.trim() != self.head() {
+            return Err(
+                "Code Space worktree did not start at the verified Prompt Space commit".into(),
+            );
+        }
+        let mut payload = self.payload.clone();
+        payload["branch"] = json!(wt.created.branch_name);
+        payload["base_sha"] = json!(self.head());
+        let report = json!({"issue":self.issue,"status":"built-local","runDir":bundle.dir(),
+            "promptSpace":self.prompt_space});
+        let pr_base = if self.single_branch {
+            &self.base_branch
+        } else {
+            self.branch()
+        };
+        finish_code(preview, bundle, &wt, &payload, report, pr_base)
+    }
+}
+
+pub(crate) fn waiting_prompts(
+    preview: &Preview<'_>,
+    issue: Option<u64>,
+) -> Result<Vec<WaitingPrompt>, String> {
+    let dir = state_dir(preview);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(|err| err.to_string())?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(number) = name
+            .strip_prefix("prompt-")
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if issue.is_some_and(|issue| issue != number) {
+            continue;
+        }
+        let raw = read_safe_utf8(&dir, name, 8 * 1024 * 1024)
+            .ok_or("Cannot read pending Prompt Space handoff")?;
+        let waiting: WaitingPrompt = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
+        if waiting.issue != number || waiting.branch().is_empty() || waiting.head().is_empty() {
+            return Err("Pending Prompt Space handoff is incomplete".into());
+        }
+        pending.push(waiting);
+    }
+    pending.sort_by_key(|waiting| waiting.issue);
+    Ok(pending)
+}
+
+pub(crate) fn resume_waiting(
+    preview: &Preview<'_>,
+    pending: &[WaitingPrompt],
+    capacity: usize,
+    cli_go: bool,
+) -> Result<Option<AutopilotCommandReply>, String> {
+    let pulls = if cli_go {
+        Vec::new()
+    } else {
+        list_pages(
+            preview.gh,
+            preview.state,
+            preview.repo,
+            "pulls",
+            "state=open&",
+            usize::MAX,
+        )?
+    };
+    let mut results = Vec::new();
+    for waiting in pending {
+        if results.len() >= capacity {
+            break;
+        }
+        if !cli_go && !approved_comment(preview, waiting, &pulls)? {
+            continue;
+        }
+        let bundle = RunBundle::create(preview.input.env, &preview.repo.full_name, true)?;
+        bundle.write_json("issue.json", &waiting.payload["issue"])?;
+        bundle.write_text(
+            "brief.md",
+            waiting.payload["brief_markdown"]
+                .as_str()
+                .unwrap_or_default(),
+        )?;
+        let report = waiting.resume(preview, &bundle).unwrap_or_else(|error| {
+            json!({
+                "issue":waiting.issue,"status":"build-failed","runDir":bundle.dir(),
+                "error":crate::redaction::redact_outbound(&error, &[])
+            })
+        });
+        bundle.write_json("build.json", &report)?;
+        bundle.write_json("summary.json", &report)?;
+        if report["status"] == "built-local" {
+            fs::remove_file(pending_path(&state_dir(preview), waiting.issue))
+                .map_err(|err| err.to_string())?;
+        }
+        results.push(report);
+    }
+    if results.is_empty() && !cli_go {
+        return Ok(None);
+    }
+    let failed = results
+        .iter()
+        .any(|report| report["status"] == "build-failed");
+    let status = if failed {
+        "build-failed"
+    } else if results.is_empty() {
+        "idle"
+    } else {
+        "built-local"
+    };
+    Ok(Some(make_reply(
+        i32::from(failed),
+        &format!("Code Space handoff for {} waiting issue(s).", results.len()),
+        json!({"ok":!failed,"subcommand":if cli_go {"go"} else {"tick"},"status":status,"noPr":true,
+            "runDir":results.first().and_then(|report| report.get("runDir")),"builds":results}),
+        preview.as_json,
+    )))
+}
+
+fn approved_comment(
+    preview: &Preview<'_>,
+    waiting: &WaitingPrompt,
+    pulls: &[Value],
+) -> Result<bool, String> {
+    for pull in pulls
+        .iter()
+        .filter(|pull| waiting.matches_pull(pull, &preview.repo.full_name))
+    {
+        let Some(number) = pull["number"].as_u64() else {
+            continue;
+        };
+        let comments = list_pages(
+            preview.gh,
+            preview.state,
+            preview.repo,
+            &format!("issues/{number}/comments"),
+            "",
+            usize::MAX,
+        )?;
+        if comments
+            .iter()
+            .filter(|comment| comment.pointer("/user/type").and_then(Value::as_str) == Some("User"))
+            .filter(|comment| {
+                comment["body"]
+                    .as_str()
+                    .is_some_and(|body| body.trim() == "/autopilot go")
+            })
+            .filter_map(|comment| comment.pointer("/user/login").and_then(Value::as_str))
+            .any(|login| {
+                is_trusted_collaborator(
+                    &preview.repo.owner,
+                    &preview.repo.repo,
+                    login,
+                    &preview.cfg.trusted_users,
+                    preview.gh,
+                )
+                .trusted
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Checkpoint {
     notified: bool,
@@ -119,6 +369,11 @@ impl Investigation<'_, '_> {
     fn run(&self, state: &Path, history: &mut Option<Value>) -> Result<Value, String> {
         let preview = self.preview;
         let cfg = &preview.cfg.local_build;
+        if let Some(pending) = waiting_prompts(preview, Some(self.number))?.pop() {
+            let mut status = self.status("awaiting-prompt-approval");
+            status["promptSpace"] = pending.prompt_space;
+            return Ok(status);
+        }
         let key = format!("{}.json", self.number);
         let mut checkpoint: Checkpoint = read_safe_utf8(state, &key, 1024 * 1024)
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -188,11 +443,11 @@ impl Investigation<'_, '_> {
         payload["trusted_reply"] =
             json!(checkpoint.waiting.as_ref().and(reply).map(|(_, body)| body));
         payload["redesign_choice"] = json!(checkpoint.redesign);
-        payload["deeper_context"] = if self.is_public && !author_trusted {
-            Value::Null
+        payload["investigation_access"] = json!(if self.is_public && !author_trusted {
+            "repo-only"
         } else {
-            json!(cfg.deeper_context)
-        };
+            "full"
+        });
         let investigation = preview.stage(
             self.bundle,
             &workspace.path,
@@ -342,7 +597,7 @@ impl Investigation<'_, '_> {
         let mut report = self.status("built-local");
         let mut payload = json!({"repo":preview.repo.full_name,"base_branch":preview.cfg.base,
             "issue":self.safe,"issues":batch,"brief_markdown":brief,"pdd_repo":is_pdd,
-            "redesign_mode":redesign,"max_batch_size":cfg.max_batch_size,
+            "redesign_mode":redesign,
             "branch":original.created.branch_name,"base_sha":original.created.base_sha});
         let mut prompt_head = None;
         if prompt_space {
@@ -356,7 +611,6 @@ impl Investigation<'_, '_> {
             if output["outcome"] != "ready" {
                 return Err("Prompt Space did not produce a ready handoff".into());
             }
-            batch = select_batch(&batch, &output["batched_issues"], cfg.max_batch_size);
             let head = original.committed_head(&original.created.base_sha)?;
             verify_prompts(preview, self.bundle, original.path())?;
             if original.committed_head(&original.created.base_sha)? != head {
@@ -365,15 +619,22 @@ impl Investigation<'_, '_> {
             report["promptSpace"] = original.branch_info(&original.created.base_sha, &head);
             original.write_diff(self.bundle, "prompt-space.diff", &original.created.base_sha)?;
             if cfg.stop_after_prompts || !cfg.single_branch {
-                self.log_branch(&original, &preview.cfg.base, "prompt-space")?;
+                log_branch(self.bundle, &original, &preview.cfg.base, "prompt-space")?;
             }
             if cfg.stop_after_prompts {
+                payload["issues"] = json!(batch);
+                WaitingPrompt {
+                    issue: self.number,
+                    base_branch: preview.cfg.base.clone(),
+                    prompt_space: report["promptSpace"].clone(),
+                    single_branch: cfg.single_branch,
+                    payload,
+                }
+                .record(&state_dir(preview))?;
                 report["status"] = json!("awaiting-prompt-approval");
                 return Ok(report);
             }
             prompt_head = Some(head);
-        } else {
-            batch.truncate(cfg.max_batch_size.unwrap_or(batch.len()));
         }
         let stacked = match &prompt_head {
             Some(head) if !cfg.single_branch => Some(Working::new(
@@ -402,43 +663,54 @@ impl Investigation<'_, '_> {
         } else {
             json!("non-pdd")
         };
-        let output = preview.stage(
-            self.bundle,
-            worktree.path(),
-            "solve",
-            "CODE-SPACE.md",
-            &payload,
-        )?;
-        if output["outcome"] != "ready-for-verify" {
-            return Err("Code Space did not produce a ready handoff".into());
-        }
-        let head = worktree.committed_head(base)?;
-        worktree.write_diff(self.bundle, "code-space.diff", base)?;
-        report["codeSpace"] = worktree.branch_info(base, &head);
-        report["issues"] = json!(batch);
-        report["fastPath"] = payload["fast_path"].clone();
-        report["redesign"] = json!(redesign);
         let pr_base = if stacked.is_some() {
             &original.created.branch_name
         } else {
             &preview.cfg.base
         };
-        self.log_branch(worktree, pr_base, "code-space")?;
-        write_verify_handoff(self.bundle, &report)?;
-        Ok(report)
+        finish_code(preview, self.bundle, worktree, &payload, report, pr_base)
     }
+}
 
-    fn log_branch(
-        &self,
-        worktree: &Working<'_, '_>,
-        base: &str,
-        phase: &str,
-    ) -> Result<(), String> {
-        self.would_write(json!({"type":"git-push","branch":worktree.created.branch_name,"base":base,"phase":phase}))?;
-        self.would_write(
-            json!({"type":"open-pr","head":worktree.created.branch_name,"base":base,"phase":phase}),
-        )
+fn finish_code(
+    preview: &Preview<'_>,
+    bundle: &RunBundle,
+    worktree: &Working<'_, '_>,
+    payload: &Value,
+    mut report: Value,
+    pr_base: &str,
+) -> Result<Value, String> {
+    let output = preview.stage(bundle, worktree.path(), "solve", "CODE-SPACE.md", payload)?;
+    if output["outcome"] != "ready-for-verify" {
+        return Err("Code Space did not produce a ready handoff".into());
     }
+    let base = payload["base_sha"]
+        .as_str()
+        .ok_or("Code Space handoff is missing its base")?;
+    let head = worktree.committed_head(base)?;
+    worktree.write_diff(bundle, "code-space.diff", base)?;
+    report["codeSpace"] = worktree.branch_info(base, &head);
+    report["issues"] = payload["issues"].clone();
+    report["fastPath"] = payload["fast_path"].clone();
+    report["redesign"] = payload["redesign_mode"].clone();
+    log_branch(bundle, worktree, pr_base, "code-space")?;
+    write_verify_handoff(bundle, &report)?;
+    Ok(report)
+}
+
+fn log_branch(
+    bundle: &RunBundle,
+    worktree: &Working<'_, '_>,
+    base: &str,
+    phase: &str,
+) -> Result<(), String> {
+    for action in [
+        json!({"type":"git-push","branch":worktree.created.branch_name,"base":base,"phase":phase}),
+        json!({"type":"open-pr","head":worktree.created.branch_name,"base":base,"phase":phase}),
+    ] {
+        bundle.record_would_be_write(action.as_object().cloned().unwrap())?;
+    }
+    Ok(())
 }
 
 fn save_checkpoint(dir: &Path, key: &str, checkpoint: &Checkpoint) -> Result<(), String> {
@@ -467,23 +739,6 @@ fn redesign_choice(body: &str) -> Option<bool> {
         "B" | "b" => Some(false),
         _ => None,
     }
-}
-
-fn select_batch(candidates: &[u64], selected: &Value, cap: Option<usize>) -> Vec<u64> {
-    let selected: BTreeSet<_> = selected
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_u64)
-        .collect();
-    candidates
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(index, number)| *index == 0 || selected.contains(number))
-        .take(cap.unwrap_or(candidates.len()))
-        .map(|(_, number)| number)
-        .collect()
 }
 
 fn read_history(preview: &Preview<'_>) -> Result<Value, String> {
