@@ -77,12 +77,16 @@ pub(crate) fn cmd_tick(
     };
     let settings = crate::machine_config::machine_settings(input)
         .map_err(|e| (2, e, "invalid_machine_config".into()))?;
+    let repo =
+        resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
+    if input.gh.is_none() && input.stage_runner.is_none() {
+        crate::triage::refresh_origin_base(input)
+            .map_err(|message| (1, message, "base_fetch_failed".into()))?;
+    }
     let mut wf = load_workflow(input.cwd, input.base_ref).map_err(|e| (2, e.message, e.code))?;
     crate::machine_config::configure_workflow(&mut wf, settings.as_ref());
     crate::machine_config::ensure_bundled_provider(input, &wf, settings.as_ref())
         .map_err(|message| (2, message, "invalid_provider".into()))?;
-    let repo =
-        resolve_pinned_repo(input.cwd).map_err(|e| (1, e, "invalid_pinned_repo".to_string()))?;
     let builder_name = validate_provider(&wf.config, flag_str(input.flags, &["provider", "agent"]))
         .map_err(|(c, m)| (c, m, "invalid_provider".to_string()))?;
     let (breaker, effective_mode) = resolve_mode_and_breaker(
@@ -1874,8 +1878,17 @@ fn cmd_tick_locked(
             worktree_root: &ctx.wt_root,
             limits: &ctx.limits,
         };
+        let limit = if dry_run {
+            candidates.len()
+        } else {
+            cfg.max_triage_per_tick as usize
+        };
         return preview
-            .run(&candidates, req_issue.is_some(), &queue)
+            .run(
+                &candidates[..candidates.len().min(limit)],
+                req_issue.is_some(),
+                &queue,
+            )
             .map_err(|err| (1, err, "triage_failed".into()));
     }
 

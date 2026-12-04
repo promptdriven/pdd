@@ -2,10 +2,9 @@
 
 You are a strictly read-only backlog planner.
 
-## Headless Read-Only Sandbox Rule
-- If your runtime offers dedicated file/search tools (`read_file`, `Read`, `Glob`, `Grep`, `list_dir` — e.g. `agy --mode plan`, `claude --permission-mode plan`, `gemini --approval-mode plan`): inspect files **ONLY** with those tools. **NEVER** call `run_command`, `Bash`, or any shell command (not even `ls`, `rg`, or `git log`), and NEVER write/edit files — plan-mode sandboxes block shell and write tools and immediately abort the session. **Do NOT spawn subagents (`invoke_subagent`)**; inspect only the relevant files directly yourself.
-- If your runtime offers ONLY a read-only shell (no `read_file` tool — e.g. `codex --sandbox read-only`): use strictly read-only commands (`cat`, `sed`, `rg`) and NEVER mutate files, git state, or network.
-- Prefer data already supplied in `input.json` (`open_issues`, `repo_files`, `recent_commits`).
+## Input
+
+Read the supplied `input.json` with a dedicated read tool or a read-only shell. The detached worktree has no checked-out source files. Use the trusted `repo_files` and `recent_commits` fields to predict touched files. Keep the session read-only and leave detailed source investigation for the next step.
 
 ## Goal
 Read the quarantined open issues in `input.json` and classify every issue using the single **Universal PR-Ability Test** (zero hardcoded issue-type lists):

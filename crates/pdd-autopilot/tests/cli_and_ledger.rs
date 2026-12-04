@@ -180,6 +180,8 @@ struct E2eGh {
     mutations: Mutex<Vec<(String, String)>>,
     review_threads: Mutex<Value>,
     last_head_sha: Mutex<String>,
+    notice_author: Value,
+    permissions: Mutex<Vec<String>>,
 }
 
 impl E2eGh {
@@ -193,6 +195,8 @@ impl E2eGh {
             graphql_calls: Mutex::new(Vec::new()),
             mutations: Mutex::new(Vec::new()),
             last_head_sha: Mutex::new(String::new()),
+            notice_author: json!({"login":"alice"}),
+            permissions: Mutex::new(Vec::new()),
             review_threads: Mutex::new(json!({
                 "data": { "repository": { "pullRequest": { "reviewThreads": {
                     "pageInfo": { "hasNextPage": false },
@@ -263,7 +267,17 @@ impl GhClient for E2eGh {
             }));
         }
         if method == "GET" && path.contains("/collaborators/") {
-            return Ok(json!({ "permission": "admin", "user": { "login": "alice" } }));
+            let login = path.rsplit('/').nth(1).unwrap();
+            self.permissions.lock().unwrap().push(login.into());
+            if login == "limited" {
+                return Err(GhApiError::new("rate limit", Some(429), "rate_limit"));
+            }
+            let permission = match login {
+                "alice" => "admin",
+                "triage-user" => "triage",
+                _ => "none",
+            };
+            return Ok(json!({"permission":permission,"user":{"login":login}}));
         }
         if method == "GET" && path.contains("/issues/") && path.contains("/timeline") {
             let num: u64 = path
@@ -334,7 +348,7 @@ impl GhClient for E2eGh {
                 .and_then(|b| b.get("body"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let c = json!({ "id": cid, "body": text, "user": { "login": "alice" }, "created_at": "2026-01-01T00:00:01Z" });
+            let c = json!({ "id": cid, "body": text, "user": self.notice_author, "created_at": "2026-01-01T00:00:01Z" });
             self.comments
                 .lock()
                 .unwrap()
@@ -477,6 +491,10 @@ fn cli_subcommands_eject_start_status_stop_cluster_tick_investigate() {
         skip_live_health: true,
     });
     assert_eq!(r_start.exit_code, 0);
+    let configured_interval = &r_start.json.as_ref().unwrap()["checkIntervalMinutes"];
+    assert!(configured_interval
+        .as_u64()
+        .is_some_and(|minutes| minutes > 0));
 
     let r_status = run_autopilot_command(&AutopilotCommandInput {
         subcommand: "status",
@@ -497,6 +515,10 @@ fn cli_subcommands_eject_start_status_stop_cluster_tick_investigate() {
     assert_eq!(
         r_status.json.as_ref().unwrap()["runner"]["running"],
         json!(true)
+    );
+    assert_eq!(
+        &r_status.json.as_ref().unwrap()["runner"]["checkIntervalMinutes"],
+        configured_interval
     );
 
     let r_stop = run_autopilot_command(&AutopilotCommandInput {
@@ -1057,7 +1079,7 @@ fn triage_tick_locks_the_repo_and_quarantines_untrusted_comments() {
         })
     };
     std::thread::scope(|scope| {
-        let worker = scope.spawn(&tick);
+        let worker = scope.spawn(tick);
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
@@ -1601,6 +1623,98 @@ impl LocalFixture {
         assert_eq!(
             fs::read_to_string(self.repo.join("app.txt")).unwrap(),
             "dirty user checkout\n"
+        );
+    }
+}
+
+#[test]
+fn bundled_tick_posts_one_notice_per_issue_even_if_the_posting_account_is_untrusted() {
+    let (tmp, repo) = init_test_repo("observe");
+    run_git(&repo, &["rm", "WORKFLOW.md"]);
+    run_git(&repo, &["commit", "-m", "Use the bundled workflow"]);
+    run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let env = BTreeMap::from([(
+        "PDD_AUTOPILOT_RUNS_DIR".into(),
+        tmp.path().join("runs").to_string_lossy().into_owned(),
+    )]);
+    let flags = BTreeMap::from([("provider".into(), AutopilotFlag::Text("codex".into()))]);
+    for actor in ["triage-user", "github-actions[bot]", "limited"] {
+        let state = tmp.path().join(actor);
+        let mut gh = E2eGh::new(
+            (1..=12)
+                .map(|n| json!({"number":n,"comments":if n == 1 {0} else {1}}))
+                .collect(),
+            vec![],
+        );
+        gh.notice_author = json!({"login":actor});
+        for n in 1..=12 {
+            gh.comments.lock().unwrap().insert(
+                n,
+                vec![json!({
+                    "user":{"login":"alice"},"body":"Steps to reproduce"
+                })],
+            );
+        }
+        let runner =
+            |stage: &str, _: &str, _: &Path, provider: &str, read_only: bool, payload: &Value| {
+                let planned = payload["open_issues"].as_array().unwrap();
+                assert_eq!(planned.len(), 10);
+                for issue in planned {
+                    assert_eq!(issue["comments"].as_array().unwrap().len(), 1);
+                }
+                Ok(ok_stage(
+                    stage,
+                    provider,
+                    read_only,
+                    json!({
+                        "ready":[{"issue":3}],
+                        "duplicate":[{"issue":2,"duplicate_of":3}],
+                        "needs_beef":[{"issue":1}],
+                    }),
+                ))
+            };
+        for _ in 0..2 {
+            let result = run_autopilot_command(&AutopilotCommandInput {
+                subcommand: "tick",
+                args: &[],
+                flags: &flags,
+                cwd: &repo,
+                env: &env,
+                state_root: Some(&state),
+                base_ref: Some("main"),
+                now_override_ms: None,
+                gh: Some(&gh),
+                stage_runner: Some(&runner),
+                pdd_bin: None,
+                available_providers: None,
+                skip_live_health: true,
+            });
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        }
+        let mutations = gh.mutations.lock().unwrap();
+        assert_eq!(
+            mutations.len(),
+            2,
+            "tick posted repeated notices for {actor}"
+        );
+        for issue in [1, 2] {
+            assert_eq!(
+                mutations
+                    .iter()
+                    .filter(|(method, path)| method == "POST"
+                        && path.ends_with(&format!("/issues/{issue}/comments")))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            gh.permissions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|login| *login == "alice")
+                .count(),
+            2
         );
     }
 }
