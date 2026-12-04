@@ -80,12 +80,13 @@ pub(super) fn edit_machine(
             config["roles"][role]["model"] != "" || config["roles"][role]["effort"] != ""
         });
         println!(
-            "Advanced settings (this computer)\n  1) AI for each job                 {}\n  2) Model and effort for each job   {}\n  3) Issues at once                  {}\n  4) Check GitHub every              {} min\n  5) Keep free (RAM / disk / CPU)    {} GB / {} GB / {}%\n  6) Tests before a PR               {test}\n  7) Daily limit                     {}\n  8) Settings for this repo...\n  0) Done",
+            "Advanced settings (this computer)\n  1) AI for each job                 {}\n  2) Model and effort for each job   {}\n  3) Issues at once                  {}\n  4) Check GitHub every              {} min\n  5) Keep free (RAM / disk / CPU)    {} GB / {} GB / {}%\n  6) Tests before a PR               {test}\n  7) Daily limit                     {}\n  8) Settings for this repo...\n  9) Stop a frozen job after N hours {}\n  0) Done",
             redact_outbound(&ai_summary(config, " for all"), &[]),
             if customized { "customized" } else { "AI default" },
             config["max_parallel_workers"], config["check_interval_minutes"],
             config["min_free_ram_gb"], config["min_free_disk_gb"], config["max_cpu_pct"],
             limit_summary(config),
+            if config["stop_frozen_after_hours"].as_f64() == Some(0.0) { "off".into() } else { config["stop_frozen_after_hours"].to_string() },
         );
         let Some(choice) = read_answer("  Choice [0]:")? else {
             return Ok(());
@@ -119,6 +120,12 @@ pub(super) fn edit_machine(
                 Ok(()) => continue,
                 Err(err) => Err(err),
             },
+            "9" => edit_number(
+                &mut edited,
+                "stop_frozen_after_hours",
+                "Idle hours before stopping (0 to disable)",
+                false,
+            ),
             _ => Err("Choose a listed menu number.".into()),
         };
         result?;

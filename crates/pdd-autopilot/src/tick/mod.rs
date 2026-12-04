@@ -171,6 +171,36 @@ struct CandidateEntry {
     touched_files: Vec<String>,
 }
 
+fn with_reviewer_selection(
+    mut reply: AutopilotCommandReply,
+    selection: Option<&str>,
+    as_json: bool,
+) -> AutopilotCommandReply {
+    if let Some(selection) = selection {
+        if let Some(Value::Object(payload)) = reply.json.as_mut() {
+            payload.insert("reviewerSelection".into(), json!(selection));
+            if as_json {
+                let body = serde_json::to_string_pretty(payload).unwrap_or_default();
+                if reply.exit_code == 0 {
+                    reply.stdout = body;
+                } else {
+                    reply.stderr = body;
+                }
+            }
+        }
+        if !as_json {
+            let stream = if reply.exit_code == 0 {
+                &mut reply.stdout
+            } else {
+                &mut reply.stderr
+            };
+            stream.push('\n');
+            stream.push_str(selection);
+        }
+    }
+    reply
+}
+
 struct CandidateOutcome {
     reply: AutopilotCommandReply,
     is_triage_item: bool,
@@ -444,6 +474,7 @@ fn classify_candidate(
         true,
         &triage_payload,
         ctx.state_root,
+        None,
     )
     .map_err(|e| (1, e, "classify_failed".to_string()))?;
     entry.touched_files = extract_touched_files(cls_res.json.as_ref(), None);
@@ -502,6 +533,7 @@ fn process_candidate(
             true,
             &triage_payload,
             state_root,
+            None,
         )
         .map_err(|e| (1, e, "classify_failed".to_string()))?,
     };
@@ -555,6 +587,7 @@ fn process_candidate(
             true,
             &Value::Object(bp),
             state_root,
+            None,
         )
         .map_err(|e| (1, e, "beef_failed".to_string()))?;
         let beef_outage = !b_res.ok && b_res.failure.as_ref().is_some_and(|f| f.bucket == "outage");
@@ -853,6 +886,13 @@ fn process_candidate(
         });
     }
 
+    let job = match crate::job_control::JobControl::start(state_root) {
+        Ok(job) => job,
+        Err(error) => {
+            finish_claim();
+            return Err((1, error, "job_state_error".into()));
+        }
+    };
     let started_at = format!("{}", current_epoch_ms(input.now_override_ms));
     let predicted_wt = ctx.wt_root.join(format!("issue-{issue_num}"));
     register_active_worker(
@@ -861,6 +901,7 @@ fn process_candidate(
         ActiveWorkerRecord {
             issue: issue_num,
             pid: std::process::id(),
+            job_id: Some(job.id().to_string()),
             worktree_path: predicted_wt.to_string_lossy().into_owned(),
             started_at: started_at.clone(),
             touched_files: touched_files.clone(),
@@ -900,6 +941,7 @@ fn process_candidate(
         ActiveWorkerRecord {
             issue: issue_num,
             pid: std::process::id(),
+            job_id: Some(job.id().to_string()),
             worktree_path: wt.worktree_path.to_string_lossy().into_owned(),
             started_at,
             touched_files,
@@ -912,10 +954,12 @@ fn process_candidate(
     let mut final_head: Option<String> = None;
     let mut final_changed: Vec<String> = Vec::new();
     let mut final_receipts: Option<GateReceipts> = None;
+    let mut reviewer_selection = None;
+    let mut job_frozen = false;
     let mut solve_summary = String::new();
     let mut early_reply: Option<AutopilotCommandReply> = None;
 
-    while round <= cfg.max_repair_rounds {
+    while round <= cfg.max_repair_rounds && !job.stopped() {
         if let (Some(cid), Some(rec)) = (
             claim.as_ref().and_then(|claim| claim.comment_id.as_deref()),
             claim_record.as_ref(),
@@ -964,6 +1008,7 @@ fn process_candidate(
             false,
             &solve_payload,
             state_root,
+            Some(&job),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -972,6 +1017,10 @@ fn process_candidate(
                 continue;
             }
         };
+        if job.stopped() || s_res.stalled {
+            job_frozen = s_res.stalled;
+            break;
+        }
         if !s_res.ok && s_res.failure.as_ref().is_some_and(|f| f.bucket == "outage") {
             let r = s_res
                 .failure
@@ -1084,12 +1133,17 @@ fn process_candidate(
             false,
             &json!({ "repo": repo.full_name, "issue": issue_ctx, "head_sha": head_sha, "changed_files": changed, "verify_receipt": verify }),
             state_root,
+            Some(&job),
         );
         let Ok(brk) = brk_res else {
             prior_findings = json!({ "stage": "break-it", "error": "break_it_failed" });
             round += 1;
             continue;
         };
+        if job.stopped() || brk.stalled {
+            job_frozen = brk.stalled;
+            break;
+        }
         if !brk.ok
             || brk
                 .json
@@ -1106,8 +1160,8 @@ fn process_candidate(
         let avail_ref = match input.available_providers {
             Some(a) => Some(a),
             None if input.stage_runner.is_none() => {
-                probed = probe_available_providers(cfg, input.env);
-                (!probed.is_empty()).then_some(probed.as_slice())
+                probed = probe_available_providers(cfg, "reviewer", input.env);
+                Some(probed.as_slice())
             }
             None => None,
         };
@@ -1131,6 +1185,7 @@ fn process_candidate(
                 return Err((1, e.message, e.code));
             }
         };
+        reviewer_selection = Some(rev_sel.description());
         let rev_res = run_stage(
             input,
             "review",
@@ -1141,12 +1196,17 @@ fn process_candidate(
             true,
             &json!({ "repo": repo.full_name, "issue": issue_ctx, "head_sha": head_sha, "changed_files": changed, "verify_receipt": verify, "break_it_receipt": brk.json }),
             state_root,
+            Some(&job),
         );
         let Ok(rev) = rev_res else {
             prior_findings = json!({ "stage": "review", "error": "review_failed" });
             round += 1;
             continue;
         };
+        if job.stopped() || rev.stalled {
+            job_frozen = rev.stalled;
+            break;
+        }
         let must_fix = rev
             .json
             .as_ref()
@@ -1195,7 +1255,20 @@ fn process_candidate(
         break;
     }
 
-    let reply = if let Some(early) = early_reply {
+    let reply = if job.stopped() || job_frozen {
+        let status = if job_frozen { "frozen" } else { "stopped" };
+        let message = if job_frozen {
+            format!("Autopilot job for issue #{issue_num} reached its configured idle limit.")
+        } else {
+            format!("Stopped Autopilot job for issue #{issue_num}.")
+        };
+        Ok(make_reply(
+            0,
+            &message,
+            json!({"ok": true, "subcommand":"tick", "issue":issue_num, "status":status}),
+            as_json,
+        ))
+    } else if let Some(early) = early_reply {
         Ok(early)
     } else if let (Some(head_sha), Some(receipts)) = (final_head, final_receipts) {
         if ctx.no_pr {
@@ -1206,10 +1279,14 @@ fn process_candidate(
             }
             drop(worker_guard);
             return Ok(CandidateOutcome {
-                reply: make_reply(
-                    0,
-                    &format!("Local verification completed for #{issue_num}."),
-                    json!({"ok": true, "status": "verified-local", "issue": issue_num, "headSha": head_sha}),
+                reply: with_reviewer_selection(
+                    make_reply(
+                        0,
+                        &format!("Local verification completed for #{issue_num}."),
+                        json!({"ok": true, "status": "verified-local", "issue": issue_num, "headSha": head_sha}),
+                        as_json,
+                    ),
+                    reviewer_selection.as_deref(),
                     as_json,
                 ),
                 is_triage_item: false,
@@ -1316,6 +1393,7 @@ fn process_candidate(
     drop(worker_guard);
     finish_claim();
     reply.map(|rep| {
+        let rep = with_reviewer_selection(rep, reviewer_selection.as_deref(), as_json);
         let outage = rep
             .json
             .as_ref()
@@ -1621,14 +1699,22 @@ fn execute_parallel_tick(
     m.insert("prunedWorktrees".to_string(), json!(all_pruned));
     log_tick_entry(ctx, m);
 
+    let mut summary = format!(
+        "Parallel tick complete: {} completed, {} deferred, {} throttled.",
+        outcomes.len(),
+        deferred.len(),
+        throttled.len()
+    );
+    if !ctx.as_json {
+        for outcome in &outcomes {
+            if let Some(selection) = outcome["reviewerSelection"].as_str() {
+                summary.push_str(&format!("\nIssue #{}: {selection}", outcome["issue"]));
+            }
+        }
+    }
     Ok(ParallelTickResult::Reply(make_reply(
         if all_failed { 1 } else { 0 },
-        &format!(
-            "Parallel tick complete: {} completed, {} deferred, {} throttled.",
-            outcomes.len(),
-            deferred.len(),
-            throttled.len()
-        ),
+        &summary,
         json!({
             "ok": !all_failed,
             "subcommand": "tick",

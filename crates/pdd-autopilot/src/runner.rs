@@ -5,20 +5,21 @@ use crate::account_pool::{
     acquire_provider_account, release_provider_account, AcquireProviderAccountOptions,
 };
 use crate::providers::{
-    build_provider_invocation, parse_provider_output, run_bounded_subprocess,
-    BuildInvocationOptions, ParsedProviderOutput,
+    build_stage_invocation, is_shipped_wrapper, parse_provider_output, run_bounded_subprocess,
+    run_process, BuildInvocationOptions, ParsedProviderOutput, ProcessLimits,
 };
 use crate::redaction::{
     autopilot_state_root, redact_json_line, redact_outbound, register_env_secrets,
 };
+use crate::run_bundle::{parse_output_object, RunBundle, MAX_OUTPUT_BYTES};
 use crate::workflow::{
     is_valid_branch_ref, unwrap_env_argv, ProviderConfig, WorkflowConfig, WorkflowHooks,
 };
-use pdd_infra::fs_safe::set_unix_mode;
 use pdd_infra::fs_safe::short_hash;
+use pdd_infra::fs_safe::{read_safe_utf8, set_unix_mode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,7 @@ const PROVIDER_SCOPED_ALL: &[&str] = &[
 ];
 
 const OUTAGE_ERR_CODES: &[&str] = &[
+    "provider_spawn_failed",
     "ECONNREFUSED",
     "ECONNRESET",
     "ETIMEDOUT",
@@ -180,7 +182,7 @@ pub(crate) fn restrict_git_transport(env: &mut BTreeMap<String, String>, allow_f
     );
 }
 
-fn run_git_env(
+pub(crate) fn run_git_env(
     repo_root: &Path,
     args: &[&str],
     env: &BTreeMap<String, String>,
@@ -348,11 +350,8 @@ pub fn create_issue_worktree(
             &child_env,
             "",
             60_000,
-            Some(60_000),
             500,
             2 * 1024 * 1024,
-            None,
-            None,
         );
         let failed = hr.exit_code != Some(0)
             || hr.exit_signal.is_some()
@@ -468,11 +467,8 @@ pub fn remove_issue_worktree(
             &child_env,
             "",
             30_000,
-            Some(30_000),
             500,
             2 * 1024 * 1024,
-            None,
-            None,
         );
         hook_result = Some(HookOutcome {
             exit_code: hr.exit_code,
@@ -676,10 +672,22 @@ pub struct RunStageOptions<'a> {
     pub state_root: Option<&'a Path>,
     pub env: &'a BTreeMap<String, String>,
     pub model_override: Option<&'a str>,
+    pub command_override: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub accept_file_handoff: bool,
+    pub bundle: Option<&'a RunBundle>,
     pub log_file_path: Option<&'a str>,
     pub timeout_ms_override: Option<u64>,
-    pub stall_timeout_ms_override: Option<u64>,
+    pub job: Option<&'a crate::job_control::JobControl>,
     pub now_override_ms: Option<i64>,
+}
+
+fn remove_stage_handoff(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not clear stage handoff: {error}")),
+    }
 }
 
 pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResult, String> {
@@ -697,21 +705,35 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .map(Path::to_path_buf)
         .unwrap_or_else(|| autopilot_state_root(opts.env));
 
-    let max_turns = opts.config.max_turns.clamp(1, 1000);
-    let timeout_ms = opts
-        .timeout_ms_override
-        .unwrap_or_else(|| (opts.config.timeout_minutes.clamp(1, 240) as u64) * 60_000)
-        .clamp(10, 240 * 60_000);
-    let stall_timeout_ms = opts
-        .stall_timeout_ms_override
-        .unwrap_or_else(|| timeout_ms.min(10 * 60_000))
-        .clamp(10, timeout_ms);
+    let timeout_ms = opts.timeout_ms_override;
+    let frozen_ms = (opts.config.stop_frozen_after_hours > 0.0)
+        .then(|| (opts.config.stop_frozen_after_hours * 3_600_000.0).ceil() as u64);
     let max_cost_usd = opts.config.max_cost_usd.clamp(0.0001, 500.0);
 
+    let mut provider_env = opts.env.clone();
+    provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
+    let argv = if opts.read_only {
+        &opts.provider_config.read_only_cmd
+    } else {
+        &opts.provider_config.cmd
+    };
+    let manages_login = opts
+        .command_override
+        .is_some_and(|cmd| cmd != opts.provider_name)
+        || unwrap_env_argv(argv, None).is_ok_and(|command| is_shipped_wrapper(&command.exe));
+    let without_pool;
+    let provider_config = if manages_login && !opts.provider_config.account_pool.is_empty() {
+        let mut config = opts.provider_config.clone();
+        config.account_pool.clear();
+        without_pool = config;
+        &without_pool
+    } else {
+        opts.provider_config
+    };
     let mut account = acquire_provider_account(&AcquireProviderAccountOptions {
-        provider_config: opts.provider_config,
+        provider_config,
         cwd: opts.worktree_path,
-        env: opts.env,
+        env: &provider_env,
         state_root: Some(&state_root),
         pool_path: None,
         holder_id: "autopilot",
@@ -773,8 +795,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
     } else {
         opts.provider_name
     };
-    let mut provider_env = opts.env.clone();
-    provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
     if let Some(account_env) = &account.env {
         provider_env.extend(account_env.clone());
     }
@@ -783,61 +803,146 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         provider_env.remove("PDD_CODEX_GATEWAY_GRANT");
     }
     let mut child_env = build_child_env(opts.env, Some(&provider_env), Some(env_scope));
+    register_env_secrets(&child_env, &[]);
     restrict_git_transport(&mut child_env, false);
     let extra_args = account.extra_args.clone();
-    let inv = match build_provider_invocation(&BuildInvocationOptions {
-        provider_name: opts.provider_name,
-        provider_config: opts.provider_config,
-        read_only: opts.read_only,
-        prompt: &redact_outbound(opts.prompt, &[]),
-        prompt_file_path: None,
-        temp_dir: None,
-        model_override: opts.model_override,
-        log_file_path: opts.log_file_path,
-        extra_args: &extra_args,
-    }) {
-        Ok(i) => i,
-        Err(e) => {
+    let started = std::time::Instant::now();
+    let prompt = redact_outbound(opts.prompt, &[]);
+    let execute = |effort, remaining| {
+        if opts
+            .job
+            .is_some_and(crate::job_control::JobControl::stopped)
+        {
+            return Err("Job was stopped by the operator".into());
+        }
+        let mut attempt_env = child_env.clone();
+        let handoff = opts
+            .accept_file_handoff
+            .then(|| format!(".pdd-stage-{}.json", Uuid::new_v4().simple()));
+        if let Some(relative) = &handoff {
+            remove_stage_handoff(&opts.worktree_path.join(relative))?;
+            attempt_env.insert("PDD_STAGE_OUT".into(), relative.clone());
+        }
+        let (inv, injected) = build_stage_invocation(
+            &BuildInvocationOptions {
+                provider_name: opts.provider_name,
+                provider_config: opts.provider_config,
+                read_only: opts.read_only,
+                prompt: &prompt,
+                prompt_file_path: None,
+                temp_dir: None,
+                model_override: opts.model_override,
+                command_override: opts.command_override,
+                log_file_path: opts.log_file_path,
+                extra_args: &extra_args,
+            },
+            effort,
+        )
+        .map_err(|e| e.message)?;
+        let mut full_argv = vec![inv.bin.clone()];
+        full_argv.extend_from_slice(&inv.args);
+        let proc = (|| {
+            if let Some(bundle) = opts.bundle {
+                bundle.append_event(
+                    json!({"event":"provider-command", "stage":opts.stage, "argv":full_argv})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )?;
+            }
+            Ok::<_, String>(run_process(
+                &inv.bin,
+                &inv.args,
+                opts.worktree_path,
+                &attempt_env,
+                &inv.stdin_text,
+                ProcessLimits {
+                    timeout_ms: remaining,
+                    idle_ms: frozen_ms,
+                    grace_ms: 500,
+                    max_cost_usd: Some(max_cost_usd),
+                    ..ProcessLimits::default()
+                },
+                opts.job,
+            ))
+        })();
+        if let Some(pf) = inv.prompt_file_to_cleanup {
+            let _ = fs::remove_file(pf);
+        }
+        let proc = proc?;
+        let exe = unwrap_env_argv(&full_argv, None)
+            .map(|u| u.exe)
+            .unwrap_or_default();
+        let mut parsed = parse_provider_output(
+            opts.provider_name,
+            Some(&exe),
+            &proc.stdout,
+            &proc.stderr,
+            proc.exit_code,
+        );
+        if let Some(relative) = handoff {
+            let file_json = (proc.exit_code == Some(0))
+                .then(|| read_safe_utf8(opts.worktree_path, &relative, MAX_OUTPUT_BYTES))
+                .flatten()
+                .and_then(|raw| parse_output_object(&raw));
+            remove_stage_handoff(&opts.worktree_path.join(relative))?;
+            if let Some(value) = file_json {
+                parsed.json = Some(value);
+            }
+        }
+        Ok::<_, String>((proc, parsed, injected))
+    };
+
+    static EFFORT_ERROR: OnceLock<Regex> = OnceLock::new();
+    let result = execute(opts.effort, timeout_ms).and_then(|first| {
+        let (proc, parsed, injected) = &first;
+        let remaining = timeout_ms.map(|limit| limit.saturating_sub(started.elapsed().as_millis() as u64));
+        let unsupported = EFFORT_ERROR.get_or_init(|| {
+            Regex::new(r"(?ix)
+                (?:unknown|unexpected|unrecognized)\s+(?:argument|option|flag)[^\r\n]*--effort
+                | --effort\s+is\s+(?:not\s+supported|not\s+recognized)
+                | invalid\s+model\s+selection[^\r\n]*--effort
+                | (?:model_reasoning_effort|reasoning[.\x20_-]+effort)[^\r\n]*(?:invalid|unsupported|not\s+(?:supported|allowed)|unknown)
+                | (?:invalid|unsupported|unknown|unrecognized|not\s+(?:supported|allowed)|does\s+not\s+support)[^\r\n]*(?:model_reasoning_effort|reasoning[.\x20_-]+effort)
+            ").expect("effort error regex")
+        });
+        if *injected
+            && proc.exit_code.is_some_and(|code| code != 0)
+            && proc.cap_exceeded.is_none()
+            && !proc.output_limit_exceeded
+            && !proc.timed_out
+            && !proc.stalled
+            && !proc.aborted
+            && parsed.json.is_none()
+            && parsed.usage.is_none()
+            && parsed.num_turns.unwrap_or(0) == 0
+            && remaining.is_none_or(|ms| ms >= 10)
+            && (unsupported.is_match(&proc.stderr) || unsupported.is_match(&proc.stdout))
+        {
+            let warning = "Provider rejected the configured effort. Retrying with its default effort.";
+            if let Some(bundle) = opts.bundle {
+                bundle.append_event(
+                    json!({"event":"provider-warning", "stage":opts.stage, "warning":warning})
+                        .as_object().unwrap().clone(),
+                )?;
+            }
+            let (proc, mut parsed, injected) = execute(None, remaining)?;
+            parsed.warnings.push(warning.into());
+            Ok((proc, parsed, injected))
+        } else {
+            Ok(first)
+        }
+    });
+    let (proc, mut parsed, _) = match result {
+        Ok(output) => output,
+        Err(err) => {
             if let Some(ref mut lease) = account.lease {
                 let _ = release_provider_account(lease, false, None, None, opts.now_override_ms);
             }
-            return Err(e.message);
+            return Err(redact_outbound(&err, &[]));
         }
     };
-
-    let proc = run_bounded_subprocess(
-        &inv.bin,
-        &inv.args,
-        opts.worktree_path,
-        &child_env,
-        &inv.stdin_text,
-        timeout_ms,
-        Some(stall_timeout_ms),
-        500,
-        8 * 1024 * 1024,
-        Some(max_turns),
-        Some(max_cost_usd),
-    );
-    if let Some(ref pf) = inv.prompt_file_to_cleanup {
-        let _ = fs::remove_file(pf);
-    }
-
-    let mut full_argv = vec![inv.bin.clone()];
-    full_argv.extend_from_slice(&inv.args);
-    let exe = unwrap_env_argv(&full_argv, None)
-        .map(|u| u.exe)
-        .unwrap_or_default();
-    let mut parsed = parse_provider_output(
-        opts.provider_name,
-        Some(&exe),
-        &proc.stdout,
-        &proc.stderr,
-        proc.exit_code,
-    );
     let mut cap_exceeded = proc.cap_exceeded.clone();
-    if cap_exceeded.is_none() && parsed.num_turns.is_some_and(|nt| nt > max_turns) {
-        cap_exceeded = Some("max_turns".to_string());
-    }
     if cap_exceeded.is_none()
         && parsed
             .usage
@@ -853,6 +958,7 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         && !proc.output_limit_exceeded
         && !proc.timed_out
         && !proc.stalled
+        && !proc.aborted
         && cap_exceeded.is_none()
         && proc.spawn_error.is_none();
 
@@ -876,15 +982,14 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             proc.exit_code,
             proc.exit_signal.as_deref(),
             &diag_text,
-            if !parsed.ok {
-                Some(parsed.status.as_str())
-            } else {
-                None
-            },
+            proc.spawn_error
+                .as_ref()
+                .map(|_| "provider_spawn_failed")
+                .or_else(|| (!parsed.ok).then_some(parsed.status.as_str())),
             None,
             proc.timed_out,
             proc.stalled,
-            false,
+            proc.aborted,
             proc.output_limit_exceeded,
             cap_exceeded.as_deref(),
         ))
@@ -928,7 +1033,6 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         .and_then(|j| serde_json::from_str(&redact_json_line(j, &[])).ok());
     parsed.text = redacted_text.clone();
     parsed.json = safe_json.clone();
-
     let err_out = if ok {
         None
     } else {
@@ -936,11 +1040,15 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
             .spawn_error
             .or_else(|| {
                 proc.timed_out
-                    .then(|| format!("stage timed out after {timeout_ms}ms"))
+                    .then(|| "stage reached its diagnostic timeout".to_string())
             })
             .or_else(|| {
                 proc.stalled
-                    .then(|| format!("stage stalled after {stall_timeout_ms}ms"))
+                    .then(|| "stage reached its configured idle limit".to_string())
+            })
+            .or_else(|| {
+                proc.aborted
+                    .then(|| "stage stopped by operator".to_string())
             })
             .or_else(|| cap_exceeded.as_ref().map(|c| format!("cap exceeded: {c}")))
             .or_else(|| {
@@ -963,10 +1071,10 @@ pub fn run_stage_in_worktree(opts: &RunStageOptions<'_>) -> Result<StageRunResul
         exit_signal: proc.exit_signal,
         timed_out: proc.timed_out,
         stalled: proc.stalled,
-        aborted: false,
+        aborted: proc.aborted,
         output_limit_exceeded: proc.output_limit_exceeded,
         cap_exceeded,
-        duration_ms: proc.duration_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
         parsed: Some(parsed),
         text: redacted_text,
         json: safe_json,

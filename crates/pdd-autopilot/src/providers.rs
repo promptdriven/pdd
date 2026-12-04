@@ -21,9 +21,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub message: String,
@@ -117,8 +114,48 @@ fn has_ctrl(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
 }
 
+fn known_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "codex" | "pdd-codex" => Some("codex"),
+        "claude" | "pdd-claude" => Some("claude"),
+        "agy" | "pdd-agy" => Some("agy"),
+        "gemini" => Some("gemini"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_shipped_wrapper(exe: &str) -> bool {
+    matches!(
+        normalize_exe(exe).as_str(),
+        "pdd-codex" | "pdd-claude" | "pdd-agy"
+    )
+}
+
+pub(crate) fn builtin_family(name: &str) -> Option<&'static str> {
+    match known_kind(name)? {
+        "codex" => Some("openai"),
+        "claude" => Some("anthropic"),
+        "agy" | "gemini" => Some("google"),
+        _ => None,
+    }
+}
+
+fn provider_kind(name: &str, exe: &str) -> Option<&'static str> {
+    known_kind(&name.trim().to_ascii_lowercase()).or_else(|| known_kind(exe))
+}
+
 fn is_agy(name: &str, exe: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("agy") || exe == "agy"
+    provider_kind(name, exe) == Some("agy")
+}
+
+fn valid_launcher(command: &str) -> bool {
+    !command.is_empty()
+        && !has_ctrl(command)
+        && !command.contains("{prompt_file}")
+        && (Path::new(command).is_absolute()
+            || (!command.starts_with('-')
+                && !command.contains(['/', '\\'])
+                && !command.chars().any(char::is_whitespace)))
 }
 
 fn plan_no_effect_re() -> &'static Regex {
@@ -164,7 +201,9 @@ pub fn assert_valid_provider_command(
             ));
         }
         if i == 0
-            && (a.is_empty() || a.chars().any(char::is_whitespace) || a.contains("{prompt_file}"))
+            && (a.is_empty()
+                || a.contains("{prompt_file}")
+                || (!Path::new(a).is_absolute() && a.chars().any(char::is_whitespace)))
         {
             return Err(ProviderError::new(
                 "provider executable argv[0] is invalid",
@@ -212,7 +251,7 @@ pub fn select_reviewer_provider(
     config: &WorkflowConfig,
     builder_name: Option<&str>,
     mode_override: Option<&str>,
-    allow_same_override: Option<bool>,
+    _allow_same_override: Option<bool>,
     available_providers: Option<&[String]>,
 ) -> Result<ReviewerSelection, ProviderError> {
     let mode = mode_override.unwrap_or(&config.mode);
@@ -222,7 +261,6 @@ pub fn select_reviewer_provider(
             "invalid_mode",
         ));
     }
-    let allow_same = allow_same_override.unwrap_or(config.allow_same_family_in_observe);
     let builder_key = builder_name.unwrap_or(&config.providers.default);
     let Some(builder) = config.providers.entries.get(builder_key) else {
         return Err(ProviderError::new(
@@ -230,7 +268,10 @@ pub fn select_reviewer_provider(
             "invalid_builder",
         ));
     };
-    let builder_fam = builder.family.trim().to_ascii_lowercase();
+    let builder_fam = builtin_family(builder_key)
+        .unwrap_or(&builder.family)
+        .trim()
+        .to_ascii_lowercase();
     if builder_fam.is_empty() {
         return Err(ProviderError::new(
             "builder provider is missing or lacks family",
@@ -251,94 +292,68 @@ pub fn select_reviewer_provider(
         }
         None => config.providers.entries.keys().cloned().collect(),
     };
-    let avail_set: BTreeSet<&str> = avail_list.iter().map(String::as_str).collect();
     let configured = config.providers.reviewer.trim();
-    if !configured.is_empty() {
-        let Some(rev) = config.providers.entries.get(configured) else {
-            return Err(ProviderError::new(
-                format!("configured reviewer \"{configured}\" is unavailable"),
-                "reviewer_unavailable",
-            ));
-        };
-        let rev_fam = rev.family.trim().to_ascii_lowercase();
-        if rev_fam.is_empty() || !avail_set.contains(configured) {
-            return Err(ProviderError::new(
-                format!("configured reviewer \"{configured}\" is unavailable"),
-                "reviewer_unavailable",
-            ));
-        }
-        if rev_fam != builder_fam {
-            return Ok(ReviewerSelection {
-                reviewer_name: configured.to_string(),
-                provider: rev.clone(),
-                cross_family: true,
-                reason: "configured-cross-family".to_string(),
-            });
-        }
-        if mode == "auto" || !allow_same {
-            return Err(ProviderError::new(
-                "cross-family reviewer is required",
-                "cross_family_reviewer_required",
-            ));
-        }
-        return Ok(ReviewerSelection {
-            reviewer_name: configured.to_string(),
-            provider: rev.clone(),
-            cross_family: false,
-            reason: "observe-same-family-allowed".to_string(),
-        });
+    let name = if configured.is_empty() {
+        avail_list
+            .iter()
+            .find(|name| name.as_str() == builder_key)
+            .or_else(|| avail_list.first())
+            .map(String::as_str)
+    } else {
+        avail_list
+            .iter()
+            .find(|name| name.as_str() == configured)
+            .map(String::as_str)
     }
+    .ok_or_else(|| {
+        ProviderError::new(
+            if configured.is_empty() {
+                "no available reviewer provider".into()
+            } else {
+                format!("Configured reviewer {configured} is unavailable")
+            },
+            "reviewer_unavailable",
+        )
+    })?;
+    let provider = &config.providers.entries[name];
+    let family = builtin_family(name).unwrap_or(&provider.family);
+    let cross_family = !family.trim().eq_ignore_ascii_case(&builder_fam);
+    let reason = if !configured.is_empty() {
+        "configured-reviewer"
+    } else if name == builder_key {
+        "builder-provider"
+    } else {
+        "available-provider"
+    };
+    let mut provider = provider.clone();
+    if let Some(family) = builtin_family(name) {
+        provider.family = family.into();
+    }
+    Ok(ReviewerSelection {
+        reviewer_name: name.to_owned(),
+        provider,
+        cross_family,
+        reason: reason.into(),
+    })
+}
 
-    for name in &avail_list {
-        if let Some(prov) = config.providers.entries.get(name) {
-            let fam = prov.family.trim().to_ascii_lowercase();
-            if !fam.is_empty() && fam != builder_fam {
-                return Ok(ReviewerSelection {
-                    reviewer_name: name.clone(),
-                    provider: prov.clone(),
-                    cross_family: true,
-                    reason: "auto-cross-family".to_string(),
-                });
-            }
-        }
-    }
-    if mode == "auto" {
-        return Err(ProviderError::new(
-            "cross-family reviewer is required in auto mode",
-            "cross_family_reviewer_required",
-        ));
-    }
-    if allow_same {
-        let pick = if avail_set.contains(builder_key) {
-            Some(builder_key)
+impl ReviewerSelection {
+    pub(crate) fn description(&self) -> String {
+        let reason = match self.reason.as_str() {
+            "configured-reviewer" => "it is the configured reviewer",
+            "builder-provider" => "no separate reviewer is configured",
+            _ => "it is the first available reviewer",
+        };
+        let family = if self.cross_family {
+            "different family"
         } else {
-            avail_list.first().map(String::as_str)
+            "same family"
         };
-        let Some(pick_name) = pick else {
-            return Err(ProviderError::new(
-                "no available reviewer provider",
-                "reviewer_unavailable",
-            ));
-        };
-        return Ok(ReviewerSelection {
-            reviewer_name: pick_name.to_string(),
-            provider: config.providers.entries[pick_name].clone(),
-            cross_family: false,
-            reason: "observe-same-family-allowed".to_string(),
-        });
+        format!(
+            "Reviewer {} selected because {reason} ({family}).",
+            self.reviewer_name
+        )
     }
-    if avail_list.len() == 1 && avail_list[0] == builder_key {
-        return Ok(ReviewerSelection {
-            reviewer_name: builder_key.to_string(),
-            provider: builder.clone(),
-            cross_family: false,
-            reason: "observe-single-provider".to_string(),
-        });
-    }
-    Err(ProviderError::new(
-        "cross-family reviewer is required",
-        "cross_family_reviewer_required",
-    ))
 }
 
 pub struct BuildInvocationOptions<'a> {
@@ -349,6 +364,7 @@ pub struct BuildInvocationOptions<'a> {
     pub prompt_file_path: Option<&'a Path>,
     pub temp_dir: Option<&'a Path>,
     pub model_override: Option<&'a str>,
+    pub command_override: Option<&'a str>,
     pub log_file_path: Option<&'a str>,
     pub extra_args: &'a [String],
 }
@@ -356,15 +372,91 @@ pub struct BuildInvocationOptions<'a> {
 pub fn build_provider_invocation(
     opts: &BuildInvocationOptions<'_>,
 ) -> Result<ProviderInvocation, ProviderError> {
+    build_stage_invocation(opts, None).map(|(inv, _)| inv)
+}
+
+fn has_provider_flag(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
+}
+
+pub(crate) fn build_stage_invocation(
+    opts: &BuildInvocationOptions<'_>,
+    effort: Option<&str>,
+) -> Result<(ProviderInvocation, bool), ProviderError> {
     let base_argv = if opts.read_only {
         &opts.provider_config.read_only_cmd
     } else {
         &opts.provider_config.cmd
     };
     let mut argv = assert_valid_provider_command(opts.provider_name, base_argv)?;
+    if let Some(command) = opts.command_override {
+        if !valid_launcher(command) {
+            return Err(ProviderError::new(
+                "Invalid provider launcher",
+                "invalid_provider_command",
+            ));
+        }
+        argv = unwrap_env_argv(&argv, None)
+            .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?
+            .effective_argv;
+        argv[0] = command.to_owned();
+    }
     let unwrapped = unwrap_env_argv(&argv, None)
         .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
     let cmd_start = unwrapped.cmd_start;
+    let kind = provider_kind(opts.provider_name, &unwrapped.exe);
+    let rest = &unwrapped.effective_argv[1..];
+    let has_flag = |flag| has_provider_flag(rest, flag);
+    let (blank, resume): (Option<&str>, &[&str]) = match kind {
+        Some("claude") => (
+            Some("--no-session-persistence"),
+            &[
+                "--continue",
+                "-c",
+                "--resume",
+                "-r",
+                "--session-id",
+                "--fork-session",
+            ],
+        ),
+        Some("codex") => (Some("--ephemeral"), &["resume", "fork"]),
+        Some("agy") => (
+            None,
+            &["--continue", "-c", "--conversation", "--resume", "-r"],
+        ),
+        Some("gemini") => (None, &["--resume", "-r", "--session-file"]),
+        _ => (None, &[]),
+    };
+    let blank = blank.filter(|flag| opts.read_only && !has_flag(flag));
+    let effort_flags = effort
+        .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+        .and_then(|effort| match kind {
+            Some("codex")
+                if !rest
+                    .iter()
+                    .any(|arg| arg.contains("model_reasoning_effort")) =>
+            {
+                Some(["-c".into(), format!("model_reasoning_effort={effort}")])
+            }
+            Some("claude" | "agy") if !has_flag("--effort") => {
+                let mapped = if kind == Some("claude") && effort == "xhigh" {
+                    "high"
+                } else {
+                    effort
+                };
+                Some(["--effort".into(), mapped.into()])
+            }
+            _ => None,
+        });
+    if let Some(flag) = blank {
+        argv = splice_flags(&argv, &[flag.into()], cmd_start);
+    }
+    let injected_effort = effort_flags.is_some();
+    if let Some(flags) = effort_flags {
+        argv = splice_flags(&argv, &flags, cmd_start);
+    }
     if opts.prompt.trim().is_empty() {
         return Err(ProviderError::new(
             "prompt must be a non-empty string",
@@ -428,14 +520,30 @@ pub fn build_provider_invocation(
         }
         argv = splice_flags(&argv, opts.extra_args, cmd_start);
     }
+    if opts.read_only && !resume.is_empty() {
+        let effective = unwrap_env_argv(&argv, None)
+            .map_err(|e| ProviderError::new(e.message, "invalid_provider_command"))?;
+        if resume
+            .iter()
+            .any(|flag| has_provider_flag(&effective.effective_argv[1..], flag))
+        {
+            return Err(ProviderError::new(
+                "read-only provider command must start a fresh session",
+                "invalid_provider_command",
+            ));
+        }
+    }
     if prompt_via == "stdin" {
         let fin = assert_valid_provider_command(opts.provider_name, &argv)?;
-        return Ok(ProviderInvocation {
-            bin: fin[0].clone(),
-            args: fin[1..].to_vec(),
-            stdin_text: opts.prompt.to_string(),
-            prompt_file_to_cleanup: None,
-        });
+        return Ok((
+            ProviderInvocation {
+                bin: fin[0].clone(),
+                args: fin[1..].to_vec(),
+                stdin_text: opts.prompt.to_string(),
+                prompt_file_to_cleanup: None,
+            },
+            injected_effort,
+        ));
     }
     if !argv[1..].iter().any(|a| a.contains("{prompt_file}")) {
         return Err(ProviderError::new(
@@ -483,12 +591,15 @@ pub fn build_provider_invocation(
         replaced.push(a.replace("{prompt_file}", &target_str));
     }
     match assert_valid_provider_command(opts.provider_name, &replaced) {
-        Ok(fin) => Ok(ProviderInvocation {
-            bin: fin[0].clone(),
-            args: fin[1..].to_vec(),
-            stdin_text: String::new(),
-            prompt_file_to_cleanup: Some(target),
-        }),
+        Ok(fin) => Ok((
+            ProviderInvocation {
+                bin: fin[0].clone(),
+                args: fin[1..].to_vec(),
+                stdin_text: String::new(),
+                prompt_file_to_cleanup: Some(target),
+            },
+            injected_effort,
+        )),
         Err(err) => {
             let _ = fs::remove_file(&target);
             Err(err)
@@ -989,7 +1100,21 @@ pub fn parse_provider_output(
     } else {
         structured_json.or_else(|| extract_last_json_object(&text))
     };
-    if !denied_actions.is_empty() {
+    let recovered_denial = agy_prov
+        && !denied_actions.is_empty()
+        && exit_code == Some(0)
+        && !plan_ignored
+        && frame_error.is_none()
+        && json
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| !obj.is_empty());
+    if recovered_denial {
+        warnings.push(format!(
+            "provider soft-denied {} action(s) and recovered",
+            denied_actions.len()
+        ));
+    } else if !denied_actions.is_empty() {
         status = "denied".to_string();
         if frame_error.is_none() {
             frame_error = Some(format!(
@@ -1008,8 +1133,10 @@ pub fn parse_provider_output(
     {
         status = "error".to_string();
     }
-    let ok =
-        exit_code == Some(0) && denied_actions.is_empty() && !plan_ignored && frame_error.is_none();
+    let ok = exit_code == Some(0)
+        && (denied_actions.is_empty() || recovered_denial)
+        && !plan_ignored
+        && frame_error.is_none();
     let raw_err = if ok {
         None
     } else {
@@ -1031,10 +1158,10 @@ pub fn parse_provider_output(
         .collect();
     ParsedProviderOutput {
         ok,
-        text,
-        json,
-        status,
-        conversation_id,
+        text: redact_outbound(&text, &[]),
+        json: json.and_then(|value| serde_json::from_str(&redact_json_line(&value, &[])).ok()),
+        status: redact_outbound(&status, &[]),
+        conversation_id: conversation_id.map(|id| redact_outbound(&id, &[])),
         num_turns,
         usage: usage.or(fallback_usage),
         denied_actions: redacted_denied,
@@ -1050,6 +1177,7 @@ pub(crate) struct ProcessRunOutcome {
     pub stderr: String,
     pub timed_out: bool,
     pub stalled: bool,
+    pub aborted: bool,
     pub output_limit_exceeded: bool,
     pub cap_exceeded: Option<String>,
     pub spawn_error: Option<String>,
@@ -1111,12 +1239,50 @@ pub(crate) fn run_bounded_subprocess(
     env: &BTreeMap<String, String>,
     stdin_text: &str,
     timeout_ms: u64,
-    stall_timeout_ms: Option<u64>,
     grace_ms: u64,
     max_bytes: usize,
-    max_turns: Option<i64>,
-    max_cost_usd: Option<f64>,
 ) -> ProcessRunOutcome {
+    run_process(
+        bin,
+        args,
+        cwd,
+        env,
+        stdin_text,
+        ProcessLimits {
+            timeout_ms: Some(timeout_ms),
+            grace_ms,
+            max_bytes: Some(max_bytes),
+            ..ProcessLimits::default()
+        },
+        None,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessLimits {
+    pub timeout_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub grace_ms: u64,
+    pub max_bytes: Option<usize>,
+    pub max_cost_usd: Option<f64>,
+}
+
+pub(crate) fn run_process(
+    bin: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin_text: &str,
+    limits: ProcessLimits,
+    job: Option<&crate::job_control::JobControl>,
+) -> ProcessRunOutcome {
+    let ProcessLimits {
+        timeout_ms,
+        idle_ms,
+        grace_ms,
+        max_bytes,
+        max_cost_usd,
+    } = limits;
     use std::sync::{Arc, Mutex};
 
     let start = Instant::now();
@@ -1162,6 +1328,7 @@ pub(crate) fn run_bounded_subprocess(
                 stderr: String::new(),
                 timed_out: false,
                 stalled: false,
+                aborted: false,
                 output_limit_exceeded: false,
                 cap_exceeded: None,
                 spawn_error: Some(e.to_string()),
@@ -1181,16 +1348,17 @@ pub(crate) fn run_bounded_subprocess(
     let cap_hit: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let out_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let la_out = Arc::clone(&last_activity);
     let cap_out = Arc::clone(&cap_hit);
     let exc_out = Arc::clone(&out_exceeded);
+    let bytes_out = Arc::clone(&output_bytes);
     let out_handle = thread::spawn(move || {
         let mut collected = Vec::new();
         let mut line_buf = String::new();
-        let mut stream_turns = 0i64;
         if let Some(mut pipe) = stdout_pipe {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
@@ -1200,7 +1368,10 @@ pub(crate) fn run_bounded_subprocess(
                 if let Ok(mut g) = la_out.lock() {
                     *g = Instant::now();
                 }
-                if collected.len() + n > max_bytes {
+                use std::sync::atomic::Ordering;
+                if max_bytes.is_some_and(|limit| {
+                    bytes_out.fetch_add(n, Ordering::Relaxed).saturating_add(n) > limit
+                }) {
                     exc_out.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut c) = cap_out.lock() {
                         if c.is_none() {
@@ -1210,32 +1381,13 @@ pub(crate) fn run_bounded_subprocess(
                     break;
                 }
                 collected.extend_from_slice(&buf[..n]);
-                if max_turns.is_some() || max_cost_usd.is_some() {
+                if max_cost_usd.is_some() {
                     line_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
                     while let Some(nl) = line_buf.find('\n') {
                         let line = line_buf[..nl].trim().to_string();
                         line_buf.drain(..=nl);
                         if line.starts_with('{') {
                             if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                                if obj.get("type").and_then(Value::as_str) == Some("turn.completed")
-                                {
-                                    stream_turns += 1;
-                                }
-                                let turns = obj
-                                    .pointer("/result/num_turns")
-                                    .or_else(|| obj.get("num_turns"))
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(stream_turns);
-                                if let Some(mt) = max_turns {
-                                    if turns > mt {
-                                        if let Ok(mut c) = cap_out.lock() {
-                                            if c.is_none() {
-                                                *c = Some("max_turns".to_string());
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
                                 let cost = obj
                                     .get("total_cost_usd")
                                     .or_else(|| obj.get("cost_usd"))
@@ -1262,6 +1414,8 @@ pub(crate) fn run_bounded_subprocess(
     });
 
     let la_err = Arc::clone(&last_activity);
+    let cap_err = Arc::clone(&cap_hit);
+    let exc_err = Arc::clone(&out_exceeded);
     let err_handle = thread::spawn(move || {
         let mut collected = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
@@ -1273,9 +1427,20 @@ pub(crate) fn run_bounded_subprocess(
                 if let Ok(mut g) = la_err.lock() {
                     *g = Instant::now();
                 }
-                if collected.len() + n <= max_bytes {
-                    collected.extend_from_slice(&buf[..n]);
+                use std::sync::atomic::Ordering;
+                if max_bytes.is_some_and(|limit| {
+                    output_bytes
+                        .fetch_add(n, Ordering::Relaxed)
+                        .saturating_add(n)
+                        > limit
+                }) {
+                    exc_err.store(true, Ordering::SeqCst);
+                    if let Ok(mut cap) = cap_err.lock() {
+                        cap.get_or_insert_with(|| "output_limit_exceeded".into());
+                    }
+                    break;
                 }
+                collected.extend_from_slice(&buf[..n]);
             }
         }
         String::from_utf8_lossy(&collected).into_owned()
@@ -1283,6 +1448,11 @@ pub(crate) fn run_bounded_subprocess(
 
     let mut timed_out = false;
     let mut stalled = false;
+    let mut aborted = false;
+    let mut published_activity = start;
+    if let Some(job) = job {
+        job.record_activity();
+    }
     let mut sent_term = false;
     let mut term_at: Option<Instant> = None;
     let signal_before_reap = loop {
@@ -1297,14 +1467,14 @@ pub(crate) fn run_bounded_subprocess(
             break false;
         }
         let elapsed = start.elapsed().as_millis() as u64;
-        if !sent_term && elapsed >= timeout_ms {
+        if !sent_term && timeout_ms.is_some_and(|limit| elapsed >= limit) {
             timed_out = true;
             sent_term = true;
             term_at = Some(Instant::now());
             kill_process_group(child_pid, false);
         }
         if !sent_term {
-            if let Some(st_ms) = stall_timeout_ms {
+            if let Some(st_ms) = idle_ms {
                 let idle = last_activity
                     .lock()
                     .map(|t| t.elapsed().as_millis() as u64)
@@ -1315,6 +1485,22 @@ pub(crate) fn run_bounded_subprocess(
                     term_at = Some(Instant::now());
                     kill_process_group(child_pid, false);
                 }
+            }
+        }
+        if let Some(job) = job {
+            if !sent_term && job.stopped() {
+                aborted = true;
+                sent_term = true;
+                term_at = Some(Instant::now());
+                kill_process_group(child_pid, false);
+            }
+            if published_activity.elapsed() >= Duration::from_secs(1)
+                && last_activity
+                    .lock()
+                    .is_ok_and(|last| *last > published_activity)
+            {
+                job.record_activity();
+                published_activity = Instant::now();
             }
         }
         if !sent_term && cap_hit.lock().ok().and_then(|c| c.clone()).is_some() {
@@ -1349,6 +1535,10 @@ pub(crate) fn run_bounded_subprocess(
     let cap_exceeded = cap_hit.lock().ok().and_then(|c| c.clone());
     let output_limit_exceeded = out_exceeded.load(std::sync::atomic::Ordering::SeqCst);
 
+    if let Some(job) = job {
+        job.record_activity();
+    }
+
     ProcessRunOutcome {
         exit_code,
         exit_signal,
@@ -1356,6 +1546,7 @@ pub(crate) fn run_bounded_subprocess(
         stderr,
         timed_out,
         stalled,
+        aborted,
         output_limit_exceeded,
         cap_exceeded,
         spawn_error: None,
@@ -1387,31 +1578,25 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         prompt_file_path: None,
         temp_dir: None,
         model_override: opts.model_override,
+        command_override: None,
         log_file_path: opts.log_file_path,
         extra_args: opts.extra_args,
     })?;
-    let timeout_ms = opts
-        .timeout_ms
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_TIMEOUT_MS);
-    let max_bytes = opts
-        .max_bytes
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MAX_BYTES);
     let grace_ms = opts.grace_ms.map(|v| v.clamp(10, 10_000)).unwrap_or(500);
     register_env_secrets(opts.env, &[]);
 
-    let proc = run_bounded_subprocess(
+    let proc = run_process(
         &inv.bin,
         &inv.args,
         opts.cwd,
         opts.env,
         &inv.stdin_text,
-        timeout_ms,
-        None,
-        grace_ms,
-        max_bytes,
-        None,
+        ProcessLimits {
+            timeout_ms: opts.timeout_ms.filter(|limit| *limit > 0),
+            max_bytes: opts.max_bytes.filter(|limit| *limit > 0),
+            grace_ms,
+            ..ProcessLimits::default()
+        },
         None,
     );
     if let Some(ref pf) = inv.prompt_file_to_cleanup {
@@ -1452,13 +1637,10 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         let raw = proc
             .spawn_error
             .clone()
-            .or_else(|| {
-                proc.timed_out
-                    .then(|| format!("provider timed out after {timeout_ms}ms"))
-            })
+            .or_else(|| proc.timed_out.then(|| "provider timed out".to_string()))
             .or_else(|| {
                 proc.output_limit_exceeded
-                    .then(|| format!("provider output exceeded {max_bytes} bytes"))
+                    .then(|| "provider output exceeded its byte limit".to_string())
             })
             .or_else(|| {
                 proc.exit_signal
@@ -1482,7 +1664,11 @@ pub fn run_provider(opts: &RunProviderOptions<'_>) -> Result<ProviderRunResult, 
         warnings: parsed.warnings,
         error: err_text,
         provider: opts.provider_name.to_string(),
-        family: Some(opts.provider_config.family.clone()),
+        family: Some(
+            builtin_family(opts.provider_name)
+                .unwrap_or(&opts.provider_config.family)
+                .into(),
+        ),
         exit_code: proc.exit_code,
         exit_signal: proc.exit_signal,
         timed_out: proc.timed_out,
@@ -1531,11 +1717,8 @@ mod process_tests {
             &BTreeMap::new(),
             "",
             100,
-            None,
             100,
             4096,
-            None,
-            None,
         );
         assert!(result.timed_out);
         std::thread::sleep(Duration::from_millis(800));
@@ -1555,11 +1738,8 @@ mod process_tests {
             &BTreeMap::new(),
             "",
             5000,
-            None,
             100,
             4096,
-            None,
-            None,
         );
         assert_eq!(result.exit_code, Some(7));
         std::thread::sleep(Duration::from_millis(800));
@@ -1573,7 +1753,7 @@ mod process_tests {
             let _ = run_bounded_subprocess(
                 "/bin/sh",
                 &["-c".into(), "trap '' TERM; (trap '' TERM; /bin/sleep 2; touch escaped) & touch started; wait".into()],
-                Path::new(&root), &BTreeMap::new(), "", 5000, None, 100, 4096, None, None,
+                Path::new(&root), &BTreeMap::new(), "", 5000, 100, 4096,
             );
             return;
         }

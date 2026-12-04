@@ -524,11 +524,7 @@ fn validate_pull(
     Ok(())
 }
 
-fn validate_receipts(
-    receipts: &GateReceipts,
-    norm_sha: &str,
-    is_auto: bool,
-) -> Option<&'static str> {
+fn validate_receipts(receipts: &GateReceipts, norm_sha: &str) -> Option<&'static str> {
     if let Err(reason) = verify_receipt_matches_head(&receipts.verify, norm_sha) {
         return Some(reason);
     }
@@ -559,9 +555,6 @@ fn validate_receipts(
     }
     if receipts.review.advisory.len() > 7 {
         return Some("review-exceeds-findings-cap");
-    }
-    if is_auto && !receipts.review.cross_family {
-        return Some("cross-family-review-required");
     }
     None
 }
@@ -608,7 +601,7 @@ pub fn evaluate_merge_gate(input: &EvaluateMergeGateInput<'_>) -> MergeGateDecis
     let Some(receipts) = input.receipts else {
         return ret("blocked", "missing-receipts", Some(norm_sha), Vec::new());
     };
-    if let Some(err) = validate_receipts(receipts, &norm_sha, is_auto) {
+    if let Some(err) = validate_receipts(receipts, &norm_sha) {
         return ret("blocked", err, Some(norm_sha), Vec::new());
     }
     let Some(ut) = input.unresolved_threads else {

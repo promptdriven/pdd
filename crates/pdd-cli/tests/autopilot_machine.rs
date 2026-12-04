@@ -284,6 +284,327 @@ fn start_no_pr_requires_an_immediate_tick() {
 }
 
 #[test]
+fn probe_runs_fake_provider_in_fresh_worktree_and_saves_redacted_handoffs() {
+    let fixture = TempDir::new().unwrap();
+    let home = fixture.path();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let repo = home.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-qb", "main"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/local.git",
+    ]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    let workflow = pdd_autopilot::workflow::read_bundled_playbook("WORKFLOW.md").unwrap();
+    let save_workflow = |text: &str| {
+        fs::write(repo.join("WORKFLOW.md"), text).unwrap();
+        git(&["add", "WORKFLOW.md"]);
+        git(&[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "test workflow",
+        ]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    };
+    fs::write(
+        repo.join(".gitattributes"),
+        "asset.probe filter=probe
+",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("asset.probe"),
+        "asset
+",
+    )
+    .unwrap();
+    git(&["add", ".gitattributes", "asset.probe"]);
+    save_workflow(workflow);
+    git(&["config", "filter.probe.smudge", "exit 19"]);
+    git(&["config", "filter.probe.clean", "cat"]);
+    git(&["config", "filter.probe.required", "true"]);
+
+    let write_fake = |name: &str| {
+        let script = bin.join(name);
+        fs::write(
+            &script,
+            include_bytes!("../../pdd-autopilot/tests/fixtures/fake-ai.sh"),
+        )
+        .unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let machine = home.join("machine.json");
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex", "model":"configured-model", "effort":"medium"},
+            "reviewer": {"cli":"codex"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let grant = "opaque-fixture-grant-round-one";
+    fs::write(bin.join("grant"), grant).unwrap();
+    let invoke = |role: &str, timeout: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdd"));
+        command
+            .env_clear()
+            .current_dir(&repo)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GH_TOKEN", "gh-probe-test-credential")
+            .env("OPENAI_API_KEY", "provider-probe-test-credential")
+            .env("CUSTOM_SECRET", "probe-test-secret")
+            .env("PDD_CODEX_GATEWAY_GRANT", grant)
+            .env("PDD_STAGE_OUT", "ambient.json")
+            .env("PDD_MACHINE_CONFIG", &machine)
+            .args(["autopilot", "doctor", "--probe", role, "--json"]);
+        if !timeout.is_empty() {
+            command.args(["--probe-timeout-ms", timeout]);
+        }
+        command.output().unwrap()
+    };
+    let command_args = |dir: &Path| {
+        fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let event = serde_json::from_str::<Value>(line).unwrap();
+                event["argv"].as_array().cloned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    write_fake("codex");
+    let out = invoke("builder", "2000");
+    let result = output_json(&out);
+    assert!(out.status.success(), "{result}");
+    let dir = Path::new(result["runDir"].as_str().unwrap());
+    assert_eq!(result["provider"], "codex");
+    let args = command_args(dir);
+    assert!(args[0].contains(&json!("configured-model")));
+    assert!(args[0].contains(&json!("model_reasoning_effort=medium")));
+    assert!(args[0].contains(&json!("read-only")));
+    assert!(!dir.join("worktree").exists());
+    let handoff = fs::read_to_string(dir.join("stages/builder/out.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&handoff).unwrap()["source"],
+        "file"
+    );
+    let log = fs::read_to_string(dir.join("stages/builder/agent.log")).unwrap();
+    for text in [handoff, log] {
+        assert!(!text.contains("1234567890abcdef"));
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains(grant));
+    }
+    for path in ["issue.json", "brief.md", "verify-proof.md"] {
+        assert!(dir.join(path).is_file());
+    }
+
+    let prompt = fs::read_to_string(dir.join("stages/builder/starter-prompt.md")).unwrap();
+    assert!(!prompt.contains("fixtures"));
+    assert!(!prompt.contains(".pdd-stage-"));
+
+    fs::write(bin.join("mode"), "codex-effort").unwrap();
+    let out = invoke("builder", "2000");
+    let retried = output_json(&out);
+    assert!(out.status.success(), "{retried}");
+    let dir = Path::new(retried["runDir"].as_str().unwrap());
+    let args = command_args(dir);
+    assert_eq!(args.len(), 2);
+    assert!(!args[1]
+        .iter()
+        .any(|arg| arg.as_str().unwrap().starts_with("model_reasoning_effort=")));
+    let attempts = fs::read_to_string(bin.join("attempts")).unwrap();
+    let paths: Vec<_> = attempts.lines().collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths.iter().all(|path| path.starts_with(".pdd-stage-")));
+    assert_ne!(paths[0], paths[1]);
+    let out_json: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("stages/builder/out.json")).unwrap())
+            .unwrap();
+    assert_eq!(out_json["source"], "stdout");
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert!(events.lines().any(|line| {
+        serde_json::from_str::<Value>(line).unwrap()["event"] == "provider-warning"
+    }));
+    fs::remove_file(bin.join("mode")).unwrap();
+
+    let result = output_json(&invoke("reviewer", "2000"));
+    assert_eq!(result["crossFamily"], false);
+    let dir = Path::new(result["runDir"].as_str().unwrap());
+    assert!(command_args(dir)[0].contains(&json!("--ephemeral")));
+
+    write_fake("claude");
+    fs::write(bin.join("mode"), "effort").unwrap();
+    let out = invoke("reviewer", "2000");
+    let result = output_json(&out);
+    assert!(out.status.success(), "{result}");
+    assert_eq!(result["provider"], "codex");
+    assert_eq!(result["crossFamily"], false);
+    assert_eq!(result["reviewerReason"], "configured-reviewer");
+
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex"},
+            "reviewer": {"cli":"claude", "effort":"xhigh"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out = invoke("reviewer", "2000");
+    let result = output_json(&out);
+    assert!(out.status.success(), "{result}");
+    let dir = Path::new(result["runDir"].as_str().unwrap());
+    let args = command_args(dir);
+    assert_eq!(args.len(), 2);
+    assert!(args[0]
+        .windows(2)
+        .any(|window| window == [json!("--effort"), json!("high")]));
+    assert!(!args[1].contains(&json!("--effort")));
+    assert!(args[1].contains(&json!("--no-session-persistence")));
+
+    fs::remove_file(bin.join("claude")).unwrap();
+    assert_eq!(invoke("reviewer", "2000").status.code(), Some(2));
+    let auto = workflow.replace("mode: observe", "mode: auto");
+    save_workflow(&auto);
+    assert_eq!(invoke("reviewer", "2000").status.code(), Some(2));
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex"},
+            "reviewer": {"cli":"codex"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out = invoke("reviewer", "2000");
+    assert!(out.status.success(), "{}", output_json(&out));
+    assert_eq!(output_json(&out)["crossFamily"], false);
+
+    fs::write(bin.join("mode"), "hang").unwrap();
+    let out = invoke("builder", "250");
+    let result = output_json(&out);
+    assert_eq!(out.status.code(), Some(1), "{result}");
+    assert_eq!(result["failureBucket"], "cap");
+    assert!(result["durationMs"].as_u64().unwrap() < 1700, "{result}");
+    let child = fs::read_to_string(bin.join("child.pid")).unwrap();
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", child.trim()])
+        .output()
+        .unwrap();
+    assert!(
+        !ps.status.success() || String::from_utf8_lossy(&ps.stdout).trim().starts_with('Z'),
+        "provider child is still running"
+    );
+    assert!(!Path::new(result["runDir"].as_str().unwrap())
+        .join("worktree")
+        .exists());
+
+    fs::write(&machine, r#"{"stop_frozen_after_hours":0.00005,"roles":{"builder":{"cli":"codex"},"reviewer":{"cli":"codex"}}}"#).unwrap();
+    let frozen = invoke("builder", "");
+    let frozen_result = output_json(&frozen);
+    assert_eq!(frozen.status.code(), Some(1), "{frozen_result}");
+    assert_eq!(frozen_result["failure"], "stalled");
+    assert!(frozen_result["durationMs"].as_u64().unwrap() < 1700);
+
+    fs::write(bin.join("mode"), "outage").unwrap();
+    let out = invoke("builder", "2000");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(output_json(&out)["failureBucket"], "outage");
+
+    fs::remove_file(bin.join("mode")).unwrap();
+    fs::remove_file(bin.join("codex")).unwrap();
+    for wrapper in ["pdd-codex", "pdd-claude", "pdd-agy", "custom launcher"] {
+        write_fake(wrapper);
+    }
+    let custom = bin.join("custom launcher");
+    fs::write(
+        &machine,
+        json!({"roles": {
+            "builder": {"cli":"codex", "command":"pdd-codex", "model":"wrapped-model", "effort":"medium"},
+            "reviewer": {"cli":"claude", "command":custom},
+            "intake": {"cli":"claude", "command":"pdd-claude"},
+            "fast": {"cli":"agy", "command":"pdd-agy", "effort":"low"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    for (role, provider, command, flag) in [
+        ("builder", "codex", "pdd-codex", "--ephemeral"),
+        (
+            "reviewer",
+            "claude",
+            custom.to_str().unwrap(),
+            "--no-session-persistence",
+        ),
+        ("intake", "claude", "pdd-claude", "--no-session-persistence"),
+        ("fast", "agy", "pdd-agy", "--effort"),
+    ] {
+        let out = invoke(role, "2000");
+        let report = output_json(&out);
+        assert!(out.status.success(), "{report}");
+        assert_eq!(report["provider"], provider);
+        let args = command_args(Path::new(report["runDir"].as_str().unwrap()));
+        assert_eq!(args[0][0], command);
+        assert!(args[0].contains(&json!(flag)));
+        if role == "reviewer" {
+            assert_eq!(report["crossFamily"], true);
+        }
+        if role == "builder" {
+            assert!(args[0].contains(&json!("wrapped-model")));
+            assert!(args[0].contains(&json!("model_reasoning_effort=medium")));
+        }
+    }
+
+    fs::remove_file(bin.join("pdd-codex")).unwrap();
+    let fast_only = output_json(&invoke("fast", "2000"));
+    assert_eq!(fast_only["provider"], "agy");
+    assert_eq!(fast_only["ok"], true);
+
+    let before = git(&["worktree", "list", "--porcelain"]);
+    let run_root = home.join(".cache/pdd/runs");
+    let repo_runs = fs::read_dir(run_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let count_runs = || fs::read_dir(&repo_runs).unwrap().count();
+    let count = count_runs();
+    fs::write(&machine, r#"{"allow_reset_credits":true}"#).unwrap();
+    assert_eq!(invoke("builder", "2000").status.code(), Some(2));
+    assert_eq!(count_runs(), count);
+    assert_eq!(git(&["worktree", "list", "--porcelain"]), before);
+}
+
+#[test]
 fn setup_refuses_symlinked_machine_config_parent() {
     let home = TempDir::new().unwrap();
     let home = home.path();

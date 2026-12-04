@@ -538,8 +538,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot doctor [--json]", description: "Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock." }],
+        options: &[OptionSpec::flag("--json"), OptionSpec::value("--probe", &["intake", "builder", "reviewer", "fast"]), OptionSpec::integer("--probe-timeout-ms", 10, 120000)],
+        forms: &[HelpForm { form: "pdd autopilot doctor [--json]", description: "Check machine configuration, AI logins, GitHub authentication, headroom and the reset-credit lock." }, HelpForm { form: "pdd autopilot doctor --probe ROLE [--probe-timeout-ms N] [--json]", description: "Run one read-only provider probe for intake, builder, reviewer or fast. The local run directory holds the redacted result." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -596,9 +596,9 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         implies: &[],
         passthrough: false,
         topics: &[],
-        operands: &[],
+        operands: &[OperandSpec { name: "issue", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[OptionSpec::flag("--clear-breaker"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd autopilot stop [--clear-breaker] [--json]", description: "Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker." }],
+        forms: &[HelpForm { form: "pdd autopilot stop [--clear-breaker] [--json]", description: "Stop Autopilot for this repository; pass --clear-breaker to clear an active post-merge circuit breaker." }, HelpForm { form: "pdd autopilot stop ISSUE [--json]", description: "Stop one active issue job." }],
         hidden_forms: &[],
     },
     RouteSpec {

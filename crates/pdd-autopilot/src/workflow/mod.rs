@@ -203,6 +203,8 @@ pub struct WorkflowResources {
 pub struct WorkflowConfig {
     pub mode: String,
     pub allow_same_family_in_observe: bool,
+    #[serde(default = "default_require_cross_family")]
+    pub require_cross_family_in_auto: bool,
     pub base: String,
     pub label: String,
     pub require_label: bool,
@@ -223,6 +225,8 @@ pub struct WorkflowConfig {
     pub providers: ProvidersConfig,
     #[serde(skip)]
     pub(crate) machine_roles: Option<Value>,
+    #[serde(skip)]
+    pub(crate) stop_frozen_after_hours: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -548,7 +552,11 @@ fn validate_argv(val: Option<&Value>, field: &str) -> Result<Vec<String>, Workfl
                 Some(field),
             ));
         };
-        if has_ctrl(s) || (i == 0 && (s.is_empty() || s.chars().any(char::is_whitespace))) {
+        if has_ctrl(s)
+            || (i == 0
+                && (s.is_empty()
+                    || (!Path::new(s).is_absolute() && s.chars().any(char::is_whitespace))))
+        {
             return Err(WorkflowError::new(
                 format!("{field}[{i}] is invalid"),
                 "invalid_field",
@@ -580,8 +588,14 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
         ));
     }
     check_keys(obj, PROVIDER_KEYS, &format!("{f}."))?;
-    let family = obj.get("family").and_then(Value::as_str).unwrap_or("");
-    if !ident_re.is_match(family) {
+    let family = crate::providers::builtin_family(name)
+        .or_else(|| obj.get("family").and_then(Value::as_str))
+        .unwrap_or("");
+    if !ident_re.is_match(family)
+        || obj
+            .get("family")
+            .is_some_and(|declared| !declared.as_str().is_some_and(|s| ident_re.is_match(s)))
+    {
         return Err(WorkflowError::new(
             format!("{f}.family is invalid"),
             "invalid_field",
@@ -680,6 +694,10 @@ fn validate_provider(name: &str, raw: &Value) -> Result<ProviderConfig, Workflow
         model,
         account_pool,
     })
+}
+
+fn default_require_cross_family() -> bool {
+    true
 }
 
 fn validate_nextgen_fields(raw: &Map<String, Value>) -> Result<(), WorkflowError> {
@@ -1197,6 +1215,10 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
     Ok(WorkflowConfig {
         mode,
         allow_same_family_in_observe: allow_same,
+        require_cross_family_in_auto: raw
+            .get("require_cross_family_in_auto")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         base: base.to_string(),
         label: label.to_string(),
         require_label,
@@ -1215,6 +1237,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
         metrics,
         resources,
         machine_roles: None,
+        stop_frozen_after_hours: 0.0,
         providers: ProvidersConfig {
             default: default_prov.to_string(),
             reviewer: reviewer_prov,

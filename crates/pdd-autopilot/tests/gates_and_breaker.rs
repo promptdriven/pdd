@@ -360,7 +360,7 @@ fn protected_paths_and_merge_gate_decisions() {
     assert_eq!(d_prot.action, "held-protected");
     assert!(!d_prot.matched_protected_paths.is_empty());
 
-    // Cross-family review required in auto mode
+    // The selected reviewer can satisfy the receipt regardless of family
     let mut same_fam = receipts.clone();
     same_fam.review.cross_family = false;
     let d_same = evaluate_merge_gate(&EvaluateMergeGateInput {
@@ -379,7 +379,7 @@ fn protected_paths_and_merge_gate_decisions() {
         allow_squash_merge: Some(true),
         allow_merge_commit: Some(true),
     });
-    assert_eq!(d_same.action, "blocked");
+    assert_eq!(d_same.action, "merge-squash");
 
     // Auto mode with green checks + cross-family review merges via squash
     let gh = MergeMockGh {

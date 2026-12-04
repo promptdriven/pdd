@@ -114,3 +114,12 @@ executes providers with process-group cleanup and outbound secret redaction.
 - Node built-ins: `node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`.
 - [Autopilot workflow and playbook loader](./workflow-loader.prompt.md)
 - [Autopilot outbound secret redaction](./secret-redaction.prompt.md)
+
+## Native next-generation invocation
+
+- The Rust invocation accepts a role effort alongside its existing model override. Add Codex reasoning effort through `-c`, Claude and Antigravity through `--effort` (Claude maps `xhigh` to `high`). Preserve command-supplied values. Insert flags before a terminating stdin operand or argument separator.
+- Read-only Claude and Codex calls add their blank-session option. Antigravity and Gemini start a fresh headless invocation without any resume selector. Refuse a read-only command that requests a previous session, including through arguments supplied by an account lease. The trusted custom CLI supplies its own read-only and fresh invocation.
+- A configured reviewer wins in both modes, including when a different family is installed. If that reviewer is unavailable, refuse review. Without a reviewer choice, reuse the builder kind when available, or take the first available provider. Keep family information for display.
+- Apply known flags by AI kind. Generic kinds supply their own flags. Keep the run bundle outside provider workspace access. A successful Antigravity result with structured JSON can recover from a soft tool denial. Keep the redacted denial and a warning for audit, and fail if the refusal invalidated plan mode or the provider reports a terminal error.
+
+An AI kind owns its CLI argument conventions, fresh-session safeguards, and review family. A matching machine role may supply an executable command name or an absolute path, including a shipped wrapper. Replace the executable and preserve the kind's arguments. Codex belongs to OpenAI, Claude to Anthropic, and Antigravity and Gemini to Google. Generic providers keep their configured command and family. A wrapper is an explicit command choice and manages its own login.

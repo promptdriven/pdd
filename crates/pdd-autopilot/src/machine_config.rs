@@ -108,11 +108,8 @@ fn probe(bin: &Path, args: &[&str], cwd: &Path, env: &Env, timeout_ms: u64) -> b
         env,
         "",
         timeout_ms,
-        None,
         100,
         32 * 1024,
-        None,
-        None,
     );
     let explicitly_signed_out = args == ["auth", "status"]
         && serde_json::from_str::<Value>(&result.stdout)
@@ -296,6 +293,7 @@ fn defaults(profile: &str, clis: &[Cli], env: &Env) -> Value {
         "max_cpu_pct": if server { 85 } else { 60 }, "os_low_priority": !server,
         "worktree_root": env.get("PDD_WORKTREE_ROOT").map(String::as_str).unwrap_or(""),
         "allow_reset_credits": false,
+        "stop_frozen_after_hours": 0.0,
         "budget": {
             "mode": "subscription", "daily_usd": if server { 150 } else { 25 },
             "per_issue_usd": if server { 15 } else { 8 }, "cooldown_minutes": 15
@@ -337,6 +335,12 @@ fn number(config: &Value, pointer: &str, low: f64, high: f64, integer: bool) -> 
 }
 
 fn validate(config: &Value) -> Result<(), String> {
+    if !config["stop_frozen_after_hours"]
+        .as_f64()
+        .is_some_and(|hours| hours.is_finite() && hours >= 0.0)
+    {
+        return Err("stop_frozen_after_hours must be a finite nonnegative number".into());
+    }
     if config["allow_reset_credits"] != false {
         return Err("allow_reset_credits is permanently locked to false".into());
     }
@@ -494,19 +498,20 @@ pub(crate) fn ensure_bundled_provider(
 pub(crate) fn configure_workflow(workflow: &mut LoadedWorkflow, settings: Option<&Value>) {
     let Some(settings) = settings else { return };
     let config = &mut workflow.config;
-    if workflow.source == "bundled" {
-        config.machine_roles = Some(settings["roles"].clone());
-        for (role, target) in [
-            ("builder", &mut config.providers.default),
-            ("reviewer", &mut config.providers.reviewer),
-        ] {
-            if let Some(name) = settings["roles"][role]["cli"]
-                .as_str()
-                .filter(|name| config.providers.entries.contains_key(*name))
-            {
-                *target = name.into();
-            }
+    config.machine_roles = Some(settings["roles"].clone());
+    config.stop_frozen_after_hours = settings["stop_frozen_after_hours"].as_f64().unwrap_or(0.0);
+    for (role, target) in [
+        ("builder", &mut config.providers.default),
+        ("reviewer", &mut config.providers.reviewer),
+    ] {
+        if let Some(name) = settings["roles"][role]["cli"]
+            .as_str()
+            .filter(|name| config.providers.entries.contains_key(*name))
+        {
+            *target = name.into();
         }
+    }
+    if workflow.source == "bundled" {
         config.max_concurrent = settings["max_parallel_workers"]
             .as_i64()
             .unwrap_or(config.max_concurrent);

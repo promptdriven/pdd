@@ -77,3 +77,5 @@ pull request bodies, workpads, alerts, and JSONL ledger records.
 ## Native outbound boundaries
 
 The Rust runner applies the outbound scrubber before sending prompt text to the provider and before emitting diagnostics, logs and GitHub metadata. Cover adjacent tokens, structured credentials, API key assignments, PEM private keys, Codex gateway grants and values registered from the operator environment. Preserve ordinary text.
+
+Native redaction also recognizes Codex gateway grant assignments in text and fields in JSON. Register the real leased value to suppress echoes under unrelated keys.

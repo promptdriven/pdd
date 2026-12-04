@@ -151,6 +151,9 @@ The native CLI also provides these forms.
 - `pdd autopilot config` Open advanced settings for this computer. Settings for this repo edits a local `WORKFLOW.md` that takes effect after merge to the base branch.
 - `pdd autopilot config set workers N [--json]` Change the number of issues Autopilot can work on at once from a script.
 - `pdd autopilot doctor [--json]` Check machine configuration, AI commands and logins, GitHub authentication, headroom and the reset-credit lock.
+- `pdd autopilot doctor --probe ROLE [--probe-timeout-ms N] [--json]` Run one read-only provider probe for intake, builder, reviewer or fast and save redacted evidence locally.
+- `pdd autopilot stop ISSUE [--json]` Stop one active issue job. Native status shows each job and its last activity.
+- Agent jobs have no time, output or turn cap by default. In advanced settings, enter how many idle hours to allow before stopping a frozen job. Zero turns that setting off.
 
 - `pdd autopilot start [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--once] [--no-pr] [--json]` Use `--once --no-pr` to run a local-only tick.
 - `pdd autopilot tick [--issue N] [--mode observe|auto] [--provider NAME] [--concurrency N] [--profile personal|server|custom] [--min-free-ram-gb G] [--min-free-disk-gb G] [--max-cpu-load L] [--dry-run] [--no-pr] [--json]` With `--no-pr`, Autopilot can build and verify without pushing a branch or writing to GitHub.

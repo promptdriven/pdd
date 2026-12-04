@@ -47,7 +47,7 @@ for Autopilot with zero external npm dependencies.
   `metrics` (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`), in optional `resources`
   (`profile`, `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`,
   `max_cpu_load`, `quota_backoff_ms`), and in provider entries
-  (`family`, `cmd`, `read_only_cmd`, `prompt_via`, `model`, `account_pool`).
+  (`family`, `cmd`, `read_only_cmd`, `prompt_via`, `model`, `account_pool`). Known kind names determine their family as defined by the [provider contract](providers.prompt.md). Generic entries supply their family.
   When `metrics` is omitted, defaults to `{ timezone: '', day_start: '', window: '' }`;
   when present, validates non-empty `timezone` via `Intl.DateTimeFormat`,
   non-empty `day_start` as 24-hour `HH:MM`, non-empty `window` as
