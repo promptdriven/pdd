@@ -214,6 +214,17 @@ fn proxy_preserves_profile_and_streams_sse() {
     fs::create_dir_all(&profile).unwrap();
     fs::write(personal.join(TOKEN_PATH), "untouched-personal-token").unwrap();
     fs::write(profile.join("settings.json"), "{}").unwrap();
+    fs::create_dir_all(profile.join("cache")).unwrap();
+    fs::write(
+        profile.join("cache/onboarding.json"),
+        r#"{"onboardingComplete":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        profile.join("cache/acp-auth-state.json"),
+        "personal sign-in cache",
+    )
+    .unwrap();
     symlink(personal.join(TOKEN_PATH), profile.join("mcp_config.json")).unwrap();
     let fixture = fake_script(
         tmp.path(),
@@ -246,6 +257,10 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
         fs::read_to_string(profile.join("settings.json")).unwrap(),
         r#"{"changed":true}"#
     );
+    assert_eq!(
+        fs::read_to_string(profile.join("cache/onboarding.json")).unwrap(),
+        r#"{"onboardingComplete":true}"#
+    );
     assert!(session_paths(&env).is_empty());
     let calls = cloud.captured.lock().unwrap();
     assert_eq!(calls.leases.len(), 1);
@@ -270,6 +285,12 @@ fn proxy_child() {
     };
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let ca = PathBuf::from(std::env::var_os("AGY_CA_CERT").unwrap());
+    let onboarding = home.join(".gemini/antigravity-cli/cache/onboarding.json");
+    assert_eq!(
+        fs::read_to_string(&onboarding).unwrap(),
+        r#"{"onboardingComplete":false}"#
+    );
+    assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(home.parent().unwrap()), 0o700);
     assert_eq!(mode(&home), 0o700);
@@ -432,6 +453,7 @@ fn proxy_child() {
         r#"{"changed":true}"#,
     )
     .unwrap();
+    fs::write(onboarding, r#"{"onboardingComplete":true}"#).unwrap();
 }
 
 fn session_paths(env: &BTreeMap<String, String>) -> Vec<PathBuf> {

@@ -12,6 +12,7 @@ pub(crate) const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-t
 
 const MIRRORED_PATHS: &[&str] = &[
     ".gemini/antigravity-cli/settings.json",
+    ".gemini/antigravity-cli/cache/onboarding.json",
     ".gemini/antigravity-cli/mcp_config.json",
     ".gemini/antigravity-cli/skills",
     ".gemini/antigravity-cli/conversations",
