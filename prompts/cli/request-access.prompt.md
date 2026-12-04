@@ -26,3 +26,5 @@ When any hosted runtime HTTP refusal identifies a PDD Cloud enrollment gate, dir
 ## Prompt interpreter interface
 
 `main({ argv, stdin?, interactive? }) -> { exit_code, stdout, stderr }`. `argv` contains command arguments after `request-access`; optional `stdin` is a string, optional `interactive` is a boolean defaulting to false. Inject the caller credential separately from arguments. `access.status({})` returns the caller snapshot and current version; `access.submit({ accept_terms, terms_version, use_case, project_description? })` returns the resulting snapshot or a classified error. The host adapters bind the real GitHub bearer and accounts HTTP port, interactive prompts, and a cancellable clock. Story checks bind synthetic snapshots and never send a write to the live Accounts service.
+
+The public `request-access` route is covered by the catalog's real CLI subprocess test with a loopback Accounts fixture. The test reads an unsubmitted application, sends the current Terms and use case on explicit assent, and reads back the pending application.

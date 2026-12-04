@@ -776,6 +776,20 @@ async function startLoopbackStubServer() {
         });
       }
 
+      if (url.pathname === '/v1/accounts/request-access') {
+        const version = { current_terms_version: 'v1', github_login: 'e2e-user' };
+        if (req.method === 'POST') {
+          if (body.accept_terms !== true || body.terms_version !== 'v1' || body.use_case !== 'business') {
+            return send(400, { code: 'invalid_request' });
+          }
+          state.accessSubmitted = true;
+          return send(201, { ...version, status: 'pending', source: 'cli' });
+        }
+        if (req.method === 'GET') {
+          return send(200, { ...version, status: state.accessSubmitted ? 'pending' : 'not_requested' });
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/v1/accounts') {
         return send(200, { accounts: state.accounts, pending_invites: state.pending_invites });
       }
@@ -940,7 +954,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Core PDD workflow
   'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'upgrade', 'doctor',
   // Cloud accounts
-  'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
+  'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
   'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log',
   // Product
@@ -1322,6 +1336,23 @@ test('test, lint, and simulate commands exercise local modes and flag combinatio
   assert.notEqual(directDot.code, 2, `valid direct . rejected: ${directDot.stderr}`);
   assert.doesNotMatch(directDot.stderr, /ReferenceError|TypeError|SyntaxError/);
   markExecuted('try');
+});
+
+test('request-access sends explicit consent and reads the Accounts decision through the real CLI', async () => {
+  const fx = makeIsolatedFixture('request-access');
+  const { baseUrl, state } = await startLoopbackStubServer();
+  const extraEnv = { PDD_ACCOUNTS_URL: baseUrl, PDD_E2E_FAKE_GH: 'online' };
+  const before = await fx.cli(['request-access', '--status'], { extraEnv });
+  assert.equal(before.code, 0, before.stderr);
+  assert.match(before.stdout, /not requested/i);
+  assert.equal(state.accessSubmitted, undefined);
+  const submission = await fx.cli(['request-access', '--accept-terms', '--use-case', 'business'], { extraEnv });
+  assert.equal(submission.code, 0, submission.stderr);
+  assert.equal(state.accessSubmitted, true);
+  const after = await fx.cli(['request-access', '--status'], { extraEnv });
+  assert.equal(after.code, 0, after.stderr);
+  assert.match(after.stdout, /pending/i);
+  markExecuted('request-access');
 });
 
 test('all 18 cloud accounts commands work end-to-end (offline guards + loopback Cloud API)', async () => {
