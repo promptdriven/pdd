@@ -39,6 +39,30 @@ fn commit_all(dir: &Path, msg: &str) {
 }
 
 #[test]
+fn unknown_command_diagnostics_also_apply_to_help_requests() {
+    let cwd = tempdir().unwrap();
+    for name in ["upgrade", "statis"] {
+        for tail in [&[][..], &["--help"][..], &["-h"][..], &["-help"][..]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+                .arg(name)
+                .args(tail)
+                .current_dir(cwd.path())
+                .env("PDD_NO_UPDATE_CHECK", "1")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{name} {tail:?}");
+            assert!(output.stdout.is_empty(), "{name} {tail:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Unknown command"),
+                "{name} {tail:?}: {stderr}"
+            );
+            assert!(stderr.contains(name), "{name} {tail:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     // 1. Removed commands oracle across head prefixes and option samples
     let option_samples: &[&[&str]] = &[

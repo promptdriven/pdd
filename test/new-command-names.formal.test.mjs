@@ -121,6 +121,19 @@ test('removed names run nothing on runPdd', async t => {
   t.diagnostic(`bounds: ${count} removed argv on runPdd; 0 runner calls, 0 fetches, 0 gh calls`);
 });
 
+test('unknown command diagnostics also apply to help requests', async () => {
+  for (const command of ['upgrade', 'statis']) {
+    for (const flags of [[], ['--help'], ['-h'], ['-help']]) {
+      const argv = [command, ...flags];
+      const stdout = sink(), stderr = sink();
+      assert.equal(await runPdd(argv, { stdout, stderr }), 2, label(argv));
+      assert.equal(stdout.text, '', label(argv));
+      assert.match(stderr.text, /Unknown command/i, label(argv));
+      assert.ok(stderr.text.includes(command), label(argv));
+    }
+  }
+});
+
 // Every help argv: the root, every catalog prefix, direct `.`, and quiet forms. Output names no removed command or Simulator.
 const OLD_IN_HELP = [/\bpdd check\b/, /\bpdd try\b/, /\bpdd sim\b/, /\bpdd simulate\b/, /\bSimulator\b/, /\bworkflow start\b/];
 function helpArgvs() {
