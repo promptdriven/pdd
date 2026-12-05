@@ -2,7 +2,8 @@
 
 // Pure structural & graph rules for prompts and Stories:
 // # Title, exact-case relative CommonMark links (with NFC + <...> spaces), dependency cycles (inDependencies only),
-// direct-link inverted-native-only-dependency, truncated fences/tables, and complete conflict-marker blocks.
+// deduplicated transitive inverted-native-only-dependency, truncated fences/tables, and complete conflict-marker blocks.
+import { createHash } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { formatTeachingDetail } from './diagnostics.mjs';
@@ -172,6 +173,47 @@ export function collectPromptStructureFindings(text, { path = 'prompts/module.pr
   return findings;
 }
 
+const RUNTIME_INTERFACE_BLOCK_RE = /<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:<\/strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*<\/summary\s*>\s*```json\b\s*([\s\S]*?)\s*```\s*<\/details\s*>/gi;
+
+export function collectInterfaceStalenessFindings(text, { path = 'prompts/module.prompt.md' } = {}) {
+  const raw = String(text ?? '');
+  if (!/<details\b/i.test(raw) || !/Runtime\s+interface/i.test(raw)) return [];
+  const matches = [...raw.matchAll(RUNTIME_INTERFACE_BLOCK_RE)];
+  if (!matches.length) return [];
+  const expectedDigest = createHash('sha256')
+    .update(Buffer.from(raw.replace(RUNTIME_INTERFACE_BLOCK_RE, ''), 'utf8'))
+    .digest('hex');
+  const findings = [];
+  for (const m of matches) {
+    let parsed;
+    try {
+      parsed = JSON.parse(m[1]);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    if (typeof parsed.prose_sha256 !== 'string') continue;
+    if (parsed.prose_sha256 !== expectedDigest) {
+      const idx = m.index ?? 0;
+      const line = raw.slice(0, idx).split('\n').length;
+      findings.push({
+        filePath: path,
+        line,
+        order: 1,
+        code: 'interface-stale',
+        category: 'runtime interface',
+        defaultSeverity: 'error',
+        detail: formatTeachingDetail({
+          invariant: `${path} has an embedded Runtime interface block with stale prose_sha256 ("${parsed.prose_sha256}" !== "${expectedDigest}")`,
+          fix: `Refresh prose_sha256 in ${path} to "${expectedDigest}" or remove the legacy embedded Runtime interface block to use plain-prose mode`,
+          rerun: 'pdd lint',
+        }),
+      });
+    }
+  }
+  return findings;
+}
+
 export const lintPromptStructure = (text, opts = {}) => collectPromptStructureFindings(text, opts).map(r => r.warning);
 
 export function collectPromptDependencyFindings({ targetPrompts, allVisibleFiles, getPromptText, realRoot = null }) {
@@ -275,57 +317,84 @@ export function collectPromptDependencyFindings({ targetPrompts, allVisibleFiles
     return deduped;
   };
 
-  // `inverted-native-only-dependency`: each direct `## Dependencies` link from a checkable prompt to a native-only prompt, once.
+  // Single deduplicated `inverted-native-only-dependency` check with transitive DFS over `## Dependencies`.
   for (const promptPath of targetPrompts) {
     if (isPromptNativeOnly(promptPath)) continue;
-    for (const dep of getAdj(promptPath)) {
-      if (!isPromptNativeOnly(dep)) continue;
-      findings.push({
-        filePath: promptPath,
-        line: edgeLine.get(`${promptPath}->${dep}`) ?? 1,
-        order: 3,
-        code: 'inverted-native-only-dependency',
-        category: 'prompt dependency',
-        defaultSeverity: 'warn',
-        detail: formatTeachingDetail({
-          invariant: `Checkable prompt "${promptPath}" lists native-only prompt "${dep}" under ## Dependencies (layering inversion: pure/checkable domain prompts must not import native-only host/IO adapters)`,
-          fix: `Invert the dependency by declaring an injected port in ${promptPath} and having ${dep} depend on ${promptPath} instead, or mark ${promptPath} with \`kind: native-only\` if it genuinely owns host IO`,
-          rerun: 'pdd lint',
-        }),
-      });
+    const seen = new Set([promptPath]);
+    const queue = [];
+    for (const firstDep of getAdj(promptPath)) {
+      queue.push({ node: firstDep, firstHop: firstDep, chain: [promptPath, firstDep] });
+      seen.add(firstDep);
+    }
+    const reportedNative = new Set();
+    while (queue.length > 0) {
+      const { node, firstHop, chain } = queue.shift();
+      if (isPromptNativeOnly(node)) {
+        if (!reportedNative.has(node)) {
+          reportedNative.add(node);
+          const viaNote = chain.length > 2 ? ` transitively via ${chain.slice(1, -1).join(' -> ')}` : '';
+          findings.push({
+            filePath: promptPath,
+            line: edgeLine.get(`${promptPath}->${firstHop}`) ?? 1,
+            order: 3,
+            code: 'inverted-native-only-dependency',
+            category: 'prompt dependency',
+            defaultSeverity: 'warn',
+            detail: formatTeachingDetail({
+              invariant: `Checkable prompt "${promptPath}" depends${viaNote} on native-only prompt "${node}" (layering inversion: pure/checkable domain prompts must not import native-only host/IO adapters)`,
+              fix: `Invert the dependency by declaring an injected port in ${promptPath} and having ${node} depend on ${promptPath} instead, or mark ${promptPath} with \`kind: native-only\` if it genuinely owns host IO`,
+              rerun: 'pdd lint',
+            }),
+          });
+        }
+        continue;
+      }
+      for (const nextDep of getAdj(node)) {
+        if (!seen.has(nextDep)) {
+          seen.add(nextDep);
+          queue.push({ node: nextDep, firstHop, chain: [...chain, nextDep] });
+        }
+      }
     }
   }
 
-  // `prompt-dependency-cycle`: one finding per cycle group (strongly connected prompts, Tarjan) holding a prompt in scope.
-  const index = new Map(), low = new Map(), onStack = new Set(), stack = [];
-  const strongConnect = u => {
-    index.set(u, index.size);
-    low.set(u, index.get(u));
+  // `prompt-dependency-cycle` over `## Dependencies` edges only.
+  const state = new Map();
+  const stack = [];
+  const reported = new Set();
+  const dfs = u => {
+    state.set(u, 1);
     stack.push(u);
-    onStack.add(u);
     for (const v of getAdj(u)) {
-      if (!index.has(v)) { strongConnect(v); low.set(u, Math.min(low.get(u), low.get(v))); }
-      else if (onStack.has(v)) low.set(u, Math.min(low.get(u), index.get(v)));
+      if (state.get(v) === 1) {
+        const cyclePath = [...stack.slice(stack.indexOf(v)), v];
+        if (!cyclePath.some(node => targetSet.has(node))) continue;
+        let reportFrom = u;
+        let reportTo = v;
+        if (!targetSet.has(reportFrom)) {
+          const idx = cyclePath.findIndex(node => targetSet.has(node));
+          reportFrom = cyclePath[idx];
+          reportTo = cyclePath[idx + 1] ?? v;
+        }
+        const key = `${reportFrom}->${reportTo}`;
+        if (!reported.has(key)) {
+          reported.add(key);
+          findings.push({
+            filePath: reportFrom,
+            line: edgeLine.get(key) ?? 1,
+            order: 4,
+            code: 'prompt-dependency-cycle',
+            category: 'prompt dependency',
+            defaultSeverity: 'warn',
+            detail: `Prompt dependency cycle detected (${cyclePath.join(' -> ')}). Break the cycle by extracting a shared contract or inverting the dependency over an injected port.`,
+            fix: `Break the dependency cycle "${reportFrom} -> ${reportTo}" by extracting a shared contract or injecting a <port>.<op> interface`,
+          });
+        }
+      } else if (!state.get(v)) dfs(v);
     }
-    if (low.get(u) !== index.get(u)) return;
-    const group = [];
-    let v;
-    do { v = stack.pop(); onStack.delete(v); group.push(v); } while (v !== u);
-    const from = group.length > 1 ? group.filter(node => targetSet.has(node)).sort()[0] : null;
-    if (!from) return;
-    const members = new Set(group);
-    const to = getAdj(from).find(node => members.has(node));
-    findings.push({
-      filePath: from,
-      line: edgeLine.get(`${from}->${to}`) ?? 1,
-      order: 4,
-      code: 'prompt-dependency-cycle',
-      category: 'prompt dependency',
-      defaultSeverity: 'warn',
-      detail: `Prompt dependency cycle among ${group.length} prompts (${[...members].sort().join(', ')}). Break the cycle by extracting a shared contract or inverting the dependency over an injected port.`,
-      fix: `Break the dependency cycle starting at "${from} -> ${to}" by extracting a shared contract or injecting a <port>.<op> interface`,
-    });
+    stack.pop();
+    state.set(u, 2);
   };
-  for (const promptPath of targetPrompts) if (!index.has(promptPath)) strongConnect(promptPath);
+  for (const promptPath of targetPrompts) if (!state.get(promptPath)) dfs(promptPath);
   return findings;
 }

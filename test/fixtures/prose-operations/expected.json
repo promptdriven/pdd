@@ -27,6 +27,12 @@
     "interface_only",
     "second_entry"
   ],
+  "legacy-interface.md": [
+    "legacy_read"
+  ],
+  "legacy-top-level.md": [
+    "legacy_export"
+  ],
   "links.md": [
     "CaseName",
     "casename",
