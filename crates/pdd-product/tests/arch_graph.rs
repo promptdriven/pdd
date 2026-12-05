@@ -234,6 +234,24 @@ fn multi_part_product_reads_parts_boundaries_and_world_writers() {
         .collect();
     assert_eq!(parts, ["barista", "phone", "server"]);
     assert_eq!(node(&g, "prompts/phone/phone.prompt.md")["part"], "phone");
+    // Code takes its owning prompt's part, never a part guessed from its own folder.
+    assert_eq!(node(&g, "src/server/orders.ts")["part"], "server");
+    // Owners in two different parts give no part.
+    assert!(node(&g, "src/shared/ids.ts").get("part").is_none());
+    assert!(has_edge(
+        &g,
+        "prompts/phone/phone.prompt.md",
+        "src/shared/ids.ts",
+        "owns_code",
+        None
+    ));
+    assert!(has_edge(
+        &g,
+        "prompts/server/server.prompt.md",
+        "src/shared/ids.ts",
+        "owns_code",
+        None
+    ));
     let boundary = &g["boundaries"][0];
     assert_eq!(boundary["from"], "phone");
     assert_eq!(boundary["to"], "server");
