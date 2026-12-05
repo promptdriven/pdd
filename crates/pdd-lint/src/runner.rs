@@ -96,6 +96,39 @@ pub fn format_offline_summary(
     )
 }
 
+fn write_lint_failure(
+    json: bool,
+    metrics: bool,
+    msg: &str,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
+    if json {
+        let payload = LocalLintPayload {
+            schema_version: "pdd.local-lint.v1",
+            ok: false,
+            exit_code: 2,
+            local_only: true,
+            summary_line: msg.to_string(),
+            counts: ProjectLintCounts::default(),
+            metrics: metrics.then_some(LintMetrics { prompts: &[] }),
+            problems: vec![msg.to_string()],
+            unmatched: None,
+            warnings: Vec::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            diff: None,
+        };
+        stdout_buf.push_str(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        ));
+    } else {
+        stderr_buf.push_str(&format!("{msg}\n"));
+    }
+    2
+}
+
 pub fn run_local_lint(req: &LocalLintRequest<'_>) -> i32 {
     run_local_lint_with_no_git(req, false)
 }
@@ -220,30 +253,7 @@ fn run_lint(
     };
     let Ok(repo_files) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
-        if req.json {
-            let payload = LocalLintPayload {
-                schema_version: "pdd.local-lint.v1",
-                ok: false,
-                exit_code: 2,
-                local_only: true,
-                summary_line: msg.to_string(),
-                counts: ProjectLintCounts::default(),
-                metrics: metrics.then_some(LintMetrics { prompts: &[] }),
-                problems: vec![msg.to_string()],
-                unmatched: None,
-                warnings: Vec::new(),
-                findings: Vec::new(),
-                notes: Vec::new(),
-                diff: None,
-            };
-            stdout_buf.push_str(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&payload).unwrap_or_default()
-            ));
-        } else {
-            stderr_buf.push_str(&format!("{msg}\n"));
-        }
-        return 2;
+        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
     };
     let resolved_diff_base: Option<&str> = req
         .diff
@@ -505,8 +515,13 @@ fn run_lint(
                 }
             }
             Err(error) => {
-                stderr_buf.push_str(&format!("Local lint failed. Reason: {}\n", error.message()));
-                return 2;
+                return write_lint_failure(
+                    req.json,
+                    metrics,
+                    &format!("Local lint failed. Reason: {}", error.message()),
+                    stdout_buf,
+                    stderr_buf,
+                );
             }
         }
     }

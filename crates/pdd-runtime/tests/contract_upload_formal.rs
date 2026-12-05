@@ -298,3 +298,86 @@ fn projected_j0_contracts_keep_original_section_boundaries() {
         }
     }
 }
+
+/// Each heading's parent in an ATX outline, keyed by heading line.
+fn parents(text: &str) -> Vec<(String, Option<String>)> {
+    let mut open = Vec::<(usize, String)>::new();
+    let mut out = Vec::new();
+    for line in text.lines().filter(|line| line.starts_with('#')) {
+        let level = line.chars().take_while(|c| *c == '#').count();
+        while open.last().is_some_and(|(l, _)| *l >= level) {
+            open.pop();
+        }
+        out.push((line.to_owned(), open.last().map(|(_, h)| h.clone())));
+        open.push((level, line.to_owned()));
+    }
+    out
+}
+
+#[test]
+fn projected_sections_never_nest_under_a_wrong_parent() {
+    use pdd_core::discovery::contract_sections::project_contract;
+
+    let body = |name: &str| format!("Text under {name} {}\n", "x".repeat(200));
+    let cases = [
+        (
+            "rv-h4-then-h3",
+            vec![
+                "# Title",
+                "## Q",
+                "### Q1",
+                "## A",
+                "### M",
+                "#### Deep",
+                "## B",
+                "### N",
+                "## C",
+            ],
+            vec!["q", "deep", "n"],
+            vec![
+                ("# Title", None),
+                ("## Q", Some("# Title")),
+                ("### Q1", Some("## Q")),
+                ("## A", Some("# Title")),
+                ("#### Deep", Some("## A")),
+                ("## B", Some("# Title")),
+                ("### N", Some("## B")),
+            ],
+        ),
+        (
+            "rv-preamble-h1",
+            vec!["## Pre", "# Title", "## X", "### Y", "## Z"],
+            vec!["pre", "y"],
+            vec![
+                ("## Pre", None),
+                ("# Title", None),
+                ("### Y", Some("# Title")),
+            ],
+        ),
+        (
+            "rv-h1-after-all",
+            vec!["## P", "## Q", "### R", "# T", "## S"],
+            vec!["p", "r"],
+            vec![("## P", None), ("## Q", None), ("### R", Some("## Q"))],
+        ),
+        (
+            "rv-second-h1",
+            vec!["# One", "## Skip", "# Two", "## Kept"],
+            vec!["kept"],
+            vec![("# One", None), ("# Two", None), ("## Kept", Some("# Two"))],
+        ),
+    ];
+    for (name, headings, selectors, want) in cases {
+        let text: String = headings
+            .iter()
+            .map(|h| format!("{h}\n{}\n", body(h)))
+            .collect();
+        let selectors: Vec<String> = selectors.iter().map(|s| s.to_string()).collect();
+        let projected = project_contract(&text, &selectors).expect(name);
+        let want: Vec<_> = want
+            .iter()
+            .map(|(h, p)| (h.to_string(), p.map(str::to_owned)))
+            .collect();
+        assert_eq!(parents(&projected), want, "{name}:\n{projected}");
+    }
+}

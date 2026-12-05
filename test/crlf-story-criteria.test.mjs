@@ -272,12 +272,11 @@ test('CRLF Bug #1 (CLI E2E): pdd status --json, status --files --json, and lint 
   assert.equal(crlfFilesDoc.stories.length, lfFilesDoc.stories.length);
   assert.deepEqual(crlfFilesDoc.stories, lfFilesDoc.stories);
 
-  // Offline lint reads the CRLF Story like LF. The runtime preflight that pdd lint also runs may still refuse
-  // this test, because runtime-client's own Story parser is LF-only; pdd test refuses it the same way.
   const crlfLint = runPdd(['lint', '--json']);
-  assert.ok([0, 1].includes(crlfLint.status), crlfLint.stderr);
+  assert.equal(crlfLint.status, 0, crlfLint.stderr);
   const crlfLintDoc = JSON.parse(crlfLint.stdout);
-  assert.deepEqual(crlfLintDoc.findings.filter(f => f.category !== 'runtime preflight'), []);
+  assert.equal(crlfLintDoc.ok, true);
+  assert.deepEqual(crlfLintDoc.problems, []);
 
   // Also prove `pdd test --affected --files --json` selects a CRLF Story (when no preceding
   // numbered flow triggers upstream runtime-client's own LF-only storyCriteria copy).

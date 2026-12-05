@@ -392,17 +392,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
     JSON.stringify({
       status: 'draft',
       prose_sha256: sha,
-      entries: [{
-        operation: 'calc',
-        input_schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
-        result_schema: {
-          type: 'object',
-          properties: { ok: { type: 'boolean' }, subtotal: { type: 'integer' }, total: { type: 'integer' } },
-          required: ['ok', 'subtotal', 'total'],
-          additionalProperties: false,
-        },
-        errors: [],
-      }],
+      entries: [{ operation: 'calc', input_schema: { type: 'object' }, result_schema: { type: 'object' }, errors: [] }],
       calls: [],
       resources: [],
       limits: { max_steps: 1, max_model_calls: 1 },
@@ -415,7 +405,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
   const baseBody = 'Computes exact integer totals.';
   const realSha = proseSha256(makePrompt(baseBody, '0'.repeat(64)));
 
-  // A stale interface, invalid compact check and compiled test without story_path.
+  // 1) Stale prose_sha256 + bad integer_relation + nested scenario without story_path
   writeFileSync(join(dir, 'prompts', 'invoice.prompt.md'), makePrompt(baseBody, 'a'.repeat(64)));
   writeFileSync(join(dir, 'user_stories', 'invoice.md'), '# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n');
   writeFileSync(join(dir, 'tests', 'invoice.json'), JSON.stringify({
@@ -435,7 +425,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
         op: 'integer_relation',
         value: {
           compare: 'eq',
-          left: { sum: [{ field: '/subtotal' }, { integer: '1' }] },
+          left: { sum: [{ field: 'subtotal' }, { integer: 1 }] },
           right: { field: '/total' },
         },
       }],
@@ -454,7 +444,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
       checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
     }],
   }, null, 2));
-  // Short JSON can infer its Story. Its invalid relation must be refused by the compiler.
+  // Nested Short JSON scenario (primary authoring format) omitting story_path must ALSO trigger pdd-no-story.
   writeFileSync(join(dir, 'runtime', 'user_stories', 'nested_short.md'), '# Nested Short\n\n## Acceptance criteria\n\n1. Short works.\n');
   writeFileSync(join(dir, 'runtime', 'tests', 'nested_short.json'), JSON.stringify({
     entry_path: 'prompts/invoice.prompt.md',
@@ -462,11 +452,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
       id: 's1',
       op: 'calc',
       input: {},
-      checks: [['AC1', 'result', '', 'integer_relation', {
-        compare: 'eq',
-        left: { sum: [{ field: 'subtotal' }, { integer: 1 }] },
-        right: { field: '/total' },
-      }]],
+      checks: [['AC1', 'result', '/ok', '=', true]],
     }],
   }, null, 2));
 
@@ -477,9 +463,9 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
   assert.ok(badRep.problems.some(p => /interface-stale/.test(p)), `missing interface-stale: ${JSON.stringify(badRep.problems)}`);
   assert.ok(badRep.problems.some(p => /integer_relation/.test(p)), `missing integer_relation: ${JSON.stringify(badRep.problems)}`);
   assert.ok(badRep.problems.some(p => /runtime\/tests\/nested\.json.*pdd-no-story/.test(p)), `missing compiled pdd-no-story: ${JSON.stringify(badRep.problems)}`);
-  assert.ok(!badRep.findings.some(f => f.path === 'runtime/tests/nested_short.json' && f.code === 'pdd-no-story'));
+  assert.ok(badRep.problems.some(p => /runtime\/tests\/nested_short\.json.*pdd-no-story/.test(p)), `missing Short JSON pdd-no-story: ${JSON.stringify(badRep.problems)}`);
 
-  // The three fixes clear all lint errors.
+  // 2) Fix all four -> offline pdd lint passes cleanly!
   writeFileSync(join(dir, 'prompts', 'invoice.prompt.md'), makePrompt(baseBody, realSha));
   writeFileSync(join(dir, 'tests', 'invoice.json'), JSON.stringify({
     schema_version: 'prompt-runtime.program-scenario.v1',
@@ -518,6 +504,7 @@ test('Item 4 (#3821): offline pdd lint catches interface-stale prose_sha256, inv
     }],
   }, null, 2));
   writeFileSync(join(dir, 'runtime', 'tests', 'nested_short.json'), JSON.stringify({
+    story_path: 'runtime/user_stories/nested_short.md',
     entry_path: 'prompts/invoice.prompt.md',
     steps: [{
       id: 's1',

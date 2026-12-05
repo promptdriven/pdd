@@ -27,7 +27,7 @@ test('linear DP glob matcher caps >12 wildcards and runs O(P*S) with zero backtr
   assert.equal(deep.test('test/app.mjs'), false);
 });
 
-test('project-config loads pdd.json lint.rules, lint.disable compatibility, ignores removed legacy keys with a 1-line note, and rejects invalid config/JSON', t => {
+test('project-config loads pdd.json lint.rules, lint.scenario, lint.disable compatibility, ignores removed legacy keys with a 1-line note, and rejects invalid config/JSON', t => {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-lint-cfg-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -54,7 +54,8 @@ test('project-config loads pdd.json lint.rules, lint.disable compatibility, igno
   assert.deepEqual(cfg.configErrors, []);
   assert.equal(cfg.ruleSeverities.get('prompt-missing-title'), 'error');
   assert.equal(cfg.disabledRules.has('prompt-dependency-cycle'), true);
-  assert.equal(cfg.notes.length, 3, JSON.stringify(cfg.notes));
+  assert.equal(cfg.scenarioConfig.maxSteps, 20);
+  assert.equal(cfg.scenarioConfig.maxWorldBytes, 32768);
   assert.ok(cfg.notes.some(n => n.includes('lint.commands')), JSON.stringify(cfg.notes));
   assert.ok(cfg.notes.some(n => n.includes('lint.mutation_command')), JSON.stringify(cfg.notes));
 

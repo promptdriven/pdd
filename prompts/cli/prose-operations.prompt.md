@@ -11,10 +11,12 @@ operation declarations. The shared fixtures record results from that parser.
 ## Operations
 
 `parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String>`
-returns distinct, case-preserved names sorted by string order. A nonempty
-embedded interface `entries` array takes precedence. Return only its nonempty
-string `operation` values, even if none of the entries provide one. Otherwise
-read the prompt's raw Markdown.
+returns distinct, case-preserved names sorted by string order. Prefer a parsed
+details-style Runtime interface object. If there is none, read the first legacy
+`<pdd-interface>` JSON object and use its `runtime` object when present, or its
+top-level `entries` otherwise. A nonempty `entries` array takes precedence over
+prose. Return only its nonempty string `operation` values, even if none of the
+entries provide one. Otherwise read the prompt's raw Markdown.
 
 Only level-two Operations, Interface, API, Commands, Functions, Methods, and
 Handlers sections, with the authority's optional Public prefix and heading
