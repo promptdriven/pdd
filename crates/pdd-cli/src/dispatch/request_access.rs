@@ -249,7 +249,7 @@ fn setup_status_lines(snapshot: &Value) -> Option<Vec<String>> {
             if !reason.is_empty() {
                 lines.push(format!("Reason: {reason}"));
             }
-            lines.push("Update your request with pdd request-access.".to_owned());
+            lines.push("Update your request at https://promptdriven.ai/access.".to_owned());
             Some(lines)
         }
         _ => None,
@@ -335,7 +335,7 @@ mod tests {
             Some(vec![
                 "PDD Cloud access: not approved.".to_owned(),
                 "Reason: Add detail".to_owned(),
-                "Update your request with pdd request-access.".to_owned(),
+                "Update your request at https://promptdriven.ai/access.".to_owned(),
             ])
         );
         assert_eq!(lines(json!({ "status": "not_requested" })), None);

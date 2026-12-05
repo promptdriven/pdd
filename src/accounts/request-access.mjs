@@ -134,7 +134,7 @@ export async function offerAccessFromSetup({ cwd, env, stdin, stdout, request = 
     if (snapshot.status === 'rejected') {
       say('PDD Cloud access: not approved.');
       if (snapshot.rejection_reason) say('Reason: ' + display(snapshot.rejection_reason));
-      return say('Update your request with pdd request-access.');
+      return say('Update your request at https://promptdriven.ai/access.');
     }
     say('Join the PDD Cloud waitlist as @' + display(snapshot.github_login) + '.');
     say('Terms of Service (' + display(snapshot.current_terms_version) + '): ' + TERMS);
