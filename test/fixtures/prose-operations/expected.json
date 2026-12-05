@@ -1,0 +1,69 @@
+{
+  "bullets.md": [
+    "Counter.increment",
+    "archive_record",
+    "current_records",
+    "list_records",
+    "records_query"
+  ],
+  "crlf.md": [
+    "plain_export",
+    "tab_export",
+    "tab_numbered_export"
+  ],
+  "headings.md": [
+    "Counter.increment",
+    "close_order",
+    "create_order",
+    "get_user",
+    "main",
+    "open_order"
+  ],
+  "hidden.md": [
+    "in_comment",
+    "visible_op"
+  ],
+  "interface-entries.md": [
+    "interface_only",
+    "second_entry"
+  ],
+  "links.md": [
+    "CaseName",
+    "casename",
+    "heading_link_description",
+    "inside_inline",
+    "link_description"
+  ],
+  "mixed.md": [
+    "cancel_job",
+    "list_jobs",
+    "main",
+    "nested_under_calls",
+    "ordinary_job",
+    "poll_job",
+    "read_job",
+    "rebuild_job",
+    "refresh_job",
+    "resume_job",
+    "retry_job",
+    "start_job",
+    "stop_job",
+    "validate_job"
+  ],
+  "nested.md": [
+    "after_examples",
+    "after_inputs",
+    "get_order",
+    "same_depth_as_nested_resource"
+  ],
+  "no-operations.md": [],
+  "tables.md": [
+    "Counter.reset",
+    "after_table",
+    "fetch_record",
+    "headerless_row",
+    "save_record",
+    "single_pipe_line",
+    "update_record"
+  ]
+}
