@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Runs unmodified `old pdd upgrade` inside the shared sandbox, redirecting ONLY GitHub release
+// Runs the installed PDD updater inside the shared sandbox, redirecting GitHub release
 // metadata + npm install spec to the exact local candidate tarball. When candidate version <= old
 // version (normal PR before version bump), bumps only `package/package.json` patch+1 in a temp
-// copy so `old pdd upgrade` exercises the real upgrade & post-upgrade skill sync path (#3645).
+// copy to exercise the real update and post-update skill sync path (#3645).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { installedUpdateCommand, stageRelease } from './stage-release.mjs';
 
 const [oldCmd, candSpec, sbx] = process.argv.slice(2);
 if (!oldCmd || !candSpec || !sbx) { console.error('Usage: pdd-upgrade.mjs <old-cmd> <cand-art> <sandbox>'); process.exit(2); }
@@ -54,31 +55,14 @@ import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2).map(a =>
   /^(?:github:promptdriven\\/pdd|@promptdriven\\/pdd(?:@|$))/.test(a) ? ${JSON.stringify(targetTarball)} : a
 );
-const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit', env: process.env });
+const r = spawnSync(${JSON.stringify(realNpm)}, args, { stdio: 'inherit' });
 process.exit(r.status ?? 1);
 `);
 chmodSync(npmShim, 0o755);
 
-const fetchShim = join(shimDir, 'fetch-shim.mjs');
-writeFileSync(fetchShim, `
-const origFetch = globalThis.fetch;
-globalThis.fetch = async (url, init) => {
-  if (String(url).includes('api.github.com/repos/promptdriven/pdd/releases')) {
-    return new Response(JSON.stringify([{
-      tag_name: 'alpha-v${targetVersion}',
-      draft: false,
-      prerelease: false,
-      published_at: '2026-11-25T00:00:00Z',
-    }]), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-  return origFetch(url, init);
-};
-`);
-
-const env = { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, NODE_OPTIONS: `--import=${fetchShim}` };
-delete env.PDD_NO_UPDATE_CHECK;
-
-const res = spawnSync(oldCmd, ['upgrade'], { env, encoding: 'utf8', timeout: 180_000 });
+const command = installedUpdateCommand(oldCmd);
+const env = stageRelease(process.env, { shimDir, targetVersion, command });
+const res = spawnSync(oldCmd, [command], { env, encoding: 'utf8', timeout: 180_000 });
 if (res.stdout) process.stdout.write(res.stdout);
 if (res.stderr) process.stderr.write(res.stderr);
 process.exit(res.status ?? 1);

@@ -74,7 +74,7 @@ test('removed: every check, try, simulate, or sim argv, also after help, is one 
   t.diagnostic(`bounds: ${SAMPLES.length} option samples; ${count} removed argv (check, try, simulate, sim + help prefixes)`);
 });
 
-test('quiet: -V parses like --version with no notice, and test --lint refuses cleanly', async t => {
+test('quiet aliases parse like their main commands with no notice, and test --lint refuses cleanly', async t => {
   let good = 0, bad = 0;
   for (const { quiet, main } of QUIET) for (const tail of tails(HEADS[words(main)], false)) {
     const short = parse([...quiet, ...tail]), current = parse([...main, ...tail]), argv = label([...quiet, ...tail]);
@@ -119,6 +119,19 @@ test('removed names run nothing on runPdd', async t => {
   assert.deepEqual(calls, []); assert.equal(fetches, 0, 'no interpreter call');
   assert.equal(existsSync(marker), false, 'no gh call'); assert.equal(existsSync(state), false, 'no saved state');
   t.diagnostic(`bounds: ${count} removed argv on runPdd; 0 runner calls, 0 fetches, 0 gh calls`);
+});
+
+test('unknown command diagnostics also apply to help requests', async () => {
+  for (const command of ['upgrade', 'statis']) {
+    for (const flags of [[], ['--help'], ['-h'], ['-help']]) {
+      const argv = [command, ...flags];
+      const stdout = sink(), stderr = sink();
+      assert.equal(await runPdd(argv, { stdout, stderr }), 2, label(argv));
+      assert.equal(stdout.text, '', label(argv));
+      assert.match(stderr.text, /Unknown command/i, label(argv));
+      assert.ok(stderr.text.includes(command), label(argv));
+    }
+  }
 });
 
 // Every help argv: the root, every catalog prefix, direct `.`, and quiet forms. Output names no removed command or Simulator.
@@ -186,7 +199,7 @@ test('shell completion offers no removed or quiet name in any context', t => {
       }
     });
     const at = context => all[contexts.findIndex(item => words(item) === context)];
-    for (const name of ['test', 'lint']) assert.ok(at('').includes(name), `${shell}: root offers ${name}`);
+    for (const name of ['test', 'lint', 'update']) assert.ok(at('').includes(name), `${shell}: root offers ${name}`);
     assert.deepEqual(at('--tab').sort(), ['call', 'screen', 'terminal', 'world']);
   }
   t.diagnostic(`bounds: ${contexts.length} contexts x ${SHELLS.join(', ')}`);

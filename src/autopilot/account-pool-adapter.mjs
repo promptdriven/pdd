@@ -149,7 +149,7 @@ export async function acquireProviderAccount(rawOpts = {}, extraPorts = {}) {
     return { env: env && typeof env === 'object' ? { ...env } : {}, lease: null, skippedCreditCount: 0, status: 'none', extraArgs: [] };
   }
   if (Array.isArray(opts.accounts)) return acquireInlineAccounts({ poolKind, accounts: opts.accounts, env, stateRoot: opts.stateRoot, cwd, nowMs, nowFn, fs, ports });
-  const cloudActive = CLOUD_PROVIDERS.includes(poolKind) && !opts.pool && !opts.poolPath
+  const cloudActive = poolKind !== 'agy' && CLOUD_PROVIDERS.includes(poolKind) && !opts.pool && !opts.poolPath
     && (ports.isCloudAccountsActive ?? isCloudAccountsActive)({ env, poolPath: opts.poolPath, provider: poolKind }, { ...ports, fs });
   return cloudActive
     ? acquireCloudAccount({ poolKind, env, stateRoot: opts.stateRoot, cwd, holderId: opts.holderId ?? 'autopilot', nowMs, nowFn, fs, ports })

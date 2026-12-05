@@ -1,6 +1,6 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.1.60",
+  "version": "0.1.63",
   "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
   "type": "module",
   "repository": {
@@ -14,7 +14,8 @@
   "bin": {
     "pdd": "bin/pdd.mjs",
     "pdd-codex": "bin/pdd-codex.mjs",
-    "pdd-claude": "bin/pdd-claude.mjs"
+    "pdd-claude": "bin/pdd-claude.mjs",
+    "pdd-agy": "bin/pdd-agy.mjs"
   },
   "files": [
     "README.md",

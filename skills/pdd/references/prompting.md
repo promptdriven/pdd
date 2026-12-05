@@ -20,7 +20,7 @@ Make every observable input and output field, unit, and error shape explicit:
 - Without a shared `$contract` schema, name every input/output field and type (never write bare untyped `"object"` — list concrete properties or explicitly say `"open object"`). Avoid polymorphic write-port payloads; split distinct shapes into separate `<port>.<op>` operations or a tagged envelope.
 - Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table or `flowchart TD` Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences — such as a CSS design-token fence (up to ~40 lines) under `## Appearance` or declarative `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas — are allowed; keep imperative implementation code dumps out of prompts.
+- Use a compact Markdown table or `flowchart TD` Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences — such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas — are allowed; keep imperative implementation code dumps out of prompts.
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 

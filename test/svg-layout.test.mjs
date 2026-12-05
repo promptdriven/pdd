@@ -24,6 +24,14 @@ test('valid linked .ui.svg drawing passes cleanly without prose control/label/re
   assert.deepEqual(lintSvgLayouts(drawing(t, prose, svg)), []);
 });
 
+test('lint skips SVG link-style advice and still checks the drawing', t => {
+  const prose = '# Layout\n\n## Appearance\n\n[Drawing](game.ui.svg)\n';
+  const setup = drawing(t, prose, '<svg viewBox="0 0 100 100"/>');
+  assert.deepEqual(lintRepoProject(setup).findings, []);
+  writeFileSync(join(setup.root, 'game.ui.svg'), '<svg><script/></svg>');
+  assert.deepEqual(lintRepoProject(setup).findings.map(finding => finding.code), ['svg-unsafe-content']);
+});
+
 test('reference links deduplicate and prompt selection scopes cleanly', t => {
   const prose = '# Appearance\n\n![layout][start]\n[Same](game.ui.svg#screen)\n[start]: game.ui.svg\n[External](https://example.test/no.ui.svg)';
   const setup = drawing(t, prose, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 100"></svg>');

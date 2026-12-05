@@ -9,7 +9,7 @@ import { formatGitRequiredError, plural, pluralWord, shortenHomePath } from '../
 import { setupAgentMcp } from '../src/agent-mcp-setup.mjs';
 import { initProject } from '../src/project-setup.mjs';
 import { formatDoctorReport, runDoctor } from '../src/setup/doctor.mjs';
-import { runCliUpgrade } from '../src/setup/cli-upgrade.mjs';
+import { runCliUpdate } from '../src/setup/cli-update.mjs';
 import { runProve } from '../src/core/prove.mjs';
 import { runCompiledTest } from '../src/compiled-test.mjs';
 import { runTargetBoth } from '../src/core/target-both.mjs';
@@ -383,14 +383,14 @@ test('pdd test --blind-build deduplicates skip reasons, exits 2 when binary miss
   assert.equal(childEnvSeen?.GH_TOKEN, undefined);
 });
 
-test('pdd upgrade shortens checkout path under $HOME, screen formatter shows repo-relative path, and focused --help works across all updated commands', async t => {
+test('pdd update shortens checkout path under $HOME, screen formatter shows repo-relative path, and focused --help works across all updated commands', async t => {
   const sandbox = tempDir(t, 'pdd-ux-misc-');
   const home = join(sandbox, 'home');
   const checkout = join(home, 'dev/pdd');
   mkdirSync(join(checkout, '.git'), { recursive: true });
 
   const upErr = sink();
-  const upRes = await runCliUpgrade({ packageRoot: checkout, home, env: { HOME: home }, stdout: sink(), stderr: upErr });
+  const upRes = await runCliUpdate({ packageRoot: checkout, home, env: { HOME: home }, stdout: sink(), stderr: upErr });
   assert.equal(upRes.exitCode, 1);
   assert.match(upErr.text, /~\/dev\/pdd/);
   assert.equal(upErr.text.includes(home), false);
@@ -405,9 +405,9 @@ test('pdd upgrade shortens checkout path under $HOME, screen formatter shows rep
   assert.match(screenText, /Screen vs drawing \(prompts\/app\.ui\.svg, 800 × 600\)/);
   assert.ok(screenText.includes('| #header-bar |'));
 
-  // Concise focused --help checks for upgrade, doctor, prove, init, setup
+  // Concise focused --help checks for update, doctor, prove, init, setup
   for (const [argv, pattern] of [
-    [['upgrade', '--help'], /--main/],
+    [['update', '--help'], /--main/],
     [['doctor', '--help'], /Exit codes:/],
     [['prove', '--help'], /Bug-fix proof/],
     [['init', '--help'], /Optional for teams/],
@@ -419,7 +419,7 @@ test('pdd upgrade shortens checkout path under $HOME, screen formatter shows rep
     assert.match(out.text, pattern);
   }
   const upHelp = sink();
-  await runPdd(['upgrade', '--help'], { stdout: upHelp, stderr: sink() });
+  await runPdd(['update', '--help'], { stdout: upHelp, stderr: sink() });
   assert.equal(upHelp.text.trimEnd().split('\n').length, 4);
   void spawnSync;
 });

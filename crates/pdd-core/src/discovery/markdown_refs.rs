@@ -1,8 +1,10 @@
-use crate::prompt_meta::interface_blocks;
-use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_basename, posix_dirname};
+use crate::prompt_meta::{interface_blocks, strip_prompt_metadata_preserving_lines};
+use pdd_infra::path::{
+    is_blocked_secret_path, is_canonical_repo_path, join_posix, posix_basename, posix_dirname,
+};
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -195,6 +197,10 @@ pub fn strip_frontmatter_and_interfaces(text: &str) -> String {
 /// Mask fenced code blocks, HTML comments, and inline backtick code spans with spaces,
 /// preserving exact byte length and newline positions.
 pub fn mask_markdown_prose(text: &str) -> String {
+    mask_markdown_prose_with_code(text, |_, _| {})
+}
+
+fn mask_markdown_prose_with_code(text: &str, mut on_code: impl FnMut(usize, &str)) -> String {
     let bytes = text.as_bytes();
     let mut masked = bytes.to_vec();
     let len = bytes.len();
@@ -228,7 +234,7 @@ pub fn mask_markdown_prose(text: &str) -> String {
                     *b = b' ';
                 }
                 in_comment = false;
-                mask_inline_spans(text, pos + close_rel + 3, end, &mut masked);
+                mask_inline_spans(text, pos + close_rel + 3, end, &mut masked, &mut on_code);
             } else {
                 for b in &mut masked[pos..end] {
                     *b = b' ';
@@ -246,14 +252,14 @@ pub fn mask_markdown_prose(text: &str) -> String {
                     *b = b' ';
                 }
             } else {
-                mask_inline_spans(text, pos, end, &mut masked);
+                mask_inline_spans(text, pos, end, &mut masked, &mut on_code);
             }
         } else if leading_spaces <= 3 && trimmed_start.starts_with("<!--") {
             if let Some(close_rel) = line.find("-->") {
                 for b in &mut masked[pos..pos + close_rel + 3] {
                     *b = b' ';
                 }
-                mask_inline_spans(text, pos + close_rel + 3, end, &mut masked);
+                mask_inline_spans(text, pos + close_rel + 3, end, &mut masked, &mut on_code);
             } else {
                 in_comment = true;
                 for b in &mut masked[pos..end] {
@@ -261,7 +267,7 @@ pub fn mask_markdown_prose(text: &str) -> String {
                 }
             }
         } else {
-            mask_inline_spans(text, pos, end, &mut masked);
+            mask_inline_spans(text, pos, end, &mut masked, &mut on_code);
         }
 
         if end < len {
@@ -278,7 +284,13 @@ pub fn mask_markdown_prose(text: &str) -> String {
     String::from_utf8(masked).unwrap_or_else(|_| text.to_string())
 }
 
-fn mask_inline_spans(text: &str, start: usize, end: usize, masked: &mut [u8]) {
+fn mask_inline_spans(
+    text: &str,
+    start: usize,
+    end: usize,
+    masked: &mut [u8],
+    on_code: &mut impl FnMut(usize, &str),
+) {
     let bytes = text.as_bytes();
     let mut i = start;
     let mut unclosed_tick_mask: u64 = 0;
@@ -325,6 +337,7 @@ fn mask_inline_spans(text: &str, start: usize, end: usize, masked: &mut [u8]) {
                 }
             }
             if let Some(close) = closed {
+                on_code(i, &text[run_end..close - tick_len]);
                 for b in &mut masked[i..close] {
                     *b = b' ';
                 }
@@ -753,16 +766,116 @@ pub fn markdown_context_raw(text: &str) -> Vec<String> {
     markdown_context_raw_parts(&prose, &masked, &defs)
 }
 
+/// Decode a local appearance asset destination, leaving it relative to the source.
+pub fn appearance_target(raw: &str) -> Option<String> {
+    let raw = raw.trim().split(['#', '?']).next()?;
+    if has_uri_scheme(raw) {
+        return None;
+    }
+    let path = percent_decode_uri(raw)?;
+    let name = posix_basename(&path).to_ascii_lowercase();
+    if path.starts_with('/') || path.contains(['\\', '<', '>', '*']) || has_uri_scheme(&path) {
+        return None;
+    }
+    (name
+        .strip_suffix(".ui.svg")
+        .or_else(|| name.strip_suffix(".css"))
+        .is_some_and(|stem| !stem.is_empty()))
+    .then_some(path)
+}
+
+/// Local appearance destinations and their first source line, independent of heading or link form.
+pub fn appearance_references(text: &str) -> BTreeMap<String, usize> {
+    let mut refs = BTreeMap::new();
+    // Most prompts have no appearance assets.
+    if !contains_ascii_ci(text.as_bytes(), b".svg")
+        && !contains_ascii_ci(text.as_bytes(), b".css")
+        && !text.contains('%')
+    {
+        return refs;
+    }
+    let prose = strip_prompt_metadata_preserving_lines(text);
+    let line_ends: Vec<_> = prose.match_indices('\n').map(|(i, _)| i).collect();
+    let mut record = |offset: usize, raw: &str| {
+        if let Some(path) = appearance_target(raw) {
+            let line = line_ends.partition_point(|&end| end < offset) + 1;
+            let first = refs.entry(path).or_insert(line);
+            *first = (*first).min(line);
+        }
+    };
+    let masked = mask_markdown_prose_with_code(&prose, &mut record);
+    let defs = markdown_definitions(&masked);
+    let mut offset = 0;
+    for line in masked.split_inclusive('\n') {
+        for raw in markdown_links(line, &defs, false) {
+            record(offset, &raw);
+        }
+        offset += line.len();
+    }
+
+    static IMG_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let img = IMG_RE
+        .get_or_init(|| Regex::new(r#"(?i)<img\s+(?:[^>"']|"[^"]*"|'[^']*')*>"#).expect("re"));
+    let attr = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\s+([^\s=<>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("re")
+    });
+    for tag in img.find_iter(&masked) {
+        for cap in attr.captures_iter(tag.as_str()) {
+            if cap[1].eq_ignore_ascii_case("src") {
+                if let Some(target) = cap.get(2).or_else(|| cap.get(3)).or_else(|| cap.get(4)) {
+                    record(tag.start(), target.as_str());
+                }
+                break;
+            }
+        }
+    }
+    refs
+}
+
+/// Candidate repository paths, in resolution order, for a decoded appearance destination.
+pub fn appearance_path_candidates(path: &str, from: &str) -> [String; 2] {
+    [join_posix(posix_dirname(from), path), join_posix("", path)]
+}
+
 /// Resolve all Git-visible context paths referenced by `markdown_context_raw`.
 pub fn markdown_context_paths(
     text: &str,
     from_path: &str,
     visible_set: &HashSet<String>,
 ) -> Vec<String> {
+    markdown_context_paths_with_skips(text, from_path, visible_set, |_| {})
+}
+
+pub fn markdown_context_paths_with_skips(
+    text: &str,
+    from_path: &str,
+    visible_set: &HashSet<String>,
+    mut on_secret_path: impl FnMut(&str),
+) -> Vec<String> {
+    let mut allowed = |path: &str| {
+        if is_blocked_secret_path(&path.to_ascii_lowercase()) {
+            on_secret_path(path);
+            false
+        } else {
+            true
+        }
+    };
     let mut seen = BTreeSet::new();
     for raw in markdown_context_raw(text) {
         if let Some(resolved) = resolve_context_path(&raw, from_path, visible_set) {
-            seen.insert(resolved);
+            if allowed(&resolved) {
+                seen.insert(resolved);
+            }
+        }
+    }
+    for path in appearance_references(text).into_keys() {
+        if let Some(candidate) = appearance_path_candidates(&path, from_path)
+            .into_iter()
+            .find(|p| is_canonical_repo_path(p) && visible_set.contains(p) && allowed(p))
+        {
+            seen.insert(candidate);
         }
     }
     seen.into_iter().collect()

@@ -1,4 +1,4 @@
-//! Dispatch handlers for setup, init, doctor, upgrade, version, product, contracts,
+//! Dispatch handlers for setup, init, doctor, update, version, product, contracts,
 //! issue graph, jobs, and stdio MCP.
 
 use crate::dispatch::RunCliOptions;
@@ -11,7 +11,7 @@ use pdd_product::cli::{run_product, ProductCommandInput};
 use pdd_product::tracker::github_state::NativeProductPorts;
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
-use pdd_setup::install::upgrade::{check_cli_upgrade, run_cli_upgrade, CliUpgradeOptions};
+use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::init_project_with_env;
 use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
@@ -142,7 +142,7 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         cwd: opts.cwd,
         env: opts.env,
         yes: has_flag(&plan.options, "--yes"),
-        upgrade: has_flag(&plan.options, "--upgrade"),
+        update: has_flag(&plan.options, "--update"),
         interactive: opts.stdin_is_tty && opts.stdout_is_tty,
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
@@ -257,13 +257,13 @@ pub(crate) fn dispatch_doctor(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     run_doctor(&doc_opts, &mut stdout).exit_code
 }
 
-pub(crate) fn dispatch_upgrade(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let home = resolve_home(opts.env);
     let exe_fallback = std::env::current_exe().ok();
     let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
     let fallback_root = effective_bin.and_then(|p| p.parent()).unwrap_or(opts.cwd);
     let pkg_root = opts.package_root.unwrap_or(fallback_root);
-    let up_opts = CliUpgradeOptions {
+    let up_opts = CliUpdateOptions {
         env: opts.env,
         main: has_flag(&plan.options, "--main"),
         package_root: pkg_root,
@@ -280,9 +280,9 @@ pub(crate) fn dispatch_upgrade(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     if has_flag(&plan.options, "--check") {
-        check_cli_upgrade(&up_opts, &mut stdout, &mut stderr).exit_code
+        check_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code
     } else {
-        run_cli_upgrade(&up_opts, &mut stdout, &mut stderr).exit_code
+        run_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code
     }
 }
 

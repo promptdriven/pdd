@@ -1,4 +1,4 @@
-// Prompt: prompts/cli/cli-upgrade.prompt.md
+// Prompt: prompts/cli/cli-update.prompt.md
 import { spawnSync as nativeSpawnSync } from 'node:child_process';
 import * as nativeFs from 'node:fs';
 import { homedir } from 'node:os';
@@ -71,7 +71,7 @@ async function queryGitHubJson(endpoint, { fetchImpl, spawnSyncImpl, env = proce
   throw fetchError ?? new Error(`Could not query GitHub ${endpoint}`);
 }
 
-export async function resolveReleaseUpgradeTarget(options = {}) {
+export async function resolveReleaseUpdateTarget(options = {}) {
   const picked = pickLatestRelease(await queryGitHubJson('repos/promptdriven/pdd/releases?per_page=10', options));
   if (!picked) throw new Error('Could not find a valid PDD release tag');
   return {
@@ -98,7 +98,7 @@ function runNpmAction(spawnImpl, install, action, spec, env, timeout = 120000) {
   return { ok, raw, detail };
 }
 
-function parseSetupUpgradeOutput(rawStdout) {
+function parseSetupUpdateOutput(rawStdout) {
   const lines = String(rawStdout ?? '').split(/\r?\n/).map(line => line.trimEnd()).filter(Boolean);
   const updatedSet = new Set();
   const skippedSkills = [];
@@ -182,7 +182,7 @@ function runFallbackSkillsSync(skillsModule, {
   return { updatedSkills, skippedSkills, failedSkills };
 }
 
-export async function runCliUpgrade({
+export async function runCliUpdate({
   env = process.env, stdout = process.stdout, stderr = process.stderr, main = false,
   spawnSyncImpl, fetchImpl, packageRoot = PACKAGE_ROOT, home, cwd = process.cwd(),
 } = {}, ports = {}) {
@@ -194,18 +194,18 @@ export async function runCliUpgrade({
     return { exitCode: 1, cliUpdated: false, ...(fromVersion ? { fromVersion, toVersion } : {}), updatedSkills: [], skippedSkills: [], failedSkills: [] };
   };
   if (install.kind !== 'npm-global' && install.kind !== 'volta') {
-    return fail(`pdd upgrade skips ${SKIP_LABELS[install.kind] ?? 'this installation'} (${shortenHomePath(packageRoot, resolvedHome)}).\n  Invariant: pdd upgrade modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run \`${install.hint ?? 'npm install -g @promptdriven/pdd && pdd setup'}\`.\n  Rerun: pdd --version`);
+    return fail(`pdd update skips ${SKIP_LABELS[install.kind] ?? 'this installation'} (${shortenHomePath(packageRoot, resolvedHome)}).\n  Invariant: pdd update modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run \`${install.hint ?? 'npm install -g @promptdriven/pdd && pdd setup'}\`.\n  Rerun: pdd --version`);
   }
   const currentVersion = readJson(join(install.realPackageRoot, 'package.json'), fs)?.version;
   if (!parseReleaseVersion(currentVersion)) {
-    return fail('pdd upgrade could not read the installed pdd version. To reinstall, run: npm install -g @promptdriven/pdd && pdd setup');
+    return fail('pdd update could not read the installed pdd version. To reinstall, run: npm install -g @promptdriven/pdd && pdd setup');
   }
 
   let target;
   try {
-    target = main ? await resolveMainCommitTarget({ fetchImpl, spawnSyncImpl, env }) : await resolveReleaseUpgradeTarget({ fetchImpl, spawnSyncImpl, env });
+    target = main ? await resolveMainCommitTarget({ fetchImpl, spawnSyncImpl, env }) : await resolveReleaseUpdateTarget({ fetchImpl, spawnSyncImpl, env });
   } catch (error) {
-    return fail(`pdd upgrade could not check releases (${error?.message || 'lookup failed'}). To update manually, run: npm install -g @promptdriven/pdd && pdd setup`, currentVersion, currentVersion);
+    return fail(`pdd update could not check releases (${error?.message || 'lookup failed'}). To update manually, run: npm install -g @promptdriven/pdd && pdd setup`, currentVersion, currentVersion);
   }
 
   const spawnImpl = spawnSyncImpl ?? nativeSpawnSync;
@@ -217,7 +217,7 @@ export async function runCliUpgrade({
       const uninstall = runNpmAction(spawnImpl, install, 'uninstall', 'pdd', env, 60000);
       if (!uninstall.ok) {
         return fail(
-          `pdd upgrade failed to remove the unscoped pdd package under Volta (${uninstall.detail}). To migrate manually, run: ${formatNpmUninstallCommand(install)} && ${formatNpmInstallCommand(install, target.spec)} && pdd setup`,
+          `pdd update failed to remove the unscoped pdd package under Volta (${uninstall.detail}). To migrate manually, run: ${formatNpmUninstallCommand(install)} && ${formatNpmInstallCommand(install, target.spec)} && pdd setup`,
           currentVersion,
           currentVersion,
         );
@@ -232,9 +232,9 @@ export async function runCliUpgrade({
     if (!attempt.ok) {
       const retryInstall = formatNpmInstallCommand(install, spec);
       if (/\bEEXIST\b/.test(attempt.raw)) {
-        return fail(`pdd upgrade hit an existing bin/pdd collision at ${join(install.prefix, 'bin/pdd')} (${attempt.detail}).\n  Invariant: global npm refuses to overwrite an unscoped "pdd" or foreign bin/pdd binary.\n  Fix: Run \`npm uninstall -g pdd\` to remove the conflicting package.\n  Rerun: ${retryInstall} && pdd setup`, currentVersion, currentVersion);
+        return fail(`pdd update hit an existing bin/pdd collision at ${join(install.prefix, 'bin/pdd')} (${attempt.detail}).\n  Invariant: global npm refuses to overwrite an unscoped "pdd" or foreign bin/pdd binary.\n  Fix: Run \`npm uninstall -g pdd\` to remove the conflicting package.\n  Rerun: ${retryInstall} && pdd setup`, currentVersion, currentVersion);
       }
-      return fail(`pdd upgrade failed to install ${spec} (${attempt.detail}). To retry, run: ${retryInstall} && pdd setup`, currentVersion, currentVersion);
+      return fail(`pdd update failed to install ${spec} (${attempt.detail}). To retry, run: ${retryInstall} && pdd setup`, currentVersion, currentVersion);
     }
     cliUpdated = true;
   }
@@ -246,8 +246,8 @@ export async function runCliUpgrade({
     try { fs.rmSync(cachePath, { force: true }); } catch {}
   }
 
-  // Delegate post-upgrade skill & stale-MCP sync to the newly installed binary (`pdd setup --upgrade`)
-  // so post-upgrade skill layouts never clash with pre-upgrade in-RAM PDD_SKILL_NAMES (#3645).
+  // Delegate post-update skill & stale-MCP sync to the newly installed binary (`pdd setup --update`)
+  // so post-update skill layouts never clash with pre-update in-RAM PDD_SKILL_NAMES (#3645).
   const binEntry = ports.skillsInstall ? null : resolveInstalledBinEntry(targetPkgRoot, fs);
   let usedDelegatedSetup = false;
   let updatedSkills = [], skippedSkills = [], failedSkills = [], updatedMcp = [], delegatedLines = [];
@@ -262,19 +262,27 @@ export async function runCliUpgrade({
       PDD_NO_UPDATE_CHECK: '1',
     };
     const nodeBin = ports.nodePath ?? process.execPath;
-    const setupRes = spawnImpl(nodeBin, [binEntry, 'setup', '--upgrade'], {
+    const runSetup = flag => spawnImpl(nodeBin, [binEntry, 'setup', flag], {
       cwd,
       env: childEnv,
       encoding: 'utf8',
       timeout: 60000,
     });
-    const setupCode = setupRes?.status ?? setupRes?.code ?? ((setupRes?.error || setupRes?.signal) ? 1 : 0);
+    const exitCode = result => result?.status ?? result?.code ?? ((result?.error || result?.signal) ? 1 : 0);
+    let flag = '--update';
+    let setupRes = runSetup(flag);
+    if (exitCode(setupRes) === 2 && String(setupRes?.stderr ?? '').includes(flag)) {
+      // PDD 0.1.60 and earlier used this flag for the same setup operation.
+      flag = '--upgrade';
+      setupRes = runSetup(flag);
+    }
+    const setupCode = exitCode(setupRes);
     const setupOut = String(setupRes?.stdout ?? '');
     const setupErr = String(setupRes?.stderr ?? '');
-    const unknownUpgradeFlag = setupCode === 2 && /--upgrade/.test(setupErr);
-    if (!unknownUpgradeFlag) {
+    const unknownUpdateFlag = setupCode === 2 && setupErr.includes(flag);
+    if (!unknownUpdateFlag) {
       usedDelegatedSetup = true;
-      const parsed = parseSetupUpgradeOutput(setupOut);
+      const parsed = parseSetupUpdateOutput(setupOut);
       delegatedLines = parsed.lines;
       updatedSkills = parsed.updatedSkills;
       skippedSkills = parsed.skippedSkills;
@@ -282,7 +290,7 @@ export async function runCliUpgrade({
       delegatedErr = setupErr.trim();
       if (setupCode !== 0) {
         const sigNote = setupRes?.signal ? `killed by ${setupRes.signal}` : '';
-        const detail = (delegatedErr || setupRes?.error?.message || sigNote || `pdd setup --upgrade exited ${setupCode}`).split(/\r?\n/)[0];
+        const detail = (delegatedErr || setupRes?.error?.message || sigNote || `pdd setup --update exited ${setupCode}`).split(/\r?\n/)[0];
         failedSkills.push({ folder: resolvedHome || targetPkgRoot, reason: detail, recovery: 'pdd setup' });
       }
     }
@@ -298,7 +306,7 @@ export async function runCliUpgrade({
     failedSkills = fallback.failedSkills;
   }
 
-  if (cliUpdated) writeLine(stdout, `Upgraded pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : target.ref}).`);
+  if (cliUpdated) writeLine(stdout, `Updated pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : target.ref}).`);
   else if (!updatedSkills.length && !updatedMcp.length && !skippedSkills.length && !failedSkills.length && !delegatedLines.length) {
     writeLine(stdout, `pdd ${toVersion} is already up to date. PDD skills are current.`);
   } else {
@@ -329,7 +337,7 @@ export async function runCliUpgrade({
         ...(ports.hostInstallPorts ?? {}),
       };
       for (const warning of warnFn({ packageRoot: targetPkgRoot, cwd, env, home: resolvedHome }, warnPorts)) writeLine(stderr, warning);
-    } catch { /* Advisory install warning never fails upgrade. */ }
+    } catch { /* Advisory install warning never fails update. */ }
   }
   return { exitCode: failedSkills.length > 0 ? 1 : 0, cliUpdated, fromVersion: currentVersion, toVersion, updatedSkills, skippedSkills, failedSkills };
 }

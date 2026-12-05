@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Real Volta install + real `pdd upgrade` verification (#3628) for `release-set`.
+// Real Volta install and PDD update verification (#3628) for `release-set`.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { installedUpdateCommand, stageRelease } from './stage-release.mjs';
 
 const [candArg] = process.argv.slice(2);
 if (!candArg || !existsSync(candArg)) { console.error('Usage: volta-upgrade.mjs <candidate.tgz>'); process.exit(2); }
@@ -89,19 +90,22 @@ try {
   const { port } = server.address();
   writeFileSync(join(home, '.npmrc'), `registry=http://127.0.0.1:${port}/\n`);
 
-  const fetchShim = join(smokeDir, 'fetch-shim.mjs');
-  writeFileSync(fetchShim, `const orig = globalThis.fetch; globalThis.fetch = async (u, i) => String(u).includes('api.github.com/repos/promptdriven/pdd/releases') ? new Response(JSON.stringify([{ tag_name: 'alpha-v${targetVer}', draft: false, prerelease: false, published_at: '2026-11-25T00:00:00Z' }]), { status: 200, headers: { 'content-type': 'application/json' } }) : orig(u, i);\n`);
-  const upgEnv = { ...baseEnv, NODE_OPTIONS: `--import=${fetchShim}`, npm_config_registry: `http://127.0.0.1:${port}` };
-  delete upgEnv.PDD_NO_UPDATE_CHECK;
-
-  await runAsync(pddBin, ['upgrade'], upgEnv);
+  const command = installedUpdateCommand(pddBin, baseEnv);
+  const updateEnv = stageRelease({ ...baseEnv, npm_config_registry: `http://127.0.0.1:${port}` }, {
+    shimDir: join(smokeDir, 'release-shims'), targetVersion: targetVer, command,
+  });
+  await runAsync(pddBin, [command], updateEnv);
   const ver = run(pddBin, ['--version']);
   if (ver.stdout.trim() !== targetVer || ver.stderr.trim() !== '') {
     throw new Error(`Volta post-upgrade --version mismatch: out=${JSON.stringify(ver.stdout)} err=${JSON.stringify(ver.stderr)} expected=${targetVer}`);
   }
   JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
-  const postSetup = run(pddBin, ['setup', '--upgrade']);
-  if (postSetup.stdout.trim() !== '') throw new Error(`Expected empty setup --upgrade stdout, got: ${postSetup.stdout}`);
+  // The native updater syncs skills in-process when the installed entry is a JS
+  // shim. Run setup explicitly to finish MCP registration before the no-op check.
+  const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.pdd;
+  if (command === 'upgrade' || /\.m?js$/.test(entry ?? '')) run(pddBin, ['setup', '--update']);
+  const postSetup = run(pddBin, ['setup', '--update']);
+  if (postSetup.stdout.trim() !== '') throw new Error(`Expected empty setup --update stdout, got: ${postSetup.stdout}`);
   console.log(`Volta upgrade verified: ${oldVer} -> ${targetVer}`);
 } finally {
   if (server) server.close();

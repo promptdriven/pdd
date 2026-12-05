@@ -12,7 +12,21 @@ path = "src/bin/pdd-codex.rs"
 name = "pdd-claude"
 path = "src/bin/pdd-claude.rs"
 
+[[bin]]
+name = "pdd-agy"
+path = "src/bin/pdd-agy.rs"
+
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
@@ -20,13 +34,13 @@ libc.workspace = true
 pdd-infra = { path = "../pdd-infra" }
 percent-encoding.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
-url.workspace = true
-uuid.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tempfile.workspace = true

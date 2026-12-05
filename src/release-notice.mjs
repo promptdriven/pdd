@@ -100,7 +100,7 @@ export async function checkReleaseNotice({ currentVersion, isVersionCommand = fa
   }
   const latestVersion = parseReleaseVersion(cache?.latestVersion);
   if (!latestVersion || !isNewerRelease(latestVersion, baseVersion)) return null;
-  const message = `A newer PDD release is available (${baseVersion} -> ${latestVersion}). To update, run: pdd upgrade`;
+  const message = `A newer PDD release is available (${baseVersion} -> ${latestVersion}). To update, run: pdd update`;
   if (isVersionCommand) return message;
   if (!interactive) return null;
   if (Number.isFinite(cache?.notifiedAt) && now - cache.notifiedAt < DAY_MS) return null;

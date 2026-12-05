@@ -257,7 +257,7 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
             cwd: repo.path(),
             env: &env,
             yes: true,
-            upgrade: false,
+            update: false,
             interactive: false,
             skills_dir: Some(&custom_skills.to_string_lossy()),
             skip_host_warnings: true,

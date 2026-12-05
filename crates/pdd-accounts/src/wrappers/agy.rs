@@ -1,0 +1,631 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
+use super::agy_profile::{Profile, TOKEN_PATH};
+use super::agy_proxy::{SessionProxy, PLACEHOLDER};
+use super::session::{
+    assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
+    HeartbeatConfig, HeartbeatHandle, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_REUSABLE_LEASE_REMAINING_MS,
+};
+use crate::cloud::client::release_cloud_lease;
+use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
+use crate::core::types::{
+    iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
+};
+use crate::leases::{lease_cloud_account, LeaseRequest};
+use pdd_infra::fs_safe::{
+    create_private_dir_atomic, read_json_object_quiet, resolve_absolute, resolve_pdd_state_base,
+    unlink_quiet, write_atomic_private,
+};
+use pdd_infra::redact::{redact_secrets, remember_secret};
+use pdd_infra::subprocess::{default_is_pid_alive, signal_to_exit_code};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+use url::Url;
+use uuid::Uuid;
+
+const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
+const LOCK_LABEL: &str = "pdd-agy runtime";
+
+const HELP: &str = "\
+pdd-agy — Launch Antigravity CLI through your PDD Cloud account pool.
+
+Usage:
+  pdd-agy [AGY_ARGS...]
+  pdd-agy --account <label> [AGY_ARGS...]
+  pdd-agy --pdd-help
+
+Enroll with pdd accounts add --provider agy or pdd accounts import --provider agy.
+";
+
+fn root(env: &BTreeMap<String, String>) -> PathBuf {
+    resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
+}
+
+fn locked<T>(
+    root: &Path,
+    operation: impl FnOnce() -> Result<T, CloudAccountsError>,
+) -> Result<T, CloudAccountsError> {
+    with_directory_lock(
+        root,
+        &DirectoryLockOptions::standard(".lock", "runtime_lock_timeout", LOCK_LABEL),
+        operation,
+    )
+}
+
+fn io_error(error: impl std::fmt::Display) -> CloudAccountsError {
+    CloudAccountsError::new(error.to_string(), "io_error")
+}
+
+fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CloudAccountsError> {
+    let bytes = serde_json::to_vec(data).map_err(io_error)?;
+    write_atomic_private(path, &bytes, 0o700, 0o600).map_err(io_error)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let object = read_json_object_quiet(path)?;
+    serde_json::from_value(Value::Object(object)).ok()
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lease {
+    #[serde(rename = "lease_id")]
+    id: String,
+    route: Url,
+    grant: String,
+    email: String,
+    expires_at: String,
+    last_heartbeat_at: String,
+}
+
+impl Lease {
+    fn from_reply(reply: &Value) -> Result<Self, CloudAccountsError> {
+        let invalid = || {
+            CloudAccountsError::new(
+                "PDD Cloud returned an invalid agy gateway lease.",
+                "invalid_lease",
+            )
+        };
+        if reply["state"] != "leased" {
+            return Err(CloudAccountsError::new(
+                "No PDD Cloud agy account is ready. Run `pdd accounts status` to inspect your pool.",
+                "no_ready_account",
+            ));
+        }
+        let lease = &reply["lease"];
+        let id = lease["lease_id"]
+            .as_str()
+            .filter(|id| valid_lease_id(id))
+            .ok_or_else(invalid)?;
+        let grant = lease["gateway_bearer_token"]
+            .as_str()
+            .or_else(|| lease["agy_gateway_token"].as_str())
+            .filter(|token| token.starts_with("pddg_") && !token.chars().any(char::is_whitespace))
+            .ok_or_else(invalid)?;
+        remember_secret(grant);
+        if lease["delivery_mode"] != "gateway_grant" {
+            return Err(invalid());
+        }
+        let url = lease["agy_gateway_url"]
+            .as_str()
+            .or_else(|| lease["gateway_base_url"].as_str())
+            .ok_or_else(invalid)?;
+        let route = normalize_route(url, id).ok_or_else(invalid)?;
+        let expires_at = lease["expires_at"]
+            .as_str()
+            .filter(|value| {
+                parse_iso_to_epoch_ms(value).is_some_and(|expiry| expiry > now_epoch_ms())
+            })
+            .ok_or_else(invalid)?;
+        let account = &reply["account"];
+        let email = account["email"]
+            .as_str()
+            .or_else(|| account["account_email"].as_str())
+            .or_else(|| account["id_token_email"].as_str())
+            .or_else(|| lease["account_email"].as_str())
+            .unwrap_or_default();
+        Ok(Self {
+            id: id.into(),
+            route,
+            grant: grant.into(),
+            email: email.into(),
+            expires_at: expires_at.into(),
+            last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
+        })
+    }
+
+    fn reusable(&self) -> bool {
+        parse_iso_to_epoch_ms(&self.expires_at)
+            .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
+    }
+}
+
+fn valid_lease_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn normalize_route(url: &str, id: &str) -> Option<Url> {
+    let mut url = Url::parse(url).ok()?;
+    let loopback = url
+        .host_str()
+        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let suffix = format!("/v1/agy-gateway/{id}");
+    let path = if path.ends_with(&suffix) {
+        path.to_string()
+    } else if path.ends_with("/v1/agy-gateway") {
+        format!("{path}/{id}")
+    } else {
+        format!("{path}{suffix}")
+    };
+    url.set_path(&path);
+    Some(url)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Membership {
+    group: Uuid,
+    lease_id: String,
+    pid: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SharedGroup {
+    group: Uuid,
+}
+
+fn group_dir(root: &Path, group: Uuid) -> PathBuf {
+    root.join(format!("lease-{group}"))
+}
+
+fn join(
+    root: &Path,
+    session: &Path,
+    preferred: Option<&str>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(Membership, Lease), CloudAccountsError> {
+    locked(root, || {
+        let shared_path = root.join("shared.json");
+        let existing = if preferred.is_none() {
+            read_json::<SharedGroup>(&shared_path).and_then(|current| {
+                let dir = group_dir(root, current.group);
+                let lease = read_json::<Lease>(&dir.join("lease.json"))?;
+                if !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty()
+                    && lease.reusable()
+                {
+                    remember_secret(&lease.grant);
+                    Some((current.group, lease))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let (group, lease, created) = if let Some((group, lease)) = existing {
+            (group, lease, false)
+        } else {
+            let group = Uuid::new_v4();
+            let holder = format!("pdd-agy-{group}");
+            let mut request = LeaseRequest::for_provider("agy");
+            request.holder_id = &holder;
+            request.auto_rotate = Some(preferred.is_none());
+            request.preferred_label = preferred;
+            request.allow_cooling = preferred.is_some();
+            request.update_state = false;
+            let reply = lease_cloud_account(&request, cwd, env)?;
+            let lease = match Lease::from_reply(&reply) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if let Some(id) = reply
+                        .pointer("/lease/lease_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| valid_lease_id(id))
+                    {
+                        let _ = release_cloud_lease(id, cwd, env, 2500);
+                    }
+                    return Err(error);
+                }
+            };
+            (group, lease, true)
+        };
+
+        let dir = group_dir(root, group);
+        let pid = std::process::id();
+        let membership = Membership {
+            group,
+            lease_id: lease.id.clone(),
+            pid,
+        };
+        let staged = (|| {
+            if created {
+                create_private_dir_atomic(&dir, false).map_err(io_error)?;
+            }
+            write_json(&session.join("membership.json"), &membership)?;
+            if created {
+                write_json(&dir.join("lease.json"), &lease)?;
+            }
+            write_json(
+                &dir.join("pids").join(pid.to_string()),
+                &json!({ "pid": pid }),
+            )?;
+            if created && preferred.is_none() {
+                write_json(&shared_path, &SharedGroup { group })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            if created {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = release_cloud_lease(&lease.id, cwd, env, 2500);
+            } else {
+                unlink_quiet(&dir.join("pids").join(pid.to_string()));
+            }
+            unlink_quiet(&session.join("membership.json"));
+            return Err(error);
+        }
+        Ok((membership, lease))
+    })
+}
+
+fn clean(
+    root: &Path,
+    session: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), CloudAccountsError> {
+    let member = read_json::<Membership>(&session.join("membership.json"));
+    // Remove the private profile and CA before attempting a network release.
+    match fs::remove_dir_all(session) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
+    }
+    let Some(member) = member else { return Ok(()) };
+    let dir = group_dir(root, member.group);
+    let revoke = locked(root, || {
+        let pids = dir.join("pids");
+        unlink_quiet(&pids.join(member.pid.to_string()));
+        if !sweep_live_pids(&pids, false, &default_is_pid_alive).is_empty() {
+            return Ok(false);
+        }
+        let shared_path = root.join("shared.json");
+        if read_json::<SharedGroup>(&shared_path)
+            .is_some_and(|current| current.group == member.group)
+        {
+            unlink_quiet(&shared_path);
+        }
+        // A different cleanup process might already have removed the group.
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(e)),
+        }
+    })?;
+    if revoke {
+        release_cloud_lease(&member.lease_id, cwd, env, 2500)?;
+    }
+    Ok(())
+}
+
+fn heartbeat(
+    root: &Path,
+    member: &Membership,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> HeartbeatHandle {
+    let runtime_dir = group_dir(root, member.group);
+    let lease_path = runtime_dir.join("lease.json");
+    let refresh_path = lease_path.clone();
+    let invalid_path = lease_path.clone();
+    HeartbeatHandle::start(
+        HeartbeatConfig {
+            initial_lease_id: member.lease_id.clone(),
+            lease_path,
+            runtime_dir,
+            shared: true,
+            lock_name: ".lock".into(),
+            lock_label: LOCK_LABEL.into(),
+            timeout_code: "runtime_lock_timeout".into(),
+            interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            min_spacing_ratio: 0.6,
+            jitter_cap_ms: 30_000,
+            jitter_ratio: 0.15,
+            heartbeat_timeout_ms: 5000,
+            cwd: cwd.into(),
+            env: env.clone(),
+        },
+        move |id, beat| {
+            if let Some(mut lease) =
+                read_json::<Lease>(&refresh_path).filter(|lease| lease.id == id)
+            {
+                if let Some(expiry) = beat["expires_at"].as_str() {
+                    lease.expires_at = expiry.into();
+                }
+                lease.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
+                let _ = write_json(&refresh_path, &lease);
+            }
+        },
+        move |id| {
+            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
+                unlink_quiet(&invalid_path);
+            }
+        },
+    )
+}
+
+struct CleanupProcess<'a> {
+    child: Child,
+    root: &'a Path,
+    session: &'a Path,
+    cwd: &'a Path,
+    env: &'a BTreeMap<String, String>,
+}
+
+impl<'a> CleanupProcess<'a> {
+    fn start(
+        id: Uuid,
+        root: &'a Path,
+        session: &'a Path,
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([CLEANUP_FLAG, &id.to_string()])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env)
+            .env("PDD_AGY_CLEANUP_PROCESS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        Ok(Self {
+            child: command.spawn()?,
+            root,
+            session,
+            cwd,
+            env,
+        })
+    }
+}
+
+impl Drop for CleanupProcess<'_> {
+    fn drop(&mut self) {
+        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        drop(self.child.stdin.take());
+        if already_exited || !self.child.wait().is_ok_and(|status| status.success()) {
+            let _ = clean(self.root, self.session, self.cwd, self.env);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct LauncherWatch {
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl LauncherWatch {
+    fn start(env: &BTreeMap<String, String>) -> io::Result<Option<Self>> {
+        let Some(pid) = env
+            .get("PDD_AGY_LAUNCHER_PID")
+            .and_then(|value| value.parse::<libc::pid_t>().ok())
+        else {
+            return Ok(None);
+        };
+        if unsafe { libc::getppid() } != pid {
+            return Err(io::Error::other("The pdd-agy launcher already exited."));
+        }
+        let (cancel, wake) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("pdd-agy-launcher-watch".into())
+            .spawn(move || {
+                while wake.recv_timeout(std::time::Duration::from_millis(100))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    if unsafe { libc::getppid() } != pid {
+                        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                        break;
+                    }
+                }
+            })?;
+        Ok(Some(Self {
+            cancel: Some(cancel),
+            thread: Some(thread),
+        }))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LauncherWatch {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_session(
+    parsed: super::session::ParsedLeadingArgs,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    signals: &WrapperSignalGuard,
+) -> Result<i32, CloudAccountsError> {
+    #[cfg(unix)]
+    let _launcher = LauncherWatch::start(env).map_err(io_error)?;
+    let root = root(env);
+    assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+    let id = Uuid::new_v4();
+    let session = root.join(format!("session-{id}"));
+    create_private_dir_atomic(&session, false).map_err(io_error)?;
+    let _cleanup = CleanupProcess::start(id, &root, &session, cwd, env).map_err(|error| {
+        let _ = fs::remove_dir_all(&session);
+        io_error(error)
+    })?;
+
+    let personal = env
+        .get("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
+    let home = session.join("home");
+    let profile = Profile::stage(&cwd.join(personal), &home).map_err(io_error)?;
+    let (member, lease) = join(&root, &session, parsed.preferred_account(), cwd, env)?;
+    if let Some(signal) = signals.received_signal_name() {
+        return Ok(signal_to_exit_code(signal));
+    }
+    let email = if lease.email.trim().is_empty() {
+        "agy@pdd.invalid"
+    } else {
+        &lease.email
+    };
+    write_json(
+        &home.join(TOKEN_PATH),
+        &json!({
+            "auth_method": "consumer",
+            "id_token_email": email,
+            "token": {
+                "access_token": PLACEHOLDER, "refresh_token": "", "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+        }),
+    )?;
+
+    let proxy = SessionProxy::start(&session, lease.route, lease.grant).map_err(io_error)?;
+    let mut child_env = profile.child_env(env);
+    proxy.configure_child(&mut child_env);
+    let command = env
+        .get("PDD_AGY_BIN")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agy");
+    let mut beat = heartbeat(&root, &member, cwd, env);
+    if let Some(signal) = signals.received_signal_name() {
+        return Ok(signal_to_exit_code(signal));
+    }
+    let previous = profile
+        .resume_index()
+        .map_err(io_error)?
+        .unwrap_or_default();
+    let (result, resume_result) = std::thread::scope(|scope| {
+        let (stop, wake) = mpsc::channel();
+        let profile = &profile;
+        let root = &root;
+        let resume = scope.spawn(move || {
+            let mut previous = previous;
+            loop {
+                let done = !matches!(
+                    wake.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                if let Some(latest) = profile.resume_index().map_err(io_error)? {
+                    if latest != previous {
+                        locked(root, || {
+                            profile
+                                .merge_resume_index(&previous, &latest)
+                                .map_err(io_error)
+                        })?;
+                        previous = latest;
+                    }
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+        });
+        let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
+        let _ = stop.send(());
+        (
+            result,
+            resume.join().unwrap_or_else(|_| {
+                Err(io_error(
+                    "Antigravity resume index worker stopped unexpectedly.",
+                ))
+            }),
+        )
+    });
+    drop(proxy);
+    beat.stop();
+    if let Some(error) = result.spawn_error() {
+        return Err(io_error(error).with_exit_code(result.exit_code()));
+    }
+    locked(&root, || profile.write_back().map_err(io_error))?;
+    resume_result?;
+    Ok(signals
+        .received_signal_name()
+        .map_or(result.exit_code(), signal_to_exit_code))
+}
+
+pub fn run_pdd_agy_cli(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    if let [flag, id] = argv {
+        if flag == CLEANUP_FLAG
+            && env
+                .get("PDD_AGY_CLEANUP_PROCESS")
+                .is_some_and(|value| value == "1")
+        {
+            let Ok(id) = Uuid::parse_str(id) else {
+                return 2;
+            };
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+            let root = root(env);
+            return i32::from(clean(&root, &root.join(format!("session-{id}")), cwd, env).is_err());
+        }
+    }
+    let result = parse_wrapper_leading_args(
+        argv,
+        |_| false,
+        "Missing label after --account.",
+        "Missing label in --account=.",
+        "missing_account_label",
+        2,
+    )
+    .and_then(|parsed| {
+        if parsed.show_pdd_help() {
+            let _ = stdout.write_all(HELP.as_bytes());
+            return Ok(0);
+        }
+        run_session(parsed, cwd, env, &WrapperSignalGuard::install())
+    });
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            let _ = writeln!(stderr, "pdd-agy: {}", redact_secrets(error.message(), &[]));
+            error.exit_code()
+        }
+    }
+}

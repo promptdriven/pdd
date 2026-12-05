@@ -126,7 +126,7 @@ test('isShadowSafeCommand allows read-only commands and blocks mutating commands
   assert.equal(isShadowSafeCommand('pdd', ['--version'], {}), true);
   assert.equal(isShadowSafeCommand('pdd', ['status', '--json'], {}), true);
   assert.equal(isShadowSafeCommand('pdd', ['lint', '--local'], {}), true);
-  assert.equal(isShadowSafeCommand('pdd', ['update', '--check'], {}), true);
+  assert.equal(isShadowSafeCommand('pdd', ['update', '--check'], {}), false);
   assert.equal(isShadowSafeCommand('pdd', ['setup', '--yes'], {}), false);
   assert.equal(isShadowSafeCommand('pdd', ['autopilot', 'start'], {}), false);
   assert.equal(isShadowSafeCommand('pdd', ['setup', '--yes'], { PDD_SHADOW_FORCE: '1' }), true);

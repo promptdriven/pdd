@@ -52,7 +52,7 @@ reset credits cleanly).
   - `Expiry Alerts` (shown only when 1+ seats have reset credits expiring within `24h`, `3h`, or `45m`): sorted soonest-first with severity tag (`[CRITICAL <=45m]`, `[URGENT <=3h]`, `[WARNING <=24h]`), countdown, UTC timestamp, and read-only advisory text.
   - `Action Required` (shown only when `reauth_required` or `billing_issues` is non-empty): indented `Re-authenticate "<label>" (<provider>):` followed by the indented `pdd accounts add --provider <provider> --label <label>` command, and indented `Billing issue on "<label>" (<provider>): <status>...` guidance for seats with failed/unpaid/past-due billing.
   - Sanitize all rendered human-status metadata fields (`label`, `owner_login`, `provider`, `state`, `plan`, billing status/detail, credit metadata, and unparseable timestamp fallbacks) by stripping ANSI CSI escape sequences, replacing ASCII control characters (`0x00–0x1F`, `0x7F`, including `\r`, `\n`, `\t`) with spaces, collapsing repeated whitespace, and trimming so remote metadata cannot break alignment or spoof terminal lines/commands.
-- `pdd accounts add [--provider codex|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]`:
+- `pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]`:
   Reject `--device-auth` for Claude with `exitCode: 2` before starting `claude`, and validate
   `--with` targets before sign-in. Run `codex login -c 'cli_auth_credentials_store="file"'`
   (with `--device-auth` when passed) inside a disposable `0700` temporary `CODEX_HOME` (deleting
@@ -70,11 +70,14 @@ reset credits cleanly).
   errors without repeating OAuth login, detect server `already_enrolled` responses and session duplicate
   `account_id`s without advancing the counter, treat `SIGINT` (exit code `130` or `SIGINT` signal)
   as a clean loop exit (`exitCode: 0`), and prompt `Enroll another <provider> account? [Y/n] `.
-- `pdd accounts import [--provider codex|claude] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]`:
+- `pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]`:
   Validate `--with` targets upfront, refuse symlinked `--from` paths and symlinked parent directories (`lstatSync`), allow a dotfile-symlinked `auth.json` only when `realpathSync` resolves to a regular file outside `pddManagedCodexHome(env)`, read `~/.codex/auth.json` (or `PATH` / `PATH/auth.json` when
   `--from PATH` is given, refusing bundles with an already-scrubbed empty `refresh_token`) or a validated Claude OAuth token from `settings.json`, `.credentials.json` or `PATH`,
   validate all four Codex OAuth token fields before network mutations, upload to `POST /v1/accounts` (supporting `--replace` and interactive `409` label conflict recovery with backup recovery notes on re-upload failure, and noting on in-place `already_enrolled` refresh that existing shares remain active), probe local Codex usage
   fail-open inside a disposable `0700` probe directory with `refresh_token` cleared if server windows are unpopulated, materialize the leased pass into `pddManagedCodexHome(env)`, atomically scrub `tokens.refresh_token` (`""`, mode `0600`) in the imported local Codex source file (preserving dotfiles symlinks by writing through the resolved target file) only when lease materialization succeeded so local `codex` cannot trigger `refresh_token_invalidated`, and apply any non-duplicate `--with` shares.
+- Native `add --provider agy` uses `agy acp --login` with forced file storage in a private temporary HOME and inherited terminal I/O. Native `import --provider agy` reads the token JSON from the stock agy profile, a regular file supplied by `--from`, or the macOS `gemini` / `antigravity` Keychain item decoded from its `go-keyring-base64:` envelope. The JS dispatcher returns a native-required error before reading credentials for these operations.
+- When Cloud reports that Google-managed agy setup is required, an interactive enrollment asks the account owner to approve the setup. Retry once with explicit approval and the same sign-in. Declining or closing the terminal skips enrollment. A noninteractive run reports the setup-required error. Do not automatically retry the approved setup request.
+- Require a consumer auth method and a nonempty refresh token. Upload the decoded object as the agy bundle (nested `token` with access token, type, refresh token and expiry, plus auth method and optional account email). Default the label to the account email when present. Reuse conflict, retry and sharing behavior. Remove disposable login files and sweep abandoned agy enrollment homes at the start of the next native `pdd accounts add`, keeping other live enrollments intact. Log sweep errors to stderr and keep processing the add operation. When an individual entry fails, continue sweeping the other entries. Treat token type and account email as metadata during redaction. Preserve the import source, and defer lease acquisition to `pdd-agy`. Device auth remains Codex-only. List and status recognize agy account metadata. Invite acceptance records agy enrollment without materializing a lease. For selection, direct agy accounts to `pdd-agy --account LABEL`.
 - `pdd accounts use LABEL [--provider codex|claude]`: Resolve `LABEL` (scoped to `--provider` when passed, or exiting `2` when `LABEL` is ambiguous across providers), refuse `reauth_required` accounts with a clear re-authentication command, pin and materialize
   `LABEL` in `pddManagedCodexHome(env)` or `pddManagedClaudeHome(env)` via `POST /v1/accounts/lease` with `allow_cooling: true` and `auto_rotate: false` so users can explicitly select even an empty/`cooling` account (while still refusing `paused` and `reauth_required` seats), persist the pinned seat state (`auto_rotate: false`) in `accounts-state.json`, and show the remaining `5h`/`7d` `XX% left` summary (noting `(pinned while cooling)` when `state === "cooling"`).
 - `pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--dry-run] [--yes] [--json]`:
@@ -107,10 +110,10 @@ reset credits cleanly).
   `${XDG_CONFIG_HOME || ~/.config}/fish/config.fish` (creating `~/.config/fish` when needed).
   `off` removes the marked block cleanly. `status` reports `on` or `off`.
 - `pdd accounts pause LABEL [--provider codex|claude]`, `unpause LABEL [--provider codex|claude]`,
-  `share [LABEL] [--all] [--provider codex|claude] --with USER|ORG/TEAM[,...]`,
+  `share [LABEL] [--all] [--provider codex|claude|agy] --with USER|ORG/TEAM[,...]`,
   `accept INVITE`,
-  `unshare [LABEL] [--all] [--provider codex|claude] [--user USER] [--with USER|ORG/TEAM[,...]]`,
-  `leave LABEL [--provider codex|claude]`, `remove LABEL [--provider codex|claude]`, `log LABEL [--provider codex|claude] [--json]`:
+  `unshare [LABEL] [--all] [--provider codex|claude|agy] [--user USER] [--with USER|ORG/TEAM[,...]]`,
+  `leave LABEL [--provider codex|claude|agy]`, `remove LABEL [--provider codex|claude|agy]`, `log LABEL [--provider codex|claude|agy] [--json]`:
   Require either `LABEL` or `--all` (never both or neither, `exitCode: 2` otherwise) on `share`/`unshare`, allow `--provider` on both
   single-`LABEL` and `--all` operations, filter `--all` to owned accounts, skip duplicate share invites when
   a target already has an active or pending share on that account, verify `gh api users/USER` resolves
