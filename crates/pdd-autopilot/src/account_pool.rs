@@ -519,7 +519,8 @@ pub fn acquire_provider_account(
     if let Some(accounts) = opts.inline_accounts {
         return Ok(acquire_inline_accounts(&pool_kind, accounts, opts, now));
     }
-    let cloud_active = CLOUD_PROVIDERS.contains(&pool_kind.as_str())
+    let cloud_active = pool_kind != "agy"
+        && CLOUD_PROVIDERS.contains(&pool_kind.as_str())
         && opts.pool_path.is_none()
         && is_cloud_accounts_active(opts.env, None, Some(&pool_kind));
     if cloud_active {

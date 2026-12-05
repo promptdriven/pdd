@@ -1,5 +1,6 @@
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
+pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
 pub mod format;
@@ -156,6 +157,12 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         return Ok(AccountsCliResult::new(1, reauth_msg));
     }
 
+    if acc_provider == "agy" {
+        return Ok(AccountsCliResult::new(
+            2,
+            "Select an agy account with pdd-agy --account LABEL.",
+        ));
+    }
     let mut req = LeaseRequest::for_provider(acc_provider);
     req.preferred_label = Some(acc_label);
     req.current_account_id = Some(Some(acc_id));
@@ -287,6 +294,12 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
                 "codex".to_string()
             }
         });
+    if provider == "agy" {
+        return Ok(AccountsCliResult::new(
+            2,
+            "Select an agy account with pdd-agy --account LABEL.",
+        ));
+    }
     let current_id = saved
         .active_for(&provider)
         .and_then(|a| a.get("account_id").and_then(Value::as_str))
@@ -616,7 +629,10 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
 
     let now_ms = now_epoch_ms();
     let mut sync_warning = String::new();
-    if let Some(ref prov) = provider {
+    if let Some(prov) = provider
+        .as_ref()
+        .filter(|provider| provider.as_str() != "agy")
+    {
         let existing_active = current.active_for(prov);
         let existing_id = existing_active.and_then(|e| e.get("account_id").and_then(Value::as_str));
         let existing_exp = existing_active

@@ -1997,3 +1997,25 @@ test('Tier 5 regressions (WATCH-003d, T5-NEW-03, L4-N1..N3, WATCH-003c, T5-NEW-0
   assert.equal(directAliasFrame.status, 'plan_mode_ignored');
   assert.equal(directAliasFrame.json, null);
 });
+
+test('Autopilot uses the local agy pool even when Cloud agy is enrolled', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pdd-autopilot-agy-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const config = join(home, '.config', 'pdd');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, 'pool.json'), JSON.stringify({
+    logins: [{ id: 'local-agy', kind: 'agy', appDataDir: home }],
+  }));
+  const result = await acquireProviderAccount({
+    providerConfig: { account_pool: 'agy' },
+    env: { HOME: home },
+    cwd: home,
+    ports: {
+      isCloudAccountsActive: () => true,
+      leaseCloudAccount: () => assert.fail('Autopilot must not lease Cloud agy'),
+      probeLogin: () => ({ ok: true }),
+    },
+  });
+  assert.equal(result.lease?.source, 'local');
+  assert.equal(result.lease?.accountId, 'local-agy');
+});

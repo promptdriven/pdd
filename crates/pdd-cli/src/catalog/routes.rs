@@ -14,6 +14,7 @@ const CHOICES_3: &[&str] = &[
 ];
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
+const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const CHOICES_6: &[&str] = &["on", "off", "status"];
 const CHOICES_7: &[&str] = &["prompt-pr", "code"];
 const CHOICES_8: &[&str] = &["codex", "claude", "gemini", "agy"];
@@ -268,8 +269,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder, upload the encrypted bundle to PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally enroll in a loop, replace an existing label, or share immediately." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd-agy to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -282,8 +283,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a local or external Codex auth.json or Claude token into PDD Cloud, materialize in PDD's isolated Codex home or Claude home, and optionally replace an existing label or share immediately." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a Codex, Claude, or agy login into PDD Cloud. Run pdd-agy to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -408,8 +409,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: true, repeat: false }],
-        options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts share LABEL [--provider codex|claude] --with USER|ORG/TEAM[,...]", description: "Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials." }, HelpForm { form: "pdd accounts share --all [--provider codex|claude] --with USER|ORG/TEAM[,...]", description: "Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets." }],
+        options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts share LABEL [--provider codex|claude|agy] --with USER|ORG/TEAM[,...]", description: "Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials." }, HelpForm { form: "pdd accounts share --all [--provider codex|claude|agy] --with USER|ORG/TEAM[,...]", description: "Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -436,8 +437,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: true, repeat: false }],
-        options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--user"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts unshare LABEL [--provider codex|claude] --user USER", description: "Revoke shared access to LABEL for USER." }, HelpForm { form: "pdd accounts unshare [LABEL] [--all] [--provider codex|claude] [--user USER] [--with USER|ORG/TEAM[,...]]", description: "Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts." }],
+        options: &[OptionSpec::flag("--all"), OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--user"), OptionSpec::text("--with")],
+        forms: &[HelpForm { form: "pdd accounts unshare LABEL [--provider codex|claude|agy] --user USER", description: "Revoke shared access to LABEL for USER." }, HelpForm { form: "pdd accounts unshare [LABEL] [--all] [--provider codex|claude|agy] [--user USER] [--with USER|ORG/TEAM[,...]]", description: "Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -450,8 +451,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts leave LABEL [--provider codex|claude]", description: "Leave a shared Cloud account." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts leave LABEL [--provider codex|claude|agy]", description: "Leave a shared Cloud account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -464,8 +465,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts remove LABEL [--provider codex|claude]", description: "Delete LABEL from PDD Cloud and revoke active leases." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts remove LABEL [--provider codex|claude|agy]", description: "Delete LABEL from PDD Cloud and revoke active leases." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -478,8 +479,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts log LABEL [--provider codex|claude] [--json]", description: "Show the lease and sharing audit log for LABEL." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts log LABEL [--provider codex|claude|agy] [--json]", description: "Show the lease and sharing audit log for LABEL." }],
         hidden_forms: &[],
     },
     RouteSpec {

@@ -273,3 +273,53 @@ fn child_env_scrubbing_worktree_lifecycle_failure_buckets_and_account_pool() {
     .is_err());
     assert!(!wt_root.join("issue-100").exists());
 }
+
+#[test]
+fn enrolled_cloud_agy_uses_local_autopilot_pool() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let config = root.join(".config/pdd");
+    let state = root.join("state");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("accounts-state.json"),
+        r#"{"enrolled":true,"providers":["agy"]}"#,
+    )
+    .unwrap();
+    let agy = root.join("agy");
+    fs::write(&agy, "#!/bin/sh\nprintf 'Synthetic quota\\n'\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        config.join("pool.json"),
+        json!({
+            "logins": [{"id":"local-agy","kind":"agy","command":agy,"appDataDir":root}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let env = BTreeMap::from([
+        ("HOME".into(), root.display().to_string()),
+        ("PDD_STATE_DIR".into(), state.display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), "http://127.0.0.1:9".into()),
+        ("PDD_TOKEN".into(), "synthetic-cloud-auth".into()),
+    ]);
+    let md = read_bundled_playbook("WORKFLOW.md").unwrap();
+    let (fm, _) = parse_yaml_frontmatter(md).unwrap();
+    let cfg = validate_workflow_config(&fm).unwrap();
+    let mut provider = cfg.providers.entries["agy"].clone();
+    provider.account_pool = "agy".into();
+    let result = acquire_provider_account(&AcquireProviderAccountOptions {
+        provider_config: &provider,
+        cwd: root,
+        env: &env,
+        state_root: Some(&state),
+        pool_path: None,
+        holder_id: "test",
+        now_override_ms: None,
+        inline_accounts: None,
+    })
+    .unwrap();
+    assert_eq!(result.status, "ok");
+    assert_eq!(result.lease.unwrap().account_id, "local-agy");
+}

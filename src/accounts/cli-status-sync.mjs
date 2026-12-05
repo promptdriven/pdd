@@ -56,7 +56,7 @@ export async function runSyncCommand({ provider: requestedProvider, quiet = fals
   }
   const messages = [];
   let codexHealthyHome = '';
-  for (const provider of providers) {
+  for (const provider of providers.filter(candidate => candidate !== 'agy')) {
     const cached = saved.active?.[provider];
     const expiresMs = cached?.expires_at ? Date.parse(cached.expires_at) : NaN;
     const tokenExpiresMs = cached?.access_token_expires_at ? Date.parse(cached.access_token_expires_at) : NaN;
@@ -330,6 +330,10 @@ function renderStatusSections({
   if (codexRuntimeLines.length > 0) {
     sections.push(['Running pdd-codex', ...codexRuntimeLines]);
   }
+
+  const agySeats = accessible.filter(account => account.provider === 'agy' && account.label)
+    .map(account => `  ${sanitizeStatusText(account.label)}`);
+  if (agySeats.length) sections.push(['Antigravity accounts', ...agySeats]);
 
   const activeEntries = Object.entries(current.active ?? {}).filter(([, entry]) => entry && typeof entry === 'object');
   if (activeEntries.length > 0) {

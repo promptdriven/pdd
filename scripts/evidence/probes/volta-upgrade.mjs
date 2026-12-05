@@ -100,8 +100,10 @@ try {
     throw new Error(`Volta post-upgrade --version mismatch: out=${JSON.stringify(ver.stdout)} err=${JSON.stringify(ver.stderr)} expected=${targetVer}`);
   }
   JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
-  // An older updater can install the new CLI without refreshing its MCP registrations.
-  if (command === 'upgrade') run(pddBin, ['setup', '--update']);
+  // The native updater syncs skills in-process when the installed entry is a JS
+  // shim. Run setup explicitly to finish MCP registration before the no-op check.
+  const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.pdd;
+  if (command === 'upgrade' || /\.m?js$/.test(entry ?? '')) run(pddBin, ['setup', '--update']);
   const postSetup = run(pddBin, ['setup', '--update']);
   if (postSetup.stdout.trim() !== '') throw new Error(`Expected empty setup --update stdout, got: ${postSetup.stdout}`);
   console.log(`Volta upgrade verified: ${oldVer} -> ${targetVer}`);
