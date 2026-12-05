@@ -4,8 +4,9 @@ pub use verify::resolve_ai_lint_cache_dir;
 
 pub use checklists::{
     builtin_checklist_text, load_checklist_docs, pass1_json_schema, select_review_checklists,
-    verifier_json_schema, AiLintTarget, ChecklistDoc, GraphFacts, LinkedManifest,
-    SelectedChecklists, AI_LINT_MODES, DESIGN_HUGE_LINES, MAX_AI_LINT_FINDINGS, REVIEW_CHECKLISTS,
+    verifier_json_schema, AiLintTarget, ChecklistDoc, DeclaredLink, GraphFacts, LinkedManifest,
+    SelectedChecklists, AI_LINT_MODES, DESIGN_HUGE_LINES, MAX_AI_LINT_FINDINGS,
+    PRODUCT_ARCHITECTURE_DOC, REVIEW_CHECKLISTS,
 };
 pub use verify::{
     apply_verifier_decisions, compute_ai_lint_cache_key, normalize_quote_text,
@@ -16,6 +17,7 @@ pub use verify::{
 
 use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file, scenario_prompt_refs};
 use crate::story::is_lintable_story_path;
+use pdd_core::graph::ArchGraph;
 use pdd_core::ownership::header_entries;
 use pdd_core::prompt_meta::{
     count_file_lines, extract_dependency_link_targets, is_native_only_prompt,
@@ -28,10 +30,12 @@ use pdd_infra::redact::redact_secrets;
 use pdd_infra::test_paths::is_test_scenario_json_path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const MAX_TARGET_CHARS: usize = 128_000;
+/// Each list in the architecture summary keeps at most this many entries.
+const ARCH_SUMMARY_MAX_ITEMS: usize = 60;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewScopeSpec {
@@ -103,6 +107,7 @@ pub fn classify_ai_lint_target_kind(rel_path: &str) -> &'static str {
     } else if is_contract_doc_path(rel_path)
         || lower == "product/map.md"
         || lower == "product/plan.md"
+        || posix_basename(&lower) == "architecture.md"
     {
         "doc"
     } else {
@@ -127,6 +132,41 @@ pub fn build_ai_lint_target(
         is_new,
         native_only,
     })
+}
+
+/// Files bare `pdd lint --ai` reviews: prompts, Stories, app maps and architecture docs.
+pub fn is_ai_lint_primary_path(rel: &str, architecture_docs: &[String]) -> bool {
+    rel.ends_with(".prompt.md")
+        || rel.starts_with("user_stories/")
+        || rel.ends_with("app-map.json")
+        || architecture_docs.iter().any(|d| d == rel)
+}
+
+/// `--diff` targets: changed or untracked primary files, with `is_new` for added
+/// files. Other changed visible files are support files for checklist routing.
+pub fn select_diff_targets(
+    allowed_files: &[String],
+    entries: &[crate::rules::scope::DiffEntryLite],
+    architecture_docs: &[String],
+) -> (Vec<(String, bool)>, Vec<String>) {
+    let allowed: HashSet<&str> = allowed_files.iter().map(String::as_str).collect();
+    let mut changed: BTreeMap<&str, bool> = BTreeMap::new();
+    for entry in entries {
+        let path = entry.new_path();
+        if !path.is_empty() && allowed.contains(path) {
+            *changed.entry(path).or_default() |= entry.status().starts_with('A');
+        }
+    }
+    let mut targets = Vec::new();
+    let mut support = Vec::new();
+    for (path, is_new) in changed {
+        if is_ai_lint_primary_path(path, architecture_docs) {
+            targets.push((path.to_string(), is_new));
+        } else {
+            support.push(path.to_string());
+        }
+    }
+    (targets, support)
 }
 
 fn detect_dependency_cycles(
@@ -191,10 +231,118 @@ fn detect_dependency_cycles(
     cycles
 }
 
+/// `product/architecture.md` and each `<part>/architecture.md` that exists.
+pub fn architecture_docs(allowed_files: &[String], graph: Option<&ArchGraph>) -> Vec<String> {
+    let mut docs: BTreeSet<String> = graph
+        .map(|g| g.architecture_docs.iter().cloned().collect())
+        .unwrap_or_default();
+    if allowed_files.iter().any(|f| f == PRODUCT_ARCHITECTURE_DOC) {
+        docs.insert(PRODUCT_ARCHITECTURE_DOC.to_string());
+    }
+    docs.into_iter().collect()
+}
+
+fn capped<T: Serialize>(
+    name: &str,
+    items: Vec<T>,
+    truncated: &mut BTreeMap<String, usize>,
+) -> Value {
+    if items.len() > ARCH_SUMMARY_MAX_ITEMS {
+        truncated.insert(name.to_string(), items.len() - ARCH_SUMMARY_MAX_ITEMS);
+    }
+    json!(items
+        .into_iter()
+        .take(ARCH_SUMMARY_MAX_ITEMS)
+        .collect::<Vec<_>>())
+}
+
+/// Short, sorted summary of `pdd.arch-graph.v1` for the AI reviewer.
+pub fn architecture_summary(graph: &ArchGraph) -> Option<Value> {
+    if graph.parts.is_empty()
+        && graph.boundaries.is_empty()
+        && graph.world_writers.is_empty()
+        && graph.architecture_docs.is_empty()
+    {
+        return None;
+    }
+    let part_of: HashMap<&str, &str> = graph
+        .nodes
+        .iter()
+        .filter_map(|n| Some((n.id.as_str(), n.part.as_deref()?)))
+        .collect();
+    let mut cross = BTreeSet::new();
+    let mut part_contracts: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for edge in &graph.edges {
+        let Some(&from_part) = part_of.get(edge.from.as_str()) else {
+            continue;
+        };
+        match edge.kind {
+            "depends_prompt" => {
+                if let Some(&to_part) = part_of.get(edge.to.as_str()) {
+                    if to_part != from_part {
+                        cross.insert((from_part, to_part, edge.from.as_str(), edge.to.as_str()));
+                    }
+                }
+            }
+            "uses_contract" => {
+                let link = match &edge.anchor {
+                    Some(anchor) => format!("{}#{anchor}", edge.to),
+                    None => edge.to.clone(),
+                };
+                part_contracts.entry(from_part).or_default().insert(link);
+            }
+            _ => {}
+        }
+    }
+    let mut truncated = BTreeMap::new();
+    let parts = graph
+        .parts
+        .iter()
+        .map(|p| json!({ "name": p.name, "folder": p.folder }))
+        .collect();
+    let cross = cross
+        .into_iter()
+        .map(|(fp, tp, f, t)| json!({ "from_part": fp, "to_part": tp, "from": f, "to": t }))
+        .collect();
+    let part_contracts = part_contracts
+        .into_iter()
+        .map(|(part, links)| {
+            let links = capped(
+                &format!("part_contracts.{part}"),
+                links.into_iter().collect(),
+                &mut truncated,
+            );
+            json!({ "part": part, "contracts": links })
+        })
+        .collect();
+    let boundaries = graph
+        .boundaries
+        .iter()
+        .map(|b| json!({ "from": b.from, "to": b.to, "contract": b.contract, "line": b.line }))
+        .collect();
+    let writers = graph
+        .world_writers
+        .iter()
+        .map(|w| json!({ "key": w.key, "writer": w.writer, "part": w.part }))
+        .collect();
+    let mut out = json!({
+        "parts": capped("parts", parts, &mut truncated),
+        "cross_part_links": capped("cross_part_links", cross, &mut truncated),
+        "part_contracts": capped("part_contracts", part_contracts, &mut truncated),
+        "boundaries": capped("boundaries", boundaries, &mut truncated),
+        "world_writers": capped("world_writers", writers, &mut truncated),
+    });
+    if !truncated.is_empty() {
+        out["truncated"] = json!(truncated);
+    }
+    Some(out)
+}
+
 pub fn collect_linked_manifest(
     real_root: &Path,
     allowed_files: &[String],
     targets: &[AiLintTarget],
+    graph: Option<&ArchGraph>,
 ) -> (LinkedManifest, GraphFacts) {
     let allowed_set: HashSet<&str> = allowed_files.iter().map(String::as_str).collect();
     let target_set: HashSet<String> = targets.iter().map(|t| t.path.clone()).collect();
@@ -220,6 +368,7 @@ pub fn collect_linked_manifest(
     let mut native_only_targets: BTreeSet<String> = BTreeSet::new();
     let mut layering_violations: BTreeSet<String> = BTreeSet::new();
     let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut declared_links: Vec<DeclaredLink> = Vec::new();
 
     for f in allowed_files {
         if !f.ends_with(".prompt.md") {
@@ -255,6 +404,13 @@ pub fn collect_linked_manifest(
             if target_prompts.contains(&dep) && !target_set.contains(f) {
                 incoming.insert(f.clone());
             }
+        }
+        if target_prompts.contains(f) {
+            declared_links.push(DeclaredLink {
+                from: f.clone(),
+                kind: if is_no { "native-only" } else { "checkable" }.to_string(),
+                to: prompt_deps.clone(),
+            });
         }
         dep_graph.insert(f.clone(), prompt_deps);
     }
@@ -322,7 +478,12 @@ pub fn collect_linked_manifest(
         }
     }
 
-    let mut all_linked: BTreeSet<String> = BTreeSet::new();
+    let arch_docs = architecture_docs(allowed_files, graph);
+    let mut all_linked: BTreeSet<String> = arch_docs
+        .iter()
+        .filter(|d| !target_set.contains(*d))
+        .cloned()
+        .collect();
     for set in [
         &outgoing,
         &incoming,
@@ -346,9 +507,12 @@ pub fn collect_linked_manifest(
             all_linked: all_linked.into_iter().collect(),
         },
         GraphFacts {
+            declared_links,
             cycles,
             layering_violations: layering_violations.into_iter().collect(),
             native_only_targets: native_only_targets.into_iter().collect(),
+            architecture_docs: arch_docs,
+            architecture: graph.and_then(architecture_summary),
         },
     )
 }
@@ -487,6 +651,8 @@ pub struct AdaptiveAiLintRequest<'a> {
     pub cache_dir: Option<&'a Path>,
     pub workspace_policy: Option<&'a WorkspacePolicy>,
     pub secrets: &'a [String],
+    /// The repository's `pdd.arch-graph.v1`, when the caller could build it.
+    pub arch_graph: Option<&'a ArchGraph>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,8 +695,12 @@ pub fn run_adaptive_ai_lint(
         }
     };
 
-    let (manifest, graph_facts) =
-        collect_linked_manifest(req.real_root, req.allowed_files, req.targets);
+    let (manifest, graph_facts) = collect_linked_manifest(
+        req.real_root,
+        req.allowed_files,
+        req.targets,
+        req.arch_graph,
+    );
     let selected = select_review_checklists(
         mode,
         req.targets,

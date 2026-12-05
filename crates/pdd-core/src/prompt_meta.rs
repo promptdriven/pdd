@@ -2,7 +2,7 @@ use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_dirname};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,7 @@ pub struct RelativeMarkdownLink {
     line: usize,
     in_dependencies: bool,
     in_caller_navigation: bool,
+    fragments: Vec<String>,
 }
 
 impl RelativeMarkdownLink {
@@ -133,6 +134,11 @@ impl RelativeMarkdownLink {
     pub fn in_caller_navigation(&self) -> bool {
         self.in_caller_navigation
     }
+
+    /// Non-empty `#fragment`s written on this line for the same target, in order.
+    pub fn fragments(&self) -> &[String] {
+        &self.fragments
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +147,7 @@ pub struct DependencyLink {
     target: String,
     canonical: bool,
     line: usize,
+    fragments: Vec<String>,
 }
 
 impl DependencyLink {
@@ -158,6 +165,11 @@ impl DependencyLink {
 
     pub fn line(&self) -> usize {
         self.line
+    }
+
+    /// Non-empty `#fragment`s written on this line for the same target, in order.
+    pub fn fragments(&self) -> &[String] {
+        &self.fragments
     }
 }
 
@@ -1053,13 +1065,13 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         .get_or_init(|| Regex::new(r"(?i)^(?:caller|consumer)\s+navigation\b").expect("re"));
     let ref_def_re = REF_DEF_RE.get_or_init(|| {
         Regex::new(
-            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
+            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+(?:#[^>\r\n]*)?)>|([^()\s<>#\r\n]+(?:#[^()\s<>#\r\n]*)?))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
         )
         .expect("re")
     });
     let inline_re = INLINE_RE.get_or_init(|| {
         Regex::new(
-            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+(?:#[^>\r\n]*)?)>|([^()\s<>#\r\n]+(?:#[^()\s<>#\r\n]*)?))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
         )
         .expect("re")
     });
@@ -1086,19 +1098,16 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
 
     let mut in_deps = false;
     let mut in_caller_nav = false;
-    let mut seen: HashSet<(String, usize, bool)> = HashSet::new();
-    let mut links = Vec::new();
+    let mut seen: HashMap<(String, usize, bool), usize> = HashMap::new();
+    let mut links: Vec<RelativeMarkdownLink> = Vec::new();
     let base_dir = posix_dirname(prompt_path);
 
     let mut push_target = |raw_target: &str, line_no: usize, in_d: bool, in_cn: bool| {
-        let trimmed = raw_target
+        let (before_hash, fragment) = raw_target
             .trim()
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("");
+            .split_once('#')
+            .map_or((raw_target.trim(), ""), |(p, f)| (p, f.trim()));
+        let trimmed = before_hash.split('?').next().unwrap_or("");
         if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
             return;
         }
@@ -1107,7 +1116,8 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         if resolved == prompt_path {
             return;
         }
-        if seen.insert((resolved.clone(), line_no, in_d)) {
+        let key = (resolved.clone(), line_no, in_d);
+        let index = *seen.entry(key).or_insert_with(|| {
             links.push(RelativeMarkdownLink {
                 raw_target: trimmed.to_string(),
                 canonical: is_canonical_repo_path(&resolved),
@@ -1115,7 +1125,13 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                 line: line_no,
                 in_dependencies: in_d,
                 in_caller_navigation: in_cn,
+                fragments: Vec::new(),
             });
+            links.len() - 1
+        });
+        let fragments = &mut links[index].fragments;
+        if !fragment.is_empty() && !fragments.iter().any(|f| f == fragment) {
+            fragments.push(fragment.to_string());
         }
     };
 
@@ -1159,6 +1175,7 @@ pub fn extract_dependency_links(text: &str, prompt_path: &str) -> Vec<Dependency
             target: l.target,
             canonical: l.canonical,
             line: l.line,
+            fragments: l.fragments,
         })
         .collect()
 }
