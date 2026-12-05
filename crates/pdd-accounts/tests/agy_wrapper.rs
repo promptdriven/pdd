@@ -226,6 +226,17 @@ fn proxy_preserves_profile_and_streams_sse() {
     )
     .unwrap();
     symlink(personal.join(TOKEN_PATH), profile.join("mcp_config.json")).unwrap();
+    let xdg = tmp.path().join("custom-xdg");
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    fs::create_dir_all(xdg.join("gh")).unwrap();
+    fs::write(xdg.join("git/config"), "synthetic git config").unwrap();
+    fs::write(xdg.join("gh/hosts.yml"), "synthetic gh login").unwrap();
+    for entry in [".gitconfig", ".npmrc", ".ssh", ".cargo", ".rustup", ".npm"] {
+        fs::write(personal.join(entry), entry).unwrap();
+    }
+    let shared_mcp = personal.join(".gemini/config/mcp_config.json");
+    fs::create_dir_all(shared_mcp.parent().unwrap()).unwrap();
+    fs::write(&shared_mcp, r#"{"owner":"opening"}"#).unwrap();
     let fixture = fake_script(
         tmp.path(),
         r#"test "$1" = '-p'
@@ -235,6 +246,8 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     let output = run_wrapper(&env, &fixture)
         .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
         .env("AGY_TEST_ACK", &ack)
+        .env("AGY_TEST_PERSONAL_MCP", &shared_mcp)
+        .env("XDG_CONFIG_HOME", &xdg)
         .env("AGY_ADC_AUTH", "true")
         .env("GITHUB_TOKEN", "personal-github-token")
         .env("HTTP_PROXY", "http://localhost:31337")
@@ -256,6 +269,10 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     assert_eq!(
         fs::read_to_string(profile.join("settings.json")).unwrap(),
         r#"{"changed":true}"#
+    );
+    assert_eq!(
+        fs::read_to_string(shared_mcp).unwrap(),
+        r#"{"owner":"outside edit"}"#
     );
     let onboarding: Value =
         serde_json::from_slice(&fs::read(profile.join("cache/onboarding.json")).unwrap()).unwrap();
@@ -281,6 +298,285 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
 }
 
 #[test]
+fn tools_see_personal_home_entries_and_caller_xdg_paths() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let personal = Path::new(&env["HOME"]);
+    for entry in [".aws", ".docker", ".gnupg", ".pdd", ".local/state/pdd"] {
+        let dir = personal.join(entry);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("fixture"), entry).unwrap();
+    }
+    fs::write(personal.join("other file"), "personal").unwrap();
+    fs::write(
+        personal.join(".gitconfig"),
+        "[include]\npath = ../git-external\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("git-external"),
+        "[core]\neditor = external-editor\n",
+    )
+    .unwrap();
+    symlink("missing-target", personal.join("broken link")).unwrap();
+    let private = personal.join(".gemini");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("fixture"), "private").unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"for entry in .aws .docker .gnupg .pdd .local; do
+    test -L "$HOME/$entry"
+done
+for entry in .aws .docker .gnupg .pdd .local/state/pdd; do
+    test "$(cat "$HOME/$entry/fixture")" = "$entry"
+done
+test -L "$HOME/broken link"
+test -L "$HOME/other file"
+test "$(cat "$HOME/other file")" = personal
+test "$(git config --global --includes --get core.editor)" = external-editor
+test ! -L "$HOME/.gemini"
+test -L "$HOME/.gemini/fixture"
+test "$XDG_CONFIG_HOME" = "$AGY_TEST_DIR/config"
+test "$XDG_DATA_HOME" = "$AGY_TEST_DIR/data"
+test "$XDG_CACHE_HOME" = "$AGY_TEST_DIR/cache"
+test "$XDG_STATE_HOME" = "$AGY_TEST_DIR/state"
+printf 'updated dir file' > "$HOME/.aws/fixture"
+printf 'session replacement' > "$HOME/replacement"
+mv -f "$HOME/replacement" "$HOME/other file"
+test "$(cat "$HOME/other file")" = 'session replacement'"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .env("AGY_TEST_DIR", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(personal.join(".aws/fixture")).unwrap(),
+        b"updated dir file"
+    );
+    assert_eq!(
+        fs::read(personal.join("other file")).unwrap(),
+        b"session replacement"
+    );
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn relative_xdg_config_keeps_both_git_global_files_visible() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home_git = Path::new(&env["HOME"]).join(".gitconfig");
+    fs::write(home_git, "[user]\nname = Personal Git\n").unwrap();
+    let config = tmp.path().join("relative-xdg/git");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config"), "[core]\neditor = xdg-editor\n").unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"test "$XDG_CONFIG_HOME" = relative-xdg
+test "$(git config --get user.name)" = 'Personal Git'
+test "$(git config --get core.editor)" = xdg-editor"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .current_dir(tmp.path())
+        .env("XDG_CONFIG_HOME", "relative-xdg")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn shares_summary_database_and_publishes_recency_while_the_child_is_running() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home = Path::new(&env["HOME"]);
+    let cli = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(cli.join("cache")).unwrap();
+    fs::write(cli.join("conversation_summaries.db"), b"shared index").unwrap();
+    fs::write(cli.join("jetbox_summaries_proto.pb"), b"original proto").unwrap();
+    fs::write(
+        cli.join("cache/last_conversations.json"),
+        r#"{"workspace":"old","conflict":"old"}"#,
+    )
+    .unwrap();
+    for denied in ["daemon", "persistent_terminals"] {
+        fs::create_dir(cli.join(denied)).unwrap();
+        fs::write(cli.join(denied).join("fixture"), denied).unwrap();
+    }
+    fs::create_dir(cli.join("knowledge")).unwrap();
+    fs::write(cli.join("knowledge/fixture"), b"shared knowledge").unwrap();
+    fs::write(home.join(".gemini/GEMINI.md"), b"shared rules").unwrap();
+    symlink(".gemini", home.join("gemini-alias")).unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"cli="$HOME/.gemini/antigravity-cli"
+test ! -e "$HOME/gemini-alias"
+test -L "$cli/conversation_summaries.db"
+test "$(cat "$cli/conversation_summaries.db")" = 'shared index'
+test -L "$cli/presence"
+test ! -e "$cli/daemon/fixture"
+test ! -e "$cli/persistent_terminals/fixture"
+test "$(cat "$cli/knowledge/fixture")" = 'shared knowledge'
+test "$(cat "$HOME/.gemini/GEMINI.md")" = 'shared rules'
+test -L "$cli/jetbox_summaries_proto.pb"
+printf 'new proto' > "$cli/proto.tmp"
+mv -f "$cli/proto.tmp" "$cli/jetbox_summaries_proto.pb"
+printf '%s' '{"workspace":"old","conflict":"external","unrelated":"external"}' > "$AGY_TEST_CLI/cache/last_conversations.json"
+printf '%s' '{"workspace":"new","conflict":"other"}' > "$cli/cache/last.tmp"
+mv -f "$cli/cache/last.tmp" "$cli/cache/last_conversations.json"
+attempts=0
+until grep -q '"workspace":"new"' "$AGY_TEST_CLI/cache/last_conversations.json"; do
+    attempts=$((attempts + 1))
+    test "$attempts" -lt 30
+    sleep 0.1
+done
+grep -q '"conflict":"external"' "$AGY_TEST_CLI/cache/last_conversations.json"
+grep -q '"unrelated":"external"' "$AGY_TEST_CLI/cache/last_conversations.json"
+printf new > "$cli/history.jsonl"
+printf secret > "$cli/antigravity-oauth-token.synthetic.tmp"
+mkdir "$cli/new-mixed" "$cli/new-data"
+printf private > "$cli/new-mixed/plugin-secrets.json"
+printf data > "$cli/new-data/fixture""#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .env("AGY_TEST_CLI", &cli)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(cli.join("jetbox_summaries_proto.pb")).unwrap(),
+        b"new proto"
+    );
+    assert_eq!(fs::read(cli.join("history.jsonl")).unwrap(), b"new");
+    assert_eq!(fs::read(cli.join("new-data/fixture")).unwrap(), b"data");
+    assert!(!cli.join("new-mixed").exists());
+    assert!(!cli.join("antigravity-oauth-token.synthetic.tmp").exists());
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn large_conversation_directories_are_shared_without_copying() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home = Path::new(&env["HOME"]);
+    let cli_chats = home.join(".gemini/antigravity-cli/conversations");
+    let desktop_chats = home.join(".gemini/antigravity/conversations");
+    fs::create_dir_all(&cli_chats).unwrap();
+    fs::create_dir_all(&desktop_chats).unwrap();
+    let old = fs::File::create(cli_chats.join("old.db")).unwrap();
+    old.set_len(8 * 1024 * 1024).unwrap();
+    let cli_legacy = home.join(".gemini/antigravity-cli/cascade");
+    fs::create_dir(&cli_legacy).unwrap();
+    fs::write(cli_legacy.join("legacy.db"), b"leave legacy intact").unwrap();
+    fs::write(home.join(".gitconfig"), "[include]\npath = .git-extra\n").unwrap();
+    fs::write(
+        home.join(".git-extra"),
+        "[core]\neditor = synthetic-editor\n",
+    )
+    .unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, home.join(".gemini/antigravity/brain")).unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"cli="$HOME/.gemini/antigravity-cli/conversations"
+desktop="$HOME/.gemini/antigravity/conversations"
+test -L "$cli"
+test -z "${XDG_CONFIG_HOME+x}"
+test ! -e "$HOME/.gemini/antigravity-cli/cascade"
+test -L "$desktop"
+test -L "$HOME/.gemini/antigravity/brain"
+test "$(git config --get core.editor)" = synthetic-editor
+test "$(wc -c < "$cli/old.db" | tr -d ' ')" = 8388608
+printf new > "$cli/new.db"
+test -f "$AGY_TEST_HOME/.gemini/antigravity-cli/conversations/new.db"
+printf desktop > "$desktop/new.db"
+printf skill > "$HOME/.gemini/antigravity-cli/skills/new.md"
+printf brain > "$HOME/.gemini/antigravity-cli/brain/new.md""#,
+    );
+    let mut command = run_wrapper(&env, &fixture);
+    command.env("AGY_TEST_HOME", home);
+    // The child can write small state files, but staging the sparse database must fail.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(128 * 1024);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(cli_chats.join("new.db")).unwrap(), b"new");
+    assert_eq!(fs::read(desktop_chats.join("new.db")).unwrap(), b"desktop");
+    assert_eq!(
+        fs::read(cli_legacy.join("legacy.db")).unwrap(),
+        b"leave legacy intact"
+    );
+    assert_eq!(
+        fs::read(home.join(".gemini/antigravity-cli/skills/new.md")).unwrap(),
+        b"skill"
+    );
+    assert_eq!(
+        fs::read(home.join(".gemini/antigravity-cli/brain/new.md")).unwrap(),
+        b"brain"
+    );
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn legacy_cascade_moves_to_the_same_conversations_directory_plain_agy_uses() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let cli = Path::new(&env["HOME"]).join(".gemini/antigravity-cli");
+    let legacy = cli.join("cascade");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("old.db"), b"existing chat").unwrap();
+    let original_inode = fs::metadata(&legacy).unwrap().ino();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"cli="$HOME/.gemini/antigravity-cli"
+test ! -e "$cli/cascade"
+test -L "$cli/conversations"
+test "$(cat "$cli/conversations/old.db")" = 'existing chat'
+printf new > "$cli/conversations/new.db""#,
+    );
+    let output = run_wrapper(&env, &fixture).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!legacy.exists());
+    let current = cli.join("conversations");
+    assert_eq!(fs::metadata(&current).unwrap().ino(), original_inode);
+    assert_eq!(fs::read(current.join("new.db")).unwrap(), b"new");
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
 fn proxy_child() {
     let Some(ack) = std::env::var_os("AGY_TEST_ACK") else {
         return;
@@ -293,6 +589,18 @@ fn proxy_child() {
         r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#
     );
     assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+    assert_eq!(
+        fs::read_to_string(config.join("git/config")).unwrap(),
+        "synthetic git config"
+    );
+    assert_eq!(
+        fs::read_to_string(config.join("gh/hosts.yml")).unwrap(),
+        "synthetic gh login"
+    );
+    for entry in [".gitconfig", ".npmrc", ".ssh", ".cargo", ".rustup", ".npm"] {
+        assert!(home.join(entry).is_symlink());
+    }
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(home.parent().unwrap()), 0o700);
     assert_eq!(mode(&home), 0o700);
@@ -450,9 +758,19 @@ fn proxy_child() {
     let mut second = String::new();
     stream.read_to_string(&mut second).unwrap();
     assert_eq!(second, "second\n\n");
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    assert!(settings.is_symlink());
+    let replacement = settings.with_extension("tmp");
+    fs::write(&replacement, r#"{"changed":true}"#).unwrap();
+    fs::rename(replacement, settings).unwrap();
+    let mcp = home.join(".gemini/config/mcp_config.json");
+    assert_eq!(fs::read_to_string(&mcp).unwrap(), r#"{"owner":"opening"}"#);
+    let replacement = mcp.with_extension("tmp");
+    fs::write(&replacement, r#"{"owner":"session edit"}"#).unwrap();
+    fs::rename(replacement, &mcp).unwrap();
     fs::write(
-        home.join(".gemini/antigravity-cli/settings.json"),
-        r#"{"changed":true}"#,
+        std::env::var_os("AGY_TEST_PERSONAL_MCP").unwrap(),
+        r#"{"owner":"outside edit"}"#,
     )
     .unwrap();
     fs::write(
