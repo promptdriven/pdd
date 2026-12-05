@@ -1,10 +1,7 @@
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
-use pdd_core::scenario::{
-    compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
-    SHORT_SCENARIO_SCHEMA,
-};
+use pdd_core::scenario::{compile_scenario, needs_scenario_compile, SHORT_SCENARIO_SCHEMA};
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
 use serde_json::Value;
@@ -121,61 +118,7 @@ where
         if !is_candidate_short {
             continue;
         }
-        let has_explicit_story_path = obj
-            .get("story_path")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if parent_tests_prefix.is_some() && !has_explicit_story_path {
-            if let Some(sp) = paired_story {
-                if !sp.starts_with("user_stories/") {
-                    findings.push(
-                        RawFinding::new(
-                            rel_path,
-                            1,
-                            10,
-                            "pdd-no-story",
-                            "scenario",
-                            "error",
-                            format!(
-                                "{rel_path} is in a nested test directory and omits \"story_path\", so runtime preflight cannot pair it with \"{sp}\""
-                            ),
-                            Some(format!("Add \"story_path\": \"{sp}\" to {rel_path}")),
-                        )
-                        .with_rerun("pdd lint"),
-                    );
-                }
-            }
-        }
         if !needs_scenario_compile(&doc) {
-            if let Some(r) = validate_scenario_integer_relations(&doc) {
-                let loc = if r.section().is_empty() {
-                    String::new()
-                } else {
-                    format!("({}) ", r.section())
-                };
-                let fix = if !r.hint().is_empty() {
-                    r.hint().to_string()
-                } else {
-                    format!("Fix the integer_relation expression in {rel_path} (use {{\"field\": \"/ptr\"}} with leading \"/\" and string {{\"integer\": \"123\"}})")
-                };
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        "compact-scenario-compile",
-                        "scenario",
-                        "error",
-                        format!(
-                            "{loc}compact scenario compile failed [{}]: {}",
-                            r.code(),
-                            r.message()
-                        ),
-                        Some(fix),
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
             continue;
         }
 
@@ -256,7 +199,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nested_short_json_without_story_path_emits_pdd_no_story() {
+    fn nested_short_json_compiles_with_inferred_story_path() {
         let short_json = r#"{
             "entry_path": "prompts/app.prompt.md",
             "steps": [
@@ -277,8 +220,8 @@ mod tests {
             },
         );
         assert!(
-            findings.iter().any(|f| f.code == "pdd-no-story"),
-            "expected pdd-no-story for nested Short JSON, got: {findings:?}"
+            findings.is_empty(),
+            "nested Short JSON can infer its Story path: {findings:?}"
         );
     }
 

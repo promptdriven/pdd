@@ -65,7 +65,7 @@ All existing interface declarations and transport defaults remain in force.
 
 Read the entire [Prompting guide](../../skills/pdd/references/prompting.md) before authoring prompts or Stories. Follow [public alpha boundary](public-boundary.prompt.md) for native authoring/generation scope and shared local command policy. Runtime parsing/forwarding receives no guide input; applicable concrete validation and route facts remain with the required parser/catalog contracts.
 
-Dispatch default `lint` offline (`pdd lint [TARGET...] [--diff [BASE]] [--json]`) — as well as the 1-release silent alias `pdd lint --local` — directly to `src/core/lint/run-local-lint.mjs` (`runLocalLint`) with 0 AI calls, 0 network calls, and 0 writes. Forward `--ai` (and hidden `--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) to [Adaptive AI lint](ai-lint.prompt.md) `runAdaptiveAiLint` (accepting `--diff`, `--base`, `--provider` and alias `--agent`, hidden `--model`, `--json`, `--timeout`; refusing conflicting `--remote`/`--local`/`--max-calls` or `--provider`/`--agent`/`--model` without `--ai` (or on `pdd test` without `--blind-build`) with exit 2). Forward hidden `--remote` to [Runtime seam](runtime-seam.prompt.md) `lint` (rejecting `--remote --diff` with exit 2). Remove legacy `--codex`, `--issue`, `--emit-v1`, `--write`, and `--bind-criteria` from `pdd lint` (`--bind-criteria` remains available on `pdd test --bind-criteria` so `pdd lint` stays 100% read-only). Dispatch `vector-export` offline directly to [Formal-to-Vector Short JSON export](vector-export.prompt.md) `runVectorExport` (0 AI calls, 0 network calls; skips skill sync and release notice). Dispatch `prove` directly to [Stateless proof](prove.prompt.md) `runProve`.
+Dispatch default `lint` offline (`pdd lint [TARGET...] [--diff [BASE]] [--no-git] [--json]`) — as well as the 1-release silent alias `pdd lint --local` — directly to `src/core/lint/run-local-lint.mjs` (`runLocalLint`) with 0 AI calls, 0 network calls, and 0 writes. Forward `--ai` (and hidden `--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) to [Adaptive AI lint](ai-lint.prompt.md) `runAdaptiveAiLint` (accepting `--diff`, `--base`, `--provider` and alias `--agent`, hidden `--model`, `--json`, `--timeout`; refusing conflicting `--remote`/`--local`/`--max-calls` or `--provider`/`--agent`/`--model` without `--ai` (or on `pdd test` without `--blind-build`) with exit 2). Forward hidden `--remote` to [Runtime seam](runtime-seam.prompt.md) `lint` (rejecting `--remote --diff` with exit 2). Remove legacy `--codex`, `--issue`, `--emit-v1`, `--write`, and `--bind-criteria` from `pdd lint` (`--bind-criteria` remains available on `pdd test --bind-criteria` so `pdd lint` stays 100% read-only). Dispatch `vector-export` offline directly to [Formal-to-Vector Short JSON export](vector-export.prompt.md) `runVectorExport` (0 AI calls, 0 network calls; skips skill sync and release notice). Dispatch `prove` directly to [Stateless proof](prove.prompt.md) `runProve`.
 
 Dispatch `file-owner` to `runOwner({cwd,paths,json}, {stdout,stderr})` from the
 file owner module, with the PATH operands and json from --json. Return its exit
@@ -162,7 +162,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55f24b7c4ba5a7ebce4d54e6376f89fd2e7efebcaac6c3f5825f14ffb621d031",
+  "prose_sha256": "4763bebf4bcea4bfd85e70025f2e7693565b2be21ac1137b1eab7322fb7de3d3",
   "entries": [
     {
       "operation": "runPdd",

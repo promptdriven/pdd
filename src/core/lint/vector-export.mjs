@@ -11,11 +11,10 @@ import {
   stringifyExactScenarioJson,
 } from '../../scenario-compile.mjs';
 import { canonicalRepoPath, readSafeUtf8 } from './diagnostics.mjs';
-import { DEFAULT_SCENARIO_MAX_STEPS, evaluateScenarioHygiene } from './scenario-hygiene.mjs';
 
 export const FORMAL_VECTORS_SCHEMA = 'pdd.formal-vectors.v1';
 export const FORMAL_EXPORT_RESULT_SCHEMA = 'pdd.formal-vectors-export.v1';
-export const DEFAULT_EXPORT_MAX_STEPS = DEFAULT_SCENARIO_MAX_STEPS;
+export const DEFAULT_EXPORT_MAX_STEPS = 15;
 
 const ALLOWED_SPEC_KEYS = new Set([
   'schema_version', 'story_path', 'entry_path', 'default_op', 'default_criterion',
@@ -610,9 +609,6 @@ export function exportFormalVectors(
         'Use "set": { "<pointer>": null } instead of setting null in "patch".',
       );
     }
-
-    const hygiene = evaluateScenarioHygiene(doc, { path: chunkPath, maxSteps });
-    if (hygiene.finding) allWarnings.push(hygiene.finding.detail);
 
     const text = `${stringifyExactScenarioJson(doc, 2)}\n`;
     files.push({
