@@ -204,6 +204,30 @@ test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriv
     npm_config_prefix: '/stale/prefix',
   };
   const scopedRoot = join(voltaHome, 'tools/image/packages/@promptdriven/pdd/lib/node_modules/@promptdriven/pdd');
+  mkdirSync(scopedRoot, { recursive: true });
+  writeFileSync(join(scopedRoot, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.99' }));
+  const pending = await runSetupCliUpdate({
+    packageRoot: pkgRoot, env,
+    stdout: { write() {} }, stderr: { write() {} },
+    fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.2.1' }] }),
+    spawnSyncImpl: (_, args) => {
+      assert.equal(args[0], 'view', 'keep the unscoped installation until npm serves it');
+      return { status: 0, stdout: '' };
+    },
+  }, {
+    skillsInstall: {
+      syncOwnedUserSkills: ({ packageRoot }) => {
+        assert.equal(packageRoot, pkgRoot, 'sync from the active unscoped package');
+        return { updated: [] };
+      },
+      findSkills: () => [],
+    },
+    hostInstallWarnings: null,
+  });
+  assert.equal(pending.exitCode, 0);
+  assert.equal(pending.toVersion, '0.2.0');
+  assert.equal(pending.cliUpdated, false);
+
   const calls = [];
   let syncedRoot = null;
   let out = '', err = '';

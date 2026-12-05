@@ -99,7 +99,7 @@ test('S1 classifyInstallKind guards Git checkouts, PyPI pdd-cli, pnpm, npx, loca
   assert.deepEqual(detectGlobalInstallPrefix(homebrewPkg), { prefix: homebrewPrefix, realPackageRoot: homebrewPkg });
 });
 
-test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to github tag, reports 4-part EEXIST hint, and clears release cache', async t => {
+test('S1 runCliUpdate keeps the installed release while npm is publishing, reports EEXIST, and clears the release cache', async t => {
   const sandbox = temp(t, 'pdd-upg-run-');
   const globalPrefix = join(sandbox, 'npm-global');
   const globalPkg = join(globalPrefix, 'lib/node_modules/@promptdriven/pdd');
@@ -115,11 +115,11 @@ test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to githu
     json: async () => [{ tag_name: 'v0.1.42', draft: false, prerelease: false }],
   });
 
-  // 1. npm E404 falls back cleanly to github:promptdriven/pdd#v0.1.42, syncs skills, and clears release-check.json.
-  const specs = [];
+  // 1. An absent npm latest version keeps the installation and still refreshes skills.
+  const actions = [];
   let synced = 0;
   let out1 = '', err1 = '';
-  const fallbackRes = await runCliUpdate(
+  const pendingRes = await runCliUpdate(
     {
       packageRoot: globalPkg,
       env,
@@ -128,15 +128,9 @@ test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to githu
       stderr: { write(s) { err1 += s; } },
       fetchImpl: releaseFetch,
       spawnSyncImpl: (cmd, args) => {
-        if (cmd === 'npm') {
-          specs.push(args.at(-1));
-          if (args.at(-1) === '@promptdriven/pdd@0.1.42') {
-            return { status: 1, stdout: '', stderr: 'npm error code E404\nNot Found' };
-          }
-          writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.42' }));
-          return { status: 0, stdout: 'added 1 package\n', stderr: '' };
-        }
-        return { status: 0, stdout: '', stderr: '' };
+        assert.equal(cmd, 'npm');
+        actions.push(args[0]);
+        return { status: 0, stdout: '' };
       },
     },
     {
@@ -146,11 +140,14 @@ test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to githu
       },
     },
   );
-  assert.equal(fallbackRes.exitCode, 0, err1);
-  assert.deepEqual(specs, ['@promptdriven/pdd@0.1.42', 'github:promptdriven/pdd#v0.1.42']);
+  assert.equal(pendingRes.exitCode, 0, err1);
+  assert.equal(pendingRes.cliUpdated, false);
+  assert.equal(pendingRes.toVersion, '0.1.40');
+  assert.deepEqual(actions, ['view']);
   assert.equal(synced, 1);
   assert.equal(existsSync(join(stateDir, 'release-check.json')), false);
-  assert.match(out1, /Updated pdd 0\.1\.40 -> 0\.1\.42/);
+  assert.match(out1, /0\.1\.40/);
+  assert.match(err1, /0\.1\.42.*publishing/i);
 
   // 2. EEXIST produces crisp 4-part agent-teaching fix hint without destructive rollback.
   writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.40' }));
@@ -163,7 +160,8 @@ test('S1 runCliUpdate tries npm @promptdriven/pdd@ver first, falls back to githu
       stdout: { write() {} },
       stderr: { write(s) { err2 += s; } },
       fetchImpl: releaseFetch,
-      spawnSyncImpl: () => ({ status: 1, stdout: '', stderr: 'npm error code EEXIST\nFile exists: /usr/local/bin/pdd' }),
+      spawnSyncImpl: (_, args) => args[0] === 'view' ? { status: 0, stdout: JSON.stringify('0.1.42') }
+        : { status: 1, stdout: '', stderr: 'npm error code EEXIST\nFile exists: /usr/local/bin/pdd' },
     },
     { skillsInstall: { syncOwnedUserSkills: () => ({ updated: [] }), findSkills: () => [] } },
   );

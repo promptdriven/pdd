@@ -104,6 +104,7 @@ function readNpmReleaseVersion(spawnImpl, install, env) {
     if (/\b(?:E404|ETARGET)\b/.test(reply.raw)) return null;
     throw new Error(reply.detail);
   }
+  if (!reply.stdout.trim()) return null;
   let version;
   try { version = JSON.parse(reply.stdout); } catch { /* Validate below. */ }
   if (typeof version !== 'string' || parseReleaseVersion(version) !== version) {
@@ -265,7 +266,9 @@ export async function runCliUpdate({
     cliUpdated = true;
   }
 
-  const targetPkgRoot = resolveInstalledRoot(install, install.realPackageRoot, fs);
+  const targetPkgRoot = cliUpdated
+    ? resolveInstalledRoot(install, install.realPackageRoot, fs)
+    : install.realPackageRoot;
   const toVersion = readJson(join(targetPkgRoot, 'package.json'), fs)?.version ?? (cliUpdated && registryVersion ? registryVersion : currentVersion);
   const stateRoot = ports.stateHome ? join(ports.stateHome, 'pdd') : resolvePddStateBase(env);
   for (const cachePath of new Set([join(stateRoot, 'release-check.json'), join(resolvePddStateBase(env), 'release-check.json')])) {

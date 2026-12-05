@@ -368,6 +368,9 @@ fn read_npm_release_version(
             Err(reply.detail)
         };
     }
+    if reply.stdout.trim().is_empty() {
+        return Ok(None);
+    }
     let version = serde_json::from_str::<String>(&reply.stdout)
         .ok()
         .filter(|version| parse_release_version(version).as_deref() == Some(version.as_str()));
@@ -1305,9 +1308,12 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     }
 
     let base_dir = install.volta_home.as_deref().or(install.prefix.as_deref());
-    let target_pkg_root =
+    let target_pkg_root = if cli_updated {
         resolve_installed_root(Some(&install.kind), base_dir, Some(real_pkg_root))
-            .unwrap_or_else(|| real_pkg_root.to_path_buf());
+    } else {
+        None
+    }
+    .unwrap_or_else(|| real_pkg_root.to_path_buf());
     let to_version = read_json_object_quiet(&target_pkg_root.join("package.json"))
         .and_then(|p| {
             p.get("version")
