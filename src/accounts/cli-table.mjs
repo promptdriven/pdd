@@ -14,14 +14,16 @@ const legend = '* = used by default   % = quota left   RC = reset credits left  
 
 function timestamp(value) {
   const iso = typeof value === 'string' ? value.trim() : '';
-  const parts = /^(\d{4})-(\d{2})-(\d{2})[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/.exec(iso);
+  const parts = /^(\d{4})-(\d{2})-(\d{2})[Tt ](?:[01]\d|2[0-3]):[0-5]\d:([0-5]\d|60)(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/.exec(iso);
   if (!parts) return null;
   const [, year, month, day] = parts.map(Number);
   const calendar = new Date(0);
   calendar.setUTCFullYear(year, month - 1, day);
   if (calendar.getUTCMonth() !== month - 1) return null;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : null;
+  // Chrono represents RFC 3339 leap seconds as an offset from second 59.
+  const leapSecond = parts[4] === '60';
+  const ms = Date.parse(leapSecond ? `${iso.slice(0, 17)}59${iso.slice(19)}` : iso);
+  return Number.isFinite(ms) ? ms + (leapSecond ? 1000 : 0) : null;
 }
 
 function quotaLeft(used, reset, observed) {

@@ -136,9 +136,9 @@ for (const [binary, implementation] of implementations) {
       seat('reset-only', { provider: 'agy', five_hour_used_percent: null, weekly_used_percent: 0,
         weekly_reset_at: '2026-12-10T20:19:00Z' }),
       seat('observed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: null, quota_as_of: observed }),
-      seat('refreshed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0, refreshed_at: observed }),
+      seat('refreshed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0, refreshed_at: '2016-12-31T23:59:60Z' }),
       seat('other-window', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 25,
-        weekly_reset_at: '2026-12-10T20:19:00Z', quota_as_of: 'invalid' }),
+        weekly_reset_at: '2026-12-10T20:19:00Z', quota_as_of: '2026-12-08T24:00:00Z' }),
       seat('masked', { provider: 'agy', state: 'reauth_required', quota_as_of: observed }),
     ]);
     const rows = output => Object.fromEntries(output.split('\n').filter(line => /^  [a-z][\w-]*\s+you\s+/.test(line))
@@ -155,6 +155,7 @@ for (const [binary, implementation] of implementations) {
     const wide = await invoke(['accounts', '--wide'], { binary });
     assert.match(wide, /QUOTA AS OF/);
     assert.equal(rows(wide).observed.at(-1), '2026-12-08T20:12:34.000Z');
+    assert.equal(rows(wide).refreshed.at(-3), '2017-01-01T00:00:00.000Z');
     for (const label of ['fallback', 'refreshed', 'other-window', 'masked']) {
       assert.equal(rows(wide)[label].at(-1), '—');
     }
