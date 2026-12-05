@@ -32,9 +32,9 @@ use crate::check::ergonomics::{
     select_unresolved_batch_tests,
 };
 use crate::check::modes::{
-    collect_captured_simulated_resources, run_files_preview, run_local_scenario_lint,
-    run_read_mode, run_reconcile_mode, run_reconcile_stale_mode, validate_check_mode_mix,
-    verify_batch_owner,
+    collect_captured_simulated_resources, contract_cap_exit, run_files_preview,
+    run_local_scenario_lint, run_read_mode, run_reconcile_mode, run_reconcile_stale_mode,
+    validate_check_mode_mix, verify_batch_owner,
 };
 use crate::check::outcome::{
     client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
@@ -75,6 +75,7 @@ use crate::live_local::{
     compile_local_manifest, manifest_is_in_source, parse_local_json,
     prompt_terminal_write_confirmation, validate_live_local_cli_options, LiveLocalOptions,
 };
+use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{
     normalize_selection_words, run_bind_criteria, run_emit_v1,
 };
@@ -672,6 +673,7 @@ pub fn run_check_ext(
     }
 
     // Refuse invalid tests locally before sending anything to the interpreter.
+    let mut preflight = PreflightCache::default();
     for test in &selected_tests {
         if let Some(err) = test.error() {
             write_stderr_safe(&format!("{}: {err}\n", test.path()));
@@ -685,6 +687,9 @@ pub fn run_check_ext(
                 refusal.message()
             ));
             return 4;
+        }
+        if let Some(code) = contract_cap_exit(&found, test, &mut preflight, opts) {
+            return code;
         }
     }
 

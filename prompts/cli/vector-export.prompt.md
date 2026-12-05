@@ -35,6 +35,8 @@ For every case in `cases`:
 - `exportFormalVectors(inputDoc, { storyPath, entryPath, defaultOp, defaultCriterion = null, maxSteps = 15, split = false, outputBasePath = 'tests/formal-export.json', storySource = null } = {})`: pure. Option overrides (`entryPath`, `storyPath`, `defaultOp`, `defaultCriterion`) take precedence over spec-level fields (`entry_path`, `story_path`, `default_op`, `default_criterion`, with criterion falling back to `"1"`). Return `{ ok: true, schema_version: FORMAL_EXPORT_RESULT_SCHEMA, files: [{ path, doc, text, step_count, check_count }], warnings }` or `{ ok: false, refusal: { code, section, message, hint } }`.
 - `runVectorExport({ cwd, inputPath, outPath, storyPath, entryPath, op, criterion, maxSteps, split, write, json }, ports)`: CLI handler reading `inputPath` (or stdin when `inputPath === '-'` or omitted with piped stdin), validating repository-safe regular output paths (refusing path traversal, null bytes, absolute paths escaping repo, and symlinks) when `write: true`, writing files only when `write: true`, and returning exit code `0` (success), `1` (validation/compile refusal), or `2` (usage/argument/I/O error).
 
+The Rust exporter leaves scenario size reporting to native lint and runtime preflight.
+
 ## Dependencies
 
 None.

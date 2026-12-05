@@ -14,8 +14,11 @@ use crate::client::archive::{
 use crate::client::auth::resolve_runtime_state_dir;
 use crate::client::state::{load_batch, load_batch_summary, load_repo_state, save_batch, BatchRow};
 use crate::client::{is_terminal_job_state, RuntimeClient};
+use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
-use pdd_core::discovery::{discover_project, select_tests, DiscoveredProject, MatchedTest};
+use pdd_core::discovery::{
+    contract_cap_refusals, discover_project, select_tests, DiscoveredProject, MatchedTest,
+};
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -34,6 +37,37 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+pub(crate) fn contract_cap_exit(
+    found: &DiscoveredProject,
+    test: &MatchedTest,
+    preflight: &mut PreflightCache,
+    opts: &CheckOptions,
+) -> Option<i32> {
+    if opts.lint_only {
+        return None;
+    }
+    let cap = contract_cap_refusals(found, test, preflight);
+    let first = cap.first()?;
+    if opts.json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.check.v1",
+            "exit_code": 4,
+            "rows": [],
+            "reason": { "code": first.code(), "message": first.message() },
+            "problems": cap.iter().map(|problem| problem.message()).collect::<Vec<_>>(),
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+    } else {
+        write_stderr_safe(&format!(
+            "{}: {}: {}\n",
+            test.path(),
+            first.code(),
+            first.message()
+        ));
+    }
+    Some(4)
+}
+
 pub(crate) fn run_files_preview(
     real_root: &Path,
     found: &DiscoveredProject,
@@ -46,6 +80,7 @@ pub(crate) fn run_files_preview(
     let mut broken_count = 0usize;
     let mut preview_rows: Vec<Value> = Vec::with_capacity(selected.len());
     let mut sendable_paths: Vec<String> = Vec::new();
+    let mut preflight = PreflightCache::default();
     for t in selected {
         if let Some(err) = t.error() {
             broken_count += 1;
@@ -69,6 +104,21 @@ pub(crate) fn run_files_preview(
                 "reason": { "code": "broken-test", "message": msg },
             }));
         } else {
+            let cap = contract_cap_refusals(found, t, &mut preflight);
+            if let Some(first) = cap.first() {
+                broken_count += 1;
+                preview_rows.push(serde_json::json!({
+                    "test": t.path(),
+                    "story": t.story(),
+                    "state": "not run",
+                    "unsent": true,
+                    "refusals": cap.iter().map(|problem| serde_json::json!({
+                        "code": problem.code(), "message": problem.message(), "hint": problem.hint(),
+                    })).collect::<Vec<_>>(),
+                    "reason": { "code": first.code(), "message": first.message() },
+                }));
+                continue;
+            }
             sendable_paths.push(t.path().to_string());
             let plan = build_binding_plan(real_root, found, t);
             let steps: Vec<Value> = t
