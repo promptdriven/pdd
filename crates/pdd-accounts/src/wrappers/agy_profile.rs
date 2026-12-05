@@ -261,10 +261,10 @@ fn same_file(before: &Metadata, current: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return before.dev() == current.dev()
+        before.dev() == current.dev()
             && before.ino() == current.ino()
             && before.ctime() == current.ctime()
-            && before.ctime_nsec() == current.ctime_nsec();
+            && before.ctime_nsec() == current.ctime_nsec()
     }
     #[cfg(not(unix))]
     {
@@ -438,7 +438,7 @@ impl Profile {
             }
         }
         #[cfg(unix)]
-        if matches!(regular_file(&personal, Path::new(SUMMARY_DB)), Ok(_))
+        if regular_file(&personal, Path::new(SUMMARY_DB)).is_ok()
             && matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(meta)) if meta.is_dir())
         {
             link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
