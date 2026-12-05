@@ -107,6 +107,17 @@
       "summary": "Keep the shop's order decisions and pickup status."
     },
     {
+      "id": "src/server/orders.ts",
+      "kind": "code",
+      "part": "server",
+      "display_name": "orders.ts"
+    },
+    {
+      "id": "src/shared/ids.ts",
+      "kind": "code",
+      "display_name": "ids.ts"
+    },
+    {
       "id": "tests/J1-coffee-pickup.json",
       "kind": "scenario",
       "display_name": "J1-coffee-pickup.json"
@@ -257,6 +268,11 @@
     },
     {
       "from": "prompts/phone/phone.prompt.md",
+      "to": "src/shared/ids.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
       "to": "tests/J1-coffee-pickup.json",
       "kind": "tests_scenario"
     },
@@ -320,6 +336,16 @@
       "to": "contracts/world.md",
       "kind": "uses_contract",
       "anchor": "who-writes-what"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "src/server/orders.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "src/shared/ids.ts",
+      "kind": "owns_code"
     },
     {
       "from": "prompts/server/server.prompt.md",
