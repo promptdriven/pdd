@@ -17,18 +17,18 @@ use pdd_infra::redact::{cause_text, redact_secrets};
 use pdd_infra::subprocess::run_command_with_stdin;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::ai_lint::{
-    build_adaptive_lint_prompt, build_ai_lint_target, collect_linked_manifest,
-    compute_ai_lint_cache_key, load_checklist_docs, pass1_json_schema, read_ai_lint_cache,
-    resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_review_checklists,
-    AdaptiveAiLintRequest, AiLintModelRunner,
+    architecture_docs, build_adaptive_lint_prompt, build_ai_lint_target, collect_linked_manifest,
+    compute_ai_lint_cache_key, is_ai_lint_primary_path, load_checklist_docs, pass1_json_schema,
+    read_ai_lint_cache, resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_diff_targets,
+    select_review_checklists, AdaptiveAiLintRequest, AiLintModelRunner, AI_LINT_MODES,
 };
+use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
 use pdd_lint::runner::{run_local_lint_buffered, run_local_lint_with_options, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::ai_lint::{
-    build_readonly_agent_args, extract_json_object, normalize_readonly_provider,
-    prepare_readonly_sandbox, scrub_readonly_env,
+    build_readonly_agent_args, extract_json_object, normalize_readonly_provider, scrub_readonly_env,
 };
 use pdd_runtime::check::reconcile::is_valid_uuid;
 use pdd_runtime::check::render::{exit_for, render_text, summary_line};
@@ -407,26 +407,29 @@ struct CliAiLintRunner<'a> {
     model: Option<&'a str>,
     timeout_ms: u64,
     env: &'a BTreeMap<String, String>,
+    /// The reviewer reads the real repository with read-only tools.
+    repo_root: &'a Path,
 }
 
 impl CliAiLintRunner<'_> {
     fn invoke_json(&self, prompt: &str) -> Result<Value, String> {
+        // The temporary folder holds only the provider's output file.
         let scratch =
             tempfile::tempdir().map_err(|e| format!("Failed to create AI lint temp dir: {e}"))?;
-        let (work_dir, output_file, policy_file) =
-            prepare_readonly_sandbox(scratch.path(), self.provider)?;
+        let output_file =
+            (self.provider == "codex").then(|| scratch.path().join("last-message.json"));
         let (bin, args) = build_readonly_agent_args(
             self.provider,
             self.model,
-            true,
+            false,
             output_file.as_deref(),
-            policy_file.as_deref(),
+            None,
         )?;
         let clean_env = scrub_readonly_env(self.env, self.provider);
         let res = run_command_with_stdin(
             &bin,
             &args,
-            &work_dir,
+            self.repo_root,
             &clean_env,
             Some(prompt.as_bytes()),
             self.timeout_ms,
@@ -579,38 +582,67 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
 
     let emit_pack = has_flag(&plan.options, "--ai-emit-pack");
     let model = opt_str(&plan.options, "--model");
+    let mode = match opts
+        .env
+        .get("PDD_AI_LINT_MODE")
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+    {
+        None => "adaptive",
+        Some(m) => match AI_LINT_MODES.iter().find(|known| **known == m) {
+            Some(known) => known,
+            None => {
+                write_stderr_safe(&format!(
+                    "Unsupported PDD_AI_LINT_MODE \"{m}\". Choose one of: {}.\n",
+                    AI_LINT_MODES.join(", ")
+                ));
+                return 2;
+            }
+        },
+    };
     let real_root = fs::canonicalize(opts.cwd).unwrap_or_else(|_| opts.cwd.to_path_buf());
     let allowed_files = discover_project(&real_root, false)
         .map(|proj| proj.visible().to_vec())
         .unwrap_or_default();
-    let candidate_paths: Vec<String> = if !plan.operands.is_empty() {
-        plan.operands.clone()
+    let arch_graph = pdd_product::graph::build_arch_graph(&real_root).ok();
+    let arch_docs = architecture_docs(&allowed_files, arch_graph.as_ref());
+    let mut changed_support_files = Vec::new();
+    let candidate_paths: Vec<(String, bool)> = if !plan.operands.is_empty() {
+        plan.operands.iter().map(|p| (p.clone(), false)).collect()
+    } else if let Some(diff) = diff_opt {
+        let base = diff
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(base_ref.map(str::trim).filter(|s| !s.is_empty()));
+        let spot = run_diff_spotlight_with_options(&real_root, base, None, false);
+        let (selected, support) =
+            select_diff_targets(&allowed_files, spot.changed_entries(), &arch_docs);
+        changed_support_files = support;
+        selected
     } else {
         allowed_files
             .iter()
-            .filter(|rel| {
-                rel.ends_with(".prompt.md")
-                    || rel.starts_with("user_stories/")
-                    || rel.ends_with("app-map.json")
-            })
-            .cloned()
+            .filter(|rel| is_ai_lint_primary_path(rel, &arch_docs))
+            .map(|rel| (rel.clone(), false))
             .collect()
     };
     let targets: Vec<_> = candidate_paths
         .iter()
-        .filter_map(|rel| build_ai_lint_target(&real_root, rel, false))
+        .filter_map(|(rel, is_new)| build_ai_lint_target(&real_root, rel, *is_new))
         .collect();
-    let mode = if plan.options.contains_key("--diff") {
-        "diff"
-    } else {
-        "adaptive"
-    };
     let secrets = known_secret_values(opts.env, &[]);
     let cache_dir = resolve_ai_lint_cache_dir(opts.env);
 
     if emit_pack {
-        let (manifest, graph_facts) = collect_linked_manifest(&real_root, &allowed_files, &targets);
-        let selected = select_review_checklists(mode, &targets, &manifest, &graph_facts, &[]);
+        let (manifest, graph_facts) =
+            collect_linked_manifest(&real_root, &allowed_files, &targets, arch_graph.as_ref());
+        let selected = select_review_checklists(
+            mode,
+            &targets,
+            &manifest,
+            &graph_facts,
+            &changed_support_files,
+        );
         let checklist_docs = load_checklist_docs(selected.checklists(), opts.package_root);
         let prov_label = resolved_provider.unwrap_or(provider_lower.as_str());
         let cache_key = compute_ai_lint_cache_key(
@@ -701,6 +733,7 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         model,
         timeout_ms: timeout_min.saturating_mul(60_000),
         env: opts.env,
+        repo_root: &real_root,
     };
     let res = run_adaptive_ai_lint(
         &AdaptiveAiLintRequest {
@@ -708,7 +741,7 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             package_root: opts.package_root,
             allowed_files: &allowed_files,
             targets: &targets,
-            changed_support_files: &[],
+            changed_support_files: &changed_support_files,
             mode,
             provider,
             model,
@@ -717,14 +750,20 @@ fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             cache_dir: cache_dir.as_deref(),
             workspace_policy: None,
             secrets: &secrets,
+            arch_graph: arch_graph.as_ref(),
         },
         &mut runner,
     );
     if as_json {
         let (manifest_val, graph_facts_val) =
-            collect_linked_manifest(&real_root, &allowed_files, &targets);
-        let selected_info =
-            select_review_checklists(mode, &targets, &manifest_val, &graph_facts_val, &[]);
+            collect_linked_manifest(&real_root, &allowed_files, &targets, arch_graph.as_ref());
+        let selected_info = select_review_checklists(
+            mode,
+            &targets,
+            &manifest_val,
+            &graph_facts_val,
+            &changed_support_files,
+        );
         let ai_status = if res.error.is_some() {
             "unavailable"
         } else {

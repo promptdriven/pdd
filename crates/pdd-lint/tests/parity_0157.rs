@@ -284,7 +284,14 @@ impl AiLintModelRunner for MockAiRunner {
 fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     assert_eq!(
         REVIEW_CHECKLISTS,
-        &["contract", "interfaces", "trace", "abuse", "design"]
+        &[
+            "contract",
+            "interfaces",
+            "trace",
+            "abuse",
+            "design",
+            "architecture"
+        ]
     );
 
     let dir = tempdir().expect("tempdir");
@@ -323,7 +330,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     let target: AiLintTarget =
         build_ai_lint_target(root, "prompts/auth.prompt.md", true).expect("target");
     let targets = vec![target];
-    let (manifest, graph_facts) = collect_linked_manifest(root, &allowed, &targets);
+    let (manifest, graph_facts) = collect_linked_manifest(root, &allowed, &targets, None);
     assert_eq!(manifest.outgoing_links, vec!["prompts/ledger.prompt.md"]);
     assert_eq!(manifest.paired_stories, vec!["user_stories/auth.md"]);
     assert_eq!(manifest.paired_scenarios, vec!["tests/auth.json"]);
@@ -449,6 +456,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
         cache_dir: Some(ext_cache.path()),
         workspace_policy: None,
         secrets: &[],
+        arch_graph: None,
     };
     let run1 = run_adaptive_ai_lint(&req, &mut runner);
     assert!(run1.ok);

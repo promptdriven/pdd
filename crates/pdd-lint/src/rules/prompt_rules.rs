@@ -1,5 +1,7 @@
 use crate::rules::diff_spotlight::find_conflict_markers;
+use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
+use pdd_core::discovery::contract_sections::MarkdownSections;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
     scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
@@ -317,6 +319,7 @@ where
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     let mut edge_line: HashMap<(String, String), usize> = HashMap::new();
     let mut native_only_cache: HashMap<String, bool> = HashMap::new();
+    let mut anchor_cache: HashMap<(String, String), bool> = HashMap::new();
 
     let mut is_prompt_native_only = |p: &str, getter: &mut F| -> bool {
         if let Some(&cached) = native_only_cache.get(p) {
@@ -421,6 +424,47 @@ where
                     detail,
                     None,
                 ));
+            } else if link.in_dependencies() && is_contract_doc_path(target_clean) {
+                for fragment in link.fragments() {
+                    let key = (target_clean.to_string(), fragment.clone());
+                    let found = match anchor_cache.get(&key) {
+                        Some(&found) => found,
+                        None => {
+                            // An unreadable contract is not an anchor fact.
+                            let found = get_prompt_text(target_clean).is_none_or(|text| {
+                                MarkdownSections::new(&text)
+                                    .extract(std::slice::from_ref(fragment), false)
+                                    .unmatched
+                                    .is_empty()
+                            });
+                            anchor_cache.insert(key, found);
+                            found
+                        }
+                    };
+                    if found {
+                        continue;
+                    }
+                    let shown = format!("{}#{fragment}", link.raw_target());
+                    findings.push(RawFinding::new(
+                        prompt_path,
+                        link.line(),
+                        2,
+                        "contract-anchor-missing",
+                        "prompt dependency",
+                        "error",
+                        format_teaching_detail(
+                            &format!(
+                                "Dependency link \"{shown}\" names section \"#{fragment}\", but {target_clean} has no H1-H6 heading with that anchor"
+                            ),
+                            &format!(
+                                "Link an existing heading of {target_clean} in {prompt_path}:{}, or add the missing heading to {target_clean}",
+                                link.line()
+                            ),
+                            "pdd lint",
+                        ),
+                        None,
+                    ));
+                }
             } else if link.in_dependencies()
                 && target_clean.ends_with(".prompt.md")
                 && target_clean != prompt_path.as_str()

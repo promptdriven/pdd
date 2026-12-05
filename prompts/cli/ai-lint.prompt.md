@@ -37,6 +37,18 @@ Run **recommended**, adaptive, advisory-only AI prompt and Story lint for `pdd l
 - When bare `pdd lint --ai` (no explicit targets, no `--diff`) resolves more than `12` primary targets, auto-scope to `--diff` (with a clear 1-line note explaining `pdd lint --ai .` reviews all targets in batches). When explicit `.` (or a folder) resolves more than `6` targets, process targets in deterministic batches of `6` (grouping paired Stories with their prompts) and merge findings through the shared Step 4/5/6 pipeline.
 - Validate explicit `--diff REF` / `--base REF` fail-closed (exit `2` on unresolvable explicit ref or invalid leading `-`/control chars). Load optional `review.scope` from `pdd.json` (merge-base when available, else working tree).
 
+### Rust parity (`crates/pdd-lint/src/ai_lint/`, `crates/pdd-cli/src/dispatch/authoring.rs`)
+
+- The reviewer process runs in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; Codex `--sandbox read-only`), never in an empty temporary folder with tools turned off. A temporary folder holds only the provider's output file.
+- `--diff` keeps `mode = "adaptive"` (or a valid `PDD_AI_LINT_MODE`; another value exits `2`). Under `--diff` without explicit targets, targets are only the changed (or untracked) Git-visible prompts, Stories, app maps and architecture docs; a new file counts as `is_new`. Other changed files are `changed_support_files`.
+- `graph_facts.declared_links` lists `{ from, kind: "checkable"|"native-only", to }` for each target prompt's `## Dependencies` prompt links. `graph_facts.architecture_docs` lists `product/architecture.md` and each `<part>/architecture.md` that exists.
+
+### Architecture docs and graph summary (Rust)
+
+- `product/architecture.md` and `<part>/architecture.md` (the `architecture_doc` nodes of `pdd.arch-graph.v1`) are product documents: bare `pdd lint --ai` reviews them as targets, `--diff` reviews them when changed, and they are always in `manifest.all_linked`, so a change to one changes the AI lint cache key.
+- When the CLI can build the repository's `pdd.arch-graph.v1`, `graph_facts.architecture` holds a short, sorted, deterministic summary: `parts` (`name`, `folder`), `cross_part_links` (prompt → prompt `depends_prompt` edges whose ends lie in different parts, as `from_part`, `to_part`, `from`, `to`), `part_contracts` (each part with the sorted contract paths and anchors its prompts link), `boundaries` (`from`, `to`, `contract`, `line`) and `world_writers` (`key`, `writer`, `part`). Each list keeps at most `60` entries plus a `truncated` count. It is omitted when the graph has no parts, boundaries, world writers or architecture docs.
+- Checklist `architecture` (at most 400 words, built into the Rust checklist set; a packaged `skills/pdd/references/review/architecture.md` overrides it like the other checklists) is active only when `product/architecture.md` exists. It compares the graph summary with `architecture.md` and the `## Boundaries` table and gives advice on: cross-part links that no boundary row allows, world keys that no writer owns, contracts that a part reads but no prompt in that part links, and old change history kept inside contracts. Each finding quotes the primary file verbatim; `cross_file_quote` is optional. These are advice only: no offline rule reports them.
+
 ### Unbounded linked-file manifest and compact graph facts
 
 - Build an unbounded linked-file manifest (`outgoing_links`, `incoming_links`, `contracts`, `paired_stories`, `paired_scenarios`, `paired_tests`, `svg_drawings`, `owned_code`, `all_linked`) and compact `graph_facts` (`declared_links`, `cycles`, `layering_violations`, `native_only_targets`).
@@ -49,6 +61,7 @@ Run **recommended**, adaptive, advisory-only AI prompt and Story lint for `pdd l
 - `trace`: active when any target is a Story, scenario, product doc, or test, or paired/changed Stories/scenarios/tests/product docs exist (`skills/pdd/references/review/trace.md` instructs reviewers to inspect inline tests such as Rust `#[cfg(test)]`, Zig `test`, and doctests inside owned code before reporting a missing test).
 - `abuse`: active when any target is `kind: native-only` or touches auth/trust/money/pricing/security.
 - `design`: active when at least one target `.prompt.md` is brand-new (`isNew`) or huge (`> 350` lines).
+- `architecture` (Rust): active when `product/architecture.md` exists.
 
 ### Step 4 deterministic verification, Step 5 Adaptive Gate, Step 6 tiered cap & out-of-repo cache
 
