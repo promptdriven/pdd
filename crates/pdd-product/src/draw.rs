@@ -68,9 +68,15 @@ fn plan(root: &Path) -> Result<(Vec<Planned>, Vec<String>), String> {
         None
     };
     if existing.is_some() || !graph.parts.is_empty() {
+        let mut texts = contracts;
+        for doc in ["product/map.md", "product/plan.md"] {
+            if let Some(text) = read_text(root, doc) {
+                texts.insert(doc.to_string(), text);
+            }
+        }
         let inputs = DrawInputs {
             graph: &graph,
-            contracts,
+            texts,
         };
         match draw_architecture(&inputs, existing.as_deref()) {
             Ok(drawn) => planned.push(Planned {

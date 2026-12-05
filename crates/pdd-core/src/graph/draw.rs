@@ -27,7 +27,9 @@ const WORLD_PATH: &str = "contracts/world.md";
 /// What the drawing reads: the graph and the text of each contract file.
 pub struct DrawInputs<'a> {
     pub graph: &'a ArchGraph,
-    pub contracts: BTreeMap<String, String>,
+    /// Repo path -> text of each contract file and of `product/map.md` and
+    /// `product/plan.md` when readable.
+    pub texts: BTreeMap<String, String>,
 }
 
 /// A drawn file and a short summary of its pictures.
@@ -73,19 +75,25 @@ impl Doc {
         }
     }
 
-    /// `(heading line, section end)` of each level-1 or level-2 heading.
+    /// `(heading line, section end, H2 title)` of each ATX level-1 or level-2
+    /// heading outside fences and HTML comment blocks. A section ends at the
+    /// next such heading. H1 headings carry an empty title.
     fn top_headings(&self) -> Vec<(usize, usize, String)> {
         let text = self.text();
-        MarkdownSections::new(&text)
+        let sections = MarkdownSections::new(&text);
+        let in_comment = html_comment_lines(sections.lines());
+        let tops: Vec<(usize, String)> = sections
             .outline()
             .into_iter()
-            .filter(|h| h.level <= 2)
-            .map(|h| {
-                (
-                    h.line,
-                    h.end,
-                    if h.level == 2 { h.title } else { String::new() },
-                )
+            .filter(|h| h.level <= 2 && !in_comment.contains(&h.line))
+            .map(|h| (h.line, if h.level == 2 { h.title } else { String::new() }))
+            .collect();
+        let total = sections.lines().len();
+        tops.iter()
+            .enumerate()
+            .map(|(i, (line, title))| {
+                let end = tops.get(i + 1).map_or(total, |(next, _)| *next);
+                (*line, end, title.clone())
             })
             .collect()
     }
@@ -117,32 +125,89 @@ impl Doc {
         self.lines.splice(line + 1..end, new);
     }
 
-    /// Insert a new `## title` section before line `at`.
+    /// Insert a new `## title` section before line `at`, or append it when
+    /// `at` is past the end of the file.
     fn insert_section(&mut self, at: usize, title: &str, body: &str) {
         let mut new = Vec::new();
-        let at = if at >= self.lines.len() {
-            // Append after the existing text, separated by a blank line.
-            let mut at = self.lines.len();
-            if self.lines.last().is_some_and(String::is_empty) {
-                at -= 1;
-            }
-            if at > 0 {
-                new.push(self.line(""));
-            }
-            at
+        if at < self.lines.len() {
+            new.push(self.line(&format!("## {title}")));
+            new.push(self.line(""));
+            new.extend(self.body_lines(body));
+            new.push(self.line(""));
+            self.lines.splice(at..at, new);
+            return;
+        }
+        // Append: keep the file's final newline (the trailing empty line) as
+        // the end of the new section, and separate it from earlier text.
+        let ends_with_newline = self.lines.last().is_some_and(String::is_empty);
+        let at = if ends_with_newline {
+            self.lines.len() - 1
         } else {
-            at
+            self.lines.len()
         };
+        if at > 0 {
+            if !ends_with_newline && self.crlf {
+                // End people's last line the way the file ends its lines.
+                if let Some(last) = self.lines.last_mut() {
+                    last.push('\r');
+                }
+            }
+            new.push(self.line(""));
+        }
         new.push(self.line(&format!("## {title}")));
         new.push(self.line(""));
         new.extend(self.body_lines(body));
-        if at < self.lines.len() {
-            new.push(self.line(""));
-        } else {
+        if !ends_with_newline {
             new.push(String::new());
         }
         self.lines.splice(at..at, new);
     }
+}
+
+/// Lines inside HTML comment blocks (a line starting with `<!--` after up to
+/// 3 spaces, through the line holding `-->`), outside code fences.
+fn html_comment_lines(lines: &[&str]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    for (index, line) in lines.iter().enumerate() {
+        if comment {
+            out.insert(index);
+            comment = !line.contains("-->");
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = line.trim_start_matches(' ');
+        if indent <= 3 {
+            let marker: String = rest
+                .chars()
+                .take_while(|c| *c == '`' || *c == '~')
+                .collect();
+            let ch = marker.chars().next();
+            if marker.len() >= 3 && marker.chars().all(|c| Some(c) == ch) {
+                let ch = ch.unwrap_or('`');
+                match fence {
+                    None if !(ch == '`' && rest[marker.len()..].contains('`')) => {
+                        fence = Some((ch, marker.len()));
+                    }
+                    Some((open, len))
+                        if open == ch
+                            && marker.len() >= len
+                            && rest[marker.len()..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if fence.is_none() && indent <= 3 && rest.starts_with("<!--") {
+            out.insert(index);
+            comment = !rest[4..].contains("-->");
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- Mermaid helpers
@@ -453,7 +518,7 @@ impl<'a> Arch<'a> {
         }
         Self {
             graph,
-            contracts: &inputs.contracts,
+            contracts: &inputs.texts,
             parts: graph.parts.iter().map(|p| p.name.clone()).collect(),
             pairs,
         }
@@ -563,9 +628,50 @@ impl<'a> Arch<'a> {
         }
     }
 
+    /// A link to `path` (relative to `product/`) with the anchor of the
+    /// heading the graph's reader read, or no anchor when there is none.
+    fn source_link(&self, text: &str, path: &str, target: &str) -> String {
+        let anchor = self.contracts.get(path).and_then(|body| {
+            let sections = MarkdownSections::new(body);
+            let outline = sections.outline();
+            let heading = if path == WORLD_PATH {
+                let row = self.graph.world_writers.iter().map(|w| w.line).min()?;
+                outline.iter().rev().find(|h| h.line + 1 < row)
+            } else {
+                let title = if path == MAP_PATH {
+                    "Parts"
+                } else {
+                    "Boundaries"
+                };
+                outline
+                    .iter()
+                    .find(|h| h.level == 2 && h.title.eq_ignore_ascii_case(title))
+            };
+            heading.map(|h| h.slug.clone()).filter(|s| !s.is_empty())
+        });
+        match anchor {
+            Some(anchor) => link(text, &format!("{target}#{anchor}")),
+            None => link(text, target),
+        }
+    }
+
+    fn map_link(&self) -> String {
+        self.source_link("map.md", MAP_PATH, "map.md")
+    }
+
+    fn plan_link(&self) -> String {
+        self.source_link("plan.md", PLAN_PATH, "plan.md")
+    }
+
+    fn world_link(&self) -> String {
+        self.source_link("who writes what", WORLD_PATH, "../contracts/world.md")
+    }
+
     fn whole_product(&self) -> (String, usize) {
         let mut out = format!(
-            "*Drawn by PDD from the parts in [map.md](map.md#parts) and the Boundaries table in [plan.md](plan.md#boundaries).*\n\n{}{}",
+            "*Drawn by PDD from the parts in {} and the Boundaries table in {}.*\n\n{}{}",
+            self.map_link(),
+            self.plan_link(),
             self.warnings(MAP_PATH),
             self.warnings(PLAN_PATH)
         );
@@ -668,7 +774,10 @@ impl<'a> Arch<'a> {
 
     fn inside_each_part(&self) -> (String, Vec<usize>) {
         let mut out = format!(
-            "*Drawn by PDD from the parts in [map.md](map.md#parts), the Boundaries table in [plan.md](plan.md#boundaries) and [who writes what](../contracts/world.md#who-writes-what).*\n\n{}",
+            "*Drawn by PDD from the parts in {}, the Boundaries table in {} and {}.*\n\n{}",
+            self.map_link(),
+            self.plan_link(),
+            self.world_link(),
             self.warnings(MAP_PATH)
         );
         if self.parts.is_empty() {
@@ -776,7 +885,8 @@ impl<'a> Arch<'a> {
 
     fn saved_data(&self) -> (String, usize, bool) {
         let mut out = format!(
-            "*Drawn by PDD from [who writes what](../contracts/world.md#who-writes-what).*\n\n{}",
+            "*Drawn by PDD from {}.*\n\n{}",
+            self.world_link(),
             self.warnings(WORLD_PATH)
         );
         let writers = &self.graph.world_writers;

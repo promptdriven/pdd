@@ -349,7 +349,7 @@ fn shared_services_and_repeated_rows_become_one_arrow() {
     let graph = big_graph(2);
     let inputs = DrawInputs {
         graph: &graph,
-        contracts: BTreeMap::new(),
+        texts: BTreeMap::new(),
     };
     let drawn = draw_architecture(&inputs, None).unwrap();
     assert!(
@@ -371,7 +371,7 @@ fn big_pictures_zoom_out_to_the_part_level() {
     let graph = big_graph(45);
     let inputs = DrawInputs {
         graph: &graph,
-        contracts: BTreeMap::new(),
+        texts: BTreeMap::new(),
     };
     let drawn = draw_architecture(&inputs, None).unwrap();
     assert!(
@@ -391,9 +391,126 @@ fn big_pictures_zoom_out_to_the_part_level() {
     let small = big_graph(30);
     let inputs = DrawInputs {
         graph: &small,
-        contracts: BTreeMap::new(),
+        texts: BTreeMap::new(),
     };
     let drawn = draw_architecture(&inputs, None).unwrap();
     assert!(!drawn.summary.last().unwrap().ends_with("at part level"));
     assert!(drawn.text.contains("    k_key_29[(\"key_29\")]\n"));
+}
+
+/// Draw, then a second run and `--check` must find nothing to change.
+fn assert_stable(root: &Path) -> String {
+    let (code, out) = draw(root, false);
+    assert_eq!(code, 0, "{out}");
+    let drawn = read(root, "product/architecture.md");
+    let (code, out) = draw(root, false);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("Drew "), "second run wrote files:\n{out}");
+    assert_eq!(read(root, "product/architecture.md"), drawn);
+    let (code, out) = draw(root, true);
+    assert_eq!(code, 0, "{out}");
+    drawn
+}
+
+#[test]
+fn sections_appended_at_the_end_of_the_file_are_stable() {
+    let cases: [(&str, &str); 5] = [
+        (
+            "# Architecture\n\nNotes by people.\n",
+            "# Architecture\n\nNotes by people.\n\n## The whole product\n\n",
+        ),
+        (
+            "# Architecture\n\n## The whole product\n\nold\n",
+            "# Architecture\n\n## The whole product\n\n*Drawn by PDD",
+        ),
+        ("", "## The whole product\n\n*Drawn by PDD"),
+        (
+            "# Architecture\n\nNo final newline.",
+            "# Architecture\n\nNo final newline.\n\n## The whole product\n\n",
+        ),
+        (
+            "# Architecture\r\n\r\nNotes.",
+            "# Architecture\r\n\r\nNotes.\r\n\r\n## The whole product\r\n\r\n",
+        ),
+    ];
+    for (original, start) in cases {
+        let repo = coffee_repo();
+        fs::write(repo.path().join("product/architecture.md"), original).unwrap();
+        let drawn = assert_stable(repo.path());
+        assert!(drawn.starts_with(start), "{original:?} gave:\n{drawn}");
+        let at = |h: &str| {
+            drawn
+                .find(h)
+                .unwrap_or_else(|| panic!("{h} missing:\n{drawn}"))
+        };
+        assert!(at("## The whole product") < at("## Inside each part"));
+        assert!(at("## Inside each part") < at("## Saved data"));
+        assert!(
+            !drawn.contains("\n\n\n"),
+            "{original:?} gave extra blank lines:\n{drawn}"
+        );
+        let eol = if original.contains('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        assert!(drawn.ends_with(&format!("|{eol}")) && !drawn.ends_with(&format!("{eol}{eol}")));
+    }
+}
+
+#[test]
+fn html_comments_holding_heading_lines_stay_whole() {
+    let repo = coffee_repo();
+    let people = "<!--\n## Journeys\nDraft notes.\n-->\n\n<!-- ## Design rules -->\n";
+    let original = format!(
+        "# Shop\n\n<!-- ## Saved data -->\n\n## The whole product\n\nold\n\n## Inside each part\n\nold\n\n## Saved data\n\nold\n{people}\n```text\n<!--\n```\n\n## Design rules\n\n- Mine.\n"
+    );
+    fs::write(repo.path().join("product/architecture.md"), &original).unwrap();
+    let drawn = assert_stable(repo.path());
+    assert!(drawn.starts_with("# Shop\n\n<!-- ## Saved data -->\n\n## The whole product\n\n*Drawn"));
+    // The comment and the fenced `<!--` belong to the drawn Saved data body,
+    // which ends at the real `## Design rules` heading.
+    assert!(!drawn.contains("Draft notes."), "{drawn}");
+    assert!(
+        !drawn.contains("\n-->\n"),
+        "a dangling --> was left:\n{drawn}"
+    );
+    assert!(
+        drawn.ends_with("|\n\n## Design rules\n\n- Mine.\n"),
+        "{drawn}"
+    );
+}
+
+#[test]
+fn source_links_point_to_the_heading_the_graph_read() {
+    let repo = coffee_repo();
+    assert_eq!(draw(repo.path(), false).0, 0);
+    let drawn = read(repo.path(), "product/architecture.md");
+    assert!(drawn.contains("[map.md](map.md#parts)"));
+    assert!(drawn.contains("[plan.md](plan.md#boundaries)"));
+    assert!(drawn
+        .contains("*Drawn by PDD from [who writes what](../contracts/world.md#who-writes-what).*"));
+
+    let world = repo.path().join("contracts/world.md");
+    let text = read(repo.path(), "contracts/world.md");
+    fs::write(&world, text.replace("## Who writes what", "## Saved keys")).unwrap();
+    assert_eq!(draw(repo.path(), false).0, 0);
+    let drawn = read(repo.path(), "product/architecture.md");
+    assert!(
+        drawn.contains("*Drawn by PDD from [who writes what](../contracts/world.md#saved-keys).*"),
+        "{drawn}"
+    );
+
+    let no_heading: String = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&world, no_heading).unwrap();
+    assert_eq!(draw(repo.path(), false).0, 0);
+    let drawn = read(repo.path(), "product/architecture.md");
+    assert!(
+        drawn.contains("*Drawn by PDD from [who writes what](../contracts/world.md).*"),
+        "{drawn}"
+    );
 }
