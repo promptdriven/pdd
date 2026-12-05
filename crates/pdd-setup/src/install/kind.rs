@@ -176,6 +176,17 @@ pub fn classify_install_kind(
             .expect("valid regex")
     });
     if pypi_re.is_match(&norm) {
+        static VENV_RE: OnceLock<Regex> = OnceLock::new();
+        let venv_re = VENV_RE.get_or_init(|| {
+            Regex::new(r"^(.*?)/(?:lib/[^/]+|Lib)/site-packages/").expect("valid regex")
+        });
+        let hint = match venv_re.captures(&norm) {
+            Some(c) if Path::new(&c[1]).join("uv-receipt.toml").exists() => {
+                "uv tool upgrade pdd-cli"
+            }
+            _ if norm.contains("/pipx/venvs/pdd-cli/") => "pipx upgrade pdd-cli",
+            _ => "pip install -U pdd-cli",
+        };
         return InstallClassification {
             kind: "pypi".to_string(),
             prefix: None,
@@ -184,7 +195,7 @@ pub fn classify_install_kind(
             package_name: None,
             is_legacy_unscoped: false,
             real_package_root: Some(real),
-            hint: Some("pip install -U pdd-cli".to_string()),
+            hint: Some(hint.to_string()),
         };
     }
 

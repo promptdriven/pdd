@@ -108,6 +108,50 @@ fn p0_02_classify_native_binary_standalone_and_in_npm_prefix_while_preserving_no
 }
 
 #[test]
+fn issue_3931_python_installs_name_the_tool_that_updates_them() {
+    use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
+    let tmp = tempdir().unwrap();
+    let env = BTreeMap::new();
+    let hint = |root: &Path| classify_install_kind(root, &env, None).hint.unwrap();
+
+    let pip = tmp
+        .path()
+        .join("venv/lib/python3.12/site-packages/pdd_cli/_bundled");
+    fs::create_dir_all(&pip).unwrap();
+    assert_eq!(hint(&pip), "pip install -U pdd-cli");
+
+    // A custom UV_TOOL_DIR: uv's receipt in the tool folder identifies the install.
+    let uv_tool = tmp.path().join("my-uv-tools/pdd-cli");
+    let uv = uv_tool.join("lib/python3.12/site-packages/pdd_cli/_bundled");
+    fs::create_dir_all(&uv).unwrap();
+    fs::write(uv_tool.join("uv-receipt.toml"), "[tool]\n").unwrap();
+    assert_eq!(hint(&uv), "uv tool upgrade pdd-cli");
+
+    let pipx = tmp
+        .path()
+        .join(".local/pipx/venvs/pdd-cli/lib/python3.12/site-packages/pdd_cli");
+    fs::create_dir_all(&pipx).unwrap();
+    assert_eq!(hint(&pipx), "pipx upgrade pdd-cli");
+
+    let fetch = || Ok(json!([{ "tag_name": "v0.1.99", "draft": false }]));
+    let notice = |package_root: Option<&Path>| {
+        check_release_notice(&ReleaseNoticeOptions {
+            current_version: "0.1.62",
+            is_version_command: true,
+            interactive: false,
+            env: &env,
+            state_home: Some(tmp.path()),
+            now_ms: Some(1_700_000_000_000),
+            fetch_override: Some(Some(&fetch)),
+            package_root,
+        })
+        .unwrap()
+    };
+    assert!(notice(Some(&uv)).ends_with("To update, run: uv tool upgrade pdd-cli"));
+    assert!(notice(None).ends_with("To update, run: pdd update"));
+}
+
+#[test]
 fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");

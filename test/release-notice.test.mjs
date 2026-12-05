@@ -30,6 +30,18 @@ test('#2710 parseReleaseVersion, isNewerRelease and pickLatestRelease handle pla
   assert.equal(pickLatestRelease([{ tag_name: 'alpha-v0.1.32', draft: true }]), null);
 });
 
+test('#3931 checkReleaseNotice names the uv command for a uv tool install', async t => {
+  const stateHome = mkdtempSync(join(tmpdir(), 'pdd-release-notice-uv-'));
+  t.after(() => rmSync(stateHome, { recursive: true, force: true }));
+  const uvTool = join(stateHome, 'tools/pdd-cli');
+  const packageRoot = join(uvTool, 'lib/python3.12/site-packages/pdd_cli/_bundled');
+  mkdirSync(packageRoot, { recursive: true });
+  writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
+  const ports = { stateHome, now: () => 1_700_000_000_000, fetchLatestRelease: async () => ({ tag_name: 'v0.1.99', draft: false }) };
+  const notice = await checkReleaseNotice({ currentVersion: '0.1.62', isVersionCommand: true, env: { HOME: stateHome }, packageRoot }, ports);
+  assert.match(notice, /To update, run: uv tool upgrade pdd-cli$/);
+});
+
 test('#2710 checkReleaseNotice caches for 24h, always informs --version, deduplicates interactive commands for 24h, and backs off 1h on errors', async t => {
   const stateHome = mkdtempSync(join(tmpdir(), 'pdd-release-notice-'));
   t.after(() => rmSync(stateHome, { recursive: true, force: true }));

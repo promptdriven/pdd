@@ -125,6 +125,7 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         state_home: None,
         now_ms: None,
         fetch_override: None,
+        package_root: opts.package_root,
     };
     if let Some(notice) = check_release_notice(&notice_opts) {
         let trimmed = notice.trim();

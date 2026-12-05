@@ -615,6 +615,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             state_home: None,
             now_ms: None,
             fetch_override: None,
+            package_root: opts.package_root,
         };
         if let Some(notice) = check_release_notice(&notice_opts) {
             let trimmed = notice.trim();

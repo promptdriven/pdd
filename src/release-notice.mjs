@@ -3,6 +3,7 @@ import * as nativeFs from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { writeAtomicPrivate } from './shared/atomic-fs.mjs';
+import { classifyInstallKind } from './shared/install-kind.mjs';
 import { resolvePddStateBase } from './shared/state-dir.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -72,7 +73,7 @@ async function defaultFetchLatestRelease() {
   return response.json();
 }
 
-export async function checkReleaseNotice({ currentVersion, isVersionCommand = false, interactive = false, env = process.env } = {}, ports = {}) {
+export async function checkReleaseNotice({ currentVersion, isVersionCommand = false, interactive = false, env = process.env, packageRoot } = {}, ports = {}) {
   const baseVersion = parseReleaseVersion(currentVersion);
   if (!baseVersion) return null;
   if (env.PDD_NO_UPDATE_CHECK === '1' || env.PDD_PATH_PROBE === '1' || env.CI || env.PDD_AGENT_SESSION || env.PDD_AUTOPILOT_CONTEXT) return null;
@@ -100,7 +101,9 @@ export async function checkReleaseNotice({ currentVersion, isVersionCommand = fa
   }
   const latestVersion = parseReleaseVersion(cache?.latestVersion);
   if (!latestVersion || !isNewerRelease(latestVersion, baseVersion)) return null;
-  const message = `A newer PDD release is available (${baseVersion} -> ${latestVersion}). To update, run: pdd update`;
+  const install = packageRoot ? classifyInstallKind(packageRoot) : null;
+  const command = install?.kind === 'pypi' ? install.hint : 'pdd update';
+  const message = `A newer PDD release is available (${baseVersion} -> ${latestVersion}). To update, run: ${command}`;
   if (isVersionCommand) return message;
   if (!interactive) return null;
   if (Number.isFinite(cache?.notifiedAt) && now - cache.notifiedAt < DAY_MS) return null;
