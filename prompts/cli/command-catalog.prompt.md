@@ -41,7 +41,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 
 ## Cloud accounts routes
 
-Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts`, `accounts.list`, `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
+Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts` and `accounts.list` (both accept `--json` and `--wide`), `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
 Allow `agy` as an explicit provider for sharing, unsharing, leaving, removing, and viewing the audit log. These routes reuse the existing Cloud Accounts authorization and lease revocation behavior.
 
 ## Product routes

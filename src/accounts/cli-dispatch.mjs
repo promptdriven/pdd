@@ -20,7 +20,6 @@ import { refreshInstalledAutoSwitchBlocks } from './auto-switch.mjs';
 import {
   accountDisplayState,
   formatAccountQuotaSummary,
-  renderAccountsTable,
   sanitizeLabel,
   withLeftPercentActiveMap,
   withLeftPercentFields,
@@ -45,6 +44,8 @@ import {
   resolveAccount,
   resolveSharePayloads,
 } from './share-helpers.mjs';
+
+import { renderAccountsTable } from './cli-table.mjs';
 
 const AUTO_REFRESH_SUBCOMMANDS = new Set(['list', 'status', 'add', 'import', 'use', 'next', 'codex', 'sync', 'accept']);
 
@@ -335,9 +336,11 @@ export async function runAccountsCli({
         const normalizedAccounts = accessible.map(acc => withLeftPercentFields({ ...acc, state: accountDisplayState(acc, updatedState.active?.[acc.provider], updatedState.reauth) }));
         return {
           exitCode: 0,
-          message: redactSecrets(options['--json'] === true
-            ? JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active) }, null, 2)
-            : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, nowMs)),
+          message: options['--json'] === true
+            ? redactSecrets(JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active) }, null, 2))
+            : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, {
+              nowMs, wide: options['--wide'] === true, color: stdout?.isTTY === true && !env.NO_COLOR,
+            }),
         };
       }
       case 'status':

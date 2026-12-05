@@ -160,7 +160,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55f24b7c4ba5a7ebce4d54e6376f89fd2e7efebcaac6c3f5825f14ffb621d031",
+  "prose_sha256": "d7def9fc3f0b21dd4f3d97b5f513e3534a6f1572b9eeb070edc5294315b295ce",
   "entries": [
     {
       "operation": "runPdd",
@@ -1007,6 +1007,6 @@ Route `pdd test --blind-build` (before the `--target code` route) to [Blind buil
 
 Route `pdd test --target both` to [Both targets](target-both.prompt.md) `runTargetBoth({root: cwd, words, options, json}, {stdout, stderr, env})`. Reject test options other than `--fresh`, `--max-calls`, `--timeout` and `--json` for this route with exit 2, before any run.
 
-Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin}, accountsPorts)`. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
+Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin, stdout}, accountsPorts)`. Terminal formatting follows the selected stdout stream. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
 
 Before command dispatch on normal CLI invocations (excluding `help`, `version`, `version-detailed`, `completion`, `file-owner`, `status`, `init`, `mcp`, `setup`, `doctor`, `update`, `autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`, `accounts` with `--quiet`, and any command with `--json` in `plan.options` or `argv`), call [skills install](skills-install.prompt.md) `syncOwnedUserSkills({packageRoot, home: env.HOME || homedir(), claudeConfigDir: env.CLAUDE_CONFIG_DIR, codexHome: env.CODEX_HOME, stateRoot: env.PDD_STATE_DIR, env})` (or injected `syncOwnedUserSkills`) fail-open (#3424). When `updated.length > 0` and `stderr?.isTTY === true`, write `Updated PDD skills to VERSION (FOLDERS).` to `stderr`. Dispatch local `update` by dynamically importing [CLI update](cli-update.prompt.md) (`cliUpdate ?? await import('./setup/cli-update.mjs')`) and calling `runCliUpdate({env, stdout, stderr, main: plan.options['--main'] === true, packageRoot, home: env.HOME || homedir(), cwd}, cliUpdatePorts)`; return its `exitCode` without running the post-command release notice.

@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import test from 'node:test';
+
+const run = promisify(execFile);
+const entry = fileURLToPath(new URL('../bin/pdd.mjs', import.meta.url));
+const ansi = /\x1b\[[0-9;]*m/;
+const iso = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+function seat(label, fields = {}) {
+  return { account_id: label, label, provider: 'codex', state: 'ready', is_owner: true, ...fields };
+}
+
+async function fixture(t) {
+  const records = [
+    seat('extra', { provider: 'extra' }),
+    seat('paused-cx', { state: 'paused' }),
+    seat('sign-in-cx', { state: 'reauth_required', five_hour_used_percent: 23, weekly_used_percent: 29,
+      weekly_reset_at: '2026-12-11T20:21:00Z', reset_credits_available: 17,
+      last_refresh_at: '2001-01-01T12:34:56Z', access_token_expires_at: '2001-01-02T12:34:56Z' }),
+    seat('fast-cx', { is_owner: false, owner_login: 'teammate', five_hour_used_percent: 50, weekly_used_percent: 2,
+      weekly_reset_at: '2026-12-10T20:19:00Z', five_hour_reset_at: '2026-12-09T16:15:48Z',
+      last_refresh_at: '2026-12-08T20:12:34Z', access_token_expires_at: '2026-12-15T20:11:22Z',
+      reset_credits: [
+        { id: 'later', expires_at: '2099-12-14T22:14:00Z' },
+        { id: 'expired', expires_at: '2001-01-01T00:00:00Z' },
+        { id: 'earlier', expires_at: '2099-12-12T22:14:00Z' },
+      ] }),
+    seat('claude-cx', { provider: 'claude' }),
+    seat('cool-late', { state: 'cooling', weekly_used_percent: 100,
+      weekly_reset_at: '2026-12-11T20:00:00Z', cooling_until: '2026-12-08' }),
+    seat('default-cx', { five_hour_used_percent: 80, weekly_used_percent: 81, reset_credits_available: 0 }),
+    seat('agy-cx', { provider: 'agy' }),
+    seat('cool-soon', { state: 'cooling', five_hour_used_percent: 100,
+      five_hour_reset_at: '2026-12-12T20:00:00Z', weekly_reset_at: '2026-12-12T20:00:00Z',
+      cooling_until: '2026-12-09T20:00:00Z' }),
+    seat('mid-cx', { five_hour_used_percent: 51, weekly_used_percent: 25 }),
+    seat('cool-no-date', { state: 'cooling', weekly_used_percent: 100 }),
+    seat('agy-sign-in', { provider: 'agy', state: 'reauth_required', is_owner: false, owner_login: 'teammate' }),
+    seat('legacy+label', { provider: 'agy', state: 'reauth_required' }),
+    seat('missing-label', { label: null, provider: 'agy', state: 'reauth_required' }),
+  ];
+  const pendingInvites = [
+    { account_id: 'other', invite_id: 'new-invite', label: 'guest', provider: 'claude' },
+    { account_id: 'fast-cx', invite_id: 'listed-invite' },
+  ];
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    if (req.method === 'GET' && req.url === '/v1/accounts?refresh=true') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ accounts: records, pending_invites: pendingInvites }));
+    } else {
+      res.writeHead(501).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const root = mkdtempSync(join(tmpdir(), 'pdd-list-'));
+  t.after(() => {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const state = join(root, 'state');
+  mkdirSync(state);
+  writeFileSync(join(state, 'accounts-state.json'), JSON.stringify({
+    version: 1, enrolled: true, providers: ['codex', 'claude', 'agy'],
+    active: { codex: { account_id: 'default-cx', label: 'default-cx', provider: 'codex' } },
+  }));
+  const env = {
+    PATH: process.env.PATH, HOME: root, PDD_STATE_DIR: state, PDD_USE_JS: '1',
+    PDD_CLOUD_URL: `http://127.0.0.1:${server.address().port}`, TZ: 'America/Los_Angeles',
+    GH_TOKEN: 'fixture-bearer', NO_COLOR: '',
+  };
+  const invoke = async (argv, { pty = false, env: extraEnv = {}, binary } = {}) => {
+    const command = binary ?? process.execPath;
+    const args = binary ? argv : [entry, ...argv];
+    const [file, fileArgs] = pty
+      ? ['python3', ['-c', 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))', command, ...args]]
+      : [command, args];
+    const result = await run(file, fileArgs, { cwd: root, env: { ...env, ...extraEnv }, timeout: 15000 });
+    return result.stdout.replaceAll('\r\n', '\n');
+  };
+  return { records, pendingInvites, invoke, requests };
+}
+
+const implementations = [[undefined, 'JS']];
+if (process.env.PDD_ACCOUNTS_TEST_BINARY) {
+  implementations.push([process.env.PDD_ACCOUNTS_TEST_BINARY, 'Rust']);
+}
+
+for (const [binary, implementation] of implementations) {
+  test(`accounts table groups, sorts, masks stale values, and uses local time (${implementation})`, async t => {
+    const { invoke, requests } = await fixture(t);
+    const output = await invoke(['accounts'], { binary });
+    const lines = output.trimEnd().split('\n');
+    const labels = lines.flatMap(line => {
+      const match = /^(?:\* |  )([a-z][\w+-]*)\s+/.exec(line);
+      return match && match[1] !== 'new-invite' ? [match[1]] : [];
+    });
+    assert.deepEqual(labels, [
+      'default-cx', 'fast-cx', 'mid-cx', 'cool-soon', 'cool-late', 'cool-no-date',
+      'paused-cx', 'sign-in-cx', 'claude-cx', 'agy-cx', 'agy-sign-in', 'legacy+label', 'missing-label', 'extra',
+    ]);
+    const headings = lines.filter(line => /^(CODEX|CLAUDE|ANTIGRAVITY|EXTRA)\b/.test(line));
+    assert.deepEqual(headings.map(line => line.split(/\s+/)[0]), ['CODEX', 'CLAUDE', 'ANTIGRAVITY', 'EXTRA']);
+    const row = label => lines.find(line => line.trimStart().startsWith(label));
+    assert.match(row('fast-cx'), /teammate\s+50%\s+98%\s+Thu 12\/10 12:19\s+ready\s+2\s+Sat 12\/12 14:14$/);
+    assert.match(row('sign-in-cx'), /you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$/);
+    assert.match(output, /^\(1\) .*\bpdd accounts add --provider codex --label sign-in-cx --replace$/m);
+    assert.match(output, /^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$/m);
+    assert.doesNotMatch(output, /--label (?:legacy[-+]label|missing-label)/);
+    assert.equal(lines.filter(line => /^\([34]\) /.test(line)).length, 2);
+    assert.match(lines.find(line => /^Codex:/.test(line)), /3 ready.*3 cooling.*1 paused.*1 needs sign-in.*cool-soon.*Wed 12\/09 12:00/);
+    assert.match(output, /\* default-cx\s+you\s+20%\s+19%.*\s0\s+—/);
+    assert.match(row('claude-cx'), /ready$/);
+    assert.equal(row('fast-cx').indexOf('%'), row('mid-cx').indexOf('%'));
+    assert.match(output, /new-invite/);
+    assert.doesNotMatch(output, /listed-invite/);
+    assert.doesNotMatch(output, iso);
+    assert.doesNotMatch(output, ansi);
+    assert.ok(lines.every(line => [...line].length <= 100), 'compact fixture output fits 100 columns');
+    const utc = await invoke(['accounts', 'list'], { binary, env: { TZ: 'UTC' } });
+    assert.match(utc, /Thu 12\/10 20:19/);
+    assert.deepEqual(requests, Array(2).fill(['GET', '/v1/accounts?refresh=true']));
+  });
+
+  test(`accounts wide timing, original JSON contract and terminal color (${implementation})`, async t => {
+    const { invoke, records, pendingInvites, requests } = await fixture(t);
+    const wide = await invoke(['accounts', 'list', '--wide'], { binary });
+    const wideRow = wide.split('\n').find(line => line.trimStart().startsWith('fast-cx'));
+    assert.match(wideRow, /2026-12-10T20:19:00.*2026-12-09T16:15:48.*2026-12-08T20:12:34.*2026-12-15T20:11:22/);
+    assert.doesNotMatch(wide, /2001-01-0[12]T12:34:56/);
+    const json = await invoke(['accounts', '--json'], { binary });
+    const payload = JSON.parse(json);
+    assert.deepEqual(Object.keys(payload).sort(), ['accounts', 'active', 'pending_invites']);
+    const remaining = [[null, null], [null, null], [77, 71], [50, 98], [null, null],
+      [null, 0], [20, 19], [null, null], [0, null], [49, 75], [null, 0], [null, null], [null, null], [null, null]];
+    assert.deepEqual(payload.accounts, records.map((record, index) => ({
+      ...record,
+      ...(binary && record.access_token_expires_at ? { access_token_expires_at: '[redacted]' } : {}),
+      five_hour_left_percent: remaining[index][0],
+      weekly_left_percent: remaining[index][1],
+    })));
+    assert.deepEqual(payload.pending_invites, pendingInvites);
+    assert.equal(payload.active.codex.account_id, 'default-cx');
+    assert.equal(json, await invoke(['accounts', 'list', '--json'], { binary }));
+    assert.equal(json, await invoke(['accounts', '--wide', '--json'], { binary }));
+    const colored = await invoke(['accounts'], { binary, pty: true });
+    for (const [value, color] of [['50%', 32], ['49%', 33], ['20%', 33], ['19%', 31], ['ready', 32], ['cooling', 33], ['sign in', 31]]) {
+      assert.ok(colored.includes(`\x1b[${color}m${value}\x1b[0m`), `expected color for ${value}`);
+    }
+    const noColor = await invoke(['accounts'], { binary, pty: true, env: { NO_COLOR: '1' } });
+    assert.doesNotMatch(noColor, ansi);
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ''), noColor);
+    assert.deepEqual(requests, Array(6).fill(['GET', '/v1/accounts?refresh=true']));
+  });
+}

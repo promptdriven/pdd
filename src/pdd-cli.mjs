@@ -454,7 +454,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     case 'accounts': {
       try {
         const module = accountsCli ?? await import('./accounts-cli.mjs');
-        const result = await module.runAccountsCli({ commandId: plan.commandId, operands: [...plan.operands], options: { ...plan.options }, cwd, env, stdin }, accountsPorts);
+        const result = await module.runAccountsCli({ commandId: plan.commandId, operands: [...plan.operands], options: { ...plan.options }, cwd, env, stdin, stdout }, accountsPorts);
         if (!result || !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255 || typeof result.message !== 'string') throw Error('Invalid accounts reply');
         if (result.message) line(result.exitCode === 0 ? stdout : stderr, result.message);
         return result.exitCode;
