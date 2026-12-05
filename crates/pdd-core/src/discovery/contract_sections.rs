@@ -275,13 +275,14 @@ impl<'a> MarkdownSections<'a> {
                     .iter()
                     .any(|h| h.start <= h1.start && h1.start < h.end)
             });
-        // The H1 context line goes first, except in an upload projection with
-        // selected preamble sections: there it goes before the first section it contains.
-        let h1_at = h1.map(|h1| {
-            sections
-                .iter()
-                .position(|h| preserve_boundaries && h.start > h1.start)
-                .unwrap_or(0)
+        // The H1 context line goes first. In an upload projection it goes before
+        // the first selected section after it, and is left out when none follows.
+        let h1_at = h1.and_then(|h1| {
+            if preserve_boundaries {
+                sections.iter().position(|h| h.start > h1.start)
+            } else {
+                Some(0)
+            }
         });
         let mut parts = Vec::new();
         let mut outline = Vec::<&Heading>::new();
