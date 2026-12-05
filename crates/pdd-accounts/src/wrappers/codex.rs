@@ -8,7 +8,8 @@ use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeat
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, parse_wrapper_leading_args,
     spawn_wrapped_binary, strip_pdd_env, sweep_live_pids, HeartbeatConfig, HeartbeatHandle,
-    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 pub use super::session::{resolve_codex_runtime_root, shared_codex_runtime_dir_path};
 use crate::cloud::classify::is_reauth_required_account;
@@ -158,6 +159,13 @@ impl ParsedCodexArgs {
 }
 
 pub fn parse_pdd_codex_args(argv: &[String]) -> Result<ParsedCodexArgs, CloudAccountsError> {
+    parse_codex_args(argv, WrapperInvocation::Standalone)
+}
+
+fn parse_codex_args(
+    argv: &[String],
+    invocation: WrapperInvocation,
+) -> Result<ParsedCodexArgs, CloudAccountsError> {
     let parsed = parse_wrapper_leading_args(
         argv,
         is_known_codex_or_wrapper_option,
@@ -165,6 +173,7 @@ pub fn parse_pdd_codex_args(argv: &[String]) -> Result<ParsedCodexArgs, CloudAcc
         "Missing account label after --account=.",
         "invalid_argument",
         2,
+        invocation,
     )?;
     let (preferred_account, show_pdd_help, codex_args) = parsed.into_parts();
     Ok(ParsedCodexArgs {
@@ -1143,13 +1152,51 @@ pub fn run_pdd_codex_cli_with_tty<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
     is_interactive_tty: bool,
 ) -> i32 {
+    run_codex(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        is_interactive_tty,
+        WrapperInvocation::Standalone,
+    )
+}
+
+pub fn run_pdd_codex_subcommand(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    run_codex(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        stdio_is_interactive_tty(),
+        WrapperInvocation::Subcommand,
+    )
+}
+
+fn run_codex(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    is_interactive_tty: bool,
+    wrapper_invocation: WrapperInvocation,
+) -> i32 {
     let codex_bin = env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("codex");
 
-    let parsed = match parse_pdd_codex_args(argv) {
+    let parsed = match parse_codex_args(argv, wrapper_invocation) {
         Ok(p) => p,
         Err(err) => {
             let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));

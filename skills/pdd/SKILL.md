@@ -11,6 +11,8 @@ In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned mo
 
 If the interpreter requires PDD Cloud access, run `pdd request-access` or check an existing application with `pdd request-access --status`. Agents can submit with `--accept-terms --use-case CASE` after the user explicitly accepts the Terms. Approval is manual.
 
+To start your coding agent through a PDD Cloud team account, run `pdd codex [ARGS...]`, `pdd claude [ARGS...]`, or `pdd agy [ARGS...]`. Put `--account LABEL` or `--pdd-help` first to use a wrapper option. The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work.
+
 ## Step 0 — Orient first and pick mode
 
 1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.

@@ -4,6 +4,7 @@ Own `bin/pdd-codex.mjs`, `src/pdd-codex.mjs`, and `src/accounts/runtime-session.
 
 ## Core behavior
 
+- **Tool subcommand:** `pdd codex` shares the wrapper runtime, account selection, sign-in protections, process and exit behavior. In this form only, stop parsing PDD flags at the first other token and preserve the entire remainder, including a `--` immediately after leading PDD flags. The hyphen form keeps its existing separator behavior.
 - **Executable entry (`bin/pdd-codex.mjs`):** Check `process.versions.node` major version is at least 22 before dynamically loading `../src/shared/native-launcher.mjs` (running the installed native Rust binary unless `PDD_USE_JS=1` is set, falling back to `../src/pdd-codex.mjs`) with `.then(...)` and assigning `process.exitCode` (zero static imports before the version check, zero top-level `await`, zero hard `process.exit`), forwarding `stdin`, `stdout`, `stderr`, `cwd`, and `env`. Return exit code `127` when spawning `codex` fails with `ENOENT`.
 - **Argument handling (`parsePddCodexArgs`):**
   - Parse optional leading `--account <label>` / `--account=<label>` (rejecting empty/whitespace-only or dash-prefixed labels on both forms with exit `2`) and `--pdd-help` before `--` and before the first non-option argument; consume `--` only when separating leading PDD flags from non-dash args or known Codex/wrapper options (preserving `--` when at index 0 or followed by an unknown dash token such as `pdd-codex -- -prompt` or `pdd-codex --account a -- -prompt`) and forward all remaining arguments verbatim to `codex`.

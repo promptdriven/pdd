@@ -16,6 +16,7 @@ import {
   writeCloudAccountsState,
 } from '../login-pool.mjs';
 import { redactSecrets } from '../secret-redaction.mjs';
+import { formatAgyNativeRequired } from '../shared/native-launcher.mjs';
 import { refreshInstalledAutoSwitchBlocks } from './auto-switch.mjs';
 import {
   accountDisplayState,
@@ -346,14 +347,14 @@ export async function runAccountsCli({
       case 'status':
         return await runStatusCommand({ json: options['--json'] === true, cwd, env }, ports);
       case 'add':
-        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: formatAgyNativeRequired('agy account enrollment', { env }) };
         return await enrollOrImportAccount('add', {
           provider: options['--provider'], label: options['--label'], replace: options['--replace'] === true,
           loop: options['--loop'] === true, deviceAuth: options['--device-auth'] === true, withTargets: options['--with'] ?? '',
           cwd, env, stdin,
         }, ports);
       case 'import':
-        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: formatAgyNativeRequired('agy account enrollment', { env }) };
         return await enrollOrImportAccount('import', {
           provider: options['--provider'], from: options['--from'] ?? null, label: options['--label'],
           replace: options['--replace'] === true, withTargets: options['--with'] ?? '', cwd, env, stdin,

@@ -503,16 +503,19 @@ export function isGitInstallSpec(spec) {
 
 export function npmCommandForInstall(install, action, spec, env = process.env) {
   const gitArgs = action === 'install' && isGitInstallSpec(spec) ? ['--allow-git=root'] : [];
+  const args = action === 'view'
+    ? [spec, 'version', '--json', '--prefer-online']
+    : ['--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec];
   if (install?.kind === 'volta') {
     return {
       command: install.npmBin,
-      args: [action, '-g', '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
+      args: [action, '-g', ...args],
       env: scrubVoltaEnv(env, install.voltaHome),
     };
   }
   return {
     command: 'npm',
-    args: [action, '-g', '--prefix', install.prefix, '--ignore-scripts', ...gitArgs, '--no-audit', '--no-fund', spec],
+    args: [action, '-g', '--prefix', install.prefix, ...args],
     env,
   };
 }

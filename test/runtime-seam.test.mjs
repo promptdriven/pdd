@@ -959,7 +959,7 @@ registerHooks({
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
     'metrics',
-    'accounts', 'request-access', 'update', 'doctor',
+    'accounts', 'request-access', 'tool', 'update', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
     assert.ok(coveredLocals.has(route.local), `PUBLIC_COMMAND_ROUTES local ${route.local} (${route.id}) must be covered in SEAM5`);
@@ -986,6 +986,9 @@ registerHooks({
     ['cli:direct-try', [bin, '--stop', 'a'], repo],
     ['cli:jobs', [bin, 'jobs'], repo],
     ['cli:request-access', [bin, 'request-access', '--status'], repo],
+    ['cli:codex', [bin, 'codex', '--pdd-help'], nonGit],
+    ['cli:claude', [bin, 'claude', '--pdd-help'], nonGit],
+    ['cli:agy', [bin, 'agy', '--pdd-help'], nonGit],
     ['cli:mcp', [bin, 'mcp'], repo],
     ['cli:product-status', [bin, 'product', 'status'], repo],
     ['cli:product-next', [bin, 'product', 'next'], repo],
@@ -1016,6 +1019,7 @@ registerHooks({
     'cli:--help', 'cli:help-topic', 'cli:--version', 'cli:completion', 'cli:doctor',
     'cli:status-files', 'cli:owner', 'cli:status-changed', 'cli:vector-export',
     'cli:jobs', 'cli:direct-try', 'cli:mcp',
+    'cli:codex', 'cli:claude', 'cli:agy',
     'child:try-doors-launcher',
     'lib:svg-layout.mjs', 'lib:file-owner.mjs', 'lib:changed-map.mjs', 'lib:shared/agent-process.mjs',
   ]);
@@ -1067,6 +1071,9 @@ registerHooks({
   };
 
   assert.equal(runWithRejectedModule('/runtime-client.mjs', [bin, '--help']).status, 0);
+  for (const tool of ['codex', 'claude']) {
+    assert.equal(runWithRejectedModule('/runtime-client.mjs', [bin, tool, '--pdd-help']).status, 0);
+  }
 
   for (const [cmdArgs, suffix] of [
     [['test', 'a'], '/file-owner.mjs'],

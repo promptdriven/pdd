@@ -25,7 +25,7 @@ export function classifyRouteGroup(route) {
   const id = String(route?.id ?? '');
   if (SETUP_IDS.has(id)) return 'setup';
   if (id === 'autopilot' || id.startsWith('autopilot.') || id === 'metrics') return 'autopilot';
-  if (id === 'accounts' || id.startsWith('accounts.')) return 'accounts';
+  if (route.local === 'tool' || id === 'accounts' || id.startsWith('accounts.')) return 'accounts';
   if (INTERPRETER_IDS.has(id)) return 'interpreter';
   if (id === 'mcp') return 'mcp';
   if (PRODUCT_IDS.has(id) || id.startsWith('product.')) return 'product';

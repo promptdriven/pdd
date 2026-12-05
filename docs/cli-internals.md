@@ -282,12 +282,13 @@ as an external outage without penalizing the issue until quota resets.
 of `@openai/codex` (isolated in `$PDD_STATE_DIR/codex-home`, default `~/.local/state/pdd/codex-home`, leaving `~/.codex/auth.json` untouched) and `@anthropic-ai/claude-code`
 (isolated in `$PDD_STATE_DIR/claude-home`, leaving `~/.claude/settings.json` and `~/.claude.json` untouched). PDD never spends or triggers usage-reset credits.
 
-Standalone gateway launchers:
+Launchers for PDD Cloud accounts. The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work.
 
 | Command | What it does |
 |---|---|
-| `pdd-codex [CODEX_ARGS...]` | Launch your installed `codex` binary through the PDD Cloud `/backend-api` gateway using your `~/.codex` chats, skills, plugins, and `config.toml` while sharing one temporary machine runtime lease and leaving personal `~/.codex/auth.json` untouched (`--account LABEL` pins a single account; `pdd-codex logout` revokes the runtime lease only) |
-| `pdd-claude [CLAUDE_ARGS...]` | Launch your installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway using a private `0600` temporary `--settings` file while keeping your `~/.claude` chats, plugins, skills, hooks, MCP servers, Claude in Chrome, and `~/.claude/settings.json` untouched (`--account LABEL` pins a single account; `pdd-claude logout` revokes the runtime lease only) |
+| `pdd codex [CODEX_ARGS...]` | Launch your installed `codex` binary through the PDD Cloud `/backend-api` gateway using your `~/.codex` chats, skills, plugins, and `config.toml` while sharing one temporary machine runtime lease and leaving personal `~/.codex/auth.json` untouched (`--account LABEL` pins a single account; `pdd codex logout` revokes the runtime lease only) |
+| `pdd claude [CLAUDE_ARGS...]` | Launch your installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway using a private `0600` temporary `--settings` file while keeping your `~/.claude` chats, plugins, skills, hooks, MCP servers, Claude in Chrome, and `~/.claude/settings.json` untouched (`--account LABEL` pins a single account; `pdd claude logout` revokes the runtime lease only) |
+| `pdd agy [AGY_ARGS...]` | Launch your installed `agy` with a PDD Cloud lease and a private sign-in profile. Requires native PDD. |
 
 - **Encrypted vault, zero-plaintext gateway grants, and constant gateway URLs.** PDD
   Cloud encrypts each account's refresh credential with envelope encryption bound
