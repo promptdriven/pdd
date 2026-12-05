@@ -1,0 +1,127 @@
+{
+  "schema": "pdd.arch-graph.v1",
+  "nodes": [
+    {
+      "id": "data/rates.json",
+      "kind": "contract",
+      "display_name": "rates.json"
+    },
+    {
+      "id": "prompts/billing/checkout.prompt.md",
+      "kind": "prompt",
+      "display_name": "checkout",
+      "title": "Billing checkout",
+      "summary": "Charge a card for an order total."
+    },
+    {
+      "id": "prompts/orders/checkout.prompt.md",
+      "kind": "prompt",
+      "display_name": "checkout",
+      "title": "Orders checkout",
+      "summary": "Turn a cart into an order."
+    },
+    {
+      "id": "src/billing/index.ts",
+      "kind": "code",
+      "display_name": "index.ts"
+    },
+    {
+      "id": "src/legacy.ts",
+      "kind": "code",
+      "display_name": "legacy.ts"
+    },
+    {
+      "id": "src/orders/index.ts",
+      "kind": "code",
+      "display_name": "index.ts"
+    },
+    {
+      "id": "src/shared/money.ts",
+      "kind": "code",
+      "display_name": "money.ts"
+    },
+    {
+      "id": "tests/checkout.json",
+      "kind": "scenario",
+      "display_name": "checkout.json"
+    },
+    {
+      "id": "user_stories/checkout.md",
+      "kind": "story",
+      "display_name": "checkout.md",
+      "title": "Check out a cart",
+      "summary": "As a shopper, I want to check out my cart."
+    },
+    {
+      "id": "views/cart.ui.svg",
+      "kind": "drawing",
+      "display_name": "cart.ui.svg"
+    }
+  ],
+  "edges": [
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "data/rates.json",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "data/rates.json",
+      "kind": "uses_contract"
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "src/billing/index.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "src/legacy.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "src/shared/money.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "prompts/billing/checkout.prompt.md",
+      "kind": "depends_prompt",
+      "operations": [
+        "charge",
+        "refund"
+      ]
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "src/orders/index.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "src/shared/money.ts",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "tests/checkout.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "views/cart.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "tests/checkout.json",
+      "to": "user_stories/checkout.md",
+      "kind": "verifies_story"
+    }
+  ],
+  "parts": [],
+  "boundaries": [],
+  "world_writers": [],
+  "architecture_docs": [],
+  "warnings": []
+}

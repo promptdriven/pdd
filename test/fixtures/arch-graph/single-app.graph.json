@@ -1,0 +1,100 @@
+{
+  "schema": "pdd.arch-graph.v1",
+  "nodes": [
+    {
+      "id": "contracts/greeting.md",
+      "kind": "contract",
+      "display_name": "greeting.md",
+      "title": "Greeting",
+      "summary": "The message a person sees."
+    },
+    {
+      "id": "contracts/greeting.md#greeting",
+      "kind": "contract_section",
+      "display_name": "Greeting",
+      "title": "Greeting"
+    },
+    {
+      "id": "prompts/format.prompt.md",
+      "kind": "prompt",
+      "display_name": "format",
+      "title": "Format",
+      "summary": "Render a greeting record as one line of text."
+    },
+    {
+      "id": "prompts/greeter.prompt.md",
+      "kind": "prompt",
+      "display_name": "greeter",
+      "title": "Greeter",
+      "summary": "Greet a person by name."
+    },
+    {
+      "id": "src/format.js",
+      "kind": "code",
+      "display_name": "format.js"
+    },
+    {
+      "id": "src/greeter.js",
+      "kind": "code",
+      "display_name": "greeter.js"
+    },
+    {
+      "id": "tests/greet.json",
+      "kind": "scenario",
+      "display_name": "greet.json"
+    },
+    {
+      "id": "user_stories/greet.md",
+      "kind": "story",
+      "display_name": "greet.md",
+      "title": "Greet by name",
+      "summary": "As a visitor, I want to be greeted by name."
+    }
+  ],
+  "edges": [
+    {
+      "from": "prompts/format.prompt.md",
+      "to": "contracts/greeting.md",
+      "kind": "uses_contract"
+    },
+    {
+      "from": "prompts/format.prompt.md",
+      "to": "src/format.js",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/greeter.prompt.md",
+      "to": "contracts/greeting.md",
+      "kind": "uses_contract",
+      "anchor": "greeting"
+    },
+    {
+      "from": "prompts/greeter.prompt.md",
+      "to": "prompts/format.prompt.md",
+      "kind": "depends_prompt",
+      "operations": [
+        "render"
+      ]
+    },
+    {
+      "from": "prompts/greeter.prompt.md",
+      "to": "src/greeter.js",
+      "kind": "owns_code"
+    },
+    {
+      "from": "prompts/greeter.prompt.md",
+      "to": "tests/greet.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/greet.json",
+      "to": "user_stories/greet.md",
+      "kind": "verifies_story"
+    }
+  ],
+  "parts": [],
+  "boundaries": [],
+  "world_writers": [],
+  "architecture_docs": [],
+  "warnings": []
+}

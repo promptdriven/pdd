@@ -1,0 +1,182 @@
+{
+  "entry_path": "prompts/phone/phone.prompt.md",
+  "story_path": "user_stories/journeys/J1-coffee-pickup.md",
+  "initial_world": {
+    "$seed": "contracts/seed-world.json"
+  },
+  "simulation": {
+    "shop.load": {
+      "action": "key-value.get",
+      "world_pointer": "",
+      "key_argument_pointer": "/key",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {
+        "value": []
+      },
+      "result_value_pointer": "/value"
+    },
+    "shop.save": {
+      "action": "key-value.put",
+      "world_pointer": "",
+      "key_argument_pointer": "/key",
+      "value_argument_pointer": "/value",
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {
+        "value": []
+      },
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "menu",
+      "op": "render",
+      "input": {
+        "state": {}
+      },
+      "checks": {
+        "1": [
+          [
+            "html_exists",
+            "button#order-latte"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "order",
+      "op": "handle_event",
+      "input": {
+        "state": {},
+        "event": {
+          "kind": "button",
+          "target": "order-latte",
+          "value": null
+        }
+      },
+      "checks": []
+    },
+    {
+      "id": "accept",
+      "op": "process_orders",
+      "input": {},
+      "entry_path": "prompts/server/server.prompt.md",
+      "checks": []
+    },
+    {
+      "id": "queue",
+      "op": "refresh",
+      "input": {},
+      "entry_path": "prompts/barista/board.prompt.md",
+      "checks": []
+    },
+    {
+      "id": "ordered",
+      "op": "render",
+      "input": {
+        "state": {}
+      },
+      "checks": {
+        "1": [
+          [
+            "html_text",
+            "p#pickup-status",
+            "=",
+            "Ordered"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "waiting",
+      "op": "render",
+      "input": {
+        "state": {}
+      },
+      "entry_path": "prompts/barista/board.prompt.md",
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/waiting",
+            "=",
+            [
+              {
+                "id": "order-1",
+                "drink": "latte",
+                "size": "Medium",
+                "done": false
+              }
+            ]
+          ],
+          [
+            "html_text",
+            "span#drink-order-1",
+            "=",
+            "latte"
+          ],
+          [
+            "html_text",
+            "span#size-order-1",
+            "=",
+            "Medium"
+          ],
+          [
+            "html_exists",
+            "button#done-order-1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "done",
+      "op": "handle_event",
+      "input": {
+        "state": {},
+        "event": {
+          "kind": "button",
+          "target": "done-order-1",
+          "value": null
+        }
+      },
+      "entry_path": "prompts/barista/board.prompt.md",
+      "checks": {
+        "2": [
+          [
+            "html_text",
+            "p#empty-queue",
+            "=",
+            "No waiting tickets"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "apply-done",
+      "op": "process_orders",
+      "input": {},
+      "entry_path": "prompts/server/server.prompt.md",
+      "checks": []
+    },
+    {
+      "id": "ready",
+      "op": "render",
+      "input": {
+        "state": {}
+      },
+      "checks": {
+        "2": [
+          [
+            "html_text",
+            "p#pickup-status",
+            "=",
+            "Ready"
+          ]
+        ]
+      }
+    }
+  ]
+}

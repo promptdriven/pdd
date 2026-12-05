@@ -1,0 +1,9 @@
+{
+  "menu": [
+    {"drink": "latte", "size": "Medium", "price_cents": 450},
+    {"drink": "filter coffee", "size": "Medium", "price_cents": 300}
+  ],
+  "order_requests": [],
+  "orders": [],
+  "tickets": []
+}

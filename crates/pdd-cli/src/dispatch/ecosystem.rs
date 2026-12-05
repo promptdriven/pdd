@@ -292,6 +292,20 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     }
 }
 
+pub(crate) fn dispatch_product_graph(opts: &RunCliOptions<'_>) -> i32 {
+    let Some(ctx) = git_context(opts.cwd) else {
+        write_stderr_safe(&format!("{}\n", pdd_product::graph::NOT_A_REPOSITORY));
+        return 2;
+    };
+    let (code, text) = pdd_product::graph::run_product_graph(&ctx.toplevel);
+    if code == 0 {
+        let _ = write_stdout_epipe_safe(&text);
+    } else {
+        write_stderr_safe(&text);
+    }
+    code
+}
+
 pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let Some(ctx) = git_context(opts.cwd) else {
         write_stderr_safe("The product command failed. Reason: No product repository was found.\n");

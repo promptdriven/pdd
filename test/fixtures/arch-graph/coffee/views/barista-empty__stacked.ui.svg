@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="334" viewBox="0 0 720 334" role="img" aria-label="Barista board empty">
+  <title>Barista board empty</title>
+  <desc>Counter board after all tickets are done.</desc>
+  <rect width="720" height="334" fill="#1f2e29"/>
+  <rect x="0" y="0" width="720" height="7" rx="0" fill="#f6bf83"/>
+  <text x="34" y="61" fill="#f5f0e6" font-family="Georgia, serif" font-size="42" font-weight="700">Pickup board</text>
+  <text x="34" y="100" fill="#c6d3c9" font-family="sans-serif" font-size="20" font-weight="700">Waiting</text>
+  <rect x="34" y="120" width="652" height="132" rx="14" fill="#33463f"/>
+  <text x="58" y="194" fill="#f5f0e6" font-family="sans-serif" font-size="28">No waiting tickets</text>
+  <rect x="34" y="270" width="166" height="46" rx="8" fill="#f6bf83"/>
+  <text x="117" y="299" text-anchor="middle" fill="#1f2e29" font-family="sans-serif" font-size="17" font-weight="700">Back to phone</text>
+</svg>

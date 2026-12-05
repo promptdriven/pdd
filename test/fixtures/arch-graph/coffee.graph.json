@@ -1,0 +1,453 @@
+{
+  "schema": "pdd.arch-graph.v1",
+  "nodes": [
+    {
+      "id": "contracts/orders.md",
+      "kind": "contract",
+      "display_name": "orders.md",
+      "title": "Orders"
+    },
+    {
+      "id": "contracts/orders.md#menuentry",
+      "kind": "contract_section",
+      "display_name": "MenuEntry",
+      "title": "MenuEntry"
+    },
+    {
+      "id": "contracts/orders.md#order",
+      "kind": "contract_section",
+      "display_name": "Order",
+      "title": "Order"
+    },
+    {
+      "id": "contracts/orders.md#orderrequest",
+      "kind": "contract_section",
+      "display_name": "OrderRequest",
+      "title": "OrderRequest"
+    },
+    {
+      "id": "contracts/orders.md#orderview",
+      "kind": "contract_section",
+      "display_name": "OrderView",
+      "title": "OrderView"
+    },
+    {
+      "id": "contracts/seed-world.json",
+      "kind": "contract",
+      "display_name": "seed-world.json"
+    },
+    {
+      "id": "contracts/tickets.md",
+      "kind": "contract",
+      "display_name": "tickets.md",
+      "title": "Tickets"
+    },
+    {
+      "id": "contracts/tickets.md#ticket",
+      "kind": "contract_section",
+      "display_name": "Ticket",
+      "title": "Ticket"
+    },
+    {
+      "id": "contracts/tickets.md#ticketdone",
+      "kind": "contract_section",
+      "display_name": "TicketDone",
+      "title": "TicketDone"
+    },
+    {
+      "id": "contracts/tickets.md#ticketqueue",
+      "kind": "contract_section",
+      "display_name": "TicketQueue",
+      "title": "TicketQueue"
+    },
+    {
+      "id": "contracts/world.md",
+      "kind": "contract",
+      "display_name": "world.md",
+      "title": "Shared pickup data",
+      "summary": "The seed supplies one shop menu and an empty pickup queue."
+    },
+    {
+      "id": "contracts/world.md#who-writes-what",
+      "kind": "contract_section",
+      "display_name": "Who writes what",
+      "title": "Who writes what"
+    },
+    {
+      "id": "product/architecture.md",
+      "kind": "architecture_doc"
+    },
+    {
+      "id": "prompts/barista/board.prompt.md",
+      "kind": "prompt",
+      "part": "barista",
+      "display_name": "board",
+      "title": "Coffee pickup barista board",
+      "summary": "Show the drinks waiting at the counter and let the barista mark each one done."
+    },
+    {
+      "id": "prompts/phone/phone.prompt.md",
+      "kind": "prompt",
+      "part": "phone",
+      "display_name": "phone",
+      "title": "Coffee pickup phone",
+      "summary": "Show the shop menu and the latest pickup status in this single-customer preview."
+    },
+    {
+      "id": "prompts/server/architecture.md",
+      "kind": "architecture_doc",
+      "part": "server"
+    },
+    {
+      "id": "prompts/server/server.prompt.md",
+      "kind": "prompt",
+      "part": "server",
+      "display_name": "server",
+      "title": "Coffee pickup server",
+      "summary": "Keep the shop's order decisions and pickup status."
+    },
+    {
+      "id": "tests/J1-coffee-pickup.json",
+      "kind": "scenario",
+      "display_name": "J1-coffee-pickup.json"
+    },
+    {
+      "id": "tests/P02-order-latte.json",
+      "kind": "scenario",
+      "display_name": "P02-order-latte.json"
+    },
+    {
+      "id": "user_stories/P02-order-latte.md",
+      "kind": "story",
+      "display_name": "P02-order-latte.md",
+      "title": "Order a latte",
+      "summary": "As a customer, I want to order a medium latte, so that I can pick it up."
+    },
+    {
+      "id": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "story",
+      "display_name": "J1-coffee-pickup.md",
+      "title": "Order a latte and pick it up",
+      "summary": "As a customer, I want to order a latte and see when the barista finishes it, so that I know when to pick it up."
+    },
+    {
+      "id": "views/barista-empty__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "barista-empty__stacked.ui.svg"
+    },
+    {
+      "id": "views/barista-waiting__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "barista-waiting__stacked.ui.svg"
+    },
+    {
+      "id": "views/phone-menu__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "phone-menu__stacked.ui.svg"
+    },
+    {
+      "id": "views/phone-ordered__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "phone-ordered__stacked.ui.svg"
+    },
+    {
+      "id": "views/phone-ready__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "phone-ready__stacked.ui.svg"
+    },
+    {
+      "id": "views/phone-refused__stacked.ui.svg",
+      "kind": "drawing",
+      "display_name": "phone-refused__stacked.ui.svg"
+    }
+  ],
+  "edges": [
+    {
+      "from": "contracts/world.md",
+      "to": "contracts/orders.md",
+      "kind": "world_writer",
+      "anchor": "menuentry"
+    },
+    {
+      "from": "contracts/world.md",
+      "to": "contracts/orders.md",
+      "kind": "world_writer",
+      "anchor": "order"
+    },
+    {
+      "from": "contracts/world.md",
+      "to": "contracts/orders.md",
+      "kind": "world_writer",
+      "anchor": "orderrequest"
+    },
+    {
+      "from": "contracts/world.md",
+      "to": "contracts/tickets.md",
+      "kind": "world_writer",
+      "anchor": "ticket"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "order"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/tickets.md",
+      "kind": "uses_contract",
+      "anchor": "ticket"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/tickets.md",
+      "kind": "uses_contract",
+      "anchor": "ticketdone"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/tickets.md",
+      "kind": "uses_contract",
+      "anchor": "ticketqueue"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "anchor": "who-writes-what"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "tests/J1-coffee-pickup.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-empty__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-waiting__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "menuentry"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "order"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "orderrequest"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "anchor": "who-writes-what"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "tests/J1-coffee-pickup.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "tests/P02-order-latte.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-menu__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-ordered__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-ready__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-refused__stacked.ui.svg",
+      "kind": "uses_drawing"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "menuentry"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "order"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "orderrequest"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/orders.md",
+      "kind": "uses_contract",
+      "anchor": "orderview"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/tickets.md",
+      "kind": "uses_contract",
+      "anchor": "ticket"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "anchor": "who-writes-what"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "tests/J1-coffee-pickup.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "tests/P02-order-latte.json",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "verifies_story"
+    },
+    {
+      "from": "tests/P02-order-latte.json",
+      "to": "user_stories/P02-order-latte.md",
+      "kind": "verifies_story"
+    }
+  ],
+  "parts": [
+    {
+      "name": "barista",
+      "folder": "prompts/barista",
+      "description": "The counter screen for waiting tickets."
+    },
+    {
+      "name": "phone",
+      "folder": "prompts/phone",
+      "description": "The customer screen for the menu and pickup status."
+    },
+    {
+      "name": "server",
+      "folder": "prompts/server",
+      "description": "The headless shop service that validates requests and tracks orders."
+    }
+  ],
+  "boundaries": [
+    {
+      "from": "phone",
+      "to": "server",
+      "what_crosses": "OrderRequest and Order through shared pickup data",
+      "contract": "[OrderRequest](../contracts/orders.md#orderrequest), [Order](../contracts/orders.md#order)",
+      "line": 9,
+      "contract_links": [
+        {
+          "path": "contracts/orders.md",
+          "anchor": "order"
+        },
+        {
+          "path": "contracts/orders.md",
+          "anchor": "orderrequest"
+        }
+      ]
+    },
+    {
+      "from": "server",
+      "to": "barista",
+      "what_crosses": "Order accepted for pickup, then a completed Ticket",
+      "contract": "[Order](../contracts/orders.md#order), [Ticket](../contracts/tickets.md#ticket)",
+      "line": 10,
+      "contract_links": [
+        {
+          "path": "contracts/orders.md",
+          "anchor": "order"
+        },
+        {
+          "path": "contracts/tickets.md",
+          "anchor": "ticket"
+        }
+      ]
+    }
+  ],
+  "world_writers": [
+    {
+      "key": "menu",
+      "writer": "server",
+      "part": "server",
+      "records": [
+        {
+          "path": "contracts/orders.md",
+          "anchor": "menuentry"
+        }
+      ],
+      "line": 9
+    },
+    {
+      "key": "order_requests",
+      "writer": "phone",
+      "part": "phone",
+      "records": [
+        {
+          "path": "contracts/orders.md",
+          "anchor": "orderrequest"
+        }
+      ],
+      "line": 10
+    },
+    {
+      "key": "orders",
+      "writer": "server",
+      "part": "server",
+      "records": [
+        {
+          "path": "contracts/orders.md",
+          "anchor": "order"
+        }
+      ],
+      "line": 11
+    },
+    {
+      "key": "tickets",
+      "writer": "barista",
+      "part": "barista",
+      "records": [
+        {
+          "path": "contracts/tickets.md",
+          "anchor": "ticket"
+        }
+      ],
+      "line": 12
+    }
+  ],
+  "architecture_docs": [
+    "product/architecture.md",
+    "prompts/server/architecture.md"
+  ],
+  "warnings": []
+}

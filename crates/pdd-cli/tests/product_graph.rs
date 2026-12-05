@@ -1,0 +1,64 @@
+//! `pdd product graph` through the real binary.
+
+use std::path::Path;
+use std::process::Command;
+
+fn pdd(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(args)
+        .current_dir(cwd)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn product_graph_prints_json_in_a_repo_without_product_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("prompts")).unwrap();
+    std::fs::write(
+        root.join("prompts/app.prompt.md"),
+        "# App\n\nDo one thing.\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+
+    let first = pdd(root, &["product", "graph"]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = pdd(root, &["product", "graph"]);
+    assert_eq!(first.stdout, second.stdout);
+    let graph: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(graph["schema"], "pdd.arch-graph.v1");
+    assert_eq!(graph["nodes"][0]["id"], "prompts/app.prompt.md");
+    assert_eq!(graph["parts"], serde_json::json!([]));
+}
+
+#[test]
+fn product_graph_outside_git_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = pdd(tmp.path(), &["product", "graph"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pdd product graph needs a Git repository.")
+    );
+}

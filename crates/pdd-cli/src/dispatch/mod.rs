@@ -18,7 +18,8 @@ use crate::dispatch::authoring::{
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_update, dispatch_version,
+    dispatch_mcp, dispatch_product, dispatch_product_graph, dispatch_setup, dispatch_update,
+    dispatch_version,
 };
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::path::{posix_basename, rel_posix};
@@ -462,6 +463,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
         "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
+        "product-graph" => dispatch_product_graph(opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),
         "metrics" => dispatch_metrics(&plan, opts),

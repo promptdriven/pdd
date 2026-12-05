@@ -1,0 +1,86 @@
+{
+  "entry_path": "prompts/phone/phone.prompt.md",
+  "initial_world": {
+    "$seed": "contracts/seed-world.json"
+  },
+  "simulation": {
+    "shop.load": {
+      "action": "key-value.get",
+      "world_pointer": "",
+      "key_argument_pointer": "/key",
+      "value_argument_pointer": null,
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {
+        "value": []
+      },
+      "result_value_pointer": "/value"
+    },
+    "shop.save": {
+      "action": "key-value.put",
+      "world_pointer": "",
+      "key_argument_pointer": "/key",
+      "value_argument_pointer": "/value",
+      "item_key_pointer": null,
+      "item_value_pointer": null,
+      "result_template": {
+        "value": []
+      },
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "order",
+      "op": "handle_event",
+      "input": {
+        "state": {},
+        "event": {
+          "kind": "button",
+          "target": "order-latte",
+          "value": null
+        }
+      },
+      "checks": {
+        "1": [
+          [
+            "world",
+            "/order_requests",
+            "=",
+            [
+              {
+                "id": "order-1",
+                "drink": "latte",
+                "size": "Medium"
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "accept",
+      "op": "process_orders",
+      "input": {},
+      "entry_path": "prompts/server/server.prompt.md",
+      "checks": []
+    },
+    {
+      "id": "ordered",
+      "op": "render",
+      "input": {
+        "state": {}
+      },
+      "checks": {
+        "1": [
+          [
+            "html_text",
+            "p#pickup-status",
+            "=",
+            "Ordered"
+          ]
+        ]
+      }
+    }
+  ]
+}

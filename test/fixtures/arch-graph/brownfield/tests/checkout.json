@@ -1,0 +1,5 @@
+{
+  "steps": [
+    { "entry_path": "prompts/orders/checkout.prompt.md", "operation": "checkout", "input": {} }
+  ]
+}
