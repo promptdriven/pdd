@@ -40,6 +40,7 @@ Run **recommended**, adaptive, advisory-only AI prompt and Story lint for `pdd l
 ### Rust parity (`crates/pdd-lint/src/ai_lint/`, `crates/pdd-cli/src/dispatch/authoring.rs`)
 
 - The reviewer process runs in the real repository root with read-only tools (`Read`, `Glob`, `Grep` for Claude; Codex `--sandbox read-only`), never in an empty temporary folder with tools turned off. A temporary folder holds only the provider's output file.
+- Read the provider's answer as the JSON object that holds `findings` (Pass 1) or `decisions` (Pass 2), unwrapping provider envelopes such as Claude's `{"result": "<json text>"}`; an envelope without that key is not an answer.
 - `--diff` keeps `mode = "adaptive"` (or a valid `PDD_AI_LINT_MODE`; another value exits `2`). Under `--diff` without explicit targets, targets are only the changed (or untracked) Git-visible prompts, Stories, app maps and architecture docs; a new file counts as `is_new`. Other changed files are `changed_support_files`.
 - `graph_facts.declared_links` lists `{ from, kind: "checkable"|"native-only", to }` for each target prompt's `## Dependencies` prompt links. `graph_facts.architecture_docs` lists `product/architecture.md` and each `<part>/architecture.md` that exists.
 

@@ -412,7 +412,9 @@ struct CliAiLintRunner<'a> {
 }
 
 impl CliAiLintRunner<'_> {
-    fn invoke_json(&self, prompt: &str) -> Result<Value, String> {
+    /// `key` is the field the answer must hold; provider envelopes such as
+    /// Claude's `{"result": "..."}` are unwrapped until it appears.
+    fn invoke_json(&self, prompt: &str, key: &str) -> Result<Value, String> {
         // The temporary folder holds only the provider's output file.
         let scratch =
             tempfile::tempdir().map_err(|e| format!("Failed to create AI lint temp dir: {e}"))?;
@@ -452,7 +454,7 @@ impl CliAiLintRunner<'_> {
             .and_then(|p| fs::read_to_string(p).ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| res.stdout().to_string());
-        let map = extract_json_object(&raw_text, |_| true)
+        let map = extract_json_object(&raw_text, |obj| obj.contains_key(key))
             .ok_or_else(|| "AI lint provider returned non-JSON output.".to_string())?;
         Ok(Value::Object(map))
     }
@@ -460,11 +462,11 @@ impl CliAiLintRunner<'_> {
 
 impl AiLintModelRunner for CliAiLintRunner<'_> {
     fn run_pass1(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
+        self.invoke_json(prompt, "findings")
     }
 
     fn run_verifier(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
+        self.invoke_json(prompt, "decisions")
     }
 }
 

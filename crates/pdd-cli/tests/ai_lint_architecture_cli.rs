@@ -248,3 +248,50 @@ fn invalid_ai_lint_mode_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn claude_result_envelope_is_unwrapped_and_architecture_advice_is_kept() {
+    let repo = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let root = repo.path();
+    product_repo(root);
+    // Claude `--output-format json` wraps the answer in a result envelope.
+    let answer = serde_json::json!({ "findings": [{
+        "checklist": "architecture",
+        "severity": "medium",
+        "file": "product/architecture.md",
+        "line": 5,
+        "quote": "The phone never writes orders.",
+        "message": "No boundary row allows phone to server.",
+        "suggestion": "Add a Boundaries row.",
+    }]});
+    let envelope = serde_json::json!({ "type": "result", "result": answer.to_string() });
+    let reply = bin.path().join("reply.json");
+    fs::write(&reply, envelope.to_string()).unwrap();
+    let claude = bin.path().join("claude");
+    fs::write(
+        &claude,
+        format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", reply.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (rc, out, err) = run(
+        root,
+        &path_env,
+        home.path(),
+        &["lint", "--ai", "--provider", "claude", "--json"],
+    );
+    assert_eq!(rc, 0, "{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["funnel"]["raw_candidates"], 1, "{doc}");
+    let findings = doc["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{doc}");
+    assert_eq!(findings[0]["checklist"], "architecture");
+    assert_eq!(findings[0]["file"], "product/architecture.md");
+}
