@@ -52,6 +52,10 @@ const realNpm = execFileSync('which', ['npm'], { encoding: 'utf8' }).trim();
 const npmShim = join(shimDir, 'npm');
 writeFileSync(npmShim, `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+if (process.argv[2] === 'view') {
+  console.log(JSON.stringify(${JSON.stringify(targetVersion)}));
+  process.exit(0);
+}
 const args = process.argv.slice(2).map(a =>
   /^(?:github:promptdriven\\/pdd|@promptdriven\\/pdd(?:@|$))/.test(a) ? ${JSON.stringify(targetTarball)} : a
 );

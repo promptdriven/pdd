@@ -240,6 +240,10 @@ process.exit(1);
     'npm',
     `#!${process.execPath}
 const { spawnSync } = require('node:child_process');
+if (process.argv[2] === 'view') {
+  console.log(JSON.stringify('9.9.9'));
+  process.exit(0);
+}
 const args = process.argv.slice(2).map(a => a === '@promptdriven/pdd@9.9.9' ? ${JSON.stringify(future999Tgz)} : a);
 const res = spawnSync(${JSON.stringify(realNpm)}, [...args, '--offline', '--package-lock=false'], { stdio: 'inherit', env: process.env });
 process.exit(res.status ?? 1);

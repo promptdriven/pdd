@@ -130,8 +130,9 @@ function isKnownCodexOrWrapperOption(token) {
  * stock Codex flags or user prompt arguments. Rejects blank or dash-prefixed labels on both
  * `--account <label>` and `--account=<label>`.
  */
-export function parsePddCodexArgs(argv = []) {
+export function parsePddCodexArgs(argv = [], { preserveSeparator = false } = {}) {
   const { preferredAccount, showPddHelp, restArgs } = parseWrapperLeadingArgs(argv, {
+    preserveSeparator,
     isKnownOption: isKnownCodexOrWrapperOption,
     missingMessage: 'Missing account label after --account.',
     missingEqMessage: 'Missing account label after --account=.',
@@ -786,7 +787,7 @@ async function runPddCodexLogout({ cwd, env, stdout }, ports = {}) {
  */
 export async function runPddCodexCli(
   argv = process.argv.slice(2),
-  { cwd = process.cwd(), env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {},
+  { cwd = process.cwd(), env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, preserveSeparator = false } = {},
   ports = {},
 ) {
   const fs = ports.fs ?? nativeFs;
@@ -797,7 +798,7 @@ export async function runPddCodexCli(
 
   let parsed;
   try {
-    parsed = parsePddCodexArgs(argv);
+    parsed = parsePddCodexArgs(argv, { preserveSeparator });
   } catch (err) {
     stderr?.write?.(`${redactSecrets(err?.message ?? String(err))}\n`);
     return { exitCode: 2 };

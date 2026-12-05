@@ -104,6 +104,12 @@ impl ParsedLeadingArgs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WrapperInvocation {
+    Standalone,
+    Subcommand,
+}
+
 pub fn parse_wrapper_leading_args<F>(
     argv: &[String],
     is_known_option: F,
@@ -111,6 +117,7 @@ pub fn parse_wrapper_leading_args<F>(
     missing_eq_message: &str,
     missing_code: &str,
     exit_code: i32,
+    invocation: WrapperInvocation,
 ) -> Result<ParsedLeadingArgs, CloudAccountsError>
 where
     F: Fn(&str) -> bool,
@@ -125,7 +132,7 @@ where
             let next_is_dash_prompt = argv
                 .get(idx + 1)
                 .is_some_and(|n| n.starts_with('-') && !is_known_option(n));
-            if idx > 0 && !next_is_dash_prompt {
+            if invocation == WrapperInvocation::Standalone && idx > 0 && !next_is_dash_prompt {
                 idx += 1;
             }
             break;
