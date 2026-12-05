@@ -1,5 +1,6 @@
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
+mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
@@ -11,13 +12,14 @@ pub mod reset_advisory;
 pub mod share;
 pub mod status_sync;
 
+use accounts_table::render_accounts_table;
 use auto_switch::{refresh_installed_auto_switch_blocks, run_auto_command};
 use enroll::{
     apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
     EnrollCommandInput,
 };
 use format::{
-    account_display_state, format_account_quota_summary, render_accounts_table, sanitize_label,
+    account_display_state, format_account_quota_summary, sanitize_label,
     with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;

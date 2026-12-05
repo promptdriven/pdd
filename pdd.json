@@ -71,6 +71,7 @@
           "src/accounts/cli-*.mjs",
           "src/command-catalog.mjs",
           "src/pdd-cli.mjs",
+          "crates/pdd-accounts/src/cli/accounts_table.rs",
           "crates/pdd-accounts/src/cli/format.rs",
           "crates/pdd-accounts/src/cli/mod.rs",
           "crates/pdd-cli/src/catalog/routes.rs"
