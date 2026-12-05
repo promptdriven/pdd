@@ -55,6 +55,11 @@ fn repo() -> tempfile::TempDir {
     );
     write(
         root,
+        "prompts/h1.prompt.md",
+        &prompt("../contracts/orders.md#orders"),
+    );
+    write(
+        root,
         "prompts/whole.prompt.md",
         &prompt("../contracts/orders.md"),
     );
@@ -98,7 +103,7 @@ fn anchor_findings(doc: &Value) -> Vec<(String, u64)> {
 }
 
 #[test]
-fn h2_h3_and_h4_section_links_pass() {
+fn h1_h2_h3_and_h4_section_links_pass() {
     let dir = repo();
     let (rc, doc, _) = lint(dir.path(), None);
     assert_eq!(rc, 0, "{doc}");

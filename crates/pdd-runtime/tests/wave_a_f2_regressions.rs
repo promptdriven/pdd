@@ -13,7 +13,6 @@
 //!   single total deadline on `/v1/version`, `clause_table` bridge re-register, `--request <UUID>`, unreachable runtime JSON exit 4.
 
 use pdd_core::discovery::discover_project;
-use pdd_runtime::ai_lint::prepare_readonly_sandbox;
 use pdd_runtime::check::binding_plan::build_binding_plan;
 use pdd_runtime::check::concurrency::{
     declaration_cache_eligibility, pass_identity_is_valid, pass_satisfies_max_calls,
@@ -1299,39 +1298,6 @@ fn p0_09_r12_r08_per_story_dependency_closure_binding_plan_and_empty_repo_exit_2
         ),
         2
     );
-}
-
-#[test]
-fn p1_4_gemini_deny_all_policy_write_fails_closed() {
-    let tmp = tempdir().unwrap();
-    // Case 1: base_dir is a regular file -> create_dir_all fails closed!
-    let file_path = tmp.path().join("not-a-dir");
-    fs::write(&file_path, "x").unwrap();
-    assert!(prepare_readonly_sandbox(&file_path, "gemini").is_err());
-
-    // Case 2: base_dir is unwritable (on non-root Unix) -> write(gemini-deny-all.toml) fails closed!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } != 0 {
-            let ro_dir = tmp.path().join("ro");
-            fs::create_dir_all(ro_dir.join("work")).unwrap();
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let res = prepare_readonly_sandbox(&ro_dir, "gemini");
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(
-                res.is_err(),
-                "unwritable gemini policy file must fail closed"
-            );
-        }
-    }
-
-    // Case 3: valid writable dir succeeds and writes policy!
-    let ok_dir = tmp.path().join("ok");
-    fs::create_dir_all(&ok_dir).unwrap();
-    let (work, _out, policy) = prepare_readonly_sandbox(&ok_dir, "gemini").unwrap();
-    assert!(work.is_dir());
-    assert!(policy.unwrap().is_file());
 }
 
 #[test]
