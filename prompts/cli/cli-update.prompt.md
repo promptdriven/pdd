@@ -1,6 +1,6 @@
 # Global PDD CLI updater
 
-Own `src/setup/cli-update.mjs`. Export `detectGlobalInstallPrefix(packageRoot, ports)`, `classifyInstallKind(packageRoot, ports)`, `hasLegacyUnscopedPdd(prefixOrInstall, ports)`, `resolveReleaseUpdateTarget(options)`, `resolveMainCommitTarget(options)`, and `runCliUpdate(options, ports)`.
+Own `src/setup/cli-update.mjs`. The Rust npm/Volta updater in `crates/pdd-setup/src/install/update.rs` follows the same contract. Export `detectGlobalInstallPrefix(packageRoot, ports)`, `classifyInstallKind(packageRoot, ports)`, `hasLegacyUnscopedPdd(prefixOrInstall, ports)`, `resolveReleaseUpdateTarget(options)`, `resolveMainCommitTarget(options)`, and `runCliUpdate(options, ports)`.
 
 ## Domain decisions
 
@@ -13,10 +13,11 @@ Own `src/setup/cli-update.mjs`. Export `detectGlobalInstallPrefix(packageRoot, p
   - For Volta installations, invoke `<voltaHome>/bin/npm` (or `<voltaHome>/bin/npm.cmd` on Windows) **without `--prefix`** and with `_VOLTA_TOOL_RECURSION`, `VOLTA_UNSAFE_GLOBAL`, and `npm_config_prefix` stripped from child env (and `VOLTA_HOME` set to `<voltaHome>`) so Volta updates `tools/user/{packages,bins}/*.json` and `<voltaHome>/bin/` shims atomically.
   - When a Volta install is legacy unscoped `pdd` (`packages/pdd`), trigger migration even at the same version: first uninstall `pdd` via Volta `npm uninstall -g --ignore-scripts --no-audit --no-fund pdd` (no `--prefix`), then install `@promptdriven/pdd` (no `--prefix`), and re-resolve `targetPkgRoot` under `<voltaHome>/tools/image/packages/@promptdriven/pdd`.
   - All manual recovery commands for Volta omit `--prefix` (never print `--prefix <volta-image-dir>`).
-- **npm-first install with GitHub tag fallback:**
-  - On the release channel (`main: false`), resolve the newest version via `pickLatestRelease` and install `@promptdriven/pdd@<version>` first. If npm registry install fails (and is not an `EEXIST` collision), fall back once to `github:promptdriven/pdd#<tag>`.
-  - On `--main`, resolve the 40-hex commit SHA of `promptdriven/pdd` `main` and install `github:promptdriven/pdd#<sha>`.
-  - Build every npm install/uninstall invocation and printed recovery command through `npmCommandForInstall` and `formatNpmInstallCommand`, which add `--allow-git=root` for Git specs (required by npm 12+) while keeping registry installs and uninstalls unchanged.
+- **Release updates use npm packages:**
+  - Check the newest GitHub release with `pickLatestRelease`. When it is newer than the installed version or a Volta migration is needed, read the npm registry's `latest` version with `npm view @promptdriven/pdd@latest version --json --prefer-online` through the configured npm/Volta executable. Validate that the reply is a stable numeric version before building an install spec.
+  - If npm serves an older version than the new GitHub release, say that the new version is still publishing and to try again in a few minutes. Install the available registry version if it is newer than the current version, or migrate a legacy Volta package when that registry version is at least current. Otherwise keep the installed version and sync its skills. When npm explicitly reports the scoped package or version missing (`E404` or `ETARGET`), keep the current installation and show the publishing message. Any other lookup failure or malformed version exits 1 before install or uninstall. Release updates never install GitHub source after an npm error. Keep the standalone native updater's verified prebuilt release asset path.
+  - On `--main`, resolve the 40-hex commit SHA of `promptdriven/pdd` `main` and install `github:promptdriven/pdd#<sha>`. Warn before installing that this source install has no native engine and agy launch and enrollment will not work. The native standalone binary still refuses `--main`.
+  - Build every npm lookup/install/uninstall invocation and printed recovery command through `npmCommandForInstall` and `formatNpmInstallCommand`. The command helper adds `--allow-git=root` only for source installs.
 - **Clean `EEXIST` remediation (no legacy backup/rollback):**
   - When `npm install` fails with `EEXIST`, print a clear 4-part remediation naming the conflicting `bin/pdd` path, the `npm uninstall -g pdd` fix, and the retry command without running destructive backup/rollback logic.
 - **Two-step post-update delegation, skill & MCP refresh, and honest reporting (`#3645`):**

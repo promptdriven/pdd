@@ -130,7 +130,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "Usage: pdd update [--main]",
       "",
       "Update a global npm or Volta @promptdriven/pdd install and refresh skills.",
-      "Pass --main to install the latest commit on promptdriven/pdd main.",
+      "Pass --main to install from source without the native engine for agy.",
     ].join('\n'),
     [test]: [
       `Usage: pdd ${test} [STORY...] [options]`,
@@ -376,7 +376,7 @@ const routes = [
   { id: 'mcp', prefix: ['mcp'], local: 'mcp', operands: [], options: [],
     forms: [form('pdd mcp', 'Serve the current repository’s Try tools over stdio MCP.')] },
   { id: 'update', prefix: ['update'], local: 'update', quiet: ['upgrade'], operands: [], options: [{ name: '--main', kind: 'flag' }],
-    forms: [form('pdd update [--main]', 'Update a user-owned global npm @promptdriven/pdd installation from npm (with GitHub tag fallback, or pinned main commit with --main) and refresh installed user PDD skills.')] },
+    forms: [form('pdd update [--main]', 'Update a user-owned global npm @promptdriven/pdd installation and refresh skills. Use --main for a pinned source install without native agy support.')] },
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },
   // Cloud accounts

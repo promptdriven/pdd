@@ -162,6 +162,7 @@ test('#3628 src/setup/cli-update.mjs updates scoped Volta install via <voltaHome
       fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.2.0', draft: false, prerelease: false }] }),
       spawnSyncImpl: (cmd, args, opts) => {
         calls.push({ cmd, args, env: opts?.env });
+        if (args[0] === 'view') return { status: 0, stdout: JSON.stringify('0.2.0') };
         writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.2.0', bin: { pdd: 'bin/pdd.mjs' } }));
         return { status: 0, stdout: 'added 1 package\n', stderr: '' };
       },
@@ -177,6 +178,10 @@ test('#3628 src/setup/cli-update.mjs updates scoped Volta install via <voltaHome
   assert.equal(res.cliUpdated, true);
   assert.equal(res.fromVersion, '0.1.40');
   assert.equal(res.toVersion, '0.2.0');
+  const lookup = calls.shift();
+  assert.equal(lookup.cmd, join(voltaHome, 'bin', 'npm'));
+  assert.equal(lookup.args[0], 'view');
+  assert.equal(lookup.args.includes('--prefix'), false);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, join(voltaHome, 'bin', 'npm'));
   assert.deepEqual(calls[0].args, ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', '@promptdriven/pdd@0.2.0']);
@@ -211,6 +216,7 @@ test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriv
       fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.2.0', draft: false, prerelease: false }] }),
       spawnSyncImpl: (cmd, args, opts) => {
         calls.push({ cmd, args, env: opts?.env });
+        if (args[0] === 'view') return { status: 0, stdout: JSON.stringify('0.2.0') };
         if (args[0] === 'uninstall') {
           rmSync(join(voltaHome, 'tools/image/packages/pdd'), { recursive: true, force: true });
           return { status: 0, stdout: 'removed 1 package\n', stderr: '' };
@@ -230,7 +236,8 @@ test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriv
   );
   assert.equal(res.exitCode, 0, err);
   assert.equal(res.cliUpdated, true);
-  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map(call => call.args[0]), ['view', 'uninstall', 'install']);
+  calls.shift();
   assert.equal(calls[0].cmd, join(voltaHome, 'bin', 'npm'));
   assert.deepEqual(calls[0].args, ['uninstall', '-g', '--ignore-scripts', '--no-audit', '--no-fund', 'pdd']);
   assert.equal(calls[1].cmd, join(voltaHome, 'bin', 'npm'));
@@ -254,7 +261,8 @@ test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriv
       stdout: { write() {} },
       stderr: { write: s => { failErr += s; } },
       fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.3.0', draft: false, prerelease: false }] }),
-      spawnSyncImpl: () => ({ status: 1, stdout: '', stderr: 'npm error code EEXIST\nFile exists' }),
+      spawnSyncImpl: (_, args) => args[0] === 'view' ? { status: 0, stdout: JSON.stringify('0.3.0') }
+        : { status: 1, stdout: '', stderr: 'npm error code EEXIST\nFile exists' },
     },
     { skillsInstall: { syncOwnedUserSkills: () => ({ updated: [] }), findSkills: () => [] } },
   );
@@ -278,6 +286,7 @@ test('#3628/#3645 runCliUpdate updates Volta installs without --prefix, scrubs e
       fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.3.0', draft: false, prerelease: false }] }),
       spawnSyncImpl: (cmd, args, opts) => {
         cliCalls.push({ cmd, args, env: opts?.env });
+        if (args[0] === 'view') return { status: 0, stdout: JSON.stringify('0.3.0') };
         if (args[0] === 'install') {
           writeFileSync(join(scopedRoot, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.3.0', bin: { pdd: 'bin/pdd.mjs' } }));
         }
@@ -286,7 +295,8 @@ test('#3628/#3645 runCliUpdate updates Volta installs without --prefix, scrubs e
     },
   );
   assert.equal(cliOk.exitCode, 0, cliErr);
-  assert.equal(cliCalls.length, 2);
+  assert.equal(cliCalls.length, 3);
+  assert.equal(cliCalls.shift().args[0], 'view');
   assert.equal(cliCalls[0].cmd, join(voltaHome, 'bin', 'npm'));
   assert.equal(cliCalls[1].cmd, process.execPath);
   assert.deepEqual(cliCalls[1].args, [join(scopedRoot, 'bin/pdd.mjs'), 'setup', '--update']);
@@ -298,7 +308,7 @@ test('#3628/#3645 runCliUpdate updates Volta installs without --prefix, scrubs e
     assert.equal(call.env.VOLTA_HOME, voltaHome);
   }
 
-  // Failure recovery under Volta falls back npm -> github tag and NEVER prints `--prefix`.
+  // Registry lookup failures leave the Volta installation in place.
   let failErr = '';
   const cliFail = await runSetupCliUpdate(
     {
@@ -312,7 +322,8 @@ test('#3628/#3645 runCliUpdate updates Volta installs without --prefix, scrubs e
   );
   assert.equal(cliFail.exitCode, 1);
   assert.doesNotMatch(failErr, /--prefix/);
-  assert.match(failErr, /npm install -g --ignore-scripts --allow-git=root github:promptdriven\/pdd#v0\.4\.0 && pdd setup/);
+  assert.match(failErr, /npm registry.*network timeout/);
+  assert.doesNotMatch(failErr, /github:/);
 
   // Security & reliability guards:
   // 1. resolveInstalledBinEntry rejects `..` traversal, absolute paths, and escaping symlinks.

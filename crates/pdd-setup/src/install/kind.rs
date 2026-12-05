@@ -534,53 +534,32 @@ pub fn npm_command_for_install(
     spec: &str,
     env: &BTreeMap<String, String>,
 ) -> NpmCommandSpec {
-    let allow_git = action == "install" && is_git_install_spec(spec);
-    if install.kind == "volta" {
+    let mut args = vec![action.to_string(), "-g".to_string()];
+    let (command, env) = if install.kind == "volta" {
         let command = install
             .npm_bin
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "npm".to_string());
-        let mut args = vec![
-            action.to_string(),
-            "-g".to_string(),
-            "--ignore-scripts".to_string(),
-        ];
-        if allow_git {
+        (command, scrub_volta_env(env, install.volta_home.as_deref()))
+    } else {
+        let prefix = install.prefix.as_deref().unwrap_or_else(|| Path::new(""));
+        args.extend([
+            "--prefix".to_string(),
+            prefix.to_string_lossy().into_owned(),
+        ]);
+        ("npm".to_string(), env.clone())
+    };
+    if action == "view" {
+        args.extend([spec, "version", "--json", "--prefer-online"].map(str::to_string));
+    } else {
+        args.push("--ignore-scripts".to_string());
+        if action == "install" && is_git_install_spec(spec) {
             args.push("--allow-git=root".to_string());
         }
-        args.push("--no-audit".to_string());
-        args.push("--no-fund".to_string());
-        args.push(spec.to_string());
-        return NpmCommandSpec {
-            command,
-            args,
-            env: scrub_volta_env(env, install.volta_home.as_deref()),
-        };
+        args.extend(["--no-audit", "--no-fund", spec].map(str::to_string));
     }
-    let prefix = install
-        .prefix
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut args = vec![
-        action.to_string(),
-        "-g".to_string(),
-        "--prefix".to_string(),
-        prefix,
-        "--ignore-scripts".to_string(),
-    ];
-    if allow_git {
-        args.push("--allow-git=root".to_string());
-    }
-    args.push("--no-audit".to_string());
-    args.push("--no-fund".to_string());
-    args.push(spec.to_string());
-    NpmCommandSpec {
-        command: "npm".to_string(),
-        args,
-        env: env.clone(),
-    }
+    NpmCommandSpec { command, args, env }
 }
 
 pub fn format_npm_install_command(install: &InstallClassification, spec: &str) -> String {

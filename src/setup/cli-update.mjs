@@ -76,7 +76,7 @@ export async function resolveReleaseUpdateTarget(options = {}) {
   if (!picked) throw new Error('Could not find a valid PDD release tag');
   return {
     channel: 'release', ref: picked.tag, version: picked.version,
-    npmSpec: `@promptdriven/pdd@${picked.version}`, fallbackSpec: `github:promptdriven/pdd#${picked.tag}`,
+    npmSpec: `@promptdriven/pdd@${picked.version}`,
     spec: `@promptdriven/pdd@${picked.version}`,
   };
 }
@@ -95,7 +95,21 @@ function runNpmAction(spawnImpl, install, action, spec, env, timeout = 120000) {
   const sigNote = res?.signal ? `killed by ${res.signal}` : '';
   const raw = `${res?.stderr || ''}\n${res?.stdout || ''}\n${res?.error?.message || sigNote}`;
   const detail = (res?.stderr || res?.stdout || res?.error?.message || sigNote || `npm ${action} failed`).trim().split('\n')[0];
-  return { ok, raw, detail };
+  return { ok, raw, detail, stdout: res?.stdout ?? '' };
+}
+
+function readNpmReleaseVersion(spawnImpl, install, env) {
+  const reply = runNpmAction(spawnImpl, install, 'view', '@promptdriven/pdd@latest', env, 15000);
+  if (!reply.ok) {
+    if (/\b(?:E404|ETARGET)\b/.test(reply.raw)) return null;
+    throw new Error(reply.detail);
+  }
+  let version;
+  try { version = JSON.parse(reply.stdout); } catch { /* Validate below. */ }
+  if (typeof version !== 'string' || parseReleaseVersion(version) !== version) {
+    throw new Error('npm did not return a stable release version');
+  }
+  return version;
 }
 
 function parseSetupUpdateOutput(rawStdout) {
@@ -211,24 +225,36 @@ export async function runCliUpdate({
   const spawnImpl = spawnSyncImpl ?? nativeSpawnSync;
   const isVolta = install.kind === 'volta';
   const legacyVoltaUnscoped = isVolta && (install.isLegacyUnscoped || hasLegacyUnscopedPdd(install, { fs, uid: ports.uid }));
+  let registryVersion;
+  let publishing = false;
+  if (!main && (legacyVoltaUnscoped || isNewerRelease(target.version, currentVersion))) {
+    try {
+      registryVersion = readNpmReleaseVersion(spawnImpl, install, env);
+    } catch (error) {
+      return fail(`pdd update could not check the npm registry (${error.message}). Try again in a few minutes.`, currentVersion, currentVersion);
+    }
+    publishing = !registryVersion || isNewerRelease(target.version, registryVersion);
+    if (publishing) {
+      writeLine(stderr, `pdd ${target.version} is still publishing to npm. Try again in a few minutes.`);
+    }
+  }
+  const canMigrate = legacyVoltaUnscoped && !isNewerRelease(currentVersion, registryVersion);
+  const spec = main ? target.spec : `@promptdriven/pdd@${registryVersion}`;
+  const releaseLabel = registryVersion === target.version ? target.ref : 'npm';
   let cliUpdated = false;
-  if (main || legacyVoltaUnscoped || isNewerRelease(target.version, currentVersion)) {
+  if (main || registryVersion && (canMigrate || isNewerRelease(registryVersion, currentVersion))) {
+    if (main) writeLine(stderr, 'Warning: --main installs PDD from source without a native engine. agy launch and account enrollment will not work.');
     if (legacyVoltaUnscoped) {
       const uninstall = runNpmAction(spawnImpl, install, 'uninstall', 'pdd', env, 60000);
       if (!uninstall.ok) {
         return fail(
-          `pdd update failed to remove the unscoped pdd package under Volta (${uninstall.detail}). To migrate manually, run: ${formatNpmUninstallCommand(install)} && ${formatNpmInstallCommand(install, target.spec)} && pdd setup`,
+          `pdd update failed to remove the unscoped pdd package under Volta (${uninstall.detail}). To migrate manually, run: ${formatNpmUninstallCommand(install)} && ${formatNpmInstallCommand(install, spec)} && pdd setup`,
           currentVersion,
           currentVersion,
         );
       }
     }
-    let spec = target.spec;
-    let attempt = runNpmAction(spawnImpl, install, 'install', spec, env, 120000);
-    if (!attempt.ok && !/\bEEXIST\b/.test(attempt.raw) && target.fallbackSpec) {
-      spec = target.fallbackSpec;
-      attempt = runNpmAction(spawnImpl, install, 'install', spec, env, 120000);
-    }
+    const attempt = runNpmAction(spawnImpl, install, 'install', spec, env, 120000);
     if (!attempt.ok) {
       const retryInstall = formatNpmInstallCommand(install, spec);
       if (/\bEEXIST\b/.test(attempt.raw)) {
@@ -240,7 +266,7 @@ export async function runCliUpdate({
   }
 
   const targetPkgRoot = resolveInstalledRoot(install, install.realPackageRoot, fs);
-  const toVersion = readJson(join(targetPkgRoot, 'package.json'), fs)?.version ?? (cliUpdated && target.version ? target.version : currentVersion);
+  const toVersion = readJson(join(targetPkgRoot, 'package.json'), fs)?.version ?? (cliUpdated && registryVersion ? registryVersion : currentVersion);
   const stateRoot = ports.stateHome ? join(ports.stateHome, 'pdd') : resolvePddStateBase(env);
   for (const cachePath of new Set([join(stateRoot, 'release-check.json'), join(resolvePddStateBase(env), 'release-check.json')])) {
     try { fs.rmSync(cachePath, { force: true }); } catch {}
@@ -306,7 +332,8 @@ export async function runCliUpdate({
     failedSkills = fallback.failedSkills;
   }
 
-  if (cliUpdated) writeLine(stdout, `Updated pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : target.ref}).`);
+  if (cliUpdated) writeLine(stdout, `Updated pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : releaseLabel}).`);
+  else if (publishing) writeLine(stdout, `Kept pdd ${toVersion}.`);
   else if (!updatedSkills.length && !updatedMcp.length && !skippedSkills.length && !failedSkills.length && !delegatedLines.length) {
     writeLine(stdout, `pdd ${toVersion} is already up to date. PDD skills are current.`);
   } else {
