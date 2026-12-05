@@ -36,6 +36,7 @@ const SHARED_DIRS: &[&str] = &[
 pub(crate) fn isolated_agy_env(
     env: &BTreeMap<String, String>,
     home: &Path,
+    isolate_xdg: bool,
 ) -> BTreeMap<String, String> {
     let mut child = strip_pdd_env(env);
     child.retain(|key, _| {
@@ -64,13 +65,15 @@ pub(crate) fn isolated_agy_env(
     });
     child.insert("HOME".into(), home.to_string_lossy().into_owned());
     child.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
-    for (key, folder) in [
-        ("XDG_CONFIG_HOME", ".config"),
-        ("XDG_CACHE_HOME", ".cache"),
-        ("XDG_DATA_HOME", ".local/share"),
-        ("XDG_STATE_HOME", ".local/state"),
-    ] {
-        child.insert(key.into(), home.join(folder).to_string_lossy().into_owned());
+    if isolate_xdg {
+        for (key, folder) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_CACHE_HOME", ".cache"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+        ] {
+            child.insert(key.into(), home.join(folder).to_string_lossy().into_owned());
+        }
     }
     child.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into());
     child
@@ -172,33 +175,12 @@ fn link_profile_dirs(personal: &Path, isolated: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn config_home(personal: &Path, env: &BTreeMap<String, String>) -> PathBuf {
-    env.get("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| personal.join(".config"))
-}
-
-fn link_tool_config(
-    personal: &Path,
-    isolated: &Path,
-    env: &BTreeMap<String, String>,
-) -> io::Result<()> {
-    let config = config_home(personal, env);
-    for (source, target) in [
-        (personal.join(".gitconfig"), ".gitconfig"),
-        (personal.join(".ssh"), ".ssh"),
-        (personal.join(".npmrc"), ".npmrc"),
-        (personal.join(".npm"), ".npm"),
-        (personal.join(".cargo"), ".cargo"),
-        (personal.join(".rustup"), ".rustup"),
-        (config.join("git"), ".config/git"),
-        (config.join("gh"), ".config/gh"),
-    ] {
-        match fs::metadata(&source) {
-            Ok(_) => link_entry(&source, &isolated.join(target))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+fn link_home_entries(personal: &Path, isolated: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(personal)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.eq_ignore_ascii_case(".gemini") {
+            link_entry(&entry.path(), &isolated.join(name))?;
         }
     }
     Ok(())
@@ -256,16 +238,12 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub(super) fn stage(
-        personal: &Path,
-        isolated: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> io::Result<Self> {
+    pub(super) fn stage(personal: &Path, isolated: &Path) -> io::Result<Self> {
         create_private_dir_atomic(isolated, false)?;
         create_private_dir_atomic(personal, true)?;
         let personal = fs::canonicalize(personal)?;
         link_profile_dirs(&personal, isolated)?;
-        link_tool_config(&personal, isolated, env)?;
+        link_home_entries(&personal, isolated)?;
 
         let mut initial = BTreeMap::new();
         for &path in COPIED_FILES {
@@ -289,10 +267,19 @@ impl Profile {
     }
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut child = isolated_agy_env(env, &self.isolated);
+        let mut child = isolated_agy_env(env, &self.isolated, false);
         let git_home = self.personal.join(".gitconfig");
-        let git_xdg = config_home(&self.personal, env).join("git/config");
-        // Git normally reads both files in order. Keep that behavior when both exist.
+        let config = env
+            .get("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(Path::new);
+        let git_xdg = match config {
+            Some(path) if path.is_absolute() => path.join("git/config"),
+            Some(_) => return child,
+            None => self.personal.join(".config/git/config"),
+        };
+        // Keep Git's two-file precedence. A single config can use its original path,
+        // which also resolves relative includes that leave the linked HOME.
         let single_config = match (git_home.is_file(), git_xdg.is_file()) {
             (true, false) => Some(git_home),
             (false, true) => Some(git_xdg),

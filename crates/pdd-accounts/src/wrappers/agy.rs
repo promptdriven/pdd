@@ -496,7 +496,7 @@ fn run_session(
         .or_else(dirs::home_dir)
         .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
     let home = session.join("home");
-    let profile = Profile::stage(&cwd.join(personal), &home, env).map_err(io_error)?;
+    let profile = Profile::stage(&cwd.join(personal), &home).map_err(io_error)?;
     let (member, lease) = join(&root, &session, parsed.preferred_account(), cwd, env)?;
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));

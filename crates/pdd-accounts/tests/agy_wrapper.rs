@@ -298,6 +298,99 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
 }
 
 #[test]
+fn tools_see_personal_home_entries_and_caller_xdg_paths() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let personal = Path::new(&env["HOME"]);
+    for entry in [".aws", ".docker", ".gnupg", ".pdd", ".local/state/pdd"] {
+        let dir = personal.join(entry);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("fixture"), entry).unwrap();
+    }
+    fs::write(personal.join("other file"), "personal").unwrap();
+    fs::write(
+        personal.join(".gitconfig"),
+        "[include]\npath = ../git-external\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("git-external"),
+        "[core]\neditor = external-editor\n",
+    )
+    .unwrap();
+    symlink("missing-target", personal.join("broken link")).unwrap();
+    let private = personal.join(".gemini");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("fixture"), "private").unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"for entry in .aws .docker .gnupg .pdd .local; do
+    test -L "$HOME/$entry"
+done
+for entry in .aws .docker .gnupg .pdd .local/state/pdd; do
+    test "$(cat "$HOME/$entry/fixture")" = "$entry"
+done
+test -L "$HOME/broken link"
+test -L "$HOME/other file"
+test "$(cat "$HOME/other file")" = personal
+test "$(git config --global --includes --get core.editor)" = external-editor
+test ! -L "$HOME/.gemini"
+test ! -e "$HOME/.gemini/fixture"
+test "$XDG_CONFIG_HOME" = "$AGY_TEST_DIR/config"
+test "$XDG_DATA_HOME" = "$AGY_TEST_DIR/data"
+test "$XDG_CACHE_HOME" = "$AGY_TEST_DIR/cache"
+test "$XDG_STATE_HOME" = "$AGY_TEST_DIR/state"
+printf 'updated dir file' > "$HOME/.aws/fixture"
+printf 'session replacement' > "$HOME/replacement"
+mv -f "$HOME/replacement" "$HOME/other file"
+test "$(cat "$HOME/other file")" = 'session replacement'"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .env("AGY_TEST_DIR", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(personal.join(".aws/fixture")).unwrap(),
+        b"updated dir file"
+    );
+    assert_eq!(fs::read(personal.join("other file")).unwrap(), b"personal");
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn relative_xdg_config_keeps_both_git_global_files_visible() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home_git = Path::new(&env["HOME"]).join(".gitconfig");
+    fs::write(home_git, "[user]\nname = Personal Git\n").unwrap();
+    let config = tmp.path().join("relative-xdg/git");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config"), "[core]\neditor = xdg-editor\n").unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"test "$XDG_CONFIG_HOME" = relative-xdg
+test "$(git config --get user.name)" = 'Personal Git'
+test "$(git config --get core.editor)" = xdg-editor"#,
+    );
+    let output = run_wrapper(&env, &fixture)
+        .current_dir(tmp.path())
+        .env("XDG_CONFIG_HOME", "relative-xdg")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
 fn large_conversation_directories_are_shared_without_copying() {
     use std::os::unix::process::CommandExt;
 
@@ -329,6 +422,7 @@ fn large_conversation_directories_are_shared_without_copying() {
         r#"cli="$HOME/.gemini/antigravity-cli/conversations"
 desktop="$HOME/.gemini/antigravity/conversations"
 test -L "$cli"
+test -z "${XDG_CONFIG_HOME+x}"
 test ! -e "$HOME/.gemini/antigravity-cli/cascade"
 test -L "$desktop"
 test ! -e "$HOME/.gemini/antigravity/brain"
@@ -421,12 +515,13 @@ fn proxy_child() {
         r#"{"onboardingComplete":false,"consumerOnboardingComplete":true}"#
     );
     assert!(!onboarding.with_file_name("acp-auth-state.json").exists());
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
     assert_eq!(
-        fs::read_to_string(home.join(".config/git/config")).unwrap(),
+        fs::read_to_string(config.join("git/config")).unwrap(),
         "synthetic git config"
     );
     assert_eq!(
-        fs::read_to_string(home.join(".config/gh/hosts.yml")).unwrap(),
+        fs::read_to_string(config.join("gh/hosts.yml")).unwrap(),
         "synthetic gh login"
     );
     for entry in [".gitconfig", ".npmrc", ".ssh", ".cargo", ".rustup", ".npm"] {
