@@ -119,6 +119,9 @@
         "name": "SVG layout lint and screen design checks",
         "when": [
           "src/core/ui/**",
+          "crates/pdd-lint/src/ui/svg_*.rs",
+          "crates/pdd-lint/src/ui/mod.rs",
+          "test/fixtures/svg-appearance-cases.json",
           "src/svg-layout.mjs",
           "src/screen-design-check.mjs",
           "src/screen-compare.mjs"

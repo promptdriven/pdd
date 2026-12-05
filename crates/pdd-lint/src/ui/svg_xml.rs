@@ -236,24 +236,30 @@ fn strip_local_hash_urls(text: &str) -> String {
         .into_owned()
 }
 
+fn has_external_resources(text: &str) -> bool {
+    static EXTERNAL_CSS: OnceLock<Regex> = OnceLock::new();
+    has_url_or_import_ascii(text)
+        && EXTERNAL_CSS
+            .get_or_init(|| Regex::new(r"(?i)@import|url\s*\(").expect("re"))
+            .is_match(&strip_local_hash_urls(text))
+}
+
 fn parse_styles_and_check(active: &str) -> Result<Vec<CssRule>, String> {
     static STYLE_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static CSS_CMT_RE: OnceLock<Regex> = OnceLock::new();
     static CSS_RULE_RE: OnceLock<Regex> = OnceLock::new();
     static SEL_OK_RE: OnceLock<Regex> = OnceLock::new();
-    static EXT_CSS_RE: OnceLock<Regex> = OnceLock::new();
 
     let style_re =
         STYLE_TAG_RE.get_or_init(|| Regex::new(r"(?s)<style\b[^>]*>(.*?)</style>").expect("re"));
     let cmt_re = CSS_CMT_RE.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").expect("re"));
     let rule_re = CSS_RULE_RE.get_or_init(|| Regex::new(r"([^{}]+)\{([^{}]*)\}").expect("re"));
     let sel_ok = SEL_OK_RE.get_or_init(|| Regex::new(r"^(?:[\w-]+|[.#][\w-]+)$").expect("re"));
-    let ext_css = EXT_CSS_RE.get_or_init(|| Regex::new(r"(?i)@import|url\s*\(").expect("re"));
 
     let mut rules = Vec::new();
     for cap in style_re.captures_iter(active) {
         let body = &cap[1];
-        if ext_css.is_match(&strip_local_hash_urls(body)) {
+        if has_external_resources(body) {
             return Err("external SVG stylesheet resources are not allowed".to_string());
         }
         let cleaned = cmt_re.replace_all(body, "");
@@ -448,9 +454,6 @@ fn visit_svg_node(
     styles: &[CssRule],
     parts: &mut Vec<SvgPart>,
 ) -> Result<(), String> {
-    static EXT_CSS_RE: OnceLock<Regex> = OnceLock::new();
-    let ext_css = EXT_CSS_RE.get_or_init(|| Regex::new(r"(?i)@import|url\s*\(").expect("re"));
-
     let tag = node.tag_name().name();
     let local_lower = tag.rsplit(':').next().unwrap_or(tag).to_ascii_lowercase();
     if matches!(
@@ -479,9 +482,7 @@ fn visit_svg_node(
         }
         all_attr_vals.push_str(val);
     }
-    if has_url_or_import_ascii(&all_attr_vals)
-        && ext_css.is_match(&strip_local_hash_urls(&all_attr_vals))
-    {
+    if has_external_resources(&all_attr_vals) {
         return Err("external SVG resources are not allowed".to_string());
     }
 
@@ -544,29 +545,16 @@ fn validate_svg_view_box(raw: &str) -> Result<(), String> {
 
 /// Validate SVG XML well-formedness, safety (no scripts/handlers/external refs), and viewBox.
 pub fn validate_svg_xml(source: &str) -> Result<Option<String>, (&'static str, String)> {
-    let tokens = markup_tokens(source).map_err(|e| ("drawing", e))?;
-    validate_raw_tokens(&tokens).map_err(|e| ("drawing", e))?;
-    let active: String = tokens
-        .iter()
-        .filter(|t| !t.starts_with("<!--"))
-        .map(|t| {
-            if t.starts_with("<![CDATA[") && t.ends_with("]]>") {
-                &t[9..t.len() - 3]
-            } else {
-                *t
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let styles = parse_styles_and_check(&active).map_err(|e| ("drawing", e))?;
-    let parse_src: String = tokens
-        .iter()
-        .filter(|t| !is_inert_svg_doctype(t))
-        .copied()
-        .collect();
+    validate_svg_xml_with_location(source).map_err(|(part, message, _)| (part, message))
+}
 
+pub(super) fn validate_svg_xml_with_location(
+    source: &str,
+) -> Result<Option<String>, (&'static str, String, usize)> {
+    use super::svg_appearance::{validate_declarations, validate_elements};
+    validate_declarations(source).map_err(|err| ("drawing", err.message, err.line))?;
     let doc = Document::parse_with_options(
-        &parse_src,
+        source,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
@@ -577,20 +565,60 @@ pub fn validate_svg_xml(source: &str) -> Result<Option<String>, (&'static str, S
             roxmltree::Error::UnexpectedCloseTag(..) => "malformed XML closing tag",
             _ => "malformed SVG",
         };
-        ("drawing", msg.to_string())
+        ("drawing", msg.to_string(), e.pos().row as usize)
     })?;
 
     let root_elem = doc.root_element();
     if root_elem.tag_name().name() != "svg" {
-        return Err(("drawing", "expected one SVG root".to_string()));
+        return Err(("drawing", "expected one SVG root".to_string(), 1));
     }
-    let mut dummy_parts = Vec::new();
-    visit_svg_node(root_elem, false, &styles, &mut dummy_parts).map_err(|e| ("drawing", e))?;
+    validate_elements(&doc).map_err(|err| ("drawing", err.message, err.line))?;
+    validate_lint_resources(&doc).map_err(|(message, line)| ("drawing", message, line))?;
     let vb = root_elem.attribute("viewBox").map(str::to_string);
     if let Some(ref raw_vb) = vb {
-        validate_svg_view_box(raw_vb).map_err(|e| ("viewBox", e))?;
+        validate_svg_view_box(raw_vb).map_err(|e| ("viewBox", e, 1))?;
     }
     Ok(vb)
+}
+
+fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
+    use super::svg_appearance::line_at;
+    for node in doc.descendants().filter(Node::is_element) {
+        let tag = node.tag_name().name();
+        if tag == "style" {
+            let css: String = node.children().filter_map(|child| child.text()).collect();
+            let message =
+                if node.children().any(|child| child.is_element()) || css.contains(['<', '&']) {
+                    "unsafe SVG content in element <style>"
+                } else if has_external_resources(&css) {
+                    "external SVG stylesheet resources are not allowed in element <style>"
+                } else {
+                    ""
+                };
+            if !message.is_empty() {
+                return Err((
+                    message.to_string(),
+                    line_at(doc.input_text(), node.range().start),
+                ));
+            }
+        }
+        for attr in node.attributes() {
+            let name = attr.name();
+            let value = attr.value();
+            if matches!(name, "aria-label" | "lang" | "space" | "dx" | "dy") {
+                continue;
+            }
+            let fragment = value.starts_with('#') && value.len() > 1;
+            let embedded_image = tag == "image" && is_safe_data_image(value);
+            if (name == "href" && !(fragment || embedded_image)) || has_external_resources(value) {
+                let message = format!(
+                    "external SVG resources are not allowed in attribute \"{name}\" on <{tag}>"
+                );
+                return Err((message, line_at(doc.input_text(), attr.range().start)));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn parts_of(source: &str) -> Result<Vec<SvgPart>, String> {

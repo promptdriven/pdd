@@ -1,0 +1,29 @@
+{
+  "source": "https://github.com/promptdriven/prompt-runtime/blob/7c1625c4154a86e18740839719a8aa8bfa812225/prompt_runtime/program_html_checks.py#L548-L731",
+  "elements": [
+    "svg", "g", "defs", "title", "desc", "rect", "circle", "ellipse", "line",
+    "polyline", "polygon", "path", "text", "tspan", "linearGradient", "radialGradient",
+    "stop", "clipPath", "mask", "pattern", "use", "symbol", "a", "image", "style"
+  ],
+  "attributes": [
+    "id", "class", "aria-hidden", "viewBox", "width", "height", "x", "y", "x1", "x2", "y1", "y2",
+    "cx", "cy", "r", "rx", "ry", "d", "points", "fill", "fill-opacity",
+    "stroke", "stroke-width", "stroke-opacity", "stroke-linecap",
+    "stroke-linejoin", "stroke-dasharray", "opacity", "transform",
+    "font-size", "font-weight", "font-family", "font-style", "text-anchor",
+    "textLength", "lengthAdjust", "text-decoration", "dominant-baseline", "letter-spacing",
+    "role", "aria-label", "aria-labelledby", "aria-describedby", "display", "visibility",
+    "style", "offset", "stop-color", "stop-opacity",
+    "gradientUnits", "gradientTransform", "clip-path", "clipPathUnits", "mask", "maskUnits",
+    "patternUnits", "patternTransform", "href", "data-context-only", "data-role",
+    "data-scope", "focusable", "preserveAspectRatio"
+  ],
+  "inlineStyle": [
+    "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "opacity",
+    "font-size", "font-weight", "font-family", "font-style", "text-anchor",
+    "text-decoration", "display", "visibility"
+  ],
+  "functionAttributes": ["style", "fill", "stroke", "stop-color", "color", "clip-path", "mask", "transform"],
+  "functions": ["rgb", "rgba", "hsl", "hsla", "matrix", "translate", "scale", "rotate", "skewx", "skewy", "url"],
+  "textDecoration": ["underline", "overline", "line-through"]
+}

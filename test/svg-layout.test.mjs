@@ -10,6 +10,7 @@ import { CommandInputError, parseArgv } from '../src/argument-parser.mjs';
 import { fakeRuntime, harbor, portsFor, sink, temp, PLACE } from './helpers/runtime-fake.mjs';
 
 const fixtures = join(import.meta.dirname, 'fixtures/svg-layout');
+const SVG_NS = 'xmlns="http://www.w3.org/2000/svg"';
 function drawing(t, prose = readFileSync(join(fixtures, 'game.prompt.md'), 'utf8'), svg) {
   const root = temp(t); cpSync(fixtures, root, { recursive: true });
   writeFileSync(join(root, 'game.prompt.md'), prose);
@@ -24,9 +25,30 @@ test('valid linked .ui.svg drawing passes cleanly without prose control/label/re
   assert.deepEqual(lintSvgLayouts(drawing(t, prose, svg)), []);
 });
 
+test('lint reports hosted SVG allowlist refusals at the feature line', async t => {
+  const cases = JSON.parse(readFileSync(join(fixtures, '../svg-appearance-cases.json'), 'utf8'));
+  for (const { svg = '', declaration = '', feature, line } of cases) {
+    await t.test(feature ?? 'valid SVG', t => {
+      const source = `${declaration}<svg xmlns="http://www.w3.org/2000/svg">\n  ${svg}\n</svg>\n`;
+      const setup = drawing(t, '# Game\n\n## Appearance\n\n![Drawing](game.ui.svg)', source);
+      const { findings } = lintRepoProject(setup);
+      if (feature === undefined) {
+        assert.deepEqual(findings, []);
+      } else {
+        assert.equal(findings.length, 1);
+        assert.equal(findings[0].severity, 'error');
+        assert.equal(findings[0].code, 'svg-unsafe-content');
+        assert.equal(findings[0].path, 'game.ui.svg');
+        assert.equal(findings[0].line, line);
+        assert.match(findings[0].message, new RegExp(`\\b${feature}\\b`));
+      }
+    });
+  }
+});
+
 test('lint skips SVG link-style advice and still checks the drawing', t => {
   const prose = '# Layout\n\n## Appearance\n\n[Drawing](game.ui.svg)\n';
-  const setup = drawing(t, prose, '<svg viewBox="0 0 100 100"/>');
+  const setup = drawing(t, prose, `<svg ${SVG_NS} viewBox="0 0 100 100"/>`);
   assert.deepEqual(lintRepoProject(setup).findings, []);
   writeFileSync(join(setup.root, 'game.ui.svg'), '<svg><script/></svg>');
   assert.deepEqual(lintRepoProject(setup).findings.map(finding => finding.code), ['svg-unsafe-content']);
@@ -64,13 +86,13 @@ test('missing, escaping, symlink, bad viewBox, and malformed/unsafe drawings pro
 });
 
 test('SVG stylesheets with complex CSS selectors and shortcut reference links pass without false positives', t => {
-  const setup = drawing(t, '![view]\n[view]: game.ui.svg\nVisible', '<svg viewBox="0 0 200 100"><style>.hidden { display:none } g .card > rect { fill: #fff }</style><text class="hidden">SECRET</text><text>Visible</text></svg>');
+  const setup = drawing(t, '![view]\n[view]: game.ui.svg\nVisible', `<svg ${SVG_NS} viewBox="0 0 200 100"><style>.hidden { display:none } g .card > rect { fill: #fff }</style><text class="hidden">SECRET</text><text>Visible</text></svg>`);
   assert.deepEqual(lintSvgLayouts(setup), []);
 });
 
 test('local fragment paint resources accept CSS quotes while external resources warn', t => {
   for (const resource of ['url(#paint)', "url('#paint')", 'url(&quot;#paint&quot;)']) {
-    const source = `<svg viewBox="0 0 200 100"><defs><linearGradient id="paint"><stop stop-color="red"/></linearGradient></defs><rect fill="${resource}"/></svg>`;
+    const source = `<svg ${SVG_NS} viewBox="0 0 200 100"><defs><linearGradient id="paint"><stop stop-color="red"/></linearGradient></defs><rect fill="${resource}"/></svg>`;
     const setup = drawing(t, '![drawing](game.ui.svg)', source);
     assert.deepEqual(lintSvgLayouts(setup), [], resource);
     writeFileSync(join(setup.root, 'game.ui.svg'), source.replace('#paint', 'https://example.test/paint.svg#paint'));
@@ -138,15 +160,16 @@ test('CLI rejects local/screen combinations before auth, browser and runtime eff
   }
 });
 
-test('SVG exports with inert <!DOCTYPE svg> and data:image/png;base64, pass cleanly while <!ENTITY> and <script> fail as svg-unsafe-content', t => {
+test('SVG raster data URIs pass and exported DOCTYPE declarations are refused', t => {
   const inkscapeSvg = [
-    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">',
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 220">',
     '  <image href="data:image/png;base64,iVBORw0KGgo=" width="16" height="16"/>',
     '  <rect width="420" height="220" fill="#0f172a"/>',
     '</svg>',
   ].join('\n');
   assert.deepEqual(lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)', inkscapeSvg)), []);
+  const doctype = '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
+  assert.match(lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)', `${doctype}\n${inkscapeSvg}`))[0], /DOCTYPE/);
 
   const entitySvg = '<!DOCTYPE svg [<!ENTITY x "boom">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&x;</text></svg>';
   const entityReport = lintRepoProject(drawing(t, '# UI\n\n![drawing](game.ui.svg)\n', entitySvg));
@@ -156,19 +179,19 @@ test('SVG exports with inert <!DOCTYPE svg> and data:image/png;base64, pass clea
 
 test('lint ignores valid comments without reconstructing markup and warns on malformed comments', t => {
   const prose = '![drawing](game.ui.svg)\nVisible\n<!-- Missing -->';
-  assert.deepEqual(lintSvgLayouts(drawing(t, prose, '<svg viewBox="0 0 100 50"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>')), []);
-  assert.deepEqual(lintSvgLayouts(drawing(t, '<!-- ![ignored](missing.ui.svg) -->\n' + prose, '<svg viewBox="0 0 100 50"><text>Visible</text></svg>')), []);
-  const boundary = lintSvgLayouts(drawing(t, prose, '<svg><scr<!-- harmless -->ipt/></svg>'));
+  assert.deepEqual(lintSvgLayouts(drawing(t, prose, `<svg ${SVG_NS} viewBox="0 0 100 50"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>`)), []);
+  assert.deepEqual(lintSvgLayouts(drawing(t, '<!-- ![ignored](missing.ui.svg) -->\n' + prose, `<svg ${SVG_NS} viewBox="0 0 100 50"><text>Visible</text></svg>`)), []);
+  const boundary = lintSvgLayouts(drawing(t, prose, `<svg ${SVG_NS}><scr<!-- harmless -->ipt/></svg>`));
   assert.match(boundary[0], /malformed|unsafe/);
   for (const comment of ['<!--outer<!-- nested -->', '<!-- unterminated', '<!-- bad -- content -->', '<!-- trailing --->']) {
     const badDrawing = lintSvgLayouts(drawing(t, prose, `<svg>${comment}<text>Visible</text></svg>`));
     assert.equal(badDrawing.length, 1); assert.match(badDrawing[0], /drawing:.*comment|drawing:.*malformed/i);
-    const badPrompt = lintSvgLayouts(drawing(t, `${prose}\n${comment}`, '<svg viewBox="0 0 100 50"><text>Visible</text></svg>'));
+    const badPrompt = lintSvgLayouts(drawing(t, `${prose}\n${comment}`, `<svg ${SVG_NS} viewBox="0 0 100 50"><text>Visible</text></svg>`));
     assert.equal(badPrompt.length, 1); assert.match(badPrompt[0], /source:.*comment/i);
   }
-  const literal = lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)\n<script>', '<svg viewBox="0 0 100 50"><text><![CDATA[<script>]]></text></svg>'));
+  const literal = lintSvgLayouts(drawing(t, '![drawing](game.ui.svg)\n<script>', `<svg ${SVG_NS} viewBox="0 0 100 50"><text><![CDATA[<script>]]></text></svg>`));
   assert.deepEqual(literal, []);
-  const active = lintSvgLayouts(drawing(t, prose, '<svg><!-- harmless --><script>alert(1)</script></svg>'));
+  const active = lintSvgLayouts(drawing(t, prose, `<svg ${SVG_NS}><!-- harmless --><script>alert(1)</script></svg>`));
   assert.match(active[0], /unsafe/);
 });
 
@@ -254,7 +277,7 @@ test('realistic .ui.svg mockups and 35-line CSS design-token fences pass offline
     '  <g id="holdings-list">',
     '    <text x="40" y="156" fill="#f8fafc">AAPL</text>',
     '    <text x="140" y="156" fill="#94a3b8">Jan 31</text>',
-    '    <text data-sample="true" x="260" y="156" fill="#10b981">NVDA +3.82%</text>',
+    '    <text x="260" y="156" fill="#10b981">NVDA +3.82%</text>',
     '  </g>',
     '  <g id="equity-chart">',
     '    <line x1="40" y1="460" x2="900" y2="460" stroke="#334155" stroke-width="1"/>',

@@ -141,10 +141,9 @@ test('Matrix 1: polyglot JS/TS, Python (.venv + pyproject.toml), Rust (#[ignore]
   assert.ok(brokenHeaders.includes('db/query.sql'), JSON.stringify(brokenHeaders));
 });
 
-test('Matrix 2: monorepo nested prompts, multi-view .ui.svg (no app-map.json), Inkscape DOCTYPE, base64 data URI, unsafe SVG & hairline viewBox', t => {
+test('Matrix 2: monorepo nested prompts, multi-view .ui.svg (no app-map.json), base64 data URI, unsafe SVG & hairline viewBox', t => {
   const { repo, env } = makeSandbox(t, 'pdd-matrix-mono-svg-');
   const validSvg = [
-    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">',
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">',
     '  <image href="data:image/png;base64,iVBORw0KGgo=" width="24" height="24"/>',
     '  <rect width="800" height="600" fill="#fff"/>',
@@ -180,8 +179,9 @@ test('Matrix 2: monorepo nested prompts, multi-view .ui.svg (no app-map.json), I
   assert.equal(warnRes.status, 0, warnRes.stderr);
   assert.ok(JSON.parse(warnRes.stdout).findings.some(f => f.code === 'svg-invalid-viewbox' && f.severity === 'warn'));
 
-  // Unsafe SVG (<script>, <!ENTITY>, data:image/svg+xml) -> error (exit 1)
+  // Unsafe SVG -> error (exit 1)
   for (const badSvg of [
+    `<!DOCTYPE svg>\n${validSvg}`,
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><script>alert(1)</script></svg>\n',
     '<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&x;</text></svg>\n',
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>\n',
