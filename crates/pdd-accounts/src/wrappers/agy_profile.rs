@@ -2,29 +2,36 @@
 
 use super::session::strip_pdd_env;
 use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write_atomic_private};
+use pdd_infra::redact::redact_secrets;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, Metadata, OpenOptions};
+use std::fs::{self, FileType, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub(crate) const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 const ONBOARDING_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
 
-const COPIED_FILES: &[&str] = &[
-    ".gemini/antigravity-cli/settings.json",
-    ONBOARDING_PATH,
-    ".gemini/antigravity-cli/mcp_config.json",
-    ".gemini/antigravity/mcp_config.json",
-    ".gemini/config/mcp_config.json",
+const RESUME_PATH: &str = ".gemini/antigravity-cli/cache/last_conversations.json";
+const SUMMARY_DB: &str = ".gemini/antigravity-cli/conversation_summaries.db";
+const PROFILE_BRANCHES: &[&str] = &[
+    "",
+    ".gemini",
+    ".gemini/antigravity-cli",
+    ".gemini/antigravity-cli/cache",
+    ".gemini/antigravity",
+    ".gemini/antigravity/cache",
+    ".gemini/config",
+    ".gemini/config/cache",
 ];
 
-const SHARED_DIRS: &[&str] = &[
+const DATA_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity-cli/conversations_precompact",
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity-cli/skills",
+    ".gemini/antigravity-cli/presence",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity/conversations_precompact",
     ".gemini/antigravity/brain",
@@ -32,6 +39,8 @@ const SHARED_DIRS: &[&str] = &[
     ".gemini/config/skills",
     ".gemini/skills",
 ];
+
+pub(super) type ResumeIndex = BTreeMap<String, String>;
 
 pub(crate) fn isolated_agy_env(
     env: &BTreeMap<String, String>,
@@ -158,32 +167,179 @@ fn migrate_cli_conversations(personal: &Path) -> io::Result<()> {
     }
 }
 
-fn link_profile_dirs(personal: &Path, isolated: &Path) -> io::Result<()> {
+fn ensure_data_dirs(personal: &Path) -> io::Result<()> {
     migrate_cli_conversations(personal)?;
-    for path in SHARED_DIRS {
-        let relative = Path::new(path);
-        let source = personal.join(relative);
+    for relative in PROFILE_BRANCHES.iter().chain(DATA_DIRS).map(Path::new) {
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
         match metadata(personal, relative) {
-            Ok(Some(meta)) if meta.is_dir() => {}
-            Ok(None) => create_private_dir_atomic(&source, true)?,
-            Ok(Some(_)) => continue,
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+            Ok(None) => create_private_dir_atomic(&personal.join(relative), true)?,
+            Ok(Some(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
             Err(error) => return Err(error),
         }
-        link_entry(&source, &isolated.join(relative))?;
     }
     Ok(())
 }
 
-fn link_home_entries(personal: &Path, isolated: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(personal)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if !name.eq_ignore_ascii_case(".gemini") {
-            link_entry(&entry.path(), &isolated.join(name))?;
+fn private_agy_path(relative: &Path) -> bool {
+    if !relative.starts_with(".gemini") {
+        return false;
+    }
+    if relative == Path::new(".gemini/antigravity-cli/cascade")
+        || relative == Path::new(ONBOARDING_PATH)
+        || relative == Path::new(RESUME_PATH)
+        || relative == Path::new(SUMMARY_DB)
+    {
+        return true;
+    }
+    relative.iter().any(|component| {
+        let name = component.to_string_lossy().to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "antigravity-oauth-token"
+                | "acp-auth-state.json"
+                | "plugin-secrets.json"
+                | "daemon"
+                | "persistent_terminals"
+        ) || [
+            ".pid",
+            ".sock",
+            ".lock",
+            ".db-wal",
+            ".db-shm",
+            ".db-journal",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    })
+}
+
+fn linkable(personal: &Path, relative: &Path, kind: FileType) -> bool {
+    if relative
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".gemini"))
+        || PROFILE_BRANCHES
+            .iter()
+            .any(|branch| relative == Path::new(branch))
+        || private_agy_path(relative)
+    {
+        return false;
+    }
+    if relative.starts_with(".gemini") && !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+        return false;
+    }
+    if kind.is_symlink() {
+        if let Ok(target) = fs::canonicalize(personal.join(relative)) {
+            let gemini = personal.join(".gemini");
+            if gemini.starts_with(&target) {
+                return false;
+            }
+            if let Ok(target_relative) = target.strip_prefix(personal) {
+                if target.starts_with(&gemini)
+                    && (!relative.starts_with(".gemini")
+                        || private_agy_path(target_relative)
+                        || PROFILE_BRANCHES
+                            .iter()
+                            .any(|branch| target_relative == Path::new(branch)))
+                {
+                    return false;
+                }
+            }
         }
     }
-    Ok(())
+    true
+}
+
+fn same_file(before: &Metadata, current: &Metadata) -> bool {
+    if before.len() != current.len() || before.modified().ok() != current.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return before.dev() == current.dev()
+            && before.ino() == current.ino()
+            && before.ctime() == current.ctime()
+            && before.ctime_nsec() == current.ctime_nsec();
+    }
+    #[cfg(not(unix))]
+    {
+        before.created().ok() == current.created().ok()
+    }
+}
+
+fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
+    let relative = Path::new(RESUME_PATH);
+    match regular_file(home, relative) {
+        Ok(Some(_)) => Ok(serde_json::from_slice(&read_file(&home.join(relative))?).ok()),
+        Ok(None) => Ok(Some(ResumeIndex::new())),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn log_conflict(relative: &Path) {
+    eprintln!(
+        "pdd-agy: kept personal file changed during session: {}",
+        redact_secrets(&relative.to_string_lossy(), &[])
+    );
+}
+
+fn install_replacement(
+    source: &Path,
+    target: &Path,
+    before: Option<&Metadata>,
+) -> io::Result<bool> {
+    if let Some(before) = before {
+        if !matches!(fs::symlink_metadata(target), Ok(current) if current.is_file() && same_file(before, &current))
+        {
+            return Ok(false);
+        }
+        return fs::rename(source, target).map(|_| true);
+    }
+
+    // A new regular file can be installed without replacing a concurrent creator.
+    let result = if source.is_file() {
+        fs::hard_link(source, target)
+    } else if target.symlink_metadata().is_ok() {
+        return Ok(false);
+    } else {
+        fs::rename(source, target)
+    };
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        result => result.map(|_| true),
+    }
+}
+
+fn publish(source: &Path, target: &Path, before: Option<&Metadata>) -> io::Result<bool> {
+    match install_replacement(source, target, before) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices && source.is_file() => {
+            let temporary = target.with_file_name(format!(".pdd-agy-{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                let mut options = OpenOptions::new();
+                open_options_nofollow(options.write(true).create_new(true));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut output = options.open(&temporary)?;
+                let mut options = OpenOptions::new();
+                open_options_nofollow(options.read(true));
+                let mut input = options.open(source)?;
+                io::copy(&mut input, &mut output)?;
+                output.set_permissions(input.metadata()?.permissions())?;
+                drop(output);
+                install_replacement(&temporary, target, before)
+            })();
+            let _ = fs::remove_file(temporary);
+            result
+        }
+        result => result,
+    }
 }
 
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -234,7 +390,8 @@ fn preserve_completed_onboarding(previous: &[u8], changed: Option<Vec<u8>>) -> O
 pub(super) struct Profile {
     personal: PathBuf,
     isolated: PathBuf,
-    initial: BTreeMap<&'static str, [u8; 32]>,
+    initial: BTreeMap<PathBuf, Metadata>,
+    onboarding: Option<Vec<u8>>,
 }
 
 impl Profile {
@@ -242,28 +399,86 @@ impl Profile {
         create_private_dir_atomic(isolated, false)?;
         create_private_dir_atomic(personal, true)?;
         let personal = fs::canonicalize(personal)?;
-        link_profile_dirs(&personal, isolated)?;
-        link_home_entries(&personal, isolated)?;
-
+        ensure_data_dirs(&personal)?;
         let mut initial = BTreeMap::new();
-        for &path in COPIED_FILES {
+        for branch in PROFILE_BRANCHES.iter().map(Path::new) {
+            create_private_dir_atomic(&isolated.join(branch), true)?;
+            if !branch.as_os_str().is_empty()
+                && !matches!(metadata(&personal, branch), Ok(Some(meta)) if meta.is_dir())
+            {
+                continue;
+            }
+            for entry in fs::read_dir(personal.join(branch))? {
+                let entry = entry?;
+                let relative = branch.join(entry.file_name());
+                let kind = entry.file_type()?;
+                if linkable(&personal, &relative, kind) {
+                    if kind.is_file() {
+                        initial.insert(relative.clone(), entry.metadata()?);
+                    }
+                    link_entry(&entry.path(), &isolated.join(relative))?;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if matches!(regular_file(&personal, Path::new(SUMMARY_DB)), Ok(_))
+            && matches!(metadata(&personal, Path::new(".gemini/antigravity-cli")), Ok(Some(meta)) if meta.is_dir())
+        {
+            link_entry(&personal.join(SUMMARY_DB), &isolated.join(SUMMARY_DB))?;
+        }
+        let mut onboarding = None;
+        for path in [ONBOARDING_PATH, RESUME_PATH] {
             let relative = Path::new(path);
             match regular_file(&personal, relative) {
-                Ok(Some(_)) => {}
-                Ok(None) => continue,
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+                Ok(Some(meta)) => {
+                    let bytes = read_file(&personal.join(relative))?;
+                    write_atomic_private(&isolated.join(relative), &bytes, 0o700, 0o600)
+                        .map_err(io::Error::other)?;
+                    if path == ONBOARDING_PATH {
+                        onboarding = Some(bytes);
+                        initial.insert(relative.to_path_buf(), meta);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
                 Err(error) => return Err(error),
             }
-            let bytes = read_file(&personal.join(relative))?;
-            write_atomic_private(&isolated.join(relative), &bytes, 0o700, 0o600)
-                .map_err(io::Error::other)?;
-            initial.insert(path, Sha256::digest(bytes).into());
         }
         Ok(Self {
             personal,
             isolated: isolated.to_path_buf(),
             initial,
+            onboarding,
         })
+    }
+
+    pub(super) fn resume_index(&self) -> io::Result<Option<ResumeIndex>> {
+        read_resume_index(&self.isolated)
+    }
+
+    pub(super) fn merge_resume_index(
+        &self,
+        previous: &ResumeIndex,
+        latest: &ResumeIndex,
+    ) -> io::Result<()> {
+        let Some(mut personal) = read_resume_index(&self.personal)? else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for (workspace, conversation) in latest {
+            if previous.get(workspace) != Some(conversation)
+                && personal.get(workspace) == previous.get(workspace)
+            {
+                personal.insert(workspace.clone(), conversation.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let content = serde_json::to_vec(&personal).map_err(io::Error::other)?;
+            write_atomic_private(&self.personal.join(RESUME_PATH), &content, 0o700, 0o600)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
     }
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -294,61 +509,89 @@ impl Profile {
     }
 
     pub(super) fn write_back(&self) -> io::Result<()> {
-        for &path in COPIED_FILES {
-            let relative = Path::new(path);
-            let before = self.initial.get(path).copied();
-            let mut changed = match regular_file(&self.isolated, relative) {
-                Ok(Some(_)) => Some(read_file(&self.isolated.join(relative))?),
-                Ok(None) => None,
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
-                Err(error) => return Err(error),
-            };
-            let new_hash = changed
-                .as_ref()
-                .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
-            if new_hash == before {
+        for branch in PROFILE_BRANCHES.iter().map(Path::new) {
+            if !branch.as_os_str().is_empty()
+                && (!matches!(metadata(&self.personal, branch), Ok(Some(meta)) if meta.is_dir())
+                    || !matches!(metadata(&self.isolated, branch), Ok(Some(meta)) if meta.is_dir()))
+            {
                 continue;
             }
+            for entry in fs::read_dir(self.isolated.join(branch))? {
+                let entry = entry?;
+                let relative = branch.join(entry.file_name());
+                let kind = entry.file_type()?;
+                if relative == Path::new(ONBOARDING_PATH) {
+                    self.write_onboarding()?;
+                    continue;
+                }
+                if !(kind.is_file() || kind.is_dir()) || !linkable(&self.personal, &relative, kind)
+                {
+                    continue;
+                }
 
-            let personal_path = self.personal.join(relative);
-            let personal_metadata = match regular_file(&self.personal, relative) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
-                Err(err) => return Err(err),
-            };
-            let current_bytes = match personal_metadata {
-                Some(_) => Some(read_file(&personal_path)?),
-                None => None,
-            };
-            let current_hash = current_bytes
-                .as_ref()
-                .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
-            if current_hash != before {
-                continue;
-            }
-            if path == ONBOARDING_PATH {
-                if let Some(bytes) = &current_bytes {
-                    changed = preserve_completed_onboarding(bytes, changed);
+                let before = self.initial.get(&relative);
+                if before.is_none() && branch.as_os_str().is_empty() {
+                    continue;
+                }
+                let target = self.personal.join(&relative);
+                match metadata(&self.personal, &relative) {
+                    Ok(Some(current))
+                        if kind.is_file()
+                            && current.is_file()
+                            && before.is_some_and(|before| same_file(before, &current)) =>
+                    {
+                        fs::set_permissions(entry.path(), current.permissions())?;
+                        if !publish(&entry.path(), &target, before)? {
+                            log_conflict(&relative);
+                        }
+                    }
+                    Ok(None) if before.is_none() => match publish(&entry.path(), &target, None) {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::CrossesDevices && kind.is_dir() =>
+                        {
+                            eprintln!("pdd-agy: could not move new profile directory across filesystems: {}", redact_secrets(&relative.to_string_lossy(), &[]));
+                        }
+                        Ok(false) => log_conflict(&relative),
+                        result => {
+                            result?;
+                        }
+                    },
+                    Ok(_) | Err(_) => log_conflict(&relative),
                 }
             }
-            if changed == current_bytes {
-                continue;
+        }
+        Ok(())
+    }
+
+    fn write_onboarding(&self) -> io::Result<()> {
+        let relative = Path::new(ONBOARDING_PATH);
+        let staged = match regular_file(&self.isolated, relative) {
+            Ok(Some(_)) => read_file(&self.isolated.join(relative))?,
+            _ => return Ok(()),
+        };
+        let current = match regular_file(&self.personal, relative) {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let target = self.personal.join(relative);
+        if let (Some(previous), Some(current)) = (&self.onboarding, &current) {
+            if !self
+                .initial
+                .get(relative)
+                .is_some_and(|before| same_file(before, current))
+            {
+                log_conflict(relative);
+                return Ok(());
             }
-            if let Some(bytes) = changed {
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    personal_metadata
-                        .as_ref()
-                        .map_or(0o600, |m| m.permissions().mode() & 0o777)
-                };
-                #[cfg(not(unix))]
-                let mode = 0o600;
-                write_atomic_private(&personal_path, &bytes, 0o700, mode)
-                    .map_err(io::Error::other)?;
-            } else {
-                fs::remove_file(personal_path)?;
+            if let Some(changed) = preserve_completed_onboarding(previous, Some(staged)) {
+                if &changed != previous {
+                    write_atomic_private(&target, &changed, 0o700, 0o600)
+                        .map_err(io::Error::other)?;
+                }
             }
+        } else if self.onboarding.is_none() && current.is_none() {
+            write_atomic_private(&target, &staged, 0o700, 0o600).map_err(io::Error::other)?;
         }
         Ok(())
     }

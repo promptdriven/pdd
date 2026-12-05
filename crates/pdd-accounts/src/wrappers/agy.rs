@@ -26,6 +26,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
@@ -530,13 +532,54 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
+    let previous = profile
+        .resume_index()
+        .map_err(io_error)?
+        .unwrap_or_default();
+    let (result, resume_result) = std::thread::scope(|scope| {
+        let (stop, wake) = mpsc::channel();
+        let profile = &profile;
+        let root = &root;
+        let resume = scope.spawn(move || {
+            let mut previous = previous;
+            loop {
+                let done = !matches!(
+                    wake.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                if let Some(latest) = profile.resume_index().map_err(io_error)? {
+                    if latest != previous {
+                        locked(root, || {
+                            profile
+                                .merge_resume_index(&previous, &latest)
+                                .map_err(io_error)
+                        })?;
+                        previous = latest;
+                    }
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+        });
+        let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
+        let _ = stop.send(());
+        (
+            result,
+            resume.join().unwrap_or_else(|_| {
+                Err(io_error(
+                    "Antigravity resume index worker stopped unexpectedly.",
+                ))
+            }),
+        )
+    });
     drop(proxy);
     beat.stop();
     if let Some(error) = result.spawn_error() {
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }
     locked(&root, || profile.write_back().map_err(io_error))?;
+    resume_result?;
     Ok(signals
         .received_signal_name()
         .map_or(result.exit_code(), signal_to_exit_code))
