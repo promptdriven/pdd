@@ -26,4 +26,4 @@ Report at the acceptance heading line when present, otherwise the first non-empt
 ## Dependencies
 
 - [Short scenario compiler](scenario-compile.prompt.md): shared `src/shared/story-criteria.mjs` (`extractStoryCriteria`, `normalizeLineEndings`).
-- [Story guide](../../skills/pdd/references/stories.md): authoring rules.
+- [Story structure](../../skills/pdd/references/stories.md#2-story-structure): authoring rules for Story files.

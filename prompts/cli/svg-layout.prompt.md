@@ -16,4 +16,4 @@ Own `src/svg-layout.mjs` (thin re-export facade) and `src/core/ui/{svg-layout,sv
 ## Dependencies
 
 - [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md): shared Markdown fence/comment/inline-code scanners (`prompt-metadata.mjs`).
-- [Screen rules](../../skills/pdd/references/ui-and-screens.md): authoring and verification context.
+- [Screen mockup rules](../../skills/pdd/references/ui-and-screens.md#3-draw-the-mockup): drawing links, SVG authoring, and offline verification context.
