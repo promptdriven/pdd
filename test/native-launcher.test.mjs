@@ -69,8 +69,10 @@ test('resolveNativeBinary prefers PDD_NATIVE_BIN then npm optional package then 
     mkdirSync(path.join(unrelated, 'bin'), { recursive: true });
     writeFileSync(path.join(unrelated, 'package.json'), '{}');
     writeFileSync(path.join(unrelated, 'bin', 'pdd'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    assert.equal(resolveNativeBinary('pdd', { pkgRoot, env: {}, ...host })?.path, path.join(unrelated, 'bin', 'pdd'));
-    assert.equal(hasInstalledNativePdd(pkgRoot, host), false);
+    const otherRoot = path.join(dir, 'another-install', '@promptdriven', 'pdd');
+    mkdirSync(otherRoot, { recursive: true });
+    assert.equal(resolveNativeBinary('pdd', { pkgRoot: otherRoot, env: {}, ...host })?.path, path.join(unrelated, 'bin', 'pdd'));
+    assert.equal(hasInstalledNativePdd(otherRoot, host), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
