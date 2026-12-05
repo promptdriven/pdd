@@ -959,7 +959,7 @@ registerHooks({
     'product-status', 'product-next', 'product-start',
     'autopilot-start', 'autopilot-stop', 'autopilot-status', 'autopilot-tick', 'autopilot-cluster', 'autopilot-investigate', 'autopilot-eject',
     'metrics',
-    'accounts', 'request-access', 'tool', 'update', 'doctor',
+    'accounts', 'tool', 'update', 'doctor',
   ]);
   for (const route of PUBLIC_COMMAND_ROUTES) {
     assert.ok(coveredLocals.has(route.local), `PUBLIC_COMMAND_ROUTES local ${route.local} (${route.id}) must be covered in SEAM5`);
@@ -985,7 +985,6 @@ registerHooks({
     ['cli:prove', [bin, 'prove', '--json'], repo],
     ['cli:direct-try', [bin, '--stop', 'a'], repo],
     ['cli:jobs', [bin, 'jobs'], repo],
-    ['cli:request-access', [bin, 'request-access', '--status'], repo],
     ['cli:codex', [bin, 'codex', '--pdd-help'], nonGit],
     ['cli:claude', [bin, 'claude', '--pdd-help'], nonGit],
     ['cli:agy', [bin, 'agy', '--pdd-help'], nonGit],

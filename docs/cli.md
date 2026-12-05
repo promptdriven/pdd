@@ -168,7 +168,6 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 |---|---|
 | `pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]` | Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files). |
 | `pdd jobs` | List active and waiting interpreter jobs on this machine without contacting the interpreter. |
-| `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check status, or wait for manual review. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
 | `pdd` | Show local commands. |
 | `pdd --help` | Show local commands. |
