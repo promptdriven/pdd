@@ -9,6 +9,8 @@ metadata:
 
 In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned modules, **Stories** (`user_stories/*.md`) state observable user behavior, and deterministic harness tools (`pdd lint`, `pdd test`, direct `pdd <PROMPT.md|STORY>`, `pdd prove`) own the facts while you own the method.
 
+If the interpreter requires PDD Cloud access, run `pdd request-access` or check an existing application with `pdd request-access --status`. Agents can submit with `--accept-terms --use-case CASE` after the user explicitly accepts the Terms. Approval is manual.
+
 ## Step 0 — Orient first and pick mode
 
 1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.

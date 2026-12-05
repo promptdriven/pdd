@@ -123,3 +123,18 @@ test('#3645 setup --update skips gh hint and Done banner, prints removed retired
   assert.equal(manyCode, 0, fMany.errors());
   assert.match(fMany.output(), /Removed retired PDD skills from ~\/\.agents\/skills: pdd-setup, pdd-prompting, \+5 more \(7 total\)/);
 });
+
+test("setup offers PDD Cloud access only in a terminal without --yes or --update", async (t) => {
+  for (const [argv, tty, expected] of [
+    [["setup"], true, 1],
+    [["setup", "--yes"], true, 0],
+    [["setup", "--update"], true, 0],
+    [["setup"], false, 0],
+  ]) {
+    const { options } = fixture(t, { stdinTTY: tty, stdoutTTY: tty });
+    let calls = 0;
+    const code = await runPdd(argv, { ...options, setupAgentMcp: async () => false, accessOffer: async () => { calls += 1; } });
+    assert.equal(code, 0, argv.join(" "));
+    assert.equal(calls, expected, argv.join(" "));
+  }
+});

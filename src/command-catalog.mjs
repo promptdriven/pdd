@@ -40,6 +40,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd metrics [--window DUR]     Measure Autopilot PR quality & merge rate.",
     ]),
     group("Cloud accounts (pdd accounts --help)", [
+      "  pdd request-access                 Request PDD Cloud access",
       "  pdd accounts [list|status]     Show enrolled/shared Codex & Claude.",
       "  pdd accounts add|import        Add or import a Codex or Claude login.",
       "  pdd accounts use|next|sync     Switch or refresh active managed login.",
@@ -376,6 +377,9 @@ const routes = [
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },
   // Cloud accounts
+  { id: 'request-access', prefix: ['request-access'], local: 'request-access', operands: [],
+    options: [{ name: '--status', kind: 'flag' }, { name: '--wait', kind: 'flag' }, { name: '--accept-terms', kind: 'flag' }, { name: '--use-case', kind: 'value', choices: ['personal', 'business', 'research', 'enterprise'] }],
+    forms: [form('pdd request-access [--accept-terms --use-case CASE | --status | --wait]', 'Request PDD Cloud access, check status, or wait for manual review.')] },
   { id: 'accounts', prefix: ['accounts'], local: 'accounts', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd accounts [--json]', 'List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites.')] },
   { id: 'accounts.list', prefix: ['accounts', 'list'], local: 'accounts', operands: [], options: [{ name: '--json', kind: 'flag' }],
