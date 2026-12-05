@@ -38,10 +38,24 @@ export function withLeftPercentFields(entry) {
   };
 }
 
-export function withLeftPercentActiveMap(activeMap) {
+export function withLeftPercentActiveMap(activeMap, accounts = []) {
   if (!object(activeMap)) return activeMap;
   const out = {};
-  for (const [prov, entry] of Object.entries(activeMap)) out[prov] = withLeftPercentFields(entry);
+  for (const [prov, entry] of Object.entries(activeMap)) {
+    const live = accounts.find(account =>
+      entry?.account_id && account.account_id === entry.account_id && Object.hasOwn(account, 'quota_as_of'));
+    const row = live ? {
+      ...entry,
+      five_hour_used_percent: live.five_hour_used_percent,
+      five_hour_reset_at: live.five_hour_reset_at,
+      weekly_used_percent: live.weekly_used_percent,
+      weekly_reset_at: live.weekly_reset_at,
+      quota_as_of: live.quota_as_of,
+      quota_unknown_reasons: live.quota_unknown_reasons,
+      ...(live.agy_quota_groups && { agy_quota_groups: live.agy_quota_groups }),
+    } : entry;
+    out[prov] = withLeftPercentFields(row);
+  }
   return out;
 }
 

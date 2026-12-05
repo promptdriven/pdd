@@ -4057,3 +4057,30 @@ test('3784: pdd accounts use <cooling_account> pins cooling seats while next ski
   assert.equal(allowedPoolJson.reset, true);
   assert.equal(allowedPoolJson.credit_id, 'RateLimitResetCredit_pool_1');
 });
+
+test('accounts list uses the current quota observation for the active JSON row', async t => {
+  const account = {
+    account_id: 'acc_measured', provider: 'codex', label: 'measured', state: 'ready',
+    five_hour_used_percent: null, five_hour_reset_at: null,
+    weekly_used_percent: 10, weekly_reset_at: '2026-11-20T00:00:00Z',
+    quota_as_of: '2026-11-14T22:00:00Z',
+    quota_unknown_reasons: { five_hour: 'window_not_reported' },
+  };
+  const cloud = await createMockCloudServer(t, { accounts: [account] });
+  const sb = makeTempSandbox(t, cloud.serverUrl);
+  mkdirSync(sb.stateDir, { recursive: true });
+  writeFileSync(join(sb.stateDir, 'accounts-state.json'), JSON.stringify({
+    active: { codex: { account_id: account.account_id, five_hour_used_percent: 0,
+      five_hour_reset_at: '2026-11-15T00:00:00Z' } },
+  }));
+
+  const result = await invokeCli(['accounts', '--json'], sb);
+  assert.equal(result.exit, 0);
+  const { active, accounts } = JSON.parse(result.stdout);
+  assert.equal(accounts[0].five_hour_left_percent, null);
+  assert.equal(active.codex.five_hour_left_percent, null);
+  assert.equal(active.codex.five_hour_reset_at, null);
+  assert.equal(active.codex.weekly_left_percent, 90);
+  assert.equal(active.codex.quota_as_of, account.quota_as_of);
+  assert.deepEqual(active.codex.quota_unknown_reasons, account.quota_unknown_reasons);
+});

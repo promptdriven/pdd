@@ -75,10 +75,40 @@ pub fn with_left_percent_fields(entry: &Value) -> Value {
     Value::Object(out)
 }
 
-pub fn with_left_percent_active_map(active_map: &Map<String, Value>) -> Map<String, Value> {
+pub fn with_left_percent_active_map(
+    active_map: &Map<String, Value>,
+    accounts: &[Value],
+) -> Map<String, Value> {
     let mut out = Map::new();
     for (prov, entry) in active_map {
-        out.insert(prov.clone(), with_left_percent_fields(entry));
+        let mut row = entry.clone();
+        if let Some(id) = entry
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(live) = accounts.iter().find(|acc| {
+                acc.get("account_id").and_then(Value::as_str) == Some(id)
+                    && acc.get("quota_as_of").is_some()
+            }) {
+                if let Some(row) = row.as_object_mut() {
+                    for key in [
+                        "five_hour_used_percent",
+                        "five_hour_reset_at",
+                        "weekly_used_percent",
+                        "weekly_reset_at",
+                        "quota_as_of",
+                        "quota_unknown_reasons",
+                        "agy_quota_groups",
+                    ] {
+                        if let Some(value) = live.get(key) {
+                            row.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out.insert(prov.clone(), with_left_percent_fields(&row));
     }
     out
 }
