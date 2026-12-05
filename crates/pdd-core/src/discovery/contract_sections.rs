@@ -205,6 +205,15 @@ impl<'a> MarkdownSections<'a> {
     }
 
     pub fn extract(&self, selectors: &[String], include_h1: bool) -> SectionSelection {
+        self.select(selectors, include_h1, false)
+    }
+
+    fn select(
+        &self,
+        selectors: &[String],
+        include_h1: bool,
+        preserve_boundaries: bool,
+    ) -> SectionSelection {
         let mut matched = BTreeSet::new();
         let mut unmatched = Vec::new();
         for selector in selectors.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -269,7 +278,26 @@ impl<'a> MarkdownSections<'a> {
                 }
             }
         }
-        parts.extend(sections.iter().map(|h| self.section_text(h)));
+        if let Some((first, rest)) = sections.split_first() {
+            parts.push(self.section_text(first));
+            let mut previous = *first;
+            for &section in rest {
+                if preserve_boundaries && section.level > previous.level {
+                    let start = self.headings.partition_point(|h| h.start < previous.end);
+                    let end = self.headings.partition_point(|h| h.start < section.start);
+                    if let Some(boundary) = self.headings[start..end]
+                        .iter()
+                        .rev()
+                        .find(|h| h.level <= previous.level && section.start < h.end)
+                    {
+                        parts.push(boundary.line.to_owned());
+                    }
+                }
+                parts.push(self.section_text(section));
+                previous = section;
+            }
+        }
+
         SectionSelection {
             text: Some(parts.join("\n\n").trim().to_owned()),
             titles: sections.iter().map(|h| h.title.clone()).collect(),
@@ -334,7 +362,7 @@ pub fn project_contract(text: &str, selectors: &[String]) -> Option<String> {
         text: selected,
         unmatched,
         ..
-    } = MarkdownSections::new(text).extract(selectors, true);
+    } = MarkdownSections::new(text).select(selectors, true, true);
     let mut selected = selected.filter(|_| unmatched.is_empty())?;
     if text.ends_with('\n') {
         selected.push('\n');

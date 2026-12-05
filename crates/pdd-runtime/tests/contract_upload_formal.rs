@@ -193,3 +193,108 @@ fn binding_inventory_readers_share_the_inclusive_one_mib_limit() {
         assert_eq!(changed.ok(), accepted, "{length}: {:?}", changed.error());
     }
 }
+
+#[test]
+fn projected_j0_contracts_keep_original_section_boundaries() {
+    use pdd_core::discovery::contract_sections::MarkdownSections;
+
+    let cases = [
+        (
+            "world.md",
+            "Update rules",
+            "update-rules",
+            "Records",
+            "projects",
+        ),
+        (
+            "server-agents.md",
+            "Run start and end",
+            "run-start-and-end",
+            "Reading",
+            "records_query",
+        ),
+        (
+            "server-api.md",
+            "Run and restart",
+            "run-and-restart",
+            "Lookups and the page",
+            "person_history_in",
+        ),
+    ];
+    for (file, first, first_anchor, boundary, detached) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let second = "prompts/other.prompt.md";
+        let contract = format!("contracts/{file}");
+        for (prompt, selector) in [(PROMPT, first_anchor), (second, detached)] {
+            write(
+                root,
+                prompt,
+                &format!("# Entry\n\n## Dependencies\n\n[Terms](../{contract}#{selector})\n"),
+            );
+        }
+        let terms = format!(
+            "# Terms\n\n## {first}\n{}\n\n## Unrelated\nAn omitted sibling.\n\n## {boundary}\nThis unselected body stays local.\n\n### {detached}\n{}\n",
+            "a".repeat(7_000),
+            "b".repeat(60_000),
+        );
+        write(root, &contract, &terms);
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+
+        let output = tempfile::tempdir().unwrap();
+        let captured = capture_source(
+            root,
+            &CaptureSourceOptions {
+                extra_paths: &[PROMPT.to_owned(), second.to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut visible = std::collections::HashSet::new();
+        for file in captured.sources() {
+            write(
+                output.path(),
+                file.path(),
+                std::str::from_utf8(file.bytes()).unwrap(),
+            );
+            visible.insert(file.path().to_owned());
+        }
+        let workspace = load_workspace_policy(output.path()).unwrap();
+        let problems = interface_findings(
+            output.path(),
+            &visible,
+            &workspace,
+            &[PROMPT.to_owned(), second.to_owned()],
+        );
+        assert!(
+            !problems
+                .iter()
+                .any(|problem| problem.code() == "referenced-contract-cap-exceeded"),
+            "{file}: {problems:?}"
+        );
+
+        let projected = fs::read_to_string(output.path().join(contract)).unwrap();
+        assert!(
+            projected.contains(&format!("## {boundary}\n\n### {detached}")),
+            "{file}"
+        );
+        assert!(
+            !projected.contains("This unselected body stays local."),
+            "{file}"
+        );
+        assert!(!projected.contains("## Unrelated"), "{file}");
+        for anchor in [first_anchor, detached] {
+            let selectors = [anchor.to_string()];
+            assert_eq!(
+                MarkdownSections::new(&projected)
+                    .extract(&selectors, false)
+                    .text,
+                MarkdownSections::new(&terms)
+                    .extract(&selectors, false)
+                    .text,
+                "{file}#{anchor}",
+            );
+        }
+    }
+}

@@ -4,9 +4,7 @@
 use crate::client::auth::sha256_hex;
 use crate::client::clauses::{build_clause_table, PromptClause};
 use crate::client::contract_refs::{collect_contract_seed_sim_refs, expand_source, ExpandFormat};
-use pdd_core::discovery::contract_sections::{
-    project_contract, uses_section_tools, MarkdownSections,
-};
+use pdd_core::discovery::contract_sections::{project_contract, uses_section_tools};
 use pdd_core::discovery::markdown_refs::{
     contract_alias_references, markdown_context_references_with_skips, markdown_section_references,
 };
@@ -890,8 +888,7 @@ impl MarkdownCapture {
         let Some(selectors) = self.selectors(path) else {
             return text;
         };
-        let selected = MarkdownSections::new(&text).extract(&selectors, true);
-        if let Some(excerpt) = selected.text.filter(|_| selected.unmatched.is_empty()) {
+        if let Some(excerpt) = project_contract(&text, &selectors) {
             excerpt
         } else {
             self.whole.insert(path.to_string());

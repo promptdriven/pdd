@@ -1,6 +1,6 @@
 # Markdown contract sections
 
-Provide shared section selection for Runtime source capture and per-prompt contract accounting. Match the Markdown section behavior of runtime-client 2.1.0 so both callers see the same headings and nested text.
+Provide shared section selection for Runtime source capture and per-prompt contract accounting. Match the Markdown section selection of runtime-client 2.1.0 and preserve section boundaries when the hosted Runtime reads the resulting upload.
 
 ## Domain decisions
 
@@ -8,6 +8,7 @@ Provide shared section selection for Runtime source capture and per-prompt contr
 - Recognize GFM slugs with Unicode letters and numbers, underscores, hyphens, and a hyphen for each space or tab. Normalize inline formatting, link labels, and HTML entities. Give duplicate slugs incrementing numeric suffixes. Resolve exact slugs before matching normalized titles, collapsed hyphens, or leading identifiers. Percent-decode a valid selector and accept a selector with leading hashes.
 - Return matched titles and unmatched selectors in addition to the excerpt. Emit matched sections in document order and include nested text only once. Include the first H1 heading line as optional context when it is outside the selected sections. Trim the excerpt and join sections with a blank line.
 - For upload, return a projection only when every requested selector matches and the projection is smaller in UTF-8 bytes. Keep an original final LF. Archive capture retains whole files for pinned paths, any unanchored reference, and when any included prompt mentions the on-demand `contract.read_section` or `contract.list_sections` tool. Capture follows links in the excerpt when it can slice a dependency and revisits that dependency when more selectors arrive.
+- When joining disjoint upload ranges, keep the omitted ancestor heading line when the next range would otherwise become a child of the preceding range. Include only the heading line, without its unselected body. Follow dependencies from that same projection. Accounting an original file keeps the existing excerpt and table-of-contents rules.
 - The section table of contents used for size accounting lists unloaded H2 headings when present, otherwise unloaded H2–H6 headings. List at most 40, include heading titles and UTF-8 section lengths, and count the other unloaded headings. Match the runtime-client note and its separators because their bytes count against the cap. Omit the note when all headings have been loaded.
 
 ## Public contract
