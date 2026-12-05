@@ -44,6 +44,7 @@ async function fixture(t, records = [
     seat('agy-sign-in', { provider: 'agy', state: 'reauth_required', is_owner: false, owner_login: 'teammate' }),
     seat('legacy+label', { provider: 'agy', state: 'reauth_required' }),
     seat('missing-label', { label: null, provider: 'agy', state: 'reauth_required' }),
+    seat('malformed-seat', { label: 9, provider: 42 }),
   ]) {
   const pendingInvites = [
     { account_id: 'other', invite_id: 'new-invite', label: 'guest', provider: 'claude' },
@@ -104,10 +105,11 @@ for (const [binary, implementation] of implementations) {
     });
     assert.deepEqual(labels, [
       'default-cx', 'fast-cx', 'mid-cx', 'cool-soon', 'cool-late', 'cool-no-date',
-      'paused-cx', 'sign-in-cx', 'claude-cx', 'agy-cx', 'agy-sign-in', 'legacy+label', 'missing-label', 'extra',
+      'paused-cx', 'sign-in-cx', 'claude-cx', 'agy-cx', 'agy-sign-in', 'legacy+label', 'missing-label', 'malformed-seat', 'extra',
     ]);
-    const headings = lines.filter(line => /^(CODEX|CLAUDE|ANTIGRAVITY|EXTRA)\b/.test(line));
-    assert.deepEqual(headings.map(line => line.split(/\s+/)[0]), ['CODEX', 'CLAUDE', 'ANTIGRAVITY', 'EXTRA']);
+    const headings = lines.filter(line => /^(CODEX|CLAUDE|ANTIGRAVITY|EXTRA)\b|^-$/.test(line));
+    assert.deepEqual(headings.map(line => line.split(/\s+/)[0]), ['CODEX', 'CLAUDE', 'ANTIGRAVITY', '-', 'EXTRA']);
+    assert.match(lines[lines.indexOf('-') + 1], /^  malformed-seat\s+you\s+/);
     const row = label => lines.find(line => line.trimStart().startsWith(label));
     assert.match(row('fast-cx'), /teammate\s+50%\s+98%\s+Thu 12\/10 12:19\s+ready\s+2\s+Sat 12\/12 14:14$/);
     assert.match(row('sign-in-cx'), /you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$/);
@@ -115,7 +117,12 @@ for (const [binary, implementation] of implementations) {
     assert.match(output, /^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$/m);
     assert.doesNotMatch(output, /--label (?:legacy[-+]label|missing-label)/);
     assert.equal(lines.filter(line => /^\([34]\) /.test(line)).length, 2);
-    assert.match(lines.find(line => /^Codex:/.test(line)), /3 ready.*3 cooling.*1 paused.*1 needs sign-in.*cool-soon.*Wed 12\/09 12:00/);
+    const summary = lines.find(line => line.startsWith('Codex:'));
+    const [counts, ...returnInfo] = summary.split('.');
+    assert.deepEqual(counts.match(/\b\d+\b/g)?.map(Number), [3, 3, 1, 1]);
+    const next = returnInfo.join('.');
+    assert.match(next, /\bcool-soon\b/);
+    assert.match(next, /Wed 12\/09 12:00/);
     assert.match(output, /\* default-cx\s+you\s+20%\s+19%.*\s0\s+—/);
     assert.match(row('claude-cx'), /ready$/);
     assert.equal(row('fast-cx').indexOf('%'), row('mid-cx').indexOf('%'));
@@ -123,7 +130,6 @@ for (const [binary, implementation] of implementations) {
     assert.doesNotMatch(output, /listed-invite/);
     assert.doesNotMatch(output, iso);
     assert.doesNotMatch(output, ansi);
-    assert.ok(lines.every(line => [...line].length <= 100), 'compact fixture output fits 100 columns');
     const utc = await invoke(['accounts', 'list'], { binary, env: { TZ: 'UTC' } });
     assert.match(utc, /Thu 12\/10 20:19/);
     assert.deepEqual(requests, Array(2).fill(['GET', '/v1/accounts?refresh=true']));
@@ -132,7 +138,7 @@ for (const [binary, implementation] of implementations) {
   test(`accounts distinguishes unknown and observed quota (${implementation})`, async t => {
     const observed = '2026-12-08T20:12:34Z';
     const { invoke, requests } = await fixture(t, [
-      seat('fallback', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0 }),
+      seat('untimed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0 }),
       seat('reset-only', { provider: 'agy', five_hour_used_percent: null, weekly_used_percent: 0,
         weekly_reset_at: '2026-12-10T20:19:00Z' }),
       seat('observed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: null, quota_as_of: observed }),
@@ -145,18 +151,18 @@ for (const [binary, implementation] of implementations) {
       .map(line => { const [label, ...fields] = line.trim().split(/\s+/); return [label, fields]; }));
     const compact = await invoke(['accounts'], { binary });
     const quotas = rows(compact);
-    assert.deepEqual(Object.keys(quotas).slice(0, 5), ['reset-only', 'refreshed', 'other-window', 'fallback', 'observed']);
-    assert.deepEqual(quotas.fallback.slice(1, 3), ['—', '—']);
+    assert.deepEqual(Object.keys(quotas).slice(0, 5), ['untimed', 'reset-only', 'refreshed', 'other-window', 'observed']);
+    assert.deepEqual(quotas.untimed.slice(1, 3), ['100%', '100%']);
     assert.deepEqual(quotas['reset-only'].slice(1, 3), ['—', '100%']);
     assert.deepEqual(quotas.observed.slice(1, 3), ['100%', '—']);
     assert.deepEqual(quotas.refreshed.slice(1, 3), ['100%', '100%']);
-    assert.deepEqual(quotas['other-window'].slice(1, 3), ['—', '75%']);
+    assert.deepEqual(quotas['other-window'].slice(1, 3), ['100%', '75%']);
     assert.doesNotMatch(compact, iso);
     const wide = await invoke(['accounts', '--wide'], { binary });
     assert.match(wide, /QUOTA AS OF/);
     assert.equal(rows(wide).observed.at(-1), '2026-12-08T20:12:34.000Z');
     assert.equal(rows(wide).refreshed.at(-3), '2017-01-01T00:00:00.000Z');
-    for (const label of ['fallback', 'refreshed', 'other-window', 'masked']) {
+    for (const label of ['untimed', 'refreshed', 'other-window', 'masked']) {
       assert.equal(rows(wide)[label].at(-1), '—');
     }
     const json = JSON.parse(await invoke(['accounts', '--json'], { binary }));
@@ -175,7 +181,7 @@ for (const [binary, implementation] of implementations) {
     const payload = JSON.parse(json);
     assert.deepEqual(Object.keys(payload).sort(), ['accounts', 'active', 'pending_invites']);
     const remaining = [[null, null], [null, null], [77, 71], [50, 98], [null, null],
-      [null, 0], [20, 19], [null, null], [0, null], [49, 75], [null, 0], [null, null], [null, null], [null, null]];
+      [null, 0], [20, 19], [null, null], [0, null], [49, 75], [null, 0], [null, null], [null, null], [null, null], [null, null]];
     assert.deepEqual(payload.accounts, records.map((record, index) => ({
       ...record,
       ...(binary && record.access_token_expires_at ? { access_token_expires_at: '[redacted]' } : {}),

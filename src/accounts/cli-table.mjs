@@ -26,11 +26,6 @@ function timestamp(value) {
   return Number.isFinite(ms) ? ms + (leapSecond ? 1000 : 0) : null;
 }
 
-function quotaLeft(used, reset, observed) {
-  const left = computeLeftPercent(used);
-  return left === 100 && reset === null && !observed ? null : left;
-}
-
 function coolingReturn(account, fiveReset, weekReset) {
   const blockedUntil = timestamp(account.cooling_until);
   if (blockedUntil !== null) return blockedUntil;
@@ -66,22 +61,22 @@ export function renderAccountsTable(accounts, pendingInvites, activeByProvider, 
     };
     const groups = new Map();
     for (const account of accounts) {
-      const provider = account.provider ?? '-';
+      const provider = typeof account.provider === 'string' ? account.provider : '-';
       const active = activeByProvider?.[provider];
       const isDefault = Boolean(account.account_id && active?.account_id === account.account_id);
       const state = account.state;
       const fiveReset = timestamp(account.five_hour_reset_at);
       const weekReset = timestamp(account.weekly_reset_at);
       const asOf = timestamp(account.quota_as_of);
-      const observed = (asOf ?? timestamp(account.last_refresh_at) ?? timestamp(account.refreshed_at)) !== null;
+      const label = typeof account.label === 'string' ? account.label : account.account_id;
       const credits = extractAccountResetCredits(account, nowMs);
       if (!groups.has(provider)) groups.set(provider, []);
       groups.get(provider).push({
         account, active: isDefault ? active : null, state, fiveReset, weekReset, credits,
         rank: states.includes(state) ? states.indexOf(state) : states.indexOf('draining'),
-        label: sanitizeStatusText(account.label ?? account.account_id) || missing,
-        five: quotaLeft(account.five_hour_used_percent, fiveReset, observed),
-        week: quotaLeft(account.weekly_used_percent, weekReset, observed),
+        label: sanitizeStatusText(label) || missing,
+        five: computeLeftPercent(account.five_hour_used_percent),
+        week: computeLeftPercent(account.weekly_used_percent),
         asOf,
         wake: state === 'cooling' ? coolingReturn(account, fiveReset, weekReset) : null,
       });
