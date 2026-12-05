@@ -147,15 +147,21 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
     };
-    let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    run_setup(
-        &setup_opts,
-        BufReader::new(stdin.lock()),
-        &mut stdout,
-        &mut stderr,
-    )
+    let code = {
+        let stdin = io::stdin();
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        run_setup(
+            &setup_opts,
+            BufReader::new(stdin.lock()),
+            &mut stdout,
+            &mut stderr,
+        )
+    };
+    if setup_opts.interactive && !setup_opts.yes && !setup_opts.update {
+        super::request_access::offer_from_setup(opts);
+    }
+    code
 }
 
 fn format_init_rel(file_path: &Path, base_dir: &Path, home: &Path) -> String {
