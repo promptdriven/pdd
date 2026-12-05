@@ -6,9 +6,11 @@
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::path::is_canonical_repo_path;
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::LazyLock;
 
 const MAX_EXPANDED_BYTES: usize = 10 * 1024 * 1024;
 
@@ -103,21 +105,13 @@ fn is_safe_contract_path(path: &str) -> bool {
 }
 
 fn slug_fragment(heading: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in heading.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    static PUNCTUATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\s_-]").unwrap());
+    static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    let heading = heading.to_lowercase();
+    SPACE
+        .replace_all(&PUNCTUATION.replace_all(&heading, ""), "-")
+        .into_owned()
 }
 
 struct MdSection {
@@ -126,61 +120,52 @@ struct MdSection {
 }
 
 fn parse_md_h3_sections(content: &str) -> Vec<MdSection> {
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
+    static HEADING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}(#{1,3})[ \t]+(.+?)[ \t]*$").unwrap());
+    static CLOSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+#+[ \t]*$").unwrap());
     let mut sections: Vec<MdSection> = Vec::new();
-    let mut cur_title: Option<String> = None;
-    let mut cur_blocks: Vec<String> = Vec::new();
-    let mut in_fence = false;
-    let mut fence_is_json = false;
-    let mut fence_buf = String::new();
+    let mut active_section: Option<usize> = None;
+    let mut fence: Option<(u8, usize, bool)> = None;
+    let mut lines = Vec::new();
 
-    for raw_line in content.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if !in_fence {
-                in_fence = true;
-                let lang = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
-                fence_is_json = lang == "json" || lang == "jsonc";
-                fence_buf.clear();
-            } else {
-                if fence_is_json && cur_title.is_some() {
-                    cur_blocks.push(fence_buf.clone());
+    for line in content.lines() {
+        let marker = FENCE.captures(line);
+        if let Some((ch, length, json)) = fence {
+            if marker.as_ref().is_some_and(|m| {
+                m[1].as_bytes()[0] == ch && m[1].len() >= length && m[2].trim().is_empty()
+            }) {
+                if let (true, Some(index)) = (json, active_section) {
+                    sections[index].blocks.push(lines.join("\n"));
                 }
-                in_fence = false;
-                fence_is_json = false;
-                fence_buf.clear();
+                fence = None;
+                lines.clear();
+            } else if json {
+                lines.push(line);
             }
             continue;
         }
-        if in_fence {
-            if fence_is_json {
-                fence_buf.push_str(line);
-                fence_buf.push('\n');
-            }
+        if let Some(marker) = marker {
+            fence = Some((
+                marker[1].as_bytes()[0],
+                marker[1].len(),
+                marker[2].trim() == "json",
+            ));
             continue;
         }
-        if let Some(rest) = line.strip_prefix("### ") {
-            if let Some(title) = cur_title.take() {
+        if let Some(heading) = HEADING.captures(line) {
+            active_section = if heading[1].len() == 3 {
+                let index = sections.len();
                 sections.push(MdSection {
-                    title,
-                    blocks: std::mem::take(&mut cur_blocks),
+                    title: CLOSING.replace(&heading[2], "").into_owned(),
+                    blocks: Vec::new(),
                 });
-            }
-            cur_title = Some(rest.trim().to_string());
-        } else if line.starts_with("# ") || line.starts_with("## ") {
-            if let Some(title) = cur_title.take() {
-                sections.push(MdSection {
-                    title,
-                    blocks: std::mem::take(&mut cur_blocks),
-                });
-            }
+                Some(index)
+            } else {
+                None
+            };
         }
-    }
-    if let Some(title) = cur_title {
-        sections.push(MdSection {
-            title,
-            blocks: cur_blocks,
-        });
     }
     sections
 }

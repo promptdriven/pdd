@@ -75,10 +75,13 @@ use crate::live_local::{
     compile_local_manifest, manifest_is_in_source, parse_local_json,
     prompt_terminal_write_confirmation, validate_live_local_cli_options, LiveLocalOptions,
 };
+use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{
     normalize_selection_words, run_bind_criteria, run_emit_v1,
 };
-use pdd_core::discovery::{discover_project, select_tests, MatchedTest, NO_TESTS};
+use pdd_core::discovery::{
+    contract_cap_refusals, discover_project, select_tests, MatchedTest, NO_TESTS,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
@@ -672,6 +675,7 @@ pub fn run_check_ext(
     }
 
     // Refuse invalid tests locally before sending anything to the interpreter.
+    let mut preflight = PreflightCache::default();
     for test in &selected_tests {
         if let Some(err) = test.error() {
             write_stderr_safe(&format!("{}: {err}\n", test.path()));
@@ -685,6 +689,29 @@ pub fn run_check_ext(
                 refusal.message()
             ));
             return 4;
+        }
+        if !opts.lint_only {
+            let cap = contract_cap_refusals(&found, test, &mut preflight);
+            if let Some(first) = cap.first() {
+                if opts.json {
+                    let payload = serde_json::json!({
+                        "schema_version": "pdd.check.v1",
+                        "exit_code": 4,
+                        "rows": [],
+                        "reason": { "code": first.code(), "message": first.message() },
+                        "problems": cap.iter().map(|problem| problem.message()).collect::<Vec<_>>(),
+                    });
+                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+                } else {
+                    write_stderr_safe(&format!(
+                        "{}: {}: {}\n",
+                        test.path(),
+                        first.code(),
+                        first.message()
+                    ));
+                }
+                return 4;
+            }
         }
     }
 

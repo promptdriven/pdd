@@ -13,6 +13,7 @@ pub use test_check::{
     partial_test_refusal, preflight_test_doc, TestPreflightOutcome,
 };
 
+use crate::discovery::contract_cap::ContractCapCache;
 use crate::discovery::markdown_refs::prompt_prose_warning_line;
 use crate::discovery::{prompt_markdown_targets, read_prompt, PreflightProblem, PromptRead};
 use crate::scenario::checks::extract_story_criteria;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct PreflightCache {
     prompts: HashMap<String, Result<Arc<PromptRead>, PreflightProblem>>,
+    contract_cap: ContractCapCache,
     prompt_targets: HashMap<String, Vec<String>>,
     prompt_schema_issues: HashMap<String, Vec<PreflightProblem>>,
     prompt_schema_dfs_no_sim:
@@ -617,8 +619,13 @@ fn prompt_schema_refusals_visit(
             }
         }
     }
-    let calls_issues =
+    let mut calls_issues =
         plain_markdown_calls_problems(root, visible_set, &current, cache, workspace, sim_ports);
+    calls_issues.extend(
+        cache
+            .contract_cap
+            .problem(root, visible_set, workspace, &current),
+    );
     let md_targets = cache.targets_for_prompt(current.path(), current.text(), visible_set);
     let mut contexts = Vec::new();
     for target in md_targets {
@@ -710,7 +717,7 @@ pub fn interface_findings(
             }
         };
         let problem = prompt_refusal(&prompt, "interface");
-        let calls_problems: Vec<PreflightProblem> =
+        let mut calls_problems: Vec<PreflightProblem> =
             plain_markdown_calls_problems(root, visible_set, &prompt, &mut cache, workspace, None)
                 .into_iter()
                 .map(|item| {
@@ -721,6 +728,11 @@ pub fn interface_findings(
                     PreflightProblem::new(item.path(), item.code(), item.section(), msg)
                 })
                 .collect();
+        calls_problems.extend(
+            cache
+                .contract_cap
+                .problem(root, visible_set, workspace, &prompt),
+        );
         let Some(iface) = prompt.interface_obj() else {
             if let Some(p) = problem {
                 out.push(p.with_path(path));

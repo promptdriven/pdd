@@ -4,8 +4,13 @@
 use crate::client::auth::sha256_hex;
 use crate::client::clauses::{build_clause_table, PromptClause};
 use crate::client::contract_refs::{collect_contract_seed_sim_refs, expand_source, ExpandFormat};
-use pdd_core::discovery::markdown_refs::markdown_context_paths_with_skips;
-use pdd_core::discovery::{contract_alias_context, discover_project, read_prompt, select_tests};
+use pdd_core::discovery::contract_sections::{
+    project_contract, uses_section_tools, MarkdownSections,
+};
+use pdd_core::discovery::markdown_refs::{
+    contract_alias_references, markdown_context_references_with_skips, markdown_section_references,
+};
+use pdd_core::discovery::{discover_project, read_prompt, select_tests};
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
 use pdd_core::workspace::load_workspace_policy;
@@ -847,6 +852,54 @@ impl<'a> Default for CaptureSourceOptions<'a> {
     }
 }
 
+#[derive(Default)]
+struct MarkdownCapture {
+    whole: HashSet<String>,
+    selectors: HashMap<String, BTreeSet<String>>,
+    pending: BTreeSet<String>,
+}
+
+impl MarkdownCapture {
+    fn record(&mut self, path: &str, fragment: Option<String>) {
+        if !path.ends_with(".md") || path.ends_with(".prompt.md") || self.whole.contains(path) {
+            return;
+        }
+        let changed = if let Some(fragment) = fragment {
+            self.selectors
+                .entry(path.to_string())
+                .or_default()
+                .insert(fragment)
+        } else {
+            self.whole.insert(path.to_string())
+        };
+        if changed {
+            self.pending.insert(path.to_string());
+        }
+    }
+
+    fn selectors(&self, path: &str) -> Option<Vec<String>> {
+        if self.whole.contains(path) {
+            return None;
+        }
+        self.selectors
+            .get(path)
+            .map(|selectors| selectors.iter().cloned().collect())
+    }
+
+    fn scan_text(&mut self, path: &str, text: String) -> String {
+        let Some(selectors) = self.selectors(path) else {
+            return text;
+        };
+        let selected = MarkdownSections::new(&text).extract(&selectors, true);
+        if let Some(excerpt) = selected.text.filter(|_| selected.unmatched.is_empty()) {
+            excerpt
+        } else {
+            self.whole.insert(path.to_string());
+            text
+        }
+    }
+}
+
 pub fn capture_source(
     root: &Path,
     opts: &CaptureSourceOptions<'_>,
@@ -858,8 +911,7 @@ pub fn capture_source(
     let mut needed_paths: BTreeSet<String> = BTreeSet::new();
     let mut prompt_queue: VecDeque<String> = VecDeque::new();
     let mut visited_prompts: HashSet<String> = HashSet::new();
-    let mut md_queue: VecDeque<String> = VecDeque::new();
-    let mut visited_md: HashSet<String> = HashSet::new();
+    let mut markdown = MarkdownCapture::default();
     let mut compiled_overrides: HashMap<String, (Vec<u8>, Vec<u8>)> = HashMap::new();
     let mut warnings = found.warnings().to_vec();
 
@@ -914,9 +966,6 @@ pub fn capture_source(
         if let Some(ref sp) = effective_story {
             if found.visible_set().contains(sp) && found.workspace().allows(sp) {
                 needed_paths.insert(sp.clone());
-                if visited_md.insert(sp.clone()) {
-                    md_queue.push_back(sp.clone());
-                }
             }
         }
 
@@ -1055,9 +1104,6 @@ pub fn capture_source(
                             prompt_queue.push_back(p.to_string());
                         } else if found.visible_set().contains(p) && found.workspace().allows(p) {
                             needed_paths.insert(p.to_string());
-                            if p.ends_with(".md") && visited_md.insert(p.to_string()) {
-                                md_queue.push_back(p.to_string());
-                            }
                         }
                     }
                     if let Some(paths) = item
@@ -1074,9 +1120,6 @@ pub fn capture_source(
                                 && found.workspace().allows(raw_p)
                             {
                                 needed_paths.insert(raw_p.to_string());
-                                if raw_p.ends_with(".md") && visited_md.insert(raw_p.to_string()) {
-                                    md_queue.push_back(raw_p.to_string());
-                                }
                             }
                         }
                     }
@@ -1206,13 +1249,45 @@ pub fn capture_source(
         }
     }
 
+    // Selection inputs are pinned before following authored Markdown links.
+    for path in needed_paths
+        .iter()
+        .chain(opts.extra_files.iter().map(|file| &file.path))
+    {
+        markdown.record(path, None);
+    }
+
     let mut skipped_secret_paths = BTreeSet::new();
-    let mut context_paths = |text: &str, path: &str| {
-        markdown_context_paths_with_skips(text, path, found.visible_set(), |secret| {
-            skipped_secret_paths.insert(secret.to_string());
-        })
-    };
-    // Follow prompt and Markdown dependencies breadth first.
+    let mut context_paths =
+        |text: &str, path: &str, scan_prose: bool, needed: &BTreeSet<String>| {
+            let visible = found.visible_set();
+            let mut targets =
+                markdown_context_references_with_skips(text, path, visible, |secret| {
+                    skipped_secret_paths.insert(secret.to_string());
+                });
+            targets.extend(contract_alias_references(text, path, visible));
+            if scan_prose {
+                targets.extend(
+                    markdown_section_references(text, path, visible)
+                        .into_iter()
+                        .filter(|(target, _)| {
+                            target.starts_with("contracts/")
+                                || target == path
+                                || needed.contains(target)
+                        }),
+                );
+            }
+            targets.retain(|(target, _)| {
+                if is_blocked_secret_path(&target.to_ascii_lowercase()) {
+                    skipped_secret_paths.insert(target.clone());
+                    false
+                } else {
+                    found.workspace().allows(target)
+                }
+            });
+            targets
+        };
+    // Scan referenced excerpts, revisiting a file when new selectors or a whole-file link arrive.
     loop {
         while let Some(prompt_path) = prompt_queue.pop_front() {
             if !found.visible_set().contains(&prompt_path)
@@ -1227,47 +1302,33 @@ pub fn capture_source(
                 &prompt_path,
                 found.workspace(),
             ) {
-                for target in context_paths(pr.text(), &prompt_path) {
+                for (target, fragment) in
+                    context_paths(pr.text(), &prompt_path, true, &needed_paths)
+                {
                     if target.ends_with(".prompt.md") {
                         if visited_prompts.insert(target.clone()) {
                             prompt_queue.push_back(target);
                         }
-                    } else if found.workspace().allows(&target) {
-                        needed_paths.insert(target.clone());
-                        if target.ends_with(".md") && visited_md.insert(target.clone()) {
-                            md_queue.push_back(target);
-                        }
-                    }
-                }
-                for alias_file in
-                    contract_alias_context(pr.text(), &prompt_path, found.visible_set())
-                {
-                    if found.workspace().allows(&alias_file) {
-                        needed_paths.insert(alias_file.clone());
-                        if visited_md.insert(alias_file.clone()) {
-                            md_queue.push_back(alias_file);
-                        }
+                    } else {
+                        markdown.record(&target, fragment);
+                        needed_paths.insert(target);
                     }
                 }
                 if let Some(iface) = pr.interface_obj() {
                     let val = Value::Object(iface.clone());
                     let mut refs = BTreeSet::new();
                     collect_contract_and_seed_refs(&val, &mut refs);
-                    for r in refs {
-                        if found.visible_set().contains(&r) && found.workspace().allows(&r) {
-                            needed_paths.insert(r.clone());
-                            if r.ends_with(".md") && visited_md.insert(r.clone()) {
-                                md_queue.push_back(r);
-                            }
+                    for target in refs {
+                        if found.visible_set().contains(&target)
+                            && found.workspace().allows(&target)
+                        {
+                            markdown.record(&target, None);
+                            needed_paths.insert(target);
                         }
                     }
                     if let Some(calls) = iface.get("calls").and_then(Value::as_array) {
                         for call in calls {
-                            if let Some(t) = call
-                                .as_object()
-                                .and_then(|o| o.get("target"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(t) = call.get("target").and_then(Value::as_str) {
                                 let dep = if t.starts_with("prompts/") {
                                     t.to_string()
                                 } else {
@@ -1285,7 +1346,7 @@ pub fn capture_source(
                 }
             }
         }
-        let Some(md_path) = md_queue.pop_front() else {
+        let Some(md_path) = markdown.pending.pop_first() else {
             break;
         };
         if !found.visible_set().contains(&md_path) || !found.workspace().allows(&md_path) {
@@ -1295,24 +1356,18 @@ pub fn capture_source(
             read_regular_bytes(&real_root, &md_path, DEFAULT_MAX_FILE_BYTES, false)
         {
             if let Ok(text) = String::from_utf8(bytes) {
-                for target in context_paths(&text, &md_path) {
+                let text = markdown.scan_text(&md_path, text);
+                // Story context is already selected by its explicit dependency rules.
+                let scan_prose = !md_path.starts_with("user_stories/");
+                for (target, fragment) in context_paths(&text, &md_path, scan_prose, &needed_paths)
+                {
                     if target.ends_with(".prompt.md") {
                         if visited_prompts.insert(target.clone()) {
                             prompt_queue.push_back(target);
                         }
-                    } else if found.workspace().allows(&target) {
-                        needed_paths.insert(target.clone());
-                        if target.ends_with(".md") && visited_md.insert(target.clone()) {
-                            md_queue.push_back(target);
-                        }
-                    }
-                }
-                for alias_file in contract_alias_context(&text, &md_path, found.visible_set()) {
-                    if found.workspace().allows(&alias_file) {
-                        needed_paths.insert(alias_file.clone());
-                        if visited_md.insert(alias_file.clone()) {
-                            md_queue.push_back(alias_file);
-                        }
+                    } else {
+                        markdown.record(&target, fragment);
+                        needed_paths.insert(target);
                     }
                 }
             }
@@ -1376,6 +1431,23 @@ pub fn capture_source(
 
     for extra in opts.extra_files {
         by_path.insert(extra.path.clone(), extra.clone());
+    }
+
+    let on_demand = by_path.values().any(|file| {
+        file.path.ends_with(".prompt.md")
+            && std::str::from_utf8(&file.bytes).is_ok_and(uses_section_tools)
+    });
+    if !on_demand {
+        for (path, file) in &mut by_path {
+            let Some(selectors) = markdown.selectors(path) else {
+                continue;
+            };
+            if let Ok(text) = std::str::from_utf8(&file.bytes) {
+                if let Some(section) = project_contract(text, &selectors) {
+                    *file = CapturedFile::new(path.clone(), section.into_bytes());
+                }
+            }
+        }
     }
 
     let sources: Vec<CapturedFile> = by_path.into_values().collect();

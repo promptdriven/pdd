@@ -568,7 +568,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_uri(input: &str) -> Option<String> {
+pub(super) fn percent_decode_uri(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -852,8 +852,29 @@ pub fn markdown_context_paths_with_skips(
     text: &str,
     from_path: &str,
     visible_set: &HashSet<String>,
-    mut on_secret_path: impl FnMut(&str),
+    on_secret_path: impl FnMut(&str),
 ) -> Vec<String> {
+    markdown_context_references_with_skips(text, from_path, visible_set, on_secret_path)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn fragment(raw: &str) -> Option<String> {
+    let (_, fragment) = raw.split_once('#')?;
+    let fragment = fragment.trim();
+    (!fragment.is_empty()).then(|| fragment.to_owned())
+}
+
+/// Context targets keep their original fragment for archive section selection.
+pub fn markdown_context_references_with_skips(
+    text: &str,
+    from_path: &str,
+    visible_set: &HashSet<String>,
+    mut on_secret_path: impl FnMut(&str),
+) -> Vec<(String, Option<String>)> {
     let mut allowed = |path: &str| {
         if is_blocked_secret_path(&path.to_ascii_lowercase()) {
             on_secret_path(path);
@@ -866,7 +887,7 @@ pub fn markdown_context_paths_with_skips(
     for raw in markdown_context_raw(text) {
         if let Some(resolved) = resolve_context_path(&raw, from_path, visible_set) {
             if allowed(&resolved) {
-                seen.insert(resolved);
+                seen.insert((resolved, fragment(&raw)));
             }
         }
     }
@@ -875,7 +896,11 @@ pub fn markdown_context_paths_with_skips(
             .into_iter()
             .find(|p| is_canonical_repo_path(p) && visible_set.contains(p) && allowed(p))
         {
-            seen.insert(candidate);
+            // Explicit image references above keep their fragment. Other appearance
+            // assets are discovered independently of Markdown dependencies.
+            if !seen.iter().any(|(path, _)| path == &candidate) {
+                seen.insert((candidate, None));
+            }
         }
     }
     seen.into_iter().collect()
@@ -888,6 +913,18 @@ pub fn contract_alias_context(
     from_path: &str,
     visible_set: &HashSet<String>,
 ) -> Vec<String> {
+    let mut seen = HashSet::new();
+    contract_alias_references(text, from_path, visible_set)
+        .into_iter()
+        .filter_map(|(path, _)| seen.insert(path.clone()).then_some(path))
+        .collect()
+}
+
+pub fn contract_alias_references(
+    text: &str,
+    from_path: &str,
+    visible_set: &HashSet<String>,
+) -> Vec<(String, Option<String>)> {
     if !text.contains('#') || !text.contains(".md") {
         return Vec::new();
     }
@@ -914,7 +951,7 @@ pub fn contract_alias_context(
     let parent_dir = posix_dirname(from_path);
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let mut record = |target: String| {
+    let mut record = |target: String, fragment: &str| {
         if !target.starts_with("contracts/")
             || !target.ends_with(".md")
             || target.ends_with(".prompt.md")
@@ -923,8 +960,9 @@ pub fn contract_alias_context(
         {
             return;
         }
-        if seen.insert(target.clone()) {
-            found.push(target);
+        let reference = (target, Some(fragment.to_owned()));
+        if seen.insert(reference.clone()) {
+            found.push(reference);
         }
     };
 
@@ -961,17 +999,38 @@ pub fn contract_alias_context(
                 }
                 let rel_norm = join_posix(parent_dir, raw_path);
                 if rel_norm.starts_with("contracts/") {
-                    record(rel_norm);
+                    record(rel_norm, &token[hash + 1..]);
                 } else {
-                    record(join_posix(".", raw_path));
+                    record(join_posix(".", raw_path), &token[hash + 1..]);
                 }
             }
         }
         for cap in bare_re.captures_iter(line) {
-            record(join_posix(".", &cap[1]));
+            record(join_posix(".", &cap[1]), &cap[2]);
         }
     }
     found
+}
+
+/// All Markdown link targets, including same-file anchors, for archive context.
+pub fn markdown_section_references(
+    text: &str,
+    from_path: &str,
+    visible_set: &HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    let masked = mask_markdown_prose(&strip_frontmatter_and_interfaces_cow(text));
+    let defs = markdown_definitions(&masked);
+    markdown_links(&masked, &defs, false)
+        .into_iter()
+        .filter_map(|raw| {
+            let frag = fragment(&raw);
+            if raw.starts_with('#') {
+                return frag.map(|frag| (from_path.to_owned(), Some(frag)));
+            }
+            let path = resolve_context_path(&raw, from_path, visible_set)?;
+            (path.ends_with(".md") && !path.ends_with(".prompt.md")).then_some((path, frag))
+        })
+        .collect()
 }
 
 /// Extract contract files referenced by a prompt, contract, or JSON string (`contractRefsFromText`).
