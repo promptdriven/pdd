@@ -338,7 +338,7 @@ export async function runAccountsCli({
         return {
           exitCode: 0,
           message: options['--json'] === true
-            ? redactSecrets(JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active) }, null, 2))
+            ? redactSecrets(JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active, normalizedAccounts) }, null, 2))
             : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, {
               nowMs, wide: options['--wide'] === true, color: stdout?.isTTY === true && !env.NO_COLOR,
             }),

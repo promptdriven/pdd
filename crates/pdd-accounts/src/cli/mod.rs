@@ -771,7 +771,7 @@ fn dispatch_accounts_inner(
                 let payload = json!({
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
-                    "active": with_left_percent_active_map(updated.active()),
+                    "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
                 });
                 redact_secrets(
                     &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
