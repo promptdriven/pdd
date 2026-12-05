@@ -9,9 +9,10 @@ pub use checklists::{
 };
 pub use verify::{
     apply_verifier_decisions, compute_ai_lint_cache_key, normalize_quote_text,
-    rank_and_cap_findings, read_ai_lint_cache, verify_candidate_findings, verify_quote_on_disk,
-    write_ai_lint_cache, CandidateVerificationSummary, DroppedCandidate, QuoteVerificationResult,
-    RankedFindingsSummary, VerifiedAiFinding, VerifierApplicationSummary, VerifierDecision,
+    rank_and_cap_findings, read_ai_lint_cache, should_run_second_eyes_verifier,
+    verify_candidate_findings, verify_quote_on_disk, write_ai_lint_cache,
+    CandidateVerificationSummary, DroppedCandidate, QuoteVerificationResult, RankedFindingsSummary,
+    VerifiedAiFinding, VerifierApplicationSummary, VerifierDecision,
 };
 
 use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file, scenario_prompt_refs};

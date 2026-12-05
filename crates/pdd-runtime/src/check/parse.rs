@@ -2,8 +2,8 @@
 
 use crate::check::render::rewrite_legacy_criterion_mismatch;
 use crate::client::clauses::{validate_step_clauses, PromptClause};
-use crate::client::is_terminal_job_state;
 use crate::client::state::BatchRow;
+use crate::client::{is_terminal_job_state, valid_browser_link, BrowserLinkKind};
 use pdd_core::discovery::{DiscoveredProject, MatchedTest};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -180,6 +180,7 @@ pub(crate) fn parse_job_into_row(
     restarted_once: bool,
     cap: Option<u64>,
     clause_index: &HashMap<String, PromptClause>,
+    origin: &str,
 ) -> BatchRow {
     let state = job
         .get("state")
@@ -205,7 +206,7 @@ pub(crate) fn parse_job_into_row(
         .get("report_url")
         .or_else(|| result.and_then(|r| r.get("report_url")))
         .and_then(Value::as_str)
-        .map(String::from);
+        .and_then(|u| valid_browser_link(u, origin, BrowserLinkKind::Report));
     let requested_model = job
         .get("requested_model")
         .or_else(|| usage.and_then(|u| u.get("requested_model").or_else(|| u.get("model"))))

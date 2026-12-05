@@ -799,6 +799,31 @@ pub fn render_remote_lint_outcome_with_cap(
     requested_cap: Option<u64>,
     json: bool,
 ) -> i32 {
+    render_remote_lint_outcome_with_origin(
+        real_root,
+        found,
+        selected_tests,
+        captured,
+        batch_id,
+        job,
+        requested_cap,
+        None,
+        json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_remote_lint_outcome_with_origin(
+    real_root: &std::path::Path,
+    found: &pdd_core::discovery::DiscoveredProject,
+    selected_tests: &[pdd_core::discovery::MatchedTest],
+    captured: &crate::client::archive::CapturedSource,
+    batch_id: &str,
+    job: &Value,
+    requested_cap: Option<u64>,
+    origin: Option<&str>,
+    json: bool,
+) -> i32 {
     use crate::check::binding_plan::{build_binding_coverage, build_binding_plan};
     use crate::check::render::{self, normalize_runtime_hints, rewrite_legacy_criterion_mismatch};
     use pdd_infra::redact::redact_secrets;
@@ -1027,7 +1052,19 @@ pub fn render_remote_lint_outcome_with_cap(
             "lint_state": lint_state,
             "state": lint_state,
             "reason": reason_obj,
-            "report_url": job.get("report_url").cloned().unwrap_or(Value::Null),
+            "report_url": job
+                .get("report_url")
+                .and_then(Value::as_str)
+                .and_then(|u| match origin {
+                    Some(orig) => crate::client::valid_browser_link(
+                        u,
+                        orig,
+                        crate::client::BrowserLinkKind::Report,
+                    ),
+                    None => crate::client::is_safe_http_browser_url(u).then(|| u.to_string()),
+                })
+                .map(Value::String)
+                .unwrap_or(Value::Null),
             "summary_line": summary_line,
             "capabilities_complete": cap_complete,
             "coverage": coverage,

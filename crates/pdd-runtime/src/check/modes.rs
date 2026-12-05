@@ -13,7 +13,7 @@ use crate::client::archive::{
 };
 use crate::client::auth::resolve_runtime_state_dir;
 use crate::client::state::{load_batch, load_batch_summary, load_repo_state, save_batch, BatchRow};
-use crate::client::{is_terminal_job_state, RuntimeClient};
+use crate::client::{is_terminal_job_state, valid_browser_link, BrowserLinkKind, RuntimeClient};
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
 use pdd_core::discovery::{discover_project, select_tests, DiscoveredProject, MatchedTest};
 use pdd_core::prompt_meta::interface_blocks;
@@ -438,10 +438,15 @@ pub(crate) fn run_read_mode(
                                 calls: doc.get("usage").and_then(|u| u.get("calls")).cloned(),
                                 accounting_complete: Some(is_terminal_job_state(state)),
                                 seconds: None,
-                                report_url: doc
-                                    .get("report_url")
-                                    .and_then(Value::as_str)
-                                    .map(String::from),
+                                report_url: doc.get("report_url").and_then(Value::as_str).and_then(
+                                    |u| {
+                                        valid_browser_link(
+                                            u,
+                                            client.origin(),
+                                            BrowserLinkKind::Report,
+                                        )
+                                    },
+                                ),
                                 engine_sha: doc
                                     .get("engine_sha")
                                     .and_then(Value::as_str)
@@ -476,13 +481,9 @@ pub(crate) fn run_read_mode(
                                 recovery_state: None,
                                 binding_plan: None,
                             };
-                            let out = render_text(
-                                &[row],
-                                None,
-                                doc.get("report_url").and_then(Value::as_str),
-                                opts.details,
-                                &[],
-                            );
+                            let valid_rep = row.report_url.clone();
+                            let out =
+                                render_text(&[row], None, valid_rep.as_deref(), opts.details, &[]);
                             let _ = write_stdout_epipe_safe(&out);
                         }
                         let st = doc
@@ -584,6 +585,14 @@ pub(crate) fn run_read_mode(
         }
     }
 
+    let safe_record_report_url =
+        record
+            .report_url
+            .as_deref()
+            .and_then(|u| match record.origin.as_deref() {
+                Some(orig) => valid_browser_link(u, orig, BrowserLinkKind::Report),
+                None => None,
+            });
     let exit_code = outcome_exit_code(&record.rows);
     let out = if opts.json {
         let mut read_warnings = Vec::new();
@@ -605,7 +614,7 @@ pub(crate) fn run_read_mode(
                 render_json(
                     &record.rows,
                     Some(&record.batch),
-                    record.report_url.as_deref(),
+                    safe_record_report_url.as_deref(),
                     &read_warnings,
                 )
             });
@@ -616,7 +625,7 @@ pub(crate) fn run_read_mode(
             let raw_json = render_json(
                 &record.rows,
                 Some(&record.batch),
-                record.report_url.as_deref(),
+                safe_record_report_url.as_deref(),
                 &read_warnings,
             );
             crate::check::uncited::attach_uncited_to_json(
@@ -627,7 +636,7 @@ pub(crate) fn run_read_mode(
         let base_text = render_text(
             &record.rows,
             Some(&record.batch),
-            record.report_url.as_deref(),
+            safe_record_report_url.as_deref(),
             opts.details,
             &[],
         );

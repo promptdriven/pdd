@@ -14,9 +14,12 @@ use crate::client::archive::{capture_source, CaptureSourceOptions, CapturedSourc
 use crate::client::auth::{now_epoch_secs, resolve_runtime_state_dir, sha256_hex};
 use crate::client::{
     append_source_provenance, capacity_has_feature, extract_post_maintenance,
-    extract_try_session_id, CapacityInfo, MultipartJobRequest, RuntimeClient, WaitRunOptions,
+    extract_try_session_id, refused_browser_link_message, valid_browser_link, BrowserLinkKind,
+    CapacityInfo, MultipartJobRequest, RuntimeClient, WaitRunOptions,
 };
-use crate::direct::{is_interface_html_screen_prompt, is_plain_prose_ui_prompt_text, TryOptions};
+use crate::direct::{
+    is_interface_html_screen_prompt, is_plain_prose_ui_prompt_text, open_url_in_browser, TryOptions,
+};
 use pdd_core::discovery::{discover_project, read_prompt};
 use pdd_core::ownership::normalize_candidate_rel;
 use pdd_core::prompt_meta::interface_blocks;
@@ -909,14 +912,25 @@ pub fn run_program_try(
         )
         .as_bytes(),
     );
-    let url = open_doc
+    let raw_url = open_doc
         .get("result")
         .and_then(|r| r.get("url"))
         .or_else(|| open_doc.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !url.is_empty() {
-        let _ = write_stdout_epipe_safe(&format!("Try: {url}\n"));
+    if !raw_url.is_empty() {
+        let Some(valid_url) = valid_browser_link(raw_url, client.origin(), BrowserLinkKind::Try)
+        else {
+            write_stderr_safe(&format!(
+                "{}\n",
+                refused_browser_link_message(raw_url, client.origin())
+            ));
+            return 3;
+        };
+        let _ = write_stdout_epipe_safe(&format!("Try: {valid_url}\n"));
+        if !opts.no_open {
+            let _ = open_url_in_browser(&valid_url, env);
+        }
     } else {
         let _ = write_stdout_epipe_safe(&format!("Try session {sid} opened.\n"));
     }
