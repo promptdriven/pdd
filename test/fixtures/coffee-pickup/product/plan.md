@@ -16,5 +16,5 @@ Never crosses: the phone never talks to the barista screen.
 | journeys | all | 1 | J1 | server-1, phone-1, barista-1 |
 
 ## After every tap
-1. examples/coffee-pickup/prompts/server/server.prompt.md#forward_tickets
-2. examples/coffee-pickup/prompts/barista/board.prompt.md#refresh
+1. prompts/server/server.prompt.md#forward_tickets
+2. prompts/barista/board.prompt.md#refresh
