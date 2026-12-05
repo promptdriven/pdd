@@ -38,6 +38,28 @@ fn with_file(file: &str, reason: String) -> String {
     }
 }
 
+/// Parse one optional product file. A missing file gives no rows; a refusal
+/// becomes a warning naming the file, so the rest of the graph is still built.
+fn read_table<T>(
+    files: &[String],
+    texts: &BTreeMap<String, String>,
+    path: &str,
+    parse: fn(&str) -> Result<Vec<T>, String>,
+    warnings: &mut Vec<String>,
+) -> Vec<T> {
+    if !files.iter().any(|f| f == path) {
+        return Vec::new();
+    }
+    let result = match texts.get(path) {
+        Some(text) => parse(text),
+        None => Err("the file could not be read.".to_string()),
+    };
+    result.unwrap_or_else(|reason| {
+        warnings.push(with_file(path, reason));
+        Vec::new()
+    })
+}
+
 /// Read the Git-visible facts of `root` and build the graph.
 pub fn build_arch_graph(root: &Path) -> Result<ArchGraph, String> {
     let (visible, files, _policy) =
@@ -73,55 +95,21 @@ pub fn build_arch_graph(root: &Path) -> Result<ArchGraph, String> {
     }
 
     let mut warnings = Vec::new();
-    let has = |p: &str| files.iter().any(|f| f == p);
-    let parts = if has(MAP_PATH) {
-        match texts.get(MAP_PATH).map(|t| parse_product_parts(t)) {
-            Some(Ok(parts)) => parts,
-            Some(Err(reason)) => {
-                warnings.push(with_file(MAP_PATH, reason));
-                Vec::new()
-            }
-            None => {
-                warnings.push(format!("{MAP_PATH}: the file could not be read."));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let boundaries = if has(PLAN_PATH) {
-        match texts.get(PLAN_PATH).map(|t| parse_product_boundaries(t)) {
-            Some(Ok(rows)) => rows,
-            Some(Err(reason)) => {
-                warnings.push(with_file(PLAN_PATH, reason));
-                Vec::new()
-            }
-            None => {
-                warnings.push(format!("{PLAN_PATH}: the file could not be read."));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let world_writers = if has(WORLD_PATH) {
-        match texts
-            .get(WORLD_PATH)
-            .map(|t| parse_product_world_writers(t))
-        {
-            Some(Ok(rows)) => rows,
-            Some(Err(reason)) => {
-                warnings.push(with_file(WORLD_PATH, reason));
-                Vec::new()
-            }
-            None => {
-                warnings.push(format!("{WORLD_PATH}: the file could not be read."));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+    let parts = read_table(&files, &texts, MAP_PATH, parse_product_parts, &mut warnings);
+    let boundaries = read_table(
+        &files,
+        &texts,
+        PLAN_PATH,
+        parse_product_boundaries,
+        &mut warnings,
+    );
+    let world_writers = read_table(
+        &files,
+        &texts,
+        WORLD_PATH,
+        parse_product_world_writers,
+        &mut warnings,
+    );
 
     let sources = GraphSources {
         files,
