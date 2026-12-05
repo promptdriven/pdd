@@ -65,4 +65,6 @@ Resolve repository identity from `git remote get-url origin` (via Layer-0 `src/s
 
 - Layer-0 `src/shared/git-context.mjs`, `src/shared/github-repo.mjs`, `src/shared/safe-read.mjs`, `src/github-calls.mjs`, `src/agent-config.mjs`.
 - Layer-1 `src/prompt-tests-words.mjs`, `src/runtime-seam.mjs` (read-only `savedStoryEvidence` and `captureSource`).
-- [Product guide](../../skills/pdd/references/product.md) and [command catalog](command-catalog.prompt.md).
+- [Product sizing and workflow](../../skills/pdd/references/product.md#1-sizing-and-workflow), [map tables](../../skills/pdd/references/product.md#2-productmapmd), and [plan tables and run markers](../../skills/pdd/references/product.md#3-productplanmd).
+- [Screen mockup conventions](../../skills/pdd/references/ui-and-screens.md#3-draw-the-mockup) for the map's optional Screens table.
+- [Command catalog](command-catalog.prompt.md).
