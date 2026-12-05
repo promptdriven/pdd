@@ -15,7 +15,7 @@ const xref = (number, extra = {}) => ({ event: 'cross-referenced', source: { iss
 function fixture(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-product-review-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  cpSync(new URL('../examples/coffee-pickup/', import.meta.url), cwd, { recursive: true });
+  cpSync(new URL('./fixtures/coffee-pickup/', import.meta.url), cwd, { recursive: true });
   const state = { issues: [], runs: [], prs: [], events: {}, starts: [], creates: [], reads: [], actor: 'person', views: [], closed: [] };
   const ports = {
     lockProductState: async () => ({ handle: 'owned-test-lock' }),

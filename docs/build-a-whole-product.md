@@ -1,15 +1,12 @@
 # Build a whole product
 
-Describe what you want to build — for example, "Build a coffee pickup app: a
-phone app to order, a shop server, and a barista screen" — and author the
-product map, plan and contracts in your repository. `pdd product` tracks the
-plan, topological waves, GitHub issues and PR progress; each planned slice runs
-through `/pdd` in your coding agent (or queues cleanly for `pdd autopilot`).
+Describe what you want to build and author the product map, plan and contracts
+in your repository. `pdd product` tracks the plan, topological waves, GitHub
+issues and PR progress. Each planned slice runs through `/pdd` in your coding
+agent or queues for `pdd autopilot`.
 
 Read the map and answer its questions. Approve the map when it describes what
-you want. For coffee pickup, the [example map](../examples/coffee-pickup/product/map.md)
-has twelve CORE Stories, three parts and journey J1: order a latte, mark the
-ticket done, and see Ready on the phone. Cancellation is LATER.
+you want.
 
 | Path | Map | Plan |
 |---|---|---|
@@ -23,15 +20,24 @@ more than 12 Stories receive an advisory warning.
 
 ## Files
 
-The files live in your repository so any session can continue. Follow the
-[complete coffee example](../examples/coffee-pickup/README.md):
+The [product guide](../skills/pdd/references/product.md) covers the product map and plan tables.
 
-Read the [product guide](../skills/pdd/references/product.md) for the map,
-plan tables and contract records. `product/map.md` lists parts, Stories,
-journeys, `## Rules to check`, and open questions. `product/plan.md` lists
-boundaries, optional `Through:` / `Base:` / `Issue:` preamble settings,
-`## Prompts` inventory, and planned `## Runs`. `contracts/` holds shared record
-schemas, the world key ownership table and the shared seed.
+| Path | Contents |
+|---|---|
+| `product/map.md` | Parts, Stories, journeys, rules to check and open questions |
+| `product/plan.md` | Boundaries, planned runs, `After every tap` operations, the prompt inventory and optional `Through:`, `Base:` and `Issue:` settings |
+| `prompts/<part>/*.prompt.md` | Plain-English prompts with links to exact contract sections under `## Dependencies`, such as `../../contracts/orders.md#order` |
+| `contracts/world.md` | An index of contract files and a `Who writes what` table that links world keys to their records |
+| `contracts/<topic>.md` | An `## Entity map` section and a table of fields and rules for each record or message |
+| `contracts/seed-world.json` | Starting data for runs and tests |
+| `product/architecture.md` | Sections for the whole product, each part and saved data, plus journeys and design rules |
+
+Until automatic drawing ships, leave *To be drawn by PDD* under `## Entity map`
+and the first three architecture headings. Write the journeys and design rules now.
+
+Keep Stories in `user_stories/`, checks in `test/`, and screen references in
+`views/`. Multi-part product mode uses `app/maps/` until the runtime builds
+those maps.
 
 `plan PR` means `product/plan.md` is present on the integration base branch.
 Planned-run needs wait for the implementation PR to merge by default, or for the
@@ -39,10 +45,10 @@ prompt PR (or implementation PR) to merge when `product/plan.md` sets
 `Through: prompt-pr` or when `--through prompt-pr` is passed. Explicit starts
 show unmet needs as advice without blocking you.
 
-Review the plan PR's parts and contracts. The coffee plan has `server-1`,
-`phone-1`, `barista-1`, then `journeys`. The phone never talks directly to the
-barista screen. Single-part runs test other parts as fakes from their contracts
-and do not change `contracts/`. The final `all` / journey run composes every part's maps and prompts in `pdd --product` for prompt-space exploration and proves real unmocked implementation wiring across parts with a cross-part `verify.paths` recipe executed by `pdd prove`.
+Review the plan PR's parts and contracts. Single-part runs test other parts as
+fakes from their contracts and leave `contracts/` unchanged. A final run, for
+example `all`, composes every part's maps and prompts in `pdd --product` and uses a
+cross-part `verify.paths` recipe with `pdd prove` to check the implementation wiring.
 
 ## Check the plan
 
@@ -51,27 +57,28 @@ drift and unwired `## Boundaries` operations, and report structural problems
 such as duplicate IDs or unknown references. It makes no interpreter calls,
 though it reads GitHub for issue and PR status.
 
-Review the shared schemas and seed with the map and boundaries. Walk through
-normal, refusal and empty-world examples, and confirm that each required domain
-boundary and ownership rule is represented. Once prompts and Story tests exist,
-run offline `pdd lint` to check prompt structure, rules and contract wiring, and
-`pdd test` to verify behavior.
+Review the shared contract tables and seed with the map and boundaries. Walk
+through normal, refusal and empty-world examples, and confirm that each
+required domain boundary and ownership rule is represented. Once prompts and
+Story tests exist, run offline `pdd lint` to check prompt structure, rules and
+contract wiring, and `pdd test` to verify behavior.
 
 ## Start and track runs
 
-After the plan PR is merged and its integration base branch is available locally:
+After the plan PR is merged and its integration base branch is available locally,
+use the run names in your plan, for example `catalog-1` and `checkout-1`.
 
 ```sh
 pdd product next
-pdd product start server-1
-pdd product start phone-1 --no-run
+pdd product start catalog-1
+pdd product start checkout-1 --no-run
 pdd product status
 pdd product status --json
 ```
 
 `pdd product next` groups planned runs into deterministic topological waves
-(`Wave 1`, `Wave 2`, ...). The first three coffee runs share Wave 1 and can run
-in parallel or in order. `pdd product start RUN` finds the exact run marker in
+(`Wave 1`, `Wave 2`, ...). Runs in the same wave can run in parallel or in
+order. `pdd product start RUN` finds the exact run marker in
 an existing trusted issue (including closed issues) before creating one, pins
 the integration base commit SHA when available locally, and prints a concise
 `/pdd` handoff for your coding agent (or runs with `pdd autopilot tick --issue N`).
@@ -106,5 +113,7 @@ unavailable locally, status warns and leaves those results unverified. Needs
 cycles show their closed path in `status` and `next` as advice without hiding
 unrelated ready runs.
 
-Journey J1 is the final run after the three parts. Run cross-part Story checks, explore the composed product in `pdd --product`, and run an unmocked cross-part integration `verify.paths` recipe via `pdd prove` to verify the real implementation path across parts.
+Run a cross-part journey after the parts it needs are ready. Run its Story
+checks, explore the composed product in `pdd --product`, and use `pdd prove`
+with an unmocked cross-part `verify.paths` recipe to check the implementation.
 Status tracks journeys separately from each part's Stories.

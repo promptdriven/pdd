@@ -15,7 +15,7 @@ const pr = (number, state = 'OPEN', extra = {}) => ({ number, url: `https://gith
 function fixture(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-product-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  cpSync(new URL('../examples/coffee-pickup/', import.meta.url), cwd, { recursive: true });
+  cpSync(new URL('./fixtures/coffee-pickup/', import.meta.url), cwd, { recursive: true });
   const state = { issues: [], runs: [], prs: [], events: [], base: true, starts: [], commands: [] };
   const ports = {
     lockProductState: async () => ({ handle: 'owned-test-lock' }),
