@@ -460,7 +460,7 @@ pub(crate) const CAPTURE_PAGE_JS: &str = r###"async function capturePage(snapsho
       const ready = async () => { try { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); clearTimeout(deadline); resolve(); } catch (error) { clearTimeout(deadline); reject(error); } };
       if (document.readyState === 'complete') ready(); else addEventListener('load', ready, { once: true });
     });
-    return snapshotFn(false, undefined, fullPage ? referenceViewport : undefined, undefined, captureLook, fullPage);
+    return snapshotFn(false, undefined, undefined, undefined, captureLook, fullPage);
   }
   const started = performance.now(), expired = () => performance.now() - started >= 10000;
   const observe = () => {

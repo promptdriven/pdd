@@ -74,6 +74,22 @@ test('parts compare consumes repeated text, enforces ids/content, visibility, re
   assert.match((await compare(duplicate)).rows[0].actual, /duplicate/);
 });
 
+test('matched ID size uses viewport tolerance and text uses centers', async t => {
+  const input = setup(t);
+  const viewport = { width: 390, height: 844 };
+  for (const kind of ['id', 'text']) {
+    const part = (width, height) => point(kind, 'header', 1, 0, 0, { box: { x: 0, y: 0, width, height } });
+    for (const [width, height, oversized] of [
+      [390, 264, true], [390, 44, false], [370, 54, false], [331.5, 44, false], [331, 44, true],
+    ]) {
+      const report = await compareScreen(input, {
+        browser: async () => ({ viewport, reference: [part(390, 44)], actual: [part(width, height)] }),
+      });
+      assert.equal(report.rows[0].status, kind === 'id' && oversized ? 'region' : 'pass', `${kind} ${width}×${height}`);
+    }
+  }
+});
+
 test('labels prefer their matched enclosing region and Markdown escapes untrusted content', async t => {
   const input = setup(t), reference = [point('id', 'box', 1, 20, 20), point('text', '2', 2, 20, 20, { region: 'box', ancestors: [1] })];
   const actual = [point('id', 'box', 10, 20, 20), point('text', '2', 11, 20, 20), point('text', '2', 12, 100, 20, { ancestors: [10] })];
@@ -254,7 +270,9 @@ test('public CLI requires effective text paint and literal displayed control lab
   await t.test('ordinary numeric input keeps its literal value', async t => {
     t.after(() => writeFileSync(join(input.cwd, input.drawingPath), source));
     writeFileSync(join(input.cwd, input.drawingPath), source.replace('READY', '42'));
-    const result = await check('<input id="label" type="number" value="42">'); assert.equal(result.code, 0, result.stderr || result.stdout);
+    const result = await check('<input id="label" type="number" value="42">', 'width:44px');
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    assert.equal(result.report.rows.find(row => row.kind === 'text').status, 'pass');
   });
   for (const [type, value] of [['date', '2026-10-28'], ['month', '2026-10'], ['week', '2026-W44'], ['time', '12:34'], ['datetime-local', '2026-10-28T12:34']]) await t.test(`${type} native formatting remains explicitly unproved`, async t => {
     t.after(() => writeFileSync(join(input.cwd, input.drawingPath), source));
@@ -495,15 +513,18 @@ test('public CLI --look passes styled HTML within tolerance and rejects dropped 
     assert.match(textRun.stdout, /Parts, text, regions, order and look within tolerance; pixel equivalence is not required\./);
   });
 
-  await t.test('unstyled HTML passes without --look and fails --look on canvas, unpainted cards and collapsed gap', async () => {
+  await t.test('unstyled HTML reports button geometry and adds paint failures with --look', async () => {
     page = `<!doctype html><main class="ledger-shell">
       <section id="balance-card" class="ledger-card"><h2>BALANCE</h2><p>$240.00</p></section>
       <section id="entry-list" class="ledger-card"><h2>RECENT</h2><p>Coffee</p></section>
       <p><button id="add-expense" class="btn-primary" type="button">Add Expense</button></p>
     </main>`;
     const withoutLook = await runScreen(['--json']);
-    assert.equal(withoutLook.code, 0, withoutLook.stderr || withoutLook.stdout);
-    assert.equal(JSON.parse(withoutLook.stdout).passed, true);
+    assert.equal(withoutLook.code, 1, withoutLook.stderr || withoutLook.stdout);
+    const geometryRows = JSON.parse(withoutLook.stdout).rows;
+    assert.deepEqual(geometryRows.filter(row => row.status !== 'pass').map(row => [row.part, row.status]), [
+      ['#add-expense', 'region'],
+    ]);
 
     const withLook = await runScreen(['--look', '--json']);
     assert.equal(withLook.code, 1, withLook.stderr || withLook.stdout);
@@ -544,7 +565,7 @@ test('public CLI --look passes styled HTML within tolerance and rejects dropped 
     assert.match(report.rows.find(row => row.part === '#entry-list look')?.actual || '', /unpainted box; gap 0px/);
   });
 
-  await t.test('collapsed 320x14 board against 320x320 reference fails --look', async subtest => {
+  await t.test('collapsed 320x14 board against 320x320 reference fails geometry with or without --look', async subtest => {
     subtest.after(() => writeFileSync(join(input.cwd, input.drawingPath), ledgerDrawing));
     const boardDrawing = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
       <rect width="400" height="400" fill="#0f172a"/>
@@ -556,7 +577,8 @@ test('public CLI --look passes styled HTML within tolerance and rejects dropped 
     writeFileSync(join(input.cwd, input.drawingPath), boardDrawing);
     page = `<!doctype html><style>body{margin:0;background:#0f172a}#board{position:absolute;left:40px;top:193px;width:320px;height:14px;background:#1e293b;border:1px solid #38bdf8;color:#f8fafc;font-size:11px;line-height:14px;text-align:center}</style><div id="board">2048</div>`;
     const withoutLook = await runScreen(['--json']);
-    assert.equal(withoutLook.code, 0, withoutLook.stderr || withoutLook.stdout);
+    assert.equal(withoutLook.code, 1, withoutLook.stderr || withoutLook.stdout);
+    assert.equal(JSON.parse(withoutLook.stdout).rows.find(row => row.part === '#board')?.status, 'region');
 
     const withLook = await runScreen(['--look', '--json']);
     assert.equal(withLook.code, 1, withLook.stderr || withLook.stdout);

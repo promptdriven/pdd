@@ -53,7 +53,7 @@ test('FORMAL rule 1: mockup screens and HTML screens without .ui.svg never emit 
   assert.equal(checked, 64);
 });
 
-test('FORMAL rule 2: without --look, compareScreen never fails on canvas color, paint, size or spacing (64 configurations)', async t => {
+test('FORMAL rule 2: without --look, compareScreen checks ID geometry independently of canvas color, paint and spacing (64 configurations)', async t => {
   const cwd = temp(t);
   const drawingPath = 'board.ui.svg';
   writeFileSync(join(cwd, drawingPath), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><rect id="card-a" x="20" y="20" width="360" height="80" fill="#1e293b"/><rect id="card-b" x="20" y="120" width="360" height="80" fill="#1e293b"/><text x="40" y="60" fill="#f8fafc">READY</text></svg>');
@@ -101,7 +101,8 @@ test('FORMAL rule 2: without --look, compareScreen never fails on canvas color, 
               );
               const context = JSON.stringify({ lookOption, canvasColor, painted, collapsed, zeroGap, labelVisible });
               assert.equal(report.rows.some(row => row.kind === 'look' || row.status === 'look'), false, `forbidden look row without --look: ${context}`);
-              assert.equal(report.passed, labelVisible, `without --look only parts/text/regions/order decide pass: ${context}`);
+              assert.equal(report.rows.find(row => row.part === '#card-a')?.status, collapsed ? 'region' : 'pass', context);
+              assert.equal(report.passed, labelVisible && !collapsed, `without --look only parts/text/regions/order decide pass: ${context}`);
               checked++;
             }
   assert.equal(checked, 64);

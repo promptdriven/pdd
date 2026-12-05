@@ -120,7 +120,7 @@ async function capturePage(snapshotFn, referenceViewport, captureLook = false, f
       const ready = async () => { try { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); clearTimeout(deadline); resolve(); } catch (error) { clearTimeout(deadline); reject(error); } };
       if (document.readyState === 'complete') ready(); else addEventListener('load', ready, { once: true });
     });
-    return snapshotFn(false, undefined, fullPage ? referenceViewport : undefined, undefined, captureLook, fullPage);
+    return snapshotFn(false, undefined, undefined, undefined, captureLook, fullPage);
   }
   const started = performance.now(), expired = () => performance.now() - started >= 10000;
   const observe = () => {
@@ -238,7 +238,14 @@ function compareParts(reference, actual, viewport) {
     }
     const found = hits[0]; if (found && ref.kind === 'text') for (const token of found.tokens || [found.node]) used.add(token);
     let status = duplicate || !found ? 'missing' : !found.visible ? 'hidden' : 'pass';
-    if (status === 'pass' && center(ref.box).some((v, axis) => Math.abs(v - center(found.box)[axis]) / [viewport.width, viewport.height][axis] > 0.15)) status = 'region';
+    if (status === 'pass') {
+      const centerOutside = center(ref.box).some((v, axis) => Math.abs(v - center(found.box)[axis]) / [viewport.width, viewport.height][axis] > 0.15);
+      const sizeOutside = ref.kind === 'id' && (
+        Math.abs(ref.box.width - found.box.width) / viewport.width > 0.15 ||
+        Math.abs(ref.box.height - found.box.height) / viewport.height > 0.15
+      );
+      if (centerOutside || sizeOutside) status = 'region';
+    }
     matched.push(found);
     return { part: ref.kind === 'id' ? `#${ref.value}` : `“${ref.value}”`, kind: ref.kind, expected: location(ref), actual: duplicate ? `duplicate id (${hits.length} elements)` : location(found), status };
   });

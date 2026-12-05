@@ -121,9 +121,21 @@
           "src/core/ui/**",
           "src/svg-layout.mjs",
           "src/screen-design-check.mjs",
-          "src/screen-compare.mjs"
+          "src/screen-compare.mjs",
+          "test/fixtures/screen-compare/**"
         ],
-        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/svg-layout.test.mjs test/screen-design-check.formal.test.mjs test/screen-design-check.vectors.test.mjs"
+        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/svg-layout.test.mjs test/screen-compare.test.mjs test/parity-0159-checklist.test.mjs test/screen-design-check.formal.test.mjs test/screen-design-check.vectors.test.mjs"
+      },
+      {
+        "id": "native-screen-comparison",
+        "name": "Native screen geometry and full-page capture",
+        "when": [
+          "crates/pdd-lint/src/ui/screen_compare.rs",
+          "crates/pdd-lint/src/ui/screen_snapshot_js.rs",
+          "test/fixtures/screen-compare/**"
+        ],
+        "run": "cargo test -p pdd-lint --test formal_and_vectors && cargo test -p pdd-cli --test parity_0159_checklist item4_3823",
+        "needs": ["cargo", "browser", "loopback"]
       },
       {
         "id": "architecture",
