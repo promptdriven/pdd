@@ -66,6 +66,7 @@ pub struct CandidateVerificationSummary {
 pub struct VerifierDecision {
     pub id: String,
     pub verdict: String,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -524,6 +525,29 @@ pub fn verify_candidate_findings(
         quote_verified,
         quote_dropped,
     }
+}
+
+/// Step 5 Adaptive Gate (`src/cli/ai-lint-engine.mjs::shouldRunSecondEyesVerifier` parity):
+/// - `single` mode or 0 verified findings -> false
+/// - explicit `verify_min_override >= 1` -> `verified.len() >= n`
+/// - `>= 2` verified findings -> true
+/// - 1 verified finding -> skip ONLY when `severity == "high"` and `checklist != "design"`
+pub fn should_run_second_eyes_verifier(
+    verified: &[VerifiedAiFinding],
+    mode: &str,
+    verify_min_override: Option<usize>,
+) -> bool {
+    if mode == "single" || verified.is_empty() {
+        return false;
+    }
+    if let Some(n) = verify_min_override.filter(|&n| n >= 1) {
+        return verified.len() >= n;
+    }
+    if verified.len() >= 2 {
+        return true;
+    }
+    let only = &verified[0];
+    !(only.severity == "high" && only.checklist != "design")
 }
 
 pub fn apply_verifier_decisions(

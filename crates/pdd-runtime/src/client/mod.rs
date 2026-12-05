@@ -5,11 +5,16 @@ pub mod auth;
 pub mod clauses;
 pub mod contract_refs;
 pub mod js_json;
+pub mod links;
 pub mod maintenance;
 mod recovery;
 pub mod refusal;
 pub mod saved_evidence;
 pub mod state;
+
+pub use links::{
+    is_safe_http_browser_url, refused_browser_link_message, valid_browser_link, BrowserLinkKind,
+};
 
 pub use maintenance::{
     extract_post_maintenance, is_future_iso_timestamp, parse_capacity_reply,

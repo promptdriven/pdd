@@ -98,11 +98,12 @@ type ReqLog = Arc<Mutex<Vec<(String, String, String)>>>;
 
 fn spawn_mock_http<F>(max_requests: usize, handler: F) -> (String, ReqLog)
 where
-    F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    F: Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
+    let origin_c = origin.clone();
     let log = Arc::new(Mutex::new(Vec::new()));
     let log_c = Arc::clone(&log);
     let h = Arc::new(handler);
@@ -143,7 +144,7 @@ where
                 .lock()
                 .unwrap()
                 .push((method.clone(), path.clone(), body_str.clone()));
-            let (status, resp_body) = h(&method, &path, &body_str);
+            let (status, resp_body) = h(&method, &path, &body_str, &origin_c);
             let resp = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
@@ -164,7 +165,7 @@ fn story_fresh_without_new_stops_prior_try_and_starts_fresh_session() {
     commit_all(tmp.path());
 
     let real_root = fs::canonicalize(tmp.path()).unwrap();
-    let (origin, log) = spawn_mock_http(8, |method, path, _body| {
+    let (origin, log) = spawn_mock_http(8, |method, path, _body, origin| {
         if method == "GET" && path == "/v1/capacity" {
             return (200, json!({"ok": true}).to_string());
         }
@@ -178,7 +179,7 @@ fn story_fresh_without_new_stops_prior_try_and_starts_fresh_session() {
                     "state": "completed",
                     "result": {
                         "id": PROG_TRY_ID_2,
-                        "url": "https://runtime.promptdriven.ai/try/fresh"
+                        "url": format!("{origin}/s/fresh/")
                     }
                 })
                 .to_string(),
@@ -236,7 +237,7 @@ fn standalone_program_try_writes_entry_and_app_map_and_fresh_stops_prior() {
     let real_root = fs::canonicalize(tmp.path()).unwrap();
     let seq = Arc::new(Mutex::new(0u32));
     let seq_c = Arc::clone(&seq);
-    let (origin, log) = spawn_mock_http(16, move |method, path, _body| {
+    let (origin, log) = spawn_mock_http(16, move |method, path, _body, origin| {
         if method == "GET" && path == "/v1/capacity" {
             return (200, json!({"ok": true}).to_string());
         }
@@ -265,7 +266,7 @@ fn standalone_program_try_writes_entry_and_app_map_and_fresh_stops_prior() {
                 200,
                 json!({
                     "state": "completed",
-                    "result": { "id": sid, "url": format!("https://runtime.promptdriven.ai/try/{sid}") }
+                    "result": { "id": sid, "url": format!("{origin}/s/{sid}/") }
                 })
                 .to_string(),
             );
@@ -345,8 +346,9 @@ fn stop_resolves_programs_json_before_story_tries_and_supports_app_map_and_repo_
 
     let real_root = fs::canonicalize(tmp.path()).unwrap();
     let other_root = fs::canonicalize(other_repo.path()).unwrap();
-    let (origin, log) =
-        spawn_mock_http(10, |_m, _p, _b| (200, json!({"stopped": true}).to_string()));
+    let (origin, log) = spawn_mock_http(10, |_m, _p, _b, _o| {
+        (200, json!({"stopped": true}).to_string())
+    });
 
     let mut env = BTreeMap::new();
     env.insert(
