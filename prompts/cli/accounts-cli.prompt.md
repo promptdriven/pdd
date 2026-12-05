@@ -42,7 +42,10 @@ reset credits cleanly).
   where `5H` and `7D` show remaining quota as `XX% left (RESET)` (or `-` when `null`),
   followed by any `reauth_required` re-auth hints and non-redundant `pending_invites` (omitting any pending invite in human-readable output whose `account_id` is already present in `accounts`). `--json` prints structured JSON
   with zero secrets, preserving `five_hour_used_percent` and `weekly_used_percent` alongside
-  `five_hour_left_percent` and `weekly_left_percent`.
+  `five_hour_left_percent` and `weekly_left_percent`. When an account response includes
+  `quota_as_of`, the matching `active` JSON entry reports the same observed quota fields,
+  resets, timestamp and unknown reasons, including explicit nulls. This projection leaves
+  the local lease cache and status command behavior intact.
 - `pdd accounts status [--json]`: Inspect live or cached Cloud accounts state (failing open to
   local `accounts-state.json` when offline). `--json` preserves the exact structured schema with zero secrets (full `codex_home.path`, `auto_switch.profiles`, `codex_runtime`, `active`, `cooling`, `reauth_required`, `accounts`, `pending_invites`, plus `five_hour_left_percent` and `weekly_left_percent`) and adds read-only Phase 1 reset-credit and billing visibility: top-level `reset_credits` (`total_available` and per-account credit counts, earliest expiry timestamp/countdown, and sanitized credit items), `billing_issues`, `expiry_alerts` (`24h` / `3h` / `45m` tiers), and `recommended_next_reset` (advisory only, or `null`), plus per-account `reset_credits_available`, `next_reset_credit_expires_at`, and `billing_status` fields. Human-readable output organizes everyday status cleanly into blank-line-separated sections with aligned keys, `YYYY-MM-DD HH:MM UTC` quota reset timestamps, and compact human lease durations (`valid (<1m left)`, `valid (<M>m left)`, `valid (<H>h [<M>m] left)`, `valid (<D>d [<H>h] left)`, `expired`, or `unknown`):
   - `PDD Cloud Accounts`: aligned `Status:` (`enrolled (<N> account(s)[, <M> pending invite(s)])`, `enrolled (offline — cached local state)`, or `not enrolled[...]`) and `Auto-switch:` (`on` or `off`, without listing shell profile paths or `Codex home:` in human output; both remain in `--json`, and `pdd accounts auto status` stays unchanged).

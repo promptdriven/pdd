@@ -336,7 +336,7 @@ export async function runAccountsCli({
         return {
           exitCode: 0,
           message: redactSecrets(options['--json'] === true
-            ? JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active) }, null, 2)
+            ? JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active, normalizedAccounts) }, null, 2)
             : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, nowMs)),
         };
       }
