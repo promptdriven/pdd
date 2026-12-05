@@ -11,6 +11,7 @@ use pdd_product::cli::{run_product, ProductCommandInput};
 use pdd_product::tracker::github_state::NativeProductPorts;
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
+use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::init_project_with_env;
 use pdd_setup::release::{
@@ -117,6 +118,7 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         }
     }
 
+    let update_command = python_update_command(opts.package_root, opts.env);
     let notice_opts = ReleaseNoticeOptions {
         current_version: &version,
         is_version_command: true,
@@ -125,6 +127,7 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         state_home: None,
         now_ms: None,
         fetch_override: None,
+        update_command: update_command.as_deref(),
     };
     if let Some(notice) = check_release_notice(&notice_opts) {
         let trimmed = notice.trim();

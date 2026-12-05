@@ -79,6 +79,16 @@ test('S1 classifyInstallKind guards Git checkouts, PyPI pdd-cli, pnpm, npx, loca
   const pypiDir = join(sandbox, 'venv/lib/python3.12/site-packages/pdd');
   mkdirSync(pypiDir, { recursive: true });
   assert.equal(classifyInstallKind(pypiDir).kind, 'pypi');
+  assert.equal(classifyInstallKind(pypiDir).hint, 'pip install -U pdd-cli');
+  // A custom UV_TOOL_DIR: uv's receipt in the tool folder identifies the install (#3931).
+  const uvTool = join(sandbox, 'my-uv-tools/pdd-cli');
+  const uvDir = join(uvTool, 'lib/python3.12/site-packages/pdd_cli/_bundled');
+  mkdirSync(uvDir, { recursive: true });
+  writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
+  assert.equal(classifyInstallKind(uvDir).hint, 'uv tool upgrade pdd-cli');
+  const pipxDir = join(sandbox, '.local/pipx/venvs/pdd-cli/lib/python3.12/site-packages/pdd_cli');
+  mkdirSync(pipxDir, { recursive: true });
+  assert.equal(classifyInstallKind(pipxDir).hint, 'pipx upgrade pdd-cli');
 
   const globalPrefix = join(sandbox, 'npm-global');
   const globalPkg = join(globalPrefix, 'lib/node_modules/@promptdriven/pdd');

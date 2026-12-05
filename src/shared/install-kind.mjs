@@ -66,7 +66,10 @@ export function classifyInstallKind(packageRoot, ports = {}) {
     return { kind: 'git-checkout', realPackageRoot: real, hint: 'git pull && npm install' };
   }
   if (/(?:^|\/)(?:site-packages|dist-packages)\/(?:pdd|pdd_cli|pdd-cli)(?:\/|$)/.test(norm)) {
-    return { kind: 'pypi', realPackageRoot: real, hint: 'pip install -U pdd-cli' };
+    const venv = /^(.*?)\/(?:lib\/[^/]+|Lib)\/site-packages\//.exec(norm)?.[1];
+    const hint = venv && fs.existsSync(`${venv}/uv-receipt.toml`) ? 'uv tool upgrade pdd-cli'
+      : /\/pipx\/venvs\/pdd-cli\//.test(norm) ? 'pipx upgrade pdd-cli' : 'pip install -U pdd-cli';
+    return { kind: 'pypi', realPackageRoot: real, hint };
   }
   if (/(?:^|\/)\.pnpm(?:\/|$)|\/pnpm\/global(?:\/|$)/.test(norm)) {
     return { kind: 'pnpm', realPackageRoot: real, hint: 'pnpm add -g @promptdriven/pdd@latest' };
