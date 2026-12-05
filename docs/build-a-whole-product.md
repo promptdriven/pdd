@@ -28,9 +28,12 @@ The [product guide](../skills/pdd/references/product.md) covers the product map 
 | `product/plan.md` | Boundaries, planned runs, `After every tap` operations, the prompt inventory and optional `Through:`, `Base:` and `Issue:` settings |
 | `prompts/<part>/*.prompt.md` | Plain-English prompts with links to exact contract sections under `## Dependencies`, such as `../../contracts/orders.md#order` |
 | `contracts/world.md` | An index of contract files and a `Who writes what` table that links world keys to their records |
-| `contracts/<topic>.md` | An Entity map drawn by PDD and a table of fields and rules for each record or message |
+| `contracts/<topic>.md` | An `## Entity map` section and a table of fields and rules for each record or message |
 | `contracts/seed-world.json` | Starting data for runs and tests |
-| `product/architecture.md` | Pictures and link tables drawn by PDD, plus journeys and design rules written by people |
+| `product/architecture.md` | Sections for the whole product, each part and saved data, plus journeys and design rules |
+
+Until automatic drawing ships, leave *To be drawn by PDD* under `## Entity map`
+and the first three architecture headings. Write the journeys and design rules now.
 
 Keep Stories in `user_stories/`, checks in `test/`, and screen references in
 `views/`. Multi-part product mode uses `app/maps/` until the runtime builds
@@ -43,8 +46,8 @@ prompt PR (or implementation PR) to merge when `product/plan.md` sets
 show unmet needs as advice without blocking you.
 
 Review the plan PR's parts and contracts. Single-part runs test other parts as
-fakes from their contracts and leave `contracts/` unchanged. The final `all`
-run composes every part's maps and prompts in `pdd --product` and uses a
+fakes from their contracts and leave `contracts/` unchanged. A final run, for
+example `all`, composes every part's maps and prompts in `pdd --product` and uses a
 cross-part `verify.paths` recipe with `pdd prove` to check the implementation wiring.
 
 ## Check the plan
@@ -62,7 +65,8 @@ contract wiring, and `pdd test` to verify behavior.
 
 ## Start and track runs
 
-After the plan PR is merged and its integration base branch is available locally:
+After the plan PR is merged and its integration base branch is available locally,
+use the run names in your plan, for example `catalog-1` and `checkout-1`.
 
 ```sh
 pdd product next
