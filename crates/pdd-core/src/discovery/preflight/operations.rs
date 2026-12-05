@@ -16,6 +16,7 @@ macro_rules! patterns {
 
 patterns! {
     PDD_INTERFACE = r"(?is)<pdd-interface\b[^>]*>.*?</pdd-interface>";
+    LEGACY_INTERFACE_JSON = r"(?is)<pdd-interface>(.*?)</pdd-interface>";
     DETAILS_INTERFACE = r"(?is)<details\b[^>]*>\s*<summary\b[^>]*>\s*(?:<strong\b[^>]*>\s*)?Runtime\s+interface(?:\s*:\s*[^<]+?)?\s*(?:</strong\s*>\s*)?(?:\s*:\s*[^<]+?)?\s*</summary\s*>\s*```json\b.*?```\s*</details\s*>";
     LINE_ENDING = r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x{85}\x{2028}\x{2029}]";
     FENCE = r"^ {0,3}(`{3,}|~{3,})(.*)$";
@@ -314,9 +315,25 @@ fn extract_prose_operations(source: &str) -> BTreeSet<String> {
     ops
 }
 
+fn legacy_interface(text: &str) -> Option<serde_json::Map<String, Value>> {
+    let captures = LEGACY_INTERFACE_JSON.captures(text)?;
+    let mut interface: serde_json::Map<String, Value> = serde_json::from_str(&captures[1]).ok()?;
+    match interface.remove("runtime") {
+        Some(Value::Object(runtime)) => Some(runtime),
+        _ => Some(interface),
+    }
+}
+
 pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> {
-    if let Some(entries) = prompt
-        .interface_obj()
+    let details = prompt.interface_obj().filter(|_| !prompt.is_frontmatter());
+    let legacy;
+    let interface = if details.is_some() {
+        details
+    } else {
+        legacy = legacy_interface(prompt.text());
+        legacy.as_ref()
+    };
+    if let Some(entries) = interface
         .and_then(|interface| interface.get("entries"))
         .and_then(Value::as_array)
         .filter(|entries| !entries.is_empty())
