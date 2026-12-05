@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hasLegacyUnscopedPdd, runCliUpdate } from '../src/setup/cli-update.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { PDD_SKILL_NAMES } from '../src/skills-install.mjs';
+import { detectPlatform } from '../src/shared/native-launcher.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const captureStream = () => ({ text: '', write(s) { this.text += s; } });
@@ -23,7 +24,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const binDir = join(prefix, 'bin');
   const competingPrefix = join(sandbox, 'competing');
   const competingBin = join(competingPrefix, 'bin/pdd');
-  const env = { HOME: home, PATH: binDir };
+  const env = { HOME: home, PATH: binDir, PDD_USE_JS: '1' };
   const updatePorts = {
     uid: process.getuid(),
     // Install discovery also checks system directories and login shells outside PATH.
@@ -68,6 +69,12 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     spawned.push([file, ...args]);
     if (file === 'npm') {
       if (args[0] === 'view') return { status: 0, stdout: JSON.stringify(targetVersion) };
+      if (args.includes('--include=optional')) {
+        const platform = detectPlatform();
+        const nativeDir = join(globalPkg, 'bin/native', platform.key);
+        mkdirSync(nativeDir, { recursive: true });
+        writeFileSync(join(nativeDir, `pdd${platform.ext}`), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      }
       writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: targetVersion, bin: { pdd: 'bin/pdd.mjs' } }));
       return { status: 0, stdout: 'updated\n', stderr: '' };
     }
@@ -112,6 +119,26 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   assert.equal(existsSync(join(home, '.agents/skills/pdd-feature')), false);
   assert.equal(readFileSync(join(home, '.agents/skills/pdd-autopilot/SKILL.md'), 'utf8'), 'user custom autopilot\n');
   assert.equal(readFileSync(join(home, '.codex/skills/finish-pr/SKILL.md'), 'utf8'), 'user custom finish-pr\n');
+
+  // A same-version source install must get its missing native package from npm.
+  if (detectPlatform()) {
+    spawned.length = 0;
+    const outRepair = captureStream(), errRepair = captureStream();
+    const repair = await runCliUpdate({
+      env, stdout: outRepair, stderr: errRepair, spawnSyncImpl, fetchImpl,
+      packageRoot: globalPkg, home, cwd: repoDir,
+    }, updatePorts);
+    assert.equal(repair.exitCode, 0, errRepair.text);
+    assert.equal(repair.cliUpdated, true);
+    assert.equal(repair.fromVersion, targetVersion);
+    assert.equal(repair.toVersion, targetVersion);
+    const npm = spawned.filter(([command]) => command === 'npm');
+    assert.deepEqual(npm.map(([, action]) => action), ['view', 'install']);
+    assert.equal(npm[1].at(-1), `@promptdriven/pdd@${targetVersion}`);
+    assert.ok(npm[1].includes('--include=optional'));
+    assert.ok(!npm[1].includes('--force'));
+    assert.match(outRepair.text, /reinstall.*native engine/i);
+  }
 
   // 2. Repeated update skips npm and delegates cleanly to `setup --update` (already current).
   spawned.length = 0;

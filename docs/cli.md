@@ -46,7 +46,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd doctor [--json]` | Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 <!-- END GENERATED: cli-commands:setup -->
 
-`pdd update` uses npm for npm and Volta installations. While a newer release is publishing, PDD uses the latest version npm has available and tells you when to retry. The `--main` source install lacks the native engine that agy launch and enrollment require.
+`pdd update` uses npm for npm and Volta installations. While a newer release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. The `--main` source install lacks the native engine that agy launch and enrollment require.
 
 `pdd setup` changes only your user folders and your agent settings. It asks before it writes agent settings. `pdd init` is optional: it adds a 4-line note to a repository so that teammates and agents know that the repo uses PDD.
 

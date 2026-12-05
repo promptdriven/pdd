@@ -312,7 +312,18 @@ fn run_npm_action(
     env: &BTreeMap<String, String>,
     timeout_ms: u64,
 ) -> NpmActionResult {
-    let invocation = npm_command_for_install(install, action, spec, env);
+    let repairing = action == "repair";
+    let mut invocation = npm_command_for_install(
+        install,
+        if repairing { "install" } else { action },
+        spec,
+        env,
+    );
+    if repairing {
+        invocation
+            .args
+            .insert(invocation.args.len() - 1, "--include=optional".to_string());
+    }
     let res = spawn_fn(
         &invocation.command,
         &invocation.args,
@@ -342,6 +353,31 @@ fn run_npm_action(
         detail,
         stdout: res.stdout().to_string(),
     }
+}
+
+// Match the npm launcher's platform packages. A caller's executable override is not
+// evidence that the npm installation itself has its native runtime.
+fn npm_native_installed(package: &Path) -> Option<bool> {
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        ("windows", "x86_64") => ("win32-x64", "pdd.exe"),
+        _ => return None,
+    };
+    let native_name = format!("pdd-{platform}");
+    let nested = package
+        .join("node_modules/@promptdriven")
+        .join(&native_name);
+    let hoisted = package.parent().map(|parent| parent.join(&native_name));
+    let present = std::iter::once(nested)
+        .chain(hoisted)
+        .any(|native| is_native_binary(&native.join("bin").join(binary)))
+        || [platform.to_string(), format!("{platform}-musl")]
+            .into_iter()
+            .any(|dir| is_native_binary(&package.join("bin/native").join(dir).join(binary)));
+    Some(present)
 }
 
 fn read_npm_release_version(
@@ -1206,17 +1242,19 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     let is_volta = install.kind == "volta";
     let legacy_volta_unscoped = is_volta
         && (install.is_legacy_unscoped || has_legacy_unscoped_pdd(&install, opts.uid_override));
+    let missing_native = !opts.main && npm_native_installed(real_pkg_root) == Some(false);
     let mut publishing = false;
-    let registry_version = if let Some(release) = target
-        .version
-        .as_deref()
-        .filter(|release| legacy_volta_unscoped || is_newer_release(release, &current_version))
-    {
+    let registry_version = if let Some(release) = target.version.as_deref().filter(|release| {
+        legacy_volta_unscoped || missing_native || is_newer_release(release, &current_version)
+    }) {
         match read_npm_release_version(spawn_fn, &install, opts.cwd, opts.env) {
             Ok(version) => {
                 publishing = version.as_deref().is_none_or(|version| is_newer_release(release, version));
                 if publishing {
                     let _ = writeln!(stderr, "pdd {release} is still publishing to npm. Try again in a few minutes.");
+                } else if missing_native && version.as_deref().is_some_and(|v| is_newer_release(&current_version, v)) {
+                    let _ = writeln!(stderr, "npm does not yet serve pdd {current_version} to restore its native engine. Try again in a few minutes.");
+                    publishing = true;
                 }
                 version
             }
@@ -1230,6 +1268,9 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     } else {
         None
     };
+    let repair_current = missing_native
+        && !legacy_volta_unscoped
+        && registry_version.as_deref() == Some(&current_version);
     let mut cli_updated = false;
     let spec = if opts.main {
         let _ = writeln!(stderr, "Warning: --main installs PDD from source without a native engine. agy launch and account enrollment will not work.");
@@ -1238,7 +1279,8 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         registry_version
             .as_deref()
             .filter(|version| {
-                is_newer_release(version, &current_version)
+                repair_current
+                    || is_newer_release(version, &current_version)
                     || (legacy_volta_unscoped && !is_newer_release(&current_version, version))
             })
             .map(|version| format!("@promptdriven/pdd@{version}"))
@@ -1271,7 +1313,13 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
             }
         }
         let attempt = run_npm_action(
-            spawn_fn, &install, "install", spec, opts.cwd, opts.env, 120000,
+            spawn_fn,
+            &install,
+            if repair_current { "repair" } else { "install" },
+            spec,
+            opts.cwd,
+            opts.env,
+            120000,
         );
         if !attempt.ok {
             let retry_install = format_npm_install_command(&install, spec);
@@ -1329,6 +1377,14 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
                 current_version.clone()
             }
         });
+
+    if repair_current && npm_native_installed(&target_pkg_root) != Some(true) {
+        let reason = format!("npm reinstalled pdd {to_version}, but the native engine is still unavailable. Check the platform package and retry pdd update.");
+        return CliUpdateResult {
+            cli_updated,
+            ..fail(stderr, &reason, Some(current_version), Some(to_version))
+        };
+    }
 
     let state_root = opts
         .state_home
@@ -1445,7 +1501,12 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         );
     }
 
-    if cli_updated {
+    if repair_current {
+        let _ = writeln!(
+            stdout,
+            "Reinstalled pdd {to_version} from npm to restore the native engine."
+        );
+    } else if cli_updated {
         let label = if opts.main {
             "main"
         } else if registry_version == target.version {

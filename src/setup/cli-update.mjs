@@ -17,6 +17,7 @@ import {
   resolveInstalledRoot,
   scrubVoltaEnv,
 } from '../shared/install-kind.mjs';
+import { detectPlatform, resolveNativeBinary } from '../shared/native-launcher.mjs';
 import { PACKAGE_ROOT } from '../shared/package-root.mjs';
 import { resolvePddStateBase } from '../shared/state-dir.mjs';
 
@@ -89,7 +90,9 @@ export async function resolveMainCommitTarget(options = {}) {
 }
 
 function runNpmAction(spawnImpl, install, action, spec, env, timeout = 120000) {
-  const invocation = npmCommandForInstall(install, action, spec, env);
+  const repairing = action === 'repair';
+  const invocation = npmCommandForInstall(install, repairing ? 'install' : action, spec, env);
+  if (repairing) invocation.args.splice(-1, 0, '--include=optional');
   const res = spawnImpl(invocation.command, invocation.args, { encoding: 'utf8', timeout, env: invocation.env });
   const ok = (res?.status ?? res?.code ?? ((res?.error || res?.signal) ? 1 : 0)) === 0;
   const sigNote = res?.signal ? `killed by ${res.signal}` : '';
@@ -226,9 +229,12 @@ export async function runCliUpdate({
   const spawnImpl = spawnSyncImpl ?? nativeSpawnSync;
   const isVolta = install.kind === 'volta';
   const legacyVoltaUnscoped = isVolta && (install.isLegacyUnscoped || hasLegacyUnscopedPdd(install, { fs, uid: ports.uid }));
+  const nativePlatform = { platform: ports.platform, arch: ports.arch };
+  const hasNative = pkgRoot => resolveNativeBinary('pdd', { pkgRoot, env: {}, ...nativePlatform }) !== null;
+  const missingNative = !main && detectPlatform(nativePlatform.platform, nativePlatform.arch) && !hasNative(install.realPackageRoot);
   let registryVersion;
   let publishing = false;
-  if (!main && (legacyVoltaUnscoped || isNewerRelease(target.version, currentVersion))) {
+  if (!main && (legacyVoltaUnscoped || missingNative || isNewerRelease(target.version, currentVersion))) {
     try {
       registryVersion = readNpmReleaseVersion(spawnImpl, install, env);
     } catch (error) {
@@ -237,13 +243,17 @@ export async function runCliUpdate({
     publishing = !registryVersion || isNewerRelease(target.version, registryVersion);
     if (publishing) {
       writeLine(stderr, `pdd ${target.version} is still publishing to npm. Try again in a few minutes.`);
+    } else if (missingNative && isNewerRelease(currentVersion, registryVersion)) {
+      writeLine(stderr, `npm does not yet serve pdd ${currentVersion} to restore its native engine. Try again in a few minutes.`);
+      publishing = true;
     }
   }
+  const repairCurrent = missingNative && !legacyVoltaUnscoped && registryVersion === currentVersion;
   const canMigrate = legacyVoltaUnscoped && !isNewerRelease(currentVersion, registryVersion);
   const spec = main ? target.spec : `@promptdriven/pdd@${registryVersion}`;
   const releaseLabel = registryVersion === target.version ? target.ref : 'npm';
   let cliUpdated = false;
-  if (main || registryVersion && (canMigrate || isNewerRelease(registryVersion, currentVersion))) {
+  if (main || repairCurrent || registryVersion && (canMigrate || isNewerRelease(registryVersion, currentVersion))) {
     if (main) writeLine(stderr, 'Warning: --main installs PDD from source without a native engine. agy launch and account enrollment will not work.');
     if (legacyVoltaUnscoped) {
       const uninstall = runNpmAction(spawnImpl, install, 'uninstall', 'pdd', env, 60000);
@@ -255,7 +265,7 @@ export async function runCliUpdate({
         );
       }
     }
-    const attempt = runNpmAction(spawnImpl, install, 'install', spec, env, 120000);
+    const attempt = runNpmAction(spawnImpl, install, repairCurrent ? 'repair' : 'install', spec, env, 120000);
     if (!attempt.ok) {
       const retryInstall = formatNpmInstallCommand(install, spec);
       if (/\bEEXIST\b/.test(attempt.raw)) {
@@ -270,6 +280,9 @@ export async function runCliUpdate({
     ? resolveInstalledRoot(install, install.realPackageRoot, fs)
     : install.realPackageRoot;
   const toVersion = readJson(join(targetPkgRoot, 'package.json'), fs)?.version ?? (cliUpdated && registryVersion ? registryVersion : currentVersion);
+  if (repairCurrent && !hasNative(targetPkgRoot)) {
+    return { ...fail(`npm reinstalled pdd ${toVersion}, but the native engine is still unavailable. Check the platform package and retry pdd update.`, currentVersion, toVersion), cliUpdated };
+  }
   const stateRoot = ports.stateHome ? join(ports.stateHome, 'pdd') : resolvePddStateBase(env);
   for (const cachePath of new Set([join(stateRoot, 'release-check.json'), join(resolvePddStateBase(env), 'release-check.json')])) {
     try { fs.rmSync(cachePath, { force: true }); } catch {}
@@ -335,7 +348,8 @@ export async function runCliUpdate({
     failedSkills = fallback.failedSkills;
   }
 
-  if (cliUpdated) writeLine(stdout, `Updated pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : releaseLabel}).`);
+  if (repairCurrent) writeLine(stdout, `Reinstalled pdd ${toVersion} from npm to restore the native engine.`);
+  else if (cliUpdated) writeLine(stdout, `Updated pdd ${currentVersion} -> ${toVersion} (${main ? 'main' : releaseLabel}).`);
   else if (publishing) writeLine(stdout, `Kept pdd ${toVersion}.`);
   else if (!updatedSkills.length && !updatedMcp.length && !skippedSkills.length && !failedSkills.length && !delegatedLines.length) {
     writeLine(stdout, `pdd ${toVersion} is already up to date. PDD skills are current.`);

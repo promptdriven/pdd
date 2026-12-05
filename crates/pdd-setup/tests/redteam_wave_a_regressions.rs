@@ -677,11 +677,29 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
 fn npm_release_update_waits_for_publication_without_installing_source() {
     use std::cell::RefCell;
 
-    for (current, registry, expected_spec) in [
-        ("0.1.61", Some("0.1.61"), None),
-        ("0.1.60", Some("0.1.61"), Some("@promptdriven/pdd@0.1.61")),
-        ("0.1.61", None, None),
-        ("0.1.62", Some("0.1.61"), None),
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        _ => return,
+    };
+    for (current, registry, expected_spec, repair) in [
+        ("0.1.61", Some("0.1.61"), None, false),
+        (
+            "0.1.60",
+            Some("0.1.61"),
+            Some("@promptdriven/pdd@0.1.61"),
+            false,
+        ),
+        ("0.1.61", None, None, false),
+        ("0.1.62", Some("0.1.61"), None, false),
+        (
+            "0.1.63",
+            Some("0.1.63"),
+            Some("@promptdriven/pdd@0.1.63"),
+            true,
+        ),
     ] {
         let tmp = tempdir().unwrap();
         let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
@@ -695,6 +713,14 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
             .unwrap();
         };
         write_version(current);
+        let native_bin = package
+            .join("node_modules/@promptdriven")
+            .join(format!("pdd-{platform}"))
+            .join("bin")
+            .join(binary);
+        if !repair {
+            write_fake_native_binary(&native_bin, b"\x7fELF");
+        }
 
         let calls = RefCell::new(Vec::new());
         let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.63"}]));
@@ -715,7 +741,13 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                 }
                 "install" => {
                     assert_eq!(args.last().map(String::as_str), expected_spec);
-                    assert!(!args.iter().any(|arg| arg.starts_with("--allow-git")));
+                    assert!(!args
+                        .iter()
+                        .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
+                    assert_eq!(args.iter().any(|arg| arg == "--include=optional"), repair);
+                    if repair {
+                        write_fake_native_binary(&native_bin, b"\x7fELF");
+                    }
                     write_version(registry.unwrap());
                     "exit 0".into()
                 }
@@ -750,8 +782,14 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
         );
         let warning = String::from_utf8(err).unwrap().to_ascii_lowercase();
         assert_eq!(result.exit_code, 0, "{warning}");
-        assert!(warning.contains("0.1.63") && warning.contains("publishing"));
-        assert!(warning.contains("try again") && warning.contains("few minutes"));
+        if repair {
+            assert!(warning.is_empty(), "{warning}");
+            assert!(native_bin.is_file());
+            assert!(String::from_utf8(out).unwrap().contains("native engine"));
+        } else {
+            assert!(warning.contains("0.1.63") && warning.contains("publishing"));
+            assert!(warning.contains("try again") && warning.contains("few minutes"));
+        }
         assert_eq!(result.cli_updated, expected_spec.is_some());
         assert_eq!(
             result.to_version.as_deref(),
