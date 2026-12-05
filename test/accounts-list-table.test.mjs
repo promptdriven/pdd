@@ -17,8 +17,7 @@ function seat(label, fields = {}) {
   return { account_id: label, label, provider: 'codex', state: 'ready', is_owner: true, ...fields };
 }
 
-async function fixture(t) {
-  const records = [
+async function fixture(t, records = [
     seat('extra', { provider: 'extra' }),
     seat('paused-cx', { state: 'paused' }),
     seat('sign-in-cx', { state: 'reauth_required', five_hour_used_percent: 23, weekly_used_percent: 29,
@@ -45,7 +44,7 @@ async function fixture(t) {
     seat('agy-sign-in', { provider: 'agy', state: 'reauth_required', is_owner: false, owner_login: 'teammate' }),
     seat('legacy+label', { provider: 'agy', state: 'reauth_required' }),
     seat('missing-label', { label: null, provider: 'agy', state: 'reauth_required' }),
-  ];
+  ]) {
   const pendingInvites = [
     { account_id: 'other', invite_id: 'new-invite', label: 'guest', provider: 'claude' },
     { account_id: 'fast-cx', invite_id: 'listed-invite' },
@@ -128,6 +127,41 @@ for (const [binary, implementation] of implementations) {
     const utc = await invoke(['accounts', 'list'], { binary, env: { TZ: 'UTC' } });
     assert.match(utc, /Thu 12\/10 20:19/);
     assert.deepEqual(requests, Array(2).fill(['GET', '/v1/accounts?refresh=true']));
+  });
+
+  test(`accounts distinguishes unknown and observed quota (${implementation})`, async t => {
+    const observed = '2026-12-08T20:12:34Z';
+    const { invoke, requests } = await fixture(t, [
+      seat('fallback', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0 }),
+      seat('reset-only', { provider: 'agy', five_hour_used_percent: null, weekly_used_percent: 0,
+        weekly_reset_at: '2026-12-10T20:19:00Z' }),
+      seat('observed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: null, quota_as_of: observed }),
+      seat('refreshed', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 0, refreshed_at: observed }),
+      seat('other-window', { provider: 'agy', five_hour_used_percent: 0, weekly_used_percent: 25,
+        weekly_reset_at: '2026-12-10T20:19:00Z', quota_as_of: 'invalid' }),
+      seat('masked', { provider: 'agy', state: 'reauth_required', quota_as_of: observed }),
+    ]);
+    const rows = output => Object.fromEntries(output.split('\n').filter(line => /^  [a-z][\w-]*\s+you\s+/.test(line))
+      .map(line => { const [label, ...fields] = line.trim().split(/\s+/); return [label, fields]; }));
+    const compact = await invoke(['accounts'], { binary });
+    const quotas = rows(compact);
+    assert.deepEqual(Object.keys(quotas).slice(0, 5), ['reset-only', 'refreshed', 'other-window', 'fallback', 'observed']);
+    assert.deepEqual(quotas.fallback.slice(1, 3), ['—', '—']);
+    assert.deepEqual(quotas['reset-only'].slice(1, 3), ['—', '100%']);
+    assert.deepEqual(quotas.observed.slice(1, 3), ['100%', '—']);
+    assert.deepEqual(quotas.refreshed.slice(1, 3), ['100%', '100%']);
+    assert.deepEqual(quotas['other-window'].slice(1, 3), ['—', '75%']);
+    assert.doesNotMatch(compact, iso);
+    const wide = await invoke(['accounts', '--wide'], { binary });
+    assert.match(wide, /QUOTA AS OF/);
+    assert.equal(rows(wide).observed.at(-1), '2026-12-08T20:12:34.000Z');
+    for (const label of ['fallback', 'refreshed', 'other-window', 'masked']) {
+      assert.equal(rows(wide)[label].at(-1), '—');
+    }
+    const json = JSON.parse(await invoke(['accounts', '--json'], { binary }));
+    assert.equal(json.accounts[0].weekly_left_percent, 100);
+    assert.equal(json.accounts[2].quota_as_of, observed);
+    assert.deepEqual(requests, Array(3).fill(['GET', '/v1/accounts?refresh=true']));
   });
 
   test(`accounts wide timing, original JSON contract and terminal color (${implementation})`, async t => {

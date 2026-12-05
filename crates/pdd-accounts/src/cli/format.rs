@@ -164,6 +164,10 @@ fn account_timestamp(account: &Value, key: &str) -> Option<i64> {
     account_text(account, key).and_then(parse_iso_to_epoch_ms)
 }
 
+fn quota_left(used: Option<f64>, reset: Option<i64>, observed: bool) -> Option<i64> {
+    compute_left_percent(used).filter(|left| *left != 100 || reset.is_some() || observed)
+}
+
 fn cooling_return(account: &Value, five: Option<i64>, week: Option<i64>) -> Option<i64> {
     if let Some(blocked_until) = account_timestamp(account, "cooling_until") {
         return Some(blocked_until);
@@ -190,7 +194,9 @@ struct TableAccount<'a> {
     active: Option<&'a Value>,
     label: String,
     state: &'a str,
+    five: Option<i64>,
     week: Option<i64>,
+    as_of: Option<i64>,
     wake: Option<i64>,
 }
 
@@ -314,6 +320,11 @@ pub fn render_accounts_table(
             let state = account_text(account, "state").unwrap_or("ready");
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
+            let as_of = account_timestamp(account, "quota_as_of");
+            let observed = as_of
+                .or_else(|| account_timestamp(account, "last_refresh_at"))
+                .or_else(|| account_timestamp(account, "refreshed_at"))
+                .is_some();
             let label = sanitize_status_text(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
@@ -329,9 +340,19 @@ pub fn render_accounts_table(
                         label
                     },
                     state,
-                    week: compute_left_percent(
-                        account.get("weekly_used_percent").and_then(Value::as_f64),
+                    five: quota_left(
+                        account
+                            .get("five_hour_used_percent")
+                            .and_then(Value::as_f64),
+                        five,
+                        observed,
                     ),
+                    week: quota_left(
+                        account.get("weekly_used_percent").and_then(Value::as_f64),
+                        week,
+                        observed,
+                    ),
+                    as_of,
                     wake: if state == "cooling" {
                         cooling_return(account, five, week)
                     } else {
@@ -388,14 +409,7 @@ pub fn render_accounts_table(
                         row.label
                     )),
                     Cell::text(&owner),
-                    Cell::percent(
-                        compute_left_percent(
-                            account
-                                .get("five_hour_used_percent")
-                                .and_then(Value::as_f64),
-                        )
-                        .filter(|_| !sign_in),
-                    ),
+                    Cell::percent(row.five.filter(|_| !sign_in)),
                     Cell::percent(row.week.filter(|_| !sign_in)),
                     Cell::text(date(current(account_timestamp(account, "weekly_reset_at")))),
                     Cell {
@@ -472,6 +486,7 @@ pub fn render_accounts_table(
                         } else {
                             date(expiry)
                         }),
+                        Cell::text(date(current(row.as_of))),
                     ]);
                 }
                 rows.push(cells);
@@ -516,7 +531,7 @@ pub fn render_accounts_table(
             if show_credits { "RC EXPIRES" } else { "" },
         ];
         if wide {
-            header.extend(["5H RESETS", "TOKEN REFRESH", "TOKEN EXPIRES"]);
+            header.extend(["5H RESETS", "TOKEN REFRESH", "TOKEN EXPIRES", "QUOTA AS OF"]);
         }
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
         let mut widths = header.iter().map(Cell::width).collect::<Vec<_>>();
