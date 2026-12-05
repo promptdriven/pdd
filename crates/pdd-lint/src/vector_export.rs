@@ -1,6 +1,3 @@
-use crate::rules::scenario_hygiene::{
-    evaluate_scenario_hygiene, ScenarioHygieneConfig, DEFAULT_SCENARIO_MAX_STEPS,
-};
 use pdd_core::scenario::compile_scenario;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_root;
@@ -14,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const FORMAL_VECTORS_SCHEMA: &str = "pdd.formal-vectors.v1";
 pub const FORMAL_EXPORT_RESULT_SCHEMA: &str = "pdd.formal-vectors-export.v1";
-pub const DEFAULT_EXPORT_MAX_STEPS: usize = DEFAULT_SCENARIO_MAX_STEPS;
+pub const DEFAULT_EXPORT_MAX_STEPS: usize = 15;
 
 const EXACT_BIGINT_SENTINEL: &str = "\u{0000}__PDD_EXACT_BIGINT__:";
 
@@ -1353,15 +1350,6 @@ pub fn export_formal_vectors(
                         .to_string(),
                 ),
             ));
-        }
-
-        let hygiene = evaluate_scenario_hygiene(
-            &doc,
-            chunk_path,
-            ScenarioHygieneConfig::new(Some(opts.max_steps), None),
-        );
-        if let Some(finding) = hygiene.finding() {
-            all_warnings.push(finding.detail().to_string());
         }
 
         let text = format!("{}\n", stringify_exact_json_pretty(&doc));
