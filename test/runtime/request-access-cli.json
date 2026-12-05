@@ -1,0 +1,179 @@
+{
+  "entry_path": "prompts/cli/request-access.prompt.md",
+  "initial_world": {
+    "port_calls": {
+      "status": 0,
+      "submit": 0
+    }
+  },
+  "simulation": {
+    "access.status": {
+      "action": "fixture.lookup",
+      "world_pointer": "/port_calls/status",
+      "cases": [
+        {
+          "args": {},
+          "call_index": 1,
+          "result": {
+            "status": "not_requested",
+            "github_login": "newdev",
+            "source": null,
+            "requested_at": null,
+            "reviewed_at": null,
+            "rejection_reason": null,
+            "tos_accepted_at": null,
+            "tos_version": null,
+            "current_terms_version": "v1"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 2,
+          "result": {
+            "status": "rejected",
+            "github_login": "newdev",
+            "source": "cli",
+            "requested_at": "2026-12-03T18:00:00Z",
+            "reviewed_at": "2026-12-04T18:00:00Z",
+            "rejection_reason": "Please describe how the invoice agent will be used.",
+            "tos_accepted_at": "2026-12-03T18:00:00Z",
+            "tos_version": "v1",
+            "current_terms_version": "v1"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 3,
+          "result": {
+            "status": "pending",
+            "github_login": "newdev",
+            "source": "cli",
+            "requested_at": "2026-12-03T18:00:00Z",
+            "reviewed_at": null,
+            "rejection_reason": null,
+            "tos_accepted_at": "2026-12-03T18:00:00Z",
+            "tos_version": "v1",
+            "current_terms_version": "v1"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 4,
+          "result": {
+            "status": "approved",
+            "github_login": "newdev",
+            "source": "cli",
+            "requested_at": "2026-12-03T18:00:00Z",
+            "reviewed_at": "2026-12-04T18:00:00Z",
+            "rejection_reason": null,
+            "tos_accepted_at": "2026-12-03T18:00:00Z",
+            "tos_version": "v1",
+            "current_terms_version": "v1"
+          }
+        }
+      ],
+      "result_template": null,
+      "result_value_pointer": ""
+    },
+    "access.submit": {
+      "action": "fixture.lookup",
+      "world_pointer": "/port_calls/submit",
+      "cases": [
+        {
+          "args": {
+            "accept_terms": true,
+            "terms_version": "v1",
+            "use_case": "business"
+          },
+          "call_index": 1,
+          "result": {
+            "status": "pending",
+            "github_login": "newdev",
+            "source": "cli",
+            "requested_at": "2026-12-03T18:00:00Z",
+            "reviewed_at": null,
+            "rejection_reason": null,
+            "tos_accepted_at": "2026-12-03T18:00:00Z",
+            "tos_version": "v1",
+            "current_terms_version": "v1"
+          }
+        }
+      ],
+      "result_template": null,
+      "result_value_pointer": ""
+    }
+  },
+  "steps": [
+    {
+      "id": "submit",
+      "op": "main",
+      "input": {
+        "argv": [
+          "--accept-terms",
+          "--use-case",
+          "business"
+        ],
+        "interactive": false
+      },
+      "checks": {
+        "1": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "pending"],
+          ["calls", "access.submit", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "missing-consent",
+      "op": "main",
+      "input": {
+        "argv": [
+          "--use-case",
+          "business"
+        ],
+        "interactive": false
+      },
+      "checks": {
+        "2": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "access.submit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "status",
+      "op": "main",
+      "input": {
+        "argv": [
+          "--status"
+        ],
+        "interactive": false
+      },
+      "checks": {
+        "3": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "Please describe how the invoice agent will be used."],
+          ["calls", "access.submit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "wait",
+      "op": "main",
+      "input": {
+        "argv": [
+          "--wait"
+        ],
+        "interactive": false
+      },
+      "checks": {
+        "4": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "approved"],
+          ["calls", "access.status", "=", 2],
+          ["calls", "access.submit", "=", 0]
+        ]
+      }
+    }
+  ]
+}
