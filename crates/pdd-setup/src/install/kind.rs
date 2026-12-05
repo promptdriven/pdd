@@ -130,6 +130,18 @@ impl InstallClassification {
     }
 }
 
+/// The update command for a Python install (for example `uv tool upgrade pdd-cli`).
+/// Returns `None` for other install kinds, where `pdd update` applies.
+pub fn python_update_command(
+    package_root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    package_root
+        .map(|root| classify_install_kind(root, env, None))
+        .filter(|install| install.kind == "pypi")
+        .and_then(|install| install.hint)
+}
+
 pub fn classify_install_kind(
     package_root: &Path,
     env: &BTreeMap<String, String>,

@@ -109,6 +109,7 @@ fn p0_02_classify_native_binary_standalone_and_in_npm_prefix_while_preserving_no
 
 #[test]
 fn issue_3931_python_installs_name_the_tool_that_updates_them() {
+    use pdd_setup::install::kind::python_update_command;
     use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
     let tmp = tempdir().unwrap();
     let env = BTreeMap::new();
@@ -135,6 +136,7 @@ fn issue_3931_python_installs_name_the_tool_that_updates_them() {
 
     let fetch = || Ok(json!([{ "tag_name": "v0.1.99", "draft": false }]));
     let notice = |package_root: Option<&Path>| {
+        let update_command = python_update_command(package_root, &env);
         check_release_notice(&ReleaseNoticeOptions {
             current_version: "0.1.62",
             is_version_command: true,
@@ -143,7 +145,7 @@ fn issue_3931_python_installs_name_the_tool_that_updates_them() {
             state_home: Some(tmp.path()),
             now_ms: Some(1_700_000_000_000),
             fetch_override: Some(Some(&fetch)),
-            package_root,
+            update_command: update_command.as_deref(),
         })
         .unwrap()
     };

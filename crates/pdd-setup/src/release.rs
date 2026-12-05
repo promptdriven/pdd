@@ -145,7 +145,8 @@ pub struct ReleaseNoticeOptions<'a> {
     pub state_home: Option<&'a Path>,
     pub now_ms: Option<i64>,
     pub fetch_override: Option<Option<ReleaseFetchFn<'a>>>,
-    pub package_root: Option<&'a Path>,
+    /// Command shown in the notice; `None` means `pdd update`.
+    pub update_command: Option<&'a str>,
 }
 
 pub fn check_release_notice(opts: &ReleaseNoticeOptions<'_>) -> Option<String> {
@@ -248,12 +249,7 @@ pub fn check_release_notice(opts: &ReleaseNoticeOptions<'_>) -> Option<String> {
         return None;
     }
 
-    let command = opts
-        .package_root
-        .map(|root| crate::install::kind::classify_install_kind(root, opts.env, None))
-        .filter(|install| install.kind == "pypi")
-        .and_then(|install| install.hint)
-        .unwrap_or_else(|| "pdd update".to_string());
+    let command = opts.update_command.unwrap_or("pdd update");
     let message = format!(
         "A newer PDD release is available ({base_version} -> {latest_version}). To update, run: {command}"
     );
