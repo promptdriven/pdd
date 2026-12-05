@@ -328,11 +328,11 @@ impl<'a> MarkdownSections<'a> {
         let stray = outline
             .iter()
             .find(|h| h.level < section.level && !contains(h))?;
-        self.headings
-            .iter()
-            .filter(|h| h.level <= stray.level && contains(h))
-            .filter(|h| !outline.iter().any(|open| std::ptr::eq(*open, *h)))
-            .last()
+        self.headings.iter().rfind(|h| {
+            h.level <= stray.level
+                && contains(h)
+                && !outline.iter().any(|open| std::ptr::eq(*open, *h))
+        })
     }
 
     pub fn accounted_excerpt(&self, path: &str, selectors: &[String]) -> Option<String> {
