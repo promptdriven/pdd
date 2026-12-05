@@ -404,7 +404,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
   stdin = process.stdin, confirm, mcpServer, runtimeSlots, product, productPorts, gitContext,
   setupSkills,
   setupProject, initProject, projectStatus, localLint, localLintPorts = {}, proveRunner, proveRunnerPorts = {}, setupAgentMcp, autopilot, autopilotPorts = {}, metrics, metricsPorts = {}, pathDiagnostic,
-  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpdate, cliUpdatePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {} } = {}) {
+  readPackageVersion = defaultReadPackageVersion, findSkills, syncOwnedUserSkills, interpreterVersion, interpreterVersionPorts = {}, releaseNotice, releaseNoticePorts = {}, accountsCli, accountsPorts = {}, cliUpdate, cliUpdatePorts = {}, doctor, doctorPorts = {}, hostInstallWarnings, aiLint, aiLintPorts = {}, runtimeCheckReconcile, runtimeCheckReconcilePorts = {}, accessOffer } = {}) {
   let plan;
   try { plan = parseArgv(argv, { resolveTarget: word => resolveLocalDirectTarget(word, cwd) }); }
   catch (error) {
@@ -620,6 +620,12 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         } catch { /* Advisory install warning never fails setup. */ }
       }
       if (code === 0 && !update) line(stdout, 'Done! Start a new chat in any repo and type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex).');
+      if (!update && !yes && stdin?.isTTY === true && stdout?.isTTY === true) {
+        try {
+          const offer = accessOffer ?? (await import('./accounts/request-access.mjs')).offerAccessFromSetup;
+          await offer({ cwd, env, stdin, stdout });
+        } catch { /* The access offer is advisory and never fails setup. */ }
+      }
       return code;
     }
     case 'doctor': {

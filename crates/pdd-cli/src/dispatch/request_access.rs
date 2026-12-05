@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 const ENDPOINT: &str = "/v1/accounts/request-access";
 const TERMS_URL: &str = "https://promptdriven.ai/terms-of-service";
 const USE_CASES: [&str; 4] = ["personal", "business", "research", "enterprise"];
+const PRIVACY_URL: &str = "https://promptdriven.ai/privacy-policy";
+const SKIPPED: &str = "Skipped. Join later with pdd request-access.";
+const JOINED: [&str; 3] = [
+    "You're on the PDD Cloud waitlist. We review every request by hand.",
+    "Check anytime with pdd request-access --status.",
+    "Say hi on Discord: https://discord.gg/Yp4RTh8bG7",
+];
 
 fn line(text: &str) {
     let _ = write_stdout_epipe_safe(&format!("{text}\n"));
@@ -229,9 +236,111 @@ pub(super) fn run(options: &BTreeMap<String, OptionValue>, opts: &RunCliOptions<
     }
 }
 
+/// Lines `pdd setup` prints for an existing application; `None` when no request exists.
+fn setup_status_lines(snapshot: &Value) -> Option<Vec<String>> {
+    match snapshot["status"].as_str()? {
+        "approved" => Some(vec!["PDD Cloud access: approved.".to_owned()]),
+        "pending" => Some(vec![
+            "PDD Cloud access: pending review. Check with pdd request-access --status.".to_owned(),
+        ]),
+        "rejected" => {
+            let mut lines = vec!["PDD Cloud access: not approved.".to_owned()];
+            let reason = content(snapshot, "rejection_reason");
+            if !reason.is_empty() {
+                lines.push(format!("Reason: {reason}"));
+            }
+            lines.push("Update your request with pdd request-access.".to_owned());
+            Some(lines)
+        }
+        _ => None,
+    }
+}
+
+fn offer(opts: &RunCliOptions<'_>) -> Result<(), CloudAccountsError> {
+    line("Checking PDD Cloud access...");
+    let snapshot = send(opts, "GET", None, Duration::from_secs(30))?;
+    if let Some(lines) = setup_status_lines(&snapshot) {
+        lines.iter().for_each(|text| line(text));
+        return Ok(());
+    }
+    let version = content(&snapshot, "current_terms_version");
+    line(&format!(
+        "Join the PDD Cloud waitlist as @{}.",
+        content(&snapshot, "github_login")
+    ));
+    line(&format!("Terms of Service ({version}): {TERMS_URL}"));
+    line(&format!("Privacy Policy: {PRIVACY_URL}"));
+    if !matches!(
+        ask("Join and accept the Terms? [y/N] ")
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref(),
+        Some("y" | "yes")
+    ) {
+        line(SKIPPED);
+        return Ok(());
+    }
+    let Some(answer) =
+        ask("Intended use case [personal/business/research/enterprise] (personal): ")
+    else {
+        line(SKIPPED);
+        return Ok(());
+    };
+    let use_case = if answer.is_empty() {
+        "personal".to_owned()
+    } else {
+        answer.to_ascii_lowercase()
+    };
+    if !USE_CASES.contains(&use_case.as_str()) {
+        line(
+            "Skipped. Choose personal, business, research, or enterprise with pdd request-access.",
+        );
+        return Ok(());
+    }
+    let body = json!({ "accept_terms": true, "terms_version": version, "use_case": use_case });
+    let result = send(opts, "POST", Some(&body), Duration::from_secs(65))?;
+    if result["status"] == "approved" {
+        line("PDD Cloud access: approved.");
+    } else {
+        JOINED.iter().for_each(|text| line(text));
+    }
+    Ok(())
+}
+
+/// Called by `pdd setup` in a terminal. Advisory: never changes the setup exit code.
+pub(super) fn offer_from_setup(opts: &RunCliOptions<'_>) {
+    if let Err(error) = offer(opts) {
+        line(match (error.status(), error.code()) {
+            (401, _) | (_, "missing_auth_token") => {
+                "To join the PDD Cloud waitlist, sign in with gh auth login, then run pdd request-access."
+            }
+            _ => "Could not reach PDD Cloud. Join the waitlist later with pdd request-access.",
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_offer_shows_existing_status_and_asks_only_without_a_request() {
+        let lines = |value: Value| setup_status_lines(&value);
+        assert_eq!(
+            lines(json!({ "status": "approved" })),
+            Some(vec!["PDD Cloud access: approved.".to_owned()])
+        );
+        assert!(lines(json!({ "status": "pending" })).unwrap()[0].contains("pending review"));
+        assert_eq!(
+            lines(json!({ "status": "rejected", "rejection_reason": "Add detail" })),
+            Some(vec![
+                "PDD Cloud access: not approved.".to_owned(),
+                "Reason: Add detail".to_owned(),
+                "Update your request with pdd request-access.".to_owned(),
+            ])
+        );
+        assert_eq!(lines(json!({ "status": "not_requested" })), None);
+        assert!(JOINED[2].ends_with("https://discord.gg/Yp4RTh8bG7"));
+    }
 
     #[test]
     fn invalid_arguments_return_usage_before_credentials_or_transport() {
