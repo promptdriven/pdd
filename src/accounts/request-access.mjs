@@ -5,7 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { cloudAccountsRequest } from './cloud-client.mjs';
 
 const PATH = '/v1/accounts/request-access';
-const REQUEST_TIMEOUT_MS = 20_000;
+const REQUEST_TIMEOUT_MS = 65_000;
 const TERMS = 'https://promptdriven.ai/terms-of-service';
 const USE_CASES = ['personal', 'business', 'research', 'enterprise'];
 const STATUSES = ['not_requested', 'pending', 'approved', 'rejected'];

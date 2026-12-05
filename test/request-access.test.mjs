@@ -49,5 +49,5 @@ test('the last wait poll is bounded by the remaining deadline', async () => {
     },
   };
   assert.equal(await runRequestAccess({ '--wait': true }, io), 0);
-  assert.deepEqual(timeouts, [20_000, 500]);
+  assert.deepEqual(timeouts, [65_000, 500]);
 });
