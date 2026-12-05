@@ -162,7 +162,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55f24b7c4ba5a7ebce4d54e6376f89fd2e7efebcaac6c3f5825f14ffb621d031",
+  "prose_sha256": "b948f72475eccf4961cadf3ad8628c10fdebe2a56a74f981a8f086442e2f75d0",
   "entries": [
     {
       "operation": "runPdd",
