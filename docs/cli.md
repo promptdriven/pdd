@@ -243,6 +243,8 @@ Use these commands for a product with several parts. See [Build a whole product]
 
 `pdd product graph` prints the architecture graph (`pdd.arch-graph.v1`) of any repository as JSON: prompts, contracts and their linked sections, owned code, Stories, scenarios and drawings, with the product parts, boundaries and world writers when the product files exist. The same files always give the same bytes. It makes no interpreter calls.
 
+`pdd product draw [--check]` draws the pictures in `product/architecture.md` (the whole product, inside each part, saved data) and the `## Entity map` of each topic contract, from that graph and the contract tables. It replaces only those sections and keeps all other text. Big products are drawn at the part level, with the detail in link tables. `--check` writes nothing and exits 1 when a picture is out of date. It makes no interpreter calls.
+
 More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [Shared records](cli-internals.md#shared-records).
 
 </details>

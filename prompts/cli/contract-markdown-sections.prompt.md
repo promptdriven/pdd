@@ -17,6 +17,7 @@ Provide shared section selection for Runtime source capture and per-prompt contr
 - `extract(selectors: &[String], include_h1: bool) -> SectionSelection` returns `text: Option<String>`, matched `titles: Vec<String>`, and `unmatched: Vec<String>`. Empty selectors select no text.
 - `accounted_excerpt(path: &str, selectors: &[String]) -> Option<String>` adds the Runtime table of contents to the selected text, including for partial matches. An entirely unmatched selection returns `None`.
 - `project_contract(text: &str, selectors: &[String]) -> Option<String>` returns a shorter upload excerpt or `None` for a whole-file fallback.
+- `outline() -> Vec<OutlineHeading>` lists every heading in document order as `{ level, title, slug, line, end }`, where `line` is the 0-based heading line and `end` the line before which its section ends, counted in the lines the index reads. `select_heading(selector: &str) -> Option<usize>` returns the index in that outline of the first heading the selector matches with the same rules as `extract`. `heading_slug(title: &str) -> String` returns the GFM slug of a heading title before duplicate suffixes.
 - `uses_section_tools(text: &str) -> bool` checks for the two case-sensitive tool names at ASCII word boundaries.
 
 ## What must not change

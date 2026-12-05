@@ -114,6 +114,23 @@ pub struct MarkdownSections<'a> {
     full_bytes: usize,
 }
 
+/// One heading of [`MarkdownSections::outline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: usize,
+    pub title: String,
+    pub slug: String,
+    /// 0-based line of the heading.
+    pub line: usize,
+    /// The section ends before this 0-based line.
+    pub end: usize,
+}
+
+/// The GFM slug of a heading title, before duplicate suffixes.
+pub fn heading_slug(raw: &str) -> String {
+    slug(raw)
+}
+
 #[derive(Default)]
 pub struct SectionSelection {
     pub text: Option<String>,
@@ -204,6 +221,69 @@ impl<'a> MarkdownSections<'a> {
             .to_owned()
     }
 
+    /// Indexes of the headings one selector selects: an exact slug first,
+    /// otherwise every heading matched by title, base slug, collapsed
+    /// hyphens, normalized key or leading identifier.
+    fn matching(&self, selector: &str) -> Vec<usize> {
+        let raw = selector.trim_start_matches('#');
+        let decoded = raw.contains('%').then(|| percent_decode_uri(raw)).flatten();
+        let raw = decoded.as_deref().unwrap_or(raw);
+        let sel_slug = slug(raw);
+        if let Some(index) = self
+            .headings
+            .iter()
+            .position(|h| !sel_slug.is_empty() && h.slug == sel_slug)
+        {
+            return vec![index];
+        }
+        let name = title(raw).to_lowercase();
+        let norm = key(raw);
+        let collapsed = HYPHEN_RUN.replace_all(&sel_slug, "-");
+        let mut found = Vec::new();
+        for (index, heading) in self.headings.iter().enumerate() {
+            if heading.title.to_lowercase() == name
+                || (!sel_slug.is_empty() && heading.base_slug == sel_slug)
+                || (!collapsed.is_empty()
+                    && [&heading.slug, &heading.base_slug]
+                        .iter()
+                        .any(|s| HYPHEN_RUN.replace_all(s, "-") == collapsed))
+                || (!norm.is_empty() && (heading.key == norm || key(&heading.lead) == norm))
+                || (!heading.lead.is_empty() && heading.lead == name)
+            {
+                found.push(index);
+            }
+        }
+        found
+    }
+
+    /// Every heading in document order, with 0-based line numbers.
+    pub fn outline(&self) -> Vec<OutlineHeading> {
+        self.headings
+            .iter()
+            .map(|h| OutlineHeading {
+                level: h.level,
+                title: h.title.clone(),
+                slug: h.slug.clone(),
+                line: h.start,
+                end: h.end,
+            })
+            .collect()
+    }
+
+    /// The lines the index reads (BOM removed, split at LF, CRLF and CR).
+    pub fn lines(&self) -> &[&'a str] {
+        &self.lines
+    }
+
+    /// The outline index of the first heading `selector` selects.
+    pub fn select_heading(&self, selector: &str) -> Option<usize> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        self.matching(selector).first().copied()
+    }
+
     pub fn extract(&self, selectors: &[String], include_h1: bool) -> SectionSelection {
         self.select(selectors, include_h1, false)
     }
@@ -217,39 +297,11 @@ impl<'a> MarkdownSections<'a> {
         let mut matched = BTreeSet::new();
         let mut unmatched = Vec::new();
         for selector in selectors.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            let raw = selector.trim_start_matches('#');
-            let decoded = raw.contains('%').then(|| percent_decode_uri(raw)).flatten();
-            let raw = decoded.as_deref().unwrap_or(raw);
-            let sel_slug = slug(raw);
-            if let Some(index) = self
-                .headings
-                .iter()
-                .position(|h| !sel_slug.is_empty() && h.slug == sel_slug)
-            {
-                matched.insert(index);
-                continue;
-            }
-            let name = title(raw).to_lowercase();
-            let norm = key(raw);
-            let collapsed = HYPHEN_RUN.replace_all(&sel_slug, "-");
-            let mut found = false;
-            for (index, heading) in self.headings.iter().enumerate() {
-                if heading.title.to_lowercase() == name
-                    || (!sel_slug.is_empty() && heading.base_slug == sel_slug)
-                    || (!collapsed.is_empty()
-                        && [&heading.slug, &heading.base_slug]
-                            .iter()
-                            .any(|s| HYPHEN_RUN.replace_all(s, "-") == collapsed))
-                    || (!norm.is_empty() && (heading.key == norm || key(&heading.lead) == norm))
-                    || (!heading.lead.is_empty() && heading.lead == name)
-                {
-                    matched.insert(index);
-                    found = true;
-                }
-            }
-            if !found {
+            let found = self.matching(selector);
+            if found.is_empty() {
                 unmatched.push(selector.to_owned());
             }
+            matched.extend(found);
         }
         let mut sections = Vec::<&Heading>::new();
         for index in matched {
