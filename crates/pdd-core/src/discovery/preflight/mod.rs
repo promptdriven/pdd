@@ -44,6 +44,17 @@ pub struct PreflightCache {
 }
 
 impl PreflightCache {
+    fn referenced_contract_problem(
+        &mut self,
+        root: &Path,
+        visible_set: &HashSet<String>,
+        workspace: &WorkspacePolicy,
+        prompt: &PromptRead,
+    ) -> Option<PreflightProblem> {
+        self.contract_cap
+            .problem(root, visible_set, workspace, prompt)
+    }
+
     pub fn contains_prompt(&self, path: &str) -> bool {
         self.prompts.contains_key(path)
     }
@@ -621,11 +632,7 @@ fn prompt_schema_refusals_visit(
     }
     let mut calls_issues =
         plain_markdown_calls_problems(root, visible_set, &current, cache, workspace, sim_ports);
-    calls_issues.extend(
-        cache
-            .contract_cap
-            .problem(root, visible_set, workspace, &current),
-    );
+    calls_issues.extend(cache.referenced_contract_problem(root, visible_set, workspace, &current));
     let md_targets = cache.targets_for_prompt(current.path(), current.text(), visible_set);
     let mut contexts = Vec::new();
     for target in md_targets {
@@ -728,11 +735,12 @@ pub fn interface_findings(
                     PreflightProblem::new(item.path(), item.code(), item.section(), msg)
                 })
                 .collect();
-        calls_problems.extend(
-            cache
-                .contract_cap
-                .problem(root, visible_set, workspace, &prompt),
-        );
+        calls_problems.extend(cache.referenced_contract_problem(
+            root,
+            visible_set,
+            workspace,
+            &prompt,
+        ));
         let Some(iface) = prompt.interface_obj() else {
             if let Some(p) = problem {
                 out.push(p.with_path(path));

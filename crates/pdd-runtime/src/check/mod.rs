@@ -32,9 +32,9 @@ use crate::check::ergonomics::{
     select_unresolved_batch_tests,
 };
 use crate::check::modes::{
-    collect_captured_simulated_resources, run_files_preview, run_local_scenario_lint,
-    run_read_mode, run_reconcile_mode, run_reconcile_stale_mode, validate_check_mode_mix,
-    verify_batch_owner,
+    collect_captured_simulated_resources, contract_cap_exit, run_files_preview,
+    run_local_scenario_lint, run_read_mode, run_reconcile_mode, run_reconcile_stale_mode,
+    validate_check_mode_mix, verify_batch_owner,
 };
 use crate::check::outcome::{
     client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
@@ -79,9 +79,7 @@ use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{
     normalize_selection_words, run_bind_criteria, run_emit_v1,
 };
-use pdd_core::discovery::{
-    contract_cap_refusals, discover_project, select_tests, MatchedTest, NO_TESTS,
-};
+use pdd_core::discovery::{discover_project, select_tests, MatchedTest, NO_TESTS};
 use pdd_infra::git::git_root;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
@@ -690,28 +688,8 @@ pub fn run_check_ext(
             ));
             return 4;
         }
-        if !opts.lint_only {
-            let cap = contract_cap_refusals(&found, test, &mut preflight);
-            if let Some(first) = cap.first() {
-                if opts.json {
-                    let payload = serde_json::json!({
-                        "schema_version": "pdd.check.v1",
-                        "exit_code": 4,
-                        "rows": [],
-                        "reason": { "code": first.code(), "message": first.message() },
-                        "problems": cap.iter().map(|problem| problem.message()).collect::<Vec<_>>(),
-                    });
-                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-                } else {
-                    write_stderr_safe(&format!(
-                        "{}: {}: {}\n",
-                        test.path(),
-                        first.code(),
-                        first.message()
-                    ));
-                }
-                return 4;
-            }
+        if let Some(code) = contract_cap_exit(&found, test, &mut preflight, opts) {
+            return code;
         }
     }
 

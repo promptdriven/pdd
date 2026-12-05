@@ -37,6 +37,37 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+pub(crate) fn contract_cap_exit(
+    found: &DiscoveredProject,
+    test: &MatchedTest,
+    preflight: &mut PreflightCache,
+    opts: &CheckOptions,
+) -> Option<i32> {
+    if opts.lint_only {
+        return None;
+    }
+    let cap = contract_cap_refusals(found, test, preflight);
+    let first = cap.first()?;
+    if opts.json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.check.v1",
+            "exit_code": 4,
+            "rows": [],
+            "reason": { "code": first.code(), "message": first.message() },
+            "problems": cap.iter().map(|problem| problem.message()).collect::<Vec<_>>(),
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+    } else {
+        write_stderr_safe(&format!(
+            "{}: {}: {}\n",
+            test.path(),
+            first.code(),
+            first.message()
+        ));
+    }
+    Some(4)
+}
+
 pub(crate) fn run_files_preview(
     real_root: &Path,
     found: &DiscoveredProject,

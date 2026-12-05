@@ -858,6 +858,10 @@ struct MarkdownCapture {
 }
 
 impl MarkdownCapture {
+    fn next_path(&mut self) -> Option<String> {
+        self.pending.pop_first()
+    }
+
     fn record(&mut self, path: &str, fragment: Option<String>) {
         if !path.ends_with(".md") || path.ends_with(".prompt.md") || self.whole.contains(path) {
             return;
@@ -1343,7 +1347,7 @@ pub fn capture_source(
                 }
             }
         }
-        let Some(md_path) = markdown.pending.pop_first() else {
+        let Some(md_path) = markdown.next_path() else {
             break;
         };
         if !found.visible_set().contains(&md_path) || !found.workspace().allows(&md_path) {
