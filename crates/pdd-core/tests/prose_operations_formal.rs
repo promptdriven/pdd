@@ -42,6 +42,11 @@ fn preflight_refuses_operations_absent_from_the_resolved_peer() {
     let workspace = WorkspacePolicy::unconfigured();
     let targets = [
         (
+            "ledger.prompt.md",
+            include_bytes!("../../../test/fixtures/prose-operations/legacy-interface.md")
+                .as_slice(),
+        ),
+        (
             "records.prompt.md",
             include_bytes!("../../../test/fixtures/prose-operations/bullets.md").as_slice(),
         ),
@@ -62,6 +67,8 @@ fn preflight_refuses_operations_absent_from_the_resolved_peer() {
     }
 
     for (call, expected_code) in [
+        ("ledger.legacy_read", None),
+        ("ledger.prose_only", Some("unknown-target-operation")),
         ("records.records_query", None),
         ("records.missing_records", Some("unknown-target-operation")),
         ("records.records_qurey", Some("unknown-target-operation")),

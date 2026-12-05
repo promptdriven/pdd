@@ -18,3 +18,7 @@
     }
     ```
 </details>
+
+<pdd-interface>
+{"runtime":{"entries":[{"operation":"shadowed_legacy"}]}}
+</pdd-interface>
