@@ -9,9 +9,11 @@ if (major < 22) {
 } else {
   process.stdout.on('error', err => { if (err && err.code === 'EPIPE') process.exit(0); });
   import('../src/shared/native-launcher.mjs').then(async ({ runNativeOrJs }) => {
-    process.exitCode = await runNativeOrJs('pdd', process.argv.slice(2), process.env, async () => {
+    const args = process.argv.slice(2);
+    const env = args[0] === 'agy' ? { ...process.env, PDD_AGY_LAUNCHER_PID: String(process.pid) } : process.env;
+    process.exitCode = await runNativeOrJs('pdd', args, env, async () => {
       const { runPdd } = await import('../src/pdd-cli.mjs');
-      return runPdd(process.argv.slice(2));
+      return runPdd(args);
     });
   });
 }

@@ -59,6 +59,9 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
     HelpGroup {
         title: "Cloud accounts (pdd accounts --help)",
         lines: &[
+            "  pdd codex [ARGS...]             Launch codex through PDD Cloud.",
+            "  pdd claude [ARGS...]            Launch claude through PDD Cloud.",
+            "  pdd agy [ARGS...]               Launch agy through PDD Cloud.",
             "  pdd request-access                 Request PDD Cloud access",
             "  pdd accounts [list|status]     Show enrolled/shared Codex & Claude.",
             "  pdd accounts add|import        Add or import a Codex or Claude login.",

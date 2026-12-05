@@ -58,6 +58,7 @@ All existing interface declarations and transport defaults remain in force.
 - **`status [PATH...] [--files] [--changed] [--from RANGE] [--branch] [--all] [--check] [--json]` (offline repo overview, files list, and changed-code check):**
   - Calls [repo status](status.prompt.md) `runStatus({ cwd, paths, files, changed, from, branch, all, check, json }, { stdout, stderr })`. Zero network or AI calls; skips skill sync and release-notice checks.
 - **`update [--main]`:**
+  - The hidden `upgrade` alias uses exactly the same parser plan and dispatch. `pdd upgrade --help` prints the canonical `pdd update [--main]` help and exits 0 without invoking the updater.
   - Dispatches directly to [CLI update](cli-update.prompt.md) `runCliUpdate({ cwd, env, main, packageRoot }, ports)` with zero Autopilot imports.
 - **Release-notice exclusions:** skip the cached release-notice check on discovery, `--json`, `test --files` (including `--affected --files`), `setup`, `doctor`, `init`, and `status` routes.
 
@@ -162,7 +163,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "55f24b7c4ba5a7ebce4d54e6376f89fd2e7efebcaac6c3f5825f14ffb621d031",
+  "prose_sha256": "18e2a2815cf0e203b0691db42fbec45920eb31cec3f3a03b993fe03eb61b59a3",
   "entries": [
     {
       "operation": "runPdd",
@@ -1010,6 +1011,8 @@ Route `pdd test --blind-build` (before the `--target code` route) to [Blind buil
 Route `pdd test --target both` to [Both targets](target-both.prompt.md) `runTargetBoth({root: cwd, words, options, json}, {stdout, stderr, env})`. Reject test options other than `--fresh`, `--max-calls`, `--timeout` and `--json` for this route with exit 2, before any run.
 
 Dispatch local `request-access` to the [Request access](request-access.prompt.md) command with injected Accounts authentication, HTTP, terminal and clock bindings. Use its stdout, stderr and exit code. Apply that prompt's enrollment guidance only to hosted test refusals classified as PDD Cloud enrollment gates.
+
+Dispatch local `tool` plans before PDD skill sync and release notices. Call the existing [Codex wrapper](pdd-codex.prompt.md) or [Claude wrapper](pdd-claude.prompt.md) with the intact tail, CLI streams, working directory and environment in subcommand mode, and return the wrapper exit code. The agy route uses the native PDD binary with the same arguments and inherited terminal. When JavaScript is serving the CLI, report the reason native PDD is unavailable and the matching recovery guidance via the shared native launcher, and exit 1. Never run a personal tool as a fallback for native agy.
 
 Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin}, accountsPorts)`. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
 

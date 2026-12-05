@@ -12,6 +12,7 @@ Own `bin/pdd-claude.mjs` and `src/pdd-claude.mjs`. Provide a dedicated `pdd-clau
 
 ## Core behavior
 
+- **Tool subcommand:** `pdd claude` shares the wrapper runtime, account selection, sign-in protections, process and exit behavior. In this form only, stop parsing PDD flags at the first other token and preserve the entire remainder, including a `--` immediately after leading PDD flags. The hyphen form keeps its existing separator behavior.
 - **Executable entry (`bin/pdd-claude.mjs`):** Check `process.versions.node` major version is at least 22 before dynamically loading `../src/shared/native-launcher.mjs` (running the installed native Rust binary unless `PDD_USE_JS=1` is set, falling back to `../src/pdd-claude.mjs`) with `.then(...)` and assigning `process.exitCode` (zero static imports before the version check, zero top-level `await`, zero hard `process.exit`). Return exit code `127` when spawning `claude` fails with `ENOENT`.
 - **Argument handling (`parsePddClaudeArgs`):**
   - Parse optional leading `--account <label>` / `--account=<label>` (rejecting empty/whitespace-only or dash-prefixed labels with exit `2`) and `--pdd-help` before `--` and before the first non-option argument; consume `--` only when separating leading PDD flags from non-dash args or known Claude/wrapper options (preserving `--` when at index 0 or followed by an unknown dash token such as `pdd-claude -- -prompt` or `pdd-claude --account a -- -prompt`) and forward all remaining arguments to `claude`.

@@ -248,7 +248,7 @@ function parseDirectLeadingOptions(argv, { resolveTarget } = {}) {
 
 function parseRoute(route, words, allowHelp = false, { showAll = false } = {}) {
   if (route.passthrough) {
-    const forwarded = words[0] === '--' ? words.slice(1) : words;
+    const forwarded = route.local !== 'tool' && words[0] === '--' ? words.slice(1) : words;
     return Object.freeze({ commandId: route.id, local: route.local,
       operands: Object.freeze([...forwarded]), options: Object.freeze({}) });
   }
@@ -304,6 +304,7 @@ function parseWords(argv, { resolveTarget } = {}) {
     return helpFor(tail);
   }
   const matchedRoute = findRoute(argv);
+  if (matchedRoute?.local === 'tool') return parseRoute(matchedRoute, argv.slice(matchedRoute.prefix.length));
   if (matchedRoute?.passthrough) {
     if (argv.length === matchedRoute.prefix.length + 1 && HELP_WORDS.includes(argv.at(-1))) return help(matchedRoute.prefix);
     if (argv.length === matchedRoute.prefix.length + 2

@@ -22,8 +22,8 @@ const parse = argv => { try { return { plan: parseArgv(argv) }; } catch (error) 
 const oracle = (command, tail) => ['try', 'simulate', 'sim'].includes(command)
   ? [command, '<PROMPT.md|STORY>']
   : tail.includes('--lint') ? ['check --lint', 'lint'] : ['check', 'test'];
-const QUIET = [{ quiet: ['-V'], main: ['--version'] }];
-const HEADS = { '--version': [[], ['extra']] };
+const QUIET = [{ quiet: ['-V'], main: ['--version'] }, { quiet: ['upgrade'], main: ['update'] }];
+const HEADS = { '--version': [[], ['extra']], update: [[], ['--main']] };
 
 // The input range: every option of the check, lint, and direct try routes, each without a value, with a good value and with bad values.
 function optionSamples() {
@@ -122,7 +122,7 @@ test('removed names run nothing on runPdd', async t => {
 });
 
 test('unknown command diagnostics also apply to help requests', async () => {
-  for (const command of ['upgrade', 'statis']) {
+  for (const command of ['statis']) {
     for (const flags of [[], ['--help'], ['-h'], ['-help']]) {
       const argv = [command, ...flags];
       const stdout = sink(), stderr = sink();
@@ -140,7 +140,7 @@ function helpArgvs() {
   const prefixes = new Map();
   for (const route of PUBLIC_COMMAND_ROUTES) for (let length = 1; length <= route.prefix.length; length++) {
     const prefix = route.prefix.slice(0, length);
-    if (!['help', '--version'].includes(prefix[0])) prefixes.set(words(prefix), prefix);
+    if (!['help', '--version'].includes(prefix[0]) && route.local !== 'tool') prefixes.set(words(prefix), prefix);
   }
   const list = [[], ['--help'], ['-h'], ['help'], ['.', '--help'], ['.', '-h'], ['help', '.']];
   for (const prefix of [...prefixes.values(), ...QUIET.map(item => item.quiet)]) {
@@ -176,7 +176,7 @@ function completionChoices(t, script, shell, contexts) {
   return blocks.map(block => block.split('\n').filter(Boolean));
 }
 const SHELLS = ['bash', ...(spawnSync('zsh', ['-fc', 'true']).status === 0 ? ['zsh'] : [])];
-const NOT_OFFERED = [['check'], ['try'], ['sim'], ['simulate'], ['workflow']];
+const NOT_OFFERED = [['upgrade'], ['check'], ['try'], ['sim'], ['simulate'], ['workflow']];
 function completionContexts() {
   const contexts = new Map(), add = context => contexts.set(words(context), context);
   add([]); add(['help']);

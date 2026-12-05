@@ -187,18 +187,21 @@ More detail: [Version details](cli-internals.md#version-details), [Formal-to-vec
 Most people do not need these commands. Open a group to see its table.
 
 <details>
-<summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd-codex</code>, <code>pdd-claude</code></summary>
+<summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
 `pdd accounts` manages Codex and Claude logins in PDD Cloud. Your own `~/.codex/auth.json` and `~/.claude` settings stay untouched. PDD never spends a usage-reset credit.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |
 |---|---|
+| `pdd codex [ARGS...]` | Launch codex through PDD Cloud. |
+| `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
+| `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
 | `pdd accounts [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts list [--json]` | List enrolled and shared Cloud accounts, active selection, 5-hour and weekly usage windows, refresh status, and pending invites. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
-| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd-agy to use an enrolled agy account. |
-| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd-agy to use an enrolled agy account. |
+| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account. |
+| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. |
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
@@ -217,12 +220,9 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 
-Two launchers start your installed agent through a PDD Cloud account:
+Run `pdd codex resume`, `pdd claude`, or `pdd agy` to use a PDD Cloud account with your installed tool. Put `--account LABEL` or `--account=LABEL` first to pin a seat. Put `--pdd-help` first for wrapper help. Tool flags such as `--help` and `--version` go to the tool. Antigravity requires native PDD.
 
-| Command | What it does |
-|---|---|
-| `pdd-codex [CODEX_ARGS...]` | Start your installed `codex` through PDD Cloud. `--account LABEL` pins one account. `pdd-codex logout` ends the lease. |
-| `pdd-claude [CLAUDE_ARGS...]` | Start your installed `claude` through PDD Cloud. `--account LABEL` pins one account. `pdd-claude logout` ends the lease. |
+The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd codex logout` or `pdd claude logout` to end the shared Cloud lease.
 
 More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
 
@@ -250,8 +250,6 @@ More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-inte
 Run `pdd test --explain-bindings STORY` before a check. It shows which test data each step uses, and it makes no paid call. Exit 4 means that a binding is missing. Exit 0 means that the local plan is complete.
 
 More detail: [Explain resource bindings](cli-internals.md#explain-resource-bindings).
-
-Run `pdd-agy [AGY_ARGS...]` to use your Cloud Antigravity account. Use `pdd-agy --account LABEL [AGY_ARGS...]` to pin a seat and `pdd-agy --pdd-help` for wrapper help. The command requires the native package.
 
 ## More detail
 
