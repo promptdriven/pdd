@@ -43,6 +43,16 @@
       ]
     },
     {
+      "step_id": "upgrade-shows-update-help",
+      "entry_path": "prompts/cli/pdd-cli.prompt.md",
+      "operation": "runPdd",
+      "input": {"argv": ["upgrade", "--help"]},
+      "checks": [
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update [--main]"},
+        {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
+      ]
+    },
+    {
       "step_id": "test-help-keeps-check-options",
       "entry_path": "prompts/cli/pdd-cli.prompt.md",
       "operation": "runPdd",

@@ -402,6 +402,22 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    if plan.local == "tool" {
+        use pdd_accounts::wrappers::{
+            agy::run_pdd_agy_subcommand, claude::run_pdd_claude_subcommand,
+            codex::run_pdd_codex_subcommand,
+        };
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let run = match plan.command_id.as_str() {
+            "agy" => run_pdd_agy_subcommand,
+            "claude" => run_pdd_claude_subcommand,
+            "codex" => run_pdd_codex_subcommand,
+            _ => unreachable!("tool route without a wrapper"),
+        };
+        return run(&plan.operands, opts.cwd, opts.env, &mut stdout, &mut stderr);
+    }
+
     if plan.local == "version" {
         for msg in path_diagnostic(
             opts.package_root,

@@ -1,5 +1,6 @@
 //! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
 
+mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
@@ -11,13 +12,14 @@ pub mod reset_advisory;
 pub mod share;
 pub mod status_sync;
 
+use accounts_table::render_accounts_table;
 use auto_switch::{refresh_installed_auto_switch_blocks, run_auto_command};
 use enroll::{
     apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
     EnrollCommandInput,
 };
 use format::{
-    account_display_state, format_account_quota_summary, render_accounts_table, sanitize_label,
+    account_display_state, format_account_quota_summary, sanitize_label,
     with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -771,16 +773,21 @@ fn dispatch_accounts_inner(
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
                 });
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                redact_secrets(
+                    &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
+                    &[],
+                )
             } else {
                 render_accounts_table(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
                     now_ms,
+                    opt_flag(input.options, "--wide"),
+                    input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
-            Ok(AccountsCliResult::new(0, redact_secrets(&msg, &[])))
+            Ok(AccountsCliResult::new(0, msg))
         }
         "status" => {
             let (code, msg) = run_status_command(

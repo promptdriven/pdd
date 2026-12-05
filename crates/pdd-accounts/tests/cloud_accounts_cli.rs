@@ -633,11 +633,11 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     // 3. List & status (table + --json)
     let (code_list, msg_list) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(code_list, 0);
-    assert!(msg_list.contains("LABEL"));
+    assert!(msg_list.starts_with("CODEX"));
     assert!(msg_list.contains("alice"));
     assert!(msg_list.contains("bob-pro"));
     assert!(msg_list.contains("cl-work"));
-    assert!(msg_list.contains("88% left"));
+    assert!(msg_list.split_whitespace().any(|field| field == "88%"));
 
     let (code_lj, msg_lj) = run_cmd(
         "accounts.list",

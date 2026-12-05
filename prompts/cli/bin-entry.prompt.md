@@ -10,7 +10,7 @@ Static imports load before any code runs, and newer syntax fails to parse on an 
 
 ## Then run the command
 
-Load `runNativeOrJs` from `../src/shared/native-launcher.mjs` to execute the platform-native Rust binary when installed (falling back to the local public `runPdd`, or bypassing native resolution immediately when `PDD_USE_JS=1` is set), pass process.argv.slice(2), and assign the returned integer to process.exitCode. The entry installs no skills: only `pdd setup` does that.
+Load `runNativeOrJs` from `../src/shared/native-launcher.mjs` to execute the platform-native Rust binary when installed (falling back to the local public `runPdd`, or bypassing native resolution immediately when `PDD_USE_JS=1` is set), pass process.argv.slice(2), and assign the returned integer to process.exitCode. For an argv beginning with `agy`, pass the npm launcher PID in `PDD_AGY_LAUNCHER_PID` to support native session cleanup if the parent dies. The entry installs no skills: only `pdd setup` does that.
 
 ## Dependencies
 

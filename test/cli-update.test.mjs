@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hasLegacyUnscopedPdd, runCliUpdate } from '../src/setup/cli-update.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { PDD_SKILL_NAMES } from '../src/skills-install.mjs';
+import { detectPlatform } from '../src/shared/native-launcher.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const captureStream = () => ({ text: '', write(s) { this.text += s; } });
@@ -23,7 +24,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const binDir = join(prefix, 'bin');
   const competingPrefix = join(sandbox, 'competing');
   const competingBin = join(competingPrefix, 'bin/pdd');
-  const env = { HOME: home, PATH: binDir };
+  const env = { HOME: home, PATH: binDir, PDD_USE_JS: '1' };
   const updatePorts = {
     uid: process.getuid(),
     // Install discovery also checks system directories and login shells outside PATH.
@@ -67,6 +68,13 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const spawnSyncImpl = (file, args, opts) => {
     spawned.push([file, ...args]);
     if (file === 'npm') {
+      if (args[0] === 'view') return { status: 0, stdout: JSON.stringify(targetVersion) };
+      if (args.includes('--include=optional')) {
+        const platform = detectPlatform();
+        const nativeDir = join(globalPkg, 'bin/native', platform.key);
+        mkdirSync(nativeDir, { recursive: true });
+        writeFileSync(join(nativeDir, `pdd${platform.ext}`), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      }
       writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: targetVersion, bin: { pdd: 'bin/pdd.mjs' } }));
       return { status: 0, stdout: 'updated\n', stderr: '' };
     }
@@ -111,6 +119,26 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   assert.equal(existsSync(join(home, '.agents/skills/pdd-feature')), false);
   assert.equal(readFileSync(join(home, '.agents/skills/pdd-autopilot/SKILL.md'), 'utf8'), 'user custom autopilot\n');
   assert.equal(readFileSync(join(home, '.codex/skills/finish-pr/SKILL.md'), 'utf8'), 'user custom finish-pr\n');
+
+  // A same-version source install must get its missing native package from npm.
+  if (detectPlatform()) {
+    spawned.length = 0;
+    const outRepair = captureStream(), errRepair = captureStream();
+    const repair = await runCliUpdate({
+      env, stdout: outRepair, stderr: errRepair, spawnSyncImpl, fetchImpl,
+      packageRoot: globalPkg, home, cwd: repoDir,
+    }, updatePorts);
+    assert.equal(repair.exitCode, 0, errRepair.text);
+    assert.equal(repair.cliUpdated, true);
+    assert.equal(repair.fromVersion, targetVersion);
+    assert.equal(repair.toVersion, targetVersion);
+    const npm = spawned.filter(([command]) => command === 'npm');
+    assert.deepEqual(npm.map(([, action]) => action), ['view', 'install']);
+    assert.equal(npm[1].at(-1), `@promptdriven/pdd@${targetVersion}`);
+    assert.ok(npm[1].includes('--include=optional'));
+    assert.ok(!npm[1].includes('--force'));
+    assert.match(outRepair.text, /reinstall.*native engine/i);
+  }
 
   // 2. Repeated update skips npm and delegates cleanly to `setup --update` (already current).
   spawned.length = 0;
@@ -165,6 +193,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
     cwd: repoDir,
   }, updatePorts);
   assert.equal(resMain.exitCode, 0, errMain.text);
+  assert.match(errMain.text, /source.*native engine.*agy/i);
   assert.ok(spawned.some(cmd => cmd[0] === 'npm' && cmd.includes('--ignore-scripts') && cmd.includes('--allow-git=root') && cmd.includes('github:promptdriven/pdd#0123456789abcdef0123456789abcdef01234567')));
   assert.ok(!spawned.some(cmd => cmd.includes('github:promptdriven/pdd#main')));
 
@@ -174,41 +203,43 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   mkdirSync(dirname(competingBin), { recursive: true });
   symlinkSync(join(competingPkg, 'bin/pdd.mjs'), competingBin);
 
-  // 4. Release channel registry failure falls back to github: tag WITH --allow-git=root (primary registry attempt has NO --allow-git).
-  writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
-  const fallbackNpmCalls = [];
-  const outFb = captureStream(), errFb = captureStream();
-  const resFb = await runCliUpdate({
-    env,
-    stdout: outFb,
-    stderr: errFb,
-    fetchImpl,
-    spawnSyncImpl: (file, args, opts) => {
-      if (file === 'npm') {
-        fallbackNpmCalls.push(args);
-        const spec = args.at(-1);
-        if (spec.startsWith('@promptdriven/pdd@')) {
-          return { status: 1, stdout: '', stderr: 'npm error E404 Not Found' };
-        }
-        if (!args.includes('--allow-git=root')) {
-          return { status: 1, stdout: '', stderr: 'npm error code EALLOWGIT' };
-        }
-        writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: targetVersion, bin: { pdd: 'bin/pdd.mjs' } }));
-        return { status: 0, stdout: 'added 2 packages\n', stderr: '' };
-      }
-      return realSpawnSync(file, args, opts);
-    },
-    packageRoot: globalPkg,
-    home,
-    cwd: repoDir,
-  }, updatePorts);
-  assert.equal(resFb.exitCode, 0, errFb.text);
-  assert.equal(fallbackNpmCalls.length, 2);
-  assert.equal(fallbackNpmCalls[0].at(-1), `@promptdriven/pdd@${targetVersion}`);
-  assert.equal(fallbackNpmCalls[0].some(a => a.startsWith('--allow-git')), false);
-  assert.equal(fallbackNpmCalls[1].at(-1), `github:promptdriven/pdd#alpha-v${targetVersion}`);
-  assert.ok(fallbackNpmCalls[1].includes('--allow-git=root'));
-  assert.ok(errFb.text.includes(competingBin), errFb.text);
+  // 4. Either spelling can keep the installed release or upgrade to the npm release during publication.
+  for (const [name, available] of [['update', '0.1.12'], ['upgrade', '0.1.13'], ['upgrade', null]]) {
+    writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.12', bin: { pdd: 'bin/pdd.mjs' } }));
+    const npmCalls = [];
+    const out = captureStream(), err = captureStream();
+    const code = await runPdd([name], {
+      cwd: repoDir, env, packageRoot: globalPkg, stdout: out, stderr: err,
+      cliUpdatePorts: updatePorts,
+      cliUpdate: {
+        runCliUpdate: (opts, ports) => runCliUpdate({
+          ...opts, fetchImpl,
+          spawnSyncImpl: (file, args, spawnOpts) => {
+            if (file !== 'npm') return realSpawnSync(file, args, spawnOpts);
+            npmCalls.push(args);
+            if (args[0] === 'view') {
+              return available === null
+                ? { status: 1, stderr: 'npm error code E404' }
+                : { status: 0, stdout: JSON.stringify(available) };
+            }
+            assert.equal(args[0], 'install');
+            assert.equal(args.at(-1), '@promptdriven/pdd@0.1.13');
+            writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version: available, bin: { pdd: 'bin/pdd.mjs' } }));
+            return { status: 0 };
+          },
+        }, ports),
+      },
+    });
+    assert.equal(code, 0, err.text);
+    assert.deepEqual(npmCalls.map(args => args[0]), available === '0.1.13' ? ['view', 'install'] : ['view']);
+    assert.ok(npmCalls[0].includes('@promptdriven/pdd@latest'));
+    assert.ok(npmCalls[0].includes('--prefer-online'));
+    assert.equal(JSON.parse(readFileSync(join(globalPkg, 'package.json'), 'utf8')).version, available ?? '0.1.12');
+    assert.ok(err.text.includes(targetVersion));
+    assert.match(err.text, /publishing.*try again.*few minutes/i);
+    assert.ok(err.text.includes(competingBin), err.text);
+  }
+
 });
 
 test('#3424/#3645 pdd update passes env to skillsInstall port, handles exit-2 older binary fallback, reports failures, and refuses git checkout', async t => {

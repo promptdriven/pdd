@@ -16,11 +16,11 @@ import {
   writeCloudAccountsState,
 } from '../login-pool.mjs';
 import { redactSecrets } from '../secret-redaction.mjs';
+import { formatAgyNativeRequired } from '../shared/native-launcher.mjs';
 import { refreshInstalledAutoSwitchBlocks } from './auto-switch.mjs';
 import {
   accountDisplayState,
   formatAccountQuotaSummary,
-  renderAccountsTable,
   sanitizeLabel,
   withLeftPercentActiveMap,
   withLeftPercentFields,
@@ -45,6 +45,8 @@ import {
   resolveAccount,
   resolveSharePayloads,
 } from './share-helpers.mjs';
+
+import { renderAccountsTable } from './cli-table.mjs';
 
 const AUTO_REFRESH_SUBCOMMANDS = new Set(['list', 'status', 'add', 'import', 'use', 'next', 'codex', 'sync', 'accept']);
 
@@ -335,22 +337,24 @@ export async function runAccountsCli({
         const normalizedAccounts = accessible.map(acc => withLeftPercentFields({ ...acc, state: accountDisplayState(acc, updatedState.active?.[acc.provider], updatedState.reauth) }));
         return {
           exitCode: 0,
-          message: redactSecrets(options['--json'] === true
-            ? JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active, normalizedAccounts) }, null, 2)
-            : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, nowMs)),
+          message: options['--json'] === true
+            ? redactSecrets(JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active, normalizedAccounts) }, null, 2))
+            : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, {
+              nowMs, wide: options['--wide'] === true, color: stdout?.isTTY === true && !env.NO_COLOR,
+            }),
         };
       }
       case 'status':
         return await runStatusCommand({ json: options['--json'] === true, cwd, env }, ports);
       case 'add':
-        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: formatAgyNativeRequired('agy account enrollment', { env }) };
         return await enrollOrImportAccount('add', {
           provider: options['--provider'], label: options['--label'], replace: options['--replace'] === true,
           loop: options['--loop'] === true, deviceAuth: options['--device-auth'] === true, withTargets: options['--with'] ?? '',
           cwd, env, stdin,
         }, ports);
       case 'import':
-        if (options['--provider'] === 'agy') return { exitCode: 1, message: 'agy account enrollment needs the native pdd binary' };
+        if (options['--provider'] === 'agy') return { exitCode: 1, message: formatAgyNativeRequired('agy account enrollment', { env }) };
         return await enrollOrImportAccount('import', {
           provider: options['--provider'], from: options['--from'] ?? null, label: options['--label'],
           replace: options['--replace'] === true, withTargets: options['--with'] ?? '', cwd, env, stdin,

@@ -282,6 +282,7 @@ test('Test C (Dual installs across Volta + nvm + conda/Python): doctor, setup, a
     },
     {
       skillsInstall: { syncOwnedUserSkills: () => ({ updated: [] }), findSkills: () => [] },
+      arch: 'unsupported-architecture',
       hostInstallPorts: { systemRoots: [], checkLoginShells: false },
     },
   );

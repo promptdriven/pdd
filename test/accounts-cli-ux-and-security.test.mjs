@@ -941,13 +941,11 @@ test('#3497 Part 2: pdd accounts codex & shell auto wrapper perform structured l
   assert.equal(useInitial.exit, 0);
   assert.match(useInitial.stdout, /Active codex account set to "glt" \(5h: 12% left \(2026-11-18T01:00Z\), 7d: 70% left \(2026-11-22T00:00Z\)\)\./);
 
-  // Verify `pdd accounts list`, `pdd accounts status`, and `--json` surface remaining `XX% left` clearly!
+  // Verify list, status, and JSON show remaining quota.
   const listHuman = await invokeCli(['accounts', 'list'], sb);
   assert.equal(listHuman.exit, 0);
-  assert.match(listHuman.stdout, /12% left \(2026-11-18T01:00Z\)/);
-  assert.match(listHuman.stdout, /70% left \(2026-11-22T00:00Z\)/);
-  assert.match(listHuman.stdout, /90% left \(2026-11-18T02:00Z\)/);
-  assert.match(listHuman.stdout, /85% left \(2026-11-23T00:00Z\)/);
+  assert.match(listHuman.stdout, /\bglt\s+you\s+12%\s+70%/);
+  assert.match(listHuman.stdout, /\bglt-oai2\s+you\s+90%\s+85%/);
 
   const listJson = JSON.parse((await invokeCli(['accounts', 'list', '--json'], sb)).stdout);
   const gltRow = listJson.accounts.find(a => a.label === 'glt');

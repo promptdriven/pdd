@@ -411,6 +411,20 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     line(stderr, error instanceof CommandInputError ? error.message : 'The command could not be parsed. Run pdd --help.');
     return 2;
   }
+  if (plan.local === 'tool') {
+    const options = { cwd, env, stdin, stdout, stderr, preserveSeparator: true };
+    if (plan.commandId === 'codex') {
+      const { runPddCodexCli } = await import('./pdd-codex.mjs');
+      return (await runPddCodexCli(plan.operands, options)).exitCode;
+    }
+    if (plan.commandId === 'claude') {
+      const { runPddClaudeCli } = await import('./pdd-claude.mjs');
+      return (await runPddClaudeCli(plan.operands, options)).exitCode;
+    }
+    const { formatAgyNativeRequired } = await import('./shared/native-launcher.mjs');
+    line(stderr, formatAgyNativeRequired('pdd agy', { env, packageRoot }));
+    return 1;
+  }
   if (plan.local === 'version') {
     try {
       const diagFn = pathDiagnostic ?? (await import('./path-diagnostic.mjs')).pathDiagnostic;
@@ -458,7 +472,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     case 'accounts': {
       try {
         const module = accountsCli ?? await import('./accounts-cli.mjs');
-        const result = await module.runAccountsCli({ commandId: plan.commandId, operands: [...plan.operands], options: { ...plan.options }, cwd, env, stdin }, accountsPorts);
+        const result = await module.runAccountsCli({ commandId: plan.commandId, operands: [...plan.operands], options: { ...plan.options }, cwd, env, stdin, stdout }, accountsPorts);
         if (!result || !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255 || typeof result.message !== 'string') throw Error('Invalid accounts reply');
         if (result.message) line(result.exitCode === 0 ? stdout : stderr, result.message);
         return result.exitCode;

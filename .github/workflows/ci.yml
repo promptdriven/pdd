@@ -309,6 +309,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Run shared accounts table fixtures against the native CLI
+        run: |
+          cargo build --locked --bin pdd
+          PDD_ACCOUNTS_TEST_BINARY="$PWD/target/debug/pdd" node --import ./test/helpers/test-net-guard.mjs --test --test-name-pattern='\(Rust\)$' test/accounts-list-table.test.mjs
       - run: deslop-please
 
   main-gate:
