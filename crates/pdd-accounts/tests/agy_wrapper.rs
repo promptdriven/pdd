@@ -311,6 +311,9 @@ fn large_conversation_directories_are_shared_without_copying() {
     fs::create_dir_all(&desktop_chats).unwrap();
     let old = fs::File::create(cli_chats.join("old.db")).unwrap();
     old.set_len(8 * 1024 * 1024).unwrap();
+    let cli_legacy = home.join(".gemini/antigravity-cli/cascade");
+    fs::create_dir(&cli_legacy).unwrap();
+    fs::write(cli_legacy.join("legacy.db"), b"leave legacy intact").unwrap();
     fs::write(home.join(".gitconfig"), "[include]\npath = .git-extra\n").unwrap();
     fs::write(
         home.join(".git-extra"),
@@ -326,6 +329,7 @@ fn large_conversation_directories_are_shared_without_copying() {
         r#"cli="$HOME/.gemini/antigravity-cli/conversations"
 desktop="$HOME/.gemini/antigravity/conversations"
 test -L "$cli"
+test ! -e "$HOME/.gemini/antigravity-cli/cascade"
 test -L "$desktop"
 test ! -e "$HOME/.gemini/antigravity/brain"
 test "$(git config --get core.editor)" = synthetic-editor
@@ -360,6 +364,10 @@ printf brain > "$HOME/.gemini/antigravity-cli/brain/new.md""#,
     assert_eq!(fs::read(cli_chats.join("new.db")).unwrap(), b"new");
     assert_eq!(fs::read(desktop_chats.join("new.db")).unwrap(), b"desktop");
     assert_eq!(
+        fs::read(cli_legacy.join("legacy.db")).unwrap(),
+        b"leave legacy intact"
+    );
+    assert_eq!(
         fs::read(home.join(".gemini/antigravity-cli/skills/new.md")).unwrap(),
         b"skill"
     );
@@ -367,6 +375,36 @@ printf brain > "$HOME/.gemini/antigravity-cli/brain/new.md""#,
         fs::read(home.join(".gemini/antigravity-cli/brain/new.md")).unwrap(),
         b"brain"
     );
+    assert!(session_paths(&env).is_empty());
+}
+
+#[test]
+fn legacy_cascade_moves_to_the_same_conversations_directory_plain_agy_uses() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let cli = Path::new(&env["HOME"]).join(".gemini/antigravity-cli");
+    let legacy = cli.join("cascade");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("old.db"), b"existing chat").unwrap();
+    let original_inode = fs::metadata(&legacy).unwrap().ino();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"cli="$HOME/.gemini/antigravity-cli"
+test ! -e "$cli/cascade"
+test -L "$cli/conversations"
+test "$(cat "$cli/conversations/old.db")" = 'existing chat'
+printf new > "$cli/conversations/new.db""#,
+    );
+    let output = run_wrapper(&env, &fixture).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!legacy.exists());
+    let current = cli.join("conversations");
+    assert_eq!(fs::metadata(&current).unwrap().ino(), original_inode);
+    assert_eq!(fs::read(current.join("new.db")).unwrap(), b"new");
     assert!(session_paths(&env).is_empty());
 }
 

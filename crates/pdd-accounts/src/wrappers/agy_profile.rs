@@ -24,7 +24,6 @@ const SHARED_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity-cli/conversations_precompact",
     ".gemini/antigravity-cli/brain",
-    ".gemini/antigravity-cli/cascade",
     ".gemini/antigravity-cli/skills",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity/conversations_precompact",
@@ -131,7 +130,33 @@ fn link_entry(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
+fn migrate_cli_conversations(personal: &Path) -> io::Result<()> {
+    let current = Path::new(".gemini/antigravity-cli/conversations");
+    let legacy = Path::new(".gemini/antigravity-cli/cascade");
+    if !matches!(metadata(personal, current), Ok(None))
+        || !matches!(metadata(personal, legacy), Ok(Some(meta)) if meta.is_dir())
+    {
+        return Ok(());
+    }
+    match fs::rename(personal.join(legacy), personal.join(current)) {
+        // Plain agy or another wrapper may have completed the same migration.
+        Err(error)
+            if matches!(metadata(personal, current), Ok(Some(meta)) if meta.is_dir())
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 fn link_profile_dirs(personal: &Path, isolated: &Path) -> io::Result<()> {
+    migrate_cli_conversations(personal)?;
     for path in SHARED_DIRS {
         let relative = Path::new(path);
         let source = personal.join(relative);
