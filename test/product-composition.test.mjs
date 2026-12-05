@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { parseProductDocuments, parseProductWorldWriters, productStatus, readProduct } from '../src/product.mjs';
 import { selectJourneys, runCheck, captureSource } from '../src/runtime-seam.mjs';
 
-const coffee = relative => readFileSync(new URL(`../examples/coffee-pickup/${relative}`, import.meta.url), 'utf8');
+const coffeeFixture = new URL('./fixtures/coffee-pickup/', import.meta.url);
+const coffee = relative => readFileSync(new URL(relative, coffeeFixture), 'utf8');
 
 test('snapshot product parser preserves the async reader result and boundaries', async () => {
   const mapText = coffee('product/map.md'), planText = coffee('product/plan.md');
@@ -95,14 +96,11 @@ test('check --journeys uses ordinary source capture and excludes parts, examples
 test('journey progress uses actual selected source identity across its parts', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pdd-product-journey-progress-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const copy = (source, target) => { mkdirSync(join(root, target, '..'), { recursive: true }); cpSync(new URL(source, import.meta.url), join(root, target), { recursive: true }); };
-  copy('../examples/coffee-pickup/', 'examples/coffee-pickup');
-  copy('../examples/coffee-pickup/product/', 'product');
-  copy('../user_stories/journeys/J1-coffee-pickup.md', 'user_stories/journeys/J1-coffee-pickup.md');
-  copy('./runtime/J1-coffee-pickup.json', 'test/J1-coffee-pickup.json');
+  cpSync(coffeeFixture, root, { recursive: true });
   writeFileSync(join(root, 'unrelated.txt'), 'unrelated');
   for (const args of [['init', '-q'], ['add', '-A']]) assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
-  const source = { kind: 'runtime-capture-v1', tests: ['test/J1-coffee-pickup.json'], sha256: captureSource(root, { tests: ['test/J1-coffee-pickup.json'], appMap: null }).sha256 };
+  const tests = ['tests/J1-coffee-pickup.json'];
+  const source = { kind: 'runtime-capture-v1', tests, sha256: captureSource(root, { tests, appMap: null }).sha256 };
   const run = { workflow:'feature',issue:{number:81},productMarker:'<!-- pdd-product: run=journeys -->',done:{}, number: 81, root, state: 'running', pr: [], runtimeHistory: [{ at: 1, source,
     summary: 'Runtime check (J1-coffee-pickup): ✓ 2 of 2 criteria\nRuntime check (J10-unrelated): ✓ 1 of 1 criteria' }] };
   const issue = { number: 81, body: '<!-- pdd-product: run=journeys -->', user: { login: 'project-member' }, author_association: 'MEMBER', created_at: '2026-10-01T00:00:00Z', repository_url: 'https://api.github.com/repos/example/coffee' };
@@ -117,7 +115,7 @@ test('journey progress uses actual selected source identity across its parts', a
   assert.deepEqual(await journey(), { part: 'journeys', total: 1, pass: 1, stale: 0, notRun: 0 });
   writeFileSync(join(root, 'unrelated.txt'), 'changed unrelated');
   assert.equal((await journey()).pass, 1);
-  const part = join(root, 'examples/coffee-pickup/prompts/barista/board.prompt.md');
+  const part = join(root, 'prompts/barista/board.prompt.md');
   writeFileSync(part, `${readFileSync(part, 'utf8')}\nA changed barista rule.\n`);
   assert.deepEqual(await journey(), { part: 'journeys', total: 1, pass: 0, stale: 1, notRun: 0 });
 });

@@ -635,11 +635,15 @@ if (process.argv[2] === '--fail') {
   return repo;
 }
 
-/** Build a real Git repo copied from examples/coffee-pickup for product & journeys tests. */
+/** Build a Git product fixture without a journey Story or scenario. */
 function buildProductRepoTemplate(baseDir) {
   const repo = join(baseDir, 'product-template');
+  const fixture = join(PACKAGE_ROOT, 'test', 'fixtures', 'coffee-pickup');
   mkdirSync(repo, { recursive: true });
-  cpSync(join(PACKAGE_ROOT, 'examples', 'coffee-pickup'), repo, { recursive: true });
+  cpSync(fixture, repo, {
+    recursive: true,
+    filter: path => path !== join(fixture, 'user_stories') && path !== join(fixture, 'tests'),
+  });
   runGit(repo, ['init', '-q', '-b', 'main']);
   runGit(repo, ['remote', 'add', 'origin', 'https://github.com/example/coffee.git']);
   runGit(repo, ['add', '.']);

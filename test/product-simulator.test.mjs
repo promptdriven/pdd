@@ -1,30 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runTry, readTryOwner } from '../src/runtime-seam.mjs';
 import { fakeRuntime, portsFor, sha, temp } from './helpers/runtime-fake.mjs';
 
 function coffee(t) {
   const folder = temp(t), repo = join(folder, 'repo'), home = join(folder, 'home'), state = join(folder, 'state');
-  cpSync(new URL('../examples/coffee-pickup/', import.meta.url), repo, { recursive: true }); mkdirSync(home);
-  for (const part of ['phone', 'server', 'barista']) {
-    const path = join(repo, `app/maps/${part}.json`);
-    if (existsSync(path)) writeFileSync(path, readFileSync(path, 'utf8').replaceAll('examples/coffee-pickup/', ''));
-    const prompt = join(repo, `prompts/${part}/${part === 'barista' ? 'board' : part}.prompt.md`);
-    writeFileSync(prompt, readFileSync(prompt, 'utf8').replaceAll('examples/coffee-pickup/', ''));
-  }
-  const plan = join(repo, 'product/plan.md'); writeFileSync(plan, readFileSync(plan, 'utf8').replaceAll('examples/coffee-pickup/', ''));
-  mkdirSync(join(repo, 'tests')); mkdirSync(join(repo, 'user_stories/journeys'), { recursive: true });
-  const scenario = JSON.parse(readFileSync(new URL('./runtime/J1-coffee-pickup.json', import.meta.url), 'utf8').replaceAll('examples/coffee-pickup/', ''));
+  cpSync(new URL('./fixtures/coffee-pickup/', import.meta.url), repo, { recursive: true });
+  mkdirSync(home);
+  const scenarioPath = join(repo, 'tests/J1-coffee-pickup.json');
+  const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8'));
   scenario.initial_world.set['/journeyOnly'] = true;
   scenario.initial_world.set['/menu/0/priceCents'] = 999;
-  writeFileSync(join(repo, 'tests/J1-coffee-pickup.json'), JSON.stringify(scenario));
-  cpSync(new URL('../user_stories/journeys/J1-coffee-pickup.md', import.meta.url), join(repo, scenario.story_path));
+  writeFileSync(scenarioPath, JSON.stringify(scenario));
   writeFileSync(join(repo, 'prompts/phone/seed.json'), '{"enabled":false}');
   for (const args of [['init', '-q'], ['add', '-A']]) assert.equal(spawnSync('git', args, { cwd: repo }).status, 0);
-  return { repo, home, state, scenario, authored: readFileSync(join(repo, 'tests/J1-coffee-pickup.json'), 'utf8') };
+  return { repo, home, state, scenario, authored: readFileSync(scenarioPath, 'utf8') };
 }
 const extract = (tar, path) => {
   const result = spawnSync('tar', ['-xOf', '-', path], { input: tar });

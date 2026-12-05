@@ -12,7 +12,7 @@ const ROOT = new URL('../', import.meta.url).pathname;
 function makeFixture(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-product-s6-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  cpSync(new URL('../examples/coffee-pickup/', import.meta.url), cwd, { recursive: true });
+  cpSync(new URL('./fixtures/coffee-pickup/', import.meta.url), cwd, { recursive: true });
   const state = { issues: [], prs: [], events: {}, creates: [] };
   const ports = {
     lockProductState: async () => ({ handle: 's6-lock' }),

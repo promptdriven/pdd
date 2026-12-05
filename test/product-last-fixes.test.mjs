@@ -14,7 +14,7 @@ const issue = (run, number, extra = {}) => ({ number, body: marker(run), user: {
 function setup(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-last-fixes-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  cpSync(new URL('../examples/coffee-pickup/', import.meta.url), cwd, { recursive: true });
+  cpSync(new URL('./fixtures/coffee-pickup/', import.meta.url), cwd, { recursive: true });
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git('init', '-q', '-b', 'release'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
   git('add', '.'); git('commit', '-qm', 'base');

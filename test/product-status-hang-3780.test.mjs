@@ -9,7 +9,7 @@ import { productStatus, resolveProductRepository, runProduct } from '../src/prod
 import { createSavedStoryEvidenceReader, runtimePreflightSlice } from '../src/runtime-seam.mjs';
 
 const CLI = new URL('../bin/pdd.mjs', import.meta.url).pathname;
-const COFFEE = new URL('../examples/coffee-pickup/', import.meta.url);
+const COFFEE = new URL('./fixtures/coffee-pickup/', import.meta.url);
 
 function git(cwd, ...args) {
   const res = spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
