@@ -280,6 +280,60 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     assert_eq!(request.body, "synthetic prompt");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn conversations_survive_when_a_second_copy_would_exceed_the_file_limit() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let dir = Path::new(&env["HOME"]).join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("session.db");
+    fs::write(&db, vec![b'a'; 1024 * 1024]).unwrap();
+    let conflict = dir.join("conflict.db");
+    fs::write(&conflict, b"a").unwrap();
+    let fixture = fake_script(
+        tmp.path(),
+        r#"cd "$HOME/.gemini/antigravity-cli/conversations"
+test "$(wc -c < session.db | tr -d ' ')" = 1048576
+printf b | dd of=session.db bs=1 conv=notrunc 2>/dev/null
+test "$(head -c 1 "$AGY_PERSONAL_DB")" = a
+printf b > conflict.db
+printf c > "$AGY_PERSONAL_CONFLICT"
+printf new > new.db"#,
+    );
+    let mut command = run_wrapper(&env, &fixture);
+    command
+        .env("AGY_PERSONAL_DB", &db)
+        .env("AGY_PERSONAL_CONFLICT", &conflict);
+    // Leave space for settings and lease data, but forbid writing a second database.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(128 * 1024);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(db).unwrap()[..2], *b"ba");
+    assert_eq!(fs::read(conflict).unwrap(), b"c");
+    assert_eq!(fs::read(dir.join("new.db")).unwrap(), b"new");
+    assert!(session_paths(&env).is_empty());
+}
+
 #[test]
 fn proxy_child() {
     let Some(ack) = std::env::var_os("AGY_TEST_ACK") else {

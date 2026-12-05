@@ -5,9 +5,11 @@ use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::fd::AsRawFd, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt};
 
 pub(crate) const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 const ONBOARDING_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
@@ -131,19 +133,83 @@ fn selected_files(home: &Path) -> io::Result<BTreeSet<PathBuf>> {
     Ok(result)
 }
 
-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+fn open_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     open_options_nofollow(opts.read(true));
-    let mut file = opts.open(path)?;
+    let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "non-regular agy profile file",
         ));
     }
+    Ok(file)
+}
+
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut result = Vec::new();
-    file.read_to_end(&mut result)?;
+    open_file(path)?.read_to_end(&mut result)?;
     Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn is_conversation(path: &Path) -> bool {
+    path.starts_with(".gemini/antigravity-cli/conversations")
+        || path.starts_with(".gemini/antigravity/conversations")
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+    length: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl From<&Metadata> for Revision {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            length: meta.len(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_private(source: &Path, target: &Path, mode: u32) -> io::Result<Option<Revision>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = open_file(source)?;
+    let revision = Revision::from(&file.metadata()?);
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    create_private_dir_atomic(parent, true)?;
+    // clonefile copies source attributes. Keep the clone in a private directory
+    // until its mode is set and it can replace the destination atomically.
+    let temporary = parent.join(format!(".pdd-agy-{}.tmp", uuid::Uuid::new_v4()));
+    let clone = temporary.join("file");
+    let name = CString::new(clone.as_os_str().as_bytes())?;
+    create_private_dir_atomic(&temporary, false)?;
+    let result = (|| {
+        // The descriptor refers to a regular file opened without following a symlink.
+        if unsafe { libc::fclonefileat(file.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOTSUP | libc::EXDEV) => Ok(None),
+                _ => Err(error),
+            };
+        }
+        fs::set_permissions(&clone, fs::Permissions::from_mode(mode))?;
+        fs::rename(&clone, target)?;
+        Ok(Some(revision))
+    })();
+    let _ = fs::remove_dir_all(&temporary);
+    result
 }
 
 fn preserve_completed_onboarding(previous: &[u8], changed: Option<Vec<u8>>) -> Option<Vec<u8>> {
@@ -179,7 +245,16 @@ fn preserve_completed_onboarding(previous: &[u8], changed: Option<Vec<u8>>) -> O
 pub(super) struct Profile {
     personal: PathBuf,
     isolated: PathBuf,
-    initial: BTreeMap<PathBuf, [u8; 32]>,
+    initial: BTreeMap<PathBuf, Initial>,
+}
+
+enum Initial {
+    Copied([u8; 32]),
+    #[cfg(target_os = "macos")]
+    Cloned {
+        personal: Revision,
+        isolated: Revision,
+    },
 }
 
 impl Profile {
@@ -187,10 +262,19 @@ impl Profile {
         create_private_dir_atomic(isolated, false)?;
         let mut initial = BTreeMap::new();
         for relative in selected_files(personal)? {
-            let bytes = read_file(&personal.join(&relative))?;
-            write_atomic_private(&isolated.join(&relative), &bytes, 0o700, 0o600)
-                .map_err(io::Error::other)?;
-            initial.insert(relative, Sha256::digest(bytes).into());
+            let source = personal.join(&relative);
+            let target = isolated.join(&relative);
+            #[cfg(target_os = "macos")]
+            if is_conversation(&relative) {
+                if let Some(personal) = try_clone_private(&source, &target, 0o600)? {
+                    let isolated = Revision::from(&fs::metadata(&target)?);
+                    initial.insert(relative, Initial::Cloned { personal, isolated });
+                    continue;
+                }
+            }
+            let bytes = read_file(&source)?;
+            write_atomic_private(&target, &bytes, 0o700, 0o600).map_err(io::Error::other)?;
+            initial.insert(relative, Initial::Copied(Sha256::digest(bytes).into()));
         }
         Ok(Self {
             personal: personal.to_path_buf(),
@@ -203,7 +287,20 @@ impl Profile {
         let after = selected_files(&self.isolated)?;
         let all: BTreeSet<_> = self.initial.keys().chain(after.iter()).collect();
         for relative in all {
-            let before = self.initial.get(relative).copied();
+            let before = match self.initial.get(relative) {
+                Some(Initial::Copied(hash)) => Some(*hash),
+                #[cfg(target_os = "macos")]
+                Some(Initial::Cloned { personal, isolated }) => {
+                    self.write_back_conversation(relative, Some(*personal), Some(*isolated))?;
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                None if is_conversation(relative) => {
+                    self.write_back_conversation(relative, None, None)?;
+                    continue;
+                }
+                None => None,
+            };
             let mut changed = if after.contains(relative) {
                 Some(read_file(&self.isolated.join(relative))?)
             } else {
@@ -262,5 +359,45 @@ impl Profile {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_back_conversation(
+        &self,
+        relative: &Path,
+        personal_before: Option<Revision>,
+        isolated_before: Option<Revision>,
+    ) -> io::Result<()> {
+        let isolated = metadata(&self.isolated, relative);
+        let personal = metadata(&self.personal, relative);
+        let (isolated, personal) = match (isolated, personal) {
+            (Ok(isolated), Ok(personal))
+                if isolated.as_ref().is_none_or(Metadata::is_file)
+                    && personal.as_ref().is_none_or(Metadata::is_file) =>
+            {
+                (isolated, personal)
+            }
+            (Err(error), _) | (_, Err(error)) if error.kind() != io::ErrorKind::InvalidInput => {
+                return Err(error);
+            }
+            _ => return Ok(()),
+        };
+        if isolated.as_ref().map(Revision::from) == isolated_before
+            || personal.as_ref().map(Revision::from) != personal_before
+        {
+            return Ok(());
+        }
+        let target = self.personal.join(relative);
+        if isolated.is_some() {
+            let source = self.isolated.join(relative);
+            let mode = personal.as_ref().map_or(0o600, |m| m.mode() & 0o777);
+            if try_clone_private(&source, &target, mode)?.is_none() {
+                let bytes = read_file(&source)?;
+                write_atomic_private(&target, &bytes, 0o700, mode).map_err(io::Error::other)?;
+            }
+            Ok(())
+        } else {
+            fs::remove_file(target)
+        }
     }
 }
