@@ -31,14 +31,15 @@ import {
   scenarioPromptRefs,
 } from './lint-scope.mjs';
 import { loadBaseTrustedLintOverrides, loadProjectLintConfig } from './project-config.mjs';
-import { countFileLines } from './prompt-metadata.mjs';
 import {
   collectConflictMarkerFindings,
+  collectInterfaceStalenessFindings,
   collectMarkdownIntegrityFindings,
   collectPromptDependencyFindings,
   collectPromptStructureFindings,
 } from './prompt-rules.mjs';
 import { collectScenarioCompileFindings } from './scenario-compile-lint.mjs';
+import { DEFAULT_SCENARIO_MAX_STEPS, DEFAULT_SCENARIO_MAX_WORLD_BYTES, collectScenarioHygieneFindings } from './scenario-hygiene.mjs';
 import { collectStoryUnboundCriteriaFindings, isCandidateScenarioJson } from './story-criteria-parity.mjs';
 
 const NON_SUPPRESSIBLE_CONFIG_CODES = new Set(['lint-config-invalid', 'lint-config-untrusted']);
@@ -179,11 +180,25 @@ export function lintRepoProject({
   const lintConfig = loadProjectLintConfig(config !== undefined ? config : realRoot);
   let effectiveDisabled = new Set(lintConfig.disabledRules);
   let effectiveSeverities = new Map(lintConfig.ruleSeverities);
+  let effectiveScenarioConfig = {
+    maxSteps: lintConfig.scenarioConfig?.maxSteps ?? DEFAULT_SCENARIO_MAX_STEPS,
+    maxWorldBytes: lintConfig.scenarioConfig?.maxWorldBytes ?? DEFAULT_SCENARIO_MAX_WORLD_BYTES,
+  };
   const untrustedConfigOverrides = [];
   if (config === undefined && enforceBaseTrust) {
     const baseTrusted = loadBaseTrustedLintOverrides(realRoot, { baseRef: trustBaseRef });
     effectiveDisabled = new Set(baseTrusted.disabledRules);
     effectiveSeverities = new Map(baseTrusted.ruleSeverities);
+    const baseMaxSteps = baseTrusted.scenarioConfig?.maxSteps ?? DEFAULT_SCENARIO_MAX_STEPS;
+    const baseMaxWorldBytes = baseTrusted.scenarioConfig?.maxWorldBytes ?? DEFAULT_SCENARIO_MAX_WORLD_BYTES;
+    if (effectiveScenarioConfig.maxSteps > baseMaxSteps) {
+      untrustedConfigOverrides.push('lint.scenario.max_steps');
+      effectiveScenarioConfig.maxSteps = baseMaxSteps;
+    }
+    if (effectiveScenarioConfig.maxWorldBytes > baseMaxWorldBytes) {
+      untrustedConfigOverrides.push('lint.scenario.max_world_bytes');
+      effectiveScenarioConfig.maxWorldBytes = baseMaxWorldBytes;
+    }
     for (const id of lintConfig.disabledRules) {
       if (!baseTrusted.disabledRules.has(id)) {
         untrustedConfigOverrides.push(`${id} (disable)`);
@@ -405,7 +420,6 @@ export function lintRepoProject({
     rawFindings.push(...collectPromptDependencyFindings({ targetPrompts, allVisibleFiles: allowedFiles, getPromptText: getPrompt, realRoot }));
   }
 
-  const promptMetrics = [];
   for (const promptPath of targetPrompts) {
     const det = readDetailed(promptPath);
     if (det.status === 'not-utf8') {
@@ -426,11 +440,11 @@ export function lintRepoProject({
     }
     if (det.status !== 'ok') continue;
     const content = det.text;
-    promptMetrics.push({ path: promptPath, bytes: Buffer.byteLength(content, 'utf8'), lines: countFileLines(content) });
     rawFindings.push(
       ...collectConflictMarkerFindings(content, { path: promptPath }),
       ...collectMarkdownIntegrityFindings(content, { path: promptPath }),
       ...collectPromptStructureFindings(content, { path: promptPath }),
+      ...collectInterfaceStalenessFindings(content, { path: promptPath }),
     );
   }
 
@@ -523,7 +537,10 @@ export function lintRepoProject({
   }
 
   if (targetScenarios.length) {
-    rawFindings.push(...collectScenarioCompileFindings({ realRoot, scenarioPaths: targetScenarios, scopedFiles, readFile: getFull }));
+    rawFindings.push(
+      ...collectScenarioCompileFindings({ realRoot, scenarioPaths: targetScenarios, scopedFiles, readFile: getFull }),
+      ...collectScenarioHygieneFindings({ realRoot, scenarioPaths: targetScenarios, readFile: getFull, scenarioConfig: effectiveScenarioConfig }),
+    );
   }
 
   const appMapCandidates = new Set(
@@ -642,6 +659,5 @@ export function lintRepoProject({
     effectiveSeverities,
     untrustedConfigOverrides,
     counts,
-    promptMetrics,
   };
 }

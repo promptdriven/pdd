@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
-// Project lint configuration loader (`pdd.json` "lint": `rules` and `disable` read-compat).
+// Project lint configuration loader (`pdd.json` "lint": `rules`, `scenario`, and `disable` read-compat).
 import { spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -8,9 +8,9 @@ import { readSafeUtf8, resolveDefaultBaseRef } from './diagnostics.mjs';
 
 const RULE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const VALID_SEVERITIES = new Set(['off', 'warn', 'error']);
-const REMOVED_LEGACY_KEYS = new Set(['commands', 'mutation_command', 'custom_rules', 'scenario']);
+const REMOVED_LEGACY_KEYS = new Set(['commands', 'mutation_command', 'custom_rules']);
 
-function mergeLintConfigSection(rawLint, { sourcePath, disabledRules, ruleSeverities, configErrors, notes }) {
+function mergeLintConfigSection(rawLint, { sourcePath, disabledRules, ruleSeverities, scenarioConfigRef, configErrors, notes }) {
   const addConfigError = detail => configErrors.push({
     filePath: sourcePath,
     line: 1,
@@ -55,6 +55,27 @@ function mergeLintConfigSection(rawLint, { sourcePath, disabledRules, ruleSeveri
       }
     }
   }
+
+  if (rawLint.scenario !== undefined) {
+    if (!rawLint.scenario || typeof rawLint.scenario !== 'object' || Array.isArray(rawLint.scenario)) {
+      addConfigError(`"lint.scenario" in ${sourcePath} must be a JSON object with optional positive integers "max_steps" and "max_world_bytes".`);
+    } else {
+      for (const [k, v] of Object.entries(rawLint.scenario)) {
+        if (k !== 'max_steps' && k !== 'max_world_bytes') {
+          addConfigError(`Unknown key "${k}" in "lint.scenario" (${sourcePath}); allowed keys are "max_steps" and "max_world_bytes".`);
+          continue;
+        }
+        if (!Number.isSafeInteger(v) || v < 1 || v > 1_000_000_000) {
+          addConfigError(`"lint.scenario.${k}" in ${sourcePath} must be a positive integer.`);
+          continue;
+        }
+        if (scenarioConfigRef) {
+          if (k === 'max_steps') scenarioConfigRef.maxSteps = v;
+          if (k === 'max_world_bytes') scenarioConfigRef.maxWorldBytes = v;
+        }
+      }
+    }
+  }
 }
 
 export function loadProjectLintConfig(rootOrObject) {
@@ -62,6 +83,7 @@ export function loadProjectLintConfig(rootOrObject) {
     configured: false,
     disabledRules: new Set(),
     ruleSeverities: new Map(),
+    scenarioConfig: { maxSteps: null, maxWorldBytes: null },
     configErrors: [],
     jsonErrors: [],
     notes: [],
@@ -70,6 +92,7 @@ export function loadProjectLintConfig(rootOrObject) {
   const target = {
     disabledRules: new Set(),
     ruleSeverities: new Map(),
+    scenarioConfigRef: { maxSteps: null, maxWorldBytes: null },
     configErrors: [],
     jsonErrors: [],
     notes: [],
@@ -78,6 +101,7 @@ export function loadProjectLintConfig(rootOrObject) {
     configured,
     disabledRules: target.disabledRules,
     ruleSeverities: target.ruleSeverities,
+    scenarioConfig: { ...target.scenarioConfigRef },
     configErrors: target.configErrors,
     jsonErrors: target.jsonErrors,
     notes: target.notes,
@@ -142,6 +166,7 @@ export function loadBaseTrustedLintOverrides(root, { baseRef } = {}) {
     baseSha: null,
     disabledRules: new Set(),
     ruleSeverities: new Map(),
+    scenarioConfig: { maxSteps: null, maxWorldBytes: null },
   };
   if (!root || typeof root !== 'string') return empty;
   let realRoot;
@@ -158,6 +183,7 @@ export function loadBaseTrustedLintOverrides(root, { baseRef } = {}) {
   const target = {
     disabledRules: new Set(),
     ruleSeverities: new Map(),
+    scenarioConfigRef: { maxSteps: null, maxWorldBytes: null },
     configErrors: [],
     notes: [],
   };
@@ -178,5 +204,6 @@ export function loadBaseTrustedLintOverrides(root, { baseRef } = {}) {
     baseSha,
     disabledRules: target.disabledRules,
     ruleSeverities: target.ruleSeverities,
+    scenarioConfig: { ...target.scenarioConfigRef },
   };
 }

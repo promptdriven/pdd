@@ -513,6 +513,19 @@ fn lint_refuses_invalid_workspace_policy() {
         assert_eq!(code, expected, "{out}\n{err}");
         if expected == 2 {
             assert!(err.contains("workspace-config-invalid"), "{err}");
+            for args in [&["lint", "--json"][..], &["lint", "--local", "--json"][..]] {
+                let (json_code, json_out, json_err) = run_pdd(&dir, args, &[]);
+                assert_eq!(json_code, 2, "{json_out}\n{json_err}");
+                assert!(json_err.is_empty(), "{json_err}");
+                let doc: Value = serde_json::from_str(&json_out).expect("lint failure JSON");
+                assert_eq!(doc["schema_version"], "pdd.local-lint.v1");
+                assert_eq!(doc["exit_code"], 2);
+                assert_eq!(doc["ok"], false);
+                assert!(doc["problems"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace-config-invalid"));
+            }
         }
     }
 }
@@ -558,34 +571,30 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "user_stories/invoice.md",
         "# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n",
     );
-    write_file(
-        &dir,
-        "tests/invoice.json",
-        &serde_json::to_string_pretty(&json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": "user_stories/invoice.md",
-            "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
-            "initial_world": {},
-            "steps": [{
-                "step_id": "s1",
-                "entry_path": "prompts/invoice.prompt.md",
-                "operation": "calc",
-                "input": {},
-                "checks": [{
-                    "criterion_id": "AC1",
-                    "target": "result",
-                    "path": "",
-                    "op": "integer_relation",
-                    "value": {
-                        "compare": "eq",
-                        "left": { "sum": [{ "field": "/subtotal" }, { "integer": "1" }] },
-                        "right": { "field": "/total" }
-                    }
-                }]
+    let mut compiled_invoice = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/invoice.md",
+        "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
+        "initial_world": {},
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/invoice.prompt.md",
+            "operation": "calc",
+            "input": {},
+            "checks": [{
+                "criterion_id": "AC1",
+                "target": "result",
+                "path": "",
+                "op": "integer_relation",
+                "value": {
+                    "compare": "eq",
+                    "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
+                    "right": { "field": "/total" }
+                }
             }]
-        }))
-        .unwrap(),
-    );
+        }]
+    });
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(
         &dir,
         "runtime/user_stories/nested.md",
@@ -652,7 +661,23 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         .iter()
         .any(|f| f["path"] == "runtime/tests/nested_short.json" && f["code"] == "pdd-no-story"));
 
-    // The three fixes clear all lint errors.
+    for path in ["tests/invoice.json", "runtime/tests/nested_short.json"] {
+        assert!(
+            findings.iter().any(|f| {
+                f["path"] == path
+                    && f["code"] == "compact-scenario-compile"
+                    && f["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("integer_relation"))
+            }),
+            "missing integer_relation refusal for {path}: {findings:?}"
+        );
+    }
+
+    // Correcting each input clears the lint errors.
+    compiled_invoice["steps"][0]["checks"][0]["value"]["left"]["sum"] =
+        json!([{ "field": "/subtotal" }, { "integer": "1" }]);
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&real_sha));
     write_file(
         &dir,

@@ -1,7 +1,10 @@
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
-use pdd_core::scenario::{compile_scenario, needs_scenario_compile, SHORT_SCENARIO_SCHEMA};
+use pdd_core::scenario::{
+    compile_scenario, needs_scenario_compile, validate_scenario_integer_relations,
+    SHORT_SCENARIO_SCHEMA,
+};
 use pdd_infra::path::posix_basename;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
 use serde_json::Value;
@@ -119,6 +122,35 @@ where
             continue;
         }
         if !needs_scenario_compile(&doc) {
+            if let Some(r) = validate_scenario_integer_relations(&doc) {
+                let loc = if r.section().is_empty() {
+                    String::new()
+                } else {
+                    format!("({}) ", r.section())
+                };
+                let fix = if !r.hint().is_empty() {
+                    r.hint().to_string()
+                } else {
+                    format!("Fix the integer_relation expression in {rel_path} (use {{\"field\": \"/ptr\"}} with leading \"/\" and string {{\"integer\": \"123\"}})")
+                };
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        "compact-scenario-compile",
+                        "scenario",
+                        "error",
+                        format!(
+                            "{loc}compact scenario compile failed [{}]: {}",
+                            r.code(),
+                            r.message()
+                        ),
+                        Some(fix),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
             continue;
         }
 

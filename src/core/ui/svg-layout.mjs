@@ -12,6 +12,42 @@ import { safeRead, validateSvgXml } from './svg-xml.mjs';
 const normalizeKey = text => String(text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 const REF_DEF_RE = /^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s>#\r\n]+)(?:#[^\s>\r\n]*)?)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$/;
 
+function findMalformedMarkdownComment(rawText) {
+  const cleaned = stripPromptMetadataPreservingLines(rawText);
+  const lines = String(cleaned ?? '').split(/\r?\n/);
+  let activeFence = null;
+  const outside = [];
+  for (const line of lines) {
+    if (activeFence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === activeFence.char && close[1].length >= activeFence.len) activeFence = null;
+      outside.push('');
+      continue;
+    }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      activeFence = { char: open[1][0], len: open[1].length };
+      outside.push('');
+      continue;
+    }
+    outside.push(line);
+  }
+  const text = outside.join('\n');
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('<!--', pos);
+    if (start < 0) break;
+    const end = text.indexOf('-->', start + 4);
+    if (end < 0) return 'unterminated HTML comment';
+    const body = text.slice(start + 4, end);
+    if (body.includes('<!--') || body.includes('--') || body.endsWith('-')) {
+      return 'malformed HTML comment';
+    }
+    pos = end + 3;
+  }
+  return null;
+}
+
 function extractSvgLinks(rawPrompt) {
   const cleaned = stripPromptMetadataPreservingLines(rawPrompt);
   const { proseLines } = scanMarkdownLinesAndFences(cleaned);
@@ -143,6 +179,23 @@ export function collectSvgLayoutFindings({
     try { rawPrompt = readRepoFile(root, prompt); }
     catch { continue; }
     if (!/\.ui\.svg/i.test(rawPrompt)) continue;
+    const badComment = findMalformedMarkdownComment(rawPrompt);
+    if (badComment) {
+      findings.push({
+        filePath: prompt,
+        line: 1,
+        order: 5,
+        code: 'svg-invalid-xml',
+        category: 'svg layout',
+        defaultSeverity: 'warn',
+        prompt,
+        drawing: prompt,
+        part: 'source',
+        detail: `SVG layout ${prompt}: source: ${badComment}`,
+        fix: `Fix the HTML comment syntax in ${prompt}`,
+        rerun: 'pdd lint',
+      });
+    }
     const resolvedByDrawing = new Map();
     for (const [rawLink, lineNo] of extractSvgLinks(rawPrompt)) {
       const drawing = resolveDrawing(root, prompt, rawLink);
