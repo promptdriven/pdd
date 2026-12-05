@@ -24,6 +24,11 @@ function timestamp(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function quotaLeft(used, reset, observed) {
+  const left = computeLeftPercent(used);
+  return left === 100 && reset === null && !observed ? null : left;
+}
+
 function coolingReturn(account, fiveReset, weekReset) {
   const blockedUntil = timestamp(account.cooling_until);
   if (blockedUntil !== null) return blockedUntil;
@@ -65,13 +70,17 @@ export function renderAccountsTable(accounts, pendingInvites, activeByProvider, 
       const state = account.state;
       const fiveReset = timestamp(account.five_hour_reset_at);
       const weekReset = timestamp(account.weekly_reset_at);
+      const asOf = timestamp(account.quota_as_of);
+      const observed = (asOf ?? timestamp(account.last_refresh_at) ?? timestamp(account.refreshed_at)) !== null;
       const credits = extractAccountResetCredits(account, nowMs);
       if (!groups.has(provider)) groups.set(provider, []);
       groups.get(provider).push({
         account, active: isDefault ? active : null, state, fiveReset, weekReset, credits,
         rank: states.includes(state) ? states.indexOf(state) : states.indexOf('draining'),
         label: sanitizeStatusText(account.label ?? account.account_id) || missing,
-        week: computeLeftPercent(account.weekly_used_percent),
+        five: quotaLeft(account.five_hour_used_percent, fiveReset, observed),
+        week: quotaLeft(account.weekly_used_percent, weekReset, observed),
+        asOf,
         wake: state === 'cooling' ? coolingReturn(account, fiveReset, weekReset) : null,
       });
     }
@@ -94,7 +103,7 @@ export function renderAccountsTable(accounts, pendingInvites, activeByProvider, 
           const hasCredits = provider === 'codex' || credits.known;
           const cells = [
             [`${active ? '*' : ' '} ${label}`], [owner],
-            percent(signIn ? null : computeLeftPercent(account.five_hour_used_percent)),
+            percent(signIn ? null : row.five),
             percent(signIn ? null : row.week), [date(signIn ? null : row.weekReset)],
             [status, statusColors[states.indexOf(state)]],
             [hasCredits ? (signIn ? missing : String(credits.available_count ?? missing)) : ''],
@@ -117,7 +126,7 @@ export function renderAccountsTable(accounts, pendingInvites, activeByProvider, 
             const refresh = signIn ? null : timestamp(account.last_refresh_at ?? account.refreshed_at ?? active?.last_refresh_at);
             const expiry = signIn ? null : timestamp(account.access_token_expires_at ?? active?.access_token_expires_at ?? active?.expires_at);
             cells.push([date(signIn ? null : row.fiveReset)], [date(refresh)],
-              [expiry !== null && expiry <= nowMs ? `expired ${date(expiry)}` : date(expiry)]);
+              [expiry !== null && expiry <= nowMs ? `expired ${date(expiry)}` : date(expiry)], [date(signIn ? null : row.asOf)]);
           }
           return cells;
         });
@@ -135,7 +144,7 @@ export function renderAccountsTable(accounts, pendingInvites, activeByProvider, 
     const showCredits = sections.some(({ rows }) => rows.some(row => row[6][0]));
     const header = [sections[0].title, '', '5H', 'WEEK', 'WEEK RESETS', 'STATUS',
       showCredits ? 'RC' : '', showCredits ? 'RC EXPIRES' : ''];
-    if (wide) header.push('5H RESETS', 'TOKEN REFRESH', 'TOKEN EXPIRES');
+    if (wide) header.push('5H RESETS', 'TOKEN REFRESH', 'TOKEN EXPIRES', 'QUOTA AS OF');
     const allRows = sections.flatMap(section => section.rows);
     const widths = header.map((heading, column) => allRows.reduce(
       (width, row) => Math.max(width, Array.from(row[column][0] + (row[column][2] ?? '')).length),
