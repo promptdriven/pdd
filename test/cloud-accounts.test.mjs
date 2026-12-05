@@ -644,9 +644,9 @@ test('3252 T1: pdd accounts add, import, and list enroll Codex & Claude bundles,
   // 3. pdd accounts list & --json
   const listTable = await invokeCli(['accounts', 'list'], sb);
   assert.equal(listTable.exit, 0);
-  assert.match(listTable.stdout, /LABEL\s+PROVIDER\s+ACCESS\s+5H\s+7D\s+STATE/);
-  assert.match(listTable.stdout, /\*\s+plus-1\s+codex/);
-  assert.match(listTable.stdout, /\*\s+max-1\s+claude/);
+  assert.match(listTable.stdout, /^CODEX\s+5H\s+WEEK\b.*\bSTATUS\b/m);
+  assert.match(listTable.stdout, /\*\s+plus-1\s+you/);
+  assert.match(listTable.stdout, /\*\s+max-1\s+you/);
   assert.match(listTable.stdout, /Pending share invites:/);
   assert.match(listTable.stdout, /inv_team1\s+team-claude\s+claude\s+from team-lead/);
 
@@ -2031,7 +2031,7 @@ test('3428: pdd accounts list requests refresh=true while internal checks stay f
   const idxBeforeList = cloud.state.requests.length;
   const listOut = await invokeCli(['accounts', 'list'], sb);
   assert.equal(listOut.exit, 0);
-  assert.match(listOut.stdout, /probe-add\s+codex\s+owner \(Serhan-Asad\)\s+66% left/);
+  assert.match(listOut.stdout, /probe-add\s+you\s+66%/);
   const rootListOut = await invokeCli(['accounts'], sb);
   assert.equal(rootListOut.exit, 0);
   const listReqs = cloud.state.requests.slice(idxBeforeList).filter(r => r.method === 'GET' && r.path === '/v1/accounts');
@@ -2712,16 +2712,16 @@ test('3445 T4: reauth_required (401 / token_revoked / invalid_grant) visibility,
   assert.match(useRevoked.stderr, /reauth_required|re-authentication/i);
   assert.match(useRevoked.stderr, /pdd accounts add --provider codex --label revoked-cx/);
 
-  // 3. Pin healthy-cx, then verify pdd accounts list & pdd accounts status [--json] surface REFRESH timestamps and reauth_required!
+  // 3. Pin healthy-cx, then verify pdd accounts list & pdd accounts status [--json] show sign-in guidance and preserve JSON timing metadata.
   assert.equal((await invokeCli(['accounts', 'use', 'healthy-cx'], sb, { now: () => cloud.state.nowMs })).exit, 0);
 
   const listOut = await invokeCli(['accounts', 'list'], sb, { now: () => cloud.state.nowMs });
   assert.equal(listOut.exit, 0, listOut.stderr);
-  assert.match(listOut.stdout, /LABEL\s+PROVIDER\s+ACCESS\s+5H\s+7D\s+STATE\s+REFRESH/);
-  assert.match(listOut.stdout, /revoked-cx\s+codex[\s\S]*?reauth_required/);
+  assert.match(listOut.stdout, /^CODEX\s+5H\s+WEEK\b.*\bSTATUS\b/m);
+  assert.match(listOut.stdout, /revoked-cx\s+you\s+—\s+—\s+—\s+sign in \(\d+\)/);
   assert.doesNotMatch(listOut.stdout, /revoked-cx[^\n]*\bready\b/);
-  assert.match(listOut.stdout, /2026-11-15T00:45Z/);
-  assert.match(listOut.stdout, /Re-authentication required/);
+  assert.doesNotMatch(listOut.stdout, /2026-11-15T00:45Z/);
+  assert.match(listOut.stdout, /pdd accounts add --provider codex --label revoked-cx --replace/);
 
   const statusHuman = await invokeCli(['accounts', 'status'], sb, { now: () => cloud.state.nowMs });
   assert.equal(statusHuman.exit, 0, statusHuman.stderr);
