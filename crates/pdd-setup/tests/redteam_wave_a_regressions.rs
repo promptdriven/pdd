@@ -718,8 +718,22 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
             .join(format!("pdd-{platform}"))
             .join("bin")
             .join(binary);
-        if !repair {
-            write_fake_native_binary(&native_bin, b"\x7fELF");
+        let native_manifest = native_bin
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("package.json");
+        fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
+        fs::write(native_manifest, "{}").unwrap();
+        let write_bin = |file: &[u8]| {
+            fs::write(&native_bin, file).unwrap();
+            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        if repair {
+            write_bin(b"\x7fELF");
+        } else {
+            write_bin(b"#!/bin/sh\nexit 0\n");
         }
 
         let calls = RefCell::new(Vec::new());
@@ -746,7 +760,7 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                         .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
                     assert_eq!(args.iter().any(|arg| arg == "--include=optional"), repair);
                     if repair {
-                        write_fake_native_binary(&native_bin, b"\x7fELF");
+                        write_bin(b"#!/bin/sh\nexit 0\n");
                     }
                     write_version(registry.unwrap());
                     "exit 0".into()

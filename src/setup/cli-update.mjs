@@ -17,7 +17,7 @@ import {
   resolveInstalledRoot,
   scrubVoltaEnv,
 } from '../shared/install-kind.mjs';
-import { detectPlatform, resolveNativeBinary } from '../shared/native-launcher.mjs';
+import { detectPlatform, hasInstalledNativePdd } from '../shared/native-launcher.mjs';
 import { PACKAGE_ROOT } from '../shared/package-root.mjs';
 import { resolvePddStateBase } from '../shared/state-dir.mjs';
 
@@ -230,7 +230,7 @@ export async function runCliUpdate({
   const isVolta = install.kind === 'volta';
   const legacyVoltaUnscoped = isVolta && (install.isLegacyUnscoped || hasLegacyUnscopedPdd(install, { fs, uid: ports.uid }));
   const nativePlatform = { platform: ports.platform, arch: ports.arch };
-  const hasNative = pkgRoot => resolveNativeBinary('pdd', { pkgRoot, env: {}, ...nativePlatform }) !== null;
+  const hasNative = pkgRoot => hasInstalledNativePdd(pkgRoot, nativePlatform);
   const missingNative = !main && detectPlatform(nativePlatform.platform, nativePlatform.arch) && !hasNative(install.realPackageRoot);
   let registryVersion;
   let publishing = false;

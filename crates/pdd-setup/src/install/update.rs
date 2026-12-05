@@ -355,6 +355,53 @@ fn run_npm_action(
     }
 }
 
+fn is_usable_platform_binary(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::with_capacity(64);
+    if file.take(64).read_to_end(&mut header).is_err() || header.len() < 4 {
+        return false;
+    }
+    if header.starts_with(b"#!") {
+        return true;
+    }
+    match std::env::consts::OS {
+        "linux" => {
+            let machine = if cfg!(target_arch = "x86_64") {
+                0x3e
+            } else {
+                0xb7
+            };
+            header.len() == 64
+                && header.starts_with(b"\x7fELF")
+                && header[5] == 1
+                && u16::from_le_bytes([header[18], header[19]]) == machine
+        }
+        "macos" => {
+            header.len() >= 32
+                && !header.starts_with(b"\x7fELF")
+                && !header.starts_with(b"MZ")
+                && is_native_binary_magic(&[header[0], header[1], header[2], header[3]])
+        }
+        "windows" => header.len() == 64 && header.starts_with(b"MZ"),
+        _ => false,
+    }
+}
+
 // Match the npm launcher's platform packages. A caller's executable override is not
 // evidence that the npm installation itself has its native runtime.
 fn npm_native_installed(package: &Path) -> Option<bool> {
@@ -371,12 +418,12 @@ fn npm_native_installed(package: &Path) -> Option<bool> {
         .join("node_modules/@promptdriven")
         .join(&native_name);
     let hoisted = package.parent().map(|parent| parent.join(&native_name));
-    let present = std::iter::once(nested)
-        .chain(hoisted)
-        .any(|native| is_native_binary(&native.join("bin").join(binary)))
-        || [platform.to_string(), format!("{platform}-musl")]
-            .into_iter()
-            .any(|dir| is_native_binary(&package.join("bin/native").join(dir).join(binary)));
+    let present = std::iter::once(nested).chain(hoisted).any(|native| {
+        native.join("package.json").is_file()
+            && is_usable_platform_binary(&native.join("bin").join(binary))
+    }) || [platform.to_string(), format!("{platform}-musl")]
+        .into_iter()
+        .any(|dir| is_usable_platform_binary(&package.join("bin/native").join(dir).join(binary)));
     Some(present)
 }
 

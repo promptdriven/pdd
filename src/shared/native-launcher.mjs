@@ -130,6 +130,21 @@ export function resolvePackageRoot() {
   }
 }
 
+function bundledNativeCandidates(pkgRoot, platformKey, binary) {
+  return [platformKey, `${platformKey}-musl`].map(key => path.join(pkgRoot, 'bin', 'native', key, binary));
+}
+
+export function hasInstalledNativePdd(pkgRoot, { platform = process.platform, arch = process.arch } = {}) {
+  const native = detectPlatform(platform, arch);
+  if (!native) return false;
+  const binary = `pdd${native.ext}`;
+  const nested = path.join(pkgRoot, 'node_modules', native.pkg);
+  const hoisted = path.join(path.dirname(pkgRoot), path.posix.basename(native.pkg));
+  return [nested, hoisted].some(root =>
+    existsSync(path.join(root, 'package.json')) && isExecutableFile(path.join(root, 'bin', binary), platform, arch))
+    || bundledNativeCandidates(pkgRoot, native.key, binary).some(file => isExecutableFile(file, platform, arch));
+}
+
 export function resolveNativeBinary(
   command,
   { pkgRoot = resolvePackageRoot(), env = process.env, platform = process.platform, arch = process.arch } = {},
@@ -163,11 +178,7 @@ export function resolveNativeBinary(
     // Optional package not installed; try bundled native fallback next.
   }
 
-  const bundledCandidates = [
-    path.join(pkgRoot, 'bin', 'native', plat.key, binName),
-    path.join(pkgRoot, 'bin', 'native', `${plat.key}-musl`, binName),
-  ];
-  for (const candidate of bundledCandidates) {
+  for (const candidate of bundledNativeCandidates(pkgRoot, plat.key, binName)) {
     if (isExecutableFile(candidate, platform, arch)) {
       return { path: candidate, source: 'bundled:bin/native', platform: plat.key };
     }

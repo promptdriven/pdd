@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   detectPlatform,
+  hasInstalledNativePdd,
   isShadowSafeCommand,
   normalizeShadowText,
   resolveNativeBinary,
@@ -60,6 +61,16 @@ test('resolveNativeBinary prefers PDD_NATIVE_BIN then npm optional package then 
     const r3 = resolveNativeBinary('pdd', { pkgRoot, env: {}, platform: 'linux', arch: 'x64' });
     assert.equal(r3?.path, bundledBin);
     assert.equal(r3?.source, 'bundled:bin/native');
+
+    const host = { platform: 'linux', arch: 'x64' };
+    assert.equal(hasInstalledNativePdd(pkgRoot, host), true);
+    rmSync(bundledBin);
+    const unrelated = path.join(dir, 'node_modules', '@promptdriven', 'pdd-linux-x64');
+    mkdirSync(path.join(unrelated, 'bin'), { recursive: true });
+    writeFileSync(path.join(unrelated, 'package.json'), '{}');
+    writeFileSync(path.join(unrelated, 'bin', 'pdd'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    assert.equal(resolveNativeBinary('pdd', { pkgRoot, env: {}, ...host })?.path, path.join(unrelated, 'bin', 'pdd'));
+    assert.equal(hasInstalledNativePdd(pkgRoot, host), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
