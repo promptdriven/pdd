@@ -461,24 +461,50 @@ fn sections_appended_at_the_end_of_the_file_are_stable() {
 #[test]
 fn html_comments_holding_heading_lines_stay_whole() {
     let repo = coffee_repo();
-    let people = "<!--\n## Journeys\nDraft notes.\n-->\n\n<!-- ## Design rules -->\n";
+    let saved_comments = "<!--\n## Journeys\nDraft notes.\n-->\n\n<!-- ## Design rules -->";
     let original = format!(
-        "# Shop\n\n<!-- ## Saved data -->\n\n## The whole product\n\nold\n\n## Inside each part\n\nold\n\n## Saved data\n\nold\n{people}\n```text\n<!--\n```\n\n## Design rules\n\n- Mine.\n"
+        "# Shop\n\n<!-- ## Saved data -->\n\n## The whole product\n\nold\n\n## Inside each part\n\nold\n<!-- keep me --> \nmore old\n\n## Saved data\n\nold\n{saved_comments}\n\n```text\n<!--\n```\n\n## Design rules\n\n- Mine.\n"
     );
     fs::write(repo.path().join("product/architecture.md"), &original).unwrap();
+    // assert_stable draws, then checks a second run and --check change nothing.
     let drawn = assert_stable(repo.path());
     assert!(drawn.starts_with("# Shop\n\n<!-- ## Saved data -->\n\n## The whole product\n\n*Drawn"));
-    // The comment and the fenced `<!--` belong to the drawn Saved data body,
-    // which ends at the real `## Design rules` heading.
-    assert!(!drawn.contains("Draft notes."), "{drawn}");
+    // Comments in a drawn body come back byte for byte, in order, right
+    // after the drawing.
     assert!(
-        !drawn.contains("\n-->\n"),
-        "a dangling --> was left:\n{drawn}"
-    );
-    assert!(
-        drawn.ends_with("|\n\n## Design rules\n\n- Mine.\n"),
+        drawn.contains("|\n\n<!-- keep me --> \n\n## Saved data\n"),
         "{drawn}"
     );
+    assert!(
+        drawn.ends_with(&format!(
+            "|\n\n{saved_comments}\n\n## Design rules\n\n- Mine.\n"
+        )),
+        "{drawn}"
+    );
+    assert!(!drawn.contains("old\n"), "{drawn}");
+}
+
+#[test]
+fn an_unclosed_comment_before_a_drawn_place_refuses_the_file() {
+    let repo = coffee_repo();
+    let path = repo.path().join("product/architecture.md");
+    let original = "# Shop\n\n## The whole product\n\nold\n\n## Inside each part\n\nold\n\n## Saved data\n\nold\n<!-- todo\n\n## Design rules\n\n- Mine.\n";
+    fs::write(&path, original).unwrap();
+    let (code, out) = draw(repo.path(), false);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "Warning: product/architecture.md: line 14 opens an HTML comment that is never closed"
+        ),
+        "{out}"
+    );
+    assert_eq!(read(repo.path(), "product/architecture.md"), original);
+
+    // An unclosed comment after every drawn place hides nothing PDD writes.
+    let after = "# Shop\n\n## The whole product\n\nold\n\n## Inside each part\n\nold\n\n## Saved data\n\nold\n\n## Design rules\n\n<!-- todo\n- Mine.\n";
+    fs::write(&path, after).unwrap();
+    let drawn = assert_stable(repo.path());
+    assert!(drawn.ends_with("## Design rules\n\n<!-- todo\n- Mine.\n"));
 }
 
 #[test]

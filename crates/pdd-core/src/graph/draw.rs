@@ -45,6 +45,8 @@ pub struct Drawn {
 struct Doc {
     lines: Vec<String>,
     crlf: bool,
+    /// Line count of the file as read, to report its line numbers.
+    original_len: usize,
 }
 
 impl Doc {
@@ -57,8 +59,10 @@ impl Doc {
         {
             return Err("it has a lone carriage return, so PDD cannot place the drawing".into());
         }
+        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
         Ok(Self {
-            lines: text.split('\n').map(str::to_string).collect(),
+            original_len: lines.len(),
+            lines,
             crlf: text.contains("\r\n"),
         })
     }
@@ -75,17 +79,52 @@ impl Doc {
         }
     }
 
+    /// HTML comment blocks of the file, from the CR-free lines.
+    fn comment_blocks(&self) -> Vec<CommentBlock> {
+        let lines: Vec<&str> = self
+            .lines
+            .iter()
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        html_comment_blocks(&lines)
+    }
+
+    /// The 1-based line, in the file as read, of the current line `index`
+    /// when only lines before it were changed.
+    fn line_as_read(&self, index: usize) -> usize {
+        self.original_len - (self.lines.len() - index) + 1
+    }
+
+    /// Refuse to write at or after a place an unclosed comment hides.
+    fn guard(&self, before: usize) -> Result<(), String> {
+        match self
+            .comment_blocks()
+            .iter()
+            .find(|b| !b.closed && b.start < before)
+        {
+            // Only the last block can be unclosed, and it runs to the end of
+            // the file, so count its line from the end: earlier edits do not
+            // move that distance.
+            Some(b) => Err(format!(
+                "line {} opens an HTML comment that is never closed, so PDD cannot place the drawing",
+                self.line_as_read(b.start)
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// `(heading line, section end, H2 title)` of each ATX level-1 or level-2
     /// heading outside fences and HTML comment blocks. A section ends at the
     /// next such heading. H1 headings carry an empty title.
     fn top_headings(&self) -> Vec<(usize, usize, String)> {
         let text = self.text();
         let sections = MarkdownSections::new(&text);
-        let in_comment = html_comment_lines(sections.lines());
+        let blocks = self.comment_blocks();
+        let in_comment = |line: usize| blocks.iter().any(|b| b.start <= line && line < b.end);
         let tops: Vec<(usize, String)> = sections
             .outline()
             .into_iter()
-            .filter(|h| h.level <= 2 && !in_comment.contains(&h.line))
+            .filter(|h| h.level <= 2 && !in_comment(h.line))
             .map(|h| (h.line, if h.level == 2 { h.title } else { String::new() }))
             .collect();
         let total = sections.lines().len();
@@ -112,10 +151,19 @@ impl Doc {
             .collect()
     }
 
-    /// Replace the body between the heading at `line` and `end`.
-    fn replace_body(&mut self, line: usize, end: usize, body: &str) {
+    /// Replace the body between the heading at `line` and `end`. Top-level
+    /// HTML comment blocks of the old body are written again, byte for byte,
+    /// right after the drawing.
+    fn replace_body(&mut self, line: usize, end: usize, body: &str) -> Result<(), String> {
+        self.guard(end)?;
         let mut new = vec![self.line("")];
         new.extend(self.body_lines(body));
+        for block in self.comment_blocks() {
+            if block.start > line && block.end <= end {
+                new.push(self.line(""));
+                new.extend(self.lines[block.start..block.end].iter().cloned());
+            }
+        }
         if end < self.lines.len() {
             new.push(self.line(""));
         } else {
@@ -123,19 +171,21 @@ impl Doc {
             new.push(String::new());
         }
         self.lines.splice(line + 1..end, new);
+        Ok(())
     }
 
-    /// Insert a new `## title` section before line `at`, or append it when
-    /// `at` is past the end of the file.
-    fn insert_section(&mut self, at: usize, title: &str, body: &str) {
+    /// Insert a new `## title` section before line `at`, or append it at the
+    /// end of the file when `at` is `None`.
+    fn insert_section(&mut self, at: Option<usize>, title: &str, body: &str) -> Result<(), String> {
+        self.guard(at.unwrap_or(self.lines.len()))?;
         let mut new = Vec::new();
-        if at < self.lines.len() {
+        if let Some(at) = at.filter(|at| *at < self.lines.len()) {
             new.push(self.line(&format!("## {title}")));
             new.push(self.line(""));
             new.extend(self.body_lines(body));
             new.push(self.line(""));
             self.lines.splice(at..at, new);
-            return;
+            return Ok(());
         }
         // Append: keep the file's final newline (the trailing empty line) as
         // the end of the new section, and separate it from earlier text.
@@ -161,19 +211,34 @@ impl Doc {
             new.push(String::new());
         }
         self.lines.splice(at..at, new);
+        Ok(())
     }
 }
 
-/// Lines inside HTML comment blocks (a line starting with `<!--` after up to
-/// 3 spaces, through the line holding `-->`), outside code fences.
-fn html_comment_lines(lines: &[&str]) -> BTreeSet<usize> {
-    let mut out = BTreeSet::new();
+/// One HTML comment block: lines `start..end`; `closed` is false when no
+/// `-->` ends it, so it runs to the end of the file.
+struct CommentBlock {
+    start: usize,
+    end: usize,
+    closed: bool,
+}
+
+/// HTML comment blocks (a line starting with `<!--` after up to 3 spaces,
+/// through the line holding `-->`), outside code fences.
+fn html_comment_blocks(lines: &[&str]) -> Vec<CommentBlock> {
+    let mut out: Vec<CommentBlock> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    let mut comment = false;
+    let mut open: Option<usize> = None;
     for (index, line) in lines.iter().enumerate() {
-        if comment {
-            out.insert(index);
-            comment = !line.contains("-->");
+        if let Some(start) = open {
+            if line.contains("-->") {
+                out.push(CommentBlock {
+                    start,
+                    end: index + 1,
+                    closed: true,
+                });
+                open = None;
+            }
             continue;
         }
         let indent = line.len() - line.trim_start_matches(' ').len();
@@ -190,8 +255,8 @@ fn html_comment_lines(lines: &[&str]) -> BTreeSet<usize> {
                     None if !(ch == '`' && rest[marker.len()..].contains('`')) => {
                         fence = Some((ch, marker.len()));
                     }
-                    Some((open, len))
-                        if open == ch
+                    Some((open_ch, len))
+                        if open_ch == ch
                             && marker.len() >= len
                             && rest[marker.len()..].trim().is_empty() =>
                     {
@@ -203,9 +268,23 @@ fn html_comment_lines(lines: &[&str]) -> BTreeSet<usize> {
             }
         }
         if fence.is_none() && indent <= 3 && rest.starts_with("<!--") {
-            out.insert(index);
-            comment = !rest[4..].contains("-->");
+            if rest[4..].contains("-->") {
+                out.push(CommentBlock {
+                    start: index,
+                    end: index + 1,
+                    closed: true,
+                });
+            } else {
+                open = Some(index);
+            }
         }
+    }
+    if let Some(start) = open {
+        out.push(CommentBlock {
+            start,
+            end: lines.len(),
+            closed: false,
+        });
     }
     out
 }
@@ -469,8 +548,8 @@ pub fn draw_entity_map(
         Ok(doc) => doc,
         Err(reason) => return Some(Err(reason)),
     };
-    if let Some((line, end)) = doc.find_h2(ENTITY_MAP) {
-        doc.replace_body(line, end, &body);
+    let placed = if let Some((line, end)) = doc.find_h2(ENTITY_MAP) {
+        doc.replace_body(line, end, &body)
     } else {
         let at = doc
             .top_headings()
@@ -478,8 +557,11 @@ pub fn draw_entity_map(
             .find(|(_, _, t)| {
                 t.eq_ignore_ascii_case("Records") || t.eq_ignore_ascii_case("Messages")
             })
-            .map_or(doc.lines.len(), |(line, _, _)| line);
-        doc.insert_section(at, ENTITY_MAP, &body);
+            .map(|(line, _, _)| line);
+        doc.insert_section(at, ENTITY_MAP, &body)
+    };
+    if let Err(reason) = placed {
+        return Some(Err(reason));
     }
     Some(Ok(Drawn {
         text: doc.text(),
@@ -1008,7 +1090,7 @@ pub fn draw_architecture(inputs: &DrawInputs, existing: Option<&str>) -> Result<
     let mut doc = Doc::parse(existing.unwrap_or(NEW_ARCHITECTURE))?;
     for (i, title) in DRAWN_SECTIONS.iter().enumerate() {
         if let Some((line, end)) = doc.find_h2(title) {
-            doc.replace_body(line, end, &bodies[i]);
+            doc.replace_body(line, end, &bodies[i])?;
             continue;
         }
         let headings = doc.top_headings();
@@ -1023,8 +1105,7 @@ pub fn draw_architecture(inputs: &DrawInputs, existing: Option<&str>) -> Result<
             .iter()
             .find(|(_, _, t)| !t.is_empty())
             .map(|(line, _, _)| *line);
-        let at = later.or(earlier).or(first_h2).unwrap_or(doc.lines.len());
-        doc.insert_section(at, title, &bodies[i]);
+        doc.insert_section(later.or(earlier).or(first_h2), title, &bodies[i])?;
     }
 
     let mut summary = vec![format!(
