@@ -267,34 +267,42 @@ impl<'a> MarkdownSections<'a> {
                 ..Default::default()
             };
         }
-        let mut parts = Vec::new();
-        if include_h1 {
-            if let Some(h1) = self.headings.iter().find(|h| h.level == 1) {
-                if !sections
+        let h1 = include_h1
+            .then(|| self.headings.iter().find(|h| h.level == 1))
+            .flatten()
+            .filter(|h1| {
+                !sections
                     .iter()
                     .any(|h| h.start <= h1.start && h1.start < h.end)
-                {
-                    parts.push(h1.line.to_owned());
+            });
+        // The H1 context line goes first, except in an upload projection with
+        // selected preamble sections: there it goes before the first section it contains.
+        let h1_at = h1.map(|h1| {
+            sections
+                .iter()
+                .position(|h| preserve_boundaries && h.start > h1.start)
+                .unwrap_or(0)
+        });
+        let mut parts = Vec::new();
+        let mut outline = Vec::<&Heading>::new();
+        for (index, &section) in sections.iter().enumerate() {
+            if let Some(h1) = h1.filter(|_| h1_at == Some(index)) {
+                parts.push(h1.line.to_owned());
+                self.open(&mut outline, h1);
+            }
+            if preserve_boundaries {
+                if let Some(boundary) = self.boundary(&outline, section) {
+                    parts.push(boundary.line.to_owned());
+                    self.open(&mut outline, boundary);
                 }
             }
-        }
-        if let Some((first, rest)) = sections.split_first() {
-            parts.push(self.section_text(first));
-            let mut previous = *first;
-            for &section in rest {
-                if preserve_boundaries && section.level > previous.level {
-                    let start = self.headings.partition_point(|h| h.start < previous.end);
-                    let end = self.headings.partition_point(|h| h.start < section.start);
-                    if let Some(boundary) = self.headings[start..end]
-                        .iter()
-                        .rev()
-                        .find(|h| h.level <= previous.level && section.start < h.end)
-                    {
-                        parts.push(boundary.line.to_owned());
-                    }
-                }
-                parts.push(self.section_text(section));
-                previous = section;
+            parts.push(self.section_text(section));
+            for heading in self
+                .headings
+                .iter()
+                .filter(|h| section.start <= h.start && h.start < section.end)
+            {
+                self.open(&mut outline, heading);
             }
         }
 
@@ -303,6 +311,28 @@ impl<'a> MarkdownSections<'a> {
             titles: sections.iter().map(|h| h.title.clone()).collect(),
             unmatched,
         }
+    }
+
+    /// Track the outline the Runtime reads from the projection.
+    fn open<'h>(&self, outline: &mut Vec<&'h Heading<'a>>, heading: &'h Heading<'a>) {
+        while outline.last().is_some_and(|h| h.level >= heading.level) {
+            outline.pop();
+        }
+        outline.push(heading);
+    }
+
+    /// The nearest omitted ancestor heading of `section` that closes every
+    /// open heading that is not an ancestor, so `section` keeps its parent.
+    fn boundary(&self, outline: &[&Heading<'a>], section: &Heading) -> Option<&Heading<'a>> {
+        let contains = |h: &Heading| h.start < section.start && section.start < h.end;
+        let stray = outline
+            .iter()
+            .find(|h| h.level < section.level && !contains(h))?;
+        self.headings
+            .iter()
+            .filter(|h| h.level <= stray.level && contains(h))
+            .filter(|h| !outline.iter().any(|open| std::ptr::eq(*open, *h)))
+            .last()
     }
 
     pub fn accounted_excerpt(&self, path: &str, selectors: &[String]) -> Option<String> {
