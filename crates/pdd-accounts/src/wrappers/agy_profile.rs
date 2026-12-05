@@ -202,6 +202,7 @@ fn private_agy_path(relative: &Path) -> bool {
                 | "acp-auth-state.json"
                 | "plugin-secrets.json"
                 | "daemon"
+                | "updater"
                 | "persistent_terminals"
         ) || [
             ".pid",
@@ -210,6 +211,7 @@ fn private_agy_path(relative: &Path) -> bool {
             ".db-wal",
             ".db-shm",
             ".db-journal",
+            ".tmp",
         ]
         .iter()
         .any(|suffix| name.ends_with(suffix))
@@ -278,6 +280,21 @@ fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn can_publish_directory(source_home: &Path, relative: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(source_home.join(relative))? {
+        let entry = entry?;
+        let path = relative.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if private_agy_path(&path)
+            || !(kind.is_file() || kind.is_dir())
+            || (kind.is_dir() && !can_publish_directory(source_home, &path)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn log_conflict(relative: &Path) {
@@ -545,17 +562,27 @@ impl Profile {
                             log_conflict(&relative);
                         }
                     }
-                    Ok(None) if before.is_none() => match publish(&entry.path(), &target, None) {
-                        Err(error)
-                            if error.kind() == io::ErrorKind::CrossesDevices && kind.is_dir() =>
-                        {
-                            eprintln!("pdd-agy: could not move new profile directory across filesystems: {}", redact_secrets(&relative.to_string_lossy(), &[]));
+                    Ok(None) if before.is_none() => {
+                        if kind.is_dir() && !can_publish_directory(&self.isolated, &relative)? {
+                            eprintln!(
+                                "pdd-agy: kept new directory containing private entries in the session: {}",
+                                redact_secrets(&relative.to_string_lossy(), &[])
+                            );
+                            continue;
                         }
-                        Ok(false) => log_conflict(&relative),
-                        result => {
-                            result?;
+                        match publish(&entry.path(), &target, None) {
+                            Err(error)
+                                if error.kind() == io::ErrorKind::CrossesDevices
+                                    && kind.is_dir() =>
+                            {
+                                eprintln!("pdd-agy: could not move new profile directory across filesystems: {}", redact_secrets(&relative.to_string_lossy(), &[]));
+                            }
+                            Ok(false) => log_conflict(&relative),
+                            result => {
+                                result?;
+                            }
                         }
-                    },
+                    }
                     Ok(_) | Err(_) => log_conflict(&relative),
                 }
             }

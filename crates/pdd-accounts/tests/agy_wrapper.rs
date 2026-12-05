@@ -360,7 +360,10 @@ test "$(cat "$HOME/other file")" = 'session replacement'"#,
         fs::read(personal.join(".aws/fixture")).unwrap(),
         b"updated dir file"
     );
-    assert_eq!(fs::read(personal.join("other file")).unwrap(), b"session replacement");
+    assert_eq!(
+        fs::read(personal.join("other file")).unwrap(),
+        b"session replacement"
+    );
     assert!(session_paths(&env).is_empty());
 }
 
@@ -439,7 +442,11 @@ until grep -q '"workspace":"new"' "$AGY_TEST_CLI/cache/last_conversations.json";
 done
 grep -q '"conflict":"external"' "$AGY_TEST_CLI/cache/last_conversations.json"
 grep -q '"unrelated":"external"' "$AGY_TEST_CLI/cache/last_conversations.json"
-printf new > "$cli/history.jsonl""#,
+printf new > "$cli/history.jsonl"
+printf secret > "$cli/antigravity-oauth-token.synthetic.tmp"
+mkdir "$cli/new-mixed" "$cli/new-data"
+printf private > "$cli/new-mixed/plugin-secrets.json"
+printf data > "$cli/new-data/fixture""#,
     );
     let output = run_wrapper(&env, &fixture)
         .env("AGY_TEST_CLI", &cli)
@@ -451,6 +458,9 @@ printf new > "$cli/history.jsonl""#,
         b"new proto"
     );
     assert_eq!(fs::read(cli.join("history.jsonl")).unwrap(), b"new");
+    assert_eq!(fs::read(cli.join("new-data/fixture")).unwrap(), b"data");
+    assert!(!cli.join("new-mixed").exists());
+    assert!(!cli.join("antigravity-oauth-token.synthetic.tmp").exists());
     assert!(session_paths(&env).is_empty());
 }
 
