@@ -362,7 +362,6 @@ function parseWords(argv, { resolveTarget } = {}) {
       }
     }
   }
-  if (HELP_WORDS.includes(argv.at(-1))) fail();
   if (!argv[0].startsWith('-')) {
     const word = sanitizeToken(argv[0]);
     throw new CommandInputError(`Unknown command "${word}". Run pdd --help to see the commands.`);

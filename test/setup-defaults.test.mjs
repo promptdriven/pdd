@@ -28,12 +28,12 @@ function fixture(t, { stdinTTY = false, stdoutTTY = false } = {}) {
   return { home, cwd, options, output: () => out, errors: () => err };
 }
 
-test('3207/S1: setup --yes, --upgrade and --skills-dir parse cleanly and reject invalid options or extra operands', () => {
+test('3207/S1: setup --yes, --update and --skills-dir parse cleanly and reject invalid options or extra operands', () => {
   assert.deepEqual(parseArgv(['setup', '--yes']).options, { '--yes': true });
-  assert.deepEqual(parseArgv(['setup', '--upgrade']).options, { '--upgrade': true });
-  assert.deepEqual(parseArgv(['setup', '--yes', '--upgrade']).options, { '--yes': true, '--upgrade': true });
+  assert.deepEqual(parseArgv(['setup', '--update']).options, { '--update': true });
+  assert.deepEqual(parseArgv(['setup', '--yes', '--update']).options, { '--yes': true, '--update': true });
   assert.deepEqual(parseArgv(['setup', '--skills-dir', '/tmp/s']).options, { '--skills-dir': '/tmp/s' });
-  for (const args of [['setup', '--yes', '--yes'], ['setup', '--yes=true'], ['setup', '--upgrade', '--upgrade'], ['setup', '--upgrade=true'], ['setup', '--skills-dir'], ['setup', 'extra']]) {
+  for (const args of [['setup', '--yes', '--yes'], ['setup', '--yes=true'], ['setup', '--update', '--update'], ['setup', '--update=true'], ['setup', '--skills-dir'], ['setup', 'extra']]) {
     assert.throws(() => parseArgv(args));
   }
 });
@@ -84,9 +84,9 @@ test('3207/S1: malformed MCP config fails setup with exit 1 while keeping error 
   assert.match(f.errors(), /malformed TOML/);
 });
 
-test('#3645 setup --upgrade skips gh hint and Done banner, prints removed retired skills for non-plugin agents, and skips unregistered MCP', async t => {
+test('#3645 setup --update skips gh hint and Done banner, prints removed retired skills for non-plugin agents, and skips unregistered MCP', async t => {
   const f = fixture(t);
-  const code = await runPdd(['setup', '--upgrade'], {
+  const code = await runPdd(['setup', '--update'], {
     ...f.options,
     setupSkills: () => [{
       agent: 'Codex',
@@ -103,7 +103,7 @@ test('#3645 setup --upgrade skips gh hint and Done banner, prints removed retire
   assert.doesNotMatch(f.output(), /GitHub CLI|Done!|No config change/);
   assert.match(f.output(), /Removed retired PDD skills from ~\/\.agents\/skills: pdd-bug, pdd-feature/);
   assert.match(f.output(), /Installed 1 PDD skill to ~\/\.agents\/skills: pdd/);
-  assert.equal(existsSync(join(f.home, '.codex/config.toml')), false, 'unregistered Codex MCP must not be created during --upgrade');
+  assert.equal(existsSync(join(f.home, '.codex/config.toml')), false, 'unregistered Codex MCP must not be created during --update');
 
   // > 3 retired skills format concisely without multi-line wrapping walls.
   const fMany = fixture(t);

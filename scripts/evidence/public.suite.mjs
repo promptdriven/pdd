@@ -33,7 +33,7 @@ export default {
     {
       id: 'in-place-upgrade',
       on: ['messy-home'],
-      judge: 'upgrade',
+      judge: 'update',
       seed: ['{cmd}', 'setup', '--yes'],
       handoff: ['node', '{suiteDir}/probes/pdd-upgrade.mjs', '{cmd}', '{cand}', '{sandbox}'],
       run: ['node', '{suiteDir}/probes/verify-post-upgrade.mjs', '{cmd}', '{sandbox}'],

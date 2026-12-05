@@ -854,12 +854,6 @@ where
         }
     }
 
-    if argv
-        .last()
-        .is_some_and(|w| HELP_WORDS.contains(&w.as_str()))
-    {
-        return Err(fail());
-    }
     if !argv[0].starts_with('-') {
         return Err(CommandInputError::new(format!(
             "Unknown command \"{}\". Run pdd --help to see the commands.",

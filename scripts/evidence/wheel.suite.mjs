@@ -30,7 +30,7 @@ export default {
     { id: 'test-read-empty', run: ['{cmd}', 'test', '--read'], on: ['harbor'], judge: 'expect', expect: { exit: 2 } },
     { id: 'setup-messy', run: ['node', '{suiteDir}/probes/setup-messy.mjs', '{cmd}', '{sandbox}'], on: ['messy-home'], judge: 'expect', expect: { exit: 0, contains: 'MESSY_HOME_OK' } },
     { id: 'mcp-cold', run: ['node', '{suiteDir}/probes/mcp-cold.mjs', '{cmd}', 'greet-user'], on: ['short-story'], judge: 'expect', expect: { exit: 0, contains: 'MCP_COLD_OK' } },
-    { id: 'upgrade-guard', run: ['{cmd}', 'upgrade'], on: ['harbor'], judge: 'expect', expect: { exit: 1, contains: 'pip install -U pdd-cli' } },
+    { id: 'update-guard', run: ['{cmd}', 'update'], on: ['harbor'], judge: 'expect', expect: { exit: 1, contains: 'pip install -U pdd-cli' } },
   ],
   controls: [
     { id: 'fault-broken-dep', patch: 'evidence/controls/broken-dep.patch', probe: 'lint', on: 'native-ports', must: 'red' },

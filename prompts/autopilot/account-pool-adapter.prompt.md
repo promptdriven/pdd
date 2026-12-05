@@ -28,7 +28,7 @@ cleanup, and outbound secret redaction.
   fails closed with `status: 'all_cooling'`, `env: null`, and `lease: null`.
 - **PDD Cloud pool path (`codex`, `claude`).** Activates when no explicit local
   `pool` or `poolPath` is supplied and `isCloudAccountsActive` returns `true`
-  for the kind. Runs a bounded `leaseCloudAccount` loop (`<= 12` rounds with
+  for the kind. The agy provider uses the local pool even when a Cloud agy seat is enrolled because Autopilot has no agy Cloud step overlay. Runs a bounded `leaseCloudAccount` loop (`<= 12` rounds with
   `updateState: false` so screened credit/reset accounts never taint local
   active metadata, or uses an injected `selectCloudPoolLogin` port with
   `allowCredits: false`), skipping reauth-required, credit/reset, active inline

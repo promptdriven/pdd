@@ -240,7 +240,7 @@ jobs:
         with:
           name: pdd-package
           path: dist
-      - name: Verify pnpm global install + setup + upgrade hint
+      - name: Verify pnpm global install + setup + update hint
         if: matrix.target == 'pnpm'
         run: |
           set -euo pipefail
@@ -260,10 +260,10 @@ jobs:
           "$PNPM_HOME/pdd" setup --yes >"$smoke_dir/setup.out"
           grep -q "Done!" "$smoke_dir/setup.out"
           upg_status=0
-          "$PNPM_HOME/pdd" upgrade >"$smoke_dir/upg.out" 2>"$smoke_dir/upg.err" || upg_status=$?
+          "$PNPM_HOME/pdd" update >"$smoke_dir/upg.out" 2>"$smoke_dir/upg.err" || upg_status=$?
           test "$upg_status" -eq 1
           grep -q "pnpm add -g @promptdriven/pdd@latest" "$smoke_dir/upg.err"
-      - name: Verify real Volta install and real pdd upgrade (#3628)
+      - name: Verify real Volta install and real pdd update (#3628)
         if: matrix.target == 'volta'
         run: node scripts/evidence/probes/volta-upgrade.mjs dist/npm/*.tgz
       - name: Run public npm and wheel evidence suites on macOS

@@ -56,7 +56,7 @@ test('#2710 checkReleaseNotice caches for 24h, always informs --version, dedupli
   const first = await checkReleaseNotice({ currentVersion: '0.1.31', interactive: true, env: cleanEnv }, ports);
   assert.equal(fetches, 1);
   assert.match(first, /0\.1\.31 -> 0\.1\.99/);
-  assert.match(first, /To update, run: pdd upgrade/);
+  assert.match(first, /To update, run: pdd update/);
 
   // 3. Second interactive command 5 minutes later Neither fetches Nor re-notifies.
   now += 5 * 60 * 1000;
@@ -113,17 +113,17 @@ test('#2710 runPdd prints cached release notice on --version stderr while keepin
   assert.equal(code, 0);
   assert.equal(stdout.text, `${version}\n`);
   assert.match(stderr.text, /99\.0\.0/);
-  assert.match(stderr.text, /pdd upgrade/);
+  assert.match(stderr.text, /pdd update/);
 
-  // pdd upgrade never emits a trailing cached release notice on stderr.
+  // pdd update never emits a trailing cached release notice on stderr.
   const upgOut = capture(true), upgErr = capture(true);
-  const upgCode = await runPdd(['upgrade'], {
+  const upgCode = await runPdd(['update'], {
     cwd: home,
     packageRoot: root,
     env: { HOME: home, PATH: '' },
     stdout: upgOut,
     stderr: upgErr,
-    cliUpgrade: { runCliUpgrade: async () => ({ exitCode: 0, message: 'Upgraded.' }) },
+    cliUpdate: { runCliUpdate: async () => ({ exitCode: 0, message: 'Updated.' }) },
   });
   assert.equal(upgCode, 0);
   assert.equal(upgErr.text, '');

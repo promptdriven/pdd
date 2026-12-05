@@ -39,6 +39,47 @@ fn commit_all(dir: &Path, msg: &str) {
 }
 
 #[test]
+fn root_help_aligns_the_update_description() {
+    let help = render_help(&[], "/pkg");
+    let description_column = |command: &str| {
+        let line = help.lines().find(|line| line.starts_with(command)).unwrap();
+        line.len() - line[command.len()..].trim_start().len()
+    };
+    let update = description_column("  pdd update [--main]");
+    for neighbor in [
+        "  pdd owner <file...>",
+        "  pdd prove [--base REF]",
+        "  pdd vector export [INPUT]",
+    ] {
+        assert_eq!(description_column(neighbor), update, "{neighbor}");
+    }
+}
+
+#[test]
+fn unknown_command_diagnostics_also_apply_to_help_requests() {
+    let cwd = tempdir().unwrap();
+    for name in ["upgrade", "statis"] {
+        for tail in [&[][..], &["--help"][..], &["-h"][..], &["-help"][..]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+                .arg(name)
+                .args(tail)
+                .current_dir(cwd.path())
+                .env("PDD_NO_UPDATE_CHECK", "1")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{name} {tail:?}");
+            assert!(output.stdout.is_empty(), "{name} {tail:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Unknown command"),
+                "{name} {tail:?}: {stderr}"
+            );
+            assert!(stderr.contains(name), "{name} {tail:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     // 1. Removed commands oracle across head prefixes and option samples
     let option_samples: &[&[&str]] = &[
@@ -83,17 +124,25 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     }
     assert!(removed_checked >= 100);
 
-    // 2. Quiet -V == --version and `test --lint` == `lint`
-    for tail in [&[][..], &["--help"][..], &["extra"][..]] {
-        let mut a = vec!["-V".to_string()];
-        a.extend(tail.iter().map(|s| (*s).to_string()));
-        let mut b = vec!["--version".to_string()];
-        b.extend(tail.iter().map(|s| (*s).to_string()));
-        assert_eq!(parse_argv(&a, |_| None), parse_argv(&b, |_| None));
+    // 2. Quiet aliases use the same route, options, help, and errors.
+    {
+        let (alias, name) = ("-V", "--version");
+        for tail in [&[][..], &["--main"][..], &["--help"][..], &["extra"][..]] {
+            let argv = |word: &str| {
+                std::iter::once(word)
+                    .chain(tail.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                parse_argv(&argv(alias), |_| None),
+                parse_argv(&argv(name), |_| None)
+            );
+        }
     }
-    // #3802 removed `pdd test --lint` and `pdd files`/`update`/`contracts`/`graph`
+    // #3802 removed `pdd test --lint` and `pdd files`/`contracts`/`graph`
     assert!(parse_argv(&["test".to_string(), "--lint".to_string()], |_| None).is_err());
-    for removed in ["files", "update", "contracts", "graph"] {
+    for removed in ["files", "contracts", "graph"] {
         assert!(parse_argv(&[removed.to_string()], |_| None).is_err());
     }
 

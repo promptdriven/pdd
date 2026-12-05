@@ -117,7 +117,7 @@ export async function leaseCloudAccount({
 
 function candidateCloudProviders({ fallbackAgent, allowedKinds, savedState }) {
   const allowed = Array.isArray(allowedKinds) ? CLOUD_PROVIDERS.filter(p => allowedKinds.includes(p)) : [...CLOUD_PROVIDERS];
-  const enrolledAllowed = allowed.filter(p => Array.isArray(savedState?.providers) && savedState.providers.includes(p));
+  const enrolledAllowed = allowed.filter(p => p !== 'agy' && Array.isArray(savedState?.providers) && savedState.providers.includes(p));
   if (!enrolledAllowed.length) return [];
   const preferred = CLOUD_PROVIDERS.includes(fallbackAgent?.kind) ? fallbackAgent.kind : null;
   return preferred && enrolledAllowed.includes(preferred) ? [preferred, ...enrolledAllowed.filter(p => p !== preferred)] : enrolledAllowed;

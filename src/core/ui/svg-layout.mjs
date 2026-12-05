@@ -12,7 +12,7 @@ import { safeRead, validateSvgXml } from './svg-xml.mjs';
 const normalizeKey = text => String(text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 const REF_DEF_RE = /^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s>#\r\n]+)(?:#[^\s>\r\n]*)?)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$/;
 
-function extractSvgLinkInfo(rawPrompt) {
+function extractSvgLinks(rawPrompt) {
   const cleaned = stripPromptMetadataPreservingLines(rawPrompt);
   const { proseLines } = scanMarkdownLinesAndFences(cleaned);
   const maskedLines = stripInlineCodeSpansPreservingLines(proseLines);
@@ -24,45 +24,37 @@ function extractSvgLinkInfo(rawPrompt) {
   }
 
   const allLinks = new Map(); // rawTarget -> firstLine
-  const uploadCaptured = new Set();
   const isLocalSvg = value => Boolean(value) && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(value) && /\.ui\.svg(?:#.*)?$/i.test(value);
-  const record = (rawValue, lineNo, isImage, inDeps) => {
+  const record = (rawValue, lineNo) => {
     if (!isLocalSvg(rawValue)) return;
     const clean = rawValue.split('#')[0].split('?')[0].trim();
     if (!clean) return;
     if (!allLinks.has(clean)) allLinks.set(clean, lineNo);
-    if (isImage || inDeps) uploadCaptured.add(clean);
   };
 
   const inlineRe = /(!?)\[[^[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s)#\r\n]+)(?:#[^\s)\r\n]*)?)(?:\s+["'][^)\r\n]*)?\)/g;
   const refUseRe = /(!?)\[([^[\]\r\n]*)\]\[([^[\]\r\n]*)\]/g;
   const shortRefRe = /(!?)\[([^[\]\r\n]+)\](?![[(:])/g;
 
-  let inDeps = false;
   for (const { lineNo, text: line } of maskedLines) {
-    const h2 = /^ {0,3}##+[ \t]+(.+)$/.exec(line);
-    if (h2) {
-      inDeps = /^dependencies\b/i.test(h2[1].trim());
-      continue;
-    }
-    if (REF_DEF_RE.test(line)) continue;
+    if (/^ {0,3}##+[ \t]+(.+)$/.test(line) || REF_DEF_RE.test(line)) continue;
     let m;
     inlineRe.lastIndex = 0;
-    while ((m = inlineRe.exec(line)) !== null) record(m[2] || m[3], lineNo, m[1] === '!', inDeps);
+    while ((m = inlineRe.exec(line)) !== null) record(m[2] || m[3], lineNo);
     if (refs.size > 0) {
       refUseRe.lastIndex = 0;
       while ((m = refUseRe.exec(line)) !== null) {
         const target = refs.get(normalizeKey(m[3] || m[2]));
-        if (target) record(target, lineNo, m[1] === '!', inDeps);
+        if (target) record(target, lineNo);
       }
       shortRefRe.lastIndex = 0;
       while ((m = shortRefRe.exec(line)) !== null) {
         const target = refs.get(normalizeKey(m[2]));
-        if (target) record(target, lineNo, m[1] === '!', inDeps);
+        if (target) record(target, lineNo);
       }
     }
   }
-  return { allLinks, uploadCaptured };
+  return allLinks;
 }
 
 const resolveDrawing = (root, prompt, link) => {
@@ -71,8 +63,8 @@ const resolveDrawing = (root, prompt, link) => {
 
 /**
  * Collect coded structural `.ui.svg` findings for prompts in scope.
- * Emits `svg-invalid-xml` (error), `svg-unsafe-content` (error), `svg-invalid-viewbox` (warn),
- * and `svg-link-syntax` (warn). Populates `statsOut.drawings`.
+ * Emits `svg-invalid-xml` (error), `svg-unsafe-content` (error), and `svg-invalid-viewbox` (warn).
+ * Populates `statsOut.drawings`.
  */
 export function collectSvgLayoutFindings({
   root,
@@ -151,36 +143,16 @@ export function collectSvgLayoutFindings({
     try { rawPrompt = readRepoFile(root, prompt); }
     catch { continue; }
     if (!/\.ui\.svg/i.test(rawPrompt)) continue;
-    const { allLinks, uploadCaptured } = extractSvgLinkInfo(rawPrompt);
     const resolvedByDrawing = new Map();
-    const capturedDrawings = new Set();
-    for (const [rawLink, lineNo] of allLinks.entries()) {
+    for (const [rawLink, lineNo] of extractSvgLinks(rawPrompt)) {
       const drawing = resolveDrawing(root, prompt, rawLink);
       if (!resolvedByDrawing.has(drawing)) resolvedByDrawing.set(drawing, lineNo);
-      if (uploadCaptured.has(rawLink)) capturedDrawings.add(drawing);
     }
 
     for (const drawing of [...resolvedByDrawing.keys()].sort()) {
       const lineNo = resolvedByDrawing.get(drawing) ?? 1;
       const inRepo = Boolean(drawing && drawing !== '..' && !drawing.startsWith('../'));
-      if (inRepo) {
-        validatedDrawings.add(drawing);
-        if (!capturedDrawings.has(drawing)) {
-          findings.push({
-            filePath: prompt,
-            line: lineNo,
-            order: 6,
-            code: 'svg-link-syntax',
-            category: 'svg layout',
-            defaultSeverity: 'warn',
-            drawing,
-            part: 'link syntax',
-            detail: `SVG drawing "${drawing}" is linked from ${prompt} only via plain Markdown link outside "## Dependencies" (skipped by scoped uploads)`,
-            fix: `Link "${drawing}" with image syntax \`![label](...)\` or list it under \`## Dependencies\` in ${prompt}`,
-            rerun: 'pdd lint',
-          });
-        }
-      }
+      if (inRepo) validatedDrawings.add(drawing);
       const checked = checkDrawing(drawing);
       if (!checked.ok) {
         if (skipMissingDrawing && checked.missingOrCase) continue;
@@ -217,13 +189,6 @@ export function collectSvgLayoutFindings({
 
 export function lintSvgLayouts(args = {}) {
   const findings = collectSvgLayoutFindings({ ...args, skipMissingDrawing: false });
-  const lines = findings.map(f => {
-    const prompt = f.prompt ?? f.filePath;
-    const drawing = f.drawing ?? '(drawing)';
-    if (f.code === 'svg-link-syntax') {
-      return `Warning: SVG layout ${prompt} -> ${drawing}: link syntax: plain Markdown link outside "## Dependencies" is skipped by scoped uploads (causes dependency-file-unreadable); use image syntax ![label](...) or link it under "## Dependencies".`;
-    }
-    return `Warning: ${f.detail}.`;
-  });
+  const lines = findings.map(f => `Warning: ${f.detail}.`);
   return [...new Set(lines)].sort();
 }

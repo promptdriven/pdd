@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-export const NATIVE_BINARIES = Object.freeze(['pdd', 'pdd-codex', 'pdd-claude']);
+export const NATIVE_BINARIES = Object.freeze(['pdd', 'pdd-codex', 'pdd-claude', 'pdd-agy']);
 
 // Keep aligned 1-to-1 with src/shared/native-launcher.mjs (PLATFORM_MAP) and .github/workflows/rust-matrix.yml.
 // Linux packages ship static musl binaries that run on both glibc and musl distros, so we intentionally
@@ -173,7 +173,7 @@ export function buildPlatformManifest(platform, version, rootPkg = {}) {
   return {
     name: platform.npmPkg,
     version,
-    description: `Native ${platform.label} binaries for @promptdriven/pdd (pdd, pdd-codex, pdd-claude)`,
+    description: `Native ${platform.label} binaries for @promptdriven/pdd (pdd, pdd-codex, pdd-claude, pdd-agy)`,
     license: rootPkg.license || 'MIT',
     os: [platform.os],
     cpu: [platform.cpu],
@@ -362,7 +362,7 @@ export function stageNativePackages({
         [
           `# ${platform.npmPkg}`,
           '',
-          `Native ${platform.label} binaries (\`pdd\`, \`pdd-codex\`, \`pdd-claude\`) for [\`@promptdriven/pdd\`](https://www.npmjs.com/package/@promptdriven/pdd).`,
+          `Native ${platform.label} binaries (\`pdd\`, \`pdd-codex\`, \`pdd-claude\`, \`pdd-agy\`) for [\`@promptdriven/pdd\`](https://www.npmjs.com/package/@promptdriven/pdd).`,
           '',
           'This package is installed automatically as an optional dependency of `@promptdriven/pdd`.',
           '',

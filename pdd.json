@@ -22,6 +22,18 @@
         "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/cli.test.mjs test/docs-commands.test.mjs test/project-setup.test.mjs test/update-sync.test.mjs"
       },
       {
+        "id": "agy-account-client",
+        "name": "Native Antigravity account launcher and streaming proxy",
+        "when": [
+          "bin/pdd-agy.mjs",
+          "crates/pdd-accounts/src/**",
+          "crates/pdd-accounts/tests/agy*.rs",
+          "test/pdd-agy.test.mjs"
+        ],
+        "run": "cargo test -p pdd-accounts --test agy_wrapper --test agy_formal",
+        "needs": ["cargo", "loopback"]
+      },
+      {
         "id": "lint-and-prove",
         "name": "Offline PDD lint, verify.paths, formal verification and pdd prove",
         "when": [

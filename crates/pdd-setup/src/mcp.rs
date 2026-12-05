@@ -359,9 +359,9 @@ fn existing_mode(file: &Path) -> u32 {
 
 fn plan_config(
     candidate: &McpCandidate,
-    upgrade_only: bool,
+    update_only: bool,
 ) -> Result<Option<PlannedMcpChange>, PlanError> {
-    if upgrade_only {
+    if update_only {
         match fs::symlink_metadata(&candidate.file) {
             Ok(st) => {
                 if st.file_type().is_symlink() || !st.file_type().is_file() {
@@ -393,7 +393,7 @@ fn plan_config(
         match parse_toml_to_json(raw_str) {
             Ok(v) => v,
             Err(_) => {
-                if upgrade_only && !raw_str.to_ascii_lowercase().contains("pdd") {
+                if update_only && !raw_str.to_ascii_lowercase().contains("pdd") {
                     return Ok(None);
                 }
                 return Err(PlanError::Fatal(format!(
@@ -408,7 +408,7 @@ fn plan_config(
         match serde_json::from_str(json_text) {
             Ok(v) => v,
             Err(_) => {
-                if upgrade_only && !raw_str.to_ascii_lowercase().contains("pdd") {
+                if update_only && !raw_str.to_ascii_lowercase().contains("pdd") {
                     return Ok(None);
                 }
                 return Err(PlanError::Fatal(format!(
@@ -420,7 +420,7 @@ fn plan_config(
     };
 
     let Some(mut data_obj) = parsed.as_object().cloned() else {
-        if upgrade_only {
+        if update_only {
             return Ok(None);
         }
         return Err(PlanError::Fatal(format!(
@@ -436,7 +436,7 @@ fn plan_config(
     };
     if let Some(existing_group) = data_obj.get(key) {
         if !existing_group.is_object() {
-            if upgrade_only {
+            if update_only {
                 return Ok(None);
             }
             return Err(PlanError::Fatal(format!(
@@ -457,7 +457,7 @@ fn plan_config(
             return Ok(None);
         }
         if !is_stale_pdd_entry(ex) {
-            if upgrade_only {
+            if update_only {
                 return Ok(None);
             }
             return Err(PlanError::Fatal(format!(
@@ -466,7 +466,7 @@ fn plan_config(
             )));
         }
         updating = true;
-    } else if upgrade_only {
+    } else if update_only {
         return Ok(None);
     }
 
@@ -577,7 +577,7 @@ pub struct SetupMcpOptions<'a> {
     pub pdd_args: Vec<String>,
     pub interactive: bool,
     pub yes: bool,
-    pub upgrade_only: bool,
+    pub update_only: bool,
 }
 
 pub fn setup_agent_mcp<R, WOut, WErr>(
@@ -702,7 +702,7 @@ where
     let mut changes = Vec::new();
     let mut had_error = false;
     for candidate in &candidates {
-        match plan_config(candidate, opts.upgrade_only) {
+        match plan_config(candidate, opts.update_only) {
             Ok(Some(planned)) => changes.push(planned),
             Ok(None) => {}
             Err(PlanError::Symlink(msg)) => {
@@ -718,7 +718,7 @@ where
     }
 
     if changes.is_empty() {
-        if !had_error && !opts.upgrade_only {
+        if !had_error && !opts.update_only {
             if !candidates.is_empty() {
                 let _ = writeln!(
                     stdout,
@@ -734,7 +734,7 @@ where
         return if had_error { 1 } else { 0 };
     }
 
-    if !opts.upgrade_only {
+    if !opts.update_only {
         let pad_width = changes
             .iter()
             .map(|c| c.name.len() + 2)

@@ -189,7 +189,7 @@ function rememberLeaseSecrets(payload) {
   rememberSecrets(...knownSecretValues(payload));
   const lease = payload.lease;
   if (object(lease)) {
-    for (const key of ['claude_oauth_token', 'codex_gateway_token', 'gateway_bearer_token']) {
+    for (const key of ['claude_oauth_token', 'codex_gateway_token', 'agy_gateway_token', 'gateway_bearer_token']) {
       if (typeof lease[key] === 'string' && lease[key]) rememberSecrets(lease[key]);
     }
     if (object(lease.codex_auth_json?.tokens)) {

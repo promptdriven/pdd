@@ -406,7 +406,7 @@ pub fn inspect_program_with_maintenance(
         req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
         let req_val = Value::Object(req_obj.clone());
         let r = client
-            .post_job_synced(
+            .post_scoped_job(
                 &MultipartJobRequest {
                     command: "lint",
                     request_id: &attempt_id,
@@ -415,10 +415,10 @@ pub fn inspect_program_with_maintenance(
                     prefer_wait_secs: Some(25),
                     accept_sse: false,
                 },
-                supports_blob_sync.then_some(captured.sources()),
+                captured,
+                supports_blob_sync,
                 false,
                 true,
-                |_| {},
             )
             .map_err(|e| (125, e.message().to_string()))?;
         if let Some(details) = extract_post_maintenance(&r) {
@@ -438,7 +438,7 @@ pub fn inspect_program_with_maintenance(
             .is_some_and(|s| matches!(s, "queued" | "running"))
     {
         client
-            .wait_for_run_reply(
+            .wait_for_scoped_job(
                 &req_id,
                 "lint",
                 &reply,
@@ -628,7 +628,7 @@ fn open_program_session(
         req_obj.insert("requestId".to_string(), Value::String(attempt_id.clone()));
         let req_body = Value::Object(req_obj.clone());
         let r = client
-            .post_job_synced(
+            .post_scoped_job(
                 &MultipartJobRequest {
                     command: "try",
                     request_id: &attempt_id,
@@ -637,10 +637,10 @@ fn open_program_session(
                     prefer_wait_secs: Some(25),
                     accept_sse: false,
                 },
-                supports_blob_sync.then_some(captured.sources()),
+                captured,
+                supports_blob_sync,
                 false,
                 true,
-                |_| {},
             )
             .map_err(|e| (e.exit_code(), e.message().to_string()))?;
         if let Some(details) = extract_post_maintenance(&r) {
@@ -660,7 +660,7 @@ fn open_program_session(
             .is_some_and(|s| matches!(s, "queued" | "running"))
     {
         client
-            .wait_for_run_reply(
+            .wait_for_scoped_job(
                 &req_id,
                 "try",
                 &reply,
@@ -730,7 +730,9 @@ fn open_program_session(
         return Err((4, redact_secrets(msg, &[])));
     }
 
-    let Some(sid) = extract_try_session_id(&open_doc, Some(&req_id)) else {
+    let Some(sid) =
+        extract_try_session_id(&open_doc, Some(reply.retry_request_id().unwrap_or(&req_id)))
+    else {
         return Err((
             3,
             "Prompt Interpreter did not return a session ID.".to_string(),

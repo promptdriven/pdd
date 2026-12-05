@@ -236,7 +236,7 @@ jobs:
 
           ### Verification (passed before opening PR)
           - [x] Verified npm registry SHA-512 integrity and same-major constraint
-          - [x] \`node scripts/sync-runtime-client.mjs --smoke\` (\`check:arch\` + \`runtime-seam\` export parity + upgrade/release contract suites)
+          - [x] \`node scripts/sync-runtime-client.mjs --smoke\` (\`check:arch\` + \`runtime-seam\` export parity + update/release contract suites)
           - [x] Full offline \`npm test\`
 
           ${major_note}

@@ -4,16 +4,10 @@ pub mod screen_snapshot_js;
 pub mod svg_xml;
 
 use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml};
-use pdd_core::prompt_meta::{
-    scan_markdown_lines_and_fences, strip_inline_code_spans_preserving_lines,
-    strip_prompt_metadata_preserving_lines,
-};
+use pdd_core::discovery::markdown_refs::{appearance_path_candidates, appearance_references};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
-use pdd_infra::path::{join_posix, normalize_posix_path, posix_dirname};
-use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct SvgLayoutFinding {
@@ -85,160 +79,6 @@ pub struct SvgLayoutRequest<'a> {
     pub files: &'a [String],
     pub prompt_paths: Option<&'a [String]>,
     pub skip_missing_drawing: bool,
-}
-
-fn normalize_key(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn is_local_svg(value: &str) -> bool {
-    static NON_LOCAL_RE: OnceLock<Regex> = OnceLock::new();
-    static EXT_RE: OnceLock<Regex> = OnceLock::new();
-    if value.is_empty() {
-        return false;
-    }
-    let non_local =
-        NON_LOCAL_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z\d+.-]*:|//|#)").expect("re"));
-    let ext = EXT_RE.get_or_init(|| Regex::new(r"(?i)\.ui\.svg(?:#.*)?$").expect("re"));
-    !non_local.is_match(value) && ext.is_match(value)
-}
-
-fn extract_svg_link_info(raw_prompt: &str) -> (BTreeMap<String, usize>, HashSet<String>) {
-    static REF_DEF_RE: OnceLock<Regex> = OnceLock::new();
-    static INLINE_RE: OnceLock<Regex> = OnceLock::new();
-    static REF_USE_RE: OnceLock<Regex> = OnceLock::new();
-    static SHORT_REF_RE: OnceLock<Regex> = OnceLock::new();
-    static H2_RE: OnceLock<Regex> = OnceLock::new();
-    static DEPS_RE: OnceLock<Regex> = OnceLock::new();
-
-    let ref_def_re = REF_DEF_RE.get_or_init(|| {
-        Regex::new(
-            r#"^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s>#\r\n]+)(?:#[^\s>\r\n]*)?)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$"#,
-        )
-        .expect("re")
-    });
-    let inline_re = INLINE_RE.get_or_init(|| {
-        Regex::new(
-            r#"(!?)\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^\s)#\r\n]+)(?:#[^\s)\r\n]*)?)(?:\s+["'][^)\r\n]*)?\)"#,
-        )
-        .expect("re")
-    });
-    let ref_use_re = REF_USE_RE
-        .get_or_init(|| Regex::new(r"(!?)\[([^\[\]\r\n]*)\]\[([^\[\]\r\n]*)\]").expect("re"));
-    let short_ref_re =
-        SHORT_REF_RE.get_or_init(|| Regex::new(r"(!?)\[([^\[\]\r\n]+)\]").expect("re"));
-    let h2_re = H2_RE.get_or_init(|| Regex::new(r"^ {0,3}##+[ \t]+(.+)$").expect("re"));
-    let deps_re = DEPS_RE.get_or_init(|| Regex::new(r"(?i)^dependencies\b").expect("re"));
-
-    let cleaned = strip_prompt_metadata_preserving_lines(raw_prompt);
-    let scan = scan_markdown_lines_and_fences(&cleaned);
-    let masked = strip_inline_code_spans_preserving_lines(scan.prose_lines());
-
-    let mut refs: HashMap<String, String> = HashMap::new();
-    for item in &masked {
-        if let Some(cap) = ref_def_re.captures(item.text()) {
-            let target = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            refs.insert(normalize_key(&cap[1]), target.trim().to_string());
-        }
-    }
-
-    let mut all_links: BTreeMap<String, usize> = BTreeMap::new();
-    let mut upload_captured: HashSet<String> = HashSet::new();
-    let mut record = |raw_value: &str, line_no: usize, is_image: bool, in_deps: bool| {
-        if !is_local_svg(raw_value) {
-            return;
-        }
-        let clean = raw_value
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if clean.is_empty() {
-            return;
-        }
-        all_links.entry(clean.to_string()).or_insert(line_no);
-        if is_image || in_deps {
-            upload_captured.insert(clean.to_string());
-        }
-    };
-
-    let mut in_deps = false;
-    for item in &masked {
-        if let Some(cap) = h2_re.captures(item.text()) {
-            in_deps = deps_re.is_match(cap[1].trim());
-            continue;
-        }
-        if ref_def_re.is_match(item.text()) {
-            continue;
-        }
-        for cap in inline_re.captures_iter(item.text()) {
-            let is_img = &cap[1] == "!";
-            let target = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            record(target, item.line_no(), is_img, in_deps);
-        }
-        if !refs.is_empty() {
-            for cap in ref_use_re.captures_iter(item.text()) {
-                let is_img = &cap[1] == "!";
-                let raw_lbl = if !cap[3].is_empty() { &cap[3] } else { &cap[2] };
-                if let Some(target) = refs.get(&normalize_key(raw_lbl)) {
-                    record(target, item.line_no(), is_img, in_deps);
-                }
-            }
-            for cap in short_ref_re.captures_iter(item.text()) {
-                let end = cap.get(0).map(|m| m.end()).unwrap_or(0);
-                let next_ch = item.text()[end..].chars().next();
-                if matches!(next_ch, Some('[' | '(' | ':')) {
-                    continue;
-                }
-                let is_img = &cap[1] == "!";
-                if let Some(target) = refs.get(&normalize_key(&cap[2])) {
-                    record(target, item.line_no(), is_img, in_deps);
-                }
-            }
-        }
-    }
-
-    (all_links, upload_captured)
-}
-
-fn decode_uri_component_lossy(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
-}
-
-fn resolve_drawing(prompt: &str, link: &str) -> String {
-    let decoded = decode_uri_component_lossy(link);
-    let base_dir = posix_dirname(prompt);
-    normalize_posix_path(&join_posix(base_dir, &decoded))
 }
 
 #[derive(Debug, Clone)]
@@ -320,42 +160,31 @@ pub fn collect_svg_layout_findings(
         let Ok(raw_prompt) = read_repo_file(prompt, &policy) else {
             continue;
         };
-        if !raw_prompt.to_ascii_lowercase().contains(".ui.svg") {
+        let names_svg = raw_prompt.to_ascii_lowercase().contains(".ui.svg");
+        if !names_svg && !raw_prompt.contains('%') {
             continue;
         }
-        let (all_links, upload_captured) = extract_svg_link_info(&raw_prompt);
         let mut resolved_by_drawing: BTreeMap<String, usize> = BTreeMap::new();
-        let mut captured_drawings: HashSet<String> = HashSet::new();
-        for (raw_link, line_no) in &all_links {
-            let drawing = resolve_drawing(prompt, raw_link);
-            resolved_by_drawing
-                .entry(drawing.clone())
-                .or_insert(*line_no);
-            if upload_captured.contains(raw_link) {
-                captured_drawings.insert(drawing);
+        for (raw_link, line_no) in appearance_references(&raw_prompt) {
+            if raw_link.to_ascii_lowercase().ends_with(".ui.svg") {
+                let [relative, rooted] = appearance_path_candidates(&raw_link, prompt);
+                let drawing = if !allowed_set.contains(&relative) && allowed_set.contains(&rooted) {
+                    rooted
+                } else {
+                    relative
+                };
+                let first = resolved_by_drawing.entry(drawing).or_insert(line_no);
+                *first = (*first).min(line_no);
             }
         }
 
+        if !names_svg && resolved_by_drawing.is_empty() {
+            continue;
+        }
         for (drawing, line_no) in resolved_by_drawing {
             let in_repo = !drawing.is_empty() && drawing != ".." && !drawing.starts_with("../");
             if in_repo {
                 validated_drawings.insert(drawing.clone());
-                if !captured_drawings.contains(&drawing) {
-                    findings.push(SvgLayoutFinding::new(
-                        prompt,
-                        line_no,
-                        6,
-                        "svg-link-syntax",
-                        "svg layout",
-                        "warn",
-                        format!(
-                            "SVG drawing \"{drawing}\" is linked from {prompt} only via plain Markdown link outside \"## Dependencies\" (skipped by scoped uploads)"
-                        ),
-                        format!(
-                            "Link \"{drawing}\" with image syntax `![label](...)` or list it under `## Dependencies` in {prompt}"
-                        ),
-                    ));
-                }
             }
 
             let checked = if let Some(c) = check_cache.get(&drawing) {
@@ -500,14 +329,7 @@ pub fn lint_svg_layouts(
     );
     let mut lines: BTreeSet<String> = BTreeSet::new();
     for f in findings {
-        if f.code() == "svg-link-syntax" {
-            lines.insert(format!(
-                "Warning: {}: link syntax: plain Markdown link outside \"## Dependencies\" is skipped by scoped uploads (causes dependency-file-unreadable); use image syntax ![label](...) or link it under \"## Dependencies\".",
-                f.detail()
-            ));
-        } else {
-            lines.insert(format!("Warning: {}.", f.detail()));
-        }
+        lines.insert(format!("Warning: {}.", f.detail()));
     }
     lines.into_iter().collect()
 }
