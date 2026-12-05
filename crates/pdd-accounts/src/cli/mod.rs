@@ -771,16 +771,21 @@ fn dispatch_accounts_inner(
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active()),
                 });
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                redact_secrets(
+                    &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
+                    &[],
+                )
             } else {
                 render_accounts_table(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
                     now_ms,
+                    opt_flag(input.options, "--wide"),
+                    input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
-            Ok(AccountsCliResult::new(0, redact_secrets(&msg, &[])))
+            Ok(AccountsCliResult::new(0, msg))
         }
         "status" => {
             let (code, msg) = run_status_command(

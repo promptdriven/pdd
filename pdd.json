@@ -65,6 +65,19 @@
         "run": "node scripts/verify-accounts-pty.mjs --offline"
       },
       {
+        "id": "accounts-list",
+        "name": "Grouped Cloud account list against a read-only fixture",
+        "when": [
+          "src/accounts/cli-*.mjs",
+          "src/command-catalog.mjs",
+          "src/pdd-cli.mjs",
+          "crates/pdd-accounts/src/cli/format.rs",
+          "crates/pdd-accounts/src/cli/mod.rs",
+          "crates/pdd-cli/src/catalog/routes.rs"
+        ],
+        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/accounts-list-table.test.mjs"
+      },
+      {
         "id": "autopilot",
         "name": "Autopilot engine, playbooks, gates, and circuit breaker",
         "when": [
