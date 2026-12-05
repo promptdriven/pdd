@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="560" viewBox="0 0 390 560" role="img" aria-label="Phone ordered">
+  <title>Phone ordered</title>
+  <desc>Two drinks with prices and order buttons. The pickup status appears beneath the menu.</desc>
+  <rect width="390" height="560" fill="#f4eee5"/>
+  <rect x="0" y="0" width="390" height="7" rx="0" fill="#a15b43"/>
+  <text x="24" y="53" fill="#30241d" font-family="Georgia, serif" font-size="36" font-weight="700">Coffee pickup</text>
+  <text x="24" y="93" fill="#665449" font-family="sans-serif" font-size="20" font-weight="700">Menu</text>
+  <rect x="24" y="110" width="342" height="114" rx="13" fill="#fffaf2"/>
+  <text x="42" y="142" fill="#30241d" font-family="sans-serif" font-size="22" font-weight="700">Latte</text>
+  <text x="42" y="169" fill="#665449" font-family="sans-serif" font-size="16">Medium</text>
+  <text x="42" y="200" fill="#30241d" font-family="sans-serif" font-size="19" font-weight="700">$4.50</text>
+  <rect x="265" y="161" width="83" height="44" rx="8" fill="#654035"/>
+  <text x="283" y="189" fill="#ffffff" font-family="sans-serif" font-size="16" font-weight="700">Order</text>
+  <rect x="24" y="238" width="342" height="114" rx="13" fill="#fffaf2"/>
+  <text x="42" y="270" fill="#30241d" font-family="sans-serif" font-size="22" font-weight="700">Filter coffee</text>
+  <text x="42" y="297" fill="#665449" font-family="sans-serif" font-size="16">Medium</text>
+  <text x="42" y="328" fill="#30241d" font-family="sans-serif" font-size="19" font-weight="700">$3.00</text>
+  <rect x="265" y="289" width="83" height="44" rx="8" fill="#654035"/>
+  <text x="283" y="317" fill="#ffffff" font-family="sans-serif" font-size="16" font-weight="700">Order</text>
+  <rect x="24" y="381" width="342" height="108" rx="13" fill="#f3dcca"/>
+  <text x="43" y="422" fill="#613728" font-family="sans-serif" font-size="28" font-weight="700">Ordered</text>
+  <text x="43" y="453" fill="#613728" font-family="sans-serif" font-size="17">The shop is making your latte.</text>
+  <rect x="24" y="504" width="342" height="44" rx="8" fill="#654035"/>
+  <text x="195" y="532" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="16" font-weight="700">Open pickup board</text>
+</svg>

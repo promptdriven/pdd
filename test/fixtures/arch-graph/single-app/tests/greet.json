@@ -1,0 +1,7 @@
+{
+  "story_path": "user_stories/greet.md",
+  "entry_path": "prompts/greeter.prompt.md",
+  "steps": [
+    { "operation": "greet", "input": { "name": "Ada" } }
+  ]
+}

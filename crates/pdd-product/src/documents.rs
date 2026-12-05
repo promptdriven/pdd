@@ -61,19 +61,37 @@ fn rows_with_meta(
     file: &str,
     required: bool,
 ) -> Result<SectionRowsResult, String> {
+    let (heading, rows, sec) = rows_with_lines(text, section, file, required)?;
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
+    Ok((heading, rows, sec))
+}
+
+type SectionRowsWithLines = (
+    Option<Vec<String>>,
+    Vec<(usize, BTreeMap<String, String>)>,
+    Option<SectionBlock>,
+);
+
+/// Like `rows_with_meta`, keeping the 1-based file line of each data row.
+fn rows_with_lines(
+    text: &str,
+    section: &str,
+    file: &str,
+    required: bool,
+) -> Result<SectionRowsWithLines, String> {
     let Some(sec) = find_section_lines(text, section, false) else {
         return Ok((None, Vec::new(), None));
     };
-    let mut table: Vec<Vec<String>> = sec
+    let mut table: Vec<(usize, Vec<String>)> = sec
         .lines()
         .iter()
         .filter(|l| l.text().trim_start().starts_with('|'))
-        .map(|l| table_cells(l.text()))
+        .map(|l| (l.line_no(), table_cells(l.text())))
         .collect();
     if table.is_empty() {
         return Ok((None, Vec::new(), Some(sec)));
     }
-    let heading = table.remove(0);
+    let (_, heading) = table.remove(0);
     if required {
         for col in expected_columns(section) {
             if !heading.iter().any(|h| h == col) {
@@ -82,7 +100,7 @@ fn rows_with_meta(
         }
     }
     let mut out = Vec::new();
-    for cells in table {
+    for (line, cells) in table {
         if is_separator_row(&cells) {
             continue;
         }
@@ -90,7 +108,7 @@ fn rows_with_meta(
         for (i, col) in heading.iter().enumerate() {
             map.insert(col.clone(), cells.get(i).cloned().unwrap_or_default());
         }
-        out.push(map);
+        out.push((line, map));
     }
     Ok((Some(heading), out, Some(sec)))
 }
@@ -220,6 +238,37 @@ pub struct ProductBoundary {
     pub to: String,
     pub what_crosses: String,
     pub contract: String,
+    /// 1-based line of the row in `product/plan.md`.
+    #[serde(skip)]
+    pub line: usize,
+}
+
+/// Read `product/map.md` `## Parts` in file order. A missing section gives no parts.
+pub fn parse_product_parts(map_text: &str) -> Result<Vec<ProductPart>, String> {
+    let (_, rows, _) = rows_with_meta(map_text, "Parts", "product/map.md", true)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ProductPart {
+            part: r.get("Part").cloned().unwrap_or_default(),
+            folder: r.get("Folder").cloned().unwrap_or_default(),
+            description: r.get("What it is").cloned().unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// Read the 4-column `product/plan.md` `## Boundaries` table in file order.
+pub fn parse_product_boundaries(plan_text: &str) -> Result<Vec<ProductBoundary>, String> {
+    let (_, rows, _) = rows_with_lines(plan_text, "Boundaries", "product/plan.md", true)?;
+    Ok(rows
+        .into_iter()
+        .map(|(line, r)| ProductBoundary {
+            from: r.get("From").cloned().unwrap_or_default(),
+            to: r.get("To").cloned().unwrap_or_default(),
+            what_crosses: r.get("What crosses").cloned().unwrap_or_default(),
+            contract: r.get("Contract").cloned().unwrap_or_default(),
+            line,
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -565,19 +614,11 @@ pub fn parse_product_documents(
     let base = parse_plan_base(plan_text)?;
     let plan_issue = parse_plan_issue(plan_text);
 
-    let (_, part_rows, _) = rows_with_meta(map_text, "Parts", "product/map.md", true)?;
+    let parts = parse_product_parts(map_text)?;
     let (_, story_rows, _) = rows_with_meta(map_text, "Stories", "product/map.md", true)?;
     let (_, journey_rows, _) = rows_with_meta(map_text, "Journeys", "product/map.md", true)?;
     let (_, question_rows, _) = rows_with_meta(map_text, "Questions", "product/map.md", true)?;
 
-    let parts: Vec<ProductPart> = part_rows
-        .into_iter()
-        .map(|r| ProductPart {
-            part: r.get("Part").cloned().unwrap_or_default(),
-            folder: r.get("Folder").cloned().unwrap_or_default(),
-            description: r.get("What it is").cloned().unwrap_or_default(),
-        })
-        .collect();
     let stories: Vec<ProductStory> = story_rows
         .into_iter()
         .map(|r| ProductStory {
@@ -752,16 +793,7 @@ pub fn parse_product_documents(
     let prompts_info = parse_plan_prompts(plan_text, &plan_parts);
     let boundaries_info = parse_plan_boundary_operations(plan_text, &plan_parts);
 
-    let (_, boundary_rows, _) = rows_with_meta(plan_text, "Boundaries", "product/plan.md", true)?;
-    let boundaries: Vec<ProductBoundary> = boundary_rows
-        .into_iter()
-        .map(|r| ProductBoundary {
-            from: r.get("From").cloned().unwrap_or_default(),
-            to: r.get("To").cloned().unwrap_or_default(),
-            what_crosses: r.get("What crosses").cloned().unwrap_or_default(),
-            contract: r.get("Contract").cloned().unwrap_or_default(),
-        })
-        .collect();
+    let boundaries = parse_product_boundaries(plan_text)?;
 
     let questions: Vec<String> = question_rows
         .into_iter()
@@ -808,6 +840,12 @@ pub fn parse_product_documents(
 pub struct WorldWriter {
     pub key: String,
     pub writer: String,
+    /// The `What it holds` cell, empty when the table has no such column.
+    #[serde(skip)]
+    pub holds: String,
+    /// 1-based line of the row in `contracts/world.md`.
+    #[serde(skip)]
+    pub line: usize,
 }
 
 pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>, String> {
@@ -815,10 +853,10 @@ pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>,
     let fence_re =
         FENCE_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})").expect("valid regex"));
 
-    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut tables: Vec<Vec<(usize, Vec<String>)>> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    let mut table: Vec<Vec<String>> = Vec::new();
-    for raw_line in world_text.lines() {
+    let mut table: Vec<(usize, Vec<String>)> = Vec::new();
+    for (idx, raw_line) in world_text.lines().enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(caps) = fence_re.captures(line) {
             if !table.is_empty() {
@@ -837,7 +875,7 @@ pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>,
             continue;
         }
         if line.trim_start().starts_with('|') {
-            table.push(table_cells(line));
+            table.push((idx + 1, table_cells(line)));
         } else if !table.is_empty() {
             tables.push(std::mem::take(&mut table));
         }
@@ -846,11 +884,12 @@ pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>,
         tables.push(table);
     }
 
-    let matches: Vec<Vec<Vec<String>>> = tables
+    let matches: Vec<Vec<(usize, Vec<String>)>> = tables
         .into_iter()
         .filter(|rows| {
-            rows.first()
-                .is_some_and(|h| h.iter().any(|c| c == "Key") && h.iter().any(|c| c == "Writer"))
+            rows.first().is_some_and(|(_, h)| {
+                h.iter().any(|c| c == "Key") && h.iter().any(|c| c == "Writer")
+            })
         })
         .collect();
     if matches.len() > 1 {
@@ -859,13 +898,14 @@ pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>,
     let Some(first) = matches.into_iter().next() else {
         return Ok(Vec::new());
     };
-    let heading = &first[0];
+    let heading = &first[0].1;
     let key_idx = heading.iter().position(|c| c == "Key").unwrap_or(0);
     let writer_idx = heading.iter().position(|c| c == "Writer").unwrap_or(1);
+    let holds_idx = heading.iter().position(|c| c == "What it holds");
 
     let mut writers: HashMap<String, String> = HashMap::new();
     let mut result = Vec::new();
-    for row in first.iter().skip(1) {
+    for (line, row) in first.iter().skip(1) {
         if is_separator_row(row) {
             continue;
         }
@@ -880,7 +920,15 @@ pub fn parse_product_world_writers(world_text: &str) -> Result<Vec<WorldWriter>,
             }
         }
         writers.insert(key.clone(), writer.clone());
-        result.push(WorldWriter { key, writer });
+        let holds = holds_idx
+            .and_then(|i| row.get(i).cloned())
+            .unwrap_or_default();
+        result.push(WorldWriter {
+            key,
+            writer,
+            holds,
+            line: *line,
+        });
     }
     Ok(result)
 }

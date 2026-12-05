@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img" aria-label="Barista board waiting">
+  <title>Barista board waiting</title>
+  <desc>Counter board showing a medium latte waiting.</desc>
+  <rect width="720" height="300" fill="#1f2e29"/>
+  <rect x="0" y="0" width="720" height="7" rx="0" fill="#f6bf83"/>
+  <text x="34" y="61" fill="#f5f0e6" font-family="Georgia, serif" font-size="42" font-weight="700">Pickup board</text>
+  <text x="34" y="100" fill="#c6d3c9" font-family="sans-serif" font-size="20" font-weight="700">Waiting</text>
+  <rect x="34" y="120" width="652" height="132" rx="14" fill="#33463f"/>
+  <text x="58" y="170" fill="#f5f0e6" font-family="sans-serif" font-size="34" font-weight="700">latte</text>
+  <text x="58" y="209" fill="#c6d3c9" font-family="sans-serif" font-size="23">Medium</text>
+  <rect x="533" y="159" width="129" height="55" rx="9" fill="#f6bf83"/>
+  <text x="573" y="194" fill="#1f2e29" font-family="sans-serif" font-size="21" font-weight="700">Done</text>
+</svg>

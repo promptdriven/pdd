@@ -1,0 +1,6 @@
+{
+  "schema_version": "pdd.bindings.v1",
+  "modules": [
+    { "module": "data/rates.json", "prompt": "prompts/billing/checkout.prompt.md" }
+  ]
+}

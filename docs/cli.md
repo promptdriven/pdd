@@ -241,6 +241,8 @@ Use these commands for a product with several parts. See [Build a whole product]
 | `pdd product start RUN [--no-run] [--agent codex\|claude\|gemini\|agy\|ENTRY] [--through prompt-pr\|code] [--base BRANCH]` | Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr\|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls. |
 <!-- END GENERATED: cli-commands:product -->
 
+`pdd product graph` prints the architecture graph (`pdd.arch-graph.v1`) of any repository as JSON: prompts, contracts and their linked sections, owned code, Stories, scenarios and drawings, with the product parts, boundaries and world writers when the product files exist. The same files always give the same bytes. It makes no interpreter calls.
+
 More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [Shared records](cli-internals.md#shared-records).
 
 </details>
