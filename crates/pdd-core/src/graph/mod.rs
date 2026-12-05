@@ -21,6 +21,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+pub mod draw;
+
 pub const ARCH_GRAPH_SCHEMA: &str = "pdd.arch-graph.v1";
 
 const SUMMARY_MAX_CHARS: usize = 240;

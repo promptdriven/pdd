@@ -306,6 +306,21 @@ pub(crate) fn dispatch_product_graph(opts: &RunCliOptions<'_>) -> i32 {
     code
 }
 
+pub(crate) fn dispatch_product_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let Some(ctx) = git_context(opts.cwd) else {
+        write_stderr_safe(&format!("{}\n", pdd_product::draw::not_a_repository()));
+        return 2;
+    };
+    let check = has_flag(&plan.options, "--check");
+    let (code, text) = pdd_product::draw::run_product_draw(&ctx.toplevel, check);
+    if code == 0 || check {
+        let _ = write_stdout_epipe_safe(&text);
+    } else {
+        write_stderr_safe(&text);
+    }
+    code
+}
+
 pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let Some(ctx) = git_context(opts.cwd) else {
         write_stderr_safe("The product command failed. Reason: No product repository was found.\n");

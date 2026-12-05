@@ -23,7 +23,7 @@ const WORLD_PATH: &str = "contracts/world.md";
 pub const NOT_A_REPOSITORY: &str =
     "pdd product graph needs a Git repository.\nFix: run it inside your project, or run `git init`.";
 
-fn read_text(root: &Path, rel: &str) -> Option<String> {
+pub(crate) fn read_text(root: &Path, rel: &str) -> Option<String> {
     match read_regular_bytes(root, rel, DEFAULT_MAX_FILE_BYTES, false) {
         ReadStatus::Ok(bytes) if !bytes.contains(&0) => String::from_utf8(bytes).ok(),
         _ => None,

@@ -62,3 +62,54 @@ fn product_graph_outside_git_exits_2() {
         String::from_utf8_lossy(&out.stderr).contains("pdd product graph needs a Git repository.")
     );
 }
+
+#[test]
+fn product_draw_draws_then_check_reports_out_of_date_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("contracts")).unwrap();
+    let contract = "# Things\n\n## Entity map\n\nTo be drawn.\n\n## Records\n\n### Thing\nWriter: app.\n\n| Field | Type | Req | Rules |\n|---|---|---|---|\n| id | text | yes |  |\n";
+    std::fs::write(root.join("contracts/things.md"), contract).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+
+    let check = pdd(root, &["product", "draw", "--check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&check.stdout).contains("Out of date: contracts/things.md"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("contracts/things.md")).unwrap(),
+        contract
+    );
+
+    let drew = pdd(root, &["product", "draw"]);
+    assert_eq!(
+        drew.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&drew.stderr)
+    );
+    assert!(String::from_utf8_lossy(&drew.stdout).contains("Drew contracts/things.md"));
+    let drawn = std::fs::read_to_string(root.join("contracts/things.md")).unwrap();
+    assert!(drawn.contains("```mermaid\nerDiagram\n  Thing {\n    text id\n  }\n```\n"));
+
+    let again = pdd(root, &["product", "draw", "--check"]);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(root.join("contracts/things.md")).unwrap(),
+        drawn
+    );
+}
+
+#[test]
+fn product_draw_outside_git_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = pdd(tmp.path(), &["product", "draw"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pdd product draw needs a Git repository.")
+    );
+}
