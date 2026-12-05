@@ -120,9 +120,10 @@ function isKnownClaudeOrWrapperOption(token) {
  * Parse optional leading `pdd-claude` wrapper flags (`--account`, `--pdd-help`) without
  * disturbing stock Claude Code flags or user prompt arguments.
  */
-export function parsePddClaudeArgs(argv = []) {
+export function parsePddClaudeArgs(argv = [], { preserveSeparator = false } = {}) {
   const usageMsg = 'Missing value for --account. Usage: pdd-claude --account <label> [CLAUDE_ARGS...]';
   const { preferredAccount, showPddHelp, restArgs } = parseWrapperLeadingArgs(argv, {
+    preserveSeparator,
     isKnownOption: isKnownClaudeOrWrapperOption,
     missingMessage: usageMsg,
     missingEqMessage: usageMsg,
@@ -675,13 +676,14 @@ export async function runPddClaudeCli(argv = [], {
   env = process.env,
   stdout = process.stdout,
   stderr = process.stderr,
+  preserveSeparator = false,
 } = {}, ports = {}) {
   const fs = ports.fs ?? nativeFs;
   const claudeBin = ports.claudeBin ?? (typeof env?.PDD_CLAUDE_BIN === 'string' && env.PDD_CLAUDE_BIN.trim() ? env.PDD_CLAUDE_BIN.trim() : 'claude');
 
   let parsed;
   try {
-    parsed = parsePddClaudeArgs(argv);
+    parsed = parsePddClaudeArgs(argv, { preserveSeparator });
   } catch (err) {
     stderr.write(`${redactSecrets(err?.message || String(err))}\n`);
     return { exitCode: err?.exitCode ?? 2 };

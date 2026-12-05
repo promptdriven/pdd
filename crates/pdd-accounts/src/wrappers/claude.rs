@@ -6,11 +6,11 @@
 
 use super::claude_args::{
     extract_and_parse_user_claude_settings, inject_claude_settings_arg, inspect_claude_invocation,
-    parse_pdd_claude_args,
+    parse_claude_args,
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
-    sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperSignalGuard,
+    sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
     DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
@@ -655,13 +655,48 @@ pub fn run_pdd_claude_cli<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> i32 {
+    run_claude(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Standalone,
+    )
+}
+
+pub fn run_pdd_claude_subcommand(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    run_claude(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Subcommand,
+    )
+}
+
+fn run_claude(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    wrapper_invocation: WrapperInvocation,
+) -> i32 {
     let claude_bin = env
         .get("PDD_CLAUDE_BIN")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("claude");
 
-    let parsed = match parse_pdd_claude_args(argv) {
+    let parsed = match parse_claude_args(argv, wrapper_invocation) {
         Ok(p) => p,
         Err(err) => {
             let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));

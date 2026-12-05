@@ -954,7 +954,7 @@ const REGISTERED_E2E_ROUTES = Object.freeze([
   // Core PDD workflow
   'setup', 'init', 'status', 'check', 'lint', 'vector.export', 'prove', 'try', 'owner', 'jobs', 'mcp', 'update', 'doctor',
   // Cloud accounts
-  'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
+  'codex', 'claude', 'agy', 'request-access', 'accounts', 'accounts.list', 'accounts.status', 'accounts.add', 'accounts.import', 'accounts.use',
   'accounts.next', 'accounts.codex', 'accounts.reset', 'accounts.sync', 'accounts.auto', 'accounts.pause', 'accounts.unpause',
   'accounts.share', 'accounts.accept', 'accounts.unshare', 'accounts.leave', 'accounts.remove', 'accounts.log',
   // Product
@@ -986,7 +986,8 @@ test('every public command renders focused --help via real bin/pdd.mjs subproces
   const expandAllRoutes = new Set(['check', 'try']);
   const results = await runPool(helpTargets, 8, async route => {
     const prefix = route.prefix.length ? route.prefix : ['.'];
-    const res = await fx.cli([...prefix, '--help']);
+    const res = await fx.cli(route.local === 'tool' ? ['help', ...prefix] : [...prefix, '--help']);
+    if (route.local === 'tool') markExecuted(route.id);
     const allRes = expandAllRoutes.has(route.id) ? await fx.cli([...prefix, '--help', '--all']) : null;
     return { route, res, allRes };
   });

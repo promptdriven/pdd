@@ -57,6 +57,7 @@ export function parseWrapperLeadingArgs(
   argv = [],
   {
     isKnownOption = () => false,
+    preserveSeparator = false,
     missingMessage = 'Missing account label after --account.',
     missingEqMessage = missingMessage,
     missingCode = 'invalid_argument',
@@ -75,7 +76,7 @@ export function parseWrapperLeadingArgs(
       const nextIsPositionalDashPrompt = typeof nextToken === 'string'
         && nextToken.startsWith('-')
         && !isKnownOption(nextToken);
-      if (idx > 0 && !nextIsPositionalDashPrompt) {
+      if (!preserveSeparator && idx > 0 && !nextIsPositionalDashPrompt) {
         idx += 1;
       }
       break;

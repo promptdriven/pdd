@@ -18,6 +18,7 @@ import { createRequire } from 'node:module';
 import { constants as osConstants, homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyInstallKind } from './install-kind.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +40,31 @@ export function isTruthyEnv(value) {
 
 export function detectPlatform(platform = process.platform, arch = process.arch) {
   return PLATFORM_MAP[`${platform}-${arch}`] || null;
+}
+
+export function formatAgyNativeRequired(subject, {
+  env = process.env, packageRoot = resolvePackageRoot(), platform = process.platform, arch = process.arch,
+  nativeCommand = 'pdd',
+} = {}) {
+  const requirement = `${subject} needs the native pdd binary.`;
+  if (isTruthyEnv(env.PDD_USE_JS)) {
+    return `${requirement} PDD_USE_JS forces JS mode, which agy does not support. `
+      + 'Run `unset PDD_USE_JS` in bash/zsh or `set -e PDD_USE_JS` in fish, then retry.';
+  }
+  const native = detectPlatform(platform, arch);
+  if (!native) return `${requirement} Native PDD is unavailable on this unsupported platform (${platform}/${arch}).`;
+
+  if (isTruthyEnv(env.PDD_SHADOW_RUST) && !isTruthyEnv(env.PDD_SHADOW_CHILD)) {
+    return `${requirement} PDD_SHADOW_RUST serves the JS implementation. Disable it and retry.`;
+  }
+  if (nativeCommand === 'pdd' && env.PDD_NATIVE_BIN && !isExecutableFile(env.PDD_NATIVE_BIN, platform, arch)) {
+    return `${requirement} PDD_NATIVE_BIN points to an unavailable executable. Correct or unset it and retry.`;
+  }
+  const install = classifyInstallKind(packageRoot, { env, platform });
+  const reinstall = install.kind === 'volta'
+    ? 'volta install @promptdriven/pdd@latest'
+    : 'npm install -g @promptdriven/pdd@latest';
+  return `${requirement} The native platform package ${native.pkg} is missing or unusable. Reinstall with \`${reinstall}\`.`;
 }
 
 function hasExecutableMagic(candidate, platform = process.platform, arch = process.arch) {
@@ -104,6 +130,21 @@ export function resolvePackageRoot() {
   }
 }
 
+function bundledNativeCandidates(pkgRoot, platformKey, binary) {
+  return [platformKey, `${platformKey}-musl`].map(key => path.join(pkgRoot, 'bin', 'native', key, binary));
+}
+
+export function hasInstalledNativePdd(pkgRoot, { platform = process.platform, arch = process.arch } = {}) {
+  const native = detectPlatform(platform, arch);
+  if (!native) return false;
+  const binary = `pdd${native.ext}`;
+  const nested = path.join(pkgRoot, 'node_modules', native.pkg);
+  const hoisted = path.join(path.dirname(pkgRoot), path.posix.basename(native.pkg));
+  return [nested, hoisted].some(root =>
+    existsSync(path.join(root, 'package.json')) && isExecutableFile(path.join(root, 'bin', binary), platform, arch))
+    || bundledNativeCandidates(pkgRoot, native.key, binary).some(file => isExecutableFile(file, platform, arch));
+}
+
 export function resolveNativeBinary(
   command,
   { pkgRoot = resolvePackageRoot(), env = process.env, platform = process.platform, arch = process.arch } = {},
@@ -137,11 +178,7 @@ export function resolveNativeBinary(
     // Optional package not installed; try bundled native fallback next.
   }
 
-  const bundledCandidates = [
-    path.join(pkgRoot, 'bin', 'native', plat.key, binName),
-    path.join(pkgRoot, 'bin', 'native', `${plat.key}-musl`, binName),
-  ];
-  for (const candidate of bundledCandidates) {
+  for (const candidate of bundledNativeCandidates(pkgRoot, plat.key, binName)) {
     if (isExecutableFile(candidate, platform, arch)) {
       return { path: candidate, source: 'bundled:bin/native', platform: plat.key };
     }
@@ -166,7 +203,7 @@ export function isShadowSafeCommand(command, args, env = process.env) {
   if (first === 'product') return args[1] === 'status' || args.includes('--help');
   if (first === 'autopilot') return args[1] === 'status' || args.includes('--help');
   if (first === 'accounts') return args[1] === 'list' || args[1] === 'status' || args.includes('--help');
-  if (first === 'prove' || first === 'update' || first === 'setup') return args.includes('--help');
+  if (first === 'prove' || first === 'update' || first === 'upgrade' || first === 'setup') return args.includes('--help');
   return false;
 }
 

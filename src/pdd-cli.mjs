@@ -411,6 +411,20 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     line(stderr, error instanceof CommandInputError ? error.message : 'The command could not be parsed. Run pdd --help.');
     return 2;
   }
+  if (plan.local === 'tool') {
+    const options = { cwd, env, stdin, stdout, stderr, preserveSeparator: true };
+    if (plan.commandId === 'codex') {
+      const { runPddCodexCli } = await import('./pdd-codex.mjs');
+      return (await runPddCodexCli(plan.operands, options)).exitCode;
+    }
+    if (plan.commandId === 'claude') {
+      const { runPddClaudeCli } = await import('./pdd-claude.mjs');
+      return (await runPddClaudeCli(plan.operands, options)).exitCode;
+    }
+    const { formatAgyNativeRequired } = await import('./shared/native-launcher.mjs');
+    line(stderr, formatAgyNativeRequired('pdd agy', { env, packageRoot }));
+    return 1;
+  }
   if (plan.local === 'version') {
     try {
       const diagFn = pathDiagnostic ?? (await import('./path-diagnostic.mjs')).pathDiagnostic;

@@ -1,7 +1,7 @@
 //! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
 //! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
 
-use super::session::parse_wrapper_leading_args;
+use super::session::{parse_wrapper_leading_args, WrapperInvocation};
 use crate::core::types::CloudAccountsError;
 use serde_json::{Map, Value};
 use std::fs;
@@ -219,6 +219,13 @@ impl ParsedClaudeArgs {
 }
 
 pub fn parse_pdd_claude_args(argv: &[String]) -> Result<ParsedClaudeArgs, CloudAccountsError> {
+    parse_claude_args(argv, WrapperInvocation::Standalone)
+}
+
+pub(super) fn parse_claude_args(
+    argv: &[String],
+    invocation: WrapperInvocation,
+) -> Result<ParsedClaudeArgs, CloudAccountsError> {
     let usage = "Missing value for --account. Usage: pdd-claude --account <label> [CLAUDE_ARGS...]";
     let parsed = parse_wrapper_leading_args(
         argv,
@@ -227,6 +234,7 @@ pub fn parse_pdd_claude_args(argv: &[String]) -> Result<ParsedClaudeArgs, CloudA
         usage,
         "invalid_args",
         2,
+        invocation,
     )?;
     let (preferred_account, show_pdd_help, claude_args) = parsed.into_parts();
     Ok(ParsedClaudeArgs {
