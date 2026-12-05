@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
-use super::agy_profile::{isolated_agy_env, Profile, TOKEN_PATH};
+use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{SessionProxy, PLACEHOLDER};
 use super::session::{
     assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
@@ -496,7 +496,7 @@ fn run_session(
         .or_else(dirs::home_dir)
         .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
     let home = session.join("home");
-    let profile = Profile::stage(&personal, &home).map_err(io_error)?;
+    let profile = Profile::stage(&cwd.join(personal), &home, env).map_err(io_error)?;
     let (member, lease) = join(&root, &session, parsed.preferred_account(), cwd, env)?;
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
@@ -519,7 +519,7 @@ fn run_session(
     )?;
 
     let proxy = SessionProxy::start(&session, lease.route, lease.grant).map_err(io_error)?;
-    let mut child_env = isolated_agy_env(env, &home);
+    let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")

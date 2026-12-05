@@ -4,7 +4,7 @@ use super::session::strip_pdd_env;
 use pdd_infra::fs_safe::{create_private_dir_atomic, open_options_nofollow, write_atomic_private};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -12,16 +12,24 @@ use std::path::{Path, PathBuf};
 pub(crate) const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 const ONBOARDING_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
 
-const MIRRORED_PATHS: &[&str] = &[
+const COPIED_FILES: &[&str] = &[
     ".gemini/antigravity-cli/settings.json",
     ONBOARDING_PATH,
     ".gemini/antigravity-cli/mcp_config.json",
-    ".gemini/antigravity-cli/skills",
-    ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity/mcp_config.json",
-    ".gemini/antigravity/skills",
-    ".gemini/antigravity/conversations",
     ".gemini/config/mcp_config.json",
+];
+
+const SHARED_DIRS: &[&str] = &[
+    ".gemini/antigravity-cli/conversations",
+    ".gemini/antigravity-cli/conversations_precompact",
+    ".gemini/antigravity-cli/brain",
+    ".gemini/antigravity-cli/cascade",
+    ".gemini/antigravity-cli/skills",
+    ".gemini/antigravity/conversations",
+    ".gemini/antigravity/conversations_precompact",
+    ".gemini/antigravity/brain",
+    ".gemini/antigravity/skills",
     ".gemini/config/skills",
     ".gemini/skills",
 ];
@@ -99,36 +107,76 @@ fn metadata(home: &Path, relative: &Path) -> io::Result<Option<Metadata>> {
     Ok(None)
 }
 
-fn files(home: &Path, relative: &Path, result: &mut BTreeSet<PathBuf>) -> io::Result<()> {
-    if relative
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("antigravity-oauth-token"))
-    {
-        return Ok(());
-    }
+fn regular_file(home: &Path, relative: &Path) -> io::Result<Option<Metadata>> {
     match metadata(home, relative) {
-        Ok(Some(meta)) if meta.is_file() => {
-            result.insert(relative.to_path_buf());
+        Ok(Some(meta)) if meta.is_file() => Ok(Some(meta)),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-regular agy profile file",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn link_entry(source: &Path, destination: &Path) -> io::Result<()> {
+    create_private_dir_atomic(destination.parent().expect("session entry parent"), true)?;
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(source, destination);
+    #[cfg(windows)]
+    if source.is_dir() {
+        std::os::windows::fs::symlink_dir(source, destination)
+    } else {
+        std::os::windows::fs::symlink_file(source, destination)
+    }
+}
+
+fn link_profile_dirs(personal: &Path, isolated: &Path) -> io::Result<()> {
+    for path in SHARED_DIRS {
+        let relative = Path::new(path);
+        let source = personal.join(relative);
+        match metadata(personal, relative) {
+            Ok(Some(meta)) if meta.is_dir() => {}
+            Ok(None) => create_private_dir_atomic(&source, true)?,
+            Ok(Some(_)) => continue,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+            Err(error) => return Err(error),
         }
-        Ok(Some(meta)) if meta.is_dir() => {
-            for entry in fs::read_dir(home.join(relative))? {
-                files(home, &relative.join(entry?.file_name()), result)?;
-            }
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {}
-        Err(err) => return Err(err),
+        link_entry(&source, &isolated.join(relative))?;
     }
     Ok(())
 }
 
-fn selected_files(home: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    let mut result = BTreeSet::new();
-    for rel in MIRRORED_PATHS {
-        files(home, Path::new(rel), &mut result)?;
+fn config_home(personal: &Path, env: &BTreeMap<String, String>) -> PathBuf {
+    env.get("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| personal.join(".config"))
+}
+
+fn link_tool_config(
+    personal: &Path,
+    isolated: &Path,
+    env: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let config = config_home(personal, env);
+    for (source, target) in [
+        (personal.join(".gitconfig"), ".gitconfig"),
+        (personal.join(".ssh"), ".ssh"),
+        (personal.join(".npmrc"), ".npmrc"),
+        (personal.join(".npm"), ".npm"),
+        (personal.join(".cargo"), ".cargo"),
+        (personal.join(".rustup"), ".rustup"),
+        (config.join("git"), ".config/git"),
+        (config.join("gh"), ".config/gh"),
+    ] {
+        match fs::metadata(&source) {
+            Ok(_) => link_entry(&source, &isolated.join(target))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -179,39 +227,69 @@ fn preserve_completed_onboarding(previous: &[u8], changed: Option<Vec<u8>>) -> O
 pub(super) struct Profile {
     personal: PathBuf,
     isolated: PathBuf,
-    initial: BTreeMap<PathBuf, [u8; 32]>,
+    initial: BTreeMap<&'static str, [u8; 32]>,
 }
 
 impl Profile {
-    pub(super) fn stage(personal: &Path, isolated: &Path) -> io::Result<Self> {
+    pub(super) fn stage(
+        personal: &Path,
+        isolated: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<Self> {
         create_private_dir_atomic(isolated, false)?;
+        create_private_dir_atomic(personal, true)?;
+        let personal = fs::canonicalize(personal)?;
+        link_profile_dirs(&personal, isolated)?;
+        link_tool_config(&personal, isolated, env)?;
+
         let mut initial = BTreeMap::new();
-        for relative in selected_files(personal)? {
-            let bytes = read_file(&personal.join(&relative))?;
-            write_atomic_private(&isolated.join(&relative), &bytes, 0o700, 0o600)
+        for &path in COPIED_FILES {
+            let relative = Path::new(path);
+            match regular_file(&personal, relative) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+                Err(error) => return Err(error),
+            }
+            let bytes = read_file(&personal.join(relative))?;
+            write_atomic_private(&isolated.join(relative), &bytes, 0o700, 0o600)
                 .map_err(io::Error::other)?;
-            initial.insert(relative, Sha256::digest(bytes).into());
+            initial.insert(path, Sha256::digest(bytes).into());
         }
         Ok(Self {
-            personal: personal.to_path_buf(),
+            personal,
             isolated: isolated.to_path_buf(),
             initial,
         })
     }
 
+    pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut child = isolated_agy_env(env, &self.isolated);
+        let git_home = self.personal.join(".gitconfig");
+        let git_xdg = config_home(&self.personal, env).join("git/config");
+        // Git normally reads both files in order. Keep that behavior when both exist.
+        let single_config = match (git_home.is_file(), git_xdg.is_file()) {
+            (true, false) => Some(git_home),
+            (false, true) => Some(git_xdg),
+            _ => None,
+        };
+        if let Some(path) = single_config {
+            child
+                .entry("GIT_CONFIG_GLOBAL".into())
+                .or_insert_with(|| path.to_string_lossy().into_owned());
+        }
+        child
+    }
+
     pub(super) fn write_back(&self) -> io::Result<()> {
-        let after = selected_files(&self.isolated)?;
-        let all: BTreeSet<_> = self.initial.keys().chain(after.iter()).collect();
-        for relative in all {
-            let before = self.initial.get(relative).copied();
-            let mut changed = if after.contains(relative) {
-                Some(read_file(&self.isolated.join(relative))?)
-            } else {
-                // A replacement with a symlink or non-regular file is not a deletion.
-                if !matches!(metadata(&self.isolated, relative), Ok(None)) {
-                    continue;
-                }
-                None
+        for &path in COPIED_FILES {
+            let relative = Path::new(path);
+            let before = self.initial.get(path).copied();
+            let mut changed = match regular_file(&self.isolated, relative) {
+                Ok(Some(_)) => Some(read_file(&self.isolated.join(relative))?),
+                Ok(None) => None,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+                Err(error) => return Err(error),
             };
             let new_hash = changed
                 .as_ref()
@@ -221,15 +299,14 @@ impl Profile {
             }
 
             let personal_path = self.personal.join(relative);
-            let personal_metadata = match metadata(&self.personal, relative) {
+            let personal_metadata = match regular_file(&self.personal, relative) {
                 Ok(meta) => meta,
                 Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
                 Err(err) => return Err(err),
             };
             let current_bytes = match personal_metadata {
-                Some(ref meta) if meta.is_file() => Some(read_file(&personal_path)?),
+                Some(_) => Some(read_file(&personal_path)?),
                 None => None,
-                _ => continue,
             };
             let current_hash = current_bytes
                 .as_ref()
@@ -237,7 +314,7 @@ impl Profile {
             if current_hash != before {
                 continue;
             }
-            if relative.as_path() == Path::new(ONBOARDING_PATH) {
+            if path == ONBOARDING_PATH {
                 if let Some(bytes) = &current_bytes {
                     changed = preserve_completed_onboarding(bytes, changed);
                 }
