@@ -355,6 +355,12 @@ fn projected_sections_never_nest_under_a_wrong_parent() {
             ],
         ),
         (
+            "rv-h1-after-all",
+            vec!["## P", "## Q", "### R", "# T", "## S"],
+            vec!["p", "r"],
+            vec![("## P", None), ("## Q", None), ("### R", Some("## Q"))],
+        ),
+        (
             "rv-second-h1",
             vec!["# One", "## Skip", "# Two", "## Kept"],
             vec!["kept"],
