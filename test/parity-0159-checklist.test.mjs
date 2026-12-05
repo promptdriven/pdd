@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { accessSync, constants, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderHelp, runPdd } from '../src/pdd-cli.mjs';
@@ -529,7 +529,7 @@ test('Item 4 (#3823): pdd test --screen --full-page inspects scrollable below-fo
   assert.match(errBad.text, /--screen/);
 
   const chrome = CHROME_PATH;
-  if (!chrome) return;
+  if (!chrome) { t.diagnostic('SKIP #3823 browser checks: Chrome/Chromium unavailable (set PDD_CHROME_PATH)'); return; }
 
   const drawingPath = join(dir, 'tall.ui.svg');
   writeFileSync(drawingPath, [
@@ -550,9 +550,12 @@ test('Item 4 (#3823): pdd test --screen --full-page inspects scrollable below-fo
     '</body></html>',
   ].join('');
 
-  const server = createServer((_req, res) => {
+  const fixtureDir = join(import.meta.dirname, 'fixtures/screen-compare');
+  const longHtml = readFileSync(join(fixtureDir, 'long-mobile.html'));
+  writeFileSync(join(dir, 'long-mobile.ui.svg'), readFileSync(join(fixtureDir, 'long-mobile.ui.svg')));
+  const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(html);
+    res.end(req.url === '/long' ? longHtml : html);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(done => { server.closeAllConnections(); server.close(done); }));
@@ -567,6 +570,16 @@ test('Item 4 (#3823): pdd test --screen --full-page inspects scrollable below-fo
   assert.equal(rep.passed, true);
   assert.equal(rep.rows.find(r => r.part === '#divider')?.status, 'pass');
   assert.equal(rep.rows.find(r => r.part === '#footer')?.status, 'pass');
+
+  const outLong = makeSink(), errLong = makeSink();
+  const codeLong = await runPdd(
+    ['test', '--screen', `http://127.0.0.1:${server.address().port}/long`, '--drawing', 'long-mobile.ui.svg', '--full-page', '--look', '--json'],
+    { cwd: dir, env: { ...process.env, PDD_CHROME_PATH: chrome, PDD_RUNTIME_URL: 'invalid-offline', PDD_STATE_DIR: dir }, stdout: outLong, stderr: errLong },
+  );
+  const longReport = JSON.parse(outLong.text);
+  assert.equal(longReport.rows.find(r => r.part === '#header look')?.status, 'look', outLong.text);
+  assert.equal(codeLong, 1, errLong.text || outLong.text);
+  assert.equal(longReport.rows.find(r => r.part === '#footer')?.status, 'region', outLong.text);
 });
 
 // ---------------------------------------------------------------------------
