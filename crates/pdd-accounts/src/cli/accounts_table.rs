@@ -254,7 +254,13 @@ pub fn render_accounts_table(
                 let mut cells = vec![
                     Cell::text(format!(
                         "{} {}",
-                        if row.active.is_some() { '*' } else { ' ' },
+                        if row.active.is_some()
+                            && !matches!(row.state, "cooling" | "paused" | "reauth_required")
+                        {
+                            '*'
+                        } else {
+                            ' '
+                        },
                         row.label
                     )),
                     Cell::text(&owner),
@@ -406,7 +412,7 @@ pub fn render_accounts_table(
         };
         lines.extend([
             String::new(),
-            format!("* = used by default   % = quota left   RC = reset credits left   {time_note}"),
+            format!("* = this machine's current seat   % = quota left   RC = reset credits left   {time_note}"),
         ]);
         lines.extend(
             notes
@@ -448,4 +454,32 @@ pub fn render_accounts_table(
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_accounts_table;
+    use serde_json::{json, Map};
+
+    fn marked(state: &str) -> bool {
+        let accounts = [json!({
+            "account_id": "acc-1",
+            "label": "glt-oai6",
+            "provider": "codex",
+            "state": state,
+        })];
+        let mut active = Map::new();
+        active.insert("codex".to_string(), json!({ "account_id": "acc-1" }));
+        let out = render_accounts_table(&accounts, &[], &active, 0, false, false);
+        out.lines()
+            .any(|line| line.trim_start().starts_with("* glt-oai6"))
+    }
+
+    #[test]
+    fn active_marker_only_on_a_seat_that_serves_work() {
+        assert!(marked("ready"));
+        assert!(!marked("cooling"));
+        assert!(!marked("paused"));
+        assert!(!marked("reauth_required"));
+    }
 }

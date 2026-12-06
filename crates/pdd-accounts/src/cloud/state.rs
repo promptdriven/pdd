@@ -833,3 +833,63 @@ pub fn save_active_lease_metadata(
     )
     .ok()
 }
+
+/// Moves the local active entry when a heartbeat reports that Cloud rebound
+/// `lease_id` to another seat. Returns the new state only when it changed.
+pub fn follow_lease_rebind(
+    lease_id: &str,
+    beat: &Value,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+) -> Option<CloudAccountsState> {
+    let acc = beat
+        .get("account")
+        .filter(|v| v.is_object())
+        .unwrap_or(beat);
+    let next_id = acc
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let current = read_cloud_accounts_state(env);
+    let mut next_active = current.active.clone();
+    let entry = next_active.values_mut().find_map(|entry| {
+        entry
+            .as_object_mut()
+            .filter(|e| e.get("lease_id").and_then(Value::as_str) == Some(lease_id))
+    })?;
+    if entry.get("account_id").and_then(Value::as_str) == Some(next_id) {
+        return None;
+    }
+    // Facts about the old seat do not describe the new one.
+    entry.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "label" | "is_owner" | "last_refresh_at" | "access_token_expires_at" | "plan"
+        ) && !key.starts_with("five_hour_")
+            && !key.starts_with("weekly_")
+            && !key.starts_with("billing_")
+            && !key.contains("credit")
+    });
+    entry.insert("account_id".to_string(), Value::String(next_id.to_string()));
+    entry.insert("state".to_string(), Value::String("ready".to_string()));
+    if let Some(label) = acc.get("label").and_then(Value::as_str) {
+        entry.insert("label".to_string(), Value::String(label.to_string()));
+    }
+    if let Some(owner) = acc.get("is_owner").and_then(Value::as_bool) {
+        entry.insert("is_owner".to_string(), Value::Bool(owner));
+    }
+    write_cloud_accounts_state(
+        &StateUpdate {
+            enrolled: current.enrolled,
+            providers: current.providers,
+            active: next_active,
+            cooling: current.cooling,
+            reauth: Some(current.reauth),
+            managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
+        },
+        env,
+        now_ms,
+    )
+    .ok()
+}

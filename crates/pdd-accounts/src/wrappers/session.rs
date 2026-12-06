@@ -4,6 +4,7 @@
 //! and fail-open/fail-closed error classification.
 
 use crate::cloud::client::heartbeat_cloud_lease;
+use crate::cloud::state::follow_lease_rebind;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use pdd_infra::fs_safe::open_options_nofollow;
@@ -336,6 +337,7 @@ impl HeartbeatHandle {
                         if stopped_bg.load(Ordering::SeqCst) {
                             break;
                         }
+                        let _ = follow_lease_rebind(&target_lease_id, &beat, &cfg.env, None);
                         if cfg.shared {
                             let lock_opts = DirectoryLockOptions::standard(
                                 &cfg.lock_name,
