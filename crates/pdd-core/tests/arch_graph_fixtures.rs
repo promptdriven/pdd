@@ -27,9 +27,12 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
 }
 
 fn fixture_graph(name: &str) -> String {
-    let root = fixtures_dir().join(name).join("repo");
+    graph_of(&fixtures_dir().join(name).join("repo"))
+}
+
+fn graph_of(root: &Path) -> String {
     let mut files = Vec::new();
-    walk(&root, &root, &mut files);
+    walk(root, root, &mut files);
     let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
     let read_head = |rel: &str| {
         let bytes = fs::read(root.join(rel)).ok()?;
@@ -43,10 +46,11 @@ fn shared_fixtures_match_expected_json_byte_for_byte() {
     let mut names: Vec<String> = fs::read_dir(fixtures_dir())
         .expect("fixtures")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| fixtures_dir().join(name).join("repo").is_dir())
         .collect();
     names.sort();
     assert!(
-        names.len() >= 2,
+        names.len() >= 3,
         "expected the shared fixtures, found {names:?}"
     );
     for name in names {
@@ -171,4 +175,57 @@ fn relative_links_report_their_anchor() {
             ),
         ]
     );
+}
+
+/// The multi-part example lives in `examples/coffee-pickup/` today and moves to
+/// `test/fixtures/coffee-pickup/` with #3918. Read whichever is there.
+#[test]
+fn coffee_pickup_multi_part_graph_matches_expected_json() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = ["test/fixtures/coffee-pickup", "examples/coffee-pickup"]
+        .iter()
+        .map(|p| repo.join(p))
+        .find(|p| p.join("product/map.md").is_file())
+        .expect("the coffee-pickup example");
+    let expected = fs::read_to_string(fixtures_dir().join("coffee-pickup/expected.json"))
+        .expect("expected.json");
+    assert_eq!(graph_of(&root), expected);
+}
+
+#[test]
+fn two_writer_tables_or_none_give_no_world_writer_edges() {
+    let files: Vec<String> = [
+        "product/map.md",
+        "contracts/world.md",
+        "prompts/a/a.prompt.md",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let map = "# M\n\n## Parts\n| Part | Folder |\n|---|---|\n| a | prompts/a |\n";
+    let table = "| Key | Writer |\n|---|---|\n| k | a |\n";
+    for (world, want) in [
+        (format!("# W\n\n{table}"), 1),
+        (format!("# W\n\n{table}\ntext\n\n{table}"), 0),
+        ("# W\n\nNo table.\n".to_string(), 0),
+    ] {
+        let read = |p: &str| -> Option<String> {
+            match p {
+                "product/map.md" => Some(map.to_string()),
+                "contracts/world.md" => Some(world.clone()),
+                "prompts/a/a.prompt.md" => Some("# A\n".to_string()),
+                _ => None,
+            }
+        };
+        let graph = derive_arch_graph(&files, &read, &read);
+        let writers = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == "world_writer")
+            .count();
+        assert_eq!(writers, want, "{world}");
+        assert_eq!(graph.parts.len(), 1);
+        assert_eq!(graph.nodes[1].id, "prompts/a/a.prompt.md");
+        assert_eq!(graph.nodes[1].part.as_deref(), Some("a"));
+    }
 }

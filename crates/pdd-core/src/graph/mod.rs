@@ -5,6 +5,7 @@
 //! reads them. The checked-in fixtures in `test/fixtures/arch-graph/` pin the exact JSON.
 
 pub mod facts;
+pub mod product;
 mod run;
 
 pub use run::run_arch_graph;
@@ -22,6 +23,10 @@ use pdd_infra::path::{
     is_canonical_repo_path, join_posix, normalize_posix_path, posix_basename, posix_dirname,
 };
 use pdd_infra::test_paths::is_test_scenario_json_path;
+use product::{
+    parse_boundaries, parse_parts, parse_world_writers, ArchBoundary, ArchPart, ARCHITECTURE_PATH,
+    MAP_PATH, PLAN_PATH, WORLD_PATH,
+};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -41,6 +46,17 @@ pub struct ArchNode {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_module: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArchDoc {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -61,9 +77,9 @@ pub struct ArchGraph {
     pub schema: &'static str,
     pub nodes: Vec<ArchNode>,
     pub edges: Vec<ArchEdge>,
-    pub parts: Vec<Value>,
-    pub boundaries: Vec<Value>,
-    pub architecture_docs: Vec<Value>,
+    pub parts: Vec<ArchPart>,
+    pub boundaries: Vec<ArchBoundary>,
+    pub architecture_docs: Vec<ArchDoc>,
 }
 
 /// Compare by UTF-16 code units, the same order as JavaScript's default string sort.
@@ -128,6 +144,19 @@ fn first_title(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A build manifest marks the root of a physical build module (`build_module` on code nodes).
+fn is_build_manifest(name: &str) -> bool {
+    matches!(
+        name,
+        "build.gradle"
+            | "build.gradle.kts"
+            | "Cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "go.mod"
+    )
 }
 
 fn strip_dot_slash(value: &str) -> &str {
@@ -317,8 +346,13 @@ pub fn derive_arch_graph(
             own(entry.prompt(), path, "header");
         }
     }
+    let mut code_owners: HashMap<String, Vec<String>> = HashMap::new();
     for (prompt, code, via) in owners {
         kinds.insert(code.clone(), "code");
+        code_owners
+            .entry(code.clone())
+            .or_default()
+            .push(prompt.clone());
         let mut via: Vec<String> = via.into_iter().map(str::to_string).collect();
         via.sort_by(|a, b| utf16_cmp(a, b));
         edges.insert(
@@ -358,6 +392,56 @@ pub fn derive_arch_graph(
             .push(path.clone());
     }
 
+    // Multi-part facts. A single-app repo has none of these files, so all three stay empty.
+    let parts = if file_set.contains(MAP_PATH) {
+        text(MAP_PATH).map(|t| parse_parts(&t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let boundaries = if file_set.contains(PLAN_PATH) {
+        text(PLAN_PATH)
+            .map(|t| parse_boundaries(&t))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let architecture_docs = if file_set.contains(ARCHITECTURE_PATH) {
+        vec![ArchDoc {
+            id: ARCHITECTURE_PATH.to_string(),
+            title: text(ARCHITECTURE_PATH).as_deref().and_then(first_title),
+        }]
+    } else {
+        Vec::new()
+    };
+    let folder_part = |path: &str| -> Option<String> {
+        parts
+            .iter()
+            .filter_map(|p| p.folder.as_deref().map(|f| (f, &p.id)))
+            .filter(|(folder, _)| {
+                path.strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|(folder, _)| folder.len())
+            .map(|(_, id)| id.clone())
+    };
+    let manifest_dirs: HashSet<&str> = paths
+        .iter()
+        .filter(|p| is_build_manifest(posix_basename(p)))
+        .map(|p| posix_dirname(p))
+        .collect();
+    let build_module = |path: &str| -> Option<String> {
+        let mut dir = posix_dirname(path);
+        loop {
+            if manifest_dirs.contains(dir) {
+                return Some(dir.to_string());
+            }
+            if dir == "." {
+                return None;
+            }
+            dir = posix_dirname(dir);
+        }
+    };
+
     let mut node_ids: Vec<String> = kinds.keys().cloned().collect();
     node_ids.sort_by(|a, b| utf16_cmp(a, b));
     let mut nodes = Vec::with_capacity(node_ids.len());
@@ -379,7 +463,25 @@ pub fn derive_arch_graph(
             kind,
             title: None,
             native_only: None,
+            part: None,
+            build_module: None,
         };
+        if kind == "code" {
+            // A code file takes the part of the prompts that own it, never one guessed from its
+            // folder. Owners in different parts leave it without one.
+            let owner_parts: BTreeSet<Option<String>> = code_owners
+                .get(path)
+                .into_iter()
+                .flatten()
+                .map(|owner| folder_part(owner))
+                .collect();
+            if owner_parts.len() == 1 {
+                node.part = owner_parts.into_iter().next().flatten();
+            }
+            node.build_module = build_module(path);
+        } else {
+            node.part = folder_part(path);
+        }
         if matches!(kind, "prompt" | "contract" | "story") {
             let raw = text(path);
             node.title = raw.as_deref().and_then(first_title);
@@ -468,6 +570,34 @@ pub fn derive_arch_graph(
         }
     }
 
+    // contracts/world.md: one world_writer edge from each prompt of the writing part (or from the
+    // prompt the Writer cell names) to the world contract, with the key as the anchor.
+    if kinds.get(WORLD_PATH) == Some(&"contract") {
+        let rows = text(WORLD_PATH)
+            .map(|t| parse_world_writers(&t))
+            .unwrap_or_default();
+        for row in rows {
+            let writer_path = normalize_posix_path(strip_dot_slash(&row.writer));
+            let writers: Vec<&ArchNode> = nodes
+                .iter()
+                .filter(|n| n.kind == "prompt")
+                .filter(|n| n.part.as_deref() == Some(row.writer.as_str()) || n.id == writer_path)
+                .collect();
+            for writer in writers {
+                add_edge(
+                    &mut edges,
+                    edge(
+                        &writer.id,
+                        WORLD_PATH,
+                        "world_writer",
+                        Some(row.line),
+                        Some(row.key.clone()),
+                    ),
+                );
+            }
+        }
+    }
+
     let mut edges: Vec<ArchEdge> = edges.into_values().collect();
     edges.sort_by(|a, b| {
         utf16_cmp(&a.from, &b.from)
@@ -484,9 +614,9 @@ pub fn derive_arch_graph(
         schema: ARCH_GRAPH_SCHEMA,
         nodes,
         edges,
-        parts: Vec::new(),
-        boundaries: Vec::new(),
-        architecture_docs: Vec::new(),
+        parts,
+        boundaries,
+        architecture_docs,
     }
 }
 
