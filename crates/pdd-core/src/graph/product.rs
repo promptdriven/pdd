@@ -7,7 +7,7 @@
 use crate::markdown::{
     csv, find_section_lines, is_separator_row, normalize_repo_path, table_cells,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const MAP_PATH: &str = "product/map.md";
 pub const PLAN_PATH: &str = "product/plan.md";
@@ -24,7 +24,7 @@ pub struct ArchPart {
     pub line: usize,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchBoundary {
     pub from: String,
     pub to: String,
