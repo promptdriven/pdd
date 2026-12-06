@@ -850,7 +850,7 @@ fn settings_file_pid_alive(
 /// `<pin_prefix>*` dirs. With `settings_pid_fallback`, a pinned dir whose lease has
 /// no `pid` (older `pdd-claude`) is live when a `sessions/settings-<pid>-*.json`
 /// names a live PID.
-fn read_live_runtime_leases_in(
+pub(crate) fn read_live_runtime_leases_in(
     root: &Path,
     shared_dir: &Path,
     pin_prefix: &str,
@@ -925,49 +925,6 @@ fn read_live_runtime_leases_in(
     }
 
     results
-}
-
-/// Read-only: per provider, the account IDs of live, unexpired `pdd-codex` and
-/// `pdd-claude` session leases. Each runtime `lease.json` follows Cloud rebinds
-/// through the heartbeat, so this names the seats sessions really use now.
-pub fn live_session_seats(
-    env: &BTreeMap<String, String>,
-    now_ms: i64,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let uid = Some(current_uid());
-    let alive: &dyn Fn(u32) -> bool = &default_is_pid_alive;
-    let codex = {
-        let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
-        let shared = shared_codex_runtime_dir_path(env, None, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-codex-pin-", uid, alive, false)
-    };
-    let claude = {
-        let root = crate::wrappers::claude::resolve_claude_runtime_root(env);
-        let shared = crate::wrappers::claude::shared_claude_runtime_dir(env, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, true)
-    };
-    let mut seats = BTreeMap::<String, BTreeSet<String>>::new();
-    for (provider, leases) in [("codex", codex), ("claude", claude)] {
-        for lease in leases {
-            let expired = lease
-                .get("expires_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_to_epoch_ms)
-                .is_some_and(|ms| ms <= now_ms);
-            let id = lease
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            if let (false, Some(id)) = (expired, id) {
-                seats
-                    .entry(provider.to_string())
-                    .or_default()
-                    .insert(id.to_string());
-            }
-        }
-    }
-    seats
 }
 
 /// Strictly read-only inspection of live `pdd-codex` runtime leases with default host UID/PID checks.

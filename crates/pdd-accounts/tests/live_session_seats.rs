@@ -3,7 +3,7 @@
 //! Reading them must not write `accounts-state.json`.
 
 use pdd_accounts::wrappers::codex::apply_pinned_codex_heartbeat_refresh;
-use pdd_accounts::wrappers::session::live_session_seats;
+use pdd_accounts::wrappers::live_seats::live_session_seats;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
