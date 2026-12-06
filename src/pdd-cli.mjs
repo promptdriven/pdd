@@ -508,7 +508,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         }
       } catch { /* The skills check never changes --version. */ }
       try {
-        const notice = await maybeCheckReleaseNotice(releaseNotice, { currentVersion: metadata.version, isVersionCommand: true, interactive: Boolean(stderr?.isTTY), env }, releaseNoticePorts);
+        const notice = await maybeCheckReleaseNotice(releaseNotice, { currentVersion: metadata.version, isVersionCommand: true, interactive: Boolean(stderr?.isTTY), env, packageRoot }, releaseNoticePorts);
         if (typeof notice === 'string' && notice.trim()) line(stderr, notice.trim());
       } catch { /* The release notice never changes --version. */ }
       return 0;
@@ -1076,7 +1076,7 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
     try {
       const metadata = await readPackageVersion({ packageRoot });
       if (metadata?.ok && typeof metadata.version === 'string' && metadata.version) {
-        const notice = await maybeCheckReleaseNotice(releaseNotice, { currentVersion: metadata.version, isVersionCommand: false, interactive: Boolean(stderr?.isTTY), env }, releaseNoticePorts);
+        const notice = await maybeCheckReleaseNotice(releaseNotice, { currentVersion: metadata.version, isVersionCommand: false, interactive: Boolean(stderr?.isTTY), env, packageRoot }, releaseNoticePorts);
         if (typeof notice === 'string' && notice.trim()) line(stderr, notice.trim());
       }
     } catch { /* An optional release notice never changes command output or exit status. */ }
