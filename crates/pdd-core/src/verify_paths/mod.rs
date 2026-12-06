@@ -111,6 +111,8 @@ pub struct VerifyConfig {
     formal_command: Option<String>,
     mutation_command: Option<String>,
     integration_exclude_parts: Vec<String>,
+    ignore_surfaces: Vec<String>,
+    ignore_surface_matchers: Vec<GlobMatcher>,
     paths: Vec<VerifyPathRecipe>,
     external: Vec<VerifyExternalCheck>,
     perf: Vec<VerifyPerfCheck>,
@@ -128,6 +130,8 @@ impl VerifyConfig {
             formal_command: None,
             mutation_command: None,
             integration_exclude_parts: Vec::new(),
+            ignore_surfaces: Vec::new(),
+            ignore_surface_matchers: Vec::new(),
             paths: Vec::new(),
             external: Vec::new(),
             perf: Vec::new(),
@@ -162,6 +166,11 @@ impl VerifyConfig {
 
     pub fn integration_exclude_parts(&self) -> &[String] {
         &self.integration_exclude_parts
+    }
+
+    /// `verify.ignore_surfaces`: repo-declared globs for paths that are never production surfaces.
+    pub fn ignore_surfaces(&self) -> &[String] {
+        &self.ignore_surfaces
     }
 
     pub fn paths(&self) -> &[VerifyPathRecipe] {
@@ -835,6 +844,32 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         }
     }
 
+    // #3948: repo-declared non-production paths, read like every verify field from the trusted
+    // merge-base pdd.json.
+    let mut ignore_surfaces = Vec::new();
+    let mut ignore_surface_matchers = Vec::new();
+    if let Some(raw_ignore) = sec_obj.get("ignore_surfaces") {
+        let globs: Option<Vec<&str>> = raw_ignore.as_array().and_then(|arr| {
+            arr.iter()
+                .map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect()
+        });
+        let matchers: Option<Vec<GlobMatcher>> = globs.as_ref().and_then(|list| {
+            (list.len() <= MAX_VERIFY_HOOKS)
+                .then(|| list.iter().map(|g| compile_glob_matcher(g)).collect())
+                .flatten()
+        });
+        match (globs, matchers) {
+            (Some(list), Some(compiled)) => {
+                ignore_surfaces = list.into_iter().map(String::from).collect();
+                ignore_surface_matchers = compiled;
+            }
+            _ => errors.push(format!(
+                "{source_path}: \"verify.ignore_surfaces\" must be an array of at most {MAX_VERIFY_HOOKS} nonblank globs."
+            )),
+        }
+    }
+
     let mut integration_exclude_parts = Vec::new();
     if let Some(raw_excl) = sec_obj.get("integration_exclude_parts") {
         if let Some(arr) = raw_excl.as_array() {
@@ -872,6 +907,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         || formal_command.is_some()
         || mutation_command.is_some()
         || !integration_exclude_parts.is_empty()
+        || !ignore_surfaces.is_empty()
         || !paths.is_empty()
         || !external.is_empty()
         || !perf.is_empty()
@@ -892,6 +928,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         formal_command,
         mutation_command,
         integration_exclude_parts,
+        ignore_surfaces,
+        ignore_surface_matchers,
         paths,
         external,
         perf,
@@ -1043,6 +1081,10 @@ pub fn match_verify_paths_with_context(
         .into_iter()
         .filter(|f| {
             is_production_surface_file(f)
+                && !verify_config
+                    .ignore_surface_matchers
+                    .iter()
+                    .any(|m| m.matches(f))
                 && !is_configured_test_path(f, &extra_test_dirs)
                 && !is_exempt_manifest(f)
                 && !harness_scripts.contains(f)
