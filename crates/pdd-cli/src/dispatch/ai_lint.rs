@@ -621,6 +621,7 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
             trust_working_tree: false,
             include_svg: true,
             include_upstream: false,
+            max_warnings: None,
         },
         &mut off_out,
         &mut off_err,

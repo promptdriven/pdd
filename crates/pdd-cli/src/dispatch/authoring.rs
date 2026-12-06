@@ -494,6 +494,25 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
         return 2;
     }
+    let fail_on_warning = has_flag(&plan.options, "--fail-on-warning");
+    let max_warnings_opt = opt_str(&plan.options, "--max-warnings");
+    if (fail_on_warning || max_warnings_opt.is_some()) && is_remote {
+        write_stderr_safe(&format!(
+            "Use --max-warnings and --fail-on-warning only with offline pdd {NAME_LINT}.\n"
+        ));
+        return 2;
+    }
+    if fail_on_warning && max_warnings_opt.is_some() {
+        write_stderr_safe(
+            "Use either --fail-on-warning or --max-warnings N, not both. --fail-on-warning is --max-warnings 0.\n",
+        );
+        return 2;
+    }
+    let max_warnings = if fail_on_warning {
+        Some(0)
+    } else {
+        max_warnings_opt.and_then(|s| s.parse::<usize>().ok())
+    };
     if plan.options.contains_key("--timeout") && !is_remote {
         write_stderr_safe(&format!(
             "Use --timeout only with pdd {NAME_LINT} --ai or pdd {NAME_LINT} --remote.\n"
@@ -522,6 +541,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         trust_working_tree: false,
         include_svg: true,
         include_upstream: false,
+        max_warnings,
     };
     run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
 }

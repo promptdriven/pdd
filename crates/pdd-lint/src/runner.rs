@@ -25,6 +25,9 @@ pub struct LocalLintRequest<'a> {
     pub trust_working_tree: bool,
     pub include_svg: bool,
     pub include_upstream: bool,
+    /// `--max-warnings N` (`--fail-on-warning` is `0`): fail with exit 1 when more than N
+    /// warnings are found.
+    pub max_warnings: Option<usize>,
 }
 
 impl<'a> LocalLintRequest<'a> {
@@ -39,6 +42,7 @@ impl<'a> LocalLintRequest<'a> {
             trust_working_tree: false,
             include_svg: true,
             include_upstream: false,
+            max_warnings: None,
         }
     }
 }
@@ -56,6 +60,11 @@ struct LocalLintPayload<'a> {
     problems: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unmatched: Option<Vec<String>>,
+    /// Present only with `--max-warnings` / `--fail-on-warning`, so the default schema is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_warnings: Option<usize>,
     warnings: Vec<String>,
     findings: Vec<LintFinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -99,6 +108,7 @@ pub fn format_offline_summary(
 fn write_lint_failure(
     json: bool,
     metrics: bool,
+    max_warnings: Option<usize>,
     msg: &str,
     stdout_buf: &mut String,
     stderr_buf: &mut String,
@@ -114,6 +124,8 @@ fn write_lint_failure(
             metrics: metrics.then_some(LintMetrics { prompts: &[] }),
             problems: vec![msg.to_string()],
             unmatched: None,
+            warning_count: max_warnings.map(|_| 0),
+            max_warnings,
             warnings: Vec::new(),
             findings: Vec::new(),
             notes: Vec::new(),
@@ -212,6 +224,8 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems: vec![msg.to_string()],
                 unmatched: None,
+                warning_count: req.max_warnings.map(|_| 0),
+                max_warnings: req.max_warnings,
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -253,7 +267,7 @@ fn run_lint(
     };
     let Ok(repo_files) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
-        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
+        return write_lint_failure(req.json, metrics, req.max_warnings, msg, stdout_buf, stderr_buf);
     };
     let resolved_diff_base: Option<&str> = req
         .diff
@@ -284,6 +298,8 @@ fn run_lint(
                         metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                         problems: vec![msg],
                         unmatched: None,
+                        warning_count: req.max_warnings.map(|_| 0),
+                        max_warnings: req.max_warnings,
                         warnings: Vec::new(),
                         findings: Vec::new(),
                         notes: Vec::new(),
@@ -316,6 +332,8 @@ fn run_lint(
                     metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                     problems,
                     unmatched: None,
+                    warning_count: req.max_warnings.map(|_| 0),
+                    max_warnings: req.max_warnings,
                     warnings: Vec::new(),
                     findings: Vec::new(),
                     notes: Vec::new(),
@@ -373,6 +391,8 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems,
                 unmatched: Some(scope.unmatched().to_vec()),
+                warning_count: req.max_warnings.map(|_| 0),
+                max_warnings: req.max_warnings,
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -518,6 +538,7 @@ fn run_lint(
                 return write_lint_failure(
                     req.json,
                     metrics,
+                    req.max_warnings,
                     &format!("Local lint failed. Reason: {}", error.message()),
                     stdout_buf,
                     stderr_buf,
@@ -526,7 +547,13 @@ fn run_lint(
         }
     }
 
-    let exit_code = if problems.is_empty() { 0 } else { 1 };
+    // #3944: --max-warnings N / --fail-on-warning turn too many warnings into a failure.
+    let too_many_warnings = req.max_warnings.is_some_and(|max| warnings.len() > max);
+    let exit_code = if problems.is_empty() && !too_many_warnings {
+        0
+    } else {
+        1
+    };
     let counts = project.counts();
     let summary_line =
         format_offline_summary(exit_code == 0, counts, problems.len(), warnings.len());
@@ -544,6 +571,8 @@ fn run_lint(
             }),
             problems,
             unmatched: None,
+            warning_count: req.max_warnings.map(|_| warnings.len()),
+            max_warnings: req.max_warnings,
             warnings,
             findings,
             notes,
@@ -564,6 +593,12 @@ fn run_lint(
     }
     for e in &problems {
         stderr_buf.push_str(&format!("{e}\n"));
+    }
+    if let (true, Some(max)) = (too_many_warnings, req.max_warnings) {
+        stderr_buf.push_str(&format!(
+            "Too many warnings: {}, and --max-warnings allows {max}.\n",
+            warnings.len()
+        ));
     }
     stdout_buf.push_str(&format!("{summary_line}\n"));
     exit_code
