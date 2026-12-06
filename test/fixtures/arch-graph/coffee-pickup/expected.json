@@ -1,0 +1,226 @@
+{
+  "schema": "pdd.arch-graph.v1",
+  "nodes": [
+    {
+      "id": "app/maps/barista.json",
+      "kind": "app_map"
+    },
+    {
+      "id": "app/maps/phone.json",
+      "kind": "app_map"
+    },
+    {
+      "id": "contracts/phone-server.md",
+      "kind": "contract",
+      "title": "Phone and server"
+    },
+    {
+      "id": "contracts/server-barista.md",
+      "kind": "contract",
+      "title": "Server and barista"
+    },
+    {
+      "id": "contracts/world.md",
+      "kind": "contract",
+      "title": "Shared world"
+    },
+    {
+      "id": "prompts/barista/board.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: barista",
+      "native_only": false,
+      "part": "barista"
+    },
+    {
+      "id": "prompts/phone/phone.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: phone",
+      "native_only": false,
+      "part": "phone"
+    },
+    {
+      "id": "prompts/server/server.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: server",
+      "native_only": false,
+      "part": "server"
+    },
+    {
+      "id": "views/barista-board__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/barista-empty__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/phone-menu__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/phone-refused__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/server-status__stacked.ui.svg",
+      "kind": "drawing"
+    }
+  ],
+  "edges": [
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/phone-server.md",
+      "kind": "uses_contract",
+      "line": 15
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/server-barista.md",
+      "kind": "uses_contract",
+      "line": 16
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "line": 14
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "line": 8,
+      "anchor": "tickets"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-board__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "line": 8
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-empty__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "line": 10
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/phone-server.md",
+      "kind": "uses_contract",
+      "line": 15
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/server-barista.md",
+      "kind": "uses_contract",
+      "line": 16
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "line": 14
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "line": 9,
+      "anchor": "order_requests"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-menu__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "line": 8
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-refused__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "line": 10
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/phone-server.md",
+      "kind": "uses_contract",
+      "line": 13
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/server-barista.md",
+      "kind": "uses_contract",
+      "line": 14
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "line": 12
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "line": 6,
+      "anchor": "menu"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "line": 7,
+      "anchor": "orders"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "views/server-status__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "line": 8
+    }
+  ],
+  "parts": [
+    {
+      "id": "phone",
+      "folder": "prompts/phone",
+      "what": "The app that a customer uses.",
+      "line": 8
+    },
+    {
+      "id": "server",
+      "folder": "prompts/server",
+      "what": "The shop server between the phone and the barista.",
+      "line": 9
+    },
+    {
+      "id": "barista",
+      "folder": "prompts/barista",
+      "what": "The screen behind the counter.",
+      "line": 10
+    }
+  ],
+  "boundaries": [
+    {
+      "from": "phone",
+      "to": "server",
+      "what_crosses": [
+        "order_in",
+        "order_view"
+      ],
+      "contract": "contracts/phone-server.md",
+      "line": 6
+    },
+    {
+      "from": "server",
+      "to": "barista",
+      "what_crosses": [
+        "ticket",
+        "ticket_done"
+      ],
+      "contract": "contracts/server-barista.md",
+      "line": 7
+    }
+  ],
+  "architecture_docs": []
+}
