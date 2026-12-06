@@ -15,7 +15,7 @@ use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, s
 use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
 use pdd_infra::redact::{cause_text, redact_secrets};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest, WarningBaseline};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -496,12 +496,28 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
     let fail_on_warning = has_flag(&plan.options, "--fail-on-warning");
     let max_warnings_opt = opt_str(&plan.options, "--max-warnings");
-    if (fail_on_warning || max_warnings_opt.is_some()) && is_remote {
+    let baseline_path = opt_str(&plan.options, "--warning-baseline");
+    if (fail_on_warning || max_warnings_opt.is_some() || baseline_path.is_some()) && is_remote {
         write_stderr_safe(&format!(
-            "Use --max-warnings and --fail-on-warning only with offline pdd {NAME_LINT}.\n"
+            "Use --max-warnings, --fail-on-warning and --warning-baseline only with offline pdd {NAME_LINT}.\n"
         ));
         return 2;
     }
+    let warning_baseline = match baseline_path {
+        None => None,
+        Some(path) => {
+            let text = std::fs::read_to_string(opts.cwd.join(path)).ok();
+            match text.as_deref().and_then(WarningBaseline::parse) {
+                Some(baseline) => Some(baseline),
+                None => {
+                    write_stderr_safe(&format!(
+                        "Could not read the warning baseline {path}. Save one with: pdd {NAME_LINT} --json > {path}\n"
+                    ));
+                    return 2;
+                }
+            }
+        }
+    };
     if fail_on_warning && max_warnings_opt.is_some() {
         write_stderr_safe(
             "Use either --fail-on-warning or --max-warnings N, not both. --fail-on-warning is --max-warnings 0.\n",
@@ -542,6 +558,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         include_svg: true,
         include_upstream: false,
         max_warnings,
+        warning_baseline: warning_baseline.as_ref(),
     };
     run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
 }

@@ -107,7 +107,7 @@ fn bad_combinations_exit_2() {
         ),
         (
             &["lint", "--remote", "--fail-on-warning"][..],
-            "Use --max-warnings and --fail-on-warning only with offline pdd lint.",
+            "Use --max-warnings, --fail-on-warning and --warning-baseline only with offline pdd lint.",
         ),
         (
             &["lint", "--ai", "--max-warnings", "0"][..],
@@ -126,4 +126,89 @@ fn bad_combinations_exit_2() {
             text(&out.stderr)
         );
     }
+}
+
+fn write_cycle(root: &Path, a: &str, b: &str, padding: &str) {
+    for (name, other) in [(a, b), (b, a)] {
+        fs::write(
+            root.join(format!("prompts/{name}.prompt.md")),
+            format!("# {name}\n{padding}\nDoes {name}.\n\n## Dependencies\n\n- [{other}]({other}.prompt.md)\n"),
+        )
+        .expect("write prompt");
+    }
+}
+
+/// Saves `pdd lint --json` of the current repo as the baseline file `base.json`.
+fn save_baseline(root: &Path) {
+    let out = lint(root, &["--json"]);
+    fs::write(root.join("base.json"), &out.stdout).expect("write baseline");
+}
+
+#[test]
+fn baseline_passes_the_same_warnings_even_when_lines_move() {
+    let dir = repo_with_one_warning();
+    save_baseline(dir.path());
+    let out = lint(dir.path(), &["--warning-baseline", "base.json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+
+    write_cycle(dir.path(), "a", "b", "\n\n\n");
+    let out = lint(dir.path(), &["--warning-baseline", "base.json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn baseline_fails_on_a_new_warning_and_allows_fewer() {
+    let dir = repo_with_one_warning();
+    save_baseline(dir.path());
+
+    write_cycle(dir.path(), "c", "d", "");
+    let out = lint(dir.path(), &["--warning-baseline", "base.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("New warnings not in the warning baseline (1):"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("prompts/"), "{stderr}");
+
+    let out = lint(dir.path(), &["--warning-baseline", "base.json", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["warning_count"], 2);
+    assert_eq!(json["new_warnings"].as_array().map(Vec::len), Some(1));
+
+    // Fixing both cycles leaves fewer warnings than the baseline: still a pass.
+    for name in ["a", "b", "c", "d"] {
+        fs::write(
+            dir.path().join(format!("prompts/{name}.prompt.md")),
+            format!("# {name}\n\nDoes {name}.\n"),
+        )
+        .expect("write prompt");
+    }
+    let out = lint(dir.path(), &["--warning-baseline", "base.json", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["new_warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn unreadable_baseline_exits_2() {
+    let dir = repo_with_one_warning();
+    fs::write(dir.path().join("bad.json"), "{}").expect("write");
+    for file in ["missing.json", "bad.json"] {
+        let out = lint(dir.path(), &["--warning-baseline", file]);
+        assert_eq!(out.status.code(), Some(2), "{file}");
+        assert!(
+            text(&out.stderr).contains(&format!(
+                "Could not read the warning baseline {file}. Save one with: pdd lint --json > {file}"
+            )),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    let out = pdd(
+        dir.path(),
+        &["lint", "--remote", "--warning-baseline", "base.json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
 }
