@@ -2,6 +2,7 @@
 //! runtime `lease.json` already follows Cloud rebinds through the heartbeat.
 //! Reading them must not write `accounts-state.json`.
 
+use pdd_accounts::wrappers::codex::apply_pinned_codex_heartbeat_refresh;
 use pdd_accounts::wrappers::session::live_session_seats;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -72,8 +73,34 @@ fn rebound_codex_lease_names_the_new_seat_without_touching_state() {
     assert!(!state.join("accounts-state.json").exists());
 }
 
+/// A PID that no process uses (beyond the default macOS and Linux PID limits).
+const DEAD_PID: u32 = 4_000_000;
+
+fn write_claude_pin(
+    dir: &Path,
+    account_id: &str,
+    pid_in_lease: Option<u32>,
+    settings_pid: Option<u32>,
+) {
+    fs::create_dir_all(dir.join("sessions")).unwrap();
+    let mut lease =
+        json!({ "lease_id": "lease-c", "account_id": account_id, "expires_at": FUTURE });
+    if let Some(pid) = pid_in_lease {
+        lease["pid"] = json!(pid);
+    }
+    fs::write(dir.join("lease.json"), lease.to_string()).unwrap();
+    if let Some(pid) = settings_pid {
+        fs::write(
+            dir.join("sessions")
+                .join(format!("settings-{pid}-abc123.json")),
+            "{}",
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn expired_leases_are_not_live() {
+fn expired_leases_and_dead_pinned_sessions_are_not_live() {
     let tmp = tempdir().unwrap();
     let codex_root = tmp.path().join("codex-runtime");
     let claude_root = tmp.path().join("claude-runtime");
@@ -97,22 +124,63 @@ fn expired_leases_are_not_live() {
         PAST,
         true,
     );
-    // Pinned Claude dirs keep no PID record; an unexpired lease counts as live.
-    write_lease(
+    let me = std::process::id();
+    write_claude_pin(
         &claude_root.join("pdd-claude-pin-a"),
         "claude-live",
-        FUTURE,
-        false,
+        Some(me),
+        None,
     );
-    write_lease(
+    // Crashed pinned session: unexpired lease, but its process is gone.
+    write_claude_pin(
         &claude_root.join("pdd-claude-pin-b"),
-        "claude-gone",
-        PAST,
-        false,
+        "claude-crashed",
+        Some(DEAD_PID),
+        None,
+    );
+    // Older pdd-claude wrote no pid: fall back to the session settings file name.
+    write_claude_pin(
+        &claude_root.join("pdd-claude-pin-c"),
+        "claude-legacy",
+        None,
+        Some(me),
+    );
+    write_claude_pin(
+        &claude_root.join("pdd-claude-pin-d"),
+        "claude-legacy-dead",
+        None,
+        Some(DEAD_PID),
+    );
+    write_claude_pin(
+        &claude_root.join("pdd-claude-pin-e"),
+        "claude-no-record",
+        None,
+        None,
     );
 
     let seats = live_session_seats(&env, NOW);
     assert!(!seats.contains_key("codex"));
     let claude: Vec<&str> = seats["claude"].iter().map(String::as_str).collect();
-    assert_eq!(claude, ["claude-live"]);
+    assert_eq!(claude, ["claude-legacy", "claude-live"]);
+}
+
+#[test]
+fn pinned_codex_heartbeat_refreshes_only_expiry() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("lease.json");
+    let lease = json!({ "lease_id": "lease-p", "account_id": "acc-pin", "label": "glt-oai1", "expires_at": PAST });
+    fs::write(&path, lease.to_string()).unwrap();
+    let reply =
+        json!({ "expires_at": FUTURE, "account": { "account_id": "acc-other", "label": "x" } });
+
+    apply_pinned_codex_heartbeat_refresh(&path, "lease-other", &reply);
+    let read =
+        || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(read()["expires_at"], PAST);
+
+    apply_pinned_codex_heartbeat_refresh(&path, "lease-p", &reply);
+    let after = read();
+    assert_eq!(after["expires_at"], FUTURE);
+    assert_eq!(after["account_id"], "acc-pin");
+    assert_eq!(after["label"], "glt-oai1");
 }

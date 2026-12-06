@@ -822,20 +822,41 @@ pub fn read_live_codex_runtime_leases_with_options(
         "pdd-codex-pin-",
         expected_uid,
         is_pid_alive,
-        None,
+        false,
     )
 }
 
+fn settings_file_pid_alive(
+    sessions_dir: &Path,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    expected_uid: Option<u32>,
+) -> bool {
+    if !is_safe_readable_dir(sessions_dir, expected_uid) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return false;
+    };
+    entries.flatten().any(|ent| {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        name.strip_prefix("settings-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid > 0 && is_pid_alive(pid))
+    })
+}
+
 /// Read-only scan of one wrapper runtime root: the shared session dir plus pinned
-/// `<pin_prefix>*` dirs. A pinned dir with no PID record counts as live while its
-/// lease is unexpired at `unexpired_at_ms` (when given).
+/// `<pin_prefix>*` dirs. With `settings_pid_fallback`, a pinned dir whose lease has
+/// no `pid` (older `pdd-claude`) is live when a `sessions/settings-<pid>-*.json`
+/// names a live PID.
 fn read_live_runtime_leases_in(
     root: &Path,
     shared_dir: &Path,
     pin_prefix: &str,
     expected_uid: Option<u32>,
     is_pid_alive: &dyn Fn(u32) -> bool,
-    unexpired_at_ms: Option<i64>,
+    settings_pid_fallback: bool,
 ) -> Vec<Value> {
     if !is_safe_readable_dir(root, expected_uid) {
         return Vec::new();
@@ -882,14 +903,14 @@ fn read_live_runtime_leases_in(
                     {
                         live_sessions = 1;
                     }
-                } else if let Some(now) = unexpired_at_ms {
-                    let expires = meta
-                        .get("expires_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_iso_to_epoch_ms);
-                    if expires.is_some_and(|ms| ms > now) {
-                        live_sessions = 1;
-                    }
+                } else if settings_pid_fallback
+                    && settings_file_pid_alive(
+                        &pin_dir.join("sessions"),
+                        is_pid_alive,
+                        expected_uid,
+                    )
+                {
+                    live_sessions = 1;
                 }
             }
             if live_sessions > 0 {
@@ -918,12 +939,12 @@ pub fn live_session_seats(
     let codex = {
         let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
         let shared = shared_codex_runtime_dir_path(env, None, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-codex-pin-", uid, alive, None)
+        read_live_runtime_leases_in(&root, &shared, "pdd-codex-pin-", uid, alive, false)
     };
     let claude = {
         let root = crate::wrappers::claude::resolve_claude_runtime_root(env);
         let shared = crate::wrappers::claude::shared_claude_runtime_dir(env, None);
-        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, Some(now_ms))
+        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, true)
     };
     let mut seats = BTreeMap::<String, BTreeSet<String>>::new();
     for (provider, leases) in [("codex", codex), ("claude", claude)] {

@@ -1071,6 +1071,25 @@ pub fn apply_codex_heartbeat_refresh(
     let _ = write_atomic_private(meta_path, txt.as_bytes(), 0o700, 0o600);
 }
 
+/// A pinned session keeps its seat, so only the lease expiry moves forward.
+pub fn apply_pinned_codex_heartbeat_refresh(meta_path: &Path, target_id: &str, reply: &Value) {
+    let Some(exp) = reply.get("expires_at").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(mut cur) = read_json_object_quiet(meta_path) else {
+        return;
+    };
+    if cur.get("lease_id").and_then(Value::as_str) != Some(target_id) {
+        return;
+    }
+    cur.insert("expires_at".to_string(), Value::String(exp.to_string()));
+    let txt = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(cur)).unwrap_or_else(|_| "{}".to_string())
+    );
+    let _ = write_atomic_private(meta_path, txt.as_bytes(), 0o700, 0o600);
+}
+
 fn start_codex_heartbeat(
     session: &CodexRuntimeSession,
     cwd: &Path,
@@ -1108,6 +1127,7 @@ fn start_codex_heartbeat(
         },
         move |target_id, reply| {
             if pinned {
+                apply_pinned_codex_heartbeat_refresh(&meta_ref, target_id, reply);
                 return;
             }
             apply_codex_heartbeat_refresh(&meta_ref, target_id, reply, now_epoch_ms());
