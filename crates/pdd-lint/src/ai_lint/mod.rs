@@ -4,7 +4,7 @@ pub use verify::resolve_ai_lint_cache_dir;
 
 pub use checklists::{
     builtin_checklist_text, load_checklist_docs, pass1_json_schema, select_review_checklists,
-    verifier_json_schema, AiLintTarget, ChecklistDoc, GraphFacts, LinkedManifest,
+    verifier_json_schema, AiLintTarget, ChecklistDoc, DeclaredLink, GraphFacts, LinkedManifest,
     SelectedChecklists, AI_LINT_MODES, DESIGN_HUGE_LINES, MAX_AI_LINT_FINDINGS, REVIEW_CHECKLISTS,
 };
 pub use verify::{
@@ -15,21 +15,19 @@ pub use verify::{
     VerifiedAiFinding, VerifierApplicationSummary, VerifierDecision, AI_LINT_CACHE_SCHEMA,
 };
 
-use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file, scenario_prompt_refs};
+use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file};
 use crate::story::is_lintable_story_path;
-use pdd_core::ownership::header_entries;
-use pdd_core::prompt_meta::{
-    count_file_lines, extract_dependency_link_targets, is_native_only_prompt,
-};
+use pdd_core::graph::{derive_arch_graph, ArchGraph};
+use pdd_core::ownership::HEAD_LIMIT;
+use pdd_core::prompt_meta::{count_file_lines, is_native_only_prompt};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
-use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
-use pdd_infra::path::posix_basename;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::test_paths::is_test_scenario_json_path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const MAX_TARGET_CHARS: usize = 128_000;
@@ -192,136 +190,115 @@ fn detect_dependency_cycles(
     cycles
 }
 
+/// The linked-file manifest and graph facts for the targets, read from the repo-wide
+/// architecture graph (`pdd_core::graph`, #3895), so `pdd lint --ai` sees the same links as
+/// `pdd lint --graph`.
 pub fn collect_linked_manifest(
     real_root: &Path,
     allowed_files: &[String],
     targets: &[AiLintTarget],
 ) -> (LinkedManifest, GraphFacts) {
-    let allowed_set: HashSet<&str> = allowed_files.iter().map(String::as_str).collect();
-    let target_set: HashSet<String> = targets.iter().map(|t| t.path.clone()).collect();
+    let read = |rel: &str| read_safe_utf8(real_root, rel, DEFAULT_MAX_FILE_BYTES);
+    let read_head = |rel: &str| read_safe_head_utf8(real_root, rel, HEAD_LIMIT + 1);
+    let graph = derive_arch_graph(allowed_files, &read, &read_head);
+    linked_manifest_from_graph(&graph, targets)
+}
+
+/// The pure half of [`collect_linked_manifest`]: everything comes from `graph`.
+pub fn linked_manifest_from_graph(
+    graph: &ArchGraph,
+    targets: &[AiLintTarget],
+) -> (LinkedManifest, GraphFacts) {
+    let target_set: HashSet<&str> = targets.iter().map(|t| t.path.as_str()).collect();
     let target_prompts: HashSet<String> = targets
         .iter()
         .filter(|t| t.kind == "prompt")
         .map(|t| t.path.clone())
         .collect();
-
-    let mut prompt_text_cache: HashMap<String, Option<String>> = HashMap::new();
-    for t in targets {
-        if t.kind == "prompt" {
-            prompt_text_cache.insert(t.path.clone(), Some(t.raw.clone()));
-        }
-    }
+    let native_only: HashSet<&str> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.native_only == Some(true))
+        .map(|n| n.id.as_str())
+        .collect();
+    let is_target_prompt = |p: &str| target_prompts.contains(p);
 
     let mut outgoing: BTreeSet<String> = BTreeSet::new();
     let mut incoming: BTreeSet<String> = BTreeSet::new();
     let mut contracts: BTreeSet<String> = BTreeSet::new();
-    let mut paired_stories: BTreeSet<String> = BTreeSet::new();
     let mut paired_scenarios: BTreeSet<String> = BTreeSet::new();
     let mut paired_tests: BTreeSet<String> = BTreeSet::new();
-    let mut native_only_targets: BTreeSet<String> = BTreeSet::new();
+    let mut svg_drawings: BTreeSet<String> = BTreeSet::new();
+    let mut owned_code: BTreeSet<String> = BTreeSet::new();
     let mut layering_violations: BTreeSet<String> = BTreeSet::new();
-    let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dep_graph: HashMap<String, Vec<String>> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "prompt")
+        .map(|n| (n.id.clone(), Vec::new()))
+        .collect();
+    let mut declared: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = target_prompts
+        .iter()
+        .map(|p| (p.clone(), Default::default()))
+        .collect();
 
-    for f in allowed_files {
-        if !f.ends_with(".prompt.md") {
-            continue;
-        }
-        let raw_opt = prompt_text_cache
-            .entry(f.clone())
-            .or_insert_with(|| read_safe_utf8(real_root, f, DEFAULT_MAX_FILE_BYTES))
-            .clone();
-        let Some(raw) = raw_opt else {
-            continue;
-        };
-        let is_no = is_native_only_prompt(&raw);
-        if is_no && target_prompts.contains(f) {
-            native_only_targets.insert(f.clone());
-        }
-        let deps = extract_dependency_link_targets(&raw, f);
-        let mut prompt_deps = Vec::new();
-        for dep in deps {
-            if !allowed_set.contains(dep.as_str()) {
-                continue;
-            }
-            if dep.ends_with(".prompt.md") {
-                prompt_deps.push(dep.clone());
-            }
-            if target_prompts.contains(f) {
-                if dep.ends_with(".prompt.md") && !target_set.contains(&dep) {
-                    outgoing.insert(dep.clone());
-                } else if is_contract_doc_path(&dep) {
-                    contracts.insert(dep.clone());
+    for edge in &graph.edges {
+        let (from, to) = (edge.from.as_str(), edge.to.as_str());
+        match edge.kind {
+            "depends_prompt" => {
+                dep_graph
+                    .entry(edge.from.clone())
+                    .or_default()
+                    .push(edge.to.clone());
+                if is_target_prompt(from) && !target_set.contains(to) {
+                    outgoing.insert(edge.to.clone());
+                }
+                if is_target_prompt(to) && !target_set.contains(from) {
+                    incoming.insert(edge.from.clone());
+                }
+                if !native_only.contains(from)
+                    && native_only.contains(to)
+                    && (is_target_prompt(from) || is_target_prompt(to))
+                {
+                    layering_violations.insert(format!("{from} -> {to} (native-only)"));
                 }
             }
-            if target_prompts.contains(&dep) && !target_set.contains(f) {
-                incoming.insert(f.clone());
+            "uses_contract" if is_target_prompt(from) => {
+                contracts.insert(edge.to.clone());
             }
-        }
-        dep_graph.insert(f.clone(), prompt_deps);
-    }
-
-    for (src, deps) in &dep_graph {
-        let src_no = prompt_text_cache
-            .get(src)
-            .and_then(|o| o.as_deref())
-            .is_some_and(is_native_only_prompt);
-        if src_no {
-            continue;
-        }
-        for dep in deps {
-            let dep_no = prompt_text_cache
-                .get(dep)
-                .and_then(|o| o.as_deref())
-                .is_some_and(is_native_only_prompt);
-            if dep_no && (target_prompts.contains(src) || target_prompts.contains(dep)) {
-                layering_violations.insert(format!("{src} -> {dep} (native-only)"));
+            "uses_drawing" if is_target_prompt(from) && !target_set.contains(to) => {
+                svg_drawings.insert(edge.to.clone());
             }
-        }
-    }
-
-    let mut stories_by_stem: HashMap<String, Vec<String>> = HashMap::new();
-    for f in allowed_files {
-        if is_lintable_story_path(f) {
-            let base = posix_basename(f);
-            let stem = base.strip_suffix(".md").unwrap_or(base).to_string();
-            stories_by_stem.entry(stem).or_default().push(f.clone());
-        }
-    }
-    for f in allowed_files {
-        if is_test_scenario_json_path(f) {
-            if let Some(raw) = read_safe_utf8(real_root, f, DEFAULT_MAX_FILE_BYTES) {
-                if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-                    let refs = scenario_prompt_refs(&doc);
-                    let touches_target_prompt = refs.iter().any(|r| target_prompts.contains(r));
-                    let explicit_story = doc
-                        .get("story_path")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().strip_prefix("./").unwrap_or(s.trim()).to_string())
-                        .filter(|s| !s.is_empty());
-                    let touches_target_story = explicit_story
-                        .as_ref()
-                        .is_some_and(|sp| target_set.contains(sp));
-                    if touches_target_prompt || touches_target_story {
-                        if !target_set.contains(f) {
-                            paired_scenarios.insert(f.clone());
-                        }
-                        if let Some(sp) = explicit_story {
-                            if allowed_set.contains(sp.as_str()) && !target_set.contains(&sp) {
-                                paired_stories.insert(sp);
-                            }
-                        }
-                    }
+            "owns_code" if is_target_prompt(from) && !target_set.contains(to) => {
+                if is_custom_rule_test_file(to) {
+                    paired_tests.insert(edge.to.clone());
+                } else {
+                    owned_code.insert(edge.to.clone());
                 }
             }
-        } else if is_custom_rule_test_file(f) && !target_set.contains(f) {
-            if let Some(raw) = read_safe_utf8(real_root, f, 8192) {
-                let hdrs = header_entries(&raw);
-                if hdrs.iter().any(|h| target_prompts.contains(h.prompt())) {
-                    paired_tests.insert(f.clone());
+            "tests_scenario" | "verifies_story"
+                if target_set.contains(to) && !target_set.contains(from) =>
+            {
+                paired_scenarios.insert(edge.from.clone());
+            }
+            _ => {}
+        }
+        if matches!(edge.kind, "depends_prompt" | "uses_contract") {
+            if let Some((to_set, anchors)) = declared.get_mut(from) {
+                to_set.insert(edge.to.clone());
+                if let Some(anchor) = &edge.anchor {
+                    anchors.insert(format!("{to}#{anchor}"));
                 }
             }
         }
     }
+    let paired_stories: BTreeSet<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == "verifies_story" && paired_scenarios.contains(&e.from))
+        .filter(|e| !target_set.contains(e.to.as_str()))
+        .map(|e| e.to.clone())
+        .collect();
 
     let mut all_linked: BTreeSet<String> = BTreeSet::new();
     for set in [
@@ -331,9 +308,43 @@ pub fn collect_linked_manifest(
         &paired_stories,
         &paired_scenarios,
         &paired_tests,
+        &svg_drawings,
+        &owned_code,
     ] {
         all_linked.extend(set.iter().cloned());
     }
+
+    let target_parts: HashSet<&str> = graph
+        .nodes
+        .iter()
+        .filter(|n| target_set.contains(n.id.as_str()))
+        .filter_map(|n| n.part.as_deref())
+        .collect();
+    let boundaries = graph
+        .boundaries
+        .iter()
+        .filter(|b| target_parts.contains(b.from.as_str()) || target_parts.contains(b.to.as_str()))
+        .cloned()
+        .collect();
+    let declared_links = declared
+        .into_iter()
+        .map(|(from, (to, anchors))| DeclaredLink {
+            kind: if native_only.contains(from.as_str()) {
+                "native-only".to_string()
+            } else {
+                "checkable".to_string()
+            },
+            from,
+            to: to.into_iter().collect(),
+            anchors: anchors.into_iter().collect(),
+        })
+        .collect();
+    let mut native_only_targets: Vec<String> = target_prompts
+        .iter()
+        .filter(|p| native_only.contains(p.as_str()))
+        .cloned()
+        .collect();
+    native_only_targets.sort();
 
     let cycles = detect_dependency_cycles(&dep_graph, &target_prompts);
     (
@@ -344,12 +355,16 @@ pub fn collect_linked_manifest(
             paired_stories: paired_stories.into_iter().collect(),
             paired_scenarios: paired_scenarios.into_iter().collect(),
             paired_tests: paired_tests.into_iter().collect(),
+            svg_drawings: svg_drawings.into_iter().collect(),
+            owned_code: owned_code.into_iter().collect(),
             all_linked: all_linked.into_iter().collect(),
         },
         GraphFacts {
+            declared_links,
             cycles,
             layering_violations: layering_violations.into_iter().collect(),
-            native_only_targets: native_only_targets.into_iter().collect(),
+            native_only_targets,
+            boundaries,
         },
     )
 }
