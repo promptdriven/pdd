@@ -107,6 +107,7 @@ pub struct RelativeMarkdownLink {
     line: usize,
     in_dependencies: bool,
     in_caller_navigation: bool,
+    anchor: Option<String>,
 }
 
 impl RelativeMarkdownLink {
@@ -132,6 +133,11 @@ impl RelativeMarkdownLink {
 
     pub fn in_caller_navigation(&self) -> bool {
         self.in_caller_navigation
+    }
+
+    /// The link's `#anchor` text without the `#`, or `None` when the link has none.
+    pub fn anchor(&self) -> Option<&str> {
+        self.anchor.as_deref()
     }
 }
 
@@ -1053,13 +1059,13 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         .get_or_init(|| Regex::new(r"(?i)^(?:caller|consumer)\s+navigation\b").expect("re"));
     let ref_def_re = REF_DEF_RE.get_or_init(|| {
         Regex::new(
-            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
+            r#"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*$"#,
         )
         .expect("re")
     });
     let inline_re = INLINE_RE.get_or_init(|| {
         Regex::new(
-            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(?:#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
         )
         .expect("re")
     });
@@ -1072,15 +1078,24 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     let scan = scan_markdown_lines_and_fences(&cleaned);
     let masked = strip_inline_code_spans_preserving_lines(scan.prose_lines());
 
-    let mut ref_map: HashMap<String, String> = HashMap::new();
+    // Each reference definition keeps its target and its `#anchor` text (with the `#`, or "").
+    let mut ref_map: HashMap<String, (String, String)> = HashMap::new();
     for item in &masked {
         if let Some(cap) = ref_def_re.captures(&item.text) {
             let target = cap
                 .get(2)
-                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            ref_map.insert(normalize_ref_label(&cap[1]), target.trim().to_string());
+            let hash = cap
+                .get(3)
+                .or_else(|| cap.get(5))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            ref_map.insert(
+                normalize_ref_label(&cap[1]),
+                (target.trim().to_string(), hash.to_string()),
+            );
         }
     }
 
@@ -1090,34 +1105,41 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     let mut links = Vec::new();
     let base_dir = posix_dirname(prompt_path);
 
-    let mut push_target = |raw_target: &str, line_no: usize, in_d: bool, in_cn: bool| {
-        let trimmed = raw_target
-            .trim()
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("");
-        if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
-            return;
-        }
-        let decoded = decode_uri_component_lossy(trimmed);
-        let resolved = join_posix(base_dir, &decoded);
-        if resolved == prompt_path {
-            return;
-        }
-        if seen.insert((resolved.clone(), line_no, in_d)) {
-            links.push(RelativeMarkdownLink {
-                raw_target: trimmed.to_string(),
-                canonical: is_canonical_repo_path(&resolved),
-                target: resolved,
-                line: line_no,
-                in_dependencies: in_d,
-                in_caller_navigation: in_cn,
-            });
-        }
-    };
+    let mut push_target =
+        |raw_target: &str, hash: &str, line_no: usize, in_d: bool, in_cn: bool| {
+            let trimmed = raw_target
+                .trim()
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("");
+            if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
+                return;
+            }
+            let decoded = decode_uri_component_lossy(trimmed);
+            let resolved = join_posix(base_dir, &decoded);
+            if resolved == prompt_path {
+                return;
+            }
+            let anchor = hash
+                .strip_prefix('#')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string);
+            if seen.insert((resolved.clone(), line_no, in_d)) {
+                links.push(RelativeMarkdownLink {
+                    anchor,
+                    raw_target: trimmed.to_string(),
+                    canonical: is_canonical_repo_path(&resolved),
+                    target: resolved,
+                    line: line_no,
+                    in_dependencies: in_d,
+                    in_caller_navigation: in_cn,
+                });
+            }
+        };
 
     for item in &masked {
         if let Some(cap) = h2_re.captures(&item.text) {
@@ -1132,17 +1154,22 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
         for cap in inline_re.captures_iter(&item.text) {
             let target = cap
                 .get(1)
-                .or_else(|| cap.get(2))
+                .or_else(|| cap.get(3))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            push_target(target, item.line_no, in_deps, in_caller_nav);
+            let hash = cap
+                .get(2)
+                .or_else(|| cap.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            push_target(target, hash, item.line_no, in_deps, in_caller_nav);
         }
         for cap in ref_use_re.captures_iter(&item.text) {
             let raw_lbl = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };
             let label = normalize_ref_label(raw_lbl);
             if !label.is_empty() {
-                if let Some(target) = ref_map.get(&label) {
-                    push_target(target, item.line_no, in_deps, in_caller_nav);
+                if let Some((target, hash)) = ref_map.get(&label) {
+                    push_target(target, hash, item.line_no, in_deps, in_caller_nav);
                 }
             }
         }

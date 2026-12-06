@@ -1,0 +1,174 @@
+//! #3895: the graph must match the checked-in fixtures in `test/fixtures/arch-graph/` byte for
+//! byte.
+
+use pdd_core::graph::{derive_arch_graph, format_arch_graph, run_arch_graph, ARCH_GRAPH_SCHEMA};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/arch-graph")
+}
+
+fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).expect("read fixture dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            walk(&path, root, out);
+        } else {
+            let rel = path.strip_prefix(root).expect("under root");
+            out.push(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+}
+
+fn fixture_graph(name: &str) -> String {
+    let root = fixtures_dir().join(name).join("repo");
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
+    let read_head = |rel: &str| {
+        let bytes = fs::read(root.join(rel)).ok()?;
+        Some(String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned())
+    };
+    format_arch_graph(&derive_arch_graph(&files, &read, &read_head))
+}
+
+#[test]
+fn shared_fixtures_match_expected_json_byte_for_byte() {
+    let mut names: Vec<String> = fs::read_dir(fixtures_dir())
+        .expect("fixtures")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        names.len() >= 2,
+        "expected the shared fixtures, found {names:?}"
+    );
+    for name in names {
+        let expected = fs::read_to_string(fixtures_dir().join(&name).join("expected.json"))
+            .expect("expected.json");
+        assert_eq!(fixture_graph(&name), expected, "fixture {name}");
+    }
+}
+
+#[test]
+fn pure_skips_pdd_and_fixture_folders_and_reads_code_only_through_read_head() {
+    let files: Vec<String> = [
+        "prompts/a.prompt.md",
+        "prompts/b.prompt.md",
+        "src/a.js",
+        ".pdd/run/a.prompt.md",
+        "test/fixtures/x/prompts/c.prompt.md",
+        "notes.txt",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let body = |p: &str| -> Option<String> {
+        match p {
+            "prompts/a.prompt.md" => Some(
+                "# A\n\n## Dependencies\n\n- [b](b.prompt.md)\n- [gone](gone.prompt.md)\n".into(),
+            ),
+            "prompts/b.prompt.md" => Some("# B\n".into()),
+            "src/a.js" => Some("// Prompt: prompts/a.prompt.md\n".into()),
+            "notes.txt" => Some("plain text\n".into()),
+            _ => None,
+        }
+    };
+    let heads = std::cell::RefCell::new(Vec::new());
+    let read_head = |p: &str| {
+        heads.borrow_mut().push(p.to_string());
+        body(p)
+    };
+    let graph = derive_arch_graph(&files, &body, &read_head);
+    assert_eq!(graph.schema, ARCH_GRAPH_SCHEMA);
+    let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["prompts/a.prompt.md", "prompts/b.prompt.md", "src/a.js"]
+    );
+    let kinds: Vec<&str> = graph.edges.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, ["depends_prompt", "owns_code"]);
+    let mut heads = heads.into_inner();
+    heads.sort();
+    assert_eq!(heads, ["notes.txt", "src/a.js"]);
+}
+
+#[test]
+fn empty_repo_gives_an_empty_valid_graph() {
+    let graph = derive_arch_graph(&[], &|_| None, &|_| None);
+    assert_eq!(
+        format_arch_graph(&graph),
+        "{\n  \"schema\": \"pdd.arch-graph.v1\",\n  \"nodes\": [],\n  \"edges\": [],\n  \"parts\": [],\n  \"boundaries\": [],\n  \"architecture_docs\": []\n}\n"
+    );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let path = entry.expect("entry").path();
+        let dest = to.join(path.file_name().expect("name"));
+        if path.is_dir() {
+            copy_dir(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn run_arch_graph_no_git_prints_the_fixture_graph() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    copy_dir(&fixtures_dir().join("single-app").join("repo"), dir.path());
+    let expected = fs::read_to_string(fixtures_dir().join("single-app").join("expected.json"))
+        .expect("expected");
+    let (code, out, err) = run_arch_graph(dir.path(), true);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, expected);
+    assert_eq!(err, "");
+}
+
+#[test]
+fn relative_links_report_their_anchor() {
+    let raw = "# P\n\nSee [units](../contracts/units.md#kelvin) and [plain](../contracts/units.md).\n\n## Dependencies\n\n- [world][w]\n- [<angle>](<../contracts/world.md#ledger>)\n\n[w]: ../contracts/world.md#accounts";
+    let links: Vec<(String, usize, bool, Option<String>)> =
+        pdd_core::prompt_meta::extract_relative_markdown_links(raw, "prompts/p.prompt.md")
+            .into_iter()
+            .map(|l| {
+                (
+                    l.target().to_string(),
+                    l.line(),
+                    l.in_dependencies(),
+                    l.anchor().map(str::to_string),
+                )
+            })
+            .collect();
+    assert_eq!(
+        links,
+        vec![
+            (
+                "contracts/units.md".to_string(),
+                3,
+                false,
+                Some("kelvin".to_string())
+            ),
+            (
+                "contracts/world.md".to_string(),
+                7,
+                true,
+                Some("accounts".to_string())
+            ),
+            (
+                "contracts/world.md".to_string(),
+                8,
+                true,
+                Some("ledger".to_string())
+            ),
+        ]
+    );
+}

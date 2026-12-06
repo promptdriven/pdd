@@ -302,6 +302,7 @@ const routes = [
       { name: '--verbose', kind: 'flag', hidden: true },
       { name: '--diff', kind: 'optional-text' },
       { name: '--no-git', kind: 'flag' },
+      { name: '--graph', kind: 'flag' },
       { name: '--base', kind: 'text', hidden: true },
       { name: '--timeout', kind: 'integer', min: 1, max: 120 },
       { name: '--maintenance-timeout', kind: 'integer', min: 0, max: 86400 },
@@ -316,6 +317,10 @@ const routes = [
       form(
         `pdd ${lint} --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN]`,
         'Recommended read-only AI prompt and Story review after offline checks: runs adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier. --provider accepts auto (default), codex, claude, gemini, pdd-codex, pdd-claude, or an entry in ~/.config/pdd/agents.json (alias: --agent). Advisory: exits 0 on AI warnings or when no AI provider is available, 1 only on offline errors, 2 on invalid arguments.',
+      ),
+      form(
+        `pdd ${lint} --graph [--no-git]`,
+        'Print the repository\'s architecture graph (pdd.arch-graph.v1) as JSON: prompts, contracts, drawings, Stories, scenarios, app maps and owned code, and the links between them (0 AI, 0 network, read-only). Takes no targets.',
       ),
     ],
     hiddenForms: [
