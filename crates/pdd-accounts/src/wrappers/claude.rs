@@ -476,6 +476,8 @@ pub fn acquire_pinned_claude_session(
         let mut lease_meta = normalize_claude_lease_record(&reply, now_ms)?;
         if let Some(obj) = lease_meta.as_object_mut() {
             obj.insert("auto_rotate".to_string(), Value::Bool(false));
+            // `pdd accounts` shows `*` only while this process is alive.
+            obj.insert("pid".to_string(), Value::from(pid));
         }
         let settings_path = write_session_settings_file(
             &runtime_dir.join("sessions"),
