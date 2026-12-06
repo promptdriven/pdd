@@ -782,6 +782,7 @@ fn dispatch_accounts_inner(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
+                    &crate::wrappers::session::live_session_seats(input.env, now_ms),
                     now_ms,
                     opt_flag(input.options, "--wide"),
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),

@@ -4,7 +4,6 @@
 //! and fail-open/fail-closed error classification.
 
 use crate::cloud::client::heartbeat_cloud_lease;
-use crate::cloud::state::follow_lease_rebind;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use pdd_infra::fs_safe::open_options_nofollow;
@@ -337,7 +336,6 @@ impl HeartbeatHandle {
                         if stopped_bg.load(Ordering::SeqCst) {
                             break;
                         }
-                        let _ = follow_lease_rebind(&target_lease_id, &beat, &cfg.env, None);
                         if cfg.shared {
                             let lock_opts = DirectoryLockOptions::standard(
                                 &cfg.lock_name,
@@ -817,13 +815,34 @@ pub fn read_live_codex_runtime_leases_with_options(
     let is_pid_alive: &dyn Fn(u32) -> bool = opts.is_pid_alive.unwrap_or(&default_is_pid_alive);
 
     let root = resolve_absolute(&resolve_codex_runtime_root(opts.env, opts.tmp_root));
-    if !is_safe_readable_dir(&root, expected_uid) {
+    let shared_dir = shared_codex_runtime_dir_path(opts.env, opts.tmp_root, opts.uid);
+    read_live_runtime_leases_in(
+        &root,
+        &shared_dir,
+        "pdd-codex-pin-",
+        expected_uid,
+        is_pid_alive,
+        None,
+    )
+}
+
+/// Read-only scan of one wrapper runtime root: the shared session dir plus pinned
+/// `<pin_prefix>*` dirs. A pinned dir with no PID record counts as live while its
+/// lease is unexpired at `unexpired_at_ms` (when given).
+fn read_live_runtime_leases_in(
+    root: &Path,
+    shared_dir: &Path,
+    pin_prefix: &str,
+    expected_uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    unexpired_at_ms: Option<i64>,
+) -> Vec<Value> {
+    if !is_safe_readable_dir(root, expected_uid) {
         return Vec::new();
     }
 
     let mut results = Vec::new();
-    let shared_dir = shared_codex_runtime_dir_path(opts.env, opts.tmp_root, opts.uid);
-    if is_safe_readable_dir(&shared_dir, expected_uid) {
+    if is_safe_readable_dir(shared_dir, expected_uid) {
         if let Some(meta) =
             read_safe_json_regular_file(&shared_dir.join("lease.json"), expected_uid)
         {
@@ -840,10 +859,10 @@ pub fn read_live_codex_runtime_leases_with_options(
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&root) {
+    if let Ok(entries) = fs::read_dir(root) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("pdd-codex-pin-") {
+            if !name.starts_with(pin_prefix) {
                 continue;
             }
             let pin_dir = root.join(&name);
@@ -863,6 +882,14 @@ pub fn read_live_codex_runtime_leases_with_options(
                     {
                         live_sessions = 1;
                     }
+                } else if let Some(now) = unexpired_at_ms {
+                    let expires = meta
+                        .get("expires_at")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso_to_epoch_ms);
+                    if expires.is_some_and(|ms| ms > now) {
+                        live_sessions = 1;
+                    }
                 }
             }
             if live_sessions > 0 {
@@ -877,6 +904,49 @@ pub fn read_live_codex_runtime_leases_with_options(
     }
 
     results
+}
+
+/// Read-only: per provider, the account IDs of live, unexpired `pdd-codex` and
+/// `pdd-claude` session leases. Each runtime `lease.json` follows Cloud rebinds
+/// through the heartbeat, so this names the seats sessions really use now.
+pub fn live_session_seats(
+    env: &BTreeMap<String, String>,
+    now_ms: i64,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let uid = Some(current_uid());
+    let alive: &dyn Fn(u32) -> bool = &default_is_pid_alive;
+    let codex = {
+        let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+        let shared = shared_codex_runtime_dir_path(env, None, None);
+        read_live_runtime_leases_in(&root, &shared, "pdd-codex-pin-", uid, alive, None)
+    };
+    let claude = {
+        let root = crate::wrappers::claude::resolve_claude_runtime_root(env);
+        let shared = crate::wrappers::claude::shared_claude_runtime_dir(env, None);
+        read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, Some(now_ms))
+    };
+    let mut seats = BTreeMap::<String, BTreeSet<String>>::new();
+    for (provider, leases) in [("codex", codex), ("claude", claude)] {
+        for lease in leases {
+            let expired = lease
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_to_epoch_ms)
+                .is_some_and(|ms| ms <= now_ms);
+            let id = lease
+                .get("account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if let (false, Some(id)) = (expired, id) {
+                seats
+                    .entry(provider.to_string())
+                    .or_default()
+                    .insert(id.to_string());
+            }
+        }
+    }
+    seats
 }
 
 /// Strictly read-only inspection of live `pdd-codex` runtime leases with default host UID/PID checks.

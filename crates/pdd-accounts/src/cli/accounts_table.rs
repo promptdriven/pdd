@@ -49,6 +49,7 @@ fn cooling_return(account: &Value, five: Option<i64>, week: Option<i64>) -> Opti
 struct TableAccount<'a> {
     source: &'a Value,
     active: Option<&'a Value>,
+    marked: bool,
     label: String,
     state: &'a str,
     five: Option<i64>,
@@ -68,7 +69,7 @@ impl TableAccount<'_> {
             "cooling" => self.wake.unwrap_or(i64::MAX),
             _ => 0,
         };
-        (self.active.is_none(), rank, within)
+        (!self.marked, rank, within)
     }
 }
 
@@ -145,6 +146,7 @@ pub fn render_accounts_table(
     accounts: &[Value],
     pending_invites: &[Value],
     active_by_provider: &Map<String, Value>,
+    live_seats: &BTreeMap<String, BTreeSet<String>>,
     now_ms: i64,
     wide: bool,
     color: bool,
@@ -175,6 +177,15 @@ pub fn render_accounts_table(
                 id.is_some() && account_text(entry, "account_id") == id
             });
             let state = account_text(account, "state").unwrap_or("ready");
+            // A live session's lease follows Cloud rebinds, so it wins over the
+            // last seat this machine leased. No `*` on a seat that serves no work.
+            let marked = !matches!(state, "cooling" | "paused" | "reauth_required")
+                && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
+                    Some(ids) => {
+                        account_text(account, "account_id").is_some_and(|id| ids.contains(id))
+                    }
+                    None => active.is_some(),
+                };
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
             let as_of = account_timestamp(account, "quota_as_of");
@@ -187,6 +198,7 @@ pub fn render_accounts_table(
                 .push(TableAccount {
                     source: account,
                     active,
+                    marked,
                     label: if label.is_empty() {
                         MISSING.to_string()
                     } else {
@@ -254,13 +266,7 @@ pub fn render_accounts_table(
                 let mut cells = vec![
                     Cell::text(format!(
                         "{} {}",
-                        if row.active.is_some()
-                            && !matches!(row.state, "cooling" | "paused" | "reauth_required")
-                        {
-                            '*'
-                        } else {
-                            ' '
-                        },
+                        if row.marked { '*' } else { ' ' },
                         row.label
                     )),
                     Cell::text(&owner),
@@ -412,7 +418,7 @@ pub fn render_accounts_table(
         };
         lines.extend([
             String::new(),
-            format!("* = this machine's current seat   % = quota left   RC = reset credits left   {time_note}"),
+            format!("* = seat in use on this machine   % = quota left   RC = reset credits left   {time_note}"),
         ]);
         lines.extend(
             notes
@@ -459,27 +465,72 @@ pub fn render_accounts_table(
 #[cfg(test)]
 mod tests {
     use super::render_accounts_table;
-    use serde_json::{json, Map};
+    use serde_json::{json, Map, Value};
+    use std::collections::{BTreeMap, BTreeSet};
 
-    fn marked(state: &str) -> bool {
-        let accounts = [json!({
-            "account_id": "acc-1",
-            "label": "glt-oai6",
-            "provider": "codex",
-            "state": state,
-        })];
+    fn seat(id: &str, state: &str) -> Value {
+        json!({ "account_id": id, "label": id, "provider": "codex", "state": state })
+    }
+
+    /// Labels with `*`, in table order, plus all labels in table order.
+    fn render(accounts: &[Value], last_leased: &str, live: &[&str]) -> (Vec<String>, Vec<String>) {
         let mut active = Map::new();
-        active.insert("codex".to_string(), json!({ "account_id": "acc-1" }));
-        let out = render_accounts_table(&accounts, &[], &active, 0, false, false);
-        out.lines()
-            .any(|line| line.trim_start().starts_with("* glt-oai6"))
+        active.insert("codex".to_string(), json!({ "account_id": last_leased }));
+        let mut seats = BTreeMap::new();
+        if !live.is_empty() {
+            let ids: BTreeSet<String> = live.iter().map(|s| s.to_string()).collect();
+            seats.insert("codex".to_string(), ids);
+        }
+        let out = render_accounts_table(accounts, &[], &active, &seats, 0, false, false);
+        let rows: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("* glt") || l.starts_with("  glt"))
+            .collect();
+        let label = |l: &str| l[2..].split_whitespace().next().unwrap().to_string();
+        (
+            rows.iter()
+                .filter(|l| l.starts_with('*'))
+                .map(|l| label(l))
+                .collect(),
+            rows.iter().map(|l| label(l)).collect(),
+        )
     }
 
     #[test]
-    fn active_marker_only_on_a_seat_that_serves_work() {
-        assert!(marked("ready"));
-        assert!(!marked("cooling"));
-        assert!(!marked("paused"));
-        assert!(!marked("reauth_required"));
+    fn last_leased_seat_marked_only_while_it_serves_work() {
+        for (state, marked) in [
+            ("ready", true),
+            ("cooling", false),
+            ("paused", false),
+            ("reauth_required", false),
+        ] {
+            let (stars, _) = render(&[seat("glt-oai6", state)], "glt-oai6", &[]);
+            assert_eq!(stars.len() == 1, marked, "{state}");
+        }
+    }
+
+    #[test]
+    fn live_session_seat_wins_over_last_leased_seat() {
+        let accounts = [
+            seat("glt-oai6", "cooling"),
+            seat("glt-oai2", "ready"),
+            seat("glt-oai3", "ready"),
+        ];
+        let (stars, order) = render(&accounts, "glt-oai6", &["glt-oai2"]);
+        assert_eq!(stars, ["glt-oai2"]);
+        assert_eq!(order[0], "glt-oai2");
+        // The cooling last-leased seat sorts with the cooling seats, not first.
+        assert_eq!(order.last().unwrap(), "glt-oai6");
+    }
+
+    #[test]
+    fn two_live_sessions_on_two_seats_show_two_stars() {
+        let accounts = [
+            seat("glt-oai1", "ready"),
+            seat("glt-oai2", "ready"),
+            seat("glt-oai3", "ready"),
+        ];
+        let (stars, _) = render(&accounts, "glt-oai3", &["glt-oai1", "glt-oai2"]);
+        assert_eq!(stars, ["glt-oai1", "glt-oai2"]);
     }
 }
