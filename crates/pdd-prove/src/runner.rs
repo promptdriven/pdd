@@ -269,6 +269,9 @@ pub struct ProveOptions {
     pub explicit_timeout_minutes: Option<i32>,
     pub idle_timeout_ms: Option<u64>,
     pub repeat_loop_threshold: Option<usize>,
+    /// `--exact-base` (bug-contrast only): run base with its own committed test files instead of
+    /// copying the changed tests onto it.
+    pub exact_base: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +431,16 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
         };
     };
 
+    if opts.exact_base && req.overlay.is_some_and(|s| !s.trim().is_empty()) {
+        write_stderr_safe(
+            "pdd prove --exact-base copies nothing onto base, so it cannot be used with --overlay.\n",
+        );
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
     let mut overlay_globs = Vec::new();
     if let Some(ov) = req.overlay.filter(|s| !s.trim().is_empty()) {
         match compile_glob_matcher(ov) {
@@ -469,6 +482,7 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
     let mut head_phase: Option<WatchedShellPhase> = None;
     let mut setup_error = String::new();
     let mut copied_paths: Vec<String> = Vec::new();
+    let mut only_tests_changed = false;
 
     let run_res: Result<(), String> = (|| {
         let changed_from_base = list_changed_files(root, Some(&base_sha))?;
@@ -483,6 +497,13 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
             })
             .cloned()
             .collect();
+        only_tests_changed =
+            !changed_from_base.is_empty() && overlay_paths.len() == changed_from_base.len();
+        let overlay_paths = if opts.exact_base {
+            Vec::new()
+        } else {
+            overlay_paths
+        };
         let base_str = base_worktree.to_string_lossy().into_owned();
         let wt_base = git_exec(root, &["worktree", "add", "--detach", &base_str, &base_sha]);
         if !wt_base.ok() {
@@ -686,6 +707,11 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
         (OUTCOME_PROVED, "proved", EXIT_PROVED)
     };
 
+    // #3941: a PR that only fixes tests makes base pass once its tests are copied onto base.
+    let hint = (reason == "base-passes" && !opts.exact_base && only_tests_changed).then(|| {
+        "Every changed file is a test, and base ran with your changed tests copied onto it. If this PR fixes the tests themselves, run again with --exact-base so base keeps its own tests.".to_string()
+    });
+
     let mut rec_map = serde_json::Map::new();
     rec_map.insert("schema_version".into(), json!("pdd.prove.v1"));
     rec_map.insert("mode".into(), json!("bug-contrast"));
@@ -695,6 +721,14 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
     rec_map.insert("baseRef".into(), json!(requested_base));
     rec_map.insert("baseSha".into(), json!(base_sha));
     rec_map.insert("headSha".into(), json!(head_sha));
+    rec_map.insert(
+        "overlayMode".into(),
+        json!(if opts.exact_base {
+            "none"
+        } else {
+            "changed-tests"
+        }),
+    );
     rec_map.insert("overlayPaths".into(), json!(copied_paths));
     if !linked_dep_dirs.is_empty() {
         rec_map.insert("linkedDependencyDirs".into(), json!(linked_dep_dirs));
@@ -704,6 +738,9 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
     rec_map.insert("base".into(), summarize_phase_json(base_phase.as_ref()));
     rec_map.insert("head".into(), summarize_phase_json(head_phase.as_ref()));
     rec_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
+    if let Some(h) = &hint {
+        rec_map.insert("hint".into(), json!(h));
+    }
     let receipt = Value::Object(rec_map);
 
     if req.json {
@@ -734,6 +771,9 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
             )
         });
         write_stderr_safe(&format!("{outcome} [{reason}]: {detail}\n"));
+        if let Some(h) = &hint {
+            write_stderr_safe(&format!("Hint: {h}\n"));
+        }
     }
 
     ProveOutput {
@@ -750,6 +790,7 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
         explicit_timeout_minutes: Some(req.timeout_minutes),
         idle_timeout_ms: None,
         repeat_loop_threshold: None,
+        exact_base: false,
     };
     run_prove_with_options(req, &opts)
 }
@@ -767,6 +808,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     };
     let root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
 
+    if opts.exact_base && req.test.is_none() && req.expect.is_none() {
+        write_stderr_safe(
+            "pdd prove --exact-base works only in bug-fix proof mode (--test CMD --expect TEXT).\n",
+        );
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
     if req.test.is_some() || req.expect.is_some() {
         return run_bug_contrast_prove(&root, req, opts);
     }

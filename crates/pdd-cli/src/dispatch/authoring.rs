@@ -387,6 +387,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         explicit_timeout_minutes,
         idle_timeout_ms: None,
         repeat_loop_threshold: None,
+        exact_base: has_flag(&plan.options, "--exact-base"),
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
