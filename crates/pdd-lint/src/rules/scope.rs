@@ -140,18 +140,25 @@ impl BoundModuleEntry {
 }
 
 pub fn extract_bound_modules(raw_bindings: Option<&str>) -> Vec<BoundModuleEntry> {
-    let Some(raw) = raw_bindings.filter(|s| !s.trim().is_empty()) else {
-        return Vec::new();
-    };
+    raw_bindings
+        .and_then(bound_module_items)
+        .map(|items| items.into_iter().map(|(entry, _)| entry).collect())
+        .unwrap_or_default()
+}
+
+/// Each usable `pdd.bindings.v1` module entry with its raw JSON text, or `None` when the text is
+/// not a readable `pdd.bindings.v1` manifest.
+fn bound_module_items(raw: &str) -> Option<Vec<(BoundModuleEntry, String)>> {
+    if raw.trim().is_empty() {
+        return None;
+    }
     let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
+        return None;
     };
     if doc.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
-        return Vec::new();
+        return None;
     }
-    let Some(modules) = doc.get("modules").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    let modules = doc.get("modules").and_then(Value::as_array)?;
     let mut out = Vec::new();
     for item in modules {
         let Some(obj) = item.as_object() else {
@@ -168,17 +175,41 @@ pub fn extract_bound_modules(raw_bindings: Option<&str>) -> Vec<BoundModuleEntry
             .map(|s| s.strip_prefix("./").unwrap_or(s))
             .unwrap_or("");
         if !mod_path.is_empty() && is_canonical_repo_path(mod_path) {
-            out.push(BoundModuleEntry {
+            let entry = BoundModuleEntry {
                 module: mod_path.to_string(),
                 prompt: if !prompt.is_empty() && is_canonical_repo_path(prompt) {
                     prompt.to_string()
                 } else {
                     String::new()
                 },
-            });
+            };
+            out.push((entry, item.to_string()));
         }
     }
-    out
+    Some(out)
+}
+
+/// The `pdd-bindings.json` entries that differ between `base` and `head`: added, removed and
+/// changed entries (a changed entry gives both its old and its new paths). `head` is `None` when
+/// the file is gone. Returns `None` when `base` is not a readable `pdd.bindings.v1` manifest, so
+/// the caller falls back to every entry (#3940).
+pub fn changed_bound_modules(base: &str, head: Option<&str>) -> Option<Vec<BoundModuleEntry>> {
+    let base_items = bound_module_items(base)?;
+    let head_items = head.and_then(bound_module_items).unwrap_or_default();
+    let base_raw: HashSet<&str> = base_items.iter().map(|(_, raw)| raw.as_str()).collect();
+    let head_raw: HashSet<&str> = head_items.iter().map(|(_, raw)| raw.as_str()).collect();
+    let mut out = Vec::new();
+    for (entry, raw) in &head_items {
+        if !base_raw.contains(raw.as_str()) {
+            out.push(entry.clone());
+        }
+    }
+    for (entry, raw) in &base_items {
+        if !head_raw.contains(raw.as_str()) {
+            out.push(entry.clone());
+        }
+    }
+    Some(out)
 }
 
 fn app_map_prompt_refs(doc: &Value) -> Vec<String> {
@@ -607,6 +638,9 @@ pub struct LintScopeRequest<'a> {
     pub touched_files: Option<&'a [String]>,
     pub extra_deleted_paths: Option<&'a [String]>,
     pub workspace_policy: Option<&'a WorkspacePolicy>,
+    /// `pdd-bindings.json` as it was at the `--diff` base. When it is a readable manifest, a
+    /// changed `pdd-bindings.json` scopes only the entries that differ from it.
+    pub base_bindings: Option<&'a str>,
 }
 
 pub struct LintScope {
@@ -1180,7 +1214,10 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             product_plan = true;
         }
         if seed == "pdd-bindings.json" {
-            for entry in &bound_entries {
+            let changed = req
+                .base_bindings
+                .and_then(|base| changed_bound_modules(base, raw_bindings.as_deref()));
+            for entry in changed.as_deref().unwrap_or(&bound_entries) {
                 add_code(&entry.module, &mut code_files);
                 if !entry.prompt.is_empty() {
                     add_prompt(&entry.prompt, &mut prompts);
