@@ -117,6 +117,27 @@ fn list_changed_files(root: &Path, git_ref: Option<&str>) -> Result<Vec<String>,
     Ok(seen.into_iter().collect())
 }
 
+/// True for an untracked file inside a folder whose name starts with `.`, such as
+/// `.receiver-chain-1/out.js`: scratch output from local runs, not a production change (#3948).
+fn is_untracked_scratch_path(path: &str) -> bool {
+    let mut dirs = path.split('/').collect::<Vec<_>>();
+    dirs.pop();
+    dirs.iter().any(|dir| dir.starts_with('.'))
+}
+
+/// The untracked files that `pdd prove` leaves out of changed production surfaces: files in
+/// dot-named folders, or every untracked file with `--tracked-only`.
+fn untracked_non_surfaces(root: &Path, tracked_only: bool) -> HashSet<String> {
+    let out = git_exec(root, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    if !out.ok() {
+        return HashSet::new();
+    }
+    split_null_tokens(&out.stdout_utf8())
+        .into_iter()
+        .filter(|p| tracked_only || is_untracked_scratch_path(p))
+        .collect()
+}
+
 fn assert_dir_within(base_real: &Path, full_path: &Path, rel_path: &str) -> Result<(), String> {
     let parent = full_path
         .parent()
@@ -269,6 +290,8 @@ pub struct ProveOptions {
     pub explicit_timeout_minutes: Option<i32>,
     pub idle_timeout_ms: Option<u64>,
     pub repeat_loop_threshold: Option<usize>,
+    /// `--tracked-only`: leave every untracked file out of changed production surfaces.
+    pub tracked_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -750,6 +773,7 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
         explicit_timeout_minutes: Some(req.timeout_minutes),
         idle_timeout_ms: None,
         repeat_loop_threshold: None,
+        tracked_only: false,
     };
     run_prove_with_options(req, &opts)
 }
@@ -1005,9 +1029,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut formal_result: Option<FormalVerificationResult> = None;
     let mut aborted_phase: Option<String> = None;
 
+    let skipped_untracked = untracked_non_surfaces(&root, opts.tracked_only);
+    let surface_files: Vec<String> = diff
+        .touched_files()
+        .iter()
+        .filter(|f| !skipped_untracked.contains(f.as_str()))
+        .cloned()
+        .collect();
     let matched_res = match_verify_paths_with_context(
         &base_verify,
-        diff.touched_files(),
+        &surface_files,
         &MatchVerifyPathsContext {
             root: Some(&root),
             base_sha: Some(&base_sha),

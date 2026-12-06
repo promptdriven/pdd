@@ -74,6 +74,7 @@ fn prove(root: &Path, focused: bool, timeout: Option<i32>) -> ProveOutput {
             explicit_timeout_minutes: timeout,
             idle_timeout_ms: None,
             repeat_loop_threshold: None,
+            tracked_only: false,
         },
     )
 }
