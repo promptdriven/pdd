@@ -348,7 +348,7 @@ pub(super) fn lex_python_source(source: &str) -> LexedSource {
                     j = (j + 2).min(len);
                     continue;
                 }
-                if source[j..].starts_with(delim) {
+                if bytes[j..].starts_with(delim.as_bytes()) {
                     j += 3;
                     break;
                 }
@@ -1145,4 +1145,37 @@ pub(super) fn resolve_rust_production_imports(
         add_rust_target(Some(&cap[1]));
     }
     prod.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_string_scanning_preserves_utf8_and_following_import() {
+        let repo_set = HashSet::from(["target.py".to_string(), "ignored.py".to_string()]);
+        for delimiter in ["\"\"\"", "'''", "\"", "'"] {
+            for value in ["— → ✓ ≤", r"\— → ✓ ≤", "é 🐍"] {
+                let value = if delimiter.len() == 3 {
+                    format!("{value}\nimport ignored\n")
+                } else {
+                    value.to_string()
+                };
+                let source = format!("{delimiter}{value}{delimiter}\nimport target\n");
+                let lexed = lex_python_source(&source);
+
+                assert_eq!(lexed.strings, [value], "{source}");
+                assert_eq!(
+                    resolve_python_production_imports(
+                        Path::new("."),
+                        "tests/test_formal_example.py",
+                        &lexed,
+                        &repo_set,
+                    ),
+                    ["target.py"],
+                    "{source}"
+                );
+            }
+        }
+    }
 }
