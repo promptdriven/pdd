@@ -627,9 +627,9 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
     };
     if let Some(native_bin) = explicit_native {
         // A pdd-cli wheel binary (`.../pdd_cli/_bin/pdd`) run directly is still a PyPI install.
-        let wheel_root = native_bin.parent().and_then(|bin_dir| {
-            (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?)
-        });
+        let wheel_root = native_bin
+            .parent()
+            .and_then(|bin_dir| (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?));
         if let Some(root) = wheel_root {
             let install = classify_install_kind(root, opts.env, opts.uid_override);
             if install.kind == "pypi" {
