@@ -1645,7 +1645,10 @@ fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
 
     let help = render_help(&["update".to_string()], "");
     assert!(help.contains("pdd update"), "{help}");
-    assert!(!help.contains("[--main]"), "update --help still offers --main: {help}");
+    assert!(
+        !help.contains("[--main]"),
+        "update --help still offers --main: {help}"
+    );
 
     // 2. Real compiled binary with `PDD_PACKAGE_ROOT` pointing at an npm-global JS dir + canary `npm` on PATH.
     #[cfg(unix)]

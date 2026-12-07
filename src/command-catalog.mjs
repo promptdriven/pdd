@@ -129,7 +129,9 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "Usage: pdd update",
       "",
       "Update a global npm or Volta @promptdriven/pdd install and refresh skills.",
-      "To run the latest main, build it with Rust: cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts",
+      "To run the latest main, build it from source with Rust:",
+      "  cargo install --locked --git https://github.com/promptdriven/pdd \\",
+      "    pdd-cli pdd-accounts",
     ].join('\n'),
     [test]: [
       `Usage: pdd ${test} [STORY...] [options]`,
