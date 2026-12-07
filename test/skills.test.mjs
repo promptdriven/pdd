@@ -107,8 +107,8 @@ test('SKILLS3: zero broken local markdown links or heading anchors inside skills
   }
 });
 
-test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in src/autopilot/playbooks/WORKFLOW.md', () => {
-  assert.equal(existsSync(join(root, 'src/autopilot/playbooks/WORKFLOW.md')), true);
+test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in crates/pdd-autopilot/assets/playbooks/WORKFLOW.md', () => {
+  assert.equal(existsSync(join(root, 'crates/pdd-autopilot/assets/playbooks/WORKFLOW.md')), true);
   assert.equal(existsSync(join(skills, 'pdd/references/WORKFLOW.md')), false, 'autopilot playbooks live outside user-facing skills/');
   assert.equal(existsSync(join(root, 'RUNBOOK.md')), false, 'root RUNBOOK.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/prompting-guide.md')), false, 'docs/prompting-guide.md mirror removed');

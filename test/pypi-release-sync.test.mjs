@@ -116,7 +116,6 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /^\s*publish-npm:\s*\n/m);
   assert.match(workflow, /^\s*publish-pypi:\s*\n[\s\S]*?environment:\s*pypi-publish/m);
   assert.match(workflow, /npm publish "\$tarball"[\s\S]*--access public --provenance --tag "\$DIST_TAG"/);
-  assert.match(workflow, /npm ci --ignore-scripts/);
   assert.doesNotMatch(workflow, /ci-install\.mjs/);
   assert.match(workflow, /pypa\/gh-action-pypi-publish@release\/v1/);
   assert.match(workflow, /packages-dir:\s*dist\/pypi\//);
@@ -269,12 +268,12 @@ test('PyPI fallback on a supported OS/CPU (old pip or 32-bit Python) exits 1 and
   writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
   const pipx = join(sandbox, '.local', 'pipx', 'venvs', 'pdd-cli');
   mkdirSync(pipx, { recursive: true });
-  const pip = 'python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli';
+  const executable = runLauncher(py, sandbox, 'print(cli.sys.executable)').stdout.trim();
   for (const [system, machine, extra, bits, fix] of [
-    ['Linux', 'x86_64', '', '64-bit', pip],
+    ['Linux', 'x86_64', '', '64-bit', executable],
     ['Linux', 'aarch64', `cli.sys.prefix = ${JSON.stringify(uvTool)};`, '64-bit', 'uv tool install --reinstall pdd-cli'],
     ['Darwin', 'arm64', `cli.sys.prefix = ${JSON.stringify(pipx)};`, '64-bit', 'pipx upgrade-shared && pipx reinstall pdd-cli'],
-    ['Windows', 'AMD64', 'cli.sys.maxsize = 2**31 - 1;', '32-bit', pip],
+    ['Windows', 'AMD64', 'cli.sys.maxsize = 2**31 - 1; cli.sys.executable = "";', '32-bit', 'python3 -m pip'],
   ]) {
     const res = runLauncher(py, sandbox, `${fakeTarget(system, machine, extra)} raise SystemExit(cli.main())`);
     assert.equal(res.status, 1);

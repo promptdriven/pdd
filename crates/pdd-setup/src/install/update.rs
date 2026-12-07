@@ -388,13 +388,24 @@ fn npm_native_installed(package: &Path) -> Option<bool> {
         .join("node_modules/@promptdriven")
         .join(&native_name);
     let hoisted = package.parent().map(|parent| parent.join(&native_name));
-    let present = std::iter::once(nested).chain(hoisted).any(|native| {
-        native.join("package.json").is_file()
+    let version = read_json_object_quiet(&package.join("package.json"));
+    let expected = version
+        .as_ref()
+        .and_then(|p| p.get("version"))
+        .and_then(Value::as_str);
+    let native = std::iter::once(nested)
+        .chain(hoisted)
+        .find(|native| native.join("package.json").is_file());
+    Some(native.is_some_and(|native| {
+        let manifest = read_json_object_quiet(&native.join("package.json"));
+        expected.is_some()
+            && manifest
+                .as_ref()
+                .and_then(|p| p.get("version"))
+                .and_then(Value::as_str)
+                == expected
             && is_usable_platform_binary(&native.join("bin").join(binary))
-    }) || [platform.to_string(), format!("{platform}-musl")]
-        .into_iter()
-        .any(|dir| is_usable_platform_binary(&package.join("bin/native").join(dir).join(binary)));
-    Some(present)
+    }))
 }
 
 fn read_npm_release_version(
@@ -1387,7 +1398,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
             "{} --include=optional",
             format_npm_install_command(&install, &format!("@promptdriven/pdd@{to_version}"))
         );
-        let reason = format!("npm installed pdd {to_version}, but its native package is missing, so pdd cannot start. Run: {fix}");
+        let reason = format!("npm installed pdd {to_version}, but its matching native package is missing or unusable. Run: {fix}");
         return CliUpdateResult {
             cli_updated,
             ..fail(stderr, &reason, Some(current_version), Some(to_version))
@@ -1620,5 +1631,48 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         updated_skills,
         skipped_skills,
         failed_skills,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn npm_native_requires_a_matching_platform_package() {
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "x86_64") => "darwin-x64",
+            ("macos", "aarch64") => "darwin-arm64",
+            _ => return,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("pdd");
+        let write_executable = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_executable(&package.join("bin/native").join(platform).join("pdd"));
+        fs::write(package.join("package.json"), r#"{"version":"0.1.64"}"#).unwrap();
+        assert_eq!(npm_native_installed(&package), Some(false));
+
+        let native_name = format!("pdd-{platform}");
+        for native in [
+            temp.path().join(&native_name),
+            package.join("node_modules/@promptdriven").join(native_name),
+        ] {
+            write_executable(&native.join("bin/pdd"));
+            let manifest = native.join("package.json");
+            for invalid in [r#"{}"#, r#"{"version":"0.1.63"}"#] {
+                fs::write(&manifest, invalid).unwrap();
+                assert_eq!(npm_native_installed(&package), Some(false));
+            }
+            fs::write(&manifest, r#"{"version":"0.1.64"}"#).unwrap();
+            assert_eq!(npm_native_installed(&package), Some(true));
+            fs::remove_dir_all(native).unwrap();
+        }
     }
 }

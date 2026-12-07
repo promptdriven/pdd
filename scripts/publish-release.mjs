@@ -15,17 +15,6 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_REPO = 'promptdriven/pdd';
 const DEFAULT_NPM_REGISTRY = 'https://registry.npmjs.org';
 const DEFAULT_PYPI_BASE_URL = 'https://pypi.org';
-function readRuntimeClientPackageName(root = DEFAULT_ROOT) {
-  try {
-    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    // src/ keeps runtime-client as a dev dependency; the npm package no longer ships it.
-    return Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).find(name => name.endsWith('/runtime-client')) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export const RUNTIME_CLIENT_PACKAGE = readRuntimeClientPackageName(DEFAULT_ROOT);
 const TAG_RE = /^[A-Za-z0-9._-]+$/;
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SHA_RE = /^[0-9a-f]{7,64}$/i;
@@ -40,7 +29,6 @@ const ISOLATED_HOME_ENV_KEYS = [
 ];
 const NPM_SCRUB_ENV_KEYS = [
   'npm_config_dry_run', 'npm_config_tag', 'npm_config_npm_only', 'npm_config_pypi_only',
-  'npm_config_allow_stale_runtime_client',
   'npm_config_cache', 'npm_config_prefix', 'npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_registry',
 ];
 const TWINE_REPO_ENV_KEYS = ['TWINE_REPOSITORY', 'TWINE_REPOSITORY_URL'];
@@ -56,7 +44,6 @@ Options:
   --repo <owner/org> GitHub repository slug (default: derived from package.json/origin)
   --python <bin>     Python 3 executable to use for build and twine
   --root <dir>       Repository root path (default: current repo)
-  --allow-stale-runtime-client  Allow publishing when pinned runtime client lags latest npm version
   -h, --help         Show this help text`;
 
 function defaultRunCommand(cmd, args, opts = {}) {
@@ -138,7 +125,7 @@ async function pollUntil({ attempts, delayMs, sleep, check, formatFailure }) {
 
 const CLI_OPTIONS = {
   'dry-run': { type: 'boolean', default: false }, 'npm-only': { type: 'boolean', default: false },
-  'pypi-only': { type: 'boolean', default: false }, 'allow-stale-runtime-client': { type: 'boolean', default: false },
+  'pypi-only': { type: 'boolean', default: false },
   tag: { type: 'string' }, repo: { type: 'string' },
   root: { type: 'string' }, python: { type: 'string' }, help: { type: 'boolean', short: 'h', default: false },
 };
@@ -161,12 +148,10 @@ export function parsePublishArgs(argv, env = {}) {
   const rootArg = opt('--root', values.root);
   const pythonBin = opt('--python', values.python);
 
-  const allowStaleRuntimeClient = Boolean(values['allow-stale-runtime-client']);
   if (!help) {
     for (const [key, flag, present] of [
       ['npm_config_npm_only', '--npm-only', npmOnly],
       ['npm_config_pypi_only', '--pypi-only', pypiOnly],
-      ['npm_config_allow_stale_runtime_client', '--allow-stale-runtime-client', allowStaleRuntimeClient],
     ]) {
       if (!present && isTruthyNpmConfig(env, key)) {
         throw new Error(`Detected ${key} without ${flag}. Use \`--\` before flags: npm run release:publish -- ${flag}`);
@@ -180,7 +165,7 @@ export function parsePublishArgs(argv, env = {}) {
   if (npmOnly && pypiOnly) throw new Error('Cannot combine --npm-only and --pypi-only.');
   if (tag !== null && !TAG_RE.test((tag = tag.trim().replace(/^refs\/tags\//, '')))) throw new Error(`Invalid GitHub Release tag "${tag}".`);
   if (repo !== null && !REPO_RE.test((repo = repo.trim()))) throw new Error(`Invalid GitHub repository "${repo}". Expected OWNER/REPO.`);
-  return { dryRun: explicitDryRun || dryRunFromNpmEnv, dryRunFromNpmEnv, tag, npmOnly, pypiOnly, allowStaleRuntimeClient, repo, root: rootArg ? resolve(rootArg) : DEFAULT_ROOT, pythonBin, help };
+  return { dryRun: explicitDryRun || dryRunFromNpmEnv, dryRunFromNpmEnv, tag, npmOnly, pypiOnly, repo, root: rootArg ? resolve(rootArg) : DEFAULT_ROOT, pythonBin, help };
 }
 
 /** Select npm dist-tag matching .github/workflows/release.yml. */
@@ -320,149 +305,6 @@ export function verifyReleaseCommitParity({ root = DEFAULT_ROOT, repo, tag, dryR
     throw new Error(`Refusing live publish: HEAD (${headCommit}) does not match remote GitHub tag "${tag}" (${remoteTagCommit}).`);
   }
   return { headCommit, localTagCommit, remoteTagCommit };
-}
-
-function parseSemver(raw) {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(raw ?? '').trim());
-  if (!match) return null;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] ? match[4].split('.') : [],
-  };
-}
-
-function compareSemver(leftRaw, rightRaw) {
-  const left = parseSemver(leftRaw);
-  const right = parseSemver(rightRaw);
-  if (!left || !right) return null;
-  for (const field of ['major', 'minor', 'patch']) {
-    if (left[field] !== right[field]) return left[field] < right[field] ? -1 : 1;
-  }
-  if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;
-  if (left.prerelease.length === 0) return 1;
-  if (right.prerelease.length === 0) return -1;
-  const len = Math.max(left.prerelease.length, right.prerelease.length);
-  for (let i = 0; i < len; i++) {
-    const a = left.prerelease[i];
-    const b = right.prerelease[i];
-    if (a === undefined) return -1;
-    if (b === undefined) return 1;
-    if (a === b) continue;
-    const aNum = /^\d+$/.test(a);
-    const bNum = /^\d+$/.test(b);
-    if (aNum && bNum) return Number(a) < Number(b) ? -1 : 1;
-    if (aNum !== bNum) return aNum ? -1 : 1;
-    return a < b ? -1 : 1;
-  }
-  return 0;
-}
-
-function parseRuntimeClientSpec(raw) {
-  const trimmed = String(raw ?? '').trim();
-  const caret = /^\^([1-9]\d*)\.(\d+)\.(\d+)$/.exec(trimmed);
-  if (caret) {
-    const floor = `${caret[1]}.${caret[2]}.${caret[3]}`;
-    return { kind: 'caret', raw: trimmed, floor, major: Number(caret[1]) };
-  }
-  const exact = parseSemver(trimmed);
-  if (exact && !trimmed.startsWith('v')) {
-    return { kind: 'exact', raw: trimmed, floor: trimmed, major: exact.major };
-  }
-  return null;
-}
-
-/** Verify runtime-client dependency in package.json (exact or ^major range) and lockfile are not behind latest npm version. */
-export function checkRuntimeClientParity({
-  root = DEFAULT_ROOT,
-  packageName = RUNTIME_CLIENT_PACKAGE,
-  npmRegistry = DEFAULT_NPM_REGISTRY,
-  allowStale = false,
-  dryRun = false,
-  env = process.env,
-  runCommand = defaultRunCommand,
-  log = console.log,
-} = {}) {
-  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  const pinnedRaw = pkg.dependencies?.[packageName];
-  if (typeof pinnedRaw !== 'string' || !pinnedRaw.trim()) {
-    return { ok: true, skipped: true, stale: false, packageName, pinned: null, latest: null };
-  }
-  const pinned = pinnedRaw.trim();
-  const secrets = collectSecrets(env);
-  const res = runCommand('npm', ['view', packageName, 'version', '--registry', npmRegistry], {
-    cwd: root,
-    env: scrubEnv(env, ISOLATED_HOME_ENV_KEYS, NPM_SCRUB_ENV_KEYS, PUBLISH_AUTH_ENV_KEYS),
-  });
-  const latest = res.status === 0 ? String(res.stdout ?? '').trim().split(/\r?\n/).at(-1)?.trim() ?? '' : '';
-  if (res.status !== 0 || !parseSemver(latest)) {
-    const detail = res.status !== 0 ? formatCommandFailure(`npm view ${packageName} version`, res, secrets) : `unexpected version output "${latest}"`;
-    const warning = `Could not verify latest published ${packageName} version on ${npmRegistry} (pinned ${pinned}): ${detail}`;
-    if (dryRun || allowStale) {
-      log(`  Warning: ${warning}`);
-      return { ok: true, skipped: false, stale: false, warning, packageName, pinned, latest: null };
-    }
-    throw new Error(`Refusing live publish: ${warning} Pass --allow-stale-runtime-client to override.`);
-  }
-  const spec = parseRuntimeClientSpec(pinned);
-  if (!spec) {
-    const warning = `${packageName} in package.json uses unsupported version range "${pinned}" (latest on ${npmRegistry}: ${latest}).`;
-    if (dryRun || allowStale) {
-      log(`  Warning: ${warning}`);
-      return { ok: true, skipped: false, stale: true, warning, packageName, pinned, latest };
-    }
-    throw new Error(`Refusing live publish: ${warning} Pin an exact version (X.Y.Z) or same-major caret range (^X.Y.Z), or pass --allow-stale-runtime-client.`);
-  }
-
-  let lockedVersion = null;
-  const lockPath = join(root, 'package-lock.json');
-  if (existsSync(lockPath)) {
-    const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-    const rootLockSpec = lock?.packages?.['']?.dependencies?.[packageName];
-    const lockEntry = lock?.packages?.[`node_modules/${packageName}`];
-    if (typeof rootLockSpec === 'string' && rootLockSpec !== pinned) {
-      const warning = `${packageName} in package-lock.json (${rootLockSpec}) does not match package.json (${pinned}). Run npm install --package-lock-only --ignore-scripts.`;
-      if (dryRun || allowStale) {
-        log(`  Warning: ${warning}`);
-        return { ok: true, skipped: false, stale: true, warning, packageName, pinned, specKind: spec.kind, lockedVersion: lockEntry?.version ?? null, latest };
-      }
-      throw new Error(`Refusing live publish: ${warning}`);
-    }
-    if (lockEntry && typeof lockEntry.version === 'string') {
-      lockedVersion = lockEntry.version;
-      const parsedLocked = parseSemver(lockedVersion);
-      const lockSatisfies = Boolean(parsedLocked) && (
-        spec.kind === 'exact'
-          ? lockedVersion === spec.floor
-          : parsedLocked.prerelease.length === 0 && parsedLocked.major === spec.major && compareSemver(lockedVersion, spec.floor) >= 0
-      );
-      if (!lockSatisfies) {
-        const warning = `${packageName} in package-lock.json (${lockedVersion}) does not satisfy package.json spec "${pinned}". Run npm install --package-lock-only --ignore-scripts.`;
-        if (dryRun || allowStale) {
-          log(`  Warning: ${warning}`);
-          return { ok: true, skipped: false, stale: true, warning, packageName, pinned, specKind: spec.kind, lockedVersion, latest };
-        }
-        throw new Error(`Refusing live publish: ${warning}`);
-      }
-    }
-  }
-
-  const effectiveVersion = lockedVersion ?? spec.floor;
-  const cmp = compareSemver(effectiveVersion, latest);
-  if (cmp === null || cmp < 0) {
-    const label = spec.kind === 'caret'
-      ? `spec "${pinned}" (resolved ${effectiveVersion}) is behind`
-      : `is pinned to ${effectiveVersion}, behind`;
-    const message = `${packageName} in package.json ${label} latest published ${latest} on ${npmRegistry}. Update package.json and package-lock.json before releasing (or pass --allow-stale-runtime-client to override).`;
-    if (dryRun || allowStale) {
-      log(`  Warning: ${message}`);
-      return { ok: true, skipped: false, stale: true, warning: message, packageName, pinned, specKind: spec.kind, lockedVersion, effectiveVersion, latest };
-    }
-    throw new Error(`Refusing live publish: ${message}`);
-  }
-  log(`  Verified ${packageName} parity: ${spec.kind === 'caret' ? `${pinned} (resolved ${effectiveVersion})` : `pinned ${effectiveVersion}`} (latest on npm: ${latest}).`);
-  return { ok: true, skipped: false, stale: false, packageName, pinned, specKind: spec.kind, lockedVersion, effectiveVersion, latest };
 }
 
 function buildAndSmokeTestNpm({ root, scratchDir, version, packageName, npmRegistry, env, runCommand, log }) {
@@ -750,7 +592,6 @@ function refuseLocalPypiBuild() {
 export async function publishRelease(options = {}, deps = {}) {
   const {
     dryRun = false, dryRunFromNpmEnv = false, tag = null, npmOnly = false, pypiOnly = false,
-    allowStaleRuntimeClient = false,
     repo: explicitRepo = null, root = DEFAULT_ROOT, pythonBin = null,
     npmRegistry = DEFAULT_NPM_REGISTRY, pypiBaseUrl = DEFAULT_PYPI_BASE_URL,
     verifyAttempts = 5, verifyDelayMs = 2000, interactive = false,
@@ -779,7 +620,6 @@ export async function publishRelease(options = {}, deps = {}) {
   const version = parity.version;
   log(`  Verified clean git tree, GitHub Release ${release.tag} (${release.url}), and version parity (${version}).`);
   verifyReleaseCommitParity({ root, repo, tag: release.tag, dryRun, env, runCommand, log });
-  const runtimeClientParity = checkRuntimeClientParity({ root, npmRegistry, allowStale: allowStaleRuntimeClient, dryRun, env, runCommand, log });
 
   const scratchDir = mkdtempSync(join(tmpdir(), 'pdd-release-publish-'));
   try {
@@ -797,7 +637,7 @@ export async function publishRelease(options = {}, deps = {}) {
 
     if (dryRun) {
       log('[4/4] Dry run complete. No packages were published to live registries.');
-      return { dryRun: true, repo, tag: release.tag, releaseUrl: release.url, version, runtimeClientParity, npm: npmArtifact, pypi: pypiArtifact, published: { npm: null, pypi: null }, verified: { npm: null, pypi: null } };
+      return { dryRun: true, repo, tag: release.tag, releaseUrl: release.url, version, npm: npmArtifact, pypi: pypiArtifact, published: { npm: null, pypi: null }, verified: { npm: null, pypi: null } };
     }
 
     log('[4/4] Publishing artifacts and verifying live registries...');
@@ -814,7 +654,7 @@ export async function publishRelease(options = {}, deps = {}) {
       log(`  Live PyPI registry verified: ${pypiArtifact.pypiName} ${verified.pypi.version} (${verified.pypi.fileCount} files)`);
     }
     log(`Release publish complete for ${release.tag} (${version}).`);
-    return { dryRun: false, repo, tag: release.tag, releaseUrl: release.url, version, runtimeClientParity, npm: npmArtifact, pypi: pypiArtifact, published, verified };
+    return { dryRun: false, repo, tag: release.tag, releaseUrl: release.url, version, npm: npmArtifact, pypi: pypiArtifact, published, verified };
   } finally {
     rmSync(scratchDir, { recursive: true, force: true });
   }

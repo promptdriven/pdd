@@ -1,3 +1,0 @@
-#!/bin/sh
-# Test only: run the JavaScript pdd-claude with the Node that started the npm launcher.
-exec "${PDD_NODE_EXEC_PATH:-node}" "${0%/*}/pdd-claude.js" "$@"
