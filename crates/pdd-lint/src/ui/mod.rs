@@ -5,12 +5,9 @@ pub mod svg_xml;
 
 use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml};
 use pdd_core::discovery::markdown_refs::{appearance_path_candidates, appearance_references};
-use pdd_core::prompt_meta::strip_prompt_metadata_preserving_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
-use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct SvgLayoutFinding {
@@ -82,59 +79,6 @@ pub struct SvgLayoutRequest<'a> {
     pub files: &'a [String],
     pub prompt_paths: Option<&'a [String]>,
     pub skip_missing_drawing: bool,
-}
-
-fn find_malformed_markdown_comment(raw_text: &str) -> Option<&'static str> {
-    static OPEN_RE: OnceLock<Regex> = OnceLock::new();
-    static CLOSE_RE: OnceLock<Regex> = OnceLock::new();
-    let open_re = OPEN_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").expect("re"));
-    let close_re = CLOSE_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})\s*$").expect("re"));
-
-    let cleaned = strip_prompt_metadata_preserving_lines(raw_text);
-    let mut fence: Option<(char, usize)> = None;
-    let mut outside: Vec<&str> = Vec::new();
-    for raw_line in cleaned.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((fch, flen)) = fence {
-            if let Some(cap) = close_re.captures(line) {
-                let m = &cap[1];
-                if m.starts_with(fch) && m.len() >= flen {
-                    fence = None;
-                }
-            }
-            outside.push("");
-            continue;
-        }
-        if let Some(cap) = open_re.captures(line) {
-            let m = &cap[1];
-            let rest = &cap[2];
-            let fch = m.chars().next().unwrap_or('`');
-            if !(fch == '`' && rest.contains('`')) {
-                fence = Some((fch, m.len()));
-                outside.push("");
-                continue;
-            }
-        }
-        outside.push(line);
-    }
-    let text = outside.join("\n");
-    let mut pos = 0usize;
-    while pos < text.len() {
-        let Some(rel_start) = text[pos..].find("<!--") else {
-            break;
-        };
-        let start = pos + rel_start;
-        let Some(rel_end) = text[start + 4..].find("-->") else {
-            return Some("unterminated HTML comment");
-        };
-        let end = start + 4 + rel_end;
-        let body = &text[start + 4..end];
-        if body.contains("<!--") || body.contains("--") || body.ends_with('-') {
-            return Some("malformed HTML comment");
-        }
-        pos = end + 3;
-    }
-    None
 }
 
 #[derive(Debug, Clone)]
@@ -237,19 +181,6 @@ pub fn collect_svg_layout_findings(
         if !names_svg && resolved_by_drawing.is_empty() {
             continue;
         }
-        if let Some(bad_comment) = find_malformed_markdown_comment(&raw_prompt) {
-            findings.push(SvgLayoutFinding::new(
-                prompt,
-                1,
-                5,
-                "svg-invalid-xml",
-                "svg layout",
-                "warn",
-                format!("SVG layout {prompt}: source: {bad_comment}"),
-                format!("Fix the HTML comment syntax in {prompt}"),
-            ));
-        }
-
         for (drawing, line_no) in resolved_by_drawing {
             let in_repo = !drawing.is_empty() && drawing != ".." && !drawing.starts_with("../");
             if in_repo {
