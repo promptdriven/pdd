@@ -208,7 +208,7 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
 | `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |
-| `pdd accounts auto on\|off\|status` | Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default). |
+| `pdd accounts auto on\|off\|status` | Manage opt-in fail-open shell wrappers and Unix PATH shims for plain codex and claude launches (off by default). |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
 | `pdd accounts share LABEL [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
@@ -224,6 +224,10 @@ Most people do not need these commands. Open a group to see its table.
 Run `pdd codex resume`, `pdd claude`, or `pdd agy` to use a PDD Cloud account with your installed tool. Put `--account LABEL` or `--account=LABEL` first to pin a seat. Put `--pdd-help` first for wrapper help. Tool flags such as `--help` and `--version` go to the tool. Antigravity requires native PDD.
 
 The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd codex logout` or `pdd claude logout` to end the shared Cloud lease.
+
+On Unix, `pdd accounts auto on` installs plain `codex` and `claude` shims in `~/.pdd/shims`. Use the printed `PATH` command in scripts or CI to route non-interactive launches. Set `PDD_ACCOUNTS_DIRECT=1` to use stock executables. `pdd accounts auto status` reports shim and shell profile state, and `pdd accounts auto off` removes the managed shims and profile blocks.
+
+For a foreground Claude invocation with `--output-format json`, the wrapper adds `pdd_effort.requested_effort` and `pdd_effort.source` to the JSON object when it can read the request from `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or `effortLevel` in explicit `--settings`. The source is `flag`, `environment`, or `settings`. These fields record the requested effort only. Set `PDD_CLAUDE_PRESERVE_JSON=1` for byte-for-byte stock stdout.
 
 More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
 

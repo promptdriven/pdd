@@ -1,6 +1,6 @@
 # Cloud accounts CLI
 
-Own `src/accounts-cli.mjs` and the native formatting modules `crates/pdd-accounts/src/cli/format.rs` and `crates/pdd-accounts/src/cli/accounts_table.rs`, plus its modular JS helpers under `src/accounts/`
+Own `src/accounts-cli.mjs` and the native modules `crates/pdd-accounts/src/cli/auto_switch.rs`, `crates/pdd-accounts/src/cli/format.rs`, and `crates/pdd-accounts/src/cli/accounts_table.rs`, plus its modular JS helpers under `src/accounts/`
 (`auto-switch.mjs`, `cli-dispatch.mjs`, `cli-format.mjs`, `cli-table.mjs`, `cli-status-sync.mjs`,
 `reset-advisory.mjs`, `enroll-iteration.mjs`, `enroll-login.mjs`, `enroll-upload.mjs`,
 `import-auth.mjs`, `share-helpers.mjs`, `legacy-pty-rollout.mjs`,
@@ -45,7 +45,7 @@ reset credits cleanly).
   - Use color only for terminal stdout when `NO_COLOR` is absent or empty. Color displayed quota green at 50 or more, yellow at 20 through 49, red below 20, and color status words. Normal compact rows aim to fit 100 columns. Wide mode adds 5-hour reset, token refresh, token expiry (including expired status), and a QUOTA AS OF column for the supplied observation timestamp. Mask the observation timestamp for sign-in-required seats and show `—` when it is missing or invalid. Wide mode uses full ISO timestamps for date fields. Both modes display metadata only. Redact human output before adding any terminal color escapes.
 - `pdd accounts status [--json]`: Inspect live or cached Cloud accounts state (failing open to
   local `accounts-state.json` when offline). `--json` preserves the exact structured schema with zero secrets (full `codex_home.path`, `auto_switch.profiles`, `codex_runtime`, `active`, `cooling`, `reauth_required`, `accounts`, `pending_invites`, plus `five_hour_left_percent` and `weekly_left_percent`) and adds read-only Phase 1 reset-credit and billing visibility: top-level `reset_credits` (`total_available` and per-account credit counts, earliest expiry timestamp/countdown, and sanitized credit items), `billing_issues`, `expiry_alerts` (`24h` / `3h` / `45m` tiers), and `recommended_next_reset` (advisory only, or `null`), plus per-account `reset_credits_available`, `next_reset_credit_expires_at`, and `billing_status` fields. Human-readable output organizes everyday status cleanly into blank-line-separated sections with aligned keys, `YYYY-MM-DD HH:MM UTC` quota reset timestamps, and compact human lease durations (`valid (<1m left)`, `valid (<M>m left)`, `valid (<H>h [<M>m] left)`, `valid (<D>d [<H>h] left)`, `expired`, or `unknown`):
-  - `PDD Cloud Accounts`: aligned `Status:` (`enrolled (<N> account(s)[, <M> pending invite(s)])`, `enrolled (offline — cached local state)`, or `not enrolled[...]`) and `Auto-switch:` (`on` or `off`, without listing shell profile paths or `Codex home:` in human output; both remain in `--json`, and `pdd accounts auto status` stays unchanged).
+  - `PDD Cloud Accounts`: aligned `Status:` (`enrolled (<N> account(s)[, <M> pending invite(s)])`, `enrolled (offline — cached local state)`, or `not enrolled[...]`) and `Auto-switch:` (`on` or `off`, without listing shell profile paths or `Codex home:` in human output; both remain in `--json`).
   - `Running pdd-codex` (shown only when 1+ live `pdd-codex` runtime leases exist, read strictly read-only via `readLiveCodexRuntimeLeases` and formatted via `summarizeCodexRuntimeStatus`): aligned indented rows showing seat label, access, `auto-rotate: on|off`, live session count, and `[pinned]` when pinned.
   - `Active Seats` (omitted when not enrolled with no active seats; `  None` when enrolled with no active seats): one blank-line-separated block per active provider with an aligned header (`<provider>  <label>  [<state>]  [owner|shared (...)]`) and indented aligned detail lines `Quota:` (`5h <XX>% left [(resets <UTC>)] | 7d <XX>% left [(resets <UTC>)]`, or `-` when both are unknown), `Lease:` (`valid (<duration> left)`, `expired`, or `unknown`, without `delivery_mode`, expiry timestamps, or `Refreshed:` lines in human output), plus optional `Resets:` (shown only when reset-credit data is populated for that seat) and `Billing:` (shown only when billing/payment status is populated for that seat).
   - `Reset Credits` (shown only when 1+ seats report reset-credit data or a recommendation exists): aligned per-seat reset counts and earliest expiry countdown/timestamp (plus billing issue marker when flagged), followed by the advisory-only `Recommended next reset:` line (never spending any credit).
@@ -108,7 +108,21 @@ reset credits cleanly).
   marked fail-open shell wrapper blocks (`# >>> pdd accounts auto >>>` ...
   `# <<< pdd accounts auto <<<`) in `~/.zshrc`, `~/.bashrc`, and
   `${XDG_CONFIG_HOME || ~/.config}/fish/config.fish` (creating `~/.config/fish` when needed).
-  `off` removes the marked block cleanly. `status` reports `on` or `off`.
+  On Unix `on` also installs executable `codex` and `claude` shims under
+  `$HOME/.pdd/shims` and prints a shell command to prepend that directory to `PATH`.
+  Shells and runners that receive that `PATH` can use the same routing without
+  sourcing a profile. The shims preserve arguments and exit status and exclude their
+  directory (including aliases to it) from descendant `PATH` before resolving PDD or
+  stock executables. Interactive profile functions, native wrappers, and the accounts
+  CLI's own provider lookups also exclude that directory. `PDD_ACCOUNTS_DIRECT=1` selects
+  stock routing from plain command invocations, retaining the refusal to log out or
+  log in with the managed `CODEX_HOME`. The existing custom-home and authentication
+  command routing applies to both interactive functions and shims.
+  `off` removes marked profile blocks and regular shim files carrying the PDD marker,
+  then removes the shim directory if empty. It preserves unrelated files and never
+  follows shim symlinks. `on` returns exit `1` for conflicting shim paths or filesystem
+  failures. `status` performs no writes and reports profile and executable shim state
+  separately. An inherited `PATH` may retain the directory after `off`.
 - `pdd accounts pause LABEL [--provider codex|claude]`, `unpause LABEL [--provider codex|claude]`,
   `share [LABEL] [--all] [--provider codex|claude|agy] --with USER|ORG/TEAM[,...]`,
   `accept INVITE`,

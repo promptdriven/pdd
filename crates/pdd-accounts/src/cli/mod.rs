@@ -1325,6 +1325,22 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
     if AUTO_REFRESH_SUBCOMMANDS.contains(&sub) {
         let _ = refresh_installed_auto_switch_blocks(input.env);
     }
+    #[cfg(unix)]
+    let mut env;
+    #[cfg(unix)]
+    let filtered;
+    #[cfg(unix)]
+    let input = if let Some(path) = auto_switch::path_without_managed_shim(input.cwd, input.env) {
+        env = input.env.clone();
+        env.insert("PATH".to_string(), path);
+        filtered = AccountsCliInput {
+            env: &env,
+            ..*input
+        };
+        &filtered
+    } else {
+        input
+    };
     match dispatch_accounts_inner(sub, input) {
         Ok(res) => res,
         Err(err) => AccountsCliResult::new(err.exit_code(), redact_secrets(err.message(), &[])),

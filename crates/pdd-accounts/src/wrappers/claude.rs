@@ -1,4 +1,6 @@
-//! Dedicated PDD Claude launcher (`pdd-claude`) matching `src/pdd-claude.mjs`.
+// Prompt: prompts/cli/pdd-claude.prompt.md
+
+//! Dedicated PDD Claude launcher (`pdd-claude`).
 //!
 //! Keeps `~/.claude/settings.json` and `CLAUDE_CONFIG_DIR` untouched, passes PDD Cloud gateway
 //! auth via a per-session `0600` `--settings` file, shares one PID-refcounted cloud lease
@@ -6,12 +8,13 @@
 
 use super::claude_args::{
     extract_and_parse_user_claude_settings, inject_claude_settings_arg, inspect_claude_invocation,
-    parse_claude_args,
+    parse_claude_args, ExtractedClaudeSettings,
 };
 use super::session::{
-    assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
-    sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary,
+    spawn_wrapped_binary_with_stdout, strip_pdd_env, sweep_live_pids, HeartbeatConfig,
+    HeartbeatHandle, WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::release_cloud_lease;
@@ -34,7 +37,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -64,6 +67,8 @@ Behavior:
   - Injects a private 0600 temporary --settings file per session and deletes it immediately on exit.
   - Shares one PDD Cloud lease across concurrent windows and revokes it when the last window exits.
   - Automatically rotates accounts server-side when quota or auth fails (unless --account is set).
+  - Adds requested effort provenance to JSON session output when available.
+  - Set PDD_CLAUDE_PRESERVE_JSON=1 to preserve stock JSON output byte for byte.
 ";
 
 pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -684,6 +689,54 @@ pub fn run_pdd_claude_subcommand(
     )
 }
 
+// Preserve the upstream payload and only insert our own member. In particular, do
+// not serialize upstream numbers, reorder keys, or discard its trailing whitespace.
+fn write_claude_effort_json(
+    stdout: &mut dyn Write,
+    output: &[u8],
+    level: &str,
+    source: &str,
+) -> std::io::Result<()> {
+    if let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(output) {
+        if !fields.contains_key("pdd_effort") {
+            let end = output.iter().rposition(|byte| *byte == b'}').unwrap();
+            let effort = json!({ "requested_effort": level, "source": source });
+            stdout.write_all(&output[..end])?;
+            if !fields.is_empty() {
+                stdout.write_all(b",")?;
+            }
+            write!(stdout, "\"pdd_effort\":{effort}")?;
+            return stdout.write_all(&output[end..]);
+        }
+    }
+    stdout.write_all(output)
+}
+
+struct ClaudeLaunch {
+    code: i32,
+    output: Option<(fs::File, String, &'static str)>,
+}
+
+impl ClaudeLaunch {
+    fn finish(self, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+        if let Some((mut file, level, source)) = self.output {
+            let mut output = Vec::new();
+            let result = (|| {
+                let len = file.metadata()?.len();
+                file.rewind()?;
+                file.take(len).read_to_end(&mut output)?;
+                write_claude_effort_json(stdout, &output, &level, source)
+            })();
+            if let Err(err) = result {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    let _ = writeln!(stderr, "Could not relay Claude JSON output: {err}");
+                }
+            }
+        }
+        self.code
+    }
+}
+
 fn run_claude(
     argv: &[String],
     cwd: &Path,
@@ -717,19 +770,85 @@ fn run_claude(
     let passthrough_env = strip_pdd_env(env);
     let inspection = inspect_claude_invocation(parsed.claude_args());
 
-    if auto_fail_open && matches!(inspection.mode(), "logout" | "login_hint") {
+    let wants_effort = inspection.mode() == "leased"
+        && !inspection.has_background_flag()
+        && inspection.output_format() == Some("json")
+        && env.get("PDD_CLAUDE_PRESERVE_JSON").map(String::as_str) != Some("1");
+    let launch = |args: &[String],
+                  child_env: &BTreeMap<String, String>,
+                  extracted: Option<&ExtractedClaudeSettings>,
+                  stderr: &mut dyn Write| {
         if let Some(sig) = sig_guard.received_signal_name() {
-            return signal_to_exit_code(sig);
+            return ClaudeLaunch {
+                code: signal_to_exit_code(sig),
+                output: None,
+            };
         }
-        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
-        if let Some(err) = res.spawn_error() {
+        let mut effort = None;
+        if wants_effort {
+            effort = inspection
+                .effort()
+                .filter(|level| !level.trim().is_empty())
+                .map(|level| (level.to_string(), "flag"))
+                .or_else(|| {
+                    env.get("CLAUDE_CODE_EFFORT_LEVEL")
+                        .filter(|level| !level.trim().is_empty())
+                        .map(|level| (level.clone(), "environment"))
+                })
+                .or_else(|| {
+                    // In fail-open, settings are forwarded verbatim and provenance is
+                    // best-effort. Let stock Claude handle any settings read error.
+                    let loaded;
+                    let settings = match extracted {
+                        Some(settings) => settings,
+                        None => {
+                            loaded =
+                                extract_and_parse_user_claude_settings(parsed.claude_args(), cwd)
+                                    .ok()?;
+                            &loaded
+                        }
+                    };
+                    settings
+                        .user_settings()?
+                        .get("effortLevel")?
+                        .as_str()
+                        .filter(|level| !level.trim().is_empty())
+                        .map(|level| (level.to_string(), "settings"))
+                });
+        }
+        // A private, unnamed file lets the child exit even when its stdout
+        // consumer is slow, or a descendant keeps the output descriptor open.
+        let capture = effort.and_then(|(level, source)| {
+            match tempfile::tempfile().and_then(|file| Ok((file.try_clone()?, file))) {
+                Ok((reader, writer)) => Some((reader, writer, level, source)),
+                Err(err) => {
+                    let _ = writeln!(stderr, "Could not capture Claude effort provenance: {err}");
+                    None
+                }
+            }
+        });
+        let (result, output) = match capture {
+            Some((reader, writer, level, source)) => (
+                spawn_wrapped_binary_with_stdout(claude_bin, args, cwd, child_env, writer.into()),
+                Some((reader, level, source)),
+            ),
+            None => (spawn_wrapped_binary(claude_bin, args, cwd, child_env), None),
+        };
+        if let Some(err) = result.spawn_error() {
             let _ = writeln!(
                 stderr,
                 "Failed to launch \"{claude_bin}\": {}",
                 redact_secrets(err, &[])
             );
         }
-        return res.exit_code();
+        ClaudeLaunch {
+            code: result.exit_code(),
+            output,
+        }
+    };
+
+    if auto_fail_open && matches!(inspection.mode(), "logout" | "login_hint") {
+        return launch(parsed.claude_args(), &passthrough_env, None, stderr).finish(stdout, stderr);
     }
 
     if inspection.mode() == "logout" {
@@ -766,50 +885,16 @@ fn run_claude(
         return 0;
     }
 
-    if inspection.mode() == "pass_through" {
-        if let Some(sig) = sig_guard.received_signal_name() {
-            return signal_to_exit_code(sig);
-        }
-        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
-        if let Some(err) = res.spawn_error() {
-            let _ = writeln!(
-                stderr,
-                "Failed to launch \"{claude_bin}\": {}",
-                redact_secrets(err, &[])
-            );
-        }
-        return res.exit_code();
-    }
-
-    if auto_fail_open && !is_cloud_accounts_active(env, None, Some("claude")) {
-        if let Some(sig) = sig_guard.received_signal_name() {
-            return signal_to_exit_code(sig);
-        }
-        let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
-        if let Some(err) = res.spawn_error() {
-            let _ = writeln!(
-                stderr,
-                "Failed to launch \"{claude_bin}\": {}",
-                redact_secrets(err, &[])
-            );
-        }
-        return res.exit_code();
+    if inspection.mode() == "pass_through"
+        || (auto_fail_open && !is_cloud_accounts_active(env, None, Some("claude")))
+    {
+        return launch(parsed.claude_args(), &passthrough_env, None, stderr).finish(stdout, stderr);
     }
 
     if inspection.has_background_flag() {
         if auto_fail_open {
-            if let Some(sig) = sig_guard.received_signal_name() {
-                return signal_to_exit_code(sig);
-            }
-            let res = spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
-            if let Some(err) = res.spawn_error() {
-                let _ = writeln!(
-                    stderr,
-                    "Failed to launch \"{claude_bin}\": {}",
-                    redact_secrets(err, &[])
-                );
-            }
-            return res.exit_code();
+            return launch(parsed.claude_args(), &passthrough_env, None, stderr)
+                .finish(stdout, stderr);
         }
         let _ = writeln!(
             stderr,
@@ -848,47 +933,31 @@ fn run_claude(
                 return signal_to_exit_code(sig);
             }
             if auto_fail_open && is_auto_fail_open_lease_error(&err) {
-                let res =
-                    spawn_wrapped_binary(claude_bin, parsed.claude_args(), cwd, &passthrough_env);
-                if let Some(se) = res.spawn_error() {
-                    let _ = writeln!(
-                        stderr,
-                        "Failed to launch \"{claude_bin}\": {}",
-                        redact_secrets(se, &[])
-                    );
-                }
-                return res.exit_code();
+                return launch(
+                    parsed.claude_args(),
+                    &passthrough_env,
+                    Some(&extracted),
+                    stderr,
+                )
+                .finish(stdout, stderr);
             }
             let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
             return err.exit_code();
         }
     };
 
-    let code = if let Some(sig) = sig_guard.received_signal_name() {
-        signal_to_exit_code(sig)
-    } else {
-        let mut hb = start_claude_heartbeat(&session, cwd, env);
-        let final_args =
-            inject_claude_settings_arg(extracted.stripped_args(), &session.settings_path);
-        let child_env = build_pdd_claude_child_env(env);
-        let res = spawn_wrapped_binary(claude_bin, &final_args, cwd, &child_env);
-        hb.stop();
-        if let Some(err) = res.spawn_error() {
-            let _ = writeln!(
-                stderr,
-                "Failed to launch \"{claude_bin}\": {}",
-                redact_secrets(err, &[])
-            );
-        }
-        res.exit_code()
-    };
+    let mut hb = start_claude_heartbeat(&session, cwd, env);
+    let final_args = inject_claude_settings_arg(extracted.stripped_args(), &session.settings_path);
+    let child_env = build_pdd_claude_child_env(env);
+    let result = launch(&final_args, &child_env, Some(&extracted), stderr);
 
     // SEC-7: Always unlink the 0600 settings token file immediately before any release work.
     unlink_quiet(&session.settings_path);
+    hb.stop();
     if session.pinned {
         let _ = release_pinned_claude_session(&session, cwd, env);
     } else {
         let _ = release_shared_claude_session(&session, cwd, env);
     }
-    code
+    result.finish(stdout, stderr)
 }

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-claude.prompt.md
+
 //! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
 //! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
 
@@ -251,6 +253,8 @@ pub struct ClaudeInvocation {
     subcommand_arg: Option<String>,
     has_bare_flag: bool,
     has_background_flag: bool,
+    output_format: Option<String>,
+    effort: Option<String>,
 }
 
 impl ClaudeInvocation {
@@ -273,6 +277,14 @@ impl ClaudeInvocation {
     pub fn has_background_flag(&self) -> bool {
         self.has_background_flag
     }
+
+    pub(super) fn output_format(&self) -> Option<&str> {
+        self.output_format.as_deref()
+    }
+
+    pub(super) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
 }
 
 fn is_reserved_subcommand(name: Option<&str>) -> bool {
@@ -290,6 +302,8 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut has_bare_flag = false;
     let mut has_background_flag = false;
     let mut has_session_only_flag = false;
+    let mut output_format = None;
+    let mut effort = None;
 
     let mut i = 0usize;
     while i < claude_args.len() {
@@ -322,10 +336,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
-        if token.starts_with("--") && token.contains('=') {
-            let flag_name = token.split('=').next().unwrap_or(token);
+        if let Some((flag_name, value)) = token.split_once('=').filter(|_| token.starts_with("--"))
+        {
             if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
                 has_session_only_flag = true;
+            }
+            match flag_name {
+                "--output-format" => output_format = Some(value.to_string()),
+                "--effort" => effort = Some(value.to_string()),
+                _ => {}
             }
             i += 1;
             continue;
@@ -334,6 +353,9 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             has_session_only_flag = true;
         }
         if CLAUDE_VARIADIC_VALUE_FLAGS.contains(&token.as_str()) {
+            if claude_args.get(i + 1).is_some_and(|next| next == "--") {
+                break;
+            }
             if i + 1 < claude_args.len() {
                 i += 1;
                 while i + 1 < claude_args.len()
@@ -347,6 +369,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             continue;
         }
         if CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            let value = claude_args.get(i + 1);
+            if value.is_some_and(|next| next == "--") {
+                break;
+            }
+            match token.as_str() {
+                "--output-format" => output_format = value.cloned(),
+                "--effort" => effort = value.cloned(),
+                _ => {}
+            }
             i += 2;
             continue;
         }
@@ -398,6 +429,8 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         subcommand_arg,
         has_bare_flag,
         has_background_flag,
+        output_format,
+        effort,
     }
 }
 

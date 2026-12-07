@@ -529,7 +529,17 @@ pub fn spawn_wrapped_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, false)
+    spawn_binary(command, args, cwd, env, false, None)
+}
+
+pub(super) fn spawn_wrapped_binary_with_stdout(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: Stdio,
+) -> SpawnWrappedResult {
+    spawn_binary(command, args, cwd, env, false, Some(stdout))
 }
 
 pub(crate) fn spawn_session_binary(
@@ -538,7 +548,7 @@ pub(crate) fn spawn_session_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, true)
+    spawn_binary(command, args, cwd, env, true, None)
 }
 
 fn spawn_binary(
@@ -547,6 +557,7 @@ fn spawn_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     stop_on_parent_death: bool,
+    stdout: Option<Stdio>,
 ) -> SpawnWrappedResult {
     let _auto_guard =
         (WRAPPER_SIGNAL_GUARD_DEPTH.load(Ordering::SeqCst) <= 0).then(WrapperSignalGuard::install);
@@ -558,8 +569,13 @@ fn spawn_binary(
         .env_clear()
         .envs(env)
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdout(stdout.unwrap_or_else(Stdio::inherit))
         .stderr(Stdio::inherit());
+
+    #[cfg(unix)]
+    if let Some(path) = crate::cli::auto_switch::path_without_managed_shim(cwd, env) {
+        cmd.env("PATH", path);
+    }
 
     #[cfg(target_os = "linux")]
     if stop_on_parent_death {

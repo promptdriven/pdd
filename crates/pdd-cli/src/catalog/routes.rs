@@ -400,7 +400,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "mode", ty: OperandType::Choice(CHOICES_6), optional: false, repeat: false }],
         options: &[],
-        forms: &[HelpForm { form: "pdd accounts auto on|off|status", description: "Manage the opt-in fail-open shell wrapper in ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish for plain terminal codex and claude launches (off by default)." }],
+        forms: &[HelpForm { form: "pdd accounts auto on|off|status", description: "Manage opt-in fail-open shell wrappers and Unix PATH shims for plain codex and claude launches (off by default)." }],
         hidden_forms: &[],
     },
     RouteSpec {
