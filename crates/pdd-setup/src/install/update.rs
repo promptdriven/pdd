@@ -607,13 +607,15 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
 fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
-    // When invoked through the npm/Node wrapper (`bin/pdd.mjs`), `PDD_LAUNCHER=npm-native`
-    // is set so `pdd update` classifies the wrapper package root (e.g. `git-checkout` or
-    // `npm-global`). Standalone native binaries never set `PDD_LAUNCHER=npm-native` and
+    // When invoked through the npm launcher (`PDD_LAUNCHER=npm-native`) or the PyPI launcher
+    // (`PDD_LAUNCHER=pypi-native`), `pdd update` classifies the launcher's package root (e.g.
+    // `git-checkout`, `npm-global` or `pypi`). Standalone native binaries set neither and
     // always resolve as `native-binary` first (preserving wave-C item 3).
-    let launched_via_npm_wrapper =
-        opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native");
-    let explicit_native = if launched_via_npm_wrapper {
+    let launched_via_package = matches!(
+        opts.env.get("PDD_LAUNCHER").map(String::as_str),
+        Some("npm-native" | "pypi-native")
+    );
+    let explicit_native = if launched_via_package {
         None
     } else {
         opts.current_bin

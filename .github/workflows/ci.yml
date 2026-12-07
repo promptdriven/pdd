@@ -158,20 +158,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Build npm tarball and Python wheel once
+      # The native pdd-cli wheels need release binaries for all 5 platforms; release.yml builds and verifies them.
+      - name: Build npm tarball once
         run: |
           set -euo pipefail
-          trap 'rm -rf python/pdd_cli/_bundled' EXIT
-          mkdir -p dist/npm dist/pypi
+          mkdir -p dist/npm
           npm pack --ignore-scripts --pack-destination dist/npm
-          node scripts/sync-pypi-version.mjs --stage-bundle
-          python -m pip install --upgrade pip build
-          python -m build --wheel --outdir dist/pypi python
       - uses: actions/upload-artifact@v7
         with:
           name: pdd-package
@@ -190,24 +184,17 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
           name: pdd-package
           path: dist
-      - name: Run public npm and wheel evidence suites
+      - name: Run public npm evidence suite
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/base"
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
             --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm/*.tgz --out "$RUNNER_TEMP/public-rows.json"
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
-          node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
-            --cand "$RUNNER_TEMP/venv/bin/pdd" --out "$RUNNER_TEMP/wheel-rows.json"
 
   release-set:
     name: release-set (${{ matrix.target }})
@@ -232,10 +219,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        if: matrix.target == 'macos'
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
           name: pdd-package
@@ -266,7 +249,7 @@ jobs:
       - name: Verify real Volta install and real pdd update (#3628)
         if: matrix.target == 'volta'
         run: node scripts/evidence/probes/volta-upgrade.mjs dist/npm/*.tgz
-      - name: Run public npm and wheel evidence suites on macOS
+      - name: Run public npm evidence suite on macOS
         if: matrix.target == 'macos'
         run: |
           set -euo pipefail
@@ -274,10 +257,6 @@ jobs:
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
             --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm/*.tgz --out "$RUNNER_TEMP/macos-public-rows.json"
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
-          node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
-            --cand "$RUNNER_TEMP/venv/bin/pdd" --out "$RUNNER_TEMP/macos-wheel-rows.json"
 
   rust:
     name: rust

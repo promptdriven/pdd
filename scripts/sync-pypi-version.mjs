@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NATIVE_BINARIES, resolvePlatformBinaryDir, selectPlatforms, validateBinaryHeader } from './stage-native-packages.mjs';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -348,159 +349,57 @@ export function setReleaseVersion({ root = DEFAULT_ROOT, version } = {}) {
   return { version: next, pyVersion, updatedFiles };
 }
 
-const STAGE_SCRUB_EXACT_KEYS = new Set([
-  'NPM_TOKEN',
-  'NODE_AUTH_TOKEN',
-  'PYPI_API_TOKEN',
-  'TWINE_PASSWORD',
-  'TWINE_USERNAME',
-]);
-const STAGE_SCRUB_CI_KEYS = new Set([
-  'npm_config_dry_run',
-  'npm_config_tag',
-  'npm_config_npm_only',
-  'npm_config_pypi_only',
-  'npm_config_cache',
-]);
+const PYTHON_COPY_SKIP = new Set(['_bin', 'build', 'dist', '__pycache__']);
 
-function findInstalledDep(rootDir, fromDir, depName) {
-  const parts = depName.split('/');
-  const rootResolved = resolve(rootDir);
-  let cursor = resolve(fromDir);
-  while (true) {
-    const candidate = join(cursor, 'node_modules', ...parts);
-    if (existsSync(join(candidate, 'package.json'))) return candidate;
-    if (cursor === rootResolved) return null;
-    const parent = dirname(cursor);
-    if (parent === cursor) return null;
-    cursor = parent;
-  }
-}
-
-const NATIVE_PLATFORM_OPTIONAL_PKG_RE = /^@promptdriven\/pdd-(?:darwin|linux|win32)-/;
-
-export function resolveProductionDependencies(root = DEFAULT_ROOT) {
-  const rootResolved = resolve(root);
-  const rootManifest = JSON.parse(readFileSync(join(rootResolved, 'package.json'), 'utf8'));
-  const visited = new Map();
-  const queue = [{ dir: rootResolved, manifest: rootManifest, label: rootManifest.name || 'root' }];
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const optionalSet = new Set(Object.keys(current.manifest.optionalDependencies ?? {}));
-    const requiredDeps = Object.keys(current.manifest.dependencies ?? {}).filter(name => !optionalSet.has(name));
-    const peerDeps = Object.keys(current.manifest.peerDependencies ?? {});
-
-    const enqueueDep = (depName, optional) => {
-      // Never contaminate the universal pure-Python wheel (`py3-none-any`) with host-specific native binaries.
-      if (optional && NATIVE_PLATFORM_OPTIONAL_PKG_RE.test(depName)) return;
-      const resolvedDir = findInstalledDep(rootResolved, current.dir, depName);
-      if (!resolvedDir) {
-        if (optional) return;
-        throw new Error([
-          `Location: ${join(rootResolved, 'node_modules', ...depName.split('/'))}`,
-          `Invariant: PyPI bundle staging requires the full resolved production dependency closure on disk (missing "${depName}" required by "${current.label}").`,
-          'Fix: Run `npm ci --ignore-scripts` in the repository root to install all production dependencies.',
-          'Rerun: node scripts/sync-pypi-version.mjs --stage-bundle',
-        ].join('\n'));
-      }
-      const relPath = relative(rootResolved, resolvedDir);
-      if (visited.has(relPath)) return;
-      const depManifest = JSON.parse(readFileSync(join(resolvedDir, 'package.json'), 'utf8'));
-      visited.set(relPath, { name: depName, srcDir: resolvedDir, relPath });
-      queue.push({ dir: resolvedDir, manifest: depManifest, label: depManifest.name || depName });
-    };
-
-    for (const depName of requiredDeps) enqueueDep(depName, false);
-    for (const depName of optionalSet) enqueueDep(depName, true);
-    for (const depName of peerDeps) enqueueDep(depName, true);
-  }
-
-  return [...visited.values()].sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
-}
-
-export function stagePypiBundle({ root = DEFAULT_ROOT, bundleDir: customBundleDir = null, env: sourceEnv = process.env } = {}) {
+/** Build one platform-tagged `pdd-cli` wheel per native platform. Each wheel carries the same
+ *  `pdd`, `pdd-codex`, `pdd-claude` and `pdd-agy` binaries as the matching npm platform package. */
+export function buildPypiWheels({
+  root = DEFAULT_ROOT,
+  nativeDir,
+  outDir,
+  platforms = null,
+  python = process.env.PYTHON || 'python3',
+  env = process.env,
+} = {}) {
+  if (!nativeDir || !outDir) throw new Error('Missing required options: --native-dir <dir> --out-dir <dir>.');
   const parity = checkVersionParity({ root });
-  if (!parity.ok) {
-    throw new Error(`Cannot stage PyPI bundle:\n${parity.problems.join('\n')}`);
-  }
-
-  const bundleDir = customBundleDir ?? join(root, 'python', 'pdd_cli', '_bundled');
-  rmSync(bundleDir, { recursive: true, force: true });
-
-  const scratch = mkdtempSync(join(tmpdir(), 'pdd-pypi-stage-'));
+  if (!parity.ok) throw new Error(`Cannot build PyPI wheels:\n${parity.problems.join('\n')}`);
+  const outResolved = resolve(outDir);
+  mkdirSync(outResolved, { recursive: true });
+  const scratch = mkdtempSync(join(tmpdir(), 'pdd-pypi-wheel-'));
   try {
-    const cacheDir = join(scratch, 'npm-cache');
-    mkdirSync(cacheDir, { recursive: true });
-    const baseEnv = { ...sourceEnv };
-    for (const key of Object.keys(baseEnv)) {
-      if (STAGE_SCRUB_EXACT_KEYS.has(key) || STAGE_SCRUB_CI_KEYS.has(key.toLowerCase())) {
-        delete baseEnv[key];
-      }
-    }
-    const env = { ...baseEnv, npm_config_cache: cacheDir, COPYFILE_DISABLE: '1' };
-    const packOut = execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', scratch], {
-      cwd: root,
-      env,
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const packed = JSON.parse(packOut)[0];
-    const archivePath = join(scratch, packed.filename);
-    const extractDir = join(scratch, 'extract');
-    mkdirSync(extractDir, { recursive: true });
-    execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { env });
-
-    const extractedPkg = join(extractDir, 'package');
-    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    const prodDeps = resolveProductionDependencies(root);
-    for (const dep of prodDeps) {
-      const dstDep = join(extractedPkg, dep.relPath);
-      const nestedModulesDir = join(dep.srcDir, 'node_modules');
-      mkdirSync(dirname(dstDep), { recursive: true });
-      cpSync(dep.srcDir, dstDep, {
+    for (const platform of selectPlatforms(platforms)) {
+      const srcBinDir = resolvePlatformBinaryDir(resolve(nativeDir), platform);
+      const pyDir = join(scratch, platform.platformKey);
+      cpSync(join(root, 'python'), pyDir, {
         recursive: true,
-        dereference: true,
-        filter: src => src !== nestedModulesDir,
+        filter: src => !PYTHON_COPY_SKIP.has(basename(src)) && !src.endsWith('.egg-info'),
+      });
+      const binDir = join(pyDir, 'pdd_cli', '_bin');
+      mkdirSync(binDir, { recursive: true });
+      for (const bin of NATIVE_BINARIES) {
+        const file = `${bin}${platform.ext}`;
+        validateBinaryHeader(join(srcBinDir, file), platform);
+        copyFileSync(join(srcBinDir, file), join(binDir, file));
+        chmodSync(join(binDir, file), 0o755);
+      }
+      execFileSync(python, ['-m', 'build', '--wheel', '--outdir', outResolved, `-C--build-option=--plat-name=${platform.pypiTag}`, pyDir], {
+        env: { ...env, PYTHONDONTWRITEBYTECODE: '1' },
+        stdio: ['ignore', 'inherit', 'inherit'],
       });
     }
-
-    cpSync(extractedPkg, bundleDir, { recursive: true, dereference: true });
-    const binEntries = typeof manifest.bin === 'string'
-      ? [manifest.bin]
-      : Object.values(manifest.bin ?? {});
-    for (const relBin of binEntries) {
-      const binPath = join(bundleDir, relBin);
-      if (existsSync(binPath)) chmodSync(binPath, 0o755);
-    }
-    const entryMjs = join(bundleDir, 'bin', 'pdd.mjs');
-    chmodSync(entryMjs, 0o755);
-
-    const verifyEnv = {
-      ...baseEnv,
-      HOME: scratch,
-      PDD_STATE_DIR: join(scratch, 'state'),
-      PDD_NO_UPDATE_CHECK: '1',
-      PDD_PATH_PROBE: '1',
-    };
-    const printed = execFileSync(process.execPath, [entryMjs, '--version'], {
-      cwd: scratch,
-      env: verifyEnv,
-      encoding: 'utf8',
-    }).trim();
-    if (printed !== parity.version) {
-      throw new Error(`Bundled CLI reported version "${printed}", expected "${parity.version}".`);
-    }
-    return bundleDir;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+  return readdirSync(outResolved).filter(name => name.endsWith('.whl')).sort();
 }
 
 function parseCliArgs(argv) {
   let check = false;
-  let stageBundle = false;
-  let cleanBundle = false;
+  let buildWheels = false;
+  let nativeDir = null;
+  let outDir = null;
+  let platforms = null;
   let setVersion = null;
   let tag = null;
   let root = DEFAULT_ROOT;
@@ -508,8 +407,10 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--check') check = true;
-    else if (arg === '--stage-bundle') stageBundle = true;
-    else if (arg === '--clean-bundle') cleanBundle = true;
+    else if (arg === '--build-wheels') buildWheels = true;
+    else if (arg === '--native-dir') nativeDir = argv[++i] ?? '';
+    else if (arg === '--out-dir') outDir = argv[++i] ?? '';
+    else if (arg === '--platforms') platforms = argv[++i] ?? '';
     else if (arg === '--set') setVersion = argv[++i] ?? '';
     else if (arg.startsWith('--set=')) setVersion = arg.slice('--set='.length);
     else if (arg === '--tag') tag = argv[++i] ?? '';
@@ -518,7 +419,7 @@ function parseCliArgs(argv) {
     else if (arg.startsWith('--root=')) root = resolve(arg.slice('--root='.length));
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  return { check, stageBundle, cleanBundle, setVersion, tag, root };
+  return { check, buildWheels, nativeDir, outDir, platforms, setVersion, tag, root };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -527,17 +428,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (opts.setVersion !== null) {
       const res = setReleaseVersion({ root: opts.root, version: opts.setVersion });
       console.log(`Set release version to ${res.version} (PyPI: ${res.pyVersion}) in: ${res.updatedFiles.join(', ')}.`);
-    } else if (opts.cleanBundle) {
-      rmSync(join(opts.root, 'python', 'pdd_cli', '_bundled'), { recursive: true, force: true });
-      console.log('Removed python/pdd_cli/_bundled.');
-    } else if (opts.stageBundle) {
-      const parity = checkVersionParity({ root: opts.root, tag: opts.tag });
-      if (!parity.ok) {
-        for (const p of parity.problems) console.error(p);
-        process.exit(1);
-      }
-      const dir = stagePypiBundle({ root: opts.root });
-      console.log(`Staged bundled @promptdriven/pdd ${parity.version} into ${dir}.`);
+    } else if (opts.buildWheels) {
+      const wheels = buildPypiWheels({ root: opts.root, nativeDir: opts.nativeDir, outDir: opts.outDir, platforms: opts.platforms });
+      console.log(`Built PyPI wheels in ${opts.outDir}: ${wheels.join(', ')}`);
     } else if (opts.check) {
       const parity = checkVersionParity({ root: opts.root, tag: opts.tag });
       if (!parity.ok) {

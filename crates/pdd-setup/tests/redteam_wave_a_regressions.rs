@@ -720,6 +720,74 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
 }
 
 #[test]
+fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fetch_same = |_url: &str| {
+        Ok(json!({
+            "tag_name": format!("v{BUNDLED_VERSION}"),
+            "assets": []
+        }))
+    };
+    let pip = tmp.path().join("venv");
+    let uv = tmp.path().join("uv-tools/pdd-cli");
+    fs::create_dir_all(&uv).unwrap();
+    fs::write(uv.join("uv-receipt.toml"), "[tool]\n").unwrap();
+    let pipx = tmp.path().join(".local/pipx/venvs/pdd-cli");
+    for (venv, hint) in [
+        (&pip, "pip install -U pdd-cli"),
+        (&uv, "uv tool upgrade pdd-cli"),
+        (&pipx, "pipx upgrade pdd-cli"),
+    ] {
+        let pkg = venv.join("lib/python3.12/site-packages/pdd_cli");
+        let native_bin = pkg.join("_bin/pdd");
+        write_fake_native_binary(&native_bin, b"\x7fELF");
+        fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let update = |launcher: Option<&str>| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "PDD_PACKAGE_ROOT".to_string(),
+                pkg.to_string_lossy().into_owned(),
+            );
+            if let Some(value) = launcher {
+                env.insert("PDD_LAUNCHER".to_string(), value.to_string());
+            }
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let res = run_cli_update(
+                &CliUpdateOptions {
+                    env: &env,
+                    main: false,
+                    package_root: &pkg,
+                    current_bin: Some(&native_bin),
+                    home: Some(&home),
+                    cwd: tmp.path(),
+                    state_home: Some(&tmp.path().join("state")),
+                    uid_override: None,
+                    fetch_override: Some(&fetch_same),
+                    spawn_override: None,
+                    skip_host_warnings: true,
+                    skip_delegated_setup: true,
+                },
+                &mut out,
+                &mut err,
+            );
+            (res.exit_code, String::from_utf8_lossy(&err).into_owned())
+        };
+
+        let (code, err) = update(Some("pypi-native"));
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains("a Python (PyPI) installation"), "{err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
+
+        // The same binary without the PyPI launcher stays a standalone native binary.
+        let (code, err) = update(None);
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(!err.contains("PyPI"), "{err}");
+    }
+}
+
+#[test]
 fn npm_release_update_waits_for_publication_without_installing_source() {
     use std::cell::RefCell;
 
