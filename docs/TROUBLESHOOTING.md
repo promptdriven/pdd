@@ -15,7 +15,7 @@ Still stuck? Find your message in the tables below.
 | You see | Do this |
 |---|---|
 | `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup`, then open a new terminal. |
-| `pdd` says Node.js is too old | Install [Node.js](https://nodejs.org) 22.16 or newer (22.20+ for Autopilot). |
+| `pdd` says the native package `@promptdriven/pdd-<platform>` is missing | npm skipped the package that holds the `pdd` program. Run the reinstall command that `pdd` prints, for example `npm install -g @promptdriven/pdd@latest --include=optional`. |
 | `pdd --version` prints `pdd, version 0.0.` and a number | The old Python `pdd` (0.0.x) comes first on your `PATH`. See [Two pdd commands on one machine](#two-pdd-commands-on-one-machine). |
 | `npm error code EEXIST` on `bin/pdd` | The unrelated unscoped npm package `pdd` owns `bin/pdd`. Run `npm uninstall -g pdd && npm install -g @promptdriven/pdd`. Do not use `--force`. |
 | `npm error code EACCES` | Your global npm folder is owned by root. Use a Node version manager (Volta, nvm, or fnm). Do not use `sudo`. |

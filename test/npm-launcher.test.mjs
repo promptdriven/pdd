@@ -131,10 +131,12 @@ test('an unsupported platform says so, shows the cargo build, and still honors P
 test('a program that cannot start is reported with its path and exit 1', t => {
   const dir = tempDir(t, 'pdd-launch-broken-');
   writeFileSync(join(dir, 'pdd'), 'not a program');
-  for (const env of [{ PDD_NATIVE_BIN_DIR: dir }, { PDD_NATIVE_BIN: join(dir, 'absent') }]) {
+  writeExec(join(dir, 'damaged'), 'not a program either');
+  for (const env of [{ PDD_NATIVE_BIN_DIR: dir }, { PDD_NATIVE_BIN: join(dir, 'absent') }, { PDD_NATIVE_BIN: join(dir, 'damaged') }]) {
     const result = launch('pdd.mjs', ['--version'], env);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /pdd: could not start .*(pdd|absent)/);
+    assert.match(result.stderr, /pdd: could not start .*(pdd|absent|damaged)/);
+    assert.doesNotMatch(result.stderr, /\n\s+at /);
   }
 });
 

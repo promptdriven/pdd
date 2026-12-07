@@ -67,12 +67,20 @@ export function run(command, args, extraEnv = {}) {
   const onTerm = forward('SIGTERM');
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
-  child = spawn(found.path, args, { stdio: 'inherit', env });
-  child.on('error', err => {
+  const failed = err => {
+    process.off('SIGINT', onInt);
+    process.off('SIGTERM', onTerm);
     process.stderr.write(`${command}: could not start ${found.path}: ${err.message}\n`
       + `Reinstall with: ${reinstallCommand()}\n`);
     process.exitCode = 1;
-  });
+  };
+  try {
+    child = spawn(found.path, args, { stdio: 'inherit', env });
+  } catch (err) { // For example ENOEXEC: a damaged file or one for another CPU.
+    failed(err);
+    return;
+  }
+  child.on('error', failed);
   child.on('exit', (code, signal) => {
     process.off('SIGINT', onInt);
     process.off('SIGTERM', onTerm);
