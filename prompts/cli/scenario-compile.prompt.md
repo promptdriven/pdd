@@ -76,10 +76,3 @@ Preserve exact whole numbers outside IEEE-754 `Number.MAX_SAFE_INTEGER` using `B
 ## Dependencies
 
 None.
-
-<details><summary>Runtime interface</summary>
-
-```json
-{"kind":"native-only","status":"draft","prose_sha256":"0cf73f944c00671f5982a13da389e3ac027382a082c883cb9328eab5a5d3df22","reason":"Pure synchronous BigInt-preserving JSON compiler leaf loaded directly by src/runtime-seam.mjs without external ports."}
-```
-</details>
