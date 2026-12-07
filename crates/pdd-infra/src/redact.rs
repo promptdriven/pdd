@@ -44,7 +44,6 @@ fn is_json_metadata_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower.starts_with("is_")
         || lower.starts_with("has_")
-        || lower.ends_with("_at")
         || lower.ends_with("_count")
         || lower.ends_with("_seconds")
         || lower.ends_with("_secs")
