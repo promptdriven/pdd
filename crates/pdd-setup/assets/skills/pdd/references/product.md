@@ -49,7 +49,9 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 
 ## 4. Topic contracts
 
-Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Put *To be drawn by PDD* under `## Entity map` until automatic drawing ships. PDD will draw and refresh the diagram from the tables below.
+Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Write a compact Mermaid `erDiagram` directly under `## Entity map` in a `mermaid` fence so GitHub renders it inline. Keep `|`, `{}`, `<>`, commas, and postfix `?` out of attribute types. Omit `subgraph` and hardcoded hex `classDef` styles. Use solid `--` for embedded structs and arrays and dashed `..` for references across records.
+
+If you include a companion `contracts/<topic>.schema.json`, refer to its path in backticks only. Keep JSON Schema out of `<details>` blocks and omit Markdown links to `.schema.json` files.
 
 Put saved records under `## Records` and messages under `## Messages`. Give each entity a PascalCase `###` heading. Start a saved record with `Writer:` naming its one writer and a short description. Start a message with one sentence describing who sends or receives it. Messages are never saved. Use the same four-column field table for both.
 
@@ -63,7 +65,7 @@ Writer: server. One customer's order and its status.
 | status | text | yes | `Ordered`, `Ready` or `Refused`. |
 ```
 
-Link related records in `Rules` so PDD can draw the relationships. Use `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the source for each topic entity. Repos with existing `$contract` references can keep their H3 sections with one fenced JSON schema per section.
+Link related entities in `Rules` using `#entity` anchors such as `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the source for each topic entity. Repos with existing `$contract` references can keep their H3 sections with one fenced JSON schema per section.
 
 Keep `contracts/world.md` as an index. Under `## Who writes what`, use the table below with exactly one writer per key. Under `## Contract files`, list the topic files and link their records and messages by section. Put starting data for runs and tests in `contracts/seed-world.json`. Stories can load it with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
 
@@ -81,14 +83,10 @@ Follow [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native
 
 ## 6. `product/architecture.md`
 
-Until automatic drawing ships, leave *To be drawn by PDD* under the first three section headings below. PDD will draw the pictures and link tables, mark them *Drawn by PDD from …*, and refresh them when the sources change. Write the journeys and design rules now.
+People describe the product's intended architecture in free-form Markdown. Cover these topics:
 
-| Section | Source and content |
-|---|---|
-| The whole product | PDD uses the `plan.md` Boundaries table to show calls between parts. Group repeated arrows, such as calls from every part to a shared trust service. |
-| Inside each part | PDD shows who calls the part, which records it alone writes, which parts it calls, and links to its prompts. |
-| Saved data | PDD uses `contracts/world.md` to show each saved record, its topic contract section, and its writer. |
-| Journeys | People trace a user action across parts through to the visible result. |
-| Design rules | People describe the product's boundaries and design decisions. |
+- **System overview** explains how the parts fit together in plain English, with an optional Mermaid sketch.
+- **Journeys** trace user actions across parts through to the visible results.
+- **Design rules** describe the product's boundaries and design decisions.
 
-Use the whole product, each part, and saved data views as separate zoom levels for large products.
+PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.

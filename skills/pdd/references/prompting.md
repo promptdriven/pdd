@@ -20,7 +20,7 @@ Make every observable input and output field, unit, and error shape explicit:
 - Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
 - Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
+- Use a compact Markdown table or flowchart TD Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
@@ -39,7 +39,7 @@ Make every observable input and output field, unit, and error shape explicit:
 ## 3. Dependency declarations and `kind: native-only`
 
 - List required peer prompts under `## Dependencies` using relative Markdown links. Link each required shared contract section by its heading anchor, for example `[Order](../../contracts/orders.md#order)` for `### Order`. Add one link per needed section. Navigation links outside `## Dependencies` are not loaded automatically.
-- Keep loaded contract text within **64 KiB per prompt**. The Python runtime engine refuses oversized prompts before any model call (`referenced-contract-cap-exceeded`). Equivalent enforcement in the Rust runtime engine is pending. A link without an anchor loads the whole file, even when other links to that file name exact sections. Use section links to keep unused entities, pictures, and other text out of the prompt's contract budget. See the [topic contract layout](product.md#4-topic-contracts).
+- Keep loaded contract text within **64 KiB per prompt**; oversized prompts are refused before execution (`referenced-contract-cap-exceeded`). A link without an anchor loads the whole file, even when other links to that file name exact sections. Use section links to keep unused entities, pictures, and other text out of the prompt's contract budget. See the [topic contract layout](product.md#4-topic-contracts).
 - Inject outside effects (DB, filesystem, HTTP, clock, RNG, IDs, child processes) via explicit inputs or `<port>.<op>` operations ([ports-and-cli.md](ports-and-cli.md)).
 - **Dependency direction:** Checkable domain, CLI, and screen prompts depend only on shared contracts or checkable peers — **never** list a `kind: native-only` adapter under `## Dependencies` of a checkable prompt. Invert the dependency so the thin `kind: native-only` adapter depends on the checkable domain prompt.
 - Use YAML frontmatter **only** for pure physical/OS plumbing with `0` Stories:
