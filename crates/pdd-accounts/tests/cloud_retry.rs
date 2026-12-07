@@ -179,6 +179,36 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
     assert_eq!(err.status(), 503);
     assert_eq!(seen.lock().unwrap().len(), 1, "enroll is not idempotent");
 
+    let post = |origin: &str, path: &str| {
+        let env = env_for(origin, temp.path());
+        let body = json!({ "provider": "codex" });
+        cloud_accounts_request(
+            "POST",
+            path,
+            &CloudRequestOptions {
+                body: Some(&body),
+                cwd: temp.path(),
+                env: &env,
+                timeout_ms: 10_000,
+                max_retries: None,
+                deadline_ms: None,
+            },
+        )
+    };
+    let (origin, seen) = scripted_server(Box::new(|_, nth| {
+        if nth == 1 {
+            (503, Some("0"), busy())
+        } else {
+            (200, None, json!({ "state": "all_cooling", "wake_at": null, "lease": null }))
+        }
+    }));
+    assert_eq!(post(&origin, "/v1/accounts/lease").unwrap()["state"], "all_cooling");
+    assert_eq!(seen.lock().unwrap().len(), 2, "a busy lease issued nothing, so it retries");
+
+    let (origin, seen) = scripted_server(Box::new(|_, _| (502, None, json!({}))));
+    assert_eq!(post(&origin, "/v1/accounts/lease").unwrap_err().status(), 502);
+    assert_eq!(seen.lock().unwrap().len(), 1, "a 502 may come after the server issued a lease");
+
     let (origin, seen) = scripted_server(Box::new(|_, _| (503, Some("1"), busy())));
     let env = env_for(&origin, temp.path());
     assert!(list_cloud_accounts(false, temp.path(), &env, 500, None).is_err());

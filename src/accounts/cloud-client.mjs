@@ -308,7 +308,8 @@ export async function cloudAccountsRequest(method, path, { body, cwd = process.c
     }
     if (attempt >= retries || !shouldRetryCloudFailure({ method: upperMethod, path: normalizedPath, ...failure })) throw failureError;
     const waitMs = cloudRetryDelayMs(failure);
-    if (effectiveDeadline - nowFn() - waitMs <= 0) throw failureError;
+    // After a wait, the next attempt needs at least 1 s to be useful; else keep the real error.
+    if (effectiveDeadline - nowFn() - waitMs < (waitMs > 0 ? 1000 : 1)) throw failureError;
     if (waitMs > 0) await sleep(waitMs);
   }
   throw new CloudAccountsError('Cloud Accounts request timed out.', { code: 'timeout' });

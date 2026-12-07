@@ -76,7 +76,7 @@ internal multi-harness fallback helpers:
   | `POST /v1/accounts/lease` | timeout/abort, `503`, and `500` with `"retryable": true` |
   | any other call (including lease heartbeat and release) | never |
 
-  A repeated lease request issues a new lease, and the server keeps no idempotency key. A `503` or a `500` marked retryable means the server did not issue a lease, so those retries are safe. A `502`, `504` or network error can arrive after the server issued a lease, so the lease call does not retry them. A timeout retries at once (the attempt already waited). Before any other retry, wait for `Retry-After` seconds (capped at `2000` ms; `250` ms when the header is missing or not a number) plus `0`–`250` ms of random jitter. Do not retry when the wait would pass the overall deadline; throw the last error instead. `test/fixtures/cloud-retry-cases.json` lists the cases; the JS and Rust tests both read it.
+  A repeated lease request issues a new lease, and the server keeps no idempotency key. A `503` or a `500` marked retryable means the server did not issue a lease, so those retries are safe. A `502`, `504` or network error can arrive after the server issued a lease, so the lease call does not retry them. A timeout retries at once (the attempt already waited). Before any other retry, wait for `Retry-After` seconds (capped at `2000` ms; `250` ms when the header is missing or not a number) plus `0`–`250` ms of random jitter. Do not retry when less than `1000` ms of the overall deadline would remain after the wait; throw the last error instead. `test/fixtures/cloud-retry-cases.json` lists the cases; the JS and Rust tests both read it.
 
 ## Cloud Accounts transport and isolated local materialization
 

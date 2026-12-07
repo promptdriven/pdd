@@ -533,7 +533,9 @@ pub fn cloud_accounts_request(
             return Err(error);
         }
         let wait_ms = cloud_retry_delay_ms(retry_after.as_deref(), failure, random_jitter_ms());
-        if effective_deadline - now_epoch_ms() - (wait_ms as i64) <= 0 {
+        // After a wait, the next attempt needs at least 1 s to be useful; else keep the real error.
+        let min_left_ms = if wait_ms > 0 { 1_000 } else { 1 };
+        if effective_deadline - now_epoch_ms() - (wait_ms as i64) < min_left_ms {
             return Err(error);
         }
         if wait_ms > 0 {

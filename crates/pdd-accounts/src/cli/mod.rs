@@ -759,7 +759,7 @@ fn fetch_accounts_list_or_saved(
     if !should_retry_cloud_failure("GET", "/v1/accounts", status, err.payload(), failure) {
         return Err(err);
     }
-    let listed = fetch_accounts_list(cwd, env, false).map_err(|_| err)?;
+    let listed = share::fetch_saved_accounts_list(cwd, env).map_err(|_| err)?;
     Ok((
         listed,
         Some("Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old."),

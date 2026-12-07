@@ -32,7 +32,7 @@ import {
   runSyncCommand,
   syncStateAfterAccountRemoval,
 } from './cli-status-sync.mjs';
-import { shouldRetryCloudFailure } from './cloud-client.mjs';
+import { listCloudAccounts, shouldRetryCloudFailure } from './cloud-client.mjs';
 import { enrollOrImportAccount } from './enroll-iteration.mjs';
 import { applyMaterializedLease, askPromptRaw, hasLocalMaterializedFile } from './enroll-login.mjs';
 import { runInteractiveCodexWithAutoRotate } from './legacy-pty-rotate.mjs';
@@ -325,7 +325,8 @@ async function fetchAccountsListOrSaved({ cwd, env }, ports) {
   } catch (error) {
     const failure = { timeout: 'timeout', network_error: 'network' }[error?.code] ?? null;
     if (!shouldRetryCloudFailure({ method: 'GET', path: '/v1/accounts', status: error?.status, body: error?.payload, failure })) throw error;
-    const listed = await fetchAccountsList({ cwd, env, refresh: false }, ports).catch(() => { throw error; });
+    const saved = await listCloudAccounts({ cwd, env, timeoutMs: 5000, maxRetries: 0 }, ports).catch(() => { throw error; });
+    const listed = { accounts: Array.isArray(saved?.accounts) ? saved.accounts : [], pendingInvites: Array.isArray(saved?.pending_invites) ? saved.pending_invites : [] };
     return { listed, staleNote: 'Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.' };
   }
 }
