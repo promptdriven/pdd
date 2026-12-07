@@ -74,14 +74,14 @@ Closes #<N>
 
 - **Prompt Space:** <prompts / Stories / PRD changed, or "none (pure code bug)", "none (no owning prompt)", or "plain repo">
 - **Break-It:** <probe run and result>
-- **Blind Review:** pending at <short head_sha>
+- **Blind Review:** pending at <short_sha>
 - **PRD Impact:** <none, or the PRD.md section that changed>
 - **Not proved:** <what no check covered, or "nothing known">
 
 Lines: +<added> / -<removed>
 ```
 
-Write one closing line (`Closes #N` or `Fixes #N`) for each issue in the unit. The Lead replaces `pending` with the verdict after [review-swarm](review-swarm.md): `- **Blind Review:** <VERDICT> (<reviewer family>) at <short head_sha>`, for example `- **Blind Review:** SHIP (anthropic) at 1a2b3c4`.
+Write one closing line (`Closes #N` or `Fixes #N`) for each issue in the unit. The Lead replaces `pending` with the verdict after [review-swarm](review-swarm.md): `- **Blind Review:** <VERDICT> (<family>) at <short_sha>`, for example `- **Blind Review:** SHIP (anthropic) at 1a2b3c4`. `<family>` is the reviewer's model family, or `same-family`.
 
 ## After the owner reports ready
 

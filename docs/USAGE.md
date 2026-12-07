@@ -6,7 +6,7 @@ You talk to your coding agent. Your agent runs PDD. This page shows the full pat
 
 | Step | You do | You get |
 |---|---|---|
-| [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` skill |
+| [1. Install](#1-install) | Paste one line into your agent | The `pdd` command and the `/pdd` and `/pdd-autopilot` skills |
 | [2. Sign in](#2-sign-in-for-live-previews-optional) (optional) | Sign in with GitHub | Live previews |
 | [3. Ask](#3-ask-your-agent) | Type `/pdd` and what you want | Prompts, Stories, and tests |
 | [4. Try](#4-try-it-before-code-exists) | Click through the preview | The right behavior, before code exists |
@@ -37,7 +37,7 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup` installs the `/pdd` skill for Claude Code, Codex, and Antigravity. It also offers to connect the live preview tools to your agent, and asks before changing your agent settings. It never edits your repositories.
+`pdd setup` installs the `/pdd` and `/pdd-autopilot` skills for Claude Code, Codex, and Antigravity. It also offers to connect the live preview tools to your agent, and asks before changing your agent settings. It never edits your repositories.
 
 You need Git and one signed-in coding agent. The npm install also needs [Node.js](https://nodejs.org) 16 or newer. PDD is tested on macOS and Linux.
 

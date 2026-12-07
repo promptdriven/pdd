@@ -72,7 +72,7 @@ Not proved: <what no lane covered>
 - **After the last round:**
   - Zero P0 but open P1 findings → the verdict stays `REQUEST_CHANGES`. Never turn open P1 findings into `SHIP`. In a multi-repo run, hand the unit to the Tier 2 Coordinator ([orchestrate](orchestrate.md)) for a waiver decision. In a single-repo run there is no Coordinator: park the unit and add it to `gates.md` for the person. Never self-waive.
   - A P0 is still open → park the unit and add it to `gates.md`.
-- Update the PR body line to `- **Blind Review:** <VERDICT> (<reviewer family or same-family>) at <short head_sha>`.
+- Update the PR body line to `- **Blind Review:** <VERDICT> (<family>) at <short_sha>`, where `<family>` is the reviewer's model family or `same-family`.
 
 ## Verdict validity (`git patch-id`)
 

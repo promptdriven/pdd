@@ -5,11 +5,11 @@ Own `src/shared/skills-install.mjs` (re-exported via `src/skills-install.mjs`). 
 ## Domain decisions
 
 - **Shipped and retired skills:**
-  - `PDD_SKILL_NAMES`: `['pdd']` (the single `/pdd` router skill).
-  - `RETIRED_SKILL_NAMES`: `['pdd-autopilot', 'pdd-check', 'pdd-merge', 'pdd-setup', 'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph']`.
+  - `PDD_SKILL_NAMES`: `['pdd', 'pdd-autopilot']` (the `/pdd` router skill and the `/pdd-autopilot` skill).
+  - `RETIRED_SKILL_NAMES`: `['pdd-check', 'pdd-merge', 'pdd-setup', 'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph']`.
 - **Safe PDD-managed skill recognition & strict safety invariants:**
   - A directory is **PDD-managed** iff it is a real directory (not a symlink or regular file), does not contain `.git`, and contains **either** a regular `.pdd-skill.json` marker file (any content, including invalid JSON) **or** a regular non-symlink `SKILL.md` file with `pdd-skills: <version>` in its YAML frontmatter (`skillVersion(dir) !== null`, supporting LF and CRLF).
-  - **Auto-install / auto-update `PDD_SKILL_NAMES` (`['pdd']`):** replace any PDD-managed directory (either `.pdd-skill.json`-marked or unmarked `pdd-skills:`-tagged) whose version is older, whose same-version digest differs, or whose `.pdd-skill.json` is invalid JSON, with a cleanly `.pdd-skill.json`-marked copy. Never downgrade newer versions; never overwrite a folder lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter; never overwrite a symlink (such as a local developer git checkout symlink) or regular file.
+  - **Auto-install / auto-update `PDD_SKILL_NAMES` (`['pdd', 'pdd-autopilot']`):** replace any PDD-managed directory (either `.pdd-skill.json`-marked or unmarked `pdd-skills:`-tagged) whose version is older, whose same-version digest differs, or whose `.pdd-skill.json` is invalid JSON, with a cleanly `.pdd-skill.json`-marked copy. Never downgrade newer versions; never overwrite a folder lacking both `.pdd-skill.json` and `pdd-skills:` frontmatter; never overwrite a symlink (such as a local developer git checkout symlink) or regular file.
   - **Auto-remove retired skills (`RETIRED_SKILL_NAMES`):**
     - Remove any real PDD-managed directory (`.pdd-skill.json` or `pdd-skills:` frontmatter, without `.git`) in `RETIRED_SKILL_NAMES`.
     - Unlink (via `unlinkSync` on the link itself — never following or deleting external targets) any symlink in `RETIRED_SKILL_NAMES` that does NOT point inside a git checkout (any ancestor below `$HOME` containing `.git`, checked for both live and dangling targets via `readlinkSync`) and is **either** dangling (`ENOENT`/`ENOTDIR`) **or** points to a live PDD-managed directory inside another known user agent skill directory (such as `~/.claude/skills/pdd-bug -> ../../.agents/skills/pdd-bug` created by `npx skills add`).
