@@ -949,7 +949,10 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                     assert!(!args
                         .iter()
                         .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
-                    assert!(args.iter().any(|arg| arg == "--include=optional"), "{args:?}");
+                    assert!(
+                        args.iter().any(|arg| arg == "--include=optional"),
+                        "{args:?}"
+                    );
                     if repair {
                         write_bin(b"#!/bin/sh\nexit 0\n");
                     }
@@ -1283,7 +1286,10 @@ fn npm_update_requires_the_platform_package_after_install() {
         let err = String::from_utf8(err).unwrap();
         let installs = installs.borrow();
         assert_eq!(installs.len(), 1, "{installs:?}");
-        assert!(installs[0].iter().any(|a| a == "--include=optional"), "{installs:?}");
+        assert!(
+            installs[0].iter().any(|a| a == "--include=optional"),
+            "{installs:?}"
+        );
         assert!(result.cli_updated);
         if npm_keeps_native {
             assert_eq!(result.exit_code, 0, "{err}");
