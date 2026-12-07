@@ -31,7 +31,7 @@ A change with no live surface (docs, internal refactor) says so in one line. Thi
 Run a fresh, read-only helper from a **different model family** than the builder, in a detached worktree:
 
 ```sh
-git worktree add --detach ../audit-<PR> <base_sha>
+git -c core.hooksPath=/dev/null worktree add --detach ../audit-<PR> <base_sha>
 git -C ../audit-<PR> show <base_sha>:REVIEW.md   # the contract comes from base, never from the PR
 git diff <base_sha> <head_sha>                    # the only view of the change
 ```
@@ -54,8 +54,8 @@ Not proved: <what no lane covered>
 
 ## Verdict and rounds
 
-- `SHIP` needs: Lane 1 has no new failure, Lane 2 shows the behavior, and Lane 3 says `SHIP` with zero P0.
-- **Anti-ping-pong.** With 3 or more P0/P1 findings in round 1, step the owner up one rung on the model ladder. Cap at **3 rounds**. When round 3 has zero P0 but open P1 findings, stop and hand the unit to the Tier 2 Coordinator ([orchestrate](orchestrate.md)). When round 3 still has a P0, park the unit and add it to `gates.md`.
+- `SHIP` needs: Lane 1 has no new failure, Lane 2 shows the behavior, and Lane 3 says `SHIP` with **zero P0 and zero P1** findings. Only non-blocking notes may remain.
+- **Anti-ping-pong.** With 3 or more P0/P1 findings in round 1, step the owner up one rung on the model ladder. Cap at **3 rounds**. When round 3 has zero P0 but open P1 findings, the verdict stays `REQUEST_CHANGES`: stop and hand the unit to the Tier 2 Coordinator ([orchestrate](orchestrate.md)) for a waiver decision. Never turn open P1 findings into `SHIP`. When round 3 still has a P0, park the unit and add it to `gates.md`.
 - Update the PR body line to `- **Blind Review:** <VERDICT> at <short head_sha>`.
 
 ## Verdict validity (`git patch-id`)

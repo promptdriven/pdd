@@ -41,4 +41,4 @@ Checked: <files read and commands run>
 Not proved: <what this review could not confirm>
 ```
 
-Report at most 7 P0 and P1 findings in total, most severe first. `SHIP` requires zero P0.
+Report at most 7 P0 and P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Only non-blocking notes may remain. Open P1 findings after round 3 go to the Coordinator for a waiver decision, never to `SHIP`.
