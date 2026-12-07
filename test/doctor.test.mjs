@@ -79,6 +79,7 @@ function makeHealthyLaptop(t) {
     ZDOTDIR: home,
     USER: process.env.USER || 'tester',
     PATH: `${binDir}:${nodeBin}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
   };
   return { root, home, binDir, nodeBin, cwd, env };
 }

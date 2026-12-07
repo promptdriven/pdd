@@ -55,6 +55,7 @@ function makeNpmEnv(sandbox, home) {
   if (!existsSync(globalCfg)) writeFileSync(globalCfg, '');
   return {
     PATH: `${dirname(process.execPath)}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:${process.env.PATH ?? ''}`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     HOME: home,
     USERPROFILE: home,
     TMPDIR: sandbox,
@@ -188,6 +189,7 @@ test('E2E1 (#3645): real npm-packed tarball update hops (0.1.42 split -> candida
   const bin42Env = {
     ...npmEnv,
     PATH: `${join(prefix, 'bin')}${delimiter}${nodeOnlyBin}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
   };
   mkdirSync(join(home, '.codex'), { recursive: true });
   const setup42 = spawnSync(process.execPath, [installed42.binEntry, 'setup', '--yes'], { cwd, env: bin42Env, encoding: 'utf8', timeout: 20000 });
@@ -255,6 +257,7 @@ process.exit(res.status ?? 1);
   const hopEnv = {
     ...npmEnv,
     PATH: `${shimBin}${delimiter}${join(prefix, 'bin')}${delimiter}${nodeOnlyBin}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
   };
   const hopRes = spawnSync(
     process.execPath,
@@ -300,6 +303,7 @@ test('E2E2 (#3645 + #3646): all 5 real messy-HOME personas execute real packed b
       XDG_STATE_HOME: join(home, '.local/state'),
       PDD_STATE_DIR: join(home, '.local/state/pdd'),
       PATH: [...extraPathDirs, join(prefix, 'bin'), nodeOnlyBin, '/usr/bin', '/bin'].join(delimiter),
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     };
     return spawnSync(process.execPath, [installed.binEntry, ...args], {
       cwd,

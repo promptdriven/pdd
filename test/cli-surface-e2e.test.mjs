@@ -65,6 +65,7 @@ function runGit(cwd, args, extraEnv = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: `${dirname(GIT_BIN)}:/usr/bin:/bin`,
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: cwd,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
@@ -346,6 +347,7 @@ function makeSandboxEnv({ home, shimBin, extraEnv = {} }) {
   }
   return {
     PATH: `${shimBin}:${dirname(process.execPath)}:${dirname(GIT_BIN)}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     HOME: home,
     USERPROFILE: home,
     XDG_CONFIG_HOME: join(home, '.config'),

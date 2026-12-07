@@ -45,6 +45,7 @@ function git(cwd, args) {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       PATH: `${dirname(GIT_BIN)}:/usr/bin:/bin`,
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: cwd,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
@@ -80,6 +81,7 @@ async function cli(argv, cwd) {
     cwd,
     env: {
       PATH: dirname(GIT_BIN),
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: cwd,
       PDD_STATE_DIR: join(cwd, '.local', 'state', 'pdd'),
       PDD_RUNTIME_URL: 'invalid',
@@ -94,6 +96,7 @@ function cliSpawn(argv, cwd) {
     encoding: 'utf8',
     env: {
       PATH: `${dirname(process.execPath)}:${dirname(GIT_BIN)}:/usr/bin:/bin`,
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: cwd,
       PDD_STATE_DIR: join(cwd, '.local', 'state', 'pdd'),
       PDD_RUNTIME_URL: 'invalid',

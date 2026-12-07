@@ -74,6 +74,7 @@ async function fixture(t, records = [
   }));
   const env = {
     PATH: process.env.PATH, HOME: root, PDD_STATE_DIR: state, PDD_USE_JS: '1',
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     PDD_CLOUD_URL: `http://127.0.0.1:${server.address().port}`, TZ: 'America/Los_Angeles',
     GH_TOKEN: 'fixture-bearer', NO_COLOR: '',
   };

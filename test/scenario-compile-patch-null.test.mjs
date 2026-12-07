@@ -54,6 +54,7 @@ function runPddSubprocess(args, cwd, stateDir, homeDir) {
     timeout: 15000,
     env: {
       PATH: process.env.PATH,
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: homeDir,
       PDD_STATE_DIR: stateDir,
     },
