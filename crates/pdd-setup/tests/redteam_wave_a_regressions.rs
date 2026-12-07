@@ -923,3 +923,138 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
         );
     }
 }
+
+#[test]
+fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_ones() {
+    // Saved stdout of `npm view -g --prefix P @promptdriven/pdd@latest version --json --prefer-online`
+    // from npm 10.9, 11.21 and 12.2, shared with test/cli-update.test.mjs.
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
+    let mut cases: Vec<(String, &str, &str)> = ["npm-10.json", "npm-11.json", "npm-12.json"]
+        .iter()
+        .map(|name| {
+            (
+                format!("cat '{}'", fixtures.join(name).display()),
+                "0.1.64",
+                "0.1.63",
+            )
+        })
+        .collect();
+    // Unreadable replies install the GitHub release and let npm report a real error.
+    for reply in [
+        "[]",
+        r#"["0.1.64","0.1.63"]"#,
+        "[64]",
+        r#"{"version":"0.1.64"}"#,
+    ] {
+        cases.push((format!("printf '%s\\n' '{reply}'"), "0.1.65", "0.1.63"));
+    }
+    cases.push((
+        "echo 'npm error code ECONNRESET' >&2; exit 1".into(),
+        "0.1.65",
+        "0.1.63",
+    ));
+    // Without a native engine, an unreadable reply repairs the installed version when it is current or newer.
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        _ => None,
+    };
+    if platform.is_some() {
+        cases.push(("printf '[]\\n'".into(), "0.1.65", "0.1.65"));
+        cases.push(("printf '[]\\n'".into(), "0.1.66", "0.1.66"));
+    }
+
+    for (view_script, installed, current) in cases {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version(current);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            calls.borrow_mut().push(args.to_vec());
+            let script = if args[0] == "view" {
+                view_script.clone()
+            } else {
+                if let Some(platform) =
+                    platform.filter(|_| args.iter().any(|a| a == "--include=optional"))
+                {
+                    write_fake_native_binary(
+                        &package.join("bin/native").join(platform).join("pdd"),
+                        b"#!/bin/sh\n",
+                    );
+                }
+                write_version(installed);
+                "exit 0".to_string()
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                main: false,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(result.exit_code, 0, "{view_script}\n{stderr}");
+        let calls = calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            ["view", "install"],
+            "{view_script}"
+        );
+        assert_eq!(
+            calls[1].last().map(String::as_str),
+            Some(format!("@promptdriven/pdd@{installed}").as_str()),
+            "{view_script}"
+        );
+        assert_eq!(
+            calls[1].iter().any(|arg| arg == "--include=optional"),
+            current == installed,
+            "{view_script} from {current}"
+        );
+        assert_eq!(
+            result.to_version.as_deref(),
+            Some(installed),
+            "{view_script}"
+        );
+    }
+}
