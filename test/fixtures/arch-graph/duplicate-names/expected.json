@@ -1,0 +1,90 @@
+{
+  "schema": "pdd.arch-graph.v1",
+  "nodes": [
+    {
+      "id": "contracts/world.md",
+      "kind": "contract",
+      "title": "World"
+    },
+    {
+      "id": "prompts/billing/checkout.prompt.md",
+      "kind": "prompt",
+      "title": "Billing checkout",
+      "native_only": false
+    },
+    {
+      "id": "prompts/orders/checkout.prompt.md",
+      "kind": "prompt",
+      "title": "Order checkout",
+      "native_only": false
+    },
+    {
+      "id": "src/billing/checkout.py",
+      "kind": "code"
+    },
+    {
+      "id": "src/orders/checkout.py",
+      "kind": "code"
+    },
+    {
+      "id": "src/shared/money.py",
+      "kind": "code"
+    }
+  ],
+  "edges": [
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "line": 7
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "src/billing/checkout.py",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/billing/checkout.prompt.md",
+      "to": "src/shared/money.py",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "line": 8,
+      "anchor": "ledger"
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "prompts/billing/checkout.prompt.md",
+      "kind": "depends_prompt",
+      "line": 7
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "src/orders/checkout.py",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    },
+    {
+      "from": "prompts/orders/checkout.prompt.md",
+      "to": "src/shared/money.py",
+      "kind": "owns_code",
+      "via": [
+        "header"
+      ]
+    }
+  ],
+  "parts": [],
+  "boundaries": [],
+  "architecture_docs": []
+}
