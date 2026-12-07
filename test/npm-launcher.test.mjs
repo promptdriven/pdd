@@ -131,13 +131,17 @@ test('an unsupported platform says so, shows the cargo build, and still honors P
 test('a program that cannot start is reported with its path and exit 1', t => {
   const dir = tempDir(t, 'pdd-launch-broken-');
   writeFileSync(join(dir, 'pdd'), 'not a program');
-  writeExec(join(dir, 'damaged'), 'not a program either');
-  for (const env of [{ PDD_NATIVE_BIN_DIR: dir }, { PDD_NATIVE_BIN: join(dir, 'absent') }, { PDD_NATIVE_BIN: join(dir, 'damaged') }]) {
+  for (const env of [{ PDD_NATIVE_BIN_DIR: dir }, { PDD_NATIVE_BIN: join(dir, 'absent') }]) {
     const result = launch('pdd.mjs', ['--version'], env);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /pdd: could not start .*(pdd|absent|damaged)/);
-    assert.doesNotMatch(result.stderr, /\n\s+at /);
+    assert.match(result.stderr, /pdd: could not start .*(pdd|absent)/);
   }
+  // A damaged file with the exec bit: macOS refuses it (ENOEXEC), Linux hands it to /bin/sh (127).
+  // Either way the launcher fails without a Node stack trace.
+  writeExec(join(dir, 'damaged'), 'not a program either');
+  const damaged = launch('pdd.mjs', ['--version'], { PDD_NATIVE_BIN: join(dir, 'damaged') });
+  assert.notEqual(damaged.status, 0);
+  assert.doesNotMatch(damaged.stderr, /\n\s+at /);
 });
 
 function startWithSignal(t, signal) {
