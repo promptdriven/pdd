@@ -1,0 +1,1091 @@
+//! Ports of JS lint tests (test/core/lint/*, test/svg-layout, test/screen-label-ownership.*,
+//! test/story-quality-lint, test/ai-lint-engine) that exercise the pdd-lint public API.
+//! CLI-level behavior lives in crates/pdd-cli/tests/js_port_lint_cli.rs.
+
+use pdd_lint::ai_lint::{load_base_trusted_review_scope, verify_candidate_findings};
+use pdd_lint::rules::config::{load_project_lint_config, load_project_lint_config_from_value};
+use pdd_lint::rules::diff_spotlight::{
+    analyze_diff_entries, find_conflict_markers, find_executable_only_markers, run_diff_spotlight,
+    DiffSpotlightEntry,
+};
+use pdd_lint::rules::prompt_rules::{
+    collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
+};
+use pdd_lint::rules::scenario_hygiene::{
+    evaluate_scenario_hygiene, ScenarioHygieneConfig, DEFAULT_SCENARIO_MAX_STEPS,
+    DEFAULT_SCENARIO_MAX_WORLD_BYTES,
+};
+use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
+use pdd_lint::story::{is_lintable_story_path, lint_story};
+use pdd_lint::ui::screen_compare::{evaluate_screen_comparison, ScreenPart, ScreenViewport};
+use pdd_lint::ui::screen_design::BoundingBox;
+use pdd_lint::ui::{lint_svg_layouts, SvgLayoutRequest};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::tempdir;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write(root: &Path, rel: &str, body: &str) {
+    let abs = root.join(rel);
+    fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    fs::write(abs, body).unwrap();
+}
+
+fn init_repo(root: &Path, files: &[(&str, &str)]) {
+    git(root, &["init", "-q", "-b", "main"]);
+    for (rel, body) in files {
+        write(root, rel, body);
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+}
+
+fn project(
+    root: &Path,
+    trust_base_ref: Option<&str>,
+    enforce: bool,
+) -> pdd_lint::rules::ProjectLintResult {
+    lint_repo_project(ProjectLintRequest {
+        root,
+        files: None,
+        prompt_paths: None,
+        test_paths: None,
+        scope: None,
+        config: None,
+        workspace_policy: None,
+        trust_base_ref,
+        enforce_base_trust: enforce,
+        require_full_story_criteria: false,
+    })
+}
+
+// test/core/lint/test-inventory.test.mjs + tier0-structural-lint.test.mjs (diff-focus-only)
+#[test]
+fn conflict_and_focus_detectors_match_complete_blocks_and_executable_markers() {
+    let conflict_cases: &[(&str, &str, usize)] = &[
+        ("<<<<<<< HEAD\n=======\n>>>>>>> main\n", "src/conflict.mjs", 1),
+        ("Title\n=======\nBody\n", "docs/guide.rst", 0),
+        ("<<<<<<< HEAD\nconst a = 1;\n", "src/unclosed.mjs", 0),
+        ("const a = 1;\n>>>>>>> main\n", "src/tail.mjs", 0),
+        (
+            "<<<<<<< HEAD\nconst a = 1;\n||||||| base\nconst a = 0;\n=======\nconst a = 2;\n>>>>>>> main\n",
+            "src/diff3.mjs",
+            1,
+        ),
+        (
+            "# Prompt\n\n<<<<<<< HEAD\nRule A\n=======\nRule B\n>>>>>>> main\n",
+            "prompts/a.prompt.md",
+            1,
+        ),
+        (
+            "# Doc\n\n```diff\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n```\n",
+            "docs/merge.md",
+            0,
+        ),
+    ];
+    for (src, path, want) in conflict_cases {
+        assert_eq!(find_conflict_markers(src, path).len(), *want, "{path}");
+    }
+
+    let js = [
+        "// it.only(\"commented out\")",
+        "const sample = \"describe.only('in string')\";",
+        "const re = /test\\.only\\(/;",
+        "describe.only(\"focused suite\", () => {",
+        "  it.only(\"focused test\", () => {});",
+        "  fit(\"jasmine fit\", () => {});",
+        "  fdescribe(\"jasmine fdescribe\", () => {});",
+        "});",
+    ]
+    .join("\n");
+    let hits: Vec<(usize, String)> = find_executable_only_markers(&js, "test/sample.test.mjs")
+        .iter()
+        .map(|h| (h.line(), h.marker().to_string()))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            (4, "describe.only".to_string()),
+            (5, "it.only".to_string()),
+            (6, "fit".to_string()),
+            (7, "fdescribe".to_string()),
+        ]
+    );
+    let py = "# @pytest.mark.only\n@pytest.mark.only\ndef test_focused():\n    assert True\n";
+    let py_hits = find_executable_only_markers(py, "tests/test_sample.py");
+    assert_eq!(py_hits.len(), 1);
+    assert_eq!(
+        (py_hits[0].line(), py_hits[0].marker()),
+        (2, "@pytest.mark.only")
+    );
+    for (src, path, want) in [
+        (
+            "it.only(\"fixture\", () => {});",
+            "test/fixtures/sample.test.mjs",
+            0,
+        ),
+        ("it.only(\"prod\", () => {});", "src/app.mjs", 0),
+        ("const m = fit(x, y);\n", "test/model.test.js", 0),
+        ("it 'works', focus: true do\nend\n", "spec/app_spec.rb", 1),
+    ] {
+        assert_eq!(
+            find_executable_only_markers(src, path).len(),
+            want,
+            "{path}"
+        );
+    }
+
+    let report = analyze_diff_entries(&[DiffSpotlightEntry {
+        status: "M".into(),
+        old_path: "test/sample.test.mjs".into(),
+        new_path: "test/sample.test.mjs".into(),
+        before: String::new(),
+        after: "test.only(\"focused\", () => {});\n".into(),
+        untracked: None,
+    }]);
+    assert!(!report.ok());
+    assert_eq!(report.errors().len(), 1);
+    assert_eq!(report.errors()[0].code(), "diff-focus-only");
+    assert!(report.errors()[0].formatted().contains("[diff-focus-only]"));
+}
+
+// test/core/lint/test-inventory.test.mjs
+#[test]
+fn diff_spotlight_quiet_on_harness_edits_hard_fails_markers_and_rejects_bad_base() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(
+        repo,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"demo\",\"scripts\":{\"test\":\"node --test\"}}\n",
+            ),
+            ("test/__snapshots__/app.snap", "snap v1\n"),
+            ("src/a.mjs", "export const a = 1;\n"),
+        ],
+    );
+    git(repo, &["checkout", "-q", "-b", "feature"]);
+    write(repo, "test/__snapshots__/app.snap", "snap v2\n");
+    write(
+        repo,
+        "package.json",
+        "{\"name\":\"demo\",\"scripts\":{\"test\":\"node --test --concurrency=1\"}}\n",
+    );
+    let clean = run_diff_spotlight(repo, Some("main"), None);
+    assert!(clean.ok(), "{:?}", clean.errors());
+
+    write(
+        repo,
+        "src/conflict.mjs",
+        "<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> main\n",
+    );
+    write(
+        repo,
+        "test/focused.test.mjs",
+        "it.only('focused', () => {});\n",
+    );
+    let failed = run_diff_spotlight(repo, Some("main"), None);
+    assert!(!failed.ok());
+    let codes: Vec<&str> = failed.errors().iter().map(|e| e.code()).collect();
+    assert!(codes.contains(&"diff-conflict-marker"), "{codes:?}");
+    assert!(codes.contains(&"diff-focus-only"), "{codes:?}");
+    for e in failed.errors() {
+        assert!(
+            e.formatted().contains("Fix:") && e.formatted().contains("Rerun: `pdd lint --diff`"),
+            "{}",
+            e.formatted()
+        );
+    }
+
+    let bad = run_diff_spotlight(repo, Some("refs/heads/does-not-exist"), None);
+    assert!(!bad.ok());
+    assert!(!bad.base_available());
+    assert!(bad.invalid_explicit_base());
+    assert!(bad
+        .errors()
+        .iter()
+        .any(|e| e.code() == "diff-base-unavailable"));
+}
+
+fn svg_setup(prose: &str, svg: Option<&str>) -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    let fixtures = repo_root().join("test/fixtures/svg-layout");
+    for name in ["game.prompt.md", "game.ui.svg"] {
+        fs::copy(fixtures.join(name), dir.path().join(name)).unwrap();
+    }
+    fs::write(dir.path().join("game.prompt.md"), prose).unwrap();
+    if let Some(s) = svg {
+        fs::write(dir.path().join("game.ui.svg"), s).unwrap();
+    }
+    dir
+}
+
+fn svg_warnings(root: &Path, files: &[&str]) -> Vec<String> {
+    let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+    lint_svg_layouts(
+        &SvgLayoutRequest {
+            root,
+            files: &files,
+            prompt_paths: None,
+            skip_missing_drawing: false,
+        },
+        None,
+        None,
+    )
+}
+
+const GAME: &[&str] = &["game.prompt.md", "game.ui.svg"];
+
+// test/svg-layout.test.mjs
+#[test]
+fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
+    let fixture_prose =
+        fs::read_to_string(repo_root().join("test/fixtures/svg-layout/game.prompt.md")).unwrap();
+    let d = svg_setup(&fixture_prose, None);
+    assert_eq!(svg_warnings(d.path(), GAME), Vec::<String>::new());
+
+    // Malformed, unknown entity, script and zero viewBox -> exactly one warning each.
+    // (JS also warned on extreme/hairline viewBox ratios; Rust does not: recorded as a gap.)
+    for svg in [
+        "<svg><text>broken</svg>",
+        "<svg><text>&unknown;</text></svg>",
+        "<svg><script>alert(1)</script></svg>",
+        "<svg viewBox=\"0 0 0 100\"><text>zero</text></svg>",
+    ] {
+        let d = svg_setup("![drawing](game.ui.svg)", Some(svg));
+        let w = svg_warnings(d.path(), GAME);
+        assert_eq!(w.len(), 1, "{svg}: {w:?}");
+        assert!(
+            w[0].contains("drawing:") || w[0].contains("viewBox:"),
+            "{w:?}"
+        );
+    }
+
+    // Missing, symlinked and escaping drawing links.
+    let d = svg_setup("![drawing](game.ui.svg)", None);
+    fs::remove_file(d.path().join("game.ui.svg")).unwrap();
+    assert!(svg_warnings(d.path(), GAME)[0].contains("game.ui.svg: drawing:"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo_root().join("test/fixtures/svg-layout/game.ui.svg"),
+            d.path().join("game.ui.svg"),
+        )
+        .unwrap();
+        assert!(svg_warnings(d.path(), GAME)[0].contains("symlink"));
+    }
+    fs::write(
+        d.path().join("game.prompt.md"),
+        "![drawing](../escape.ui.svg)",
+    )
+    .unwrap();
+    assert!(svg_warnings(d.path(), GAME)[0].contains("escapes repository"));
+
+    // Inert DOCTYPE + PNG data URI pass; simple CSS selectors and shortcut reference links pass.
+    // (JS also accepted combinators like `g .card > rect`; Rust warns: recorded as a gap.)
+    let inkscape = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 220\"><image href=\"data:image/png;base64,iVBORw0KGgo=\" width=\"16\" height=\"16\"/><rect width=\"420\" height=\"220\"/></svg>";
+    let d = svg_setup("![drawing](game.ui.svg)", Some(inkscape));
+    let w = svg_warnings(d.path(), GAME);
+    assert!(w.is_empty(), "{w:?}");
+    let d = svg_setup(
+        "![view]\n[view]: game.ui.svg\nVisible",
+        Some("<svg viewBox=\"0 0 200 100\"><style>.hidden { display:none } rect { fill: #fff }</style><text class=\"hidden\">SECRET</text><text>Visible</text></svg>"),
+    );
+    let w = svg_warnings(d.path(), GAME);
+    assert!(w.is_empty(), "{w:?}");
+
+    // Local fragment paint passes with CSS quotes; external resources warn.
+    for resource in ["url(#paint)", "url('#paint')", "url(&quot;#paint&quot;)"] {
+        let src = format!("<svg viewBox=\"0 0 200 100\"><defs><linearGradient id=\"paint\"><stop stop-color=\"red\"/></linearGradient></defs><rect fill=\"{resource}\"/></svg>");
+        let d = svg_setup("![drawing](game.ui.svg)", Some(&src));
+        assert!(svg_warnings(d.path(), GAME).is_empty(), "{resource}");
+        fs::write(
+            d.path().join("game.ui.svg"),
+            src.replace("#paint\"", "https://example.test/paint.svg#paint\"")
+                .replacen("'#paint'", "'https://example.test/paint.svg#paint'", 1)
+                .replacen(
+                    "&quot;#paint&quot;",
+                    "&quot;https://example.test/paint.svg#paint&quot;",
+                    1,
+                )
+                .replacen(
+                    "url(#paint)",
+                    "url(https://example.test/paint.svg#paint)",
+                    1,
+                ),
+        )
+        .unwrap();
+        let w = svg_warnings(d.path(), GAME);
+        assert!(
+            w.iter().any(|x| x.contains("external SVG resources")),
+            "{resource}: {w:?}"
+        );
+    }
+
+    // Comments: valid ones ignored, malformed ones warn in drawing and in prompt source.
+    let prose = "![drawing](game.ui.svg)\nVisible\n<!-- Missing -->";
+    let d = svg_setup(prose, Some("<svg viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
+    let w = svg_warnings(d.path(), GAME);
+    assert!(w.is_empty(), "{w:?}");
+    for comment in ["<!-- unterminated", "<!-- bad -- content -->"] {
+        let d = svg_setup(
+            prose,
+            Some(&format!("<svg>{comment}<text>Visible</text></svg>")),
+        );
+        let w = svg_warnings(d.path(), GAME);
+        assert_eq!(w.len(), 1, "{comment}: {w:?}");
+        assert!(w[0].contains("drawing:"), "{w:?}");
+        let d = svg_setup(
+            &format!("{prose}\n{comment}"),
+            Some("<svg viewBox=\"0 0 100 50\"><text>Visible</text></svg>"),
+        );
+        let w = svg_warnings(d.path(), GAME);
+        assert_eq!(w.len(), 1, "{comment}: {w:?}");
+        assert!(
+            w[0].contains("source:") && w[0].contains("comment"),
+            "{w:?}"
+        );
+    }
+    let d = svg_setup(
+        prose,
+        Some("<svg><!-- harmless --><script>alert(1)</script></svg>"),
+    );
+    assert!(svg_warnings(d.path(), GAME)[0].contains("unsafe"));
+
+    // Project lint: <!ENTITY> is an svg-unsafe-content error, link-style advice is not reported.
+    let d = svg_setup("# UI\n\n![drawing](game.ui.svg)\n", Some("<!DOCTYPE svg [<!ENTITY x \"boom\">]><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><text>&x;</text></svg>"));
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["add", "-A"]);
+    let res = project(d.path(), None, false);
+    assert!(!res.ok());
+    assert!(res
+        .findings()
+        .iter()
+        .any(|f| f.code() == "svg-unsafe-content" && f.severity() == "error"));
+}
+
+// test/authoring-lint-parity.test.mjs: SVG layer must stay quiet on repos without drawings.
+#[test]
+fn svg_layout_has_zero_false_positives_on_port_prose_and_caller_links() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let files = [
+        ("prompts/board2048.prompt.md", "# 2048 board\n\nOwn `src/board2048.mjs`. Expose `move({ direction })` returning `{ moved, saved }`.\n\n## Domain decisions\n\nCall injected port `storage.save({ board })` returning `{ ok }` after sliding tiles.\n"),
+        ("prompts/native-adapter.prompt.md", "---\nkind: native-only\nreason: Binds OS process signals and stdio.\n---\n\n# Native adapter\n\nOwn `src/native-adapter.mjs`.\n"),
+        ("prompts/board.prompt.md", "# Board screen\n\nOwn `src/board.mjs`.\n\n## Dependencies\n\nNone.\n\n## Caller navigation\n\nLaunched by [Native adapter](native-adapter.prompt.md).\n"),
+        ("test/fixtures/broken/app-map.json", "{not valid json"),
+    ];
+    for (rel, body) in files {
+        write(root, rel, body);
+    }
+    let names: Vec<&str> = files.iter().map(|(r, _)| *r).collect();
+    assert!(svg_warnings(root, &names).is_empty());
+}
+
+fn part(
+    kind: &str,
+    value: &str,
+    node: usize,
+    ancestors: Vec<usize>,
+    visible: bool,
+    region: Option<&str>,
+    rect: BoundingBox,
+) -> ScreenPart {
+    ScreenPart {
+        kind: kind.into(),
+        value: value.into(),
+        node,
+        ancestors,
+        tokens: None,
+        region: region.map(String::from),
+        rect,
+        visible,
+    }
+}
+
+fn bbox(x: f64, y: f64, width: f64, height: f64) -> BoundingBox {
+    BoundingBox {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+// test/screen-label-ownership.vectors.test.mjs
+#[test]
+fn screen_label_ownership_vectors_replay_against_rust_compare() {
+    let path = repo_root().join("fixtures/native-cases/screen-label-ownership.json");
+    let vectors: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let id = case["case_id"].as_str().unwrap();
+        let input = &case["input"];
+        let reply = &case["browser_reply"];
+        let drawing = format!(
+            "{}/{}",
+            input["cwd"].as_str().unwrap(),
+            input["drawingPath"].as_str().unwrap()
+        );
+        assert!(
+            vectors["files"].get(&drawing).is_some(),
+            "{id}: drawing {drawing} is declared"
+        );
+        let viewport: ScreenViewport = serde_json::from_value(reply["viewport"].clone()).unwrap();
+        let reference: Vec<ScreenPart> =
+            serde_json::from_value(reply["reference"].clone()).unwrap();
+        let actual: Vec<ScreenPart> = serde_json::from_value(reply["actual"].clone()).unwrap();
+        let report = evaluate_screen_comparison(
+            input["drawingPath"].as_str().unwrap(),
+            input["url"].as_str().unwrap(),
+            viewport,
+            &reference,
+            &actual,
+            None,
+        );
+        let result = serde_json::to_value(&report).unwrap();
+        for check in case["checks"].as_array().unwrap() {
+            assert_eq!(check["target"], "result", "{id}");
+            let ptr = check["path"].as_str().unwrap();
+            let got = result
+                .pointer(ptr)
+                .unwrap_or_else(|| panic!("{id}: missing {ptr}"));
+            match check["op"].as_str().unwrap() {
+                "equals" => assert_eq!(got, &check["value"], "{id} {ptr}"),
+                "count" => assert_eq!(
+                    got.as_array().unwrap().len() as u64,
+                    check["value"].as_u64().unwrap(),
+                    "{id} {ptr}"
+                ),
+                other => panic!("{id}: unsupported op {other}"),
+            }
+        }
+    }
+}
+
+// test/screen-label-ownership.formal.test.mjs: 2 x 3^3 x 2 = 108 configurations.
+#[test]
+fn screen_label_ownership_formal_all_108_configurations() {
+    let viewport = ScreenViewport {
+        width: 400.0,
+        height: 400.0,
+    };
+    let region_box = bbox(20.0, 20.0, 100.0, 80.0);
+    let label_box = bbox(30.0, 45.0, 55.0, 20.0);
+    let states = ["absent", "visible", "hidden"];
+    let mut cases = 0;
+    for owned in [true, false] {
+        let reference = vec![
+            part("id", "box", 1, vec![], true, None, region_box),
+            part(
+                "text",
+                "READY",
+                2,
+                if owned { vec![1] } else { vec![] },
+                true,
+                owned.then_some("box"),
+                label_box,
+            ),
+        ];
+        for self_s in states {
+            for nested in states {
+                for outside in states {
+                    for reverse in [false, true] {
+                        let eligible: Vec<&str> = if owned {
+                            vec![self_s, nested]
+                        } else {
+                            vec![self_s, nested, outside]
+                        };
+                        let expected = if eligible.contains(&"visible") {
+                            "pass"
+                        } else if eligible.contains(&"hidden") {
+                            "hidden"
+                        } else {
+                            "missing"
+                        };
+                        let mut actual =
+                            vec![part("id", "box", 10, vec![], true, None, region_box)];
+                        for (state, node, anc) in [
+                            (self_s, 10usize, vec![]),
+                            (nested, 12, vec![11, 10]),
+                            (outside, 13, vec![]),
+                        ] {
+                            if state != "absent" {
+                                actual.push(part(
+                                    "text",
+                                    "READY",
+                                    node,
+                                    anc,
+                                    state == "visible",
+                                    None,
+                                    label_box,
+                                ));
+                            }
+                        }
+                        if reverse {
+                            actual.reverse();
+                        }
+                        let report = evaluate_screen_comparison(
+                            "bounded.ui.svg",
+                            "https://example.test/bounded",
+                            viewport,
+                            &reference,
+                            &actual,
+                            None,
+                        );
+                        let ctx = format!("owned={owned} self={self_s} nested={nested} outside={outside} reverse={reverse}");
+                        assert_eq!(report.rows.len(), 2, "{ctx}");
+                        assert_eq!(
+                            (report.rows[0].kind.as_str(), report.rows[0].status.as_str()),
+                            ("id", "pass"),
+                            "{ctx}"
+                        );
+                        assert_eq!(report.rows[1].kind, "text", "{ctx}");
+                        assert_eq!(report.rows[1].status, expected, "{ctx}");
+                        assert_eq!(report.passed, expected == "pass", "{ctx}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 108);
+}
+
+// test/core/lint/scenario-hygiene.test.mjs (vector replay + simulated ports)
+#[test]
+fn scenario_hygiene_vector_replay_and_simulated_port_context() {
+    assert_eq!(DEFAULT_SCENARIO_MAX_STEPS, 15);
+    assert_eq!(DEFAULT_SCENARIO_MAX_WORLD_BYTES, 16_384);
+    let raw =
+        fs::read_to_string(repo_root().join("test/runtime/scenario-size-hygiene.json")).unwrap();
+    let scenario: Value = serde_json::from_str(&raw).unwrap();
+    let steps = scenario["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 5);
+    for step in steps {
+        let opts = &step["input"]["options"];
+        let cfg = ScenarioHygieneConfig::new(
+            opts["maxSteps"].as_u64().map(|n| n as usize),
+            opts["maxWorldBytes"].as_u64().map(|n| n as usize),
+        );
+        let res =
+            evaluate_scenario_hygiene(&step["input"]["doc"], opts["path"].as_str().unwrap(), cfg);
+        let detail = res
+            .finding()
+            .map(|f| f.detail().to_string())
+            .unwrap_or_default();
+        match step["id"].as_str().unwrap() {
+            "oversized-16-steps" => {
+                assert!(res.is_oversized());
+                assert_eq!(res.metrics().steps(), 16);
+                let f = res.finding().unwrap();
+                assert_eq!(
+                    (f.code(), f.default_severity()),
+                    ("scenario-oversized", "warn")
+                );
+                assert!(detail.contains("16 scenario steps (limit: 15)"), "{detail}");
+                assert!(
+                    f.fix().unwrap_or("").contains("tests/ledger.<focus>.json"),
+                    "{:?}",
+                    f.fix()
+                );
+            }
+            "healthy-15-steps" => {
+                assert!(!res.is_oversized());
+                assert_eq!(res.metrics().steps(), 15);
+                assert!(res.finding().is_none());
+            }
+            "oversized-state-bytes" => {
+                assert!(res.is_oversized());
+                assert!(res.metrics().state_bytes() > 32);
+                assert!(detail.contains("limit: 32"), "{detail}");
+            }
+            "custom-max-steps-10" => {
+                assert!(res.is_oversized());
+                assert!(detail.contains("12 scenario steps (limit: 10)"), "{detail}");
+            }
+            "healthy-6-steps-10-ports" => {
+                assert!(!res.is_oversized());
+                assert_eq!(res.metrics().steps(), 6);
+                assert_eq!(res.metrics().simulated_ports(), 10);
+                assert!(res.finding().is_none());
+            }
+            other => panic!("unexpected vector {other}"),
+        }
+    }
+
+    let make_steps = |n: usize| -> Vec<Value> {
+        (1..=n)
+            .map(|i| json!({"id": format!("s{i}"), "op": "step", "input": {"n": i}, "checks": {"1": [["result", "/ok", "=", true]]}}))
+            .collect()
+    };
+    let ports = |n: usize| -> Value {
+        Value::Object(
+            (1..=n)
+                .map(|i| {
+                    (
+                        format!("connector.port{i}"),
+                        json!({"action": "port.write", "world_pointer": "/ok"}),
+                    )
+                })
+                .collect(),
+        )
+    };
+    for (n_ports, n_steps, want_suffix) in [
+        (
+            10usize,
+            16usize,
+            Some("16 scenario steps (limit: 15) (10 simulated ports)."),
+        ),
+        (1, 16, Some("(1 simulated port).")),
+        (0, 16, None),
+        (16, 4, None),
+    ] {
+        let mut doc = json!({"entry_path": "prompts/ledger.prompt.md", "initial_world": {"ok": true}, "steps": make_steps(n_steps)});
+        if n_ports > 0 {
+            doc["simulation"] = ports(n_ports);
+        }
+        let res = evaluate_scenario_hygiene(&doc, "tests/p.json", ScenarioHygieneConfig::default());
+        assert_eq!(res.metrics().simulated_ports(), n_ports);
+        assert_eq!(res.is_oversized(), n_steps > 15);
+        if let Some(f) = res.finding() {
+            assert!(!f
+                .detail()
+                .to_lowercase()
+                .contains("default per-request cap"));
+            match want_suffix {
+                Some(s) => assert!(
+                    f.detail().ends_with(s) || f.detail().contains(s),
+                    "{}",
+                    f.detail()
+                ),
+                None => assert!(!f.detail().contains("simulated port"), "{}", f.detail()),
+            }
+        }
+    }
+}
+
+// test/core/lint/scenario-hygiene.test.mjs: merge-base trust (pdd prove path) vs everyday lint.
+#[test]
+fn scenario_hygiene_base_trust_rejects_working_tree_relaxation() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let steps: Vec<Value> = (1..=12)
+        .map(|i| json!({"id": format!("s{i}"), "op": "step", "input": {"n": i}, "checks": {"1": [["result", "/ok", "=", true]]}}))
+        .collect();
+    let scenario = json!({"entry_path": "prompts/ledger.prompt.md", "initial_world": {"balance": 100}, "steps": steps});
+    init_repo(
+        repo,
+        &[
+            ("prompts/ledger.prompt.md", "# Ledger\n\nApply one step.\n\n## Dependencies\n\nNone.\n"),
+            ("user_stories/ledger.md", "# Run ledger step\n\nAs an operator, I want ok.\n\n## Acceptance criteria\n\n1. Calling step returns ok true.\n"),
+            ("tests/ledger.json", &serde_json::to_string_pretty(&scenario).unwrap()),
+            ("pdd.json", "{\"lint\":{\"scenario\":{\"max_steps\":10},\"rules\":{\"scenario-oversized\":\"error\"}}}\n"),
+        ],
+    );
+    write(repo, "pdd.json", "{\"lint\":{\"scenario\":{\"max_steps\":50},\"rules\":{\"scenario-oversized\":\"error\"}}}\n");
+
+    let everyday = project(repo, Some("main"), false);
+    assert!(everyday.ok(), "{:?}", everyday.errors());
+    assert!(!everyday
+        .warnings()
+        .iter()
+        .any(|w| w.contains("[lint-config-untrusted]")));
+
+    let trusted = project(repo, Some("main"), true);
+    assert!(!trusted.ok());
+    assert!(
+        trusted
+            .errors()
+            .iter()
+            .any(|e| e.contains("[scenario-oversized]")),
+        "{:?}",
+        trusted.errors()
+    );
+    let untrusted: Vec<&String> = trusted
+        .warnings()
+        .iter()
+        .chain(trusted.notes().iter())
+        .filter(|w| w.contains("[lint-config-untrusted]"))
+        .collect();
+    assert!(
+        !untrusted.is_empty(),
+        "{:?} {:?}",
+        trusted.warnings(),
+        trusted.notes()
+    );
+    assert!(
+        untrusted
+            .iter()
+            .any(|w| w.contains("lint.scenario.max_steps")),
+        "{untrusted:?}"
+    );
+}
+
+// test/core/lint/lint-config.test.mjs
+#[test]
+fn project_lint_config_loads_rules_disable_scenario_notes_and_refuses_invalid() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("pdd.json"),
+        json!({"lint": {
+            "commands": ["echo ignored"],
+            "mutation_command": "echo ignored",
+            "disable": ["prompt-dependency-cycle"],
+            "rules": {"prompt-missing-title": "error"},
+            "scenario": {"max_steps": 20, "max_world_bytes": 32768}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let cfg = load_project_lint_config(dir.path());
+    assert!(cfg.is_configured());
+    assert!(cfg.config_errors().is_empty());
+    assert_eq!(
+        cfg.rule_severities()
+            .get("prompt-missing-title")
+            .map(String::as_str),
+        Some("error")
+    );
+    assert!(cfg.disabled_rules().contains("prompt-dependency-cycle"));
+    assert_eq!(cfg.scenario_config().max_steps(), Some(20));
+    assert_eq!(cfg.scenario_config().max_world_bytes(), Some(32768));
+    for key in ["lint.commands", "lint.mutation_command"] {
+        assert!(
+            cfg.notes().iter().any(|n| n.contains(key)),
+            "{key}: {:?}",
+            cfg.notes()
+        );
+    }
+
+    for bad in [
+        json!({"lint": {"rules": {"prompt-missing-title": "fatal"}}}),
+        json!({"lint": {"scenario": {"max_steps": 0}}}),
+    ] {
+        let c = load_project_lint_config_from_value(&bad);
+        assert!(c.is_configured());
+        assert_eq!(c.config_errors().len(), 1, "{bad}");
+        assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
+    }
+
+    let bad_json = tempdir().unwrap();
+    fs::write(bad_json.path().join("pdd.json"), "{ \"lint\": ").unwrap();
+    let c = load_project_lint_config(bad_json.path());
+    assert!(
+        c.json_errors().iter().any(|e| e.code() == "invalid-json"),
+        "{:?}",
+        c.json_errors().iter().map(|e| e.code()).collect::<Vec<_>>()
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside.json");
+        fs::write(&outside, "{\"lint\":{}}").unwrap();
+        let sym = tempdir().unwrap();
+        std::os::unix::fs::symlink(&outside, sym.path().join("pdd.json")).unwrap();
+        let c = load_project_lint_config(sym.path());
+        assert!(
+            c.config_errors()
+                .iter()
+                .chain(c.json_errors())
+                .any(|e| e.detail().contains("symlink")),
+            "{:?}",
+            c.config_errors()
+                .iter()
+                .chain(c.json_errors())
+                .map(|e| e.detail())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+// test/story-quality-lint.test.mjs
+#[test]
+fn story_path_selection_and_story_lint_structural_rules() {
+    for (path, want) in [
+        ("user_stories/place-order.md", true),
+        ("user_stories/journeys/J1-order.md", true),
+        ("pdd/stories/place-order.md", true),
+        ("examples/shop/user_stories/checkout.md", true),
+        ("user_stories/PLAN.md", false),
+        ("pdd/stories/PLAN.md", false),
+        ("user_stories/plan.md", false),
+        ("user_stories/README.md", false),
+        ("docs/story-guide.md", false),
+        ("../user_stories/escape.md", false),
+        ("/abs/user_stories/escape.md", false),
+    ] {
+        assert_eq!(is_lintable_story_path(path), want, "{path}");
+    }
+    for name in ["place-order.md", "unknown-item.md"] {
+        let text = fs::read_to_string(
+            repo_root()
+                .join("test/fixtures/harbor/user_stories")
+                .join(name),
+        )
+        .unwrap();
+        let res = lint_story(&text, &format!("user_stories/{name}"), true);
+        assert!(res.ok(), "{name}: {:?}", res.problems());
+    }
+    let domain = "# Pin Apple Silicon model release and transition draft => published\n\nAs a release engineer on macOS (Apple Silicon), I want to verify commit `0123456789abcdef0123456789abcdef01234567` and opcode `0x38` AST bitmask output, so that model releases stay reproducible.\n\n## Acceptance criteria\n\n1. Running `release promote` transitions status `draft => published` and prints header byte `0x38`.\n2. Output displays pinned revision and exits with code 0.\n\n```text\nstatus: draft => published\n```\n";
+    assert!(lint_story(domain, "user_stories/release-promote.md", true).ok());
+    let mut trailing = String::from("# Export report\n\nAs an analyst, I want a CSV download, so that I can open it.\n\n## Acceptance criteria\n\n1. Clicking Export downloads `report.csv`.\n2. Empty months download a header-only file.\n");
+    trailing.push_str(&"\n".repeat(40));
+    assert!(lint_story(&trailing, "user_stories/export-report.md", true).ok());
+
+    let missing = lint_story(
+        "# Update profile\n\nAs an account holder, I want profile saves, so that settings persist.",
+        "user_stories/missing-ac.md",
+        true,
+    );
+    assert!(!missing.ok());
+    let codes: Vec<&str> = missing.problems().iter().map(|p| p.code()).collect();
+    assert_eq!(codes, vec!["story-missing-criteria"]);
+    assert_eq!(missing.problems()[0].line(), 1);
+    let empty = lint_story(
+        "# Export receipt\n\nAs a shop owner, I want a receipt PDF.\n\n## Acceptance criteria\n\n## Rules to check\n\n- Totals match line items.\n",
+        "user_stories/empty-ac.md",
+        true,
+    );
+    assert!(empty
+        .problems()
+        .iter()
+        .any(|p| p.code() == "story-missing-criteria"));
+}
+
+// test/story-quality-lint.test.mjs: prompts/test/** is refused.
+#[test]
+fn test_prompt_paths_are_recognised() {
+    use pdd_core::ownership::is_test_prompt_path;
+    for bad in [
+        "prompts/test/calc.prompt.md",
+        "prompts/tests/unit/calc.prompt.md",
+        "prompts/__tests__/calc.prompt.md",
+        "test/calc.prompt.md",
+        "tests/calc.prompt.md",
+        "__tests__/calc.prompt.md",
+        "prompts/calc.test.prompt.md",
+        "prompts/calc.spec.prompt.md",
+    ] {
+        assert!(is_test_prompt_path(bad), "{bad}");
+    }
+    for ok in [
+        "prompts/bound.prompt.md",
+        "prompts/cli/test-selection.prompt.md",
+        "prompts/cli/compiled-test.prompt.md",
+        "test/fixtures/harbor/prompts/place_order.prompt.md",
+        "../prompts/test/escape.prompt.md",
+        "test/calc.test.mjs",
+    ] {
+        assert!(!is_test_prompt_path(ok), "{ok}");
+    }
+}
+
+// test/core/lint/tier0-structural-lint.test.mjs (Improvements 2 and 3)
+#[test]
+fn markdown_integrity_and_exact_case_relative_links() {
+    let fence = collect_markdown_integrity_findings(
+        "# Broken fence\n\n```json\n{ \"ok\": true",
+        "prompts/cut.prompt.md",
+    );
+    assert_eq!(fence.len(), 1);
+    assert_eq!(
+        (
+            fence[0].code(),
+            fence[0].default_severity(),
+            fence[0].line()
+        ),
+        ("truncated-markdown-fence", "error", 3)
+    );
+    let table = "# Truncated table\n\n| Operation | Input | Output |\n| --- | --- | --- |\n| create | `{ id }` | `{ ok: true }` |\n| delete | `{ id }` | O";
+    let t = collect_markdown_integrity_findings(table, "prompts/cut-table.prompt.md");
+    assert_eq!(t.len(), 1);
+    assert_eq!(
+        (t[0].code(), t[0].default_severity(), t[0].line()),
+        ("truncated-markdown-table", "warn", 6)
+    );
+    assert!(collect_markdown_integrity_findings(
+        &format!("{table}\n\n## Dependencies\nNone.\n"),
+        "p.prompt.md"
+    )
+    .is_empty());
+    let valid = "# Valid table\n\n| Operation | Pattern | Result |\n| --- | --- | --- |\n| match | `a \\| b` | `true` |\n\n```markdown\n| Ignored | Inside |\n| --- | --- |\n| cut\n```\n\n## Dependencies\nNone.";
+    assert!(collect_markdown_integrity_findings(valid, "p.prompt.md").is_empty());
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let main = "# Main\n\nSee [valid guide](../docs/Guide.md#intro) and [wrong case](../docs/guide.md) and [missing](../docs/ghost.md).\nInline code `[ignored](../docs/no-such-inline.md)` and:\nUse `foo [also ignored](../docs/no-such-multiline.md)\nbar` safely.\n<!-- [comment ignored](../docs/no-such-comment.md) -->\n```markdown\n[fenced ignored](../docs/no-such-fence.md)\n```\n\n## Dependencies\n- [helper exact](Helper.prompt.md)\n- [helper wrong case](helper.prompt.md)\n";
+    init_repo(
+        root,
+        &[
+            ("docs/Guide.md", "# Guide\n"),
+            (
+                "prompts/Helper.prompt.md",
+                "# Helper\n\n## Dependencies\nNone.\n",
+            ),
+            ("prompts/main.prompt.md", main),
+        ],
+    );
+    let visible: Vec<String> = [
+        "docs/Guide.md",
+        "prompts/Helper.prompt.md",
+        "prompts/main.prompt.md",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let findings = collect_prompt_dependency_findings_with_root(
+        &["prompts/main.prompt.md".to_string()],
+        &visible,
+        |p| fs::read_to_string(root.join(p)).ok(),
+        Some(root),
+    );
+    let deps: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code() == "broken-dependency-link")
+        .collect();
+    assert_eq!(
+        deps.len(),
+        1,
+        "{:?}",
+        findings.iter().map(|f| f.detail()).collect::<Vec<_>>()
+    );
+    assert!(
+        deps[0]
+            .detail()
+            .contains("actual path on disk is \"prompts/Helper.prompt.md\""),
+        "{}",
+        deps[0].detail()
+    );
+    let rels: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code() == "broken-relative-link")
+        .collect();
+    assert_eq!(
+        rels.len(),
+        2,
+        "{:?}",
+        rels.iter().map(|f| f.detail()).collect::<Vec<_>>()
+    );
+    assert!(rels.iter().any(|f| f.detail().contains("docs/guide.md")
+        && f.detail()
+            .contains("actual path on disk is \"docs/Guide.md\"")));
+    assert!(rels.iter().any(|f| f.detail().contains("docs/ghost.md")));
+    assert!(!findings.iter().any(|f| f.detail().contains("no-such-")));
+}
+
+// test/ai-lint-engine.test.mjs + agnostic-matrix Matrix 5 / Matrix 7
+#[test]
+fn ai_lint_cache_precedence_review_scope_and_candidate_verification() {
+    use pdd_lint::ai_lint::verify::resolve_ai_lint_cache_dir;
+    use std::collections::BTreeMap;
+    let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    for (pairs, want) in [
+        (
+            vec![
+                ("PDD_CACHE_DIR", "/tmp/c1"),
+                ("XDG_CACHE_HOME", "/tmp/x"),
+                ("PDD_STATE_DIR", "/tmp/s"),
+                ("HOME", "/tmp/h"),
+            ],
+            "/tmp/c1/lint",
+        ),
+        (
+            vec![
+                ("XDG_CACHE_HOME", "/tmp/x"),
+                ("PDD_STATE_DIR", "/tmp/s"),
+                ("HOME", "/tmp/h"),
+            ],
+            "/tmp/x/pdd/lint",
+        ),
+        (
+            vec![("PDD_STATE_DIR", "/tmp/s"), ("HOME", "/tmp/h")],
+            "/tmp/s/cache/lint",
+        ),
+        (vec![("HOME", "/tmp/h")], "/tmp/h/.cache/pdd/lint"),
+    ] {
+        assert_eq!(
+            resolve_ai_lint_cache_dir(&env(&pairs)),
+            Some(PathBuf::from(want))
+        );
+    }
+
+    // Review scope comes from the merge-base pdd.json, never from working-tree edits.
+    // Rust reads `lint.ai.review_scope` (JS read `review.scope`).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(
+        repo,
+        &[
+            ("pdd.json", "{\"lint\":{\"ai\":{\"review_scope\":{\"include\":[\"prompts/core/**\"],\"exclude\":[\"prompts/core/skip.prompt.md\"]}}}}\n"),
+            ("prompts/core/a.prompt.md", "# Core A\n\nRule A.\n\n## Dependencies\n\nNone.\n"),
+        ],
+    );
+    git(repo, &["checkout", "-q", "-b", "feat/tamper"]);
+    write(
+        repo,
+        "pdd.json",
+        "{\"lint\":{\"ai\":{\"review_scope\":{\"include\":[\"prompts/other/**\"]}}}}\n",
+    );
+    let scope = load_base_trusted_review_scope(repo, Some("main")).expect("merge-base scope");
+    assert_eq!(scope.include, vec!["prompts/core/**".to_string()]);
+    assert_eq!(
+        scope.exclude,
+        vec!["prompts/core/skip.prompt.md".to_string()]
+    );
+    assert!(load_base_trusted_review_scope(repo, Some("nonexistent-branch-ref")).is_none());
+
+    // cross_file == file is dropped; preserved ids never shift.
+    write(
+        repo,
+        "prompts/app.prompt.md",
+        "# App\n\nRule A: reject empty names.\nRule B: reject negative counts.\n",
+    );
+    let same = verify_candidate_findings(
+        repo,
+        &[
+            json!({"checklist": "trace", "severity": "medium", "file": "prompts/app.prompt.md", "line": 3, "quote": "Rule A: reject empty names.", "cross_file": "prompts/app.prompt.md", "cross_file_line": 4, "cross_file_quote": "Rule B: reject negative counts.", "message": "Same file.", "suggestion": "Fix."}),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(same.quote_verified, 0);
+    assert_eq!(same.dropped[0].reason, "same_cross_file");
+    let kept = verify_candidate_findings(
+        repo,
+        &[
+            json!({"id": "C1", "checklist": "contract", "severity": "high", "file": "prompts/app.prompt.md", "line": 3, "quote": "NO LONGER ON DISK", "message": "Stale.", "suggestion": "Fix."}),
+            json!({"id": "C2", "checklist": "contract", "severity": "high", "file": "prompts/app.prompt.md", "line": 4, "quote": "Rule B: reject negative counts.", "message": "Real.", "suggestion": "Fix."}),
+        ],
+        None,
+        true,
+    );
+    assert_eq!(kept.verified.len(), 1);
+    assert_eq!(kept.verified[0].id, "C2");
+}
