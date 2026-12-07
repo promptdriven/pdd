@@ -741,13 +741,18 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     ))
 }
 
-/// A failed live refresh falls back to the saved Cloud list when the failure is a short server problem.
+/// Shown after `pdd accounts` falls back to the saved Cloud list.
+pub const STALE_LIST_NOTE: &str =
+    "Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.";
+
+/// A failed live refresh falls back to the saved Cloud list when the failure is a short server
+/// problem. The `bool` is true when the list is the saved one.
 fn fetch_accounts_list_or_saved(
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(share::ListedAccounts, Option<&'static str>), CloudAccountsError> {
+) -> Result<(share::ListedAccounts, bool), CloudAccountsError> {
     let err = match fetch_accounts_list(cwd, env, true) {
-        Ok(listed) => return Ok((listed, None)),
+        Ok(listed) => return Ok((listed, false)),
         Err(err) => err,
     };
     let failure = match err.code() {
@@ -760,10 +765,7 @@ fn fetch_accounts_list_or_saved(
         return Err(err);
     }
     let listed = share::fetch_saved_accounts_list(cwd, env).map_err(|_| err)?;
-    Ok((
-        listed,
-        Some("Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old."),
-    ))
+    Ok((listed, true))
 }
 
 fn dispatch_accounts_inner(
@@ -773,7 +775,7 @@ fn dispatch_accounts_inner(
     match sub {
         "list" => {
             let now_ms = now_epoch_ms();
-            let (listed, stale_note) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
+            let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             let (accounts, pending_invites) = listed.into_parts();
             let current = read_cloud_accounts_state(input.env);
             let (accessible, updated) =
@@ -795,8 +797,8 @@ fn dispatch_accounts_inner(
                 })
                 .collect();
             let json_output = opt_flag(input.options, "--json");
-            if let (Some(note), true) = (stale_note, json_output) {
-                eprintln!("{note}");
+            if stale && json_output {
+                eprintln!("{STALE_LIST_NOTE}");
             }
             let mut msg = if json_output {
                 let payload = json!({
@@ -819,8 +821,8 @@ fn dispatch_accounts_inner(
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
-            if let (Some(note), false) = (stale_note, json_output) {
-                msg = format!("{msg}\n\n{note}");
+            if stale && !json_output {
+                msg = format!("{msg}\n\n{STALE_LIST_NOTE}");
             }
             Ok(AccountsCliResult::new(0, msg))
         }

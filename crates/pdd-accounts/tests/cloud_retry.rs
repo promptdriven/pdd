@@ -1,7 +1,7 @@
 //! Cloud Accounts retry rule: the shared case table (also read by
 //! `test/cloud-retry.test.mjs`) and the request loop against a scripted local server.
 
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue, STALE_LIST_NOTE};
 use pdd_accounts::cloud::client::{
     cloud_accounts_request, cloud_retry_delay_ms, list_cloud_accounts, should_retry_cloud_failure,
     CloudRequestOptions,
@@ -267,9 +267,9 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     }));
     let env = env_for(&origin, temp.path());
     let (exit, out) = run_list(&env, temp.path(), false);
-    assert_eq!(exit, 0, "{out}");
-    assert!(out.contains("cx-1"), "{out}");
-    assert!(out.contains("numbers may be old"), "{out}");
+    assert_eq!(exit, 0);
+    assert!(out.contains("cx-1"));
+    assert!(out.ends_with(STALE_LIST_NOTE));
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -288,7 +288,8 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     }));
     let env = env_for(&origin, temp.path());
     let (exit, out) = run_list(&env, temp.path(), true);
-    assert_eq!(exit, 0, "{out}");
+    assert_eq!(exit, 0);
+    assert!(!out.contains(STALE_LIST_NOTE), "the note goes to stderr");
     let parsed: Value = serde_json::from_str(&out).expect("stdout stays plain JSON");
     assert_eq!(parsed["accounts"][0]["label"], "cx-1");
 
