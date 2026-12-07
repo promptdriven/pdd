@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -39,7 +40,9 @@ def _reinstall_command() -> str:
         return "uv tool install --reinstall pdd-cli"
     if "pipx/venvs/" in prefix.as_posix():
         return "pipx upgrade-shared && pipx reinstall pdd-cli"
-    return "python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli"
+    executable = sys.executable or ("python" if os.name == "nt" else "python3")
+    python = subprocess.list2cmdline([executable]) if os.name == "nt" else shlex.quote(executable)
+    return f"{python} -m pip install -U pip && {python} -m pip install --force-reinstall pdd-cli"
 
 
 def _no_native_build(command: str) -> int:

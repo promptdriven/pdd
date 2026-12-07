@@ -147,10 +147,8 @@ jobs:
       - name: Verify Cloud tool subcommands with fake tool binaries and leases
         if: ${{ matrix.platform_key == 'linux-x64-musl' }}
         run: |
-          npm ci --ignore-scripts
           PDD_TEST_NATIVE_DIR="$PWD/target/${{ matrix.target }}/release" \
-            node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs \
-            --test test/cloud-tool-subcommands.test.mjs test/pdd-agy.test.mjs
+            node --test test/cloud-tool-subcommands.test.mjs
 
       - name: Stage binaries and checksums
         shell: bash

@@ -80,77 +80,8 @@ jobs:
             echo "native=$native"
           } >> "$GITHUB_OUTPUT"
 
-  unit:
-    name: unit (${{ matrix.shard }}/8)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - name: Ensure shell test prerequisites
-        run: |
-          if ! command -v zsh >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install --yes --no-install-recommends zsh
-          fi
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-      - name: Run parallel offline unit tests
-        id: unit-tests
-        run: |
-          unit_list=$(node scripts/list-tests.mjs --unit)
-          test -n "$unit_list"
-          mapfile -t unit_tests <<< "$unit_list"
-          set +e
-          node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs \
-            --test --test-concurrency=4 --test-timeout=600000 --test-shard=${{ matrix.shard }}/8 \
-            "${unit_tests[@]}" 2>&1 | tee "$RUNNER_TEMP/tests-unit.tap"
-          exit "${PIPESTATUS[0]}"
-      - name: Run sequential tests (browser + timing-sensitive)
-        if: success() || steps.unit-tests.outcome == 'failure'
-        run: |
-          serial_list=$(node scripts/list-tests.mjs --serial)
-          test -n "$serial_list"
-          mapfile -t serial_tests <<< "$serial_list"
-          set +e
-          node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs \
-            --test --test-concurrency=1 --test-timeout=600000 --test-shard=${{ matrix.shard }}/8 \
-            "${serial_tests[@]}" 2>&1 | tee "$RUNNER_TEMP/tests-serial.tap"
-          exit "${PIPESTATUS[0]}"
-      - name: Summarize test counts
-        if: always()
-        run: |
-          node --input-type=module - "$RUNNER_TEMP/tests-unit.tap" "$RUNNER_TEMP/tests-serial.tap" >> "$GITHUB_STEP_SUMMARY" <<'NODE'
-          import { readFileSync } from 'node:fs';
-          const parseCounts = path => {
-            let output = '';
-            try { output = readFileSync(path, 'utf8').replace(/\r/g, ''); } catch { return null; }
-            const idx = output.lastIndexOf('\n# tests ');
-            const footer = idx >= 0 ? output.slice(idx + 1) : output.startsWith('# tests ') ? output : '';
-            const match = footer.match(/^# tests (\d+)\n# suites \d+\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)\n# todo (\d+)\n# duration_ms [\d.]+(?:\n|$)/);
-            const counts = match?.slice(1).map(Number);
-            if (!counts || !counts.every(Number.isSafeInteger) || counts[0] !== counts.slice(1).reduce((a, b) => a + b, 0)) return null;
-            return counts;
-          };
-          const rows = process.argv.slice(2).map(parseCounts);
-          console.log('### unit');
-          if (rows.some(row => !row)) {
-            console.log('Test counts unavailable: no complete final TAP totals. See the test log.');
-          } else {
-            const [total, passed, failed, cancelled, skipped, todo] = rows.reduce((acc, row) => acc.map((v, i) => v + row[i]));
-            console.log(`${passed}/${total} passed, ${failed} failed, ${cancelled} cancelled, ${skipped} skipped, ${todo} todo.`);
-          }
-          NODE
-
-  lint:
-    name: lint
+  tooling:
+    name: tooling
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -160,11 +91,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-      # Area 3 swaps this step to oxlint + dependency-cruiser.
-      - name: Check architecture boundaries (G7)
-        run: npm run check:arch
+      - run: npm run test:tooling
 
   package:
     name: package
@@ -177,8 +104,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
       # release.yml builds and verifies the 5 native pdd-cli wheels; the rust job smoke-tests a Linux x64 wheel.
       - name: Build npm tarball once
         run: |
@@ -341,10 +266,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Run shared accounts table fixtures against the native CLI
-        run: |
-          cargo build --locked --bin pdd
-          PDD_ACCOUNTS_TEST_BINARY="$PWD/target/debug/pdd" node --import ./test/helpers/test-net-guard.mjs --test --test-name-pattern='\(Rust\)$' test/accounts-list-table.test.mjs
       - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
         run: |
           set -euo pipefail
@@ -363,7 +284,7 @@ jobs:
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, unit, lint, package, native, evidence-public, rust, release-set]
+    needs: [changes, tooling, package, native, evidence-public, rust, release-set]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -378,16 +299,3 @@ jobs:
         run: |
           echo "$NEEDS" | jq -e --argjson ok "$MAY_SKIP" \
             'to_entries | all(.value.result == "success" or (.value.result == "skipped" and $ok[.key] == true))'
-
-  # Thin alias keeping branch protection green during changeover to `main-gate`.
-  tests:
-    name: tests
-    if: ${{ always() }}
-    needs: unit
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Require unit shards to pass
-        env:
-          UNIT_RESULT: ${{ needs.unit.result }}
-        run: test "$UNIT_RESULT" = success

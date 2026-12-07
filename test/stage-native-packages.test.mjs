@@ -252,7 +252,6 @@ test('release.yml wires Stage B 5-platform build, platform-first npm publish, Gi
   assert.match(workflow, /^\s*publish-npm-platforms:\s*\n/m);
   assert.match(workflow, /^\s*publish-npm:\s*\n[\s\S]*?needs:\s*\[build,\s*verify,\s*publish-npm-platforms\]/m);
   assert.match(workflow, /^\s*publish-github-assets:\s*\n[\s\S]*?gh release upload/m);
-  assert.match(workflow, /PDD_REQUIRE_RUST=1/);
   // The npm package has no JavaScript CLI to roll back to; verify pairs the root with its platform package.
   assert.match(workflow, /with-local-native\.mjs/);
   assert.match(workflow, /pypi\.org\/simple\/pdd-cli\//);

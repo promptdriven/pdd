@@ -916,7 +916,10 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
             .unwrap()
             .join("package.json");
         fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
-        fs::write(native_manifest, "{}").unwrap();
+        let write_native_version = |version: &str| {
+            fs::write(&native_manifest, json!({"version": version}).to_string()).unwrap();
+        };
+        write_native_version(current);
         let write_bin = |file: &[u8]| {
             fs::write(&native_bin, file).unwrap();
             fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -957,6 +960,7 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                         write_bin(b"#!/bin/sh\nexit 0\n");
                     }
                     write_version(registry.unwrap());
+                    write_native_version(registry.unwrap());
                     "exit 0".into()
                 }
                 other => panic!("unexpected npm action {other}"),
@@ -1016,7 +1020,7 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
 #[test]
 fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_ones() {
     // Saved stdout of `npm view -g --prefix P @promptdriven/pdd@latest version --json --prefer-online`
-    // from npm 10.9, 11.21 and 12.2, shared with test/cli-update.test.mjs.
+    // from npm 10.9, 11.21 and 12.2.
     let fixtures =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
     let mut cases: Vec<(String, &str, &str)> = ["npm-10.json", "npm-11.json", "npm-12.json"]
@@ -1084,10 +1088,13 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
                 if let Some(platform) =
                     platform.filter(|_| args.iter().any(|a| a == "--include=optional"))
                 {
-                    write_fake_native_binary(
-                        &package.join("bin/native").join(platform).join("pdd"),
-                        b"#!/bin/sh\n",
-                    );
+                    let native = package.parent().unwrap().join(format!("pdd-{platform}"));
+                    write_fake_native_binary(&native.join("bin/pdd"), b"#!/bin/sh\n");
+                    fs::write(
+                        native.join("package.json"),
+                        json!({"version": installed}).to_string(),
+                    )
+                    .unwrap();
                 }
                 write_version(installed);
                 "exit 0".to_string()
@@ -1211,7 +1218,7 @@ fn npm_update_requires_the_platform_package_after_install() {
         ("macos", "aarch64") => ("darwin-arm64", "pdd"),
         _ => return,
     };
-    for npm_keeps_native in [true, false] {
+    for native_version in [Some("0.1.65"), Some("0.1.64"), None] {
         let tmp = tempdir().unwrap();
         let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
         fs::create_dir_all(&package).unwrap();
@@ -1228,13 +1235,17 @@ fn npm_update_requires_the_platform_package_after_install() {
             .join("node_modules/@promptdriven")
             .join(format!("pdd-{platform}"));
         let native_bin = native_dir.join("bin").join(binary);
-        let write_native = || {
+        let write_native = |version: &str| {
             fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
-            fs::write(native_dir.join("package.json"), "{}").unwrap();
+            fs::write(
+                native_dir.join("package.json"),
+                json!({"version": version}).to_string(),
+            )
+            .unwrap();
             fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
         };
-        write_native();
+        write_native("0.1.64");
 
         let installs = RefCell::new(Vec::new());
         let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
@@ -1250,8 +1261,8 @@ fn npm_update_requires_the_platform_package_after_install() {
                     installs.borrow_mut().push(args.to_vec());
                     // npm replaces the package; with optional packages off it drops the native one.
                     fs::remove_dir_all(&native_dir).unwrap();
-                    if npm_keeps_native {
-                        write_native();
+                    if let Some(version) = native_version {
+                        write_native(version);
                     }
                     write_version("0.1.65");
                     "exit 0".into()
@@ -1291,7 +1302,7 @@ fn npm_update_requires_the_platform_package_after_install() {
             "{installs:?}"
         );
         assert!(result.cli_updated);
-        if npm_keeps_native {
+        if native_version == Some("0.1.65") {
             assert_eq!(result.exit_code, 0, "{err}");
         } else {
             assert_eq!(result.exit_code, 1, "{err}");

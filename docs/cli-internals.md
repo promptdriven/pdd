@@ -229,7 +229,7 @@ The [Autopilot guide](AUTOPILOT.md) has the short path. The [CLI reference](cli.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-Autopilot ships nine bundled playbooks under `src/autopilot/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to your base branch so `origin/<base>` serves it.
+Autopilot ships nine bundled playbooks under `crates/pdd-autopilot/assets/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to your base branch so `origin/<base>` serves it.
 
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|

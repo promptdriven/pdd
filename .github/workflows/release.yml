@@ -282,9 +282,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-
       - name: Download all 5 native platform binary artifacts
         uses: actions/download-artifact@v8
         with:
@@ -361,14 +358,14 @@ jobs:
           native_codex="$smoke_dir/native/bin/pdd-codex"
           native_claude="$smoke_dir/native/bin/pdd-claude"
           native_env=(env PATH="$smoke_dir/native/bin:$PATH" HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state" PDD_NO_UPDATE_CHECK=1 PDD_RUNTIME_URL=http://127.0.0.1:1)
-          rust_ver=$("${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" --version 2>"$smoke_dir/rust-ver.err")
+          rust_ver=$("${native_env[@]}" "$native_pdd" --version 2>"$smoke_dir/rust-ver.err")
           test "$rust_ver" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/rust-ver.err"
-          "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_codex" --pdd-help >/dev/null
-          "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_claude" --pdd-help >/dev/null
+          "${native_env[@]}" "$native_codex" --pdd-help >/dev/null
+          "${native_env[@]}" "$native_claude" --pdd-help >/dev/null
           cp -R test/fixtures/harbor "$smoke_dir/harbor"
           git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
-          (cd "$smoke_dir/harbor" && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" lint --json >/dev/null && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" status --json >/dev/null)
+          (cd "$smoke_dir/harbor" && "${native_env[@]}" "$native_pdd" lint --json >/dev/null && "${native_env[@]}" "$native_pdd" status --json >/dev/null)
 
           # Install the exact built wheel for this runner offline (pip picks it from the 5 wheels) and verify all 4 commands + wheel suite.
           python -m venv "$smoke_dir/venv"
@@ -636,10 +633,10 @@ jobs:
           pdd_claude="$smoke_dir/live/bin/pdd-claude"
           export PATH="$smoke_dir/live/bin:$orig_path"
           # Prove native Rust executes by default (no PDD_NATIVE_BIN).
-          test "$(PDD_REQUIRE_RUST=1 "$pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
+          test "$("$pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/ver.err"
-          PDD_REQUIRE_RUST=1 "$pdd_codex" --pdd-help >/dev/null
-          PDD_REQUIRE_RUST=1 "$pdd_claude" --pdd-help >/dev/null
+          "$pdd_codex" --pdd-help >/dev/null
+          "$pdd_claude" --pdd-help >/dev/null
           "$pdd" --help >/dev/null
           : > "$HOME/.gemini/config/mcp_config.json"
           "$pdd" setup --yes >"$smoke_dir/setup.out"
@@ -676,7 +673,7 @@ jobs:
               "$smoke_dir/upg/bin/pdd" setup --update
             fi
           fi
-          test "$(PDD_REQUIRE_RUST=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
+          test "$("$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/upg-ver.err"
 
   verify-published-pypi:

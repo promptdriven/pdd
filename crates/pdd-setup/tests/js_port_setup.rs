@@ -86,7 +86,7 @@ fn sh(script: &str, cwd: &Path) -> ExecResult {
 }
 
 /// The npm platform package that `pdd update` requires after an install (nested layout).
-fn write_platform_package(pkg_root: &Path) {
+fn write_platform_package(pkg_root: &Path, version: &str) {
     let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
@@ -97,7 +97,10 @@ fn write_platform_package(pkg_root: &Path) {
     let native = pkg_root
         .join("node_modules/@promptdriven")
         .join(format!("pdd-{platform}"));
-    write(&native.join("package.json"), "{}");
+    write(
+        &native.join("package.json"),
+        &json!({"name": format!("@promptdriven/pdd-{platform}"), "version": version}).to_string(),
+    );
     make_exec(&native.join("bin/pdd"), "#!/bin/sh\nexit 0\n");
 }
 
@@ -304,7 +307,7 @@ fn volta_update_runs_volta_npm_without_prefix_and_with_a_scrubbed_env() {
     // A native entry: `pdd update` runs its `setup --update` (it never runs a .mjs entry).
     make_exec(&pkg.join("bin/pdd"), "#!/bin/sh\nexit 0\n");
     write_pkg_json(&pkg, "@promptdriven/pdd", "0.1.40", "bin/pdd");
-    write_platform_package(&pkg);
+    write_platform_package(&pkg, "0.1.40");
     let state = root.join("state");
     let mut env = env_of(&[
         ("HOME", &s(&root)),
@@ -334,7 +337,9 @@ fn volta_update_runs_volta_npm_without_prefix_and_with_a_scrubbed_env() {
                 .unwrap_or_else(|| format!("printf '\"%s\"' {}", release.borrow())),
             "install" => {
                 if install_reply.borrow().as_str() == "exit 0" {
-                    write_pkg_json(&pkg, "@promptdriven/pdd", &release.borrow(), "bin/pdd");
+                    let next_version = release.borrow().clone();
+                    write_pkg_json(&pkg, "@promptdriven/pdd", &next_version, "bin/pdd");
+                    write_platform_package(&pkg, &next_version);
                 }
                 install_reply.borrow().clone()
             }
@@ -460,7 +465,7 @@ fn legacy_volta_migration_never_uninstalls_without_a_readable_registry_version()
             }
             "install" => {
                 write_pkg_json(&scoped, "@promptdriven/pdd", "0.2.0", "bin/pdd.mjs");
-                write_platform_package(&scoped);
+                write_platform_package(&scoped, "0.2.0");
                 "exit 0".to_string()
             }
             other => panic!("unexpected npm action {other}"),
@@ -606,7 +611,7 @@ fn npm_update_delegates_setup_falls_back_to_upgrade_and_reports_failures() {
     let pkg = root.join("global/lib/node_modules/@promptdriven/pdd");
     make_exec(&pkg.join("bin/pdd"), "#!/bin/sh\nexit 0\n");
     write_pkg_json(&pkg, "@promptdriven/pdd", "0.1.50", "bin/pdd");
-    write_platform_package(&pkg);
+    write_platform_package(&pkg, "0.1.50");
     let state = root.join("state");
     let env = env_of(&[("HOME", &s(&root)), ("PDD_STATE_DIR", &s(&state))]);
     let cache = state.join("release-check.json");
