@@ -19,7 +19,7 @@ use crate::client::state::{
     load_batch, load_batch_summary, load_repo_state, load_run_receipt, save_batch,
     save_batch_summary, save_run_receipt, BatchRecord, BatchRow,
 };
-use crate::client::{is_terminal_job_state, RuntimeClient};
+use crate::client::{is_terminal_job_state, valid_browser_link, BrowserLinkKind, RuntimeClient};
 use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
 use pdd_core::discovery::{
@@ -495,10 +495,15 @@ pub(crate) fn run_read_mode(
                                 calls: doc.get("usage").and_then(|u| u.get("calls")).cloned(),
                                 accounting_complete: Some(is_terminal_job_state(state)),
                                 seconds: None,
-                                report_url: doc
-                                    .get("report_url")
-                                    .and_then(Value::as_str)
-                                    .map(String::from),
+                                report_url: doc.get("report_url").and_then(Value::as_str).and_then(
+                                    |u| {
+                                        valid_browser_link(
+                                            u,
+                                            client.origin(),
+                                            BrowserLinkKind::Report,
+                                        )
+                                    },
+                                ),
                                 engine_sha: doc
                                     .get("engine_sha")
                                     .and_then(Value::as_str)
@@ -533,13 +538,9 @@ pub(crate) fn run_read_mode(
                                 recovery_state: None,
                                 binding_plan: None,
                             };
-                            let out = render_text(
-                                &[row],
-                                None,
-                                doc.get("report_url").and_then(Value::as_str),
-                                opts.details,
-                                &[],
-                            );
+                            let valid_rep = row.report_url.clone();
+                            let out =
+                                render_text(&[row], None, valid_rep.as_deref(), opts.details, &[]);
                             let _ = write_stdout_epipe_safe(&out);
                         }
                         let st = doc
@@ -596,6 +597,8 @@ pub(crate) fn run_read_mode(
         return code;
     }
 
+    sanitize_batch_report_links(&mut record);
+
     let batch_deadline = opts.batch_deadline(Instant::now());
     let mut updated = false;
     let mut access_exit = None;
@@ -607,6 +610,9 @@ pub(crate) fn run_read_mode(
                 return err.exit_code();
             }
         };
+        let origin = record
+            .origin
+            .get_or_insert_with(|| client.origin().to_owned());
         for row in &mut record.rows {
             let Some(req_id) = open_request_id(row).map(str::to_owned) else {
                 continue;
@@ -664,7 +670,11 @@ pub(crate) fn run_read_mode(
                 .as_str()
                 .or_else(|| doc.pointer("/reason/message").and_then(Value::as_str))
                 .map(String::from);
-            row.report_url = doc["report_url"].as_str().map(String::from);
+            row.report_url = doc["report_url"]
+                .as_str()
+                .or_else(|| doc.pointer("/result/report_url").and_then(Value::as_str))
+                .and_then(|url| valid_browser_link(url, client.origin(), BrowserLinkKind::Report))
+                .and_then(|url| safe_report_url(Some(&url), Some(origin)));
             row.calls = doc.pointer("/usage/calls").cloned();
             row.accounting_complete = doc
                 .pointer("/usage/accounting_complete")
@@ -707,7 +717,10 @@ pub(crate) fn run_read_mode(
             });
         let refresh = updated || (saved.is_some() && !current);
         let raw_json = match saved {
-            Some(summary) if !refresh => summary.to_string(),
+            Some(mut summary) if !refresh => {
+                sanitize_saved_report_links(&mut summary, record.origin.as_deref());
+                summary.to_string()
+            }
             saved => render_saved_batch(&record, saved.as_ref(), &state_dir, real_root),
         };
         let output = crate::check::uncited::attach_uncited_to_json(
@@ -745,6 +758,36 @@ pub(crate) fn run_read_mode(
     };
     let _ = write_stdout_epipe_safe(&out);
     exit_code
+}
+
+pub(super) fn sanitize_batch_report_links(record: &mut BatchRecord) {
+    let origin = record.origin.as_deref();
+    record.report_url = safe_report_url(record.report_url.as_deref(), origin);
+    for row in &mut record.rows {
+        row.report_url = safe_report_url(row.report_url.as_deref(), origin);
+    }
+}
+
+fn safe_report_url(url: Option<&str>, origin: Option<&str>) -> Option<String> {
+    valid_browser_link(url?, origin?, BrowserLinkKind::Report)
+}
+
+pub(super) fn sanitize_saved_report_links(summary: &mut Value, origin: Option<&str>) {
+    if let Some(summary) = summary.as_object_mut() {
+        let url = safe_report_url(summary.get("report_url").and_then(Value::as_str), origin);
+        if let Some(url) = url {
+            summary.insert("report_url".to_owned(), Value::String(url));
+        } else {
+            summary.remove("report_url");
+        }
+        if let Some(rows) = summary.get_mut("rows").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(url) = row.get_mut("report_url") {
+                    *url = Value::from(safe_report_url(url.as_str(), origin));
+                }
+            }
+        }
+    }
 }
 
 fn open_request_id(row: &BatchRow) -> Option<&str> {

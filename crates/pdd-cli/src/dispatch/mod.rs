@@ -1,6 +1,7 @@
 //! Top-level CLI dispatcher wiring argument parsing, direct-target resolution,
 //! PATH diagnostics, all subcommands across M1–M6, and post-command skill sync / release notice.
 
+mod ai_lint;
 mod authoring;
 mod autopilot;
 mod ecosystem;

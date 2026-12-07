@@ -13,7 +13,10 @@ pub mod live_local;
 pub mod mcp;
 
 pub use check::{run_check, run_check_ext, run_request_mode, CheckOptions, CheckOptionsExt};
-pub use client::{check_runtime_health, HealthStatus, RuntimeClient};
+pub use client::{
+    check_runtime_health, is_safe_http_browser_url, refused_browser_link_message,
+    valid_browser_link, BrowserLinkKind, HealthStatus, RuntimeClient,
+};
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};
 pub use compiled_test::{run_compiled_test, run_compiled_test_ext, run_compiled_test_with_verbose};

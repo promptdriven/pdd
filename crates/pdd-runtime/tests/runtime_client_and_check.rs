@@ -967,10 +967,8 @@ fn read_reconciles_timed_out_rows_and_rewrites_the_summary() {
         assert_eq!(saved.rows[0].state, "passed");
         assert!(saved.rows[0].reason.is_none());
         assert!(saved.rows[0].reason_code.is_none());
-        assert_eq!(
-            saved.rows[0].report_url.as_deref(),
-            Some("https://example.com/report")
-        );
+        assert!(saved.rows[0].report_url.is_none());
+        assert!(saved.report_url.is_none());
         assert_eq!(saved.rows[0].accounting_complete, Some(true));
         let receipt = load_run_receipt(state.path(), batch, &req_id).unwrap();
         assert_eq!(receipt["usage"]["calls"], 2);
@@ -978,10 +976,8 @@ fn read_reconciles_timed_out_rows_and_rewrites_the_summary() {
         assert_eq!(summary["exit_code"], 0);
         assert_eq!(summary["rows"][0]["state"], "passed");
         assert!(summary["rows"][0]["reason"].is_null());
-        assert_eq!(
-            summary["rows"][0]["report_url"],
-            "https://example.com/report"
-        );
+        assert!(summary["rows"][0]["report_url"].is_null());
+        assert!(summary["report_url"].is_null());
         assert_eq!(server.requests().len(), 2);
     }
 }

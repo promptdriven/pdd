@@ -37,7 +37,7 @@ use crate::check::modes::{
 use crate::check::outcome::{
     client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
     format_sse_stage_progress, is_clause_table_invalid_request, lint_fail_closed,
-    maybe_promote_targeted_slice, post_error_batch_row, render_remote_lint_outcome_with_cap,
+    maybe_promote_targeted_slice, post_error_batch_row, render_remote_lint_outcome_with_origin,
     selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
@@ -400,7 +400,7 @@ pub fn run_check_ext(
         .collect();
 
     let selected_tests: Vec<MatchedTest> = if let Some(ref retry_batch) = opts.retry {
-        let prev = match load_batch(&state_dir, retry_batch) {
+        let mut prev = match load_batch(&state_dir, retry_batch) {
             Ok(b) => b,
             Err(msg) => {
                 write_stderr_safe(&format!("{msg}\n"));
@@ -463,22 +463,25 @@ pub fn run_check_ext(
             .map(|r| r.test.clone())
             .collect();
         if failed_paths.is_empty() {
+            modes::sanitize_batch_report_links(&mut prev);
+            let valid_prev_url = batch_report_url(&prev.rows);
             if opts.json {
-                let raw = if let Some(saved) = load_batch_summary(&state_dir, retry_batch) {
-                    serde_json::to_string(&saved).unwrap_or_else(|_| {
-                        let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
-                        render_json(&prev.rows, Some(retry_batch), first_url, &[])
-                    })
+                let raw = if let Some(mut saved) = load_batch_summary(&state_dir, retry_batch) {
+                    modes::sanitize_saved_report_links(&mut saved, prev.origin.as_deref());
+                    saved.to_string()
                 } else {
-                    let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
-                    render_json(&prev.rows, Some(retry_batch), first_url, &[])
+                    render_json(&prev.rows, Some(retry_batch), valid_prev_url, &[])
                 };
                 let with_u = uncited::attach_uncited_to_json(&raw, 0, &state_dir, &real_root);
                 let _ = write_stdout_epipe_safe(&format!("{with_u}\n"));
             } else {
-                let first_url = prev.rows.iter().find_map(|r| r.report_url.as_deref());
-                let base_text =
-                    render_text(&prev.rows, Some(retry_batch), first_url, opts.details, &[]);
+                let base_text = render_text(
+                    &prev.rows,
+                    Some(retry_batch),
+                    valid_prev_url,
+                    opts.details,
+                    &[],
+                );
                 let out_text = uncited::append_uncited_to_text(
                     &base_text,
                     0,
@@ -1075,16 +1078,19 @@ pub fn run_check_ext(
                         .get("engine_sha")
                         .and_then(Value::as_str)
                         .map(String::from),
-                    report_url: job
-                        .get("report_url")
-                        .and_then(Value::as_str)
-                        .map(String::from),
+                    report_url: job.get("report_url").and_then(Value::as_str).and_then(|u| {
+                        crate::client::valid_browser_link(
+                            u,
+                            client.origin(),
+                            crate::client::BrowserLinkKind::Report,
+                        )
+                    }),
                     cached_at_secs: now_epoch_secs(),
                 },
             );
         }
         if opts.lint_only || state != "passed" || fail_closed.is_some() {
-            return render_remote_lint_outcome_with_cap(
+            return render_remote_lint_outcome_with_origin(
                 &real_root,
                 &found,
                 &selected_tests,
@@ -1092,6 +1098,7 @@ pub fn run_check_ext(
                 &batch_id,
                 &job,
                 opts.max_calls,
+                Some(client.origin()),
                 opts.json,
             );
         }
@@ -1569,6 +1576,7 @@ pub fn run_check_ext(
                 restarted_once,
                 cap,
                 &clause_index,
+                client.origin(),
             );
             row.request_ids = all_req_ids.clone();
             if maybe_promote_targeted_slice(&mut row, &job, &eligible_targeted_slices) {

@@ -721,6 +721,7 @@ fn live_local_bad_manifest_files_and_incompatible_flags_exit_2_without_network()
 
 #[derive(Clone, Debug)]
 struct PdReq {
+    origin: String,
     method: String,
     path: String,
     bearer: Option<String>,
@@ -789,6 +790,7 @@ fn pd_read(stream: &mut TcpStream) -> Option<PdReq> {
         body.extend_from_slice(&tmp[..n]);
     }
     Some(PdReq {
+        origin: format!("http://{}", stream.local_addr().ok()?),
         method: first.first()?.clone(),
         path: first.get(1)?.clone(),
         bearer,
@@ -955,13 +957,13 @@ fn pd_try_server(features: &'static [&'static str]) -> PdServer {
         if r.method == "POST" && r.path == "/v1/try" {
             return (
                 200,
-                json!({"state": "completed", "result": {"id": PD_TRY_ID, "url": "https://try.example.invalid/1"}}).to_string(),
+                json!({"state": "completed", "result": {"id": PD_TRY_ID, "url": format!("{}/s/{PD_TRY_ID}/", r.origin)}}).to_string(),
             );
         }
         if r.method == "POST" && r.path.ends_with("/reopen") {
             return (
                 200,
-                json!({"state": "completed", "result": {"url": "https://try.example.invalid/1"}})
+                json!({"state": "completed", "result": {"url": format!("{}/s/{PD_TRY_ID}/", r.origin)}})
                     .to_string(),
             );
         }
