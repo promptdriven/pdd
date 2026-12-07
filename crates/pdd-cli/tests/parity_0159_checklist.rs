@@ -498,6 +498,39 @@ fn item3_3825_vector_export_help_visibility_and_step_chain_preservation() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn lint_refuses_invalid_workspace_policy() {
+    let tmp = tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    init_git(&dir);
+    write_file(&dir, "prompts/hello.prompt.md", "# Hello\n\nSay hello.\n");
+    for (policy, expected) in [
+        ("{invalid", 2),
+        (r#"{"allowed_paths":"prompts/"}"#, 2),
+        (r#"{"allowed_paths":["prompts/"]}"#, 0),
+    ] {
+        write_file(&dir, "pdd-workspace.json", policy);
+        let (code, out, err) = run_pdd(&dir, &["lint"], &[]);
+        assert_eq!(code, expected, "{out}\n{err}");
+        if expected == 2 {
+            assert!(err.contains("workspace-config-invalid"), "{err}");
+            for args in [&["lint", "--json"][..], &["lint", "--local", "--json"][..]] {
+                let (json_code, json_out, json_err) = run_pdd(&dir, args, &[]);
+                assert_eq!(json_code, 2, "{json_out}\n{json_err}");
+                assert!(json_err.is_empty(), "{json_err}");
+                let doc: Value = serde_json::from_str(&json_out).expect("lint failure JSON");
+                assert_eq!(doc["schema_version"], "pdd.local-lint.v1");
+                assert_eq!(doc["exit_code"], 2);
+                assert_eq!(doc["ok"], false);
+                assert!(doc["problems"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace-config-invalid"));
+            }
+        }
+    }
+}
+
+#[test]
 fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_story() {
     let tmp = tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
@@ -508,7 +541,17 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
             serde_json::to_string_pretty(&json!({
                 "status": "draft",
                 "prose_sha256": sha,
-                "entries": [{ "operation": "calc", "input_schema": { "type": "object" }, "result_schema": { "type": "object" }, "errors": [] }],
+                "entries": [{
+                    "operation": "calc",
+                    "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+                    "result_schema": {
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" }, "subtotal": { "type": "integer" }, "total": { "type": "integer" } },
+                        "required": ["ok", "subtotal", "total"],
+                        "additionalProperties": false
+                    },
+                    "errors": []
+                }],
                 "calls": [],
                 "resources": [],
                 "limits": { "max_steps": 1, "max_model_calls": 1 }
@@ -528,34 +571,30 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "user_stories/invoice.md",
         "# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n",
     );
-    write_file(
-        &dir,
-        "tests/invoice.json",
-        &serde_json::to_string_pretty(&json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": "user_stories/invoice.md",
-            "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
-            "initial_world": {},
-            "steps": [{
-                "step_id": "s1",
-                "entry_path": "prompts/invoice.prompt.md",
-                "operation": "calc",
-                "input": {},
-                "checks": [{
-                    "criterion_id": "AC1",
-                    "target": "result",
-                    "path": "",
-                    "op": "integer_relation",
-                    "value": {
-                        "compare": "eq",
-                        "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
-                        "right": { "field": "/total" }
-                    }
-                }]
+    let mut compiled_invoice = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/invoice.md",
+        "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
+        "initial_world": {},
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/invoice.prompt.md",
+            "operation": "calc",
+            "input": {},
+            "checks": [{
+                "criterion_id": "AC1",
+                "target": "result",
+                "path": "",
+                "op": "integer_relation",
+                "value": {
+                    "compare": "eq",
+                    "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
+                    "right": { "field": "/total" }
+                }
             }]
-        }))
-        .unwrap(),
-    );
+        }]
+    });
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(
         &dir,
         "runtime/user_stories/nested.md",
@@ -578,7 +617,7 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         }))
         .unwrap(),
     );
-    // Nested Short JSON scenario omitting story_path must ALSO trigger pdd-no-story.
+    // Short JSON infers its Story. Its invalid relation must be refused by the compiler.
     write_file(
         &dir,
         "runtime/user_stories/nested_short.md",
@@ -593,7 +632,11 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
                 "id": "s1",
                 "op": "calc",
                 "input": {},
-                "checks": [["AC1", "result", "/ok", "=", true]]
+                "checks": [["AC1", "result", "", "integer_relation", {
+                    "compare": "eq",
+                    "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
+                    "right": { "field": "/total" }
+                }]]
             }]
         }))
         .unwrap(),
@@ -613,43 +656,29 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         }),
         "missing compiled pdd-no-story: {problems:?}"
     );
-    assert!(
-        problems.iter().any(|p| p.as_str().is_some_and(|s| s
-            .contains("runtime/tests/nested_short.json")
-            && s.contains("pdd-no-story"))),
-        "missing Short JSON pdd-no-story: {problems:?}"
-    );
+    let findings = bad_doc["findings"].as_array().unwrap();
+    assert!(!findings
+        .iter()
+        .any(|f| f["path"] == "runtime/tests/nested_short.json" && f["code"] == "pdd-no-story"));
 
-    // Fix all 4 -> offline pdd lint passes cleanly!
+    for path in ["tests/invoice.json", "runtime/tests/nested_short.json"] {
+        assert!(
+            findings.iter().any(|f| {
+                f["path"] == path
+                    && f["code"] == "compact-scenario-compile"
+                    && f["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("integer_relation"))
+            }),
+            "missing integer_relation refusal for {path}: {findings:?}"
+        );
+    }
+
+    // Correcting each input clears the lint errors.
+    compiled_invoice["steps"][0]["checks"][0]["value"]["left"]["sum"] =
+        json!([{ "field": "/subtotal" }, { "integer": "1" }]);
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&real_sha));
-    write_file(
-        &dir,
-        "tests/invoice.json",
-        &serde_json::to_string_pretty(&json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": "user_stories/invoice.md",
-            "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
-            "initial_world": {},
-            "steps": [{
-                "step_id": "s1",
-                "entry_path": "prompts/invoice.prompt.md",
-                "operation": "calc",
-                "input": {},
-                "checks": [{
-                    "criterion_id": "AC1",
-                    "target": "result",
-                    "path": "",
-                    "op": "integer_relation",
-                    "value": {
-                        "compare": "eq",
-                        "left": { "sum": [{ "field": "/subtotal" }, { "integer": "1" }] },
-                        "right": { "field": "/total" }
-                    }
-                }]
-            }]
-        }))
-        .unwrap(),
-    );
     write_file(
         &dir,
         "runtime/tests/nested.json",
@@ -672,7 +701,6 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         &dir,
         "runtime/tests/nested_short.json",
         &serde_json::to_string_pretty(&json!({
-            "story_path": "runtime/user_stories/nested_short.md",
             "entry_path": "prompts/invoice.prompt.md",
             "steps": [{
                 "id": "s1",
