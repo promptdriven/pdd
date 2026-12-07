@@ -106,7 +106,7 @@ async function sameRun(argvs, options) {
 
 test('pdd lint runs offline cleanly, pdd test rejects --lint with exit 2, and direct stop refuses unknown open sessions cleanly', async t => {
   const setup = harbor(t);
-  const options = () => ({ cwd: setup.repo, env: { HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: 'http://127.0.0.1:9', PATH: '/usr/bin:/bin' } });
+  const options = () => ({ cwd: setup.repo, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: 'http://127.0.0.1:9', PATH: '/usr/bin:/bin' } });
   const [offline] = await sameRun([[LINT, '--json']], options);
   assert.equal(offline.code, 0, offline.stderr);
   assert.equal(offline.stderr, '');
@@ -134,7 +134,7 @@ test('pdd mcp stdout carries only MCP messages', t => {
   const input = [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
     { jsonrpc: '2.0', id: 2, method: 'tools/list' }].map(message => JSON.stringify(message)).join('\n') + '\n';
   const result = spawnSync(process.execPath, [join(root, 'bin/pdd.mjs'), 'mcp'], { cwd: setup.repo, input, encoding: 'utf8', timeout: 20000,
-    env: { HOME: setup.home, PDD_STATE_DIR: setup.state, PATH: '/usr/bin:/bin' } });
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: setup.home, PDD_STATE_DIR: setup.state, PATH: '/usr/bin:/bin' } });
   assert.equal(result.status, 0, result.stderr);
   const rows = result.stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(rows.map(row => [row.jsonrpc, row.id]), [['2.0', 1], ['2.0', 2]]);

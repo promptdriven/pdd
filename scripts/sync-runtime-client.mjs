@@ -185,14 +185,20 @@ export function scrubSubprocessEnv(env = process.env) {
   return clean;
 }
 
+// src/ keeps runtime-client as a dev dependency; older manifests list it under dependencies.
+function runtimeClientSection(pkg) {
+  return Object.keys(pkg.devDependencies ?? {}).some(name => name.endsWith('/runtime-client')) ? 'devDependencies' : 'dependencies';
+}
+
 export function discoverRuntimeClientPackage(root = DEFAULT_ROOT) {
   const pkgPath = join(root, 'package.json');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-  const packageName = Object.keys(pkg.dependencies ?? {}).find(name => name.endsWith('/runtime-client')) ?? null;
+  const section = runtimeClientSection(pkg);
+  const packageName = Object.keys(pkg[section] ?? {}).find(name => name.endsWith('/runtime-client')) ?? null;
   if (!packageName) {
     throw new Error(`Could not find a */runtime-client dependency in ${pkgPath}.`);
   }
-  const rawSpec = pkg.dependencies[packageName];
+  const rawSpec = pkg[section][packageName];
   const spec = parseVersionSpec(rawSpec);
   if (!spec) {
     throw new Error(`Unsupported version spec ${JSON.stringify(rawSpec)} for ${packageName} in ${pkgPath}. Expected X.Y.Z or ^X.Y.Z.`);
@@ -353,11 +359,12 @@ export function verifyLockfileIntegrity({
   const pkgPath = join(root, 'package.json');
   const lockPath = join(root, 'package-lock.json');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-  const actualSpec = pkg.dependencies?.[packageName];
+  const section = runtimeClientSection(pkg);
+  const actualSpec = pkg[section]?.[packageName];
   const problems = [];
 
   if (actualSpec !== expectedSpec) {
-    problems.push(`package.json dependencies["${packageName}"] is ${JSON.stringify(actualSpec)}, expected ${JSON.stringify(expectedSpec)}.`);
+    problems.push(`package.json ${section}["${packageName}"] is ${JSON.stringify(actualSpec)}, expected ${JSON.stringify(expectedSpec)}.`);
   }
   const parsedSpec = parseVersionSpec(actualSpec);
   if (!parsedSpec || !versionSatisfiesSpec(expectedVersion, parsedSpec)) {
@@ -370,7 +377,7 @@ export function verifyLockfileIntegrity({
   }
 
   const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-  const rootDepSpec = lock?.packages?.['']?.dependencies?.[packageName];
+  const rootDepSpec = lock?.packages?.['']?.[section]?.[packageName];
   if (rootDepSpec !== expectedSpec) {
     problems.push(`package-lock.json root dependency is ${JSON.stringify(rootDepSpec)}, expected ${JSON.stringify(expectedSpec)}.`);
   }
@@ -441,7 +448,8 @@ export function applyRuntimeClientUpdate({
 
   try {
     const pkg = JSON.parse(origPkg);
-    pkg.dependencies = { ...pkg.dependencies, [packageName]: desiredSpec };
+    const section = runtimeClientSection(pkg);
+    pkg[section] = { ...pkg[section], [packageName]: desiredSpec };
     writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
 
     const npmArgs = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--registry', registryBase];

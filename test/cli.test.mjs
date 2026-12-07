@@ -182,7 +182,7 @@ test('3578 pdd lint --local enforces default-on structural errors without pdd.js
   execFileSync('git', ['add', '.'], { cwd: repo });
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
 
-  const env = { HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' };
   const errOut = capture(), errErr = capture();
   const failCode = await runPdd(['lint', '--local'], { cwd: repo, env, stdout: errOut, stderr: errErr });
   assert.equal(failCode, 1);
@@ -233,7 +233,7 @@ test('3537 CLI: pdd --help omits approve, pdd approve exits 2 cleanly, and lefto
   execFileSync('git', ['add', '.'], { cwd: repo, env: gitEnv });
   execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo, env: gitEnv });
 
-  const env = { PATH: process.env.PATH, HOME: home, PDD_STATE_DIR: state };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: process.env.PATH, HOME: home, PDD_STATE_DIR: state };
   const lintRes = spawnSync(process.execPath, [bin, 'lint', '--local'], { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
   assert.equal(lintRes.status, 0, `lint stderr: ${lintRes.stderr}\nstdout: ${lintRes.stdout}`);
 

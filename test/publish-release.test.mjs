@@ -104,7 +104,7 @@ function writeExecutable(path, content) {
 test('#3533 package.json wires release:publish, parsePublishArgs uses parseArgs and traps swallowed npm flags', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const publishSource = readFileSync(publishScript, 'utf8');
-  const expectedRuntimeClientPkg = Object.keys(pkg.dependencies ?? {}).find(name => name.endsWith('/runtime-client'));
+  const expectedRuntimeClientPkg = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).find(name => name.endsWith('/runtime-client'));
   assert.ok(expectedRuntimeClientPkg, 'package.json must pin a runtime-client dependency');
   assert.equal(RUNTIME_CLIENT_PKG, expectedRuntimeClientPkg);
   assert.doesNotMatch(publishSource, /runtime-seam\.mjs/, 'publish-release.mjs must not load src/runtime-seam.mjs');

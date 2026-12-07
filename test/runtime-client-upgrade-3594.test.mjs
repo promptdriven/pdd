@@ -165,13 +165,13 @@ function makeReconciliationBody(requestId, overrides = {}) {
 test('#3431 / #3594: runtime-client >= 1.1.1 uses exact or same-major caret semver with verified lockfile, accepts pdd-bindings.json without stories, and supports bounded pdd-workspace.json', async t => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
-  const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
+  const pinned = pkg.devDependencies[RUNTIME_CLIENT_PKG];
   const locked = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`];
   assert.equal(typeof pinned, 'string');
   assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver, got ${JSON.stringify(pinned)}`);
   const floor = pinned.replace(/^\^/, '');
   assert.ok(compareExactSemver(floor, '1.1.1') >= 0, `expected runtime-client floor >= 1.1.1, got ${pinned}`);
-  assert.equal(lockfile.packages[''].dependencies[RUNTIME_CLIENT_PKG], pinned);
+  assert.equal(lockfile.packages[''].devDependencies[RUNTIME_CLIENT_PKG], pinned);
   assert.match(locked.version, /^\d+\.\d+\.\d+$/);
   if (pinned.startsWith('^')) {
     assert.equal(locked.version.split('.')[0], floor.split('.')[0], 'caret lockfile must stay on same major');
@@ -707,7 +707,7 @@ test('#3594: pdd test --reconcile exercises real >= 1.1.1 read-only HTTP reconci
 test('#3594: checkRuntimeClientParity validates real repo package.json (exact or same-major caret >= 1.1.1) cleanly offline', () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
-  const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
+  const pinned = pkg.devDependencies[RUNTIME_CLIENT_PKG];
   const lockedVersion = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`].version;
   assert.match(pinned, /^\^?\d+\.\d+\.\d+$/);
   const floor = pinned.replace(/^\^/, '');

@@ -18,7 +18,7 @@ function fixture(t) {
   // The normal config fixture has no symlink ancestors, including macOS /var.
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-mcp-setup-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const env = { HOME: home, PATH: '', CODEX_HOME: join(home, 'custom-codex'), CLAUDE_CONFIG_DIR: join(home, 'custom-claude') };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '', CODEX_HOME: join(home, 'custom-codex'), CLAUDE_CONFIG_DIR: join(home, 'custom-claude') };
   mkdirSync(env.CODEX_HOME); mkdirSync(env.CLAUDE_CONFIG_DIR);
   mkdirSync(join(home, '.gemini/antigravity-cli'), { recursive: true });
   mkdirSync(join(home, '.gemini/config'), { recursive: true });
@@ -99,7 +99,7 @@ test('MCP setup declines empty, n, yes, EOF and noninteractive input without cre
   const cleanHome = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-mcp-noagy-')));
   t.after(() => rmSync(cleanHome, { recursive: true, force: true }));
   mkdirSync(join(cleanHome, '.gemini/config/skills'), { recursive: true });
-  assert.equal(await setupAgentMcp({ env: { HOME: cleanHome, PATH: '' } }, { ...f.ports, yes: true }), 0);
+  assert.equal(await setupAgentMcp({ env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: cleanHome, PATH: '' } }, { ...f.ports, yes: true }), 0);
   assert.equal(existsSync(join(cleanHome, '.gemini/config/mcp_config.json')), false, 'bare ~/.gemini/config must not create mcp_config.json');
 });
 test('MCP setup isolates malformed configs and symlinks per agent, updates stale PDD entries preserving custom keys, and rejects non-PDD conflicts', async t => {
@@ -147,7 +147,7 @@ test('MCP setup detects intervening config edits and applies none of its preview
   assert.match(f.errors(), /changed after the preview/);
 });
 test('pdd mcp dispatches current repo and streams without stdout diagnostics', async () => {
-  let out = '', err = ''; const stdin = {}; const env = { HOME: '/unused', PATH: '' };
+  let out = '', err = ''; const stdin = {}; const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: '/unused', PATH: '' };
   const stdout = { write: text => { out += text; } }, stderr = { write: text => { err += text; } };
   assert.equal(await runPdd(['mcp'], { cwd: '/repo', env, stdin, stdout, stderr, mcpServer: { runMcp(input, ports) {
     assert.deepEqual(input, { cwd: '/repo', env }); assert.deepEqual(ports, { stdin, stdout, stderr }); return 0;
@@ -164,7 +164,7 @@ test('MCP setup respects normal agent homes and detects executables without runn
   for (const name of ['codex', 'claude', 'gemini']) {
     const file = join(bin, name); writeFileSync(file, '#!/bin/sh\nexit 99\n'); chmodSync(file, 0o755);
   }
-  const env = { HOME: f.home, PATH: bin };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: f.home, PATH: bin };
   assert.equal(await setupAgentMcp({ env }, { ...f.ports, confirm: () => ' Y ' }), 0);
   assert.ok(existsSync(join(f.home, '.codex/config.toml')));
   assert.ok(existsSync(join(f.home, '.claude.json')));
@@ -363,7 +363,7 @@ test('#3645 UX polish: compact [y/N/d] summary, interactive details toggle (TTY 
     let out = '', err = '';
     stdout.on('data', chunk => { out += chunk.toString('utf8'); });
     const pending = setupAgentMcp(
-      { env: { HOME: home, PATH: '' } },
+      { env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '' } },
       { stdin, stdout, stderr: { write: s => { err += s; } } },
     );
     stdin.write('d\ny\n');

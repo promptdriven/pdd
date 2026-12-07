@@ -86,7 +86,7 @@ for(const key of ['spawn','spawnSync','exec','execSync','execFile','execFileSync
 for(const key of ['readFileSync','readdirSync','statSync','lstatSync','existsSync','accessSync','opendirSync','writeFileSync','mkdirSync','cpSync']){
   const original=fs[key];fs[key]=function(path,...rest){if(String(path)===home||String(path).startsWith(home+'/'))stop('fs.'+key+' in HOME')();return original.call(this,path,...rest);};}
 syncBuiltinESMExports();`);
-  const env = { HOME: home, PATH: '', CLAUDE_CONFIG_DIR: '' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '', CLAUDE_CONFIG_DIR: '' };
   for (const argv of [...ROOT_HELP, TOPIC]) {
     const result = spawnSync(process.execPath, ['--import', guard, join(root, 'bin', 'pdd.mjs'), ...argv], { cwd, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 0, `${argv.join(' ')}: ${result.stderr}`); assert.equal(result.stderr, '', argv.join(' '));

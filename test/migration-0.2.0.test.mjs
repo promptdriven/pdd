@@ -75,7 +75,7 @@ test('0.1.42 -> 0.2.0 skill sync removes marked split skills (including under Cl
 
   // 1. setupSkills installs /pdd in Codex, skips copying /pdd into plugin-managed Claude,
   //    AND STILL cleans marked retired split skills in BOTH Codex and plugin-managed Claude!
-  const results = setupSkills({ packageRoot: ROOT, cwd: sandbox, home, env: { HOME: home, PATH: '' } });
+  const results = setupSkills({ packageRoot: ROOT, cwd: sandbox, home, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '' } });
   const codex = results.find(r => r.agent === 'Codex');
   const claude = results.find(r => r.agent === 'Claude');
   assert.ok(codex && claude);
@@ -109,7 +109,7 @@ test('spawned bin/pdd.mjs workflow status prints actionable migration pointer to
   const home = tempDir(t, 'pdd-mig-wf-home-');
   const res = spawnSync(process.execPath, [BIN, 'workflow', 'status'], {
     cwd: home,
-    env: { HOME: home, PDD_STATE_DIR: join(home, 'state'), PATH: process.env.PATH },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PDD_STATE_DIR: join(home, 'state'), PATH: process.env.PATH },
     encoding: 'utf8',
     timeout: 15000,
   });
@@ -125,7 +125,7 @@ test('spawned bin/pdd.mjs workflow status prints actionable migration pointer to
 test('spawned bin/pdd.mjs lint, lint --diff, native Story lint STORY, and prove --base --test --expect run end-to-end offline', t => {
   const repo = tempDir(t, 'pdd-mig-e2e-repo-');
   const home = tempDir(t, 'pdd-mig-e2e-home-');
-  const env = { HOME: home, PDD_STATE_DIR: join(home, 'state'), PATH: process.env.PATH, PDD_RUNTIME_URL: 'http://127.0.0.1:9' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PDD_STATE_DIR: join(home, 'state'), PATH: process.env.PATH, PDD_RUNTIME_URL: 'http://127.0.0.1:9' };
 
   mkdirSync(join(repo, 'prompts'), { recursive: true });
   mkdirSync(join(repo, 'src'), { recursive: true });

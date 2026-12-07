@@ -2891,13 +2891,13 @@ test('SEAM25: runtime client uses exact or same-major caret public npm release w
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
   const name = '@promptdriven/runtime-client';
-  const pinned = manifest.dependencies[name];
+  const pinned = manifest.devDependencies[name];
   const locked = lockfile.packages[`node_modules/${name}`];
   assert.equal(typeof pinned, 'string');
   assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver for ${name}, got ${JSON.stringify(pinned)}`);
   const floor = pinned.replace(/^\^/, '');
   assert.ok(compareExactSemver(floor, '1.1.1') >= 0, `expected ${name} >= 1.1.1, got ${pinned}`);
-  assert.equal(lockfile.packages[''].dependencies[name], pinned);
+  assert.equal(lockfile.packages[''].devDependencies[name], pinned);
   assert.match(locked.version, /^\d+\.\d+\.\d+$/);
   if (pinned.startsWith('^')) {
     assert.equal(locked.version.split('.')[0], floor.split('.')[0], `caret lockfile must stay on same major for ${name}`);

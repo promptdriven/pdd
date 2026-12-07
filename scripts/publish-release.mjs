@@ -18,7 +18,8 @@ const DEFAULT_PYPI_BASE_URL = 'https://pypi.org';
 function readRuntimeClientPackageName(root = DEFAULT_ROOT) {
   try {
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    return Object.keys(pkg.dependencies ?? {}).find(name => name.endsWith('/runtime-client')) ?? null;
+    // src/ keeps runtime-client as a dev dependency; the npm package no longer ships it.
+    return Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).find(name => name.endsWith('/runtime-client')) ?? null;
   } catch {
     return null;
   }
