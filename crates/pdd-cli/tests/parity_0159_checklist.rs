@@ -12,7 +12,7 @@
 use pdd_cli::{parse_argv, render_help};
 use pdd_core::prompt_meta::prose_sha256;
 use pdd_lint::vector_export::{export_formal_vectors, VectorExportOptions};
-use pdd_prove::formal::inspect_formal_file_binding_with_declared;
+use pdd_prove::formal::inspect_formal_file_binding;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -320,6 +320,11 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         "tests/declared_only.formal.test.mjs",
         "// bound via verify.formal_targets\nconsole.log('ok');\n",
     );
+    write_file(
+        &repo,
+        "pdd.json",
+        r#"{ "verify": { "formal_targets": ["src/calc/core.py"] } }"#,
+    );
 
     let all_files: Vec<String> = [
         "src/calc/__init__.py",
@@ -338,7 +343,7 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         "tests/test_backslash_formal.py",
         "tests/cross_lang.formal.test.mjs",
     ] {
-        let b = inspect_formal_file_binding_with_declared(&repo, f, &[], Some(&all_files), None);
+        let b = inspect_formal_file_binding(&repo, f, &[], Some(&all_files));
         assert!(b.code_bound, "expected code_bound for {f}: {b:?}");
         assert!(
             b.imported_production_modules
@@ -348,21 +353,16 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         );
     }
 
-    let declared = vec!["src/calc/core.py".to_string()];
-    let b_decl = inspect_formal_file_binding_with_declared(
+    // `verify.formal_targets` is not binding evidence: a file with no import or subprocess
+    // reference to production code stays a spec model (#3861).
+    let b_decl = inspect_formal_file_binding(
         &repo,
         "tests/declared_only.formal.test.mjs",
         &[],
         Some(&all_files),
-        Some(&declared),
     );
-    assert!(
-        b_decl.code_bound,
-        "expected code_bound for declared target: {b_decl:?}"
-    );
-    assert!(b_decl
-        .imported_production_modules
-        .contains(&"src/calc/core.py".to_string()));
+    assert!(!b_decl.code_bound, "{b_decl:?}");
+    assert!(b_decl.imported_production_modules.is_empty());
 }
 
 // ---------------------------------------------------------------------------

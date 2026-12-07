@@ -58,11 +58,12 @@ fn production_entrypoints_in_verify_run_are_never_exempt_from_changed_surfaces()
 }
 
 #[test]
-fn formal_targets_normalizes_dot_slash_and_validates_after_bad_integration_exclude() {
-    let cfg = parse_verify_config(
+fn retired_formal_target_keys_are_rejected_after_bad_integration_exclude() {
+    let bad = parse_verify_config(
         Some(&json!({
             "verify": {
-                "formal_targets": ["./src/policy.mjs", "src/policy.mjs"]
+                "integration_exclude_parts": "not-an-array",
+                "formal_targets": ["src/policy.mjs"]
             },
             "formal": {
                 "target_files": ["./lib/rules.py"]
@@ -70,28 +71,55 @@ fn formal_targets_normalizes_dot_slash_and_validates_after_bad_integration_exclu
         })),
         "pdd.json",
     );
-    assert!(cfg.errors().is_empty(), "{:?}", cfg.errors());
-    assert_eq!(cfg.formal_targets(), &["src/policy.mjs", "lib/rules.py"]);
-
-    let bad = parse_verify_config(
-        Some(&json!({
-            "verify": {
-                "integration_exclude_parts": "not-an-array",
-                "formal_targets": ["../escape.mjs"]
-            }
-        })),
-        "pdd.json",
-    );
+    assert_eq!(bad.load_status(), &VerifyLoadStatus::Invalid);
+    let errors = bad.errors();
     assert!(
-        bad.errors()
+        errors
             .iter()
             .any(|e| e.contains("integration_exclude_parts")),
-        "{:?}",
-        bad.errors()
+        "{errors:?}"
+    );
+    for key in ["verify.formal_targets", "formal.target_files"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(key) && e.contains("no longer supported")),
+            "{key} must be rejected, not dropped: {errors:?}"
+        );
+    }
+
+    // `formal.target_files` is reported even when `verify` is not an object.
+    let string_verify = parse_verify_config(
+        Some(&json!({ "verify": "on", "formal": { "target_files": ["src/a.py"] } })),
+        "pdd.json",
+    );
+    assert_eq!(string_verify.load_status(), &VerifyLoadStatus::Invalid);
+    let string_errors = string_verify.errors();
+    assert!(
+        string_errors
+            .iter()
+            .any(|e| e.contains("formal.target_files") && e.contains("no longer supported")),
+        "{string_errors:?}"
     );
     assert!(
-        bad.errors().iter().any(|e| e.contains("formal_targets")),
-        "must not early-return before validating formal_targets: {:?}",
-        bad.errors()
+        string_errors
+            .iter()
+            .any(|e| e.contains("must be a JSON object")),
+        "{string_errors:?}"
+    );
+
+    // `formal.target_files` is reported even when the `verify` section is null.
+    let null_verify = parse_verify_config(
+        Some(&json!({ "verify": null, "formal": { "target_files": [] } })),
+        "pdd.json",
+    );
+    assert_eq!(null_verify.load_status(), &VerifyLoadStatus::Invalid);
+    assert!(
+        null_verify
+            .errors()
+            .iter()
+            .any(|e| e.contains("formal.target_files")),
+        "{:?}",
+        null_verify.errors()
     );
 }
