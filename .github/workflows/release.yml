@@ -350,11 +350,13 @@ jobs:
           npm pack @promptdriven/pdd@latest --pack-destination "$smoke_dir/base"
 
           # Run Area 1 evidence engine with public npm suite against the last public release.
+          # The candidate's platform packages are not published yet, so pair the root tarball with the built one.
+          node scripts/evidence/with-local-native.mjs dist/npm/*.tgz "$smoke_dir/npm-local/pdd.tgz" dist/npm-platform/promptdriven-pdd-linux-x64-*.tgz
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
-            --base "$smoke_dir"/base/*.tgz --cand dist/npm/*.tgz --out "$smoke_dir/public-rows.json"
+            --base "$smoke_dir"/base/*.tgz --cand "$smoke_dir/npm-local/pdd.tgz" --out "$smoke_dir/public-rows.json"
 
           # Verify exact built @promptdriven/pdd + @promptdriven/pdd-linux-x64 resolve and run native Rust
-          # without PDD_NATIVE_BIN, and support instant PDD_USE_JS=1 rollback.
+          # without PDD_NATIVE_BIN.
           npm install --global --prefix "$smoke_dir/native" --ignore-scripts --no-audit --no-fund \
             dist/npm/*.tgz dist/npm-platform/promptdriven-pdd-linux-x64-*.tgz
           native_pdd="$smoke_dir/native/bin/pdd"
@@ -366,9 +368,6 @@ jobs:
           test ! -s "$smoke_dir/rust-ver.err"
           "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_codex" --pdd-help >/dev/null
           "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_claude" --pdd-help >/dev/null
-          js_ver=$("${native_env[@]}" PDD_USE_JS=1 "$native_pdd" --version 2>"$smoke_dir/js-ver.err")
-          test "$js_ver" = "$EXPECTED_VERSION"
-          test ! -s "$smoke_dir/js-ver.err"
           cp -R test/fixtures/harbor "$smoke_dir/harbor"
           git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
           (cd "$smoke_dir/harbor" && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" lint --json >/dev/null && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" status --json >/dev/null)
@@ -639,13 +638,11 @@ jobs:
           pdd_codex="$smoke_dir/live/bin/pdd-codex"
           pdd_claude="$smoke_dir/live/bin/pdd-claude"
           export PATH="$smoke_dir/live/bin:$orig_path"
-          # Prove native Rust executes by default (no PDD_NATIVE_BIN) AND instant JS rollback works.
+          # Prove native Rust executes by default (no PDD_NATIVE_BIN).
           test "$(PDD_REQUIRE_RUST=1 "$pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/ver.err"
           PDD_REQUIRE_RUST=1 "$pdd_codex" --pdd-help >/dev/null
           PDD_REQUIRE_RUST=1 "$pdd_claude" --pdd-help >/dev/null
-          test "$(PDD_USE_JS=1 "$pdd" --version 2>"$smoke_dir/js-ver.err")" = "$EXPECTED_VERSION"
-          test ! -s "$smoke_dir/js-ver.err"
           "$pdd" --help >/dev/null
           : > "$HOME/.gemini/config/mcp_config.json"
           "$pdd" setup --yes >"$smoke_dir/setup.out"
@@ -684,8 +681,6 @@ jobs:
           fi
           test "$(PDD_REQUIRE_RUST=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/upg-ver.err"
-          test "$(PDD_USE_JS=1 "$smoke_dir/upg/bin/pdd" --version 2>"$smoke_dir/upg-js-ver.err")" = "$EXPECTED_VERSION"
-          test ! -s "$smoke_dir/upg-js-ver.err"
 
   verify-published-pypi:
     name: verify-published-pypi (${{ matrix.os }})

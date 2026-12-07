@@ -178,9 +178,14 @@ jobs:
           path: dist/
           retention-days: 1
 
+  # The 5 release-built native binaries; the npm evidence jobs install them with the npm tarball.
+  native:
+    name: native
+    uses: ./.github/workflows/rust-matrix.yml
+
   evidence-public:
     name: evidence-public
-    needs: package
+    needs: [package, native]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -197,13 +202,22 @@ jobs:
         with:
           name: pdd-package
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: pdd-native-linux-x64-musl
+          path: dist/native/linux-x64-musl
+      - name: Pair the npm tarball with its linux-x64 platform package
+        run: |
+          set -euo pipefail
+          node scripts/stage-native-packages.mjs --native-dir dist/native --out-dir dist/stage --platforms linux-x64
+          node scripts/evidence/with-local-native.mjs dist/npm/*.tgz dist/npm-local/pdd.tgz dist/stage/npm-platform/*.tgz
       - name: Run public npm and wheel evidence suites
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/base"
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
-            --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm/*.tgz --out "$RUNNER_TEMP/public-rows.json"
+            --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm-local/pdd.tgz --out "$RUNNER_TEMP/public-rows.json"
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
           node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
@@ -211,7 +225,7 @@ jobs:
 
   release-set:
     name: release-set (${{ matrix.target }})
-    needs: [changes, package]
+    needs: [changes, package, native]
     if: needs.changes.outputs.release_set == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -221,10 +235,16 @@ jobs:
         include:
           - target: pnpm
             os: ubuntu-latest
+            native: linux-x64-musl
+            platform: linux-x64
           - target: volta
             os: ubuntu-latest
+            native: linux-x64-musl
+            platform: linux-x64
           - target: macos
             os: macos-latest
+            native: darwin-arm64
+            platform: darwin-arm64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -240,6 +260,15 @@ jobs:
         with:
           name: pdd-package
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: pdd-native-${{ matrix.native }}
+          path: dist/native/${{ matrix.native }}
+      - name: Pair the npm tarball with its ${{ matrix.platform }} platform package
+        run: |
+          set -euo pipefail
+          node scripts/stage-native-packages.mjs --native-dir dist/native --out-dir dist/stage --platforms ${{ matrix.platform }}
+          node scripts/evidence/with-local-native.mjs dist/npm/*.tgz dist/npm-local/pdd.tgz dist/stage/npm-platform/*.tgz
       - name: Verify pnpm global install + setup + update hint
         if: matrix.target == 'pnpm'
         run: |
@@ -254,7 +283,7 @@ jobs:
           pnpm config set global-dir "$smoke_dir/pnpm/global"
           pnpm config set global-bin-dir "$PNPM_HOME"
           pnpm config set store-dir "$smoke_dir/pnpm/store"
-          pnpm add -g "$PWD"/dist/npm/*.tgz --ignore-scripts
+          pnpm add -g "$PWD"/dist/npm-local/pdd.tgz --ignore-scripts
           test "$("$PNPM_HOME/pdd" --version 2>"$smoke_dir/ver.err")" = "$expected"
           test ! -s "$smoke_dir/ver.err"
           "$PNPM_HOME/pdd" setup --yes >"$smoke_dir/setup.out"
@@ -265,7 +294,7 @@ jobs:
           grep -q "pnpm add -g @promptdriven/pdd@latest" "$smoke_dir/upg.err"
       - name: Verify real Volta install and real pdd update (#3628)
         if: matrix.target == 'volta'
-        run: node scripts/evidence/probes/volta-upgrade.mjs dist/npm/*.tgz
+        run: node scripts/evidence/probes/volta-upgrade.mjs dist/npm-local/pdd.tgz
       - name: Run public npm and wheel evidence suites on macOS
         if: matrix.target == 'macos'
         run: |
@@ -273,7 +302,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/base"
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
-            --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm/*.tgz --out "$RUNNER_TEMP/macos-public-rows.json"
+            --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm-local/pdd.tgz --out "$RUNNER_TEMP/macos-public-rows.json"
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
           node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
@@ -321,7 +350,7 @@ jobs:
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, unit, lint, package, evidence-public, rust, release-set]
+    needs: [changes, unit, lint, package, native, evidence-public, rust, release-set]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:

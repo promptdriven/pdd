@@ -1,31 +1,12 @@
 name: Rust 5-Platform Matrix
 
 on:
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "bin/**"
-      - ".github/workflows/rust-matrix.yml"
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "bin/**"
-      - ".github/workflows/rust-matrix.yml"
+  # Called by ci.yml (`native`) on every PR, merge-queue run and push to main; also runnable by hand.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: rust-matrix-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-native:
