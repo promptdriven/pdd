@@ -580,3 +580,337 @@ pub(super) fn python_enclosing_scope(code: &str, pos: usize) -> Option<usize> {
     }
     None
 }
+
+/// Byte offset just past the body of a Python block whose header starts at `header_start`
+/// and ends at `header_end`: the start of the first later line indented no deeper than the
+/// header line.
+pub(super) fn python_block_end(code: &str, header_start: usize, header_end: usize) -> usize {
+    let line_start = code[..header_start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = code[line_start..]
+        .find('\n')
+        .map_or(code.len(), |i| line_start + i);
+    let indent = line_indent(&code[line_start..line_end]);
+    let mut pos = code[header_end..]
+        .find('\n')
+        .map_or(code.len(), |i| header_end + i + 1);
+    while pos < code.len() {
+        let end = code[pos..].find('\n').map_or(code.len(), |i| pos + i);
+        let line = &code[pos..end];
+        if !line.trim().is_empty() && line_indent(line) <= indent {
+            return pos;
+        }
+        pos = end + 1;
+    }
+    code.len()
+}
+
+/// Byte offset of the innermost bracket that is still open at byte `pos`.
+pub(super) fn enclosing_open(code: &str, pos: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    for i in (0..pos).rev() {
+        match bytes[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte offset just past the `{ ... }` block that opens at the first `{` at or after `from`
+/// outside parentheses, or `None` when a `;` comes first (a declaration with no body).
+pub(super) fn block_after(code: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.checked_sub(1)?,
+            b'{' if depth == 0 => return Some((i, matching_close(code, i))),
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte offset where the body that starts at or after `from` ends: a `{ ... }` block, or one
+/// expression.
+pub(super) fn body_end(code: &str, from: usize) -> usize {
+    let start = skip_ascii_ws(code.as_bytes(), from);
+    if code.as_bytes().get(start) == Some(&b'{') {
+        matching_close(code, start)
+    } else {
+        expression_end(code, start)
+    }
+}
+
+pub(super) fn python_unknown_bindings(
+    ev: &CmdEvaluator<'_>,
+    name: &str,
+    at: usize,
+    note: &mut dyn FnMut(usize),
+) {
+    static DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static LAMBDA_RE: OnceLock<Regex> = OnceLock::new();
+    static FOR_RE: OnceLock<Regex> = OnceLock::new();
+    static AS_RE: OnceLock<Regex> = OnceLock::new();
+    let code = ev.code;
+    let def_re = DEF_RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+[A-Za-z_]\w*[ \t]*\(").expect("re")
+    });
+    for m in def_re.find_iter(&code[..at]) {
+        let open = m.end() - 1;
+        let Some(close) = find_matching_close(code, open) else {
+            continue;
+        };
+        if close <= at
+            && contains_ident(&code[open + 1..close - 1], name)
+            && at < python_block_end(code, m.start(), close)
+        {
+            note(m.start());
+        }
+    }
+    let lambda_re = LAMBDA_RE.get_or_init(|| Regex::new(r"\blambda\b([^:\n]*):").expect("re"));
+    for cap in lambda_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        if contains_ident(&cap[1], name) && at < expression_end(code, whole.end()) {
+            note(whole.start());
+        }
+    }
+    let for_re = FOR_RE.get_or_init(|| Regex::new(r"\bfor\s+([^\n]+?)\s+in\b").expect("re"));
+    for cap in for_re.captures_iter(code) {
+        let whole = cap.get(0).expect("match");
+        if !contains_ident(&cap[1], name) {
+            continue;
+        }
+        let line_start = code[..whole.start()].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = code[line_start..whole.start()].trim();
+        if prefix.is_empty() || prefix == "async" {
+            // A `for` statement binds its targets in the enclosing scope.
+            if whole.start() < at && ev.in_scope(whole.start(), at) {
+                note(whole.start());
+            }
+        } else if let Some(open) = enclosing_open(code, whole.start()) {
+            // A comprehension binds its targets inside its own brackets only.
+            if open < at && at < matching_close(code, open) {
+                note(open);
+            }
+        }
+    }
+    let as_re = AS_RE.get_or_init(|| Regex::new(r"\bas\s+([A-Za-z_]\w*)\b").expect("re"));
+    for cap in as_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        if &cap[1] == name && ev.in_scope(whole.start(), at) {
+            note(whole.start());
+        }
+    }
+}
+
+pub(super) fn rust_unknown_bindings(
+    ev: &CmdEvaluator<'_>,
+    name: &str,
+    at: usize,
+    note: &mut dyn FnMut(usize),
+) {
+    static FN_RE: OnceLock<Regex> = OnceLock::new();
+    static CLOSURE_RE: OnceLock<Regex> = OnceLock::new();
+    static FOR_RE: OnceLock<Regex> = OnceLock::new();
+    static IF_LET_RE: OnceLock<Regex> = OnceLock::new();
+    static LET_RE: OnceLock<Regex> = OnceLock::new();
+    let code = ev.code;
+    let fn_re = FN_RE.get_or_init(|| Regex::new(r"\bfn\s+[A-Za-z_]\w*[^(;{]*\(").expect("re"));
+    for m in fn_re.find_iter(&code[..at]) {
+        let open = m.end() - 1;
+        let close = matching_close(code, open);
+        if close > at || !contains_ident(&code[open..close], name) {
+            continue;
+        }
+        if let Some((_, end)) = block_after(code, close) {
+            if at < end {
+                note(m.start());
+            }
+        }
+    }
+    let closure_re = CLOSURE_RE.get_or_init(|| Regex::new(r"\|([^|\n]*)\|").expect("re"));
+    for cap in closure_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        let before = code[..whole.start()].trim_end();
+        let starts_closure = before.is_empty()
+            || before.ends_with(['(', ',', '=', '{', ';', ':', '>', '['])
+            || before.ends_with("move")
+            || before.ends_with("return");
+        if !starts_closure || !contains_ident(&cap[1], name) {
+            continue;
+        }
+        let after = skip_ascii_ws(code.as_bytes(), whole.end());
+        let end = if code[after..].starts_with("->") {
+            block_after(code, after).map_or(code.len(), |(_, end)| end)
+        } else {
+            body_end(code, after)
+        };
+        if at < end {
+            note(whole.start());
+        }
+    }
+    let for_re = FOR_RE.get_or_init(|| Regex::new(r"\bfor\s+([^\n]+?)\s+in\b").expect("re"));
+    let if_let_re = IF_LET_RE
+        .get_or_init(|| Regex::new(r"\b(?:if|while)\s+let\s+([^\n]+?)\s*=[^=]").expect("re"));
+    for re in [for_re, if_let_re] {
+        for cap in re.captures_iter(&code[..at]) {
+            let whole = cap.get(0).expect("match");
+            if !contains_ident(&cap[1], name) {
+                continue;
+            }
+            if let Some((brace, end)) = block_after(code, whole.end()) {
+                if brace < at && at < end {
+                    note(whole.start());
+                }
+            }
+        }
+    }
+    let let_re = LET_RE.get_or_init(|| Regex::new(r"\blet\s+([^=;]+?)\s*=[^=]").expect("re"));
+    for cap in let_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        let pat = cap[1].trim_start_matches("mut ").trim();
+        let head = pat.split(['(', '{', '[']).next().unwrap_or("");
+        let destructuring = pat.len() != head.len() && !head.contains(':');
+        if destructuring
+            && contains_ident(pat, name)
+            && expression_end(code, whole.end() - 1) <= at
+            && ev.in_scope(whole.start(), at)
+        {
+            note(whole.start());
+        }
+    }
+}
+
+pub(super) fn js_unknown_bindings(
+    ev: &CmdEvaluator<'_>,
+    name: &str,
+    at: usize,
+    note: &mut dyn FnMut(usize),
+) {
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static ARROW_RE: OnceLock<Regex> = OnceLock::new();
+    static DESTRUCT_RE: OnceLock<Regex> = OnceLock::new();
+    const NOT_BINDING: &[&str] = &[
+        "if",
+        "while",
+        "switch",
+        "with",
+        "return",
+        "typeof",
+        "new",
+        "await",
+        "yield",
+        "delete",
+        "void",
+        "in",
+        "of",
+        "instanceof",
+    ];
+    let code = ev.code;
+    let bytes = code.as_bytes();
+    let header_re = HEADER_RE.get_or_init(|| Regex::new(r"([A-Za-z_$][\w$]*)\s*\(").expect("re"));
+    for cap in header_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        let keyword = &cap[1];
+        if NOT_BINDING.contains(&keyword) {
+            continue;
+        }
+        let open = whole.end() - 1;
+        let Some(close) = find_matching_close(code, open).filter(|&c| c <= at) else {
+            continue;
+        };
+        let params = &code[open + 1..close - 1];
+        let next = skip_ascii_ws(bytes, close);
+        if keyword == "for" {
+            let init = split_top_level(params, b';')[0];
+            let pattern = [" of ", " in ", "="]
+                .iter()
+                .fold(init, |p, sep| p.split(sep).next().unwrap_or(p));
+            if contains_ident(pattern, name) && at < body_end(code, close) {
+                note(whole.start());
+            }
+            continue;
+        }
+        let body = match bytes.get(next) {
+            Some(b'{') => Some(next),
+            // A TypeScript return type comes between the parameters and the body.
+            Some(b':') => block_after(code, next).map(|(brace, _)| brace),
+            _ => None,
+        };
+        if let Some(brace) = body {
+            if contains_ident(params, name) && at < matching_close(code, brace) {
+                note(whole.start());
+            }
+        }
+    }
+    let arrow_re = ARROW_RE.get_or_init(|| Regex::new(r"=>").expect("re"));
+    for m in arrow_re.find_iter(&code[..at]) {
+        let before = code[..m.start()].trim_end();
+        let (params, params_start) = if before.ends_with(')') {
+            match matching_open(code, before.len() - 1) {
+                Some(open) => (&code[open..before.len()], open),
+                None => continue,
+            }
+        } else {
+            let start = before
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            (&before[start..], start)
+        };
+        if contains_ident(params, name) && at < body_end(code, m.end()) {
+            note(params_start);
+        }
+    }
+    let destruct_re = DESTRUCT_RE
+        .get_or_init(|| Regex::new(r"\b(?:const|let|var)\s+([\[{][^=]*)=[^=>]").expect("re"));
+    for cap in destruct_re.captures_iter(&code[..at]) {
+        let whole = cap.get(0).expect("match");
+        if contains_ident(&cap[1], name)
+            && expression_end(code, whole.end() - 1) <= at
+            && ev.in_scope(whole.start(), at)
+        {
+            note(whole.start());
+        }
+    }
+}
+
+pub(super) fn go_unknown_bindings(code: &str, name: &str, at: usize, note: &mut dyn FnMut(usize)) {
+    static FUNC_RE: OnceLock<Regex> = OnceLock::new();
+    let func_re = FUNC_RE.get_or_init(|| Regex::new(r"\bfunc\b").expect("re"));
+    for m in func_re.find_iter(&code[..at]) {
+        let bytes = code.as_bytes();
+        let mut depth = 0usize;
+        let mut brace = None;
+        for (i, &b) in bytes.iter().enumerate().skip(m.end()) {
+            match b {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' if depth == 0 => {
+                    brace = Some(i);
+                    break;
+                }
+                b'\n' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        let Some(brace) = brace else { continue };
+        if brace < at
+            && contains_ident(&code[m.end()..brace], name)
+            && at < matching_close(code, brace)
+        {
+            note(m.start());
+        }
+    }
+}
