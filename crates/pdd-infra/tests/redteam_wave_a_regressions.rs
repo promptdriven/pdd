@@ -6,12 +6,110 @@
 
 use pdd_infra::fs_safe::create_private_dir_atomic;
 use pdd_infra::path::{resolve_package_root_from, resolve_package_root_with_fallback};
-use pdd_infra::redact::{redact_secrets, remember_secrets_from_json};
-use serde_json::json;
+use pdd_infra::redact::{
+    known_secret_values, redact_json_value, redact_secrets, remember_secret,
+    remember_secrets_from_json,
+};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 use tempfile::tempdir;
+
+#[test]
+fn env_token_storage_flag_is_not_a_secret() {
+    const FLAG: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+    const CHILD: &str = "PDD_REDACTION_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(redact_secrets("true", &[]), "true");
+        assert_eq!(redact_secrets("true", &["true".into()]), "[redacted]");
+        let payload = json!({"is_supported_by_plan": true, "text": "true"});
+        let output = serde_json::to_string_pretty(&redact_json_value(&payload, &[])).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), payload);
+        remember_secret("true");
+        assert_eq!(redact_secrets("true", &[]), "[redacted]");
+        return;
+    }
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "env_token_storage_flag_is_not_a_secret"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env(FLAG, "true")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    for flag in ["true", "false", "0", "1", "yes", "no", "on", "off"] {
+        let value = format!(" {} ", flag.to_ascii_uppercase());
+        let env = BTreeMap::from([(FLAG.into(), value.clone())]);
+        assert!(!known_secret_values(&env, &[]).contains(&value));
+    }
+}
+
+#[test]
+fn redact_json_preserves_types_keys_and_timestamp_metadata() {
+    let expires_at = "2030-01-09T00:00:00Z";
+    let updated_at = "2030-01-03T00:00:00Z";
+    let payload = json!({
+        "access_token_expires_at": expires_at,
+        "credential_UPDATED_AT": updated_at,
+        "secret_at": "ghp_example123456789",
+        "token_type": "bearer",
+        "id_token_email": "user@example.com",
+        "token": "opaque-test-value",
+        "key": "opaque-bare-key",
+        "password": 123456,
+        "ghp_example123456": "nested-val",
+        "items": [true, false, 1, 0, null, {
+            "message": "Bearer opaque-bearer",
+            "jwt": "eyJheader.eyJpayload.signature",
+            "openai": "sk-example123456789",
+            "github": "ghp_example123456789",
+            "extra": "before test\"extra\nvalue after"
+        }],
+        "token_count": 17,
+        "secret_null": null,
+    });
+    remember_secrets_from_json(&json!({
+        "access_token_expires_at": expires_at,
+        "credential_UPDATED_AT": updated_at,
+    }));
+    assert_eq!(redact_secrets(expires_at, &[]), expires_at);
+    assert_eq!(redact_secrets(updated_at, &[]), updated_at);
+
+    let output =
+        serde_json::to_string_pretty(&redact_json_value(&payload, &["test\"extra\nvalue".into()]))
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({
+            "access_token_expires_at": expires_at,
+            "credential_UPDATED_AT": updated_at,
+            "secret_at": "[redacted]",
+            "token_type": "bearer",
+            "id_token_email": "user@example.com",
+            "token": "[redacted]",
+            "key": "[redacted]",
+            "password": "[redacted]",
+            "[redacted]": "nested-val",
+            "items": [true, false, 1, 0, null, {
+                "message": "[redacted]",
+                "jwt": "[redacted]",
+                "openai": "[redacted]",
+                "github": "[redacted]",
+                "extra": "before [redacted] after"
+            }],
+            "token_count": 17,
+            "secret_null": null,
+        })
+    );
+}
 
 #[test]
 fn p1_1_malformed_url_credentials_and_query_params_are_redacted() {

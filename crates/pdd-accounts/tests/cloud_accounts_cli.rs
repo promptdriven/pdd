@@ -935,6 +935,9 @@ fn accounts_list_active_json_uses_current_quota_observation() {
         "provider": "codex",
         "label": "measured",
         "state": "ready",
+        "is_supported_by_plan": true,
+        "access_token_expires_at": "2030-01-09T00:00:00Z",
+        "access_token": "synthetic-opaque-list-token",
         "five_hour_used_percent": null,
         "five_hour_reset_at": null,
         "weekly_used_percent": 10,
@@ -978,6 +981,12 @@ fn accounts_list_active_json_uses_current_quota_observation() {
     assert_eq!(exit, 0);
     let json: Value = serde_json::from_str(&output).unwrap();
     let active = &json["active"]["codex"];
+    assert_eq!(json["accounts"][0]["is_supported_by_plan"], true);
+    assert_eq!(
+        json["accounts"][0]["access_token_expires_at"],
+        account["access_token_expires_at"]
+    );
+    assert!(!output.contains("synthetic-opaque-list-token"));
     assert_eq!(json["accounts"][0]["five_hour_left_percent"], Value::Null);
     assert_eq!(active["five_hour_left_percent"], Value::Null);
     assert_eq!(active["five_hour_reset_at"], Value::Null);
