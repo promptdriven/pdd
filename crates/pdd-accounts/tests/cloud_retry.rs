@@ -306,9 +306,8 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     );
 
     // An HTTP reply whose body code is "timeout" is not a transport timeout.
-    let (origin, seen) = scripted_server(Box::new(|_, _| {
-        (400, None, json!({ "error": "timeout" }))
-    }));
+    let (origin, seen) =
+        scripted_server(Box::new(|_, _| (400, None, json!({ "error": "timeout" }))));
     let env = env_for(&origin, temp.path());
     let (exit, _) = run_list(&env, temp.path(), false);
     assert_ne!(exit, 0);
