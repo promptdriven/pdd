@@ -11,7 +11,7 @@ max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
 max_cost_usd: 15
-max_repair_rounds: 2
+max_repair_rounds: 2     # owner repairs between reviews: at most 3 review rounds
 verify_command: ""
 merge_strategy: merge-queue
 trusted_users: []
@@ -78,7 +78,13 @@ Autopilot reads this file only from `origin/main`. It works with the `pdd-autopi
 
 ## How to verify a change here
 
-- Product rules: `AGENTS.md` and `CONTRIBUTING.md`. Change the owning prompt (`pdd owner <path>`) before the code.
+- Product rules: `AGENTS.md` and `CONTRIBUTING.md`. Change the owning prompt before the code.
+- Find the owning prompt in this order:
+  1. `pdd owner <path>`.
+  2. A `// Prompt:` header at the top of the file.
+  3. `rg -l "<file name>|<module name>|<command name>" prompts/`. Many files under `crates/` have no header, yet a prompt in `prompts/cli/`, `prompts/autopilot/`, or another `prompts/` folder describes their command or subsystem.
+
+  `no owner` from `pdd owner` alone never makes a file unowned.
 - Focused checks on the laptop: `cargo test --locked -p <crate>` and `npm run test:tooling`.
 - Full suite: `npm test`. It is offline and needs no account or model call.
 - Docs: `cargo test -p pdd-cli --test docs`.
@@ -86,7 +92,7 @@ Autopilot reads this file only from `origin/main`. It works with the `pdd-autopi
 
 ## Review
 
-The blind review contract is `REVIEW.md` at the base commit. Repository triage rules are `.pdd/autopilot/triage.md`.
+The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-swarm` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage rules are `.pdd/autopilot/triage.md`.
 
 ## Public hygiene
 

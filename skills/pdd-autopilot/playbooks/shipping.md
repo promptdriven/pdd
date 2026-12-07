@@ -6,7 +6,7 @@ Only the Lead (or Root) ships. An owner never merges its own PR.
 
 - The trusted `WORKFLOW.md` on `origin/<base>` says `mode: auto`, and the profile `mode` is `auto` too. Otherwise stop at merge-ready and tell the person.
 - The unit is not operator-marked, and the diff touches no `protected_paths`.
-- [review-swarm](review-swarm.md) returned `VERDICT: SHIP` for this diff, or the Tier 2 Coordinator granted a zero-P0 waiver pinned to this `(base_sha, head_sha)` ([orchestrate](orchestrate.md#three-tiers-of-authority)).
+- [review-swarm](review-swarm.md) returned `VERDICT: SHIP` from a different-family reviewer for this diff, or, in a multi-repo run, the Tier 2 Coordinator granted a zero-P0 waiver pinned to this `(base_sha, head_sha)` ([orchestrate](orchestrate.md#three-tiers-of-authority)). A `same-family` verdict never lands a PR.
 - CI is green at the current head.
 - Required GitHub reviews are satisfied by a person. Autopilot never approves its own PR to meet them.
 

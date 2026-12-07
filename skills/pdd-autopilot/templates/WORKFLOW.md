@@ -11,9 +11,9 @@ max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
 max_cost_usd: 15
-max_repair_rounds: 2
+max_repair_rounds: 2     # owner repairs between reviews: 2 means at most 3 review rounds
 verify_command: ""
-merge_strategy: merge-queue
+merge_strategy: squash   # merge-queue only when the repository has a merge queue enabled
 trusted_users: []
 protected_paths:         # always held for a person, even in auto mode
   - WORKFLOW.md
@@ -32,6 +32,7 @@ metrics:
 #     hosted-service: OWNER/OTHER-REPO   # issue label -> repository that owns that code
 #   notify:
 #     env: PDD_AUTOPILOT_WEBHOOK      # name of the variable that holds the webhook, never the URL
+# providers: read only by the headless `pdd autopilot` command. Skill runs use ~/.config/pdd-autopilot/profile.md.
 providers:
   default: agy
   reviewer: ""

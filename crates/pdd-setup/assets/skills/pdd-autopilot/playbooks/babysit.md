@@ -9,6 +9,7 @@ Goal: get one PR to green CI and a clean review queue without churn. The owner b
    gh pr view <PR> --json headRefOid,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision
    gh pr checks <PR>
    ```
+   `gh pr checks` exits 8 while checks are pending. When it reports no checks at all (`no checks reported`), the repository has no CI for this branch: skip waiting, run the repository's tests locally, and write `Not proved: no repository CI configured`.
 2. **Conflicts.** `git fetch origin <base> && git merge origin/<base>`, resolve, re-run the checks, and push normally. Never force-push.
 3. **Failing check.** Read the log: `gh run view <run-id> --log-failed`.
    - Caused by this PR → fix the cause, add or adjust a test that would have caught it, and push.

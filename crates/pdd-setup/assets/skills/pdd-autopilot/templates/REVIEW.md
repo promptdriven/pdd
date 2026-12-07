@@ -8,7 +8,7 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 - The new or changed behavior has a test that fails without the change.
 - No test, assertion, or check is deleted, skipped, or loosened to make the change pass.
 - No secret, token, private host, or personal address appears in the diff, the PR body, or logs.
-- PDD repositories: the owning prompt or Story changed before or with the code, and they agree.
+- PDD and prompt repositories: the owning prompt or Story changed before or with the code, and they agree. Find the owner with `pdd owner <path>`, a `Prompt:` header, or a prompt under `prompts/` that names the file, module, or command. `no owner` from `pdd owner` alone does not prove a file is unowned.
 
 ## Should hold (each miss is a P1)
 
@@ -24,6 +24,8 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 
 ## Output
 
+This contract extends the default shape in the `review-swarm` playbook. Add fields if you need them, but keep these five.
+
 ```text
 VERDICT: SHIP | REQUEST_CHANGES
 P0: <file:line — what is wrong — why it matters>
@@ -32,4 +34,4 @@ Checked: <files read and commands run>
 Not proved: <what this review could not confirm>
 ```
 
-Report at most 7 P0 and P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Only non-blocking notes may remain. Open P1 findings after round 3 go to the Coordinator for a waiver decision, never to `SHIP`.
+Report at most 7 P0 and P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Only non-blocking notes may remain. Open P1 findings after the last review round (`max_repair_rounds + 1`) go to the Coordinator, or to `gates.md` in a single-repo run, never to `SHIP`.

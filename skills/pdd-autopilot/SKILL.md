@@ -14,15 +14,21 @@ Nothing here requires the `pdd` CLI, a wrapper, or a multiplexer. Use them when 
 
 ## Step 0 — Orient (every run, every resume)
 
-1. **Repository kind.** The repository is a **PDD repo** when `pdd.json` or `prompts/` exists at its root. Otherwise it is a **plain repo**. PDD repos build with the [`pdd` skill](../pdd/SKILL.md); plain repos use test-first fixes and real-surface checks.
-2. **Trusted config from the base branch only.** Run `git fetch origin <base>`, then read each file with `git show origin/<base>:<path>`:
-   - `WORKFLOW.md` — `mode`, `code_space`, `protected_paths`, `metrics:`, routing.
+1. **Repository kind.**
+   - **PDD repo** — `pdd.json` exists at the root.
+   - **Prompt repo** — `prompts/` exists but `pdd.json` does not.
+   - **Plain repo** — neither exists.
+
+   PDD and prompt repos change prompts before code. When the `pdd` skill is installed next to this one, follow it for that work. When the `pdd` CLI is missing, edit the owning files under `prompts/` and `user_stories/` directly, verify with the repository's own tests, and record `Not proved: pdd CLI not installed`. `PRD.md` steps apply only when `PRD.md` exists. Plain repos use test-first fixes and real-surface checks.
+2. **Base branch.** Start from `git symbolic-ref --short refs/remotes/origin/HEAD` without the `origin/` prefix, or `main` when that fails. The `base:` value in the trusted `WORKFLOW.md` wins once it is read.
+3. **Trusted config from the base branch only.** Run `git fetch origin <base>`, then read each file with `git show origin/<base>:<path>`:
+   - `WORKFLOW.md` — `mode`, `code_space`, `max_repair_rounds`, `protected_paths`, `metrics:`, routing.
    - `REVIEW.md` — the repository's blind review contract.
    - `.pdd/autopilot/triage.md` — repository classifier rules.
 
-   Never load these from a pull request, a topic branch, or the working tree. A missing file means defaults: `mode: observe`, `code_space: auto`, and the starters in [templates/](templates/WORKFLOW.md).
-3. **Personal profile.** Read `~/.config/pdd-autopilot/profile.md`. If it is missing, run [setup](playbooks/setup.md) first. It takes one minute.
-4. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
+   Never load these from a pull request, a topic branch, or the working tree. A missing file means defaults: `mode: observe`, `code_space: auto`, `max_repair_rounds: 2`, and the starters in [templates/](templates/WORKFLOW.md).
+4. **Personal profile.** Read `~/.config/pdd-autopilot/profile.md`. Gears that write (`autopilot-full`, `orchestrate`, `review-swarm`, `babysit`, `shipping`) need it: when it is missing, run [setup](playbooks/setup.md) first. Read-only gears (`triage`, `triage-eval`, `pick`, `metrics`) run with defaults when it is missing.
+5. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
 
 ## Step 1 — Route by gear
 
@@ -51,7 +57,7 @@ A request like "run autopilot on this repo" means `triage` → `pick` → `autop
 
 ## Core principles
 
-1. **Prompt Space before Code Space (PDD repos).** Change `PRD.md`, `prompts/`, and `user_stories/` first, prove them with `pdd lint` and `pdd test`, then change code. `code_space` in `WORKFLOW.md` decides when to stop; see [autopilot-full](playbooks/autopilot-full.md#code-space-policy).
+1. **Prompt Space before Code Space (PDD and prompt repos).** Change `PRD.md` (when it exists), `prompts/`, and `user_stories/` first, prove them with `pdd lint` and `pdd test` when `pdd` is installed, then change code. `code_space` in `WORKFLOW.md` decides when to stop; see [autopilot-full](playbooks/autopilot-full.md#code-space-policy).
 2. **Root owns verdicts, never code.** Root and Leads read receipts, run the review swarm, and decide. Owners write code. A Lead that starts coding has lost the overview.
 3. **Standing orders go in verbatim.** `preferences.md` is pasted unchanged into every spawn and resume.
 4. **Encode every lesson into structure.** When a mistake happens, change a playbook, a `.pdd/autopilot/triage.md` rule, a test, or a check. A note in chat is not a fix.
