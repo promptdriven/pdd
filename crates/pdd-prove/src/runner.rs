@@ -9,6 +9,11 @@ pub use crate::detect::{
     detect_repo_test_command_with_probe,
 };
 use crate::formal::{run_formal_verification, FormalVerificationRequest, FormalVerificationResult};
+use crate::script_trust::{
+    command_with_npm_bodies, detect_untrusted_package_test_script_edits,
+    detect_untrusted_referenced_script_edits, extract_referenced_repo_scripts,
+    working_tree_package_scripts,
+};
 use crate::stuck_watch::{
     exec_shell_watched, format_frozen_tail, StuckWatchConfig, WatchedShellPhase,
     DEFAULT_IDLE_WINDOW_MS,
@@ -29,7 +34,7 @@ use pdd_infra::redact::{cause_text, format_teaching_detail, scrub_child_env};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_infra::test_paths::{
     detect_pytest_config_edits, is_colocated_test_path, is_configured_test_path,
-    is_test_scenario_json_path, is_test_target_file, read_pytest_testpaths,
+    is_test_scenario_json_path, read_pytest_testpaths,
 };
 use pdd_lint::rules::diff_spotlight::{
     detect_shadow_binaries, format_shadow_binary_error, run_diff_spotlight_with_options,
@@ -50,13 +55,6 @@ pub const EXIT_PROVED: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_PROVED: i32 = 3;
-
-const NPM_BUILTIN_SUBCMDS: &[&str] = &[
-    "install", "i", "ci", "exec", "dlx", "add", "remove", "rm", "update", "up", "publish", "pack",
-    "version", "audit", "list", "ls", "outdated", "config", "cache", "whoami", "login", "logout",
-    "info", "view", "init", "create", "link", "unlink", "prune", "dedupe", "why", "explain",
-    "help", "run",
-];
 
 fn format_completed_phases(completed: &[Value]) -> String {
     if completed.is_empty() {
@@ -247,202 +245,6 @@ fn raw_verify_fingerprint(raw_text: Option<&str>) -> Option<Result<Value, ()>> {
     }
 }
 
-fn extract_referenced_npm_scripts(commands: &[&str]) -> Vec<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?:^|[;&|]\s*)(?:npm|pnpm|yarn)\s+(?:run\s+)?([A-Za-z0-9_.:-]+)").expect("re")
-    });
-    let mut names: BTreeSet<String> = ["test", "pretest", "posttest"]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for cmd in commands {
-        if cmd.trim().is_empty() {
-            continue;
-        }
-        for cap in re.captures_iter(cmd) {
-            let token = &cap[1];
-            if token.starts_with('-') || NPM_BUILTIN_SUBCMDS.contains(&token) {
-                continue;
-            }
-            let script = if token == "t" || token == "tst" {
-                "test"
-            } else {
-                token
-            };
-            names.insert(script.to_string());
-            names.insert(format!("pre{script}"));
-            names.insert(format!("post{script}"));
-        }
-    }
-    names.into_iter().collect()
-}
-
-fn extract_referenced_repo_scripts(commands: &[&str]) -> Vec<String> {
-    static TOK_RE: OnceLock<Regex> = OnceLock::new();
-    static IMP_EQ_RE: OnceLock<Regex> = OnceLock::new();
-    static SCRIPT_EXT_RE: OnceLock<Regex> = OnceLock::new();
-    static DIR_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-
-    let tok_re =
-        TOK_RE.get_or_init(|| Regex::new(r"'[^']*'|[^'\x22\s]+|\x22[^\x22]*\x22").expect("re"));
-    let imp_eq_re =
-        IMP_EQ_RE.get_or_init(|| Regex::new(r"^(?:--import|--require)=([^=]+)$").expect("re"));
-    let script_ext_re = SCRIPT_EXT_RE
-        .get_or_init(|| Regex::new(r"(?i)\.(?:[cm]?js|[cm]?ts|sh|bash|py|rb|pl)$").expect("re"));
-    let dir_prefix_re =
-        DIR_PREFIX_RE.get_or_init(|| Regex::new(r"^(?:scripts|tools|bin)/").expect("re"));
-
-    let mut refs = BTreeSet::new();
-    for cmd in commands {
-        if cmd.trim().is_empty() {
-            continue;
-        }
-        let mut expecting_import_path = false;
-        for m in tok_re.find_iter(cmd) {
-            let raw = m.as_str();
-            let tok = raw
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                .unwrap_or(raw);
-            if tok.is_empty() || matches!(tok, "&&" | "||" | ";" | "|") {
-                expecting_import_path = false;
-                continue;
-            }
-            if matches!(tok, "--import" | "-r" | "--require") {
-                expecting_import_path = true;
-                continue;
-            }
-            let (candidate, is_import_arg) = if let Some(cap) = imp_eq_re.captures(tok) {
-                (cap.get(1).map(|m| m.as_str()).unwrap_or(""), true)
-            } else {
-                (tok, expecting_import_path)
-            };
-            expecting_import_path = false;
-            if candidate.starts_with('-') || candidate.contains("://") || candidate.contains('*') {
-                continue;
-            }
-            if !is_import_arg
-                && !script_ext_re.is_match(candidate)
-                && !candidate.starts_with("./")
-                && !candidate.starts_with("scripts/")
-                && !candidate.starts_with("tools/")
-            {
-                continue;
-            }
-            let norm_slashes = candidate.replace('\\', "/");
-            let mut norm = norm_slashes.as_str();
-            while let Some(rest) = norm.strip_prefix("./") {
-                norm = rest;
-            }
-            if norm.is_empty()
-                || norm.starts_with('/')
-                || norm.starts_with("..")
-                || norm.contains("/../")
-            {
-                continue;
-            }
-            if !is_import_arg && is_test_target_file(norm) {
-                continue;
-            }
-            if script_ext_re.is_match(norm) || is_import_arg || dir_prefix_re.is_match(norm) {
-                refs.insert(norm.to_string());
-            }
-        }
-    }
-    refs.into_iter().collect()
-}
-
-fn detect_untrusted_referenced_script_edits(
-    root: &Path,
-    base_sha: &str,
-    commands: &[&str],
-    touched_files: &[String],
-) -> Vec<String> {
-    let refs = extract_referenced_repo_scripts(commands);
-    if refs.is_empty() {
-        return Vec::new();
-    }
-    let touched_set: HashSet<String> = touched_files
-        .iter()
-        .map(|f| {
-            let s = f.replace('\\', "/");
-            let mut slice = s.as_str();
-            while let Some(rest) = slice.strip_prefix("./") {
-                slice = rest;
-            }
-            slice.to_string()
-        })
-        .collect();
-    let mut changed = BTreeSet::new();
-    for r in refs {
-        if touched_set.contains(&r) {
-            changed.insert(r);
-            continue;
-        }
-        let diff = git_exec(root, &["diff", "--name-only", "-z", base_sha, "--", &r]);
-        if diff.ok() && !split_null_tokens(&diff.stdout_utf8()).is_empty() {
-            changed.insert(r);
-            continue;
-        }
-        let untracked = git_exec(
-            root,
-            &["ls-files", "--others", "--exclude-standard", "-z", "--", &r],
-        );
-        if untracked.ok() && !split_null_tokens(&untracked.stdout_utf8()).is_empty() {
-            changed.insert(r);
-        }
-    }
-    changed.into_iter().collect()
-}
-
-fn detect_untrusted_package_test_script_edits(
-    root: &Path,
-    base_sha: &str,
-    commands: &[&str],
-) -> Vec<String> {
-    let base_res = git_exec(root, &["show", &format!("{base_sha}:package.json")]);
-    let base_raw = if base_res.ok() {
-        Some(base_res.stdout_utf8())
-    } else {
-        None
-    };
-    let wt_raw = read_safe_utf8(root, "package.json", DEFAULT_MAX_FILE_BYTES);
-    if base_raw == wt_raw {
-        return Vec::new();
-    }
-    let parse_scripts = |raw: Option<&str>| -> Result<Option<serde_json::Map<String, Value>>, ()> {
-        let Some(text) = raw else {
-            return Ok(None);
-        };
-        let val: Value = serde_json::from_str(text).map_err(|_| ())?;
-        Ok(val.get("scripts").and_then(Value::as_object).cloned())
-    };
-    let Ok(base_scripts) = parse_scripts(base_raw.as_deref()) else {
-        return vec!["package.json".to_string()];
-    };
-    let Ok(wt_scripts) = parse_scripts(wt_raw.as_deref()) else {
-        return vec!["package.json".to_string()];
-    };
-
-    let mut changed = Vec::new();
-    for name in extract_referenced_npm_scripts(commands) {
-        let b_val = base_scripts
-            .as_ref()
-            .and_then(|m| m.get(&name))
-            .and_then(Value::as_str);
-        let w_val = wt_scripts
-            .as_ref()
-            .and_then(|m| m.get(&name))
-            .and_then(Value::as_str);
-        if b_val != w_val {
-            changed.push(format!("scripts.{name}"));
-        }
-    }
-    changed
-}
-
 #[derive(Debug, Clone)]
 pub struct ProveRequest<'a> {
     pub cwd: &'a Path,
@@ -493,6 +295,16 @@ struct PathRecipeResult {
         skip_serializing_if = "Option::is_none"
     )]
     missing_capabilities: Option<Vec<String>>,
+    /// Edited verify-referenced scripts that kept this recipe from running (#3971).
+    #[serde(rename = "untrustedScripts", skip_serializing_if = "Option::is_none")]
+    untrusted_scripts: Option<Vec<String>>,
+    /// True when a signal pdd prove did not send ended the recipe (#3972),
+    /// matching `test.interrupted`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interrupted: Option<bool>,
+    /// Signal that ended the recipe when pdd prove did not send it (#3972).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
     #[serde(rename = "timedOut", skip_serializing_if = "Option::is_none")]
     timed_out: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1106,18 +918,26 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             changed_pkg_scripts.join(", ")
         ));
     }
+    // Scripts named only inside a package.json script body that a verify
+    // command runs (`npm test` -> `sh scripts/check.sh`) count too.
+    let pkg_scripts = working_tree_package_scripts(&root);
+    let expanded_verify_commands: Vec<String> = all_verify_commands
+        .iter()
+        .flat_map(|c| command_with_npm_bodies(c, pkg_scripts.as_ref()))
+        .collect();
+    let expanded_refs: Vec<&str> = expanded_verify_commands
+        .iter()
+        .map(String::as_str)
+        .collect();
     let changed_referenced_scripts = detect_untrusted_referenced_script_edits(
         &root,
         &base_sha,
-        &all_verify_commands,
+        &expanded_refs,
         diff.touched_files(),
     );
-    if !changed_referenced_scripts.is_empty() {
-        not_proved_reasons.push(format!(
-            "Working-tree/branch edits to verify-referenced script(s) ({}) are not yet trusted on merge base; human review required.",
-            changed_referenced_scripts.join(", ")
-        ));
-    }
+    // The reason for `changed_referenced_scripts` is added after execution so it
+    // can name the phases it withheld.
+    let referenced_reason_index = not_proved_reasons.len();
     let uses_pytest = all_verify_commands.iter().any(|c| {
         static PYTEST_RE: OnceLock<Regex> = OnceLock::new();
         PYTEST_RE
@@ -1211,23 +1031,88 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let formal_timeout_ms = explicit_timeout_ms.unwrap_or(DEFAULT_IDLE_WINDOW_MS);
     let timeout_label_mins = opts.explicit_timeout_minutes.unwrap_or(req.timeout_minutes);
 
-    if shadow_bins.is_empty()
-        && changed_pkg_scripts.is_empty()
-        && changed_referenced_scripts.is_empty()
-        && changed_pytest_configs.is_empty()
-    {
+    // Shadow binaries, edited package.json test scripts and edited pytest config
+    // can change how every repository command behaves, so they block all of them.
+    // An edited verify-referenced script only blocks the commands that name it
+    // (#3971): untouched recipes, formal and verify.test still run.
+    let repo_commands_blocked = !shadow_bins.is_empty()
+        || !changed_pkg_scripts.is_empty()
+        || !changed_pytest_configs.is_empty();
+    let untrusted_refs_of = |cmd: &str| -> Vec<String> {
+        if changed_referenced_scripts.is_empty() {
+            return Vec::new();
+        }
+        let parts = command_with_npm_bodies(cmd, pkg_scripts.as_ref());
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        extract_referenced_repo_scripts(&parts)
+            .into_iter()
+            .filter(|r| changed_referenced_scripts.contains(r))
+            .collect()
+    };
+    // Outcome of each matched recipe that did not prove (`withheld`,
+    // `missing-capabilities`, `failed`, `not-proved`), for the multi-part guard.
+    let mut recipe_outcomes: BTreeMap<String, String> = BTreeMap::new();
+    let mut withheld_phases: Vec<String> = Vec::new();
+    let all_needs: Vec<String> = matched_res
+        .matched()
+        .iter()
+        .flat_map(|m| m.recipe().needs().iter().cloned())
+        .collect();
+    let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
+
+    if repo_commands_blocked {
+        // A recipe this host cannot run anyway is not blamed on untrusted edits.
+        for item in matched_res.matched() {
+            let recipe = item.recipe();
+            let outcome = if cap_state.missing_for(recipe.needs()).is_empty() {
+                "withheld"
+            } else {
+                "missing-capabilities"
+            };
+            recipe_outcomes.insert(recipe.id().to_string(), outcome.to_string());
+        }
+    } else {
         // 1. Run fast surface verify.paths recipes and formal verification first.
-        let all_needs: Vec<String> = matched_res
-            .matched()
-            .iter()
-            .flat_map(|m| m.recipe().needs().iter().cloned())
-            .collect();
-        let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
         for item in matched_res.matched() {
             let recipe = item.recipe();
             let tier = classify_recipe_tier(recipe).to_string();
             let scope = recipe.scope().map(String::from);
+            // Missing capabilities come first: a recipe this host cannot run is
+            // never reported as withheld for untrusted edits.
             let missing = cap_state.missing_for(recipe.needs());
+            let untrusted = if missing.is_empty() {
+                untrusted_refs_of(recipe.run())
+            } else {
+                Vec::new()
+            };
+            if !untrusted.is_empty() {
+                withheld_phases.push(format!("path:{}", recipe.id()));
+                path_results.push(PathRecipeResult {
+                    id: recipe.id().to_string(),
+                    name: recipe.name().to_string(),
+                    scope,
+                    tier,
+                    run: recipe.run().to_string(),
+                    matched_files: item.matched_files().to_vec(),
+                    needs: recipe.needs().to_vec(),
+                    status: "not-proved".to_string(),
+                    missing_capabilities: None,
+                    untrusted_scripts: Some(untrusted),
+                    interrupted: None,
+                    signal: None,
+                    timed_out: None,
+                    stuck: None,
+                    stuck_reason: None,
+                    frozen_tail: None,
+                    hard_setup_failure: None,
+                    setup_error: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    ok: false,
+                    summary: None,
+                });
+                continue;
+            }
             if !missing.is_empty() {
                 not_proved_reasons.push(format!(
                     "Recipe \"{}\" ({}) skipped: missing required capability [{}].",
@@ -1245,6 +1130,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     needs: recipe.needs().to_vec(),
                     status: "not-proved".to_string(),
                     missing_capabilities: Some(missing),
+                    untrusted_scripts: None,
+                    interrupted: None,
+                    signal: None,
                     timed_out: None,
                     stuck: None,
                     stuck_reason: None,
@@ -1278,6 +1166,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     needs: recipe.needs().to_vec(),
                     status: "not-proved".to_string(),
                     missing_capabilities: None,
+                    untrusted_scripts: None,
+                    interrupted: None,
+                    signal: None,
                     timed_out: Some(true),
                     stuck: Some(false),
                     stuck_reason: None,
@@ -1315,12 +1206,53 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     needs: recipe.needs().to_vec(),
                     status: "not-proved".to_string(),
                     missing_capabilities: None,
+                    untrusted_scripts: None,
+                    interrupted: None,
+                    signal: None,
                     timed_out: Some(false),
                     stuck: Some(true),
                     stuck_reason: Some(r.stuck_reason().to_string()),
                     frozen_tail: Some(r.frozen_tail().to_vec()),
                     hard_setup_failure: None,
                     setup_error: None,
+                    exit_code: r.exit_code(),
+                    duration_ms: Some(r.duration_ms()),
+                    ok: false,
+                    summary: Some(r.summary().to_string()),
+                });
+                continue;
+            }
+            if r.signal_terminated() {
+                let label = r.signal_label();
+                let detail = format_teaching_detail(
+                    &format!(
+                        "Verify path \"{}\" was interrupted by {label} (`{}`) before it finished; its result is unknown",
+                        recipe.id(),
+                        recipe.run()
+                    ),
+                    "Rerun without interrupting the command; pass --timeout MIN for a hard per-step limit",
+                    "pdd prove",
+                );
+                not_proved_reasons.push(format!("[verify-path-interrupted] {detail}"));
+                path_results.push(PathRecipeResult {
+                    id: recipe.id().to_string(),
+                    name: recipe.name().to_string(),
+                    scope,
+                    tier,
+                    run: recipe.run().to_string(),
+                    matched_files: item.matched_files().to_vec(),
+                    needs: recipe.needs().to_vec(),
+                    status: "not-proved".to_string(),
+                    missing_capabilities: None,
+                    untrusted_scripts: None,
+                    interrupted: Some(true),
+                    signal: Some(label),
+                    timed_out: Some(false),
+                    stuck: Some(false),
+                    stuck_reason: None,
+                    frozen_tail: None,
+                    hard_setup_failure: Some(r.hard_setup_failure()),
+                    setup_error: Some(r.setup_error().to_string()),
                     exit_code: r.exit_code(),
                     duration_ms: Some(r.duration_ms()),
                     ok: false,
@@ -1360,6 +1292,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     needs: recipe.needs().to_vec(),
                     status: "not-proved".to_string(),
                     missing_capabilities: None,
+                    untrusted_scripts: None,
+                    interrupted: None,
+                    signal: None,
                     timed_out: Some(false),
                     stuck: Some(false),
                     stuck_reason: None,
@@ -1387,6 +1322,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     "failed".to_string()
                 },
                 missing_capabilities: None,
+                untrusted_scripts: None,
+                interrupted: None,
+                signal: None,
                 timed_out: Some(false),
                 stuck: Some(false),
                 stuck_reason: None,
@@ -1417,32 +1355,52 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             completed_phases.push(json!({ "phase": "paths", "status": status_str }));
         }
 
-        let fr = run_formal_verification(&FormalVerificationRequest {
-            root: &root,
-            touched_files: diff.touched_files(),
-            all_files: None,
-            base_verify: Some(&base_verify),
-            claimed_tier: None,
-            mutation_control: None,
-            target_modules: None,
-            timeout_ms: formal_timeout_ms,
-            env: &scrubbed_env,
-        });
-        completed_phases.push(json!({
-            "phase": "formal",
-            "status": if fr.state.is_empty() { "not-applicable" } else { fr.state.as_str() }
-        }));
-        not_proved_reasons.extend(fr.not_proved_reasons.iter().cloned());
-        formal_result = Some(fr);
+        let formal_untrusted: Vec<String> = base_verify
+            .formal_command()
+            .into_iter()
+            .chain(base_verify.mutation_command())
+            .flat_map(&untrusted_refs_of)
+            .collect();
+        if !formal_untrusted.is_empty() {
+            withheld_phases.push("formal".to_string());
+            completed_phases.push(json!({ "phase": "formal", "status": "withheld" }));
+        } else {
+            let fr = run_formal_verification(&FormalVerificationRequest {
+                root: &root,
+                touched_files: diff.touched_files(),
+                all_files: None,
+                base_verify: Some(&base_verify),
+                claimed_tier: None,
+                mutation_control: None,
+                target_modules: None,
+                timeout_ms: formal_timeout_ms,
+                env: &scrubbed_env,
+            });
+            completed_phases.push(json!({
+                "phase": "formal",
+                "status": if fr.state.is_empty() { "not-applicable" } else { fr.state.as_str() }
+            }));
+            not_proved_reasons.extend(fr.not_proved_reasons.iter().cloned());
+            formal_result = Some(fr);
+        }
 
-        // 2. Run the full repository test suite after fast checks (unless --focused covers all changed surfaces).
-        let skip_full_test = opts.focused
-            && matched_res.unmapped_surfaces().is_empty()
-            && (!matched_res.matched().is_empty() || matched_res.changed_surfaces().is_empty());
-        if !skip_full_test {
-            if let Some(ref tc) = test_command {
+        // 2. Run the full repository test suite after fast checks. `--focused` always
+        // skips it (#3972): unmapped surfaces already make the run `Not proved`
+        // through their own reason, so a repo-wide run could not prove them.
+        if !opts.focused {
+            let test_untrusted = test_command
+                .as_deref()
+                .map(&untrusted_refs_of)
+                .unwrap_or_default();
+            if !test_untrusted.is_empty() {
+                withheld_phases.push("test".to_string());
+                completed_phases.push(json!({ "phase": "test", "status": "withheld" }));
+            } else if let Some(ref tc) = test_command {
                 let r = exec_shell_watched(tc, &root, &scrubbed_env, &watch_cfg);
-                let test_not_proved = r.timed_out() || r.stuck() || r.missing_runner_failure();
+                let test_not_proved = r.timed_out()
+                    || r.stuck()
+                    || r.signal_terminated()
+                    || r.missing_runner_failure();
                 let mut tr_map = serde_json::Map::new();
                 tr_map.insert("command".into(), json!(tc));
                 tr_map.insert("ok".into(), json!(r.ok()));
@@ -1459,6 +1417,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 }
                 if r.missing_runner_failure() {
                     tr_map.insert("hardSetupFailure".into(), json!(r.hard_setup_failure()));
+                }
+                if r.signal_terminated() {
+                    tr_map.insert("interrupted".into(), json!(true));
+                    tr_map.insert("signal".into(), json!(r.signal_label()));
                 }
                 tr_map.insert("exitCode".into(), json!(r.exit_code()));
                 tr_map.insert("durationMs".into(), json!(r.duration_ms()));
@@ -1486,6 +1448,17 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                         format_completed_phases(&completed_phases),
                         format_frozen_tail(r.frozen_tail())
                     ));
+                } else if r.signal_terminated() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "Test suite was interrupted by {} during phase \"test\" (`{tc}`) before it finished; its result is unknown",
+                            r.signal_label()
+                        ),
+                        "Rerun without interrupting the test suite; pass --timeout MIN for a hard per-step limit",
+                        "pdd prove",
+                    );
+                    not_proved_reasons.push(format!("[test-interrupted] {detail}"));
+                    completed_phases.push(json!({ "phase": "test", "status": "interrupted" }));
                 } else if r.missing_runner_failure() {
                     let exit_label = r
                         .exit_code()
@@ -1531,9 +1504,31 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
+    if !changed_referenced_scripts.is_empty() {
+        let withheld = if repo_commands_blocked {
+            "all repository test/verify/formal commands".to_string()
+        } else if withheld_phases.is_empty() {
+            "none (no phase that would run references them)".to_string()
+        } else {
+            withheld_phases.join(", ")
+        };
+        not_proved_reasons.insert(
+            referenced_reason_index,
+            format!(
+                "Working-tree/branch edits to verify-referenced script(s) ({}) are not yet trusted on merge base; human review required. Withheld: {withheld}.",
+                changed_referenced_scripts.join(", ")
+            ),
+        );
+    }
+
     if !matched_res.unmapped_surfaces().is_empty() {
+        let focused_note = if opts.focused {
+            " --focused skipped repo-wide verify.test; add a verify.paths recipe for them, or rerun without --focused to run the full suite."
+        } else {
+            ""
+        };
         not_proved_reasons.push(format!(
-            "No verify.paths recipe covers changed production surface(s): {}.",
+            "No verify.paths recipe covers changed production surface(s): {}.{focused_note}",
             matched_res.unmapped_surfaces().join(", ")
         ));
     }
@@ -1543,16 +1538,30 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         .filter(|p| p.status == "proved" && p.ok)
         .map(|p| p.id.clone())
         .collect();
+    for p in path_results
+        .iter()
+        .filter(|p| !(p.status == "proved" && p.ok))
+    {
+        let outcome = if p.untrusted_scripts.is_some() {
+            "withheld".to_string()
+        } else if p.missing_capabilities.is_some() {
+            "missing-capabilities".to_string()
+        } else if p.interrupted == Some(true) {
+            "interrupted".to_string()
+        } else {
+            p.status.clone()
+        };
+        recipe_outcomes.insert(p.id.clone(), outcome);
+    }
     let multi_part = inspect_multi_part_integration_guard(
         &root,
         &base_verify,
         Some(&proved_ids),
         Some(matched_res.changed_surfaces()),
+        Some(&recipe_outcomes),
     );
     if multi_part.applicable() && !multi_part.covered() {
-        if let Some(reason) = multi_part.reason() {
-            not_proved_reasons.push(reason.to_string());
-        }
+        not_proved_reasons.extend(multi_part.reasons().iter().cloned());
     }
 
     let touched_set: HashSet<&str> = diff.touched_files().iter().map(String::as_str).collect();
@@ -1770,10 +1779,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         } else {
             step_lines.push(format!("  ✗ Tests {cmd} failed"));
         }
-    } else if opts.focused
-        && matched_res.unmapped_surfaces().is_empty()
-        && (!matched_res.matched().is_empty() || matched_res.changed_surfaces().is_empty())
-    {
+    } else if withheld_phases.iter().any(|p| p == "test") {
+        step_lines
+            .push("  – Tests withheld (untrusted verify-referenced script edits)".to_string());
+    } else if opts.focused && !repo_commands_blocked {
         step_lines.push("  – Tests skipped (--focused)".to_string());
     } else if test_command.is_some() {
         step_lines.push("  – Tests not run".to_string());
