@@ -360,3 +360,51 @@ test('#3474 hasLegacyUnscopedPdd guards reject unrelated packages, symlinks, .gi
   writeFileSync(join(gitPkgPrefix, 'lib/node_modules/pdd/bin/pdd.mjs'), '#!/usr/bin/env node\n');
   assert.equal(hasLegacyUnscopedPdd(gitPkgPrefix), false, '.git checkout inside node_modules/pdd must not match');
 });
+
+test('#3968 pdd update reads the real npm 10, 11 and 12 view replies and continues past an unreadable reply', async t => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-npm-view-')));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  const globalPkg = join(sandbox, 'global/lib/node_modules/@promptdriven/pdd');
+  mkdirSync(globalPkg, { recursive: true });
+  const setVersion = version => writeFileSync(join(globalPkg, 'package.json'), JSON.stringify({ name: '@promptdriven/pdd', version }));
+  // Saved stdout of `npm view -g --prefix P @promptdriven/pdd@latest version --json --prefer-online` (npm 10.9, 11.21, 12.2).
+  const fixtures = join(packageRoot, 'test/fixtures/npm-view-version');
+  const unreadable = { status: 0, stdout: '[]' };
+  const cases = [
+    ...['npm-10.json', 'npm-11.json', 'npm-12.json'].map(name => [{ status: 0, stdout: readFileSync(join(fixtures, name), 'utf8') }, '0.1.64']),
+    // Unreadable replies install the GitHub release and let npm report a real error.
+    ...['[]', '["0.1.64","0.1.63"]', '[64]', '{"version":"0.1.64"}'].map(stdout => [{ status: 0, stdout }, '0.1.65']),
+    [{ status: 1, stdout: '', stderr: 'npm error code ECONNRESET' }, '0.1.65'],
+    // Without a native engine, an unreadable reply repairs the installed version when it is current or newer.
+    ...(detectPlatform() ? [[unreadable, '0.1.65', '0.1.65'], [unreadable, '0.1.66', '0.1.66']] : []),
+  ];
+  for (const [viewReply, installed, current = '0.1.63'] of cases) {
+    rmSync(join(globalPkg, 'bin'), { recursive: true, force: true });
+    setVersion(current);
+    const npm = [];
+    const err = captureStream();
+    const res = await runCliUpdate({
+      packageRoot: globalPkg, env: { HOME: sandbox }, home: sandbox, cwd: sandbox,
+      stdout: captureStream(), stderr: err,
+      fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.1.65', draft: false, prerelease: false }] }),
+      spawnSyncImpl: (command, args) => {
+        assert.equal(command, 'npm');
+        npm.push(args);
+        if (args[0] === 'view') return viewReply;
+        if (args.includes('--include=optional')) {
+          const { key, ext } = detectPlatform();
+          mkdirSync(join(globalPkg, 'bin/native', key), { recursive: true });
+          writeFileSync(join(globalPkg, 'bin/native', key, `pdd${ext}`), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        }
+        setVersion(installed);
+        return { status: 0, stdout: '' };
+      },
+    }, { uid: process.getuid(), skillsInstall: { syncOwnedUserSkills: () => ({ updated: [] }), findSkills: () => [] }, hostInstallWarnings: null });
+    const label = `${JSON.stringify(viewReply)} from ${current}`;
+    assert.equal(res.exitCode, 0, `${label}\n${err.text}`);
+    assert.deepEqual(npm.map(args => args[0]), ['view', 'install'], label);
+    assert.equal(npm[1].at(-1), `@promptdriven/pdd@${installed}`, label);
+    assert.equal(npm[1].includes('--include=optional'), current === installed, label);
+    assert.equal(res.toVersion, installed, label);
+  }
+});
