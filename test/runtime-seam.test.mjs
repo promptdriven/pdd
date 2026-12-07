@@ -965,7 +965,8 @@ registerHooks({
     assert.ok(coveredLocals.has(route.local), `PUBLIC_COMMAND_ROUTES local ${route.local} (${route.id}) must be covered in SEAM5`);
   }
 
-  const bin = join(root, 'bin/pdd.mjs');
+  // The JavaScript CLI module graph: bin/pdd.mjs now only starts the native program.
+  const bin = join(root, 'test/helpers/js-cli/pdd.js');
   const launcherScript = 'import(process.argv[1]).then(async ({ runShim }) => { process.exitCode = await runShim(process.argv[2], process.argv.slice(3)); }).catch(() => { process.exitCode = 125; });';
   const probes = [
     ['cli:--help', [bin, '--help'], repo],

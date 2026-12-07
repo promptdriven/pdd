@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   UNTRUSTED_SCRIPT_GLOBS,
@@ -24,6 +25,9 @@ import {
 } from '../../src/autopilot/post-merge-breaker.mjs';
 import { acquireRunLock } from '../../src/shared/file-lock.mjs';
 import { shortHash } from '../../src/shared/state-dir.mjs';
+
+// verify-gate runs `node <pddBinPath>`; bin/pdd.mjs now only starts the native program.
+const JS_PDD_CLI = fileURLToPath(new URL('../helpers/js-cli/pdd.js', import.meta.url));
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -2849,6 +2853,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   git(repo, ['commit', '-m', 'minor change within perf budget']);
   const fastSha = git(repo, ['rev-parse', 'HEAD']).trim();
   const fastReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: fastSha,
@@ -2870,6 +2875,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   git(repo, ['commit', '-m', 'introduce latency regression']);
   const slowSha = git(repo, ['rev-parse', 'HEAD']).trim();
   const slowReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: slowSha,
@@ -2890,6 +2896,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   git(repo, ['commit', '-m', 'attempt to weaken pdd.json perf budget']);
   const tamperSha = git(repo, ['rev-parse', 'HEAD']).trim();
   const tamperReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: tamperSha,
@@ -2908,6 +2915,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   git(repo, ['commit', '-m', 'update ui']);
   const uiSha = git(repo, ['rev-parse', 'HEAD']).trim();
   const missingCapReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: uiSha,
@@ -2922,6 +2930,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
 
   let spawnedInjected = false;
   const injReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: '/virtual/wt',
     baseRef: 'main',
     expectedHeadSha: SHA_A,
@@ -2943,6 +2952,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   // 5. reviewBeforeExecRequired blocks external/perf (zero hooks or base worktree created) when pdd.json/scripts edited without approval
   git(repo, ['checkout', 'feat/fast-change']);
   const holdReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: tamperSha,

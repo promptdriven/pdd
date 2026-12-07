@@ -2380,7 +2380,8 @@ test('3445 T1: isolated pddManagedCodexHome never touches ~/.codex/auth.json, sy
   const binDir = join(sb.root, 'stub-bin');
   mkdirSync(binDir, { recursive: true });
   const nodeBin = process.execPath;
-  const pddEntry = join(process.cwd(), 'bin', 'pdd.mjs');
+  // The JavaScript CLI (bin/pdd.mjs now only starts the native program).
+  const pddEntry = join(process.cwd(), 'test', 'helpers', 'js-cli', 'pdd.js');
   const spyCodex = join(binDir, 'codex');
   writeFileSync(spyCodex, [
     `#!${nodeBin}`,

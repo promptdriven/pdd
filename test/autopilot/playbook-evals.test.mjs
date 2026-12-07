@@ -20,6 +20,9 @@ import { detectBuildScriptEdits, runVerifyGate, verifyReceiptMatchesHead } from 
 import { PLAYBOOK_NAMES, loadPlaybook } from '../../src/autopilot/workflow-loader.mjs';
 import { buildChildEnv } from '../../src/autopilot/workspace-runner.mjs';
 
+// verify-gate runs `node <pddBinPath>`; bin/pdd.mjs now only starts the native program.
+const JS_PDD_CLI = fileURLToPath(new URL('../helpers/js-cli/pdd.js', import.meta.url));
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const FIXTURES_DIR = join(REPO_ROOT, 'fixtures', 'playbook-evals');
 const MANIFEST = JSON.parse(readFileSync(join(FIXTURES_DIR, 'manifest.json'), 'utf8'));
@@ -618,7 +621,7 @@ test('pstack & genericness fixtures (ib-03, solve-01, rev-05, gen-01): Rule-of-T
   git(repo, ['add', '.']);
   git(repo, ['commit', '-m', 'fix negative sub-dollar cents generally']);
   const pyHead = git(repo, ['rev-parse', 'HEAD']).trim();
-  const pyReceipt = await runVerifyGate({ worktreePath: repo, baseRef: 'main', expectedHeadSha: pyHead, config: { base: 'main' } });
+  const pyReceipt = await runVerifyGate({ pddBinPath: JS_PDD_CLI, worktreePath: repo, baseRef: 'main', expectedHeadSha: pyHead, config: { base: 'main' } });
   assert.equal(pyReceipt.passed, true, JSON.stringify(pyReceipt.checks));
   assert.equal(pyReceipt.checks.some(c => c.name === 'pdd-prove'), false, 'non-PDD repo without pdd.json verify must skip pdd-prove');
   assert.equal(pyReceipt.checks.some(c => c.name === 'repo-tests' && c.passed && c.command.includes('unittest')), true, JSON.stringify(pyReceipt.checks));
