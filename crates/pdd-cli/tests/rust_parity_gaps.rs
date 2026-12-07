@@ -1196,3 +1196,196 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         format!("{rep_origin}/r/rep_ok-1.2")
     );
 }
+
+#[cfg(unix)]
+struct AiLintCacheFixture {
+    root: tempfile::TempDir,
+    scratch: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl AiLintCacheFixture {
+    fn new() -> Self {
+        let root = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        fs::create_dir(root.path().join("prompts")).unwrap();
+        fs::write(
+            root.path().join("prompts/app.prompt.md"),
+            "# App\n\nReturn 400 on blank input.\nReject negative counts.\n",
+        )
+        .unwrap();
+        init_git_repo(root.path());
+        commit_all(root.path());
+        Self { root, scratch }
+    }
+
+    fn run(&self, args: &[&str], verify_min: Option<&str>, cap: Option<&str>) -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdd"));
+        command
+            .args([
+                "lint",
+                "--ai",
+                "--provider",
+                "claude",
+                "--json",
+                "prompts/app.prompt.md",
+            ])
+            .args(args)
+            .current_dir(self.root.path())
+            .env_clear()
+            .env("HOME", self.scratch.path())
+            .env("PDD_CACHE_DIR", self.scratch.path().join("cache"))
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.scratch.path().display()),
+            );
+        if let Some(min) = verify_min {
+            command.env("PDD_AI_LINT_VERIFY_MIN", min);
+        }
+        if let Some(cap) = cap {
+            command.env("PDD_AI_LINT_MAX_FINDINGS", cap);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn findings(&self) -> [Value; 2] {
+        [
+            json!({
+                "checklist": "contract", "severity": "high",
+                "file": "prompts/app.prompt.md", "line": 3, "quote": "Return 400 on blank input.",
+                "message": "Define non-string inputs.", "suggestion": "Specify the return value."
+            }),
+            json!({
+                "checklist": "contract", "severity": "low",
+                "file": "prompts/app.prompt.md", "line": 4, "quote": "Reject negative counts.",
+                "message": "Define the error.", "suggestion": "Specify the error code."
+            }),
+        ]
+    }
+
+    fn fake_provider(&self, findings: &[Value]) {
+        write_exec_script(
+            &self.scratch.path().join("claude"),
+            &format!(
+                "#!/bin/sh\nif grep -q 'VERIFIER DECISION RULES'; then\n  echo '{{\"decisions\":[{{\"id\":\"C1\",\"verdict\":\"drop\",\"reason\":\"Already covered.\"}},{{\"id\":\"C2\",\"verdict\":\"keep\",\"reason\":\"Valid.\"}}]}}'\nelse\n  echo '{}'\nfi\n",
+                json!({"findings": findings})
+            ),
+        );
+    }
+
+    fn input(&self, payload: &Value) -> std::path::PathBuf {
+        let path = self.scratch.path().join("input.json");
+        fs::write(&path, payload.to_string()).unwrap();
+        path
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_lint_cache_distinguishes_adaptive_gate_from_explicit_one() {
+    let fixture = AiLintCacheFixture::new();
+    let [high, _] = fixture.findings();
+    let input = fixture.input(&json!({"findings": [high.clone()]}));
+    let input = input.to_str().unwrap();
+    fixture.fake_provider(&[high]);
+
+    let adaptive = fixture.run(&["--ai-apply", input], None, None);
+    assert_eq!(adaptive["funnel"]["verifier_ran"], false);
+    assert_eq!(fixture.run(&[], None, None)["cached"], true);
+    let explicit = fixture.run(&["--ai-emit-pack"], Some("1"), None);
+    assert_eq!(explicit["cache_hit"], false);
+    assert_ne!(adaptive["cache_key"], explicit["cache_key"]);
+    let verify = fixture.run(&["--ai-emit-verify", input], Some("1"), None);
+    assert_eq!(verify["needs_verify"], true);
+    assert_eq!(verify["cache_key"], explicit["cache_key"]);
+    let ordinary = fixture.run(&[], Some("1"), None);
+    assert_eq!(ordinary["cached"], false);
+    assert_eq!(ordinary["cache_key"], explicit["cache_key"]);
+    assert_eq!(ordinary["funnel"]["verifier_ran"], true);
+    assert!(ordinary["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_lint_cache_preserves_findings_beyond_the_render_cap() {
+    let fixture = AiLintCacheFixture::new();
+    let findings = fixture.findings();
+    fixture.fake_provider(&findings);
+    let input = fixture.input(&json!({"findings": findings}));
+    for write_args in [vec!["--ai-apply", input.to_str().unwrap()], vec![]] {
+        // Both paths can populate the same cache.
+        let limited = fixture.run(&write_args, Some("3"), Some("1"));
+        assert_eq!(limited["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["funnel"]["cap7_dropped"], 1);
+
+        let default = fixture.run(&[], Some("3"), None);
+        assert_eq!(default["cached"], true);
+        assert_eq!(default["cache_key"], limited["cache_key"]);
+        assert_eq!(default["findings"].as_array().unwrap().len(), 2);
+        assert_eq!(default["funnel"]["cap7_dropped"], 0);
+        let limited_hit = fixture.run(&[], Some("3"), Some("1"));
+        assert_eq!(limited_hit["cached"], true);
+        assert_eq!(limited_hit["findings"], limited["findings"]);
+        fs::remove_dir_all(fixture.scratch.path().join("cache")).unwrap();
+    }
+}
+
+#[test]
+fn saved_batch_report_links_are_validated_in_text_and_json() {
+    use pdd_runtime::client::state::{save_batch, save_batch_summary, BatchRecord};
+
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    let batch = "20261205-204344-d982";
+    let trusted = "https://runtime.example/r/check-1";
+    let untrusted = "https://other.example/r/check-2";
+    let record: BatchRecord = serde_json::from_value(json!({
+        "batch": batch,
+        "root": repo.path(),
+        "origin": "https://runtime.example",
+        "report_url": trusted,
+        "rows": [{"test": "tests/calc.json", "state": "passed", "report_url": untrusted}],
+    }))
+    .unwrap();
+    save_batch(state.path(), &record).unwrap();
+    save_batch_summary(
+        state.path(),
+        batch,
+        &json!({
+            "report_url": untrusted,
+            "rows": [{"test": "tests/calc.json", "state": "passed", "report_url": untrusted}],
+        }),
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(["test", "--read", batch])
+            .args(extra)
+            .current_dir(repo.path())
+            .env("PDD_STATE_DIR", state.path())
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&[]);
+    assert!(text.contains(trusted));
+    assert!(!text.contains(untrusted));
+    let saved_json: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert!(saved_json["report_url"].is_null());
+    assert!(saved_json["rows"][0]["report_url"].is_null());
+}

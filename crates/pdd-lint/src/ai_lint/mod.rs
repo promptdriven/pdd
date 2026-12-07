@@ -12,7 +12,7 @@ pub use verify::{
     rank_and_cap_findings, read_ai_lint_cache, should_run_second_eyes_verifier,
     verify_candidate_findings, verify_quote_on_disk, write_ai_lint_cache,
     CandidateVerificationSummary, DroppedCandidate, QuoteVerificationResult, RankedFindingsSummary,
-    VerifiedAiFinding, VerifierApplicationSummary, VerifierDecision,
+    VerifiedAiFinding, VerifierApplicationSummary, VerifierDecision, AI_LINT_CACHE_SCHEMA,
 };
 
 use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file, scenario_prompt_refs};
@@ -483,7 +483,8 @@ pub struct AdaptiveAiLintRequest<'a> {
     pub mode: &'a str,
     pub provider: &'a str,
     pub model: Option<&'a str>,
-    pub verify_min: usize,
+    pub verify_min: Option<usize>,
+    pub max_findings: usize,
     pub use_cache: bool,
     pub cache_dir: Option<&'a Path>,
     pub workspace_policy: Option<&'a WorkspacePolicy>,
@@ -562,7 +563,7 @@ pub fn run_adaptive_ai_lint(
                 serde_json::from_value::<AdaptiveAiLintResult>(cached["result"].clone())
             {
                 res.cache_hit = true;
-                return res;
+                return cap_result(res, req.max_findings);
             }
         }
     }
@@ -605,7 +606,8 @@ pub fn run_adaptive_ai_lint(
         .unwrap_or_default();
     let quote_check = verify_candidate_findings(req.real_root, &raw_list, policy, false);
 
-    let should_verify = mode != "single" && quote_check.verified.len() >= req.verify_min.max(1);
+    let should_verify =
+        should_run_second_eyes_verifier(&quote_check.verified, mode, req.verify_min);
     let (post_verify, verifier_ran, verifier_kept, verifier_dropped) = if should_verify {
         let v_prompt =
             build_verifier_prompt(&quote_check.verified, req.targets, &manifest, req.secrets);
@@ -640,7 +642,6 @@ pub fn run_adaptive_ai_lint(
         (quote_check.verified.clone(), false, n, 0)
     };
 
-    let ranked = rank_and_cap_findings(&post_verify, MAX_AI_LINT_FINDINGS);
     let result = AdaptiveAiLintResult {
         schema_version: "pdd.ai-lint.v2".to_string(),
         ok: true,
@@ -656,15 +657,15 @@ pub fn run_adaptive_ai_lint(
         verifier_ran,
         verifier_kept,
         verifier_dropped,
-        cap7_dropped: ranked.cap7_dropped,
-        findings: ranked.findings,
+        cap7_dropped: 0,
+        findings: post_verify,
         error: None,
     };
 
     if req.use_cache {
         if let Some(cdir) = req.cache_dir {
             let record = json!({
-                "cache_schema": "pdd.ai-lint-cache.v2",
+                "cache_schema": AI_LINT_CACHE_SCHEMA,
                 "cache_key": cache_key,
                 "result": result,
             });
@@ -672,5 +673,12 @@ pub fn run_adaptive_ai_lint(
         }
     }
 
+    cap_result(result, req.max_findings)
+}
+
+fn cap_result(mut result: AdaptiveAiLintResult, max_findings: usize) -> AdaptiveAiLintResult {
+    let ranked = rank_and_cap_findings(&result.findings, max_findings);
+    result.cap7_dropped = ranked.cap7_dropped;
+    result.findings = ranked.findings;
     result
 }

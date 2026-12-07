@@ -652,13 +652,16 @@ pub fn rank_and_cap_findings(
     }
 }
 
+// Earlier cache entries may have been written after applying a caller's cap.
+pub const AI_LINT_CACHE_SCHEMA: &str = "pdd.ai-lint-cache.v3";
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_ai_lint_cache_key(
     real_root: &Path,
     mode: &str,
     provider: &str,
     model: Option<&str>,
-    verify_min: usize,
+    verify_min: Option<usize>,
     review_scope: Option<&Value>,
     checklist_docs: &[ChecklistDoc],
     targets: &[AiLintTarget],
@@ -697,7 +700,7 @@ pub fn compute_ai_lint_cache_key(
     cl_hashes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let payload = json!({
-        "cache_schema": "pdd.ai-lint-cache.v2",
+        "cache_schema": AI_LINT_CACHE_SCHEMA,
         "mode": mode,
         "provider": provider,
         "model": model.unwrap_or(""),
@@ -767,7 +770,7 @@ pub fn read_ai_lint_cache(cache_dir: &Path, cache_key: &str) -> Option<Value> {
     let path = safe_cache_path(cache_dir, cache_key)?;
     let raw = fs::read_to_string(path).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
-    if parsed.get("cache_schema").and_then(Value::as_str) == Some("pdd.ai-lint-cache.v2")
+    if parsed.get("cache_schema").and_then(Value::as_str) == Some(AI_LINT_CACHE_SCHEMA)
         && parsed.get("cache_key").and_then(Value::as_str) == Some(cache_key)
     {
         Some(parsed)
