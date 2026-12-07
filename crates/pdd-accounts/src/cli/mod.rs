@@ -755,12 +755,13 @@ fn fetch_accounts_list_or_saved(
         Ok(listed) => return Ok((listed, false)),
         Err(err) => err,
     };
-    let failure = match err.code() {
-        "timeout" => Some("timeout"),
-        "network_error" => Some("network"),
+    // A body code such as "timeout" on an HTTP reply is not a transport failure.
+    let status = Some(err.status()).filter(|s| *s != 0);
+    let failure = match (status, err.code()) {
+        (None, "timeout") => Some("timeout"),
+        (None, "network_error") => Some("network"),
         _ => None,
     };
-    let status = Some(err.status()).filter(|s| *s != 0);
     if !should_retry_cloud_failure("GET", "/v1/accounts", status, err.payload(), failure) {
         return Err(err);
     }

@@ -323,7 +323,8 @@ async function fetchAccountsListOrSaved({ cwd, env }, ports) {
   try {
     return { listed: await fetchAccountsList({ cwd, env, refresh: true }, ports), staleNote: '' };
   } catch (error) {
-    const failure = { timeout: 'timeout', network_error: 'network' }[error?.code] ?? null;
+    // A body code such as "timeout" on an HTTP reply is not a transport failure.
+    const failure = error?.status ? null : ({ timeout: 'timeout', network_error: 'network' }[error?.code] ?? null);
     if (!shouldRetryCloudFailure({ method: 'GET', path: '/v1/accounts', status: error?.status, body: error?.payload, failure })) throw error;
     const saved = await listCloudAccounts({ cwd, env, timeoutMs: 5000, maxRetries: 0 }, ports).catch(() => { throw error; });
     const listed = { accounts: Array.isArray(saved?.accounts) ? saved.accounts : [], pendingInvites: Array.isArray(saved?.pending_invites) ? saved.pending_invites : [] };

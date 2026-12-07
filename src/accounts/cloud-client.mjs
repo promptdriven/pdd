@@ -226,8 +226,8 @@ export function shouldRetryCloudFailure({ method, path, status = null, body = nu
   const isRead = upper === 'GET';
   // A repeated lease issues a new lease, so retry it only when the server says it issued none.
   if (!isRead && !(upper === 'POST' && pathname === '/v1/accounts/lease')) return false;
-  if (failure === 'timeout') return true;
-  if (failure === 'network') return isRead;
+  // A timed-out or reset lease may already exist on the server.
+  if (failure === 'timeout' || failure === 'network') return isRead;
   if (status === 503) return true;
   if (status === 500) return body?.retryable === true || body?.detail?.retryable === true;
   return isRead && (status === 502 || status === 504);
@@ -269,10 +269,12 @@ export async function cloudAccountsRequest(method, path, { body, cwd = process.c
     ...(serializedBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
   };
 
+  // Keep time for a second attempt only when a timeout would be retried (GET).
+  const timeoutRetryable = shouldRetryCloudFailure({ method: upperMethod, path: normalizedPath, failure: 'timeout' });
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const remainingMs = effectiveDeadline - nowFn();
     if (remainingMs <= 0) throw new CloudAccountsError('Cloud Accounts request timed out.', { code: 'timeout' });
-    const attemptLimit = attempt < retries ? Math.max(1, Math.ceil(remainingMs * 0.65)) : Math.max(1, remainingMs);
+    const attemptLimit = attempt < retries && timeoutRetryable ? Math.max(1, Math.ceil(remainingMs * 0.65)) : Math.max(1, remainingMs);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('timeout')), attemptLimit);
     let failure;

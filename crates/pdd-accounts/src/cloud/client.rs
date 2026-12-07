@@ -328,8 +328,7 @@ pub fn should_retry_cloud_failure(
         return false;
     }
     match (failure, status) {
-        (Some("timeout"), _) => true,
-        (Some("network"), _) => is_read,
+        (Some("timeout") | Some("network"), _) => is_read,
         (_, Some(503)) => true,
         (_, Some(500)) => body.is_some_and(|b| {
             b.get("retryable") == Some(&Value::Bool(true))
@@ -440,6 +439,8 @@ pub fn cloud_accounts_request(
     })?;
     let full_url = format!("{base_url}{normalized_path}");
 
+    let timeout_retryable =
+        should_retry_cloud_failure(&upper_method, &normalized_path, None, None, Some("timeout"));
     for attempt in 0..=retries {
         let remaining_ms = effective_deadline - now_epoch_ms();
         if remaining_ms <= 0 {
@@ -448,7 +449,8 @@ pub fn cloud_accounts_request(
                 "timeout",
             ));
         }
-        let attempt_limit = if attempt < retries {
+        // Keep time for a second attempt only when a timeout would be retried (GET).
+        let attempt_limit = if attempt < retries && timeout_retryable {
             ((remaining_ms as f64) * 0.65).ceil().max(1.0) as u64
         } else {
             remaining_ms.max(1) as u64
