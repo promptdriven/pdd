@@ -110,6 +110,8 @@ function readNpmReleaseVersion(spawnImpl, install, env) {
   if (!reply.stdout.trim()) return null;
   let version;
   try { version = JSON.parse(reply.stdout); } catch { /* Validate below. */ }
+  // npm 10 and 11 print "x.y.z"; npm 12 prints ["x.y.z"].
+  if (Array.isArray(version) && version.length === 1) [version] = version;
   if (typeof version !== 'string' || parseReleaseVersion(version) !== version) {
     throw new Error('npm did not return a stable release version');
   }
@@ -238,7 +240,11 @@ export async function runCliUpdate({
     try {
       registryVersion = readNpmReleaseVersion(spawnImpl, install, env);
     } catch (error) {
-      return fail(`pdd update could not check the npm registry (${error.message}). Try again in a few minutes.`, currentVersion, currentVersion);
+      // An uninstall followed by a failed install would leave no pdd, so a legacy migration still stops here.
+      if (legacyVoltaUnscoped) return fail(`pdd update could not check the npm registry (${error.message}). Try again in a few minutes.`, currentVersion, currentVersion);
+      // Otherwise continue with the release version and let npm report any real error.
+      writeLine(stderr, `pdd update could not read the npm registry version (${error.message}). Continuing with pdd ${target.version}.`);
+      registryVersion = target.version;
     }
     publishing = !registryVersion || isNewerRelease(target.version, registryVersion);
     if (publishing) {
