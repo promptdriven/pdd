@@ -306,4 +306,36 @@ test('PyPI launcher lets Ctrl+C (SIGINT) reach the native child on the exec and 
     assert.deepEqual(result, { status: 42, signal: null }, `${code}: ${out}`);
     assert.match(out, /got-sigint/);
   }
+  // A SIGINT landing right as waitpid reaps the child must not be turned into exit 0 by CPython's
+  // KeyboardInterrupt -> ECHILD fallback, and the prior SIGINT handler must be restored afterwards.
+  const raceBox = launcherSandbox(t, { pdd: 'exit 42' });
+  const race = runLauncher(py, raceBox, [
+    'import os, signal',
+    'orig_waitpid = os.waitpid',
+    'def waitpid_then_sigint(pid, flags):',
+    '    res = orig_waitpid(pid, flags)',
+    '    if res[0] == pid and flags == 0: os.kill(os.getpid(), signal.SIGINT)',
+    '    return res',
+    'os.waitpid = waitpid_then_sigint',
+    'before = signal.getsignal(signal.SIGINT)',
+    'rc = cli.main([], {})',
+    'assert signal.getsignal(signal.SIGINT) is before',
+    'raise SystemExit(rc)',
+  ].join('\n'));
+  assert.equal(race.status, 42, race.stderr);
+  // Without a child trap, exec must still reset SIGINT to SIG_DFL so Ctrl+C stops the child (130).
+  const defaultBox = launcherSandbox(t, { pdd: 'echo ready; exec sleep 10' });
+  const child = spawn(py, ['-B', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(defaultBox)}); from pdd_cli import cli; raise SystemExit(cli.main([], {}))`], {
+    env: PY_NO_BYTECODE_ENV,
+    detached: true,
+  });
+  let out = '';
+  child.stdout.on('data', d => { out += d; });
+  const exited = new Promise(done => child.on('exit', (status, signal) => done({ status, signal })));
+  for (let i = 0; i < 100 && !out.includes('ready'); i += 1) await new Promise(r => setTimeout(r, 50));
+  process.kill(-child.pid, 'SIGINT');
+  const timer = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 5000);
+  const res = await exited;
+  clearTimeout(timer);
+  assert.deepEqual(res, { status: 130, signal: null }, out);
 });

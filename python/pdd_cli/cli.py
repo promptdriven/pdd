@@ -97,20 +97,26 @@ def _run(command: str, argv: Sequence[str] | None, env: Mapping[str, str] | None
     try:
         if os.name != "nt" and argv is None and env is None:
             os.execve(binary, args, child_env)
-        # On Windows the child gets the console Ctrl+C itself and decides how to stop. (On POSIX an
-        # ignored SIGINT would be inherited by the child, so leave it alone there.)
-        windows_main = os.name == "nt" and threading.current_thread() is threading.main_thread()
-        previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if windows_main else None
+        # The child receives Ctrl+C directly and decides how to stop. Ignore SIGINT in this
+        # launcher while waiting: on Windows use SIG_IGN; on POSIX use a Python no-op handler so
+        # exec resets SIGINT to SIG_DFL in the child (SIG_IGN would be inherited) while avoiding
+        # CPython's KeyboardInterrupt/waitpid race that can turn a reaped child's status into 0.
+        on_main = threading.current_thread() is threading.main_thread()
+        previous = signal.getsignal(signal.SIGINT) if on_main else None
+        swap_sigint = on_main and previous not in (signal.SIG_IGN, None)
+        if swap_sigint:
+            handler = signal.SIG_IGN if os.name == "nt" else (lambda _sig, _frame: None)
+            signal.signal(signal.SIGINT, handler)
         try:
             proc = subprocess.Popen(args, env=child_env)
             if os.name == "nt":
                 _end_child_with_launcher(proc)
             try:
                 code = proc.wait()
-            except KeyboardInterrupt:  # The child got the same Ctrl+C; report how it ended.
+            except KeyboardInterrupt:  # Non-main-thread fallback: report how the child ended.
                 code = proc.wait()
         finally:
-            if windows_main:
+            if swap_sigint:
                 signal.signal(signal.SIGINT, previous)
     except OSError as exc:
         sys.stderr.write(f"{command}: cannot run {binary}: {exc.strerror}. Fix: pip install --force-reinstall pdd-cli\n")
