@@ -1,0 +1,54 @@
+{
+  "entry_path": "prompts/ledger.prompt.md",
+  "initial_world": {
+    "balance": 0
+  },
+  "steps": [
+    {
+      "id": "c1",
+      "op": "apply",
+      "input": {
+        "amount": 1
+      },
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/z_field",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/a_field",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "c2",
+      "op": "apply",
+      "input": {
+        "amount": 2
+      },
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/m_field",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/b_field",
+            "=",
+            4
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -82,7 +82,7 @@ try {
       res.writeHead(302, { location: `https://registry.npmjs.org${req.url}` }); res.end(); return;
     }
     const { port } = server.address();
-    const doc = { name: '@promptdriven/pdd', version: targetVer, dependencies: pkg.dependencies || {}, bin: pkg.bin, dist: { shasum, integrity, tarball: `http://127.0.0.1:${port}/pkg.tgz` } };
+    const doc = { name: '@promptdriven/pdd', version: targetVer, dependencies: pkg.dependencies || {}, optionalDependencies: pkg.optionalDependencies || {}, bin: pkg.bin, dist: { shasum, integrity, tarball: `http://127.0.0.1:${port}/pkg.tgz` } };
     const body = decoded === `/@promptdriven/pdd/${targetVer}` ? doc : { name: '@promptdriven/pdd', 'dist-tags': { latest: targetVer }, versions: { [targetVer]: doc } };
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body));
   });

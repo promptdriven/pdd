@@ -1,0 +1,949 @@
+//! Ports of the JS accounts and Cloud tool tests that ran against the native `pdd`
+//! binary (`test/accounts-list-table.test.mjs`, `test/cloud-tool-subcommands.test.mjs`,
+//! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
+//! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
+
+use pdd_accounts::core::pty::PtyHandle;
+use pdd_cli::parse_argv;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::{tempdir, TempDir};
+
+// ---------------------------------------------------------------------------
+// Small helpers (each integration test file is its own crate)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Req {
+    method: String,
+    path: String,
+    body: Value,
+}
+
+type Handler = dyn Fn(&Req, &str) -> (u16, Value) + Send + Sync;
+
+/// Loopback fake PDD Cloud. Each connection is handled on its own thread.
+struct FakeCloud {
+    origin: String,
+    requests: Arc<Mutex<Vec<Req>>>,
+}
+
+impl FakeCloud {
+    fn start(handler: impl Fn(&Req, &str) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<Handler> = Arc::new(handler);
+        let (reqs, org) = (Arc::clone(&requests), origin.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (reqs, handler, org) = (Arc::clone(&reqs), Arc::clone(&handler), org.clone());
+                thread::spawn(move || serve(stream, &reqs, handler.as_ref(), &org));
+            }
+        });
+        Self { origin, requests }
+    }
+
+    fn requests(&self) -> Vec<Req> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn serve(mut stream: TcpStream, reqs: &Mutex<Vec<Req>>, handler: &Handler, origin: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut buf = vec![0u8; len];
+    let _ = reader.read_exact(&mut buf);
+    let body = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    let req = Req { method, path, body };
+    reqs.lock().unwrap().push(req.clone());
+    let (status, payload) = handler(&req, origin);
+    let text = payload.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+    let _ = stream.flush();
+}
+
+fn pdd() -> &'static str {
+    env!("CARGO_BIN_EXE_pdd")
+}
+
+fn env_map(pairs: &[(&str, String)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Out {
+    let out = Command::new(pdd())
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Runs `pdd` on a real PTY and returns everything it printed (CRLF folded to LF).
+fn run_on_pty(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> String {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut pty = PtyHandle::spawn(pdd(), &args, cwd, env, 50, 400).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut acc = Vec::new();
+    loop {
+        let chunk = pty.read_available(100).unwrap_or_default();
+        acc.extend_from_slice(&chunk);
+        if chunk.is_empty() && pty.try_wait().unwrap().is_some() {
+            loop {
+                let rest = pty.read_available(50).unwrap_or_default();
+                if rest.is_empty() {
+                    break;
+                }
+                acc.extend_from_slice(&rest);
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "pdd on PTY did not exit");
+    }
+    assert_eq!(pty.wait_exit().unwrap(), 0);
+    String::from_utf8_lossy(&acc).replace("\r\n", "\n")
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+// ---------------------------------------------------------------------------
+// test/accounts-list-table.test.mjs
+// ---------------------------------------------------------------------------
+
+fn seat(label: &str, fields: Value) -> Value {
+    let mut out = json!({
+        "account_id": label, "label": label, "provider": "codex", "state": "ready", "is_owner": true,
+    });
+    for (k, v) in fields.as_object().unwrap() {
+        out[k] = v.clone();
+    }
+    out
+}
+
+fn default_seats() -> Vec<Value> {
+    vec![
+        seat("extra", json!({ "provider": "extra" })),
+        seat("paused-cx", json!({ "state": "paused" })),
+        seat(
+            "sign-in-cx",
+            json!({ "state": "reauth_required", "five_hour_used_percent": 23, "weekly_used_percent": 29,
+            "weekly_reset_at": "2026-12-11T20:21:00Z",
+            "last_refresh_at": "2001-01-01T12:34:56Z", "access_token_expires_at": "2001-01-02T12:34:56Z" }),
+        ),
+        seat(
+            "fast-cx",
+            json!({ "is_owner": false, "owner_login": "teammate", "five_hour_used_percent": 50, "weekly_used_percent": 2,
+            "weekly_reset_at": "2026-12-10T20:19:00Z", "five_hour_reset_at": "2026-12-09T16:15:48Z",
+            "last_refresh_at": "2026-12-08T20:12:34Z", "access_token_expires_at": "2026-12-15T20:11:22Z" }),
+        ),
+        seat("claude-cx", json!({ "provider": "claude" })),
+        seat(
+            "cool-late",
+            json!({ "state": "cooling", "weekly_used_percent": 100,
+            "weekly_reset_at": "2026-12-11T20:00:00Z", "cooling_until": "2026-12-08" }),
+        ),
+        seat(
+            "default-cx",
+            json!({ "five_hour_used_percent": 80, "weekly_used_percent": 81 }),
+        ),
+        seat("agy-cx", json!({ "provider": "agy" })),
+        seat(
+            "cool-soon",
+            json!({ "state": "cooling", "five_hour_used_percent": 100,
+            "five_hour_reset_at": "2026-12-12T20:00:00Z", "weekly_reset_at": "2026-12-12T20:00:00Z",
+            "cooling_until": "2026-12-09T20:00:00Z" }),
+        ),
+        seat(
+            "mid-cx",
+            json!({ "five_hour_used_percent": 51, "weekly_used_percent": 25 }),
+        ),
+        seat(
+            "cool-no-date",
+            json!({ "state": "cooling", "weekly_used_percent": 100 }),
+        ),
+        seat(
+            "agy-sign-in",
+            json!({ "provider": "agy", "state": "reauth_required", "is_owner": false, "owner_login": "teammate" }),
+        ),
+        seat(
+            "legacy+label",
+            json!({ "provider": "agy", "state": "reauth_required" }),
+        ),
+        seat(
+            "missing-label",
+            json!({ "label": null, "provider": "agy", "state": "reauth_required" }),
+        ),
+        seat("malformed-seat", json!({ "label": 9, "provider": 42 })),
+    ]
+}
+
+fn pending_invites() -> Value {
+    json!([
+        { "account_id": "other", "invite_id": "new-invite", "label": "guest", "provider": "claude" },
+        { "account_id": "fast-cx", "invite_id": "listed-invite" },
+    ])
+}
+
+struct TableFixture {
+    _root: TempDir,
+    cwd: PathBuf,
+    cloud: FakeCloud,
+    env: BTreeMap<String, String>,
+}
+
+impl TableFixture {
+    fn new(records: Vec<Value>) -> Self {
+        let body = json!({ "accounts": records, "pending_invites": pending_invites() });
+        let cloud = FakeCloud::start(move |req, _| {
+            if req.method == "GET" && req.path == "/v1/accounts?refresh=true" {
+                (200, body.clone())
+            } else {
+                (501, json!({}))
+            }
+        });
+        let root = tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("accounts-state.json"),
+            json!({
+                "version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"],
+                "active": { "codex": { "account_id": "default-cx", "label": "default-cx", "provider": "codex" } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = env_map(&[
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", root.path().display().to_string()),
+            ("PDD_STATE_DIR", state.display().to_string()),
+            ("PDD_CLOUD_URL", cloud.origin.clone()),
+            ("TZ", "America/Los_Angeles".to_string()),
+            ("GH_TOKEN", "fixture-bearer".to_string()),
+            ("NO_COLOR", String::new()),
+            ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ]);
+        Self {
+            cwd: root.path().to_path_buf(),
+            _root: root,
+            cloud,
+            env,
+        }
+    }
+
+    fn invoke(&self, args: &[&str], extra: &[(&str, &str)]) -> String {
+        let mut env = self.env.clone();
+        for (k, v) in extra {
+            env.insert((*k).to_string(), (*v).to_string());
+        }
+        let out = run(args, &self.cwd, &env);
+        assert_eq!(out.code, 0, "pdd {args:?} failed: {}", out.stderr);
+        out.stdout
+    }
+
+    fn assert_only_refresh_gets(&self, count: usize) {
+        let seen: Vec<(String, String)> = self
+            .cloud
+            .requests()
+            .into_iter()
+            .map(|r| (r.method, r.path))
+            .collect();
+        let want = vec![("GET".to_string(), "/v1/accounts?refresh=true".to_string()); count];
+        assert_eq!(seen, want);
+    }
+}
+
+fn ansi_re() -> Regex {
+    Regex::new(r"\x1b\[[0-9;]*m").unwrap()
+}
+
+fn iso_re() -> Regex {
+    Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}").unwrap()
+}
+
+fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|l| l.trim_start().starts_with(label))
+        .unwrap_or_else(|| panic!("no row for {label}"))
+}
+
+fn assert_match(text: &str, pattern: &str) {
+    assert!(
+        Regex::new(pattern).unwrap().is_match(text),
+        "expected /{pattern}/ in:\n{text}"
+    );
+}
+
+#[test]
+fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
+    let fx = TableFixture::new(default_seats());
+    let output = fx.invoke(&["accounts"], &[]);
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+
+    let label_re = Regex::new(r"^(?:\* |  )([a-z][\w+-]*)\s+").unwrap();
+    let labels: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| label_re.captures(l).map(|c| c.get(1).unwrap().as_str()))
+        .filter(|l| *l != "new-invite")
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "default-cx",
+            "fast-cx",
+            "mid-cx",
+            "cool-soon",
+            "cool-late",
+            "cool-no-date",
+            "paused-cx",
+            "sign-in-cx",
+            "claude-cx",
+            "agy-cx",
+            "agy-sign-in",
+            "legacy+label",
+            "missing-label",
+            "malformed-seat",
+            "extra",
+        ]
+    );
+    let heading_re = Regex::new(r"^(CODEX|CLAUDE|ANTIGRAVITY|EXTRA)\b|^-$").unwrap();
+    let headings: Vec<&str> = lines
+        .iter()
+        .filter(|l| heading_re.is_match(l))
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(headings, ["CODEX", "CLAUDE", "ANTIGRAVITY", "-", "EXTRA"]);
+    let dash = lines.iter().position(|l| *l == "-").unwrap();
+    assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
+
+    // Shared seat: owner, quota left and the reset time in local time.
+    assert_match(
+        row(&lines, "fast-cx"),
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
+    );
+    // A seat that needs sign-in hides stale quota and points at a numbered fix.
+    assert_match(
+        row(&lines, "sign-in-cx"),
+        r"you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$",
+    );
+    assert_match(
+        &output,
+        r"(?m)^\(1\) .*\bpdd accounts add --provider codex --label sign-in-cx --replace$",
+    );
+    assert_match(
+        &output,
+        r"(?m)^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$",
+    );
+    assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
+        .unwrap()
+        .is_match(&output));
+    let numbered = Regex::new(r"^\([34]\) ").unwrap();
+    assert_eq!(lines.iter().filter(|l| numbered.is_match(l)).count(), 2);
+
+    // Codex summary: counts, then the next cooling seat to come back and when.
+    let summary = lines.iter().find(|l| l.starts_with("Codex:")).unwrap();
+    let (counts, next) = summary.split_once('.').unwrap();
+    let nums: Vec<u32> = Regex::new(r"\b\d+\b")
+        .unwrap()
+        .find_iter(counts)
+        .map(|m| m.as_str().parse().unwrap())
+        .collect();
+    assert_eq!(nums, [3, 3, 1, 1]);
+    assert_match(next, r"\bcool-soon\b");
+    assert_match(next, r"Wed 12/09 12:00");
+
+    assert_match(&output, r"\* default-cx\s+you\s+20%\s+19%");
+    assert_match(row(&lines, "claude-cx"), r"ready$");
+    assert_eq!(
+        row(&lines, "fast-cx").find('%'),
+        row(&lines, "mid-cx").find('%')
+    );
+    assert!(output.contains("new-invite"));
+    assert!(!output.contains("listed-invite"));
+    assert!(!iso_re().is_match(&output));
+    assert!(!ansi_re().is_match(&output));
+
+    let utc = fx.invoke(&["accounts", "list"], &[("TZ", "UTC")]);
+    assert!(utc.contains("Thu 12/10 20:19"), "{utc}");
+    fx.assert_only_refresh_gets(2);
+}
+
+fn you_rows(output: &str) -> BTreeMap<String, Vec<String>> {
+    let re = Regex::new(r"^  [a-z][\w-]*\s+you\s+").unwrap();
+    output
+        .lines()
+        .filter(|l| re.is_match(l))
+        .map(|l| {
+            let mut f = l.split_whitespace().map(String::from);
+            (f.next().unwrap(), f.collect())
+        })
+        .collect()
+}
+
+fn you_order(output: &str) -> Vec<String> {
+    let re = Regex::new(r"^  ([a-z][\w-]*)\s+you\s+").unwrap();
+    output
+        .lines()
+        .filter_map(|l| re.captures(l).map(|c| c[1].to_string()))
+        .collect()
+}
+
+#[test]
+fn accounts_table_distinguishes_unknown_and_observed_quota() {
+    let observed = "2026-12-08T20:12:34Z";
+    let fx = TableFixture::new(vec![
+        seat(
+            "untimed",
+            json!({ "provider": "agy", "five_hour_used_percent": 0, "weekly_used_percent": 0 }),
+        ),
+        seat(
+            "reset-only",
+            json!({ "provider": "agy", "five_hour_used_percent": null, "weekly_used_percent": 0,
+            "weekly_reset_at": "2026-12-10T20:19:00Z" }),
+        ),
+        seat(
+            "observed",
+            json!({ "provider": "agy", "five_hour_used_percent": 0, "weekly_used_percent": null, "quota_as_of": observed }),
+        ),
+        seat(
+            "refreshed",
+            json!({ "provider": "agy", "five_hour_used_percent": 0, "weekly_used_percent": 0, "refreshed_at": "2016-12-31T23:59:60Z" }),
+        ),
+        seat(
+            "other-window",
+            json!({ "provider": "agy", "five_hour_used_percent": 0, "weekly_used_percent": 25,
+            "weekly_reset_at": "2026-12-10T20:19:00Z", "quota_as_of": "2026-12-08T24:00:00Z" }),
+        ),
+        seat(
+            "masked",
+            json!({ "provider": "agy", "state": "reauth_required", "quota_as_of": observed }),
+        ),
+    ]);
+    let compact = fx.invoke(&["accounts"], &[]);
+    assert_eq!(
+        you_order(&compact)[..5],
+        [
+            "untimed",
+            "reset-only",
+            "refreshed",
+            "other-window",
+            "observed"
+        ]
+    );
+    let q = you_rows(&compact);
+    for (label, five, week) in [
+        ("untimed", "100%", "100%"),
+        ("reset-only", "—", "100%"),
+        ("observed", "100%", "—"),
+        ("refreshed", "100%", "100%"),
+        ("other-window", "100%", "75%"),
+    ] {
+        assert_eq!(q[label][1..3], [five, week], "{label}");
+    }
+    assert!(!iso_re().is_match(&compact));
+
+    let wide = fx.invoke(&["accounts", "--wide"], &[]);
+    assert!(wide.contains("QUOTA AS OF"));
+    let w = you_rows(&wide);
+    assert_eq!(w["observed"].last().unwrap(), "2026-12-08T20:12:34.000Z");
+    assert_eq!(
+        w["refreshed"][w["refreshed"].len() - 3],
+        "2017-01-01T00:00:00.000Z"
+    );
+    for label in ["untimed", "refreshed", "other-window", "masked"] {
+        assert_eq!(w[label].last().unwrap(), "—", "{label}");
+    }
+
+    let json: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
+    assert_eq!(json["accounts"][0]["weekly_left_percent"], 100);
+    assert_eq!(json["accounts"][2]["quota_as_of"], observed);
+    fx.assert_only_refresh_gets(3);
+}
+
+#[test]
+fn accounts_wide_timing_json_contract_and_terminal_color() {
+    let records = default_seats();
+    let fx = TableFixture::new(records.clone());
+    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
+    let wide_lines: Vec<&str> = wide.lines().collect();
+    assert_match(
+        row(&wide_lines, "fast-cx"),
+        r"2026-12-10T20:19:00.*2026-12-09T16:15:48.*2026-12-08T20:12:34.*2026-12-15T20:11:22",
+    );
+    assert!(!Regex::new(r"2001-01-0[12]T12:34:56")
+        .unwrap()
+        .is_match(&wide));
+
+    let json_text = fx.invoke(&["accounts", "--json"], &[]);
+    let payload: Value = serde_json::from_str(&json_text).unwrap();
+    let mut keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["accounts", "active", "pending_invites"]);
+    let left: [(Option<i64>, Option<i64>); 15] = [
+        (None, None),
+        (None, None),
+        (Some(77), Some(71)),
+        (Some(50), Some(98)),
+        (None, None),
+        (None, Some(0)),
+        (Some(20), Some(19)),
+        (None, None),
+        (Some(0), None),
+        (Some(49), Some(75)),
+        (None, Some(0)),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+    ];
+    let expected: Vec<Value> = records
+        .iter()
+        .zip(left)
+        .map(|(record, (five, week))| {
+            let mut r = record.clone();
+            // The native CLI never prints the token expiry; it stays a redacted marker.
+            if r.get("access_token_expires_at").is_some() {
+                r["access_token_expires_at"] = json!("[redacted]");
+            }
+            r["five_hour_left_percent"] = json!(five);
+            r["weekly_left_percent"] = json!(week);
+            r
+        })
+        .collect();
+    assert_eq!(payload["accounts"], Value::Array(expected));
+    assert_eq!(payload["pending_invites"], pending_invites());
+    assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
+    assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
+    assert_eq!(json_text, fx.invoke(&["accounts", "--wide", "--json"], &[]));
+
+    let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
+    for (value, color) in [
+        ("50%", 32),
+        ("49%", 33),
+        ("20%", 33),
+        ("19%", 31),
+        ("ready", 32),
+        ("cooling", 33),
+        ("sign in", 31),
+    ] {
+        assert!(
+            colored.contains(&format!("\x1b[{color}m{value}\x1b[0m")),
+            "expected color {color} for {value}:\n{colored}"
+        );
+    }
+    let mut no_color_env = fx.env.clone();
+    no_color_env.insert("NO_COLOR".into(), "1".into());
+    let plain = run_on_pty(&["accounts"], &fx.cwd, &no_color_env);
+    assert!(!ansi_re().is_match(&plain));
+    assert_eq!(ansi_re().replace_all(&colored, ""), plain);
+    fx.assert_only_refresh_gets(6);
+}
+
+// ---------------------------------------------------------------------------
+// test/cloud-tool-subcommands.test.mjs
+// ---------------------------------------------------------------------------
+
+struct ToolFixture {
+    _root: TempDir,
+    cwd: PathBuf,
+    cloud: FakeCloud,
+    env: BTreeMap<String, String>,
+}
+
+/// Fake codex/claude/agy: prints each (last FAKE_ARG_COUNT) argument as `[arg]` and exits 37.
+const FAKE_TOOL: &str = r#"#!/bin/sh
+if [ -n "$FAKE_ARG_COUNT" ] && [ "$FAKE_ARG_COUNT" -gt 0 ]; then shift $(($# - FAKE_ARG_COUNT)); fi
+wait_mode=0
+for a in "$@"; do printf '[%s]\n' "$a"; [ "$a" = "--fixture-wait" ] && wait_mode=1; done
+if [ "$wait_mode" = 1 ]; then
+  echo $$ > "$FAKE_PID_FILE"
+  i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+fi
+exit 37
+"#;
+
+fn lease_cloud() -> FakeCloud {
+    FakeCloud::start(|req, origin| {
+        if req.path == "/v1/accounts/lease" {
+            let provider = req.body["provider"].clone();
+            let id = format!("lse_fake_{}", next_id());
+            (
+                200,
+                json!({
+                    "state": "leased",
+                    "account": { "account_id": "fake-seat", "label": "team", "provider": provider, "state": "ready" },
+                    "lease": {
+                        "lease_id": id, "expires_at": "2099-01-01T00:00:00Z", "delivery_mode": "gateway_grant",
+                        "gateway_bearer_token": "pddg_synthetic_fixture",
+                        "auto_rotate": req.body["auto_rotate"].clone(),
+                        "codex_gateway_url": format!("{origin}/v1/codex-gateway"),
+                        "anthropic_base_url": format!("{origin}/v1/claude-gateway/{id}"),
+                        "agy_gateway_url": format!("{origin}/v1/agy-gateway/{id}"),
+                    },
+                }),
+            )
+        } else if req.path.ends_with("/release") {
+            (200, json!({ "revoked": true }))
+        } else {
+            (200, json!({ "accounts": [] }))
+        }
+    })
+}
+
+fn next_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+impl ToolFixture {
+    fn new() -> Self {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let fake = root.path().join("fake-tool");
+        write_exec(&fake, FAKE_TOOL);
+        let cloud = lease_cloud();
+        let fake_s = fake.display().to_string();
+        let env = env_map(&[
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", home.display().to_string()),
+            (
+                "PDD_STATE_DIR",
+                root.path().join("state").display().to_string(),
+            ),
+            ("PDD_CODEX_BIN", fake_s.clone()),
+            ("PDD_CLAUDE_BIN", fake_s.clone()),
+            ("PDD_AGY_BIN", fake_s),
+            ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+            ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+            ("PDD_TOKEN", "synthetic-fixture-auth".to_string()),
+            (
+                "FAKE_PID_FILE",
+                root.path().join("fake.pid").display().to_string(),
+            ),
+        ]);
+        Self {
+            cwd: root.path().to_path_buf(),
+            _root: root,
+            cloud,
+            env,
+        }
+    }
+
+    fn run(&self, args: &[&str], tail_count: usize) -> Out {
+        let mut env = self.env.clone();
+        env.insert("FAKE_ARG_COUNT".into(), tail_count.to_string());
+        run(args, &self.cwd, &env)
+    }
+
+    fn leases(&self) -> Vec<Value> {
+        self.cloud
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == "/v1/accounts/lease")
+            .map(|r| r.body)
+            .collect()
+    }
+
+    fn releases(&self) -> usize {
+        self.cloud
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/release"))
+            .count()
+    }
+
+    fn wait_for_releases(&self, want: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.releases() < want && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn printed_args(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn cloud_tool_subcommands_pass_every_token_and_pin_leases() {
+    let fx = ToolFixture::new();
+    for tool in ["codex", "claude", "agy"] {
+        for flag in ["--help", "--version"] {
+            let r = fx.run(&[tool, flag], 0);
+            assert_eq!(r.code, 37, "{tool} {flag}: {}", r.stderr);
+            assert_eq!(printed_args(&r.stdout), [flag]);
+        }
+        let before = fx.leases().len();
+        let help = fx.run(&[tool, "--pdd-help", "exec"], 0);
+        assert_eq!(help.code, 0, "{}", help.stderr);
+        assert!(help.stdout.contains("--account"));
+        let invalid = fx.run(&[tool, "--account="], 0);
+        assert_eq!(invalid.code, 2, "{tool} --account=");
+        assert_eq!(fx.leases().len(), before, "help and bad flags never lease");
+
+        let cases: [(&[&str], &[&str], Option<&str>); 3] = [
+            (
+                &["--account", "team"],
+                &["--", "literal prompt", "--pdd-help", ""],
+                Some("team"),
+            ),
+            (
+                &["--account=team"],
+                &["exec", "a b", "--", "--pdd-help"],
+                Some("team"),
+            ),
+            (
+                &[],
+                &["exec", "--account=literal", "--pdd-help", "--", ""],
+                None,
+            ),
+        ];
+        for (prefix, tail, pin) in cases {
+            let before = fx.leases().len();
+            let mut argv = vec![tool];
+            argv.extend_from_slice(prefix);
+            argv.extend_from_slice(tail);
+            let r = fx.run(&argv, tail.len());
+            assert_eq!(r.code, 37, "{argv:?}: {}", r.stderr);
+            assert_eq!(printed_args(&r.stdout), tail, "{argv:?}");
+            let leases = fx.leases();
+            assert_eq!(leases.len(), before + 1, "{argv:?}");
+            let last = leases.last().unwrap();
+            assert_eq!(last["provider"], tool);
+            assert_eq!(last["preferred_label"], json!(pin));
+            assert_eq!(last["auto_rotate"], json!(pin.is_none()));
+        }
+    }
+    // agy releases from a cleanup process, so allow it a moment.
+    fx.wait_for_releases(fx.leases().len());
+    assert_eq!(fx.releases(), fx.leases().len());
+
+    let update = fx.run(&["update", "--main", "--help"], 0);
+    let upgrade = fx.run(&["upgrade", "--main", "--help"], 0);
+    assert_eq!(update.code, 0, "{}", update.stderr);
+    assert_eq!(
+        (upgrade.code, &upgrade.stdout, &upgrade.stderr),
+        (update.code, &update.stdout, &update.stderr)
+    );
+    let help = fx.run(&["--help"], 0);
+    assert_eq!(help.code, 0);
+    for tool in ["codex", "claude", "agy"] {
+        assert!(help.stdout.contains(&format!("pdd {tool} [ARGS...]")));
+    }
+    assert!(!Regex::new(r"\bpdd upgrade\b")
+        .unwrap()
+        .is_match(&help.stdout));
+}
+
+#[test]
+fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
+    let samples = [
+        "--",
+        "--help",
+        "--version",
+        "--account",
+        "--account=team",
+        "--pdd-help",
+        "",
+        "resume",
+        "a b",
+    ];
+    for tool in ["codex", "claude", "agy"] {
+        for first in samples {
+            for second in samples {
+                let argv = [tool, first, second].map(String::from);
+                let plan = parse_argv(&argv, |_| None).unwrap();
+                assert_eq!(plan.command_id, tool);
+                assert_eq!(plan.operands, [first, second]);
+            }
+        }
+    }
+    let help = parse_argv(&["accounts", "codex", "--help"].map(String::from), |_| None).unwrap();
+    assert_eq!(help.local, "help");
+    let accounts = parse_argv(
+        &["accounts", "codex", "--", "--", "resume"].map(String::from),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(accounts.command_id, "accounts.codex");
+    assert_eq!(accounts.operands, ["--", "resume"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pdd_agy_releases_the_lease_after_the_wrapper_is_killed() {
+    use std::os::unix::process::ExitStatusExt;
+    let fx = ToolFixture::new();
+    let mut child = Command::new(pdd())
+        .args(["agy", "--fixture-wait"])
+        .current_dir(&fx.cwd)
+        .env_clear()
+        .envs(&fx.env)
+        .env("FAKE_ARG_COUNT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(first.trim(), "[--fixture-wait]");
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    assert_eq!(fx.leases().len(), 1);
+    fx.wait_for_releases(1);
+    assert_eq!(fx.releases(), 1, "lease released after the wrapper died");
+    if let Ok(pid) = fs::read_to_string(fx.cwd.join("fake.pid")) {
+        let _ = Command::new("kill")
+            .arg(pid.trim())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn agy_is_an_enrollment_provider_choice() {
+    for cmd in ["add", "import"] {
+        let argv = ["accounts", cmd, "--provider", "agy"].map(String::from);
+        let plan = parse_argv(&argv, |_| None).unwrap();
+        assert_eq!(plan.command_id, format!("accounts.{cmd}"));
+        let bad = ["accounts", cmd, "--provider", "gemini"].map(String::from);
+        assert_eq!(parse_argv(&bad, |_| None).unwrap_err().exit_code, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// test/cli-surface-e2e.test.mjs (accounts codex part)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accounts_codex_forwards_child_output_without_a_tty() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fake = root.path().join("codex");
+    write_exec(
+        &fake,
+        "#!/bin/sh\necho \"codex-cli 0.99.0-e2e $*\"\necho \"to-stderr\" >&2\nexit 0\n",
+    );
+    let env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", home.display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_CODEX_BIN", fake.display().to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    for (args, forwarded) in [
+        (&["accounts", "codex", "--", "--version"][..], "--version"),
+        (&["accounts", "codex", "exec", "hi"][..], "exec hi"),
+    ] {
+        let out = run(args, root.path(), &env);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        assert_eq!(
+            out.stdout.trim(),
+            format!("codex-cli 0.99.0-e2e {forwarded}")
+        );
+        assert!(out.stderr.contains("to-stderr"));
+    }
+}
+
+#[test]
+fn automatic_lint_provider_skips_an_enrolled_agy() {
+    let root = tempdir().unwrap();
+    let (bin, repo, state) = (
+        root.path().join("bin"),
+        root.path().join("repo"),
+        root.path().join("state"),
+    );
+    for dir in [&bin, &repo, &state] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        state.join("accounts-state.json"),
+        json!({ "version": 1, "enrolled": true, "providers": ["agy"], "active": {} }).to_string(),
+    )
+    .unwrap();
+    let env = env_map(&[
+        ("HOME", root.path().display().to_string()),
+        ("PATH", bin.display().to_string()),
+        ("PDD_STATE_DIR", state.display().to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    // `--ai-emit-pack` reports the chosen provider without calling any AI CLI.
+    for (tools, want) in [(&["agy", "claude"][..], "claude"), (&["agy"][..], "auto")] {
+        for name in ["agy", "claude"] {
+            let _ = fs::remove_file(bin.join(name));
+        }
+        for name in tools {
+            write_exec(&bin.join(name), "#!/bin/sh\nexit 0\n");
+        }
+        let out = run(&["lint", "--ai", "--ai-emit-pack"], &repo, &env);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let pack: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(pack["provider"], want, "tools on PATH: {tools:?}");
+    }
+}

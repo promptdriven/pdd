@@ -53,7 +53,27 @@ pub fn fetch_accounts_list(
     env: &BTreeMap<String, String>,
     refresh: bool,
 ) -> Result<ListedAccounts, CloudAccountsError> {
-    let data = list_cloud_accounts(refresh, cwd, env, 30_000, None)?;
+    Ok(listed_from(&list_cloud_accounts(
+        refresh, cwd, env, 30_000, None,
+    )?))
+}
+
+/// The saved Cloud list (no live refresh) with a short budget and no retry, for the
+/// `pdd accounts` fallback after a failed refresh.
+pub fn fetch_saved_accounts_list(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<ListedAccounts, CloudAccountsError> {
+    Ok(listed_from(&list_cloud_accounts(
+        false,
+        cwd,
+        env,
+        5_000,
+        Some(0),
+    )?))
+}
+
+fn listed_from(data: &Value) -> ListedAccounts {
     let accounts = data
         .get("accounts")
         .and_then(Value::as_array)
@@ -64,10 +84,10 @@ pub fn fetch_accounts_list(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    Ok(ListedAccounts {
+    ListedAccounts {
         accounts,
         pending_invites,
-    })
+    }
 }
 
 pub fn is_owned_account(acc: &Value) -> bool {

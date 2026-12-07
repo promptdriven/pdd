@@ -1,0 +1,10 @@
+{
+  "schema_version": "pdd.formal-vectors.v1",
+  "entry_path": "prompts/ledger.prompt.md",
+  "default_op": "lookup",
+  "initial_world": { "b": 1, "10": "ten", "2": "two", "a": 0 },
+  "cases": [
+    { "id": "n1", "input": { "b": 1, "10": 2, "2": 3, "01": 4 }, "expect": { "/rows": { "10": "x", "2": "y", "k": "z" }, "/10": 1, "/2": 2 } },
+    { "id": "n2", "input": {}, "expect": { "/count": 0 } }
+  ]
+}

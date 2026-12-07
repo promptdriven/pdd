@@ -16,8 +16,8 @@ Maintain the repository **Feature Map** in `pdd.json` under `verify`:
       {
         "id": "cli-status",
         "name": "CLI offline status overview",
-        "when": ["src/core/status.mjs", "src/pdd-cli.mjs"],
-        "run": "node bin/pdd.mjs status --json",
+        "when": ["crates/pdd-cli/**", "crates/pdd-core/**"],
+        "run": "pdd status --json",
         "needs": []
       }
     ]

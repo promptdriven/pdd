@@ -10,5 +10,5 @@ __pycache__/
 python/build/
 python/dist/
 python/*.egg-info/
-python/pdd_cli/_bundled/
+python/pdd_cli/_bin/
 /target/

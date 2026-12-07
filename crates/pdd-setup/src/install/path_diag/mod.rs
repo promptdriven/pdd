@@ -220,9 +220,21 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
     let spawn_fn: ProbeSpawnFn<'_> = opts.spawn_override.unwrap_or(&default_spawn);
 
     let default_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pdd"));
-    let current_bin = opts
-        .current_bin
-        .map(Path::to_path_buf)
+    // Started by the npm launcher, the install the person runs is the package's bin/pdd.mjs,
+    // not the platform binary inside node_modules/@promptdriven/pdd-<os>-<cpu>/bin/.
+    // A pdd started some other way can inherit PDD_LAUNCHER from an npm-launched parent, so
+    // also require that the running binary sits in a platform package.
+    let in_platform_package = opts.current_bin.is_some_and(|bin| {
+        let real = safe_realpath(bin).unwrap_or_else(|| bin.to_path_buf());
+        norm_path(&real.to_string_lossy()).contains("/node_modules/@promptdriven/pdd-")
+    });
+    let npm_entry = (in_platform_package
+        && opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native"))
+    .then(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
+    .flatten()
+    .filter(|entry| entry.is_file());
+    let current_bin = npm_entry
+        .or_else(|| opts.current_bin.map(Path::to_path_buf))
         .or_else(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
         .unwrap_or_else(|| default_exe.clone());
     let package_root = opts
@@ -255,6 +267,12 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| current_class.version.clone())
+        .or_else(|| {
+            // The running binary knows its own version (a PyPI wheel has no package.json).
+            let running = std::env::current_exe().ok().and_then(|p| safe_realpath(&p));
+            (running.as_deref() == Some(current_real.as_path()))
+                .then(|| BUNDLED_VERSION.to_string())
+        })
         .or_else(|| {
             if opts.package_root.is_none() {
                 Some(BUNDLED_VERSION.to_string())
@@ -710,10 +728,10 @@ pub fn path_diagnostic(
         return Vec::new();
     }
     let home = resolve_safe_home(None, env);
-    let (version, running) = if let Some(root) = package_root {
-        let Some(pkg) = read_json_object_quiet(&root.join("package.json")) else {
-            return Vec::new();
-        };
+    // A package root without package.json (a PyPI wheel's pdd_cli folder) runs this binary.
+    let package = package_root
+        .and_then(|root| Some((root, read_json_object_quiet(&root.join("package.json"))?)));
+    let (version, running) = if let Some((root, pkg)) = package {
         let Some(ver) = pkg
             .get("version")
             .and_then(|v| v.as_str())

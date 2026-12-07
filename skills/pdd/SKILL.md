@@ -2,14 +2,14 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.1.63
+  pdd-skills: 0.1.64
 ---
 
 # PDD
 
 In PDD, **Prompts** (`prompts/*.prompt.md`) are the source of truth for owned modules, **Stories** (`user_stories/*.md`) state observable user behavior, and deterministic harness tools (`pdd lint`, `pdd test`, direct `pdd <PROMPT.md|STORY>`, `pdd prove`) own the facts while you own the method.
 
-If the interpreter requires PDD Cloud access, run `pdd request-access` or check an existing application with `pdd request-access --status`. Agents can submit with `--accept-terms --use-case CASE` after the user explicitly accepts the Terms. Approval is manual.
+To start your coding agent through a PDD Cloud team account, run `pdd codex [ARGS...]`, `pdd claude [ARGS...]`, or `pdd agy [ARGS...]`. Put `--account LABEL` or `--pdd-help` first to use a wrapper option. The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work.
 
 ## Step 0 — Orient first and pick mode
 

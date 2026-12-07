@@ -227,12 +227,14 @@ fn copy_working_tree_overlay(
     Ok(mirrored)
 }
 
-fn raw_verify_fingerprint(raw_text: Option<&str>) -> Option<String> {
+/// The `verify` value, compared as a value so key order does not matter.
+/// `Some(Err(()))` means pdd.json is not valid JSON.
+fn raw_verify_fingerprint(raw_text: Option<&str>) -> Option<Result<Value, ()>> {
     let text = raw_text?;
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => map.get("verify").map(|v| v.to_string()),
+        Ok(Value::Object(map)) => map.get("verify").cloned().map(Ok),
         Ok(_) => None,
-        Err(_) => Some("__INVALID__".to_string()),
+        Err(_) => Some(Err(())),
     }
 }
 
@@ -1844,5 +1846,23 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         exit_code,
         outcome: outcome.to_string(),
         receipt: Some(receipt),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raw_verify_fingerprint;
+
+    #[test]
+    fn verify_fingerprint_ignores_key_order_but_sees_real_changes() {
+        let base = raw_verify_fingerprint(Some(r#"{"verify":{"paths":["a"],"cmd":"npm test"}}"#));
+        let moved =
+            raw_verify_fingerprint(Some(r#"{"x":1,"verify":{"cmd":"npm test","paths":["a"]}}"#));
+        let edited =
+            raw_verify_fingerprint(Some(r#"{"verify":{"cmd":"npm run x","paths":["a"]}}"#));
+        assert_eq!(base, moved);
+        assert_ne!(base, edited);
+        assert_eq!(raw_verify_fingerprint(Some("{")), Some(Err(())));
+        assert_eq!(raw_verify_fingerprint(Some("{}")), None);
     }
 }

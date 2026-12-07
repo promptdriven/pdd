@@ -89,8 +89,6 @@ The seam holds no mutable request state and loads zero additional pdd or Runtime
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"draft","prose_sha256":"54e9e0672d6a5bbf5113f41c630a71a3c227eb7874f713800a1dee3fddcdf713","reason":"Re-exports live JavaScript ESM module bindings from @promptdriven/runtime-client as pdd's sole import seam, which bound Runtime ports cannot fake."}
+{"kind":"native-only","status":"draft","prose_sha256":"1c104ad1f3cec07505f6f1e369cec316390a98889b89a78dbe21fbcaeb1ec45b","reason":"Re-exports live JavaScript ESM module bindings from @promptdriven/runtime-client as pdd's sole import seam, which bound Runtime ports cannot fake."}
 ```
 </details>
-
-At the shared runtime HTTP seam, present structured Cloud enrollment refusal guidance consistently across check, direct prompt execution, and other runtime operations. Preserve unrelated transport errors and all exit semantics. See `prompts/cli/request-access.prompt.md`.

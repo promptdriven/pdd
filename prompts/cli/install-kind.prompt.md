@@ -8,7 +8,10 @@ Own `src/shared/install-kind.mjs`. Export `quoteShellArg(text)`, `resolveVoltaNp
 - **Install safety guards and precedence (`classifyInstallKind`):**
   1. Reject non-string, missing, or non-directory `packageRoot` (`kind: 'invalid'`).
   2. Git checkout (`packageRoot/.git` exists) → `kind: 'git-checkout'`.
-  3. PyPI `pdd-cli` wheel (`site-packages` or `dist-packages` containing `pdd`, `pdd_cli`, or `pdd-cli`) → `kind: 'pypi'`.
+  3. PyPI `pdd-cli` wheel (`site-packages` or `dist-packages` containing `pdd`, `pdd_cli`, or `pdd-cli`) → `kind: 'pypi'`. The `hint` names the tool that manages that Python environment, so the advice works:
+     - `uv tool upgrade pdd-cli` when the environment root (the folder that holds `lib/<python>/site-packages` or `Lib/site-packages`) contains uv's `uv-receipt.toml`. This works for any `UV_TOOL_DIR`.
+     - `pipx upgrade pdd-cli` when the path contains `pipx/venvs/pdd-cli/`.
+     - `pip install -U pdd-cli` otherwise.
   4. `pnpm` global store (`/.pnpm/` or `/pnpm/global/`) → `kind: 'pnpm'`.
   5. Ephemeral `npx` cache (`/_npx/`) → `kind: 'npx'`.
   6. **Volta-managed global install (checked BEFORE generic `node_modules`!):** match `<voltaHome>/tools/image/packages/(@promptdriven/pdd|pdd)(?:/.*)?` (case-sensitive package path, preserving native path separators in `voltaHome`). Verify user ownership (`uid`) of both `realPackageRoot` and `voltaHome` (else `kind: 'unowned-prefix'`). Resolve `npmBin` to `<voltaHome>/bin/npm` on POSIX or `<voltaHome>/bin/npm.cmd` (falling back to `npm.exe` if present) on Windows (`platform === 'win32'`). Return `{kind: 'volta', prefix: voltaHome, voltaHome, npmBin, packageName, isLegacyUnscoped: packageName === 'pdd', realPackageRoot}`.
@@ -28,6 +31,7 @@ Own `src/shared/install-kind.mjs`. Export `quoteShellArg(text)`, `resolveVoltaNp
       5. Bare GitHub shorthand `<owner>/<repo>` (two clean segments, excluding scoped packages starting with `@`, local paths, multi-slash paths, and archives).
       6. Named package Git specs `<package-name>@<git-spec>` where `<package-name>` is a valid lowercase scoped or unscoped npm package name and `<git-spec>` directly matches rules 1–5 (evaluated once, non-recursively).
   - `npmCommandForInstall(install, action, spec, env)` invokes `<voltaHome>/bin/npm` (or `npm.cmd`) with `[action, '-g', '--ignore-scripts', '--no-audit', '--no-fund', spec]` (NEVER `--prefix`) and scrubbed env for `'volta'`, and `npm` with `[action, '-g', '--prefix', install.prefix, '--ignore-scripts', '--no-audit', '--no-fund', spec]` for `'npm-global'`. When `action === 'install'` and `isGitInstallSpec(spec)` is `true`, insert `'--allow-git=root'` immediately after `'--ignore-scripts'` (least-privilege root-only override that keeps transitive Git dependencies blocked and works on npm 10, 11.10+, 12+, and Volta). Never add `--allow-git=root` for registry specs or `uninstall`.
+  - With `action === 'view'`, use the same npm executable, global scope, prefix and environment rules with `view`, the registry spec and `version --json --prefer-online`. Omit install-only options.
   - `formatNpmInstallCommand` and `formatNpmUninstallCommand` omit `--prefix` for Volta installs and single-quote `--prefix '<prefix>'` for classic npm-global installs. `formatNpmInstallCommand` inserts `--allow-git=root` right after `--ignore-scripts` when `isGitInstallSpec(spec)` is `true` so copied recovery commands work on npm 12+, and single-quotes `spec` via `quoteShellArg` whenever `spec` is not a plain shell-safe token (or starts with `-`).
 - **Legacy unscoped `pdd` and post-install root resolution:**
   - `hasLegacyUnscopedPdd` checks classic `<prefix>/[lib/]node_modules/pdd` and Volta `<voltaHome>/tools/image/packages/pdd[/[lib/]node_modules/pdd]` directories via `isLegacyUnscopedPddDir` (real non-symlink user-owned directory, no `.git`, `package.json` `"name": "pdd"` owning regular file `bin/pdd.mjs`).

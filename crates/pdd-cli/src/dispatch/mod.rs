@@ -4,7 +4,6 @@
 mod authoring;
 mod autopilot;
 mod ecosystem;
-mod request_access;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -23,6 +22,7 @@ use crate::dispatch::ecosystem::{
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::path::{posix_basename, rel_posix};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::path_diag::path_diagnostic;
 use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
 use pdd_setup::skills::{sync_owned_user_skills, SyncSkillsOptions};
@@ -402,6 +402,22 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    if plan.local == "tool" {
+        use pdd_accounts::wrappers::{
+            agy::run_pdd_agy_subcommand, claude::run_pdd_claude_subcommand,
+            codex::run_pdd_codex_subcommand,
+        };
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let run = match plan.command_id.as_str() {
+            "agy" => run_pdd_agy_subcommand,
+            "claude" => run_pdd_claude_subcommand,
+            "codex" => run_pdd_codex_subcommand,
+            _ => unreachable!("tool route without a wrapper"),
+        };
+        return run(&plan.operands, opts.cwd, opts.env, &mut stdout, &mut stderr);
+    }
+
     if plan.local == "version" {
         for msg in path_diagnostic(
             opts.package_root,
@@ -463,7 +479,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "update" => dispatch_update(&plan, opts),
         "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
-        "request-access" => request_access::run(&plan.options, opts),
         "metrics" => dispatch_metrics(&plan, opts),
         other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),
         _ => {
@@ -593,6 +608,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         && opts.stderr_is_tty
     {
         let ver = current_version(opts.package_root);
+        let update_command = python_update_command(opts.package_root, opts.env);
         let notice_opts = ReleaseNoticeOptions {
             current_version: &ver,
             is_version_command: false,
@@ -601,6 +617,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             state_home: None,
             now_ms: None,
             fetch_override: None,
+            update_command: update_command.as_deref(),
         };
         if let Some(notice) = check_release_notice(&notice_opts) {
             let trimmed = notice.trim();

@@ -18,7 +18,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 | `lint` | `lint` | `lint` | | `check` with `--lint` (new command `pdd lint`) |
 | `try` | *(empty — direct execution)* | `runtime-try` | | `simulate`, `sim`, `try` (in `REMOVED_COMMANDS`: `Run pdd <PROMPT.md|STORY> instead.`) |
 
-- A quiet word (`-V`) parses like the prefix of its route, with nothing added. Completion never offers it.
+- A quiet word (`-V` or the hidden `upgrade` alias for `update`) parses like the prefix of its route, with nothing added. Completion never offers it.
 - A removed word runs nothing. The [argument parser](argument-parser.prompt.md#removed-names) refuses route-owned removed words (`check`, `check --lint`) and standalone `REMOVED_COMMANDS` (`simulate`, `sim`, `try` → `Run pdd <PROMPT.md|STORY> instead.`, `workflow` → actionable pointer to `/pdd`, `pdd prove`, and `pdd autopilot`, `approve` → actionable pointer to review and approve prompt changes in chat or GitHub PR review, `graph` / `autopilot graph` → actionable pointer to `pdd autopilot cluster` or GitHub native issue dependencies, `contracts` / `product contracts` → actionable pointer to link `contracts/*.md` under `## Dependencies` and run `pdd lint`, and `files` → `Run pdd status --files instead.`) with exit 2 and zero side effects.
 
 ## Core PDD workflow routes
@@ -36,14 +36,14 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 - `owner` (`owner`, local `file-owner`, [file owner lookup](file-owner.prompt.md)): required repeated text `path`, flag `--json`. Form `pdd owner <file...> [--json]` with plain-English description mentioning `// Prompt:` headers.
 - `jobs` (`jobs`, local `runtime-jobs`): no operands or options. Form `pdd jobs`.
 - `mcp` (`mcp`, local `mcp`): no operands or options. Form `pdd mcp`.
-- `update` (`update`, local `update`): flag `--main`. Form `pdd update [--main]`.
+- `update` (`update`, local `update`, quiet alias `upgrade`): hidden flag `--main` (it only prints the cargo build hint). Form `pdd update`. Explain that release updates use npm.
 - `doctor` (`doctor`, local `doctor`): flag `--json`. Form `pdd doctor [--json]`. Read-only host health check for Node, competing `pdd` installs, login-shell `PATH` parity, agent skills, MCP configs, and `gh` sign-in.
 
 ## Cloud accounts routes
 
-Expose `request-access` as an exact top-level route (ID and local disposition `request-access`) with no positional operands, boolean options `--status`, `--wait`, `--accept-terms`, and enum option `--use-case` (`personal`, `business`, `research`, `enterprise`). List it in root help, completion, and focused help. Focused help shows the interactive, noninteractive, status and wait forms from [Request access](request-access.prompt.md).
+- `codex`, `claude`, and `agy` are exact top-level prefixes with local disposition `tool`, optional repeated text arguments and no PDD catalog options. Each publishes `pdd TOOL [ARGS...]` in root and full help under Cloud accounts, as the primary form. Route the entire argument tail to its wrapper. The existing `accounts codex` PTY route keeps its own help and separator behavior.
 
-Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts`, `accounts.list`, `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
+Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts` and `accounts.list` (both accept `--json` and `--wide`), `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
 Allow `agy` as an explicit provider for sharing, unsharing, leaving, removing, and viewing the audit log. These routes reuse the existing Cloud Accounts authorization and lease revocation behavior.
 
 ## Product routes
@@ -94,8 +94,6 @@ In PDD, prompts are the source. Code follows the prompts.
 ```
 
 ## Dependencies
-
-- [Request access](request-access.prompt.md)
 
 - Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before changing this prompt.
 - [Argument parser](argument-parser.prompt.md) and [Runtime seam](runtime-seam.prompt.md) consume the catalog contract.

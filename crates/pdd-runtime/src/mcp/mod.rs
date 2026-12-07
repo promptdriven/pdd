@@ -166,7 +166,7 @@ pub fn serve_mcp_io<R: BufRead, W: Write, WE: Write>(
     mut err_out: WE,
 ) -> i32 {
     let mut ctx = McpToolContext::new(cwd.to_path_buf(), env.clone());
-    let mut replay: HashMap<String, (String, Value)> = HashMap::new();
+    let mut replay: HashMap<String, (Value, Value)> = HashMap::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -197,7 +197,8 @@ pub fn serve_mcp_io<R: BufRead, W: Write, WE: Write>(
                             format!("{kind}:{id}")
                         });
                         if let Some(ref key) = id_key {
-                            let sig = serde_json::to_string(&msg).unwrap_or_default();
+                            // Compare values, not text: key order must not matter.
+                            let sig = msg.clone();
                             if let Some((prev_sig, prev_resp)) = replay.get(key) {
                                 if prev_sig == &sig {
                                     Some(prev_resp.clone())

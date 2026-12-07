@@ -1,0 +1,686 @@
+//! Rust ports of the setup-area JS tests that need the real `pdd` binary (session-skills,
+//! release-notice, path-diagnostic, setup, setup-defaults, project-setup, cli-ux-polish).
+//! Every run uses a temp HOME, a cleared environment and a PATH with only fake tools.
+
+use pdd_setup::project::PDD_BLOCK;
+use pdd_setup::skills::{setup_skills, SetupSkillsOptions};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn s(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+fn make_exec(path: &Path, body: &str) {
+    write(path, body);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+    /// A PATH folder that holds only `git`.
+    tools: PathBuf,
+}
+
+fn sandbox() -> Sandbox {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let home = root.join("home");
+    let project = root.join("project");
+    let tools = root.join("tools");
+    for dir in [&home, &project, &tools] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let git = [
+        "/usr/bin/git",
+        "/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file())
+    .expect("git");
+    symlink(git, tools.join("git")).unwrap();
+    Sandbox {
+        _tmp: tmp,
+        root,
+        home,
+        project,
+        tools,
+    }
+}
+
+impl Sandbox {
+    /// HOME, PATH, no update check, no PATH diagnosis; `extra` adds or replaces values.
+    fn env(&self, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = [
+            ("HOME", s(&self.home)),
+            ("PATH", s(&self.tools)),
+            ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+            ("PDD_PATH_DIAG_DONE", "1".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        for (k, v) in extra {
+            env.insert(k.to_string(), v.to_string());
+        }
+        env
+    }
+}
+
+fn pdd(cwd: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .output()
+        .unwrap()
+}
+
+fn text(out: &Output) -> (Option<i32>, String, String) {
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn git_init(dir: &Path, sb: &Sandbox) {
+    let out = pdd_free_git(dir, sb, &["init", "-q"]);
+    assert!(out.status.success());
+}
+
+fn pdd_free_git(dir: &Path, sb: &Sandbox, args: &[&str]) -> Output {
+    Command::new(sb.tools.join("git"))
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", &sb.home)
+        .output()
+        .unwrap()
+}
+
+/// A copy of the bundled pdd skill in `folder`, with an older marker or version line.
+fn skill_copy(folder: &Path, marker_version: Option<&str>, line_version: Option<&str>) {
+    let env = BTreeMap::new();
+    setup_skills(&SetupSkillsOptions {
+        package_root: None,
+        cwd: folder,
+        home: folder,
+        claude_config_dir: None,
+        codex_home: None,
+        skills_dir: Some(&s(folder)),
+        env: &env,
+    })
+    .unwrap();
+    let dir = folder.join("pdd");
+    match marker_version {
+        Some(v) => write(
+            &dir.join(".pdd-skill.json"),
+            &json!({"package": "pdd", "version": v, "digest": "old"}).to_string(),
+        ),
+        None => fs::remove_file(dir.join(".pdd-skill.json")).unwrap(),
+    }
+    if let Some(v) = line_version {
+        let re = regex::Regex::new(r"(?m)^(\s*pdd-skills:).*$").unwrap();
+        let skill = read(&dir.join("SKILL.md"));
+        write(
+            &dir.join("SKILL.md"),
+            &re.replace(&skill, format!("${{1}} {v}")),
+        );
+    }
+}
+
+fn line_for<'a>(stderr: &'a str, prefix: &str) -> Option<&'a str> {
+    stderr.lines().find(|l| l.starts_with(prefix))
+}
+
+// test/release-notice.test.mjs (--version notice) and test/session-skills.test.mjs
+// (INSTALL8/9/10/13/16: --version warns on stderr only, setup repairs user copies).
+#[test]
+fn version_keeps_stdout_clean_and_warns_about_old_skills_and_new_releases_on_stderr() {
+    let sb = sandbox();
+    let state = sb.root.join("state");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    write(
+        &state.join("release-check.json"),
+        &json!({"checkedAt": now, "latestTag": "v99.0.0", "latestVersion": "99.0.0", "notifiedAt": null}).to_string(),
+    );
+    let custom_codex = sb.root.join("custom-codex");
+    let mut env = sb.env(&[
+        ("PDD_STATE_DIR", &s(&state)),
+        ("CODEX_HOME", &s(&custom_codex)),
+    ]);
+    env.remove("PDD_NO_UPDATE_CHECK");
+
+    let agents = sb.home.join(".agents/skills");
+    let project_codex = sb.project.join(".codex/skills");
+    skill_copy(&agents, Some("0.0.1"), None);
+    skill_copy(&project_codex, None, Some("0.1.12"));
+    skill_copy(&custom_codex.join("skills"), Some("0.1.16"), None);
+    write(
+        &agents.join("pdd-bug/SKILL.md"),
+        "---\nname: pdd-bug\nmetadata:\n  pdd-skills: 0.1.39\n---\nOld skill.\n",
+    );
+
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, format!("{VERSION}\n"));
+    assert!(
+        err.contains("99.0.0") && err.contains("pdd update"),
+        "{err}"
+    );
+    let user_cmd = "npx skills add promptdriven/pdd -g -a codex -a claude-code -y";
+    let older = format!("are older than pdd {VERSION}");
+    let agents_line = line_for(&err, &format!("PDD skills in {} ", agents.display())).expect(&err);
+    assert!(
+        agents_line.contains(&older) && agents_line.contains("pdd is 0.0.1"),
+        "{agents_line}"
+    );
+    assert!(agents_line.contains(user_cmd) && agents_line.contains("pdd setup"));
+    let project_line =
+        line_for(&err, &format!("PDD skills in {} ", project_codex.display())).expect(&err);
+    assert!(project_line.contains("pdd is 0.1.12"), "{project_line}");
+    assert!(project_line.contains(&user_cmd.replace(" -g", "")) && !project_line.contains(" -g "));
+    let custom_line = line_for(
+        &err,
+        &format!("PDD skills in {} ", custom_codex.join("skills").display()),
+    )
+    .expect(&err);
+    assert!(
+        custom_line.contains("pdd is 0.1.16") && custom_line.contains(" -g "),
+        "{custom_line}"
+    );
+    let retired = line_for(
+        &err,
+        &format!("Retired PDD skills remain in {}", agents.display()),
+    )
+    .expect(&err);
+    assert!(
+        retired.contains("pdd-bug (0.1.39)") && retired.contains("Run: pdd setup"),
+        "{retired}"
+    );
+    assert!(
+        read(&agents.join("pdd/.pdd-skill.json")).contains("0.0.1"),
+        "--version changes nothing"
+    );
+
+    // `pdd setup` repairs the pdd-owned user copy and removes the retired one.
+    let mut setup_env = env.clone();
+    setup_env.insert("PDD_NO_UPDATE_CHECK".into(), "1".into());
+    let (code, out, err) = text(&pdd(&sb.project, &setup_env, &["setup"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("Updated 1 PDD skill in ~/.agents/skills: pdd"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Removed retired PDD skills from ~/.agents/skills: pdd-bug"),
+        "{out}"
+    );
+    let (_, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
+    assert_eq!(out, format!("{VERSION}\n"));
+    assert!(
+        line_for(&err, &format!("PDD skills in {} ", agents.display())).is_none(),
+        "{err}"
+    );
+    assert!(!err.contains("Retired PDD skills"), "{err}");
+    assert!(line_for(&err, &format!("PDD skills in {} ", project_codex.display())).is_some());
+}
+
+// test/path-diagnostic.test.mjs PATH8/PATH9: `pdd --version` names an unscoped npm "pdd" package.
+#[test]
+fn version_flags_an_unscoped_npm_pdd_package_on_path() {
+    for legacy in [false, true] {
+        let sb = sandbox();
+        let prefix = sb.root.join("npm-global");
+        let pkg = prefix.join("lib/node_modules/pdd");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        if legacy {
+            make_exec(&pkg.join("bin/pdd.mjs"), "#!/bin/sh\nprintf '0.1.31\\n'\n");
+            write(
+                &pkg.join("package.json"),
+                r#"{"name":"pdd","version":"0.1.31","bin":{"pdd":"bin/pdd.mjs"}}"#,
+            );
+            symlink(
+                "../lib/node_modules/pdd/bin/pdd.mjs",
+                prefix.join("bin/pdd"),
+            )
+            .unwrap();
+        } else {
+            write(
+                &pkg.join("package.json"),
+                r#"{"name":"pdd","version":"0.4.14","description":"PDD Framework"}"#,
+            );
+        }
+        let path = format!("{}:{}", s(&prefix.join("bin")), s(&sb.tools));
+        let mut env = sb.env(&[("PATH", &path)]);
+        env.remove("PDD_PATH_DIAG_DONE");
+        let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, format!("{VERSION}\n"));
+        let found = if legacy {
+            "Found unscoped npm package \"pdd\""
+        } else {
+            "Found the unrelated npm package \"pdd\""
+        };
+        assert!(err.contains(found), "{err}");
+        assert!(
+            err.contains("npm uninstall -g pdd && npm install -g @promptdriven/pdd"),
+            "{err}"
+        );
+        assert!(!err.contains("--force"));
+    }
+}
+
+// test/session-skills.test.mjs INSTALL2/5/6, test/cli-ux-polish.test.mjs (gh state, closing line)
+// and test/setup-defaults.test.mjs (--update output).
+#[test]
+fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["setup"]));
+    assert_eq!(code, Some(0), "{err}");
+    for root in ["~/.agents/skills", "~/.claude/skills"] {
+        assert!(
+            out.contains(&format!("Installed 1 PDD skill to {root}: pdd\n")),
+            "{out}"
+        );
+    }
+    assert!(
+        out.contains("not installed") && out.contains("gh auth login"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Done!") && out.contains("$pdd (Codex)"),
+        "{out}"
+    );
+    assert!(
+        !sb.home.join(".gemini").exists(),
+        "no Antigravity on a clean machine"
+    );
+    assert_eq!(
+        fs::read_dir(&sb.project).unwrap().count(),
+        0,
+        "setup never writes repo files"
+    );
+    let skill = sb.home.join(".agents/skills/pdd/SKILL.md");
+    let before = fs::metadata(&skill).unwrap().modified().unwrap();
+
+    let (code, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
+    assert_eq!(code, Some(0));
+    for root in ["~/.agents/skills", "~/.claude/skills"] {
+        assert!(
+            out.contains(&format!("PDD skills found in {root}\n")),
+            "{out}"
+        );
+    }
+    assert!(
+        !out.contains("Installed") && !out.contains("Updated"),
+        "{out}"
+    );
+    assert_eq!(fs::metadata(&skill).unwrap().modified().unwrap(), before);
+
+    // gh on PATH but signed out, and a token in the environment.
+    make_exec(&sb.tools.join("gh"), "#!/bin/sh\nexit 1\n");
+    let (_, out, _) = text(&pdd(&sb.project, &env, &["setup"]));
+    assert!(
+        out.contains("not signed in") && !out.contains("not installed"),
+        "{out}"
+    );
+    let (_, out, _) = text(&pdd(
+        &sb.project,
+        &sb.env(&[("GH_TOKEN", "gho_demo")]),
+        &["setup"],
+    ));
+    assert!(out.contains("sign-in detected"), "{out}");
+
+    // --update: no gh line, no closing line, no new MCP registration.
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--update"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        !out.contains("GitHub CLI") && !out.contains("Done!") && !out.contains("No config change"),
+        "{out}"
+    );
+    assert!(!sb.home.join(".codex/config.toml").exists());
+
+    // CLAUDE_CONFIG_DIR moves the Claude skills; nothing else lands in HOME.
+    let sb2 = sandbox();
+    let config = sb2.root.join("claude config");
+    let (code, out, err) = text(&pdd(
+        &sb2.project,
+        &sb2.env(&[("CLAUDE_CONFIG_DIR", &s(&config))]),
+        &["setup"],
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!(
+            "Installed 1 PDD skill to {}: pdd\n",
+            config.join("skills").display()
+        )),
+        "{out}"
+    );
+    let in_home: Vec<String> = fs::read_dir(&sb2.home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(in_home, [".agents"]);
+
+    // One broken agent folder fails setup, and the other agent still installs.
+    let sb3 = sandbox();
+    write(&sb3.home.join(".agents"), "not a folder\n");
+    let (code, _, err) = text(&pdd(&sb3.project, &sb3.env(&[]), &["setup"]));
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("pdd setup: the PDD skills could not be installed in")
+            && err.contains(".agents/skills"),
+        "{err}"
+    );
+    assert!(sb3.home.join(".claude/skills/pdd/SKILL.md").is_file());
+}
+
+// test/setup-defaults.test.mjs and test/setup.test.mjs SETUP3/SETUP5.
+#[test]
+fn setup_options_and_mcp_config_problems_set_the_exit_code() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    for args in [
+        &["setup", "--yes", "--yes"][..],
+        &["setup", "--yes=true"],
+        &["setup", "--update", "--update"],
+        &["setup", "--update=true"],
+        &["setup", "--skills-dir"],
+        &["setup", "extra"],
+        &["init", "extra"],
+    ] {
+        let (code, _, err) = text(&pdd(&sb.project, &env, args));
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(!err.trim().is_empty(), "{args:?}");
+    }
+    assert!(
+        !sb.home.join(".agents").exists(),
+        "a rejected command changes nothing"
+    );
+
+    // --yes registers the detected agent without asking and never touches the repo.
+    git_init(&sb.project, &sb);
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["setup", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(read(&sb.home.join(".codex/config.toml")).contains("[mcp_servers.pdd]"));
+    assert!(!out.contains("[y/N"), "{out}");
+    let repo: Vec<String> = fs::read_dir(&sb.project)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(repo, [".git"]);
+    assert!(!sb.home.join(".gemini/config").exists());
+
+    // Antigravity, when present, gets skills and MCP tools too; --skills-dir picks a folder.
+    fs::create_dir_all(sb.home.join(".gemini/antigravity-cli")).unwrap();
+    assert_eq!(
+        pdd(&sb.project, &env, &["setup", "--yes"]).status.code(),
+        Some(0)
+    );
+    assert!(sb.home.join(".gemini/config/skills/pdd/SKILL.md").is_file());
+    assert!(sb.home.join(".gemini/config/mcp_config.json").is_file());
+    let custom = sb.root.join("my-skills");
+    assert_eq!(
+        pdd(&sb.project, &env, &["setup", "--skills-dir", &s(&custom)])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(custom.join("pdd/SKILL.md").is_file());
+
+    // A symlinked MCP config warns and exits 0; a malformed one exits 1.
+    let sym = sandbox();
+    let target = sym.home.join("target.toml");
+    write(&target, "model = \"keep\"\n");
+    fs::create_dir_all(sym.home.join(".codex")).unwrap();
+    symlink(&target, sym.home.join(".codex/config.toml")).unwrap();
+    let (code, _, err) = text(&pdd(&sym.project, &sym.env(&[]), &["setup", "--yes"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        err.contains("warning:")
+            && err.contains("symlink")
+            && err.contains("register PDD manually"),
+        "{err}"
+    );
+    assert_eq!(read(&target), "model = \"keep\"\n");
+    let bad = sandbox();
+    write(&bad.home.join(".codex/config.toml"), "[broken");
+    let (code, _, err) = text(&pdd(&bad.project, &bad.env(&[]), &["setup", "--yes"]));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("malformed TOML"), "{err}");
+}
+
+// test/setup.test.mjs SETUP1-3, test/project-setup.test.mjs and test/cli-ux-polish.test.mjs (init).
+#[test]
+fn init_writes_the_block_in_place_and_refuses_unsafe_files() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    let dir = &sb.project;
+    let crlf_block = PDD_BLOCK.replace('\n', "\r\n");
+    write(&dir.join("AGENTS.md"), "# Agents\n");
+    write(
+        &dir.join("CLAUDE.md"),
+        "# Team rules\r\n\r\nUse tabs.\r\n\r\n<!-- pdd:start -->\r\nold PDD text\r\n<!-- pdd:end -->\r\n\r\n## More\r\nKeep me.\r\n",
+    );
+    write(
+        &dir.join("package.json"),
+        r#"{"name":"demo","scripts":{"test":"node --test"}}"#,
+    );
+    let (code, out, err) = text(&pdd(dir, &env, &["init"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("AGENTS.md, CLAUDE.md") && !out.contains(&s(dir)),
+        "{out}"
+    );
+    assert!(out.contains("not a Git repository"), "{out}");
+    assert!(
+        out.contains("javascript") && out.contains("npm test"),
+        "{out}"
+    );
+    assert_eq!(
+        read(&dir.join("AGENTS.md")),
+        format!("# Agents\n\n{PDD_BLOCK}\n")
+    );
+    assert_eq!(
+        read(&dir.join("CLAUDE.md")),
+        format!("# Team rules\r\n\r\nUse tabs.\r\n\r\n{crlf_block}\r\n\r\n## More\r\nKeep me.\r\n")
+    );
+    let (code, out, _) = text(&pdd(dir, &env, &["init"]));
+    assert_eq!(code, Some(0));
+    assert!(out.to_lowercase().contains("no change"), "{out}");
+    write(&dir.join("AGENTS.md"), "# Agents\nNo trailing newline");
+    fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+    assert_eq!(pdd(dir, &env, &["init"]).status.code(), Some(0));
+    assert_eq!(
+        read(&dir.join("AGENTS.md")),
+        format!("# Agents\nNo trailing newline\n\n{PDD_BLOCK}\n")
+    );
+
+    // An unmatched marker or a symlink out of the repo is refused without a write.
+    let broken = "# Rules\n<!-- pdd:start -->\nno end marker\n";
+    write(&dir.join("AGENTS.md"), broken);
+    let (code, out, err) = text(&pdd(dir, &env, &["init"]));
+    assert_eq!(code, Some(1));
+    assert!(
+        !out.contains("PDD block") && err.contains("pdd:start"),
+        "{out}{err}"
+    );
+    assert_eq!(read(&dir.join("AGENTS.md")), broken);
+    fs::remove_file(dir.join("AGENTS.md")).unwrap();
+    let outside = sb.root.join("real-claude.md");
+    write(&outside, "# Original\n");
+    symlink(&outside, dir.join("CLAUDE.md")).unwrap();
+    let (code, _, err) = text(&pdd(dir, &env, &["init"]));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("symbolic link"), "{err}");
+    assert_eq!(read(&outside), "# Original\n");
+
+    // In a Git repo, CLAUDE.md -> AGENTS.md gets one block and status sees it.
+    let repo = sb.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_init(&repo, &sb);
+    write(&repo.join("AGENTS.md"), "# Repo Rules\n");
+    symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    let (code, out, err) = text(&pdd(&repo, &env, &["init"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!out.contains("not a Git repository"), "{out}");
+    assert!(fs::symlink_metadata(repo.join("CLAUDE.md"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        read(&repo.join("AGENTS.md"))
+            .matches("<!-- pdd:start -->")
+            .count(),
+        1
+    );
+    let (code, out, _) = text(&pdd(&repo, &env, &["status", "--json"]));
+    assert_eq!(code, Some(0));
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["has_pdd_block"], true);
+    assert_eq!(status["instruction_file"], "CLAUDE.md");
+
+    // CLAUDE.md is created only when Claude Code is installed, not for a bare ~/.claude/skills.
+    for (marker, want_claude) in [
+        (".claude/skills/pdd/SKILL.md", false),
+        (".claude.json", true),
+    ] {
+        let other = sandbox();
+        write(&other.home.join(marker), "{}\n");
+        assert_eq!(
+            pdd(&other.project, &other.env(&[]), &["init"])
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            read(&other.project.join("AGENTS.md")),
+            format!("{PDD_BLOCK}\n")
+        );
+        assert_eq!(
+            other.project.join("CLAUDE.md").exists(),
+            want_claude,
+            "{marker}"
+        );
+    }
+}
+
+// test/project-setup.test.mjs: `pdd status --files` lists up to 20 paths and groups the rest.
+#[test]
+fn status_files_groups_by_folder_above_twenty_paths() {
+    let sb = sandbox();
+    let env = sb.env(&[]);
+    let repo = &sb.project;
+    git_init(repo, &sb);
+    write(&repo.join("prompts/app.prompt.md"), "# App\n");
+    let (code, out, err) = text(&pdd(repo, &env, &["status"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Repo init: optional (run pdd init"), "{out}");
+    assert!(!out.contains("Verify paths"), "{out}");
+    let (_, out, _) = text(&pdd(repo, &env, &["status", "--files"]));
+    assert!(
+        out.contains("Prompts (1):\n  prompts/app.prompt.md\n"),
+        "{out}"
+    );
+
+    for i in 0..25 {
+        write(
+            &repo.join(format!("prompts/cli/cmd-{i:02}.prompt.md")),
+            "# Cmd\n",
+        );
+    }
+    let (code, out, err) = text(&pdd(repo, &env, &["status", "--files"]));
+    assert_eq!(code, Some(0), "{err}");
+    for want in [
+        "Prompts (26):",
+        "  prompts/ (1)",
+        "  prompts/cli/ (25)",
+        "(run pdd status --files --all or --json for all 26 paths)",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert!(!out.contains("cmd-00.prompt.md"));
+    let (_, out, _) = text(&pdd(repo, &env, &["status", "--files", "--all"]));
+    assert!(
+        out.contains("  prompts/cli/cmd-00.prompt.md")
+            && out.contains("  prompts/cli/cmd-24.prompt.md")
+    );
+    assert!(!out.contains("for all 26 paths"));
+
+    for args in [
+        &["status", "--files", "--changed"][..],
+        &["status", "--files", "--check"],
+        &["status", "--files", "prompts/app.prompt.md"],
+        &["status", "--all"],
+    ] {
+        let (code, _, err) = text(&pdd(repo, &env, args));
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(!err.trim().is_empty(), "{args:?}");
+    }
+}
+
+// test/session-skills.test.mjs INSTALL1 and test/path-diagnostic.test.mjs PATH1/PATH3:
+// read-only commands write nothing, and `--version` names a pdd that PATH picks first.
+#[test]
+fn read_only_commands_write_nothing_and_version_names_a_shadowing_pdd() {
+    let sb = sandbox();
+    let config = sb.root.join("claude config");
+    let mut env = sb.env(&[("CLAUDE_CONFIG_DIR", &s(&config))]);
+    env.remove("PDD_PATH_DIAG_DONE");
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["help", "prompting"],
+        &["completion", "bash"],
+    ] {
+        let (code, _, err) = text(&pdd(&sb.project, &env, args));
+        assert_eq!(code, Some(0), "{args:?}: {err}");
+        assert_eq!(err, "", "{args:?}");
+    }
+    let legacy = sb.root.join("legacy-bin");
+    make_exec(
+        &legacy.join("pdd"),
+        "#!/bin/sh\necho 'pdd, version 0.0.305'\n",
+    );
+    env.insert("PATH".into(), format!("{}:{}", s(&legacy), s(&sb.tools)));
+    let (code, out, err) = text(&pdd(&sb.project, &env, &["--version"]));
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("{VERSION}\n"));
+    assert!(
+        err.contains("PATH selects:") && err.contains("pdd, version 0.0.305"),
+        "{err}"
+    );
+    assert_eq!(fs::read_dir(&sb.home).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&sb.project).unwrap().count(), 0);
+    assert!(!config.exists());
+}
