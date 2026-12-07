@@ -714,6 +714,10 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
     .flatten()
     .find(|p| Path::new(p).is_file());
     let Some(chrome_path) = chrome else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SKIP #3823 browser checks: Chrome/Chromium unavailable (set PDD_CHROME_PATH)"
+        );
         return;
     };
 
@@ -723,8 +727,19 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 1200\">\n  <rect id=\"header\" x=\"20\" y=\"20\" width=\"360\" height=\"80\" fill=\"#222\"/>\n  <text x=\"40\" y=\"65\" fill=\"#fff\">TOP</text>\n  <line id=\"divider\" x1=\"20\" y1=\"600\" x2=\"380\" y2=\"600\" stroke=\"#111\" stroke-width=\"4\"/>\n  <rect id=\"footer\" x=\"20\" y=\"1080\" width=\"360\" height=\"80\" fill=\"#222\"/>\n  <text x=\"40\" y=\"1125\" fill=\"#fff\">BOTTOM</text>\n</svg>\n",
     );
     let html = "<!doctype html><html><body style=\"margin:0;position:relative;width:400px;height:1200px;background:#fff\"><div id=\"header\" style=\"position:absolute;left:20px;top:20px;width:360px;height:80px;background:#222;color:#fff;padding:24px 20px;box-sizing:border-box\">TOP</div><svg style=\"position:absolute;left:0;top:0;width:400px;height:1200px;overflow:visible\" viewBox=\"0 0 400 1200\"><line id=\"divider\" x1=\"20\" y1=\"600\" x2=\"380\" y2=\"600\" stroke=\"#111\" stroke-width=\"4\"/></svg><div id=\"footer\" style=\"position:absolute;left:20px;top:1080px;width:360px;height:80px;background:#222;color:#fff;padding:24px 20px;box-sizing:border-box\">BOTTOM</div></body></html>";
-    let (origin, stop, handle) = spawn_http_server(move |_req, stream| {
-        send_http(stream, "200 OK", "text/html; charset=utf-8", html);
+    let long_html = include_str!("../../../test/fixtures/screen-compare/long-mobile.html");
+    write_file(
+        &dir,
+        "long-mobile.ui.svg",
+        include_str!("../../../test/fixtures/screen-compare/long-mobile.ui.svg"),
+    );
+    let (origin, stop, handle) = spawn_http_server(move |req, stream| {
+        let page = if req.starts_with("GET /long ") {
+            long_html
+        } else {
+            html
+        };
+        send_http(stream, "200 OK", "text/html; charset=utf-8", page);
     });
 
     let url = format!("{origin}/");
@@ -738,6 +753,24 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
             "--drawing",
             "tall.ui.svg",
             "--full-page",
+            "--json",
+        ],
+        &[
+            ("PDD_CHROME_PATH", &chrome_path),
+            ("PDD_RUNTIME_URL", "invalid-offline"),
+            ("PDD_STATE_DIR", &state_str),
+        ],
+    );
+    let (code_long, out_long, err_long) = run_pdd(
+        &dir,
+        &[
+            "test",
+            "--screen",
+            &format!("{origin}/long"),
+            "--drawing",
+            "long-mobile.ui.svg",
+            "--full-page",
+            "--look",
             "--json",
         ],
         &[
@@ -762,6 +795,15 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
     assert!(rows
         .iter()
         .any(|r| r["part"] == "#footer" && r["status"] == "pass"));
+
+    let long_report: Value = serde_json::from_str(&out_long)
+        .unwrap_or_else(|error| panic!("{error}: {out_long} {err_long}"));
+    let long_rows = long_report["rows"].as_array().unwrap();
+    let row_status =
+        |part: &str| &long_rows.iter().find(|row| row["part"] == part).unwrap()["status"];
+    assert_eq!(row_status("#header look"), "look", "{out_long}");
+    assert_eq!(code_long, 1, "{out_long} {err_long}");
+    assert_eq!(row_status("#footer"), "region", "{out_long}");
 }
 
 // ---------------------------------------------------------------------------

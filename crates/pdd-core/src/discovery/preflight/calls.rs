@@ -1,9 +1,8 @@
+pub use super::operations::parse_plain_markdown_operations;
 use crate::discovery::preflight::schema::show_str;
-use crate::discovery::PromptRead;
 use crate::prompt_meta::interface_blocks;
 use regex::Regex;
-use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 pub(crate) const BUILTIN_STDLIB_PORTS: &[&str] = &[
@@ -21,29 +20,6 @@ pub(crate) const BUILTIN_STDLIB_PORTS: &[&str] = &[
 ];
 
 pub(crate) const DEFAULT_STATE_PORTS: &[&str] = &["kv.get", "kv.put", "world.read", "world.write"];
-
-const GENERIC_SECTION_HEADINGS: &[&str] = &[
-    "operations",
-    "ports",
-    "calls",
-    "dependencies",
-    "behavior",
-    "rules",
-    "errors",
-    "state",
-    "examples",
-    "notes",
-    "overview",
-    "summary",
-    "context",
-    "constraints",
-    "inputs",
-    "outputs",
-    "interface",
-    "contract",
-    "contracts",
-    "appearance",
-];
 
 #[derive(Debug, Clone)]
 pub struct PlainMarkdownCall {
@@ -444,100 +420,4 @@ pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
         }
     }
     ports
-}
-
-pub fn parse_plain_markdown_operations(prompt: &PromptRead) -> BTreeSet<String> {
-    if let Some(entries) = prompt
-        .interface_obj()
-        .and_then(|o| o.get("entries"))
-        .and_then(Value::as_array)
-    {
-        if !entries.is_empty() {
-            let mut ops = BTreeSet::new();
-            for e in entries {
-                if let Some(op) = e.get("operation").and_then(Value::as_str) {
-                    if !op.is_empty() {
-                        ops.insert(op.to_string());
-                    }
-                }
-            }
-            return ops;
-        }
-    }
-    parse_plain_markdown_operations_text(prompt.text())
-}
-
-fn parse_plain_markdown_operations_text(text: &str) -> BTreeSet<String> {
-    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
-    static OPS_SEC_RE: OnceLock<Regex> = OnceLock::new();
-    static OP_HEAD_RE: OnceLock<Regex> = OnceLock::new();
-    static EXPORT_OP_RE: OnceLock<Regex> = OnceLock::new();
-    static SKIP_META_RE: OnceLock<Regex> = OnceLock::new();
-    static SIG_BULLET_RE: OnceLock<Regex> = OnceLock::new();
-    static CODE_BULLET_RE: OnceLock<Regex> = OnceLock::new();
-
-    let heading_re =
-        HEADING_RE.get_or_init(|| Regex::new(r"^(#{2,4})[ \t]+(.+?)[ \t]*#*$").expect("re"));
-    let ops_sec_re = OPS_SEC_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:public\s+)?operations(?:\s+(?:and|&)\s+ports)?$").expect("re")
-    });
-    let op_head_re = OP_HEAD_RE.get_or_init(|| {
-        Regex::new(r"^`?([A-Za-z_][A-Za-z0-9_-]*)`?(?:[ \t]*\([^)]*\))?$").expect("re")
-    });
-    let export_op_re = EXPORT_OP_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:export|operation)[ \t]+`?([A-Za-z_$][\w$]*)`?").expect("re")
-    });
-    let skip_meta_re = SKIP_META_RE.get_or_init(|| {
-        Regex::new(r"(?i)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*(?:calls|ports|resources):?\*\*|(?:calls|ports|resources)[ \t]*:)")
-            .expect("re")
-    });
-    let sig_bullet_re = SIG_BULLET_RE.get_or_init(|| {
-        Regex::new(r"^[ \t]*[-*+][ \t]+`?([A-Za-z_][A-Za-z0-9_-]*)`?[ \t]*\(").expect("re")
-    });
-    let code_bullet_re = CODE_BULLET_RE.get_or_init(|| {
-        Regex::new(r"^[ \t]*[-*+][ \t]+`([A-Za-z_][A-Za-z0-9_-]*)`(?:[ \t]*(?:—|--|-|:|->|=>|\())")
-            .expect("re")
-    });
-
-    let lines = strip_fences_and_comments(text);
-    let mut ops = BTreeSet::new();
-    let mut in_ops_section = false;
-    for line in &lines {
-        if let Some(cap) = heading_re.captures(line) {
-            let level = cap[1].len();
-            let raw_title = cap[2].trim();
-            if level == 2 {
-                in_ops_section = ops_sec_re.is_match(raw_title);
-            }
-            if let Some(op_cap) = op_head_re.captures(raw_title) {
-                let name = &op_cap[1];
-                if !GENERIC_SECTION_HEADINGS.contains(&name.to_ascii_lowercase().as_str()) {
-                    ops.insert(name.to_string());
-                }
-            }
-            continue;
-        }
-        for cap in export_op_re.captures_iter(line) {
-            ops.insert(cap[1].to_string());
-        }
-        if in_ops_section {
-            if skip_meta_re.is_match(line) {
-                continue;
-            }
-            if let Some(cap) = sig_bullet_re.captures(line) {
-                let name = &cap[1];
-                if !GENERIC_SECTION_HEADINGS.contains(&name.to_ascii_lowercase().as_str()) {
-                    ops.insert(name.to_string());
-                    continue;
-                }
-            }
-            if let Some(cap) = code_bullet_re.captures(line) {
-                let name = &cap[1];
-                if !GENERIC_SECTION_HEADINGS.contains(&name.to_ascii_lowercase().as_str()) {
-                    ops.insert(name.to_string());
-                }
-            }
-        }
-    }
-    ops
 }
