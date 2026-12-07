@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from typing import Mapping, Sequence
@@ -26,12 +27,18 @@ def _run(command: str, argv: Sequence[str] | None, env: Mapping[str, str] | None
     child_env = dict(os.environ if env is None else env)
     child_env["PDD_LAUNCHER"] = "pypi-native"
     child_env["PDD_PACKAGE_ROOT"] = str(PACKAGE_ROOT)
-    if os.name != "nt" and argv is None and env is None:
-        os.execve(binary, args, child_env)
     try:
-        code = subprocess.run(args, env=child_env).returncode
-    except KeyboardInterrupt:
-        return 130
+        if os.name != "nt" and argv is None and env is None:
+            os.execve(binary, args, child_env)
+        # The child gets Ctrl+C itself and decides how to stop.
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            code = subprocess.run(args, env=child_env).returncode
+        finally:
+            signal.signal(signal.SIGINT, previous)
+    except OSError as exc:
+        sys.stderr.write(f"{command}: cannot run {binary}: {exc.strerror}. Fix: pip install --force-reinstall pdd-cli\n")
+        return 1
     return 128 - code if code < 0 else code
 
 

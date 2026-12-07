@@ -1166,14 +1166,14 @@ pub(super) fn maybe_map_manager_shim_to_current(
     // A pdd-cli wheel's console script `<prefix>/bin/pdd` (`<prefix>\Scripts\pdd.exe` on Windows)
     // launches `<prefix>/lib/python*/site-packages/pdd_cli/_bin/pdd`: both are this install.
     let pypi_re = PYPI_NATIVE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(.*)/(?:lib(?:64)?/python[^/]*/(?:site|dist)-packages|lib/site-packages)/pdd_cli/_bin/pdd(?:\.exe)?$")
+        Regex::new(r"(?i)^(.*?)/(?:lib(?:64)?/(?:python|pypy)[^/]*/)?(?:lib/)?(?:site|dist)-packages/pdd_cli/_bin/pdd(?:\.exe)?$")
             .expect("valid regex")
     });
     if let Some(prefix) = pypi_re.captures(&norm_curr).and_then(|c| c.get(1)) {
         let prefix = prefix.as_str();
-        if norm_real == format!("{prefix}/bin/pdd")
-            || norm_real.eq_ignore_ascii_case(&format!("{prefix}/Scripts/pdd.exe"))
-        {
+        let script = norm_real == format!("{prefix}/bin/pdd")
+            && read_small_text(real_path, 4096).is_some_and(|t| t.contains("pdd_cli"));
+        if script || norm_real.eq_ignore_ascii_case(&format!("{prefix}/Scripts/pdd.exe")) {
             return Some(current_real.to_path_buf());
         }
     }

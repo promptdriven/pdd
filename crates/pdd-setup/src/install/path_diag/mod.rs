@@ -716,10 +716,10 @@ pub fn path_diagnostic(
         return Vec::new();
     }
     let home = resolve_safe_home(None, env);
-    let (version, running) = if let Some(root) = package_root {
-        let Some(pkg) = read_json_object_quiet(&root.join("package.json")) else {
-            return Vec::new();
-        };
+    // A package root without package.json (a PyPI wheel's pdd_cli folder) runs this binary.
+    let package = package_root
+        .and_then(|root| Some((root, read_json_object_quiet(&root.join("package.json"))?)));
+    let (version, running) = if let Some((root, pkg)) = package {
         let Some(ver) = pkg
             .get("version")
             .and_then(|v| v.as_str())

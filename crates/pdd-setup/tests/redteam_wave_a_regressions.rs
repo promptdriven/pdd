@@ -780,10 +780,10 @@ fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
         assert!(err.contains("a Python (PyPI) installation"), "{err}");
         assert!(err.contains(&format!("Run `{hint}`")), "{err}");
 
-        // The same binary without the PyPI launcher stays a standalone native binary.
+        // Run directly without the launcher, the wheel binary is still a PyPI install.
         let (code, err) = update(None);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(!err.contains("PyPI"), "{err}");
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
     }
 }
 

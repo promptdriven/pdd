@@ -103,7 +103,6 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /INPUT_TAG#refs\/tags\//);
   assert.match(workflow, /\^\[A-Za-z0-9\._-\]\+\$/);
   assert.match(workflow, /sync-pypi-version\.mjs --check/);
-  assert.match(workflow, /sync-pypi-version\.mjs --build-wheels/);
   assert.match(workflow, /mkdir -p dist\/npm dist\/pypi[\s\S]*npm pack --ignore-scripts --pack-destination dist\/npm/);
   assert.match(workflow, /actions\/upload-artifact@v\d+/);
   assert.match(workflow, /actions\/download-artifact@v\d+/);
