@@ -254,13 +254,6 @@ pub(super) fn native_subprocess_calls(code: &str) -> Vec<SubprocessCall> {
     calls
 }
 
-pub(super) fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
 /// Arguments of the `.arg(..)` / `.args(..)` calls in the method chain that starts at byte
 /// `start` (just after a receiver), each with the byte offset of its call. Returns the byte
 /// offset where the chain ends.

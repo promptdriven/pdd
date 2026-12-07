@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
 /// Byte offset just past the bracket that closes the one opening at `open`, or the end of
 /// `code` when it is never closed.
 pub(super) fn matching_close(code: &str, open: usize) -> usize {
