@@ -433,11 +433,18 @@ fn npm_launcher_install_is_not_reported_as_competing_with_itself() {
         make_exec(&native, "\x7fELF fake native pdd\n");
         let bin_dir = root.join("prefix/bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        symlink("../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs", bin_dir.join("pdd")).unwrap();
+        symlink(
+            "../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs",
+            bin_dir.join("pdd"),
+        )
+        .unwrap();
 
         let mut env = BTreeMap::new();
         env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-        env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin_dir.display()));
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", bin_dir.display()),
+        );
         env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
         env.insert(
             "PDD_PACKAGE_ROOT".to_string(),

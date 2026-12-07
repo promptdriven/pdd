@@ -1072,9 +1072,15 @@ fn doctor_on_pypi_native_install_never_requires_node() {
     write_fake_native_binary(&native, b"\x7fELF");
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), tmp.path().join("venv/bin").to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        tmp.path().join("venv/bin").to_string_lossy().into_owned(),
+    );
     env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
-    env.insert("PDD_PACKAGE_ROOT".to_string(), pkg.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        pkg.to_string_lossy().into_owned(),
+    );
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
     for node in [None, Some("v18.19.0")] {
         let report = collect_doctor_report(&DoctorOptions {
@@ -1093,10 +1099,8 @@ fn doctor_on_pypi_native_install_never_requires_node() {
             spawn_override: None,
         });
         assert!(
-            !report
-                .findings
-                .iter()
-                .any(|f| f.message.contains("Node") || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            !report.findings.iter().any(|f| f.message.contains("Node")
+                || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
             "{node:?}: {:?}",
             report.findings
         );
