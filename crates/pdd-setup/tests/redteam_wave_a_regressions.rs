@@ -808,7 +808,6 @@ fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
             let res = run_cli_update(
                 &CliUpdateOptions {
                     env: &env,
-                    main: false,
                     package_root: &pkg,
                     current_bin: Some(&native_bin),
                     home: Some(&home),
@@ -845,7 +844,6 @@ fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
         let res = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: tmp.path(),
                 current_bin: Some(&link),
                 home: Some(&home),
