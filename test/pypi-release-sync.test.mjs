@@ -239,19 +239,50 @@ test('PyPI launcher passes exit codes and signals through on the exec and subpro
   assert.equal(killed.stdout.trim(), '143', killed.stderr);
 });
 
-test('PyPI fallback without a native binary exits 1 and says how to build pdd with cargo for this release', t => {
+const fakeTarget = (system, machine, extra = '') =>
+  `cli.platform.system = lambda: ${JSON.stringify(system)}; cli.platform.machine = lambda: ${JSON.stringify(machine)}; ${extra}`;
+
+test('PyPI fallback on an unsupported OS/CPU exits 1 and says how to build pdd with cargo for this release', t => {
   const py = findPython3();
   if (!py) return t.skip('python3 not available');
   const sandbox = launcherSandbox(t, { pdd: 'exit 0' });
-  for (const [version, tag] of [['0.1.65', 'alpha-v0.1.65'], ['0.1.66rc2', 'alpha-v0.1.66-rc.2'], ['0.2.0b1', 'alpha-v0.2.0-beta.1']]) {
+  const targets = [['FreeBSD', 'amd64'], ['Linux', 'riscv64'], ['Windows', 'ARM64'], ['Linux', 'armv7l']];
+  for (const [i, [version, tag]] of [['0.1.65', 'alpha-v0.1.65'], ['0.1.66rc2', 'alpha-v0.1.66-rc.2'], ['0.2.0b1', 'alpha-v0.2.0-beta.1']].entries()) {
     writeFileSync(join(sandbox, 'pdd_cli', '__init__.py'), `__version__ = "${version}"\n`);
     for (const fn of ['main_codex', 'main_agy']) {
-      const res = runLauncher(py, sandbox, `raise SystemExit(cli.${fn}())`);
+      const [system, machine] = targets[(i + fn.length) % targets.length];
+      const res = runLauncher(py, sandbox, `${fakeTarget(system, machine)} raise SystemExit(cli.${fn}())`);
       assert.equal(res.status, 1);
       assert.equal(res.stdout, '');
-      assert.match(res.stderr, /no native build for this platform/);
+      assert.ok(res.stderr.includes(`no native build for this platform (${system} ${machine})`), res.stderr);
       assert.ok(res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${tag} pdd-cli pdd-accounts`), res.stderr);
     }
+  }
+});
+
+test('PyPI fallback on a supported OS/CPU (old pip or 32-bit Python) exits 1 and says to upgrade pip and reinstall, not to use cargo', t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, {}); // the fallback wheel has no _bin files
+  const uvTool = join(sandbox, 'uv-tools', 'pdd-cli');
+  mkdirSync(uvTool, { recursive: true });
+  writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
+  const pipx = join(sandbox, '.local', 'pipx', 'venvs', 'pdd-cli');
+  mkdirSync(pipx, { recursive: true });
+  const pip = 'python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli';
+  for (const [system, machine, extra, bits, fix] of [
+    ['Linux', 'x86_64', '', '64-bit', pip],
+    ['Linux', 'aarch64', `cli.sys.prefix = ${JSON.stringify(uvTool)};`, '64-bit', 'uv tool install --reinstall pdd-cli'],
+    ['Darwin', 'arm64', `cli.sys.prefix = ${JSON.stringify(pipx)};`, '64-bit', 'pipx upgrade-shared && pipx reinstall pdd-cli'],
+    ['Windows', 'AMD64', 'cli.sys.maxsize = 2**31 - 1;', '32-bit', pip],
+  ]) {
+    const res = runLauncher(py, sandbox, `${fakeTarget(system, machine, extra)} raise SystemExit(cli.main())`);
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.ok(res.stderr.includes(`pip installed the generic pdd-cli package`), res.stderr);
+    assert.ok(res.stderr.includes(`${system} ${machine} has a native build (${bits} Python here)`), res.stderr);
+    assert.ok(res.stderr.includes(fix), res.stderr);
+    assert.doesNotMatch(res.stderr, /cargo install/);
   }
 });
 

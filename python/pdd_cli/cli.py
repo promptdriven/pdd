@@ -18,16 +18,43 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 
+# OS and CPU pairs (from platform.system() and platform.machine()) that have a native pdd wheel.
+NATIVE_TARGETS = {
+    "darwin": {"arm64", "x86_64"},
+    "linux": {"x86_64", "amd64", "aarch64", "arm64"},
+    "windows": {"amd64", "x86_64"},
+}
+
+
 def _release_tag() -> str:
-    # PEP 440 `0.1.65rc1` -> release tag `alpha-v0.1.65-rc.1`.
+    # PEP 440 `0.1.65rc1` -> release tag `alpha-v0.1.65-rc.1` (every pdd release tag uses `alpha-v`).
     labels = {"a": "alpha", "b": "beta", "rc": "rc"}
     semver = re.sub(r"(a|b|rc)(\d+)$", lambda m: f"-{labels[m.group(1)]}.{m.group(2)}", __version__)
     return f"alpha-v{semver}"
 
 
+def _reinstall_command() -> str:
+    prefix = Path(sys.prefix)
+    if (prefix / "uv-receipt.toml").exists():
+        return "uv tool install --reinstall pdd-cli"
+    if "pipx/venvs/" in prefix.as_posix():
+        return "pipx upgrade-shared && pipx reinstall pdd-cli"
+    return "python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli"
+
+
 def _no_native_build(command: str) -> int:
+    system, machine = platform.system(), platform.machine()
+    if machine.lower() in NATIVE_TARGETS.get(system.lower(), set()):
+        # A supported OS and CPU: an old pip or a 32-bit Python chose the generic fallback wheel.
+        bits = "64-bit" if sys.maxsize > 2**32 else "32-bit"
+        sys.stderr.write(
+            f"{command}: pip installed the generic pdd-cli package, which has no native pdd, but {system} {machine} "
+            f"has a native build ({bits} Python here). Upgrade pip (and use 64-bit Python) and reinstall: "
+            f"{_reinstall_command()}\n"
+        )
+        return 1
     sys.stderr.write(
-        f"{command}: pdd has no native build for this platform ({platform.system()} {platform.machine()}); "
+        f"{command}: pdd has no native build for this platform ({system} {machine}); "
         "build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd "
         f"--tag {_release_tag()} pdd-cli pdd-accounts\n"
         "Then run `pip uninstall pdd-cli` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n"
