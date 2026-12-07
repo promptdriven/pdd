@@ -722,6 +722,10 @@ export async function runPdd(argv, { stdout = process.stdout, stderr = process.s
         line(stderr, `This mix of options does not work together. Run pdd ${NAMES.lint} --help.`);
         return 2;
       }
+      if (plan.options['--graph'] === true) {
+        line(stderr, `pdd ${NAMES.lint} --graph needs the native pdd. Run it again without PDD_USE_JS=1.`);
+        return 2;
+      }
       const plumbingCount = (plan.options['--ai-emit-pack'] === true ? 1 : 0)
         + (plan.options['--ai-emit-verify'] !== undefined ? 1 : 0)
         + (plan.options['--ai-apply'] !== undefined ? 1 : 0);
