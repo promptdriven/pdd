@@ -173,6 +173,11 @@ pub struct FormalFileResult {
     pub timed_out: bool,
     #[serde(rename = "missingRunner")]
     pub missing_runner: bool,
+    /// True when SIGHUP/SIGINT/SIGTERM that pdd prove did not send ended the run (#3972).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
     #[serde(rename = "exitCode")]
     pub exit_code: Option<i32>,
     #[serde(rename = "durationMs")]
@@ -797,6 +802,8 @@ struct IsolatedFormalRun {
     ok: bool,
     timed_out: bool,
     missing_runner: bool,
+    /// Signal label when a signal that pdd prove did not send ended the run.
+    interrupted: Option<String>,
     exit_code: Option<i32>,
     duration_ms: u64,
     passed: usize,
@@ -805,6 +812,20 @@ struct IsolatedFormalRun {
     total: usize,
     syntax_only_crash: bool,
     summary: String,
+}
+
+/// Label for a signal exit that pdd prove did not send, either as a signal or as
+/// the shell's `128 + N` exit code (129..=192). Every signal counts, the same way
+/// `verify.test` and `verify.paths` classify it (#3972).
+fn interrupt_label(signal: Option<&str>, exit_code: Option<i32>) -> Option<String> {
+    match (signal, exit_code) {
+        (Some(sig), _) => Some(sig.to_string()),
+        (None, Some(code)) if (129..=192).contains(&code) => Some(format!(
+            "{} (exit {code})",
+            crate::stuck_watch::signal_name_for_number(code - 128)
+        )),
+        _ => None,
+    }
 }
 
 fn run_isolated_formal_file(
@@ -851,6 +872,7 @@ fn run_isolated_formal_file(
                     ok: false,
                     timed_out: false,
                     missing_runner: true,
+                    interrupted: None,
                     exit_code: None,
                     duration_ms: 0,
                     passed: 0,
@@ -900,6 +922,11 @@ fn run_isolated_formal_file(
     let spawn_err = proc.spawn_error();
     let missing_runner = !timed_out
         && (exit_code == Some(127) || spawn_err.is_some_and(|e| missing_runner_re().is_match(e)));
+    let interrupted = if timed_out || missing_runner || spawn_err.is_some() {
+        None
+    } else {
+        interrupt_label(signal, exit_code)
+    };
     let parse_kind = runner_kind.as_deref().filter(|k| *k != "formal-command");
     let parsed = parse_formal_run_output(parse_kind, stdout, stderr, junit_path.as_deref());
 
@@ -911,7 +938,7 @@ fn run_isolated_formal_file(
         if exit_code == Some(0) && spawn_err.is_none() && signal.is_none() {
             total = 1;
             passed = 1;
-        } else if !timed_out && !missing_runner {
+        } else if !timed_out && !missing_runner && interrupted.is_none() {
             total = 1;
             failed = 1;
         }
@@ -931,6 +958,8 @@ fn run_isolated_formal_file(
         && total > 0;
     let raw_summary = if timed_out {
         format!("timed out after {}s", timeout_ms.div_ceil(1000))
+    } else if let Some(label) = interrupted.as_deref() {
+        format!("interrupted by {label} before it finished")
     } else if missing_runner {
         spawn_err.map(String::from).unwrap_or_else(|| {
             format!(
@@ -966,6 +995,7 @@ fn run_isolated_formal_file(
         ok,
         timed_out,
         missing_runner,
+        interrupted,
         exit_code,
         duration_ms: proc.duration_ms(),
         passed,
@@ -1187,6 +1217,11 @@ pub fn verify_formal_mutation_control(
     }
     if runs.iter().any(|r| r.missing_runner) {
         return fail("Formal runner unavailable during mutation control.".to_string());
+    }
+    if let Some(label) = runs.iter().find_map(|r| r.interrupted.as_deref()) {
+        return fail(format!(
+            "Formal mutation control was interrupted by {label}; its result is unknown."
+        ));
     }
     let syntax_only = runs.iter().any(|r| r.syntax_only_crash)
         && !runs.iter().any(|r| !r.syntax_only_crash && r.failed > 0);
@@ -1433,6 +1468,8 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             ok: run.ok,
             timed_out: run.timed_out,
             missing_runner: run.missing_runner,
+            interrupted: run.interrupted.is_some(),
+            signal: run.interrupted.clone(),
             exit_code: run.exit_code,
             duration_ms: run.duration_ms,
             passed: run.passed,
@@ -1480,6 +1517,11 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             not_proved_reasons.push(format!(
                 "Formal verification of \"{}\" timed out ({}); rerun with --timeout MIN.",
                 run.file, run.summary
+            ));
+        } else if let Some(label) = run.interrupted.as_deref() {
+            not_proved_reasons.push(format!(
+                "{}:1 [formal-interrupted] Formal verification of \"{}\" was interrupted by {label} before it finished; its result is unknown. Rerun without interrupting it; pass --timeout MIN for a hard per-step limit.",
+                run.file, run.file
             ));
         } else if run.missing_runner {
             not_proved_reasons.push(format!(
@@ -1611,5 +1653,42 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
         not_proved_reasons,
         advisory: None,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::interrupt_label;
+
+    #[test]
+    fn every_signal_exit_is_an_interruption() {
+        assert_eq!(
+            interrupt_label(Some("SIGKILL"), None).as_deref(),
+            Some("SIGKILL")
+        );
+        assert_eq!(
+            interrupt_label(Some("SIGSEGV"), None).as_deref(),
+            Some("SIGSEGV")
+        );
+        assert_eq!(
+            interrupt_label(None, Some(137)).as_deref(),
+            Some("SIGKILL (exit 137)")
+        );
+        assert_eq!(
+            interrupt_label(None, Some(130)).as_deref(),
+            Some("SIGINT (exit 130)")
+        );
+        assert_eq!(
+            interrupt_label(None, Some(129)).as_deref(),
+            Some("SIGHUP (exit 129)")
+        );
+        assert_eq!(
+            interrupt_label(None, Some(192)).as_deref(),
+            Some("SIG64 (exit 192)")
+        );
+        assert_eq!(interrupt_label(None, Some(128)), None);
+        assert_eq!(interrupt_label(None, Some(193)), None);
+        assert_eq!(interrupt_label(None, Some(1)), None);
+        assert_eq!(interrupt_label(None, Some(0)), None);
     }
 }

@@ -241,7 +241,9 @@ pub struct MultiPartGuardResult {
     applicable: bool,
     parts: Vec<String>,
     covered: bool,
-    reason: Option<String>,
+    /// Not-proved findings, most important first. More than one when, for
+    /// example, one integration recipe failed and another was withheld.
+    reasons: Vec<String>,
 }
 
 impl MultiPartGuardResult {
@@ -258,7 +260,11 @@ impl MultiPartGuardResult {
     }
 
     pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
+        self.reasons.first().map(String::as_str)
+    }
+
+    pub fn reasons(&self) -> &[String] {
+        &self.reasons
     }
 }
 
@@ -1582,17 +1588,23 @@ fn surfaces_exempt_from_integration(
     false
 }
 
+/// `matched_outcomes` maps each matched `verify.paths` recipe that did not prove to
+/// its outcome: `withheld` (the caller chose not to run it, for example because of
+/// untrusted script edits), `missing-capabilities`, `failed`, `interrupted` or
+/// `not-proved`. A matched integration recipe is never reported as a `when`-glob
+/// gap (`[multi-part-integration-not-executed]`), because its globs did match (#3971).
 pub fn inspect_multi_part_integration_guard(
     root: &Path,
     verify_config: &VerifyConfig,
     executed_proved_ids: Option<&HashSet<String>>,
     changed_surfaces: Option<&[String]>,
+    matched_outcomes: Option<&BTreeMap<String, String>>,
 ) -> MultiPartGuardResult {
     let clean_res = MultiPartGuardResult {
         applicable: false,
         parts: Vec::new(),
         covered: true,
-        reason: None,
+        reasons: Vec::new(),
     };
     let Ok(real_root) = fs::canonicalize(root) else {
         return clean_res;
@@ -1627,16 +1639,16 @@ pub fn inspect_multi_part_integration_guard(
                 applicable: true,
                 parts,
                 covered: false,
-                reason: Some(format!(
+                reasons: vec![format!(
                     "product/plan.md:1 [multi-part-plan-unparseable] {detail}"
-                )),
+                )],
             };
         }
         return MultiPartGuardResult {
             applicable: false,
             parts,
             covered: true,
-            reason: None,
+            reasons: Vec::new(),
         };
     }
 
@@ -1661,7 +1673,7 @@ pub fn inspect_multi_part_integration_guard(
                         applicable: true,
                         parts,
                         covered: true,
-                        reason: None,
+                        reasons: Vec::new(),
                     };
                 }
             }
@@ -1682,9 +1694,9 @@ pub fn inspect_multi_part_integration_guard(
             applicable: true,
             parts,
             covered: false,
-            reason: Some(format!(
+            reasons: vec![format!(
                 "pdd.json:1 [multi-part-integration-missing] {detail}"
-            )),
+            )],
         };
     }
 
@@ -1706,7 +1718,60 @@ pub fn inspect_multi_part_integration_guard(
                         applicable: true,
                         parts,
                         covered: true,
-                        reason: None,
+                        reasons: Vec::new(),
+                    };
+                }
+                let outcome_of =
+                    |id: &str| matched_outcomes.and_then(|m| m.get(id)).map(String::as_str);
+                let withheld: Vec<&str> = integration_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| outcome_of(id) == Some("withheld"))
+                    .collect();
+                // Recipes that ran (or could not run) and did not pass. A withheld
+                // recipe never hides one of these.
+                let not_passed: Vec<String> = integration_ids
+                    .iter()
+                    .filter_map(|id| match outcome_of(id) {
+                        Some("withheld") | None => None,
+                        Some(o) => Some(format!("{id}: {o}")),
+                    })
+                    .collect();
+                let mut reasons = Vec::new();
+                if !not_passed.is_empty() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}) but did not pass",
+                            not_passed.join(", "),
+                            parts.join(", ")
+                        ),
+                        "Fix the result reported for that recipe above; the pdd.json `when` globs need no change",
+                        "pdd prove",
+                    );
+                    reasons.push(format!(
+                        "pdd.json:1 [multi-part-integration-not-passed] {detail}"
+                    ));
+                }
+                if !withheld.is_empty() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}), but pdd prove withheld it because of untrusted working-tree/branch edits it depends on",
+                            withheld.join(", "),
+                            parts.join(", ")
+                        ),
+                        "Get human review of the untrusted edits named above and land them on the base branch; the pdd.json `when` globs need no change",
+                        "pdd prove",
+                    );
+                    reasons.push(format!(
+                        "pdd.json:1 [multi-part-integration-withheld] {detail}"
+                    ));
+                }
+                if !reasons.is_empty() {
+                    return MultiPartGuardResult {
+                        applicable: true,
+                        parts,
+                        covered: false,
+                        reasons,
                     };
                 }
                 let detail = format_teaching_detail(
@@ -1723,9 +1788,9 @@ pub fn inspect_multi_part_integration_guard(
                     applicable: true,
                     parts,
                     covered: false,
-                    reason: Some(format!(
+                    reasons: vec![format!(
                         "pdd.json:1 [multi-part-integration-not-executed] {detail}"
-                    )),
+                    )],
                 };
             }
         }
@@ -1735,7 +1800,7 @@ pub fn inspect_multi_part_integration_guard(
         applicable: true,
         parts,
         covered: true,
-        reason: None,
+        reasons: Vec::new(),
     }
 }
 

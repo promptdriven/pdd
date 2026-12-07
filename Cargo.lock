@@ -977,6 +977,7 @@ dependencies = [
 name = "pdd-prove"
 version = "0.1.64"
 dependencies = [
+ "libc",
  "pdd-core",
  "pdd-infra",
  "pdd-lint",

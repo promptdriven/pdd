@@ -4,7 +4,7 @@
 use pdd_infra::redact::{cause_text, scrub_child_env};
 use pdd_infra::subprocess::{signal_process_group, spawn_shell_isolated};
 use regex::Regex;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -13,6 +13,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_IDLE_WINDOW_MS: u64 = 5 * 60_000;
+/// A silent command whose process group keeps using CPU earns more idle windows,
+/// up to this many in a row, before the offline watcher declares it stuck (#3972).
+pub const MAX_CPU_ACTIVE_IDLE_WINDOWS: u64 = 6;
+/// Minimum CPU share (percent of wall time since the last probe) that counts as activity.
+const CPU_ACTIVE_MIN_PERCENT: u64 = 5;
+/// Absolute floor for CPU activity, so process start-up noise does not count.
+const CPU_ACTIVE_FLOOR_MS: u64 = 20;
 pub const DEFAULT_REPEAT_LOOP_THRESHOLD: usize = 50;
 pub const DEFAULT_OFFLINE_REPEAT_FLOOR: usize = 200;
 pub const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -292,6 +299,7 @@ pub struct WatchedShellPhase {
     setup_failure: Option<SetupFailureInfo>,
     hard_setup_failure: bool,
     missing_runner_failure: bool,
+    signal_terminated: bool,
     expected_found: bool,
     summary: String,
 }
@@ -344,6 +352,22 @@ impl WatchedShellPhase {
     }
     pub fn missing_runner_failure(&self) -> bool {
         self.missing_runner_failure
+    }
+    /// True when the command ended by a signal (or a shell `128 + N` exit) that
+    /// pdd prove did not send itself, such as `SIGINT` (exit 130) or `SIGTERM` (exit 143).
+    pub fn signal_terminated(&self) -> bool {
+        self.signal_terminated
+    }
+    /// Human label for a signal termination, such as `SIGINT (exit 130)`.
+    pub fn signal_label(&self) -> String {
+        match (self.signal.as_deref(), self.exit_code) {
+            (Some(sig), _) => sig.to_string(),
+            (None, Some(code)) if (129..=192).contains(&code) => {
+                format!("{} (exit {code})", signal_name_for_number(code - 128))
+            }
+            (None, Some(code)) => format!("exit {code}"),
+            (None, None) => "unknown signal".to_string(),
+        }
     }
     pub fn expected_found(&self) -> bool {
         self.expected_found
@@ -481,6 +505,10 @@ impl StreamTracker {
         self.last_activity_at.elapsed().as_millis() as u64
     }
 
+    fn last_activity_at(&self) -> Instant {
+        self.last_activity_at
+    }
+
     fn frozen_tail(&self, max_lines: usize) -> Vec<String> {
         collect_tail_lines(
             &self.recent_lines,
@@ -566,12 +594,20 @@ fn build_watched_result(
 ) -> WatchedShellPhase {
     let ok =
         exit_code == Some(0) && proc_error.is_none() && signal.is_none() && !timed_out && !stuck;
+    // A signal (or a shell `128 + N` exit) that pdd prove did not send is an
+    // interruption, not a missing runner (#3972). It stays a hard failure so
+    // `--expect` can never clear it, but it is never `[test-runner-unavailable]`.
+    let signal_terminated = !timed_out
+        && !stuck
+        && proc_error.is_none()
+        && (signal.is_some() || exit_code.is_some_and(|c| (129..=192).contains(&c)));
     let hard_setup_failure = (proc_error.is_some() && !timed_out && !stuck)
-        || (signal.is_some() && !timed_out && !stuck)
+        || signal_terminated
         || exit_code.is_some_and(|c| (129..=192).contains(&c) || c == 126 || c == 127);
     let missing_runner_failure = !ok
         && !timed_out
         && !stuck
+        && !signal_terminated
         && (hard_setup_failure || has_missing_runner_output(&stderr, &stdout));
     let setup_failure = if exit_code != Some(0) && !hard_setup_failure && !timed_out && !stuck {
         find_setup_failure_line(&stderr, &stdout)
@@ -609,9 +645,52 @@ fn build_watched_result(
         setup_failure,
         hard_setup_failure,
         missing_runner_failure,
+        signal_terminated,
         expected_found: false,
         summary,
     }
+}
+
+fn drain_queued(
+    rx: &mpsc::Receiver<StreamChunk>,
+    tracker: &mut StreamTracker,
+    eofs_seen: &mut usize,
+) {
+    while let Ok(chunk) = rx.try_recv() {
+        match chunk {
+            StreamChunk::Stdout(bytes) => tracker.ingest(true, &bytes),
+            StreamChunk::Stderr(bytes) => tracker.ingest(false, &bytes),
+            StreamChunk::Eof => *eofs_seen += 1,
+        }
+    }
+}
+
+/// What changed while the CPU probe ran.
+#[derive(Debug, PartialEq, Eq)]
+enum PostProbe {
+    /// The command already exited; report its real status.
+    Exited,
+    /// New stdout/stderr arrived; the command is not idle.
+    NewOutput,
+    StillQuiet,
+}
+
+/// Recheck the command after a CPU probe and before any stuck verdict (#3972).
+fn recheck_after_probe(
+    child: &mut std::process::Child,
+    rx: &mpsc::Receiver<StreamChunk>,
+    tracker: &mut StreamTracker,
+    eofs_seen: &mut usize,
+    activity_before_probe: Instant,
+) -> PostProbe {
+    drain_queued(rx, tracker, eofs_seen);
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return PostProbe::Exited;
+    }
+    if tracker.last_activity_at() > activity_before_probe {
+        return PostProbe::NewOutput;
+    }
+    PostProbe::StillQuiet
 }
 
 /// Run a shell command with streaming stdout/stderr capture and either an explicit
@@ -661,6 +740,17 @@ pub fn exec_shell_watched(
     drop(tx);
 
     let mut tracker = StreamTracker::new(started);
+    // The CPU probe only serves the offline idle watcher. An explicit --timeout
+    // replaces that watcher, so it never samples CPU (and never runs `ps`).
+    let mut cpu_probe = cfg
+        .timeout_ms
+        .is_none()
+        .then(|| CpuActivityProbe::new(child.id()));
+    let rebaseline_every = Duration::from_millis((cfg.idle_timeout_ms / 4).max(1));
+    let cpu_sample_every = cpu_sample_interval(cfg.idle_timeout_ms);
+    // Start of the current quiet window. CPU activity in the process group
+    // moves it forward, the same way new output does (#3972).
+    let mut quiet_anchor = started;
     let offline_repeat_kill = if cfg.explicit_repeat_threshold {
         cfg.repeat_loop_threshold
     } else {
@@ -685,13 +775,7 @@ pub fn exec_shell_watched(
         }
 
         // Drain any immediately queued chunks before evaluating timers.
-        while let Ok(chunk) = rx.try_recv() {
-            match chunk {
-                StreamChunk::Stdout(bytes) => tracker.ingest(true, &bytes),
-                StreamChunk::Stderr(bytes) => tracker.ingest(false, &bytes),
-                StreamChunk::Eof => eofs_seen += 1,
-            }
-        }
+        drain_queued(&rx, &mut tracker, &mut eofs_seen);
 
         if let Ok(Some(st)) = child.try_wait() {
             status = Some(st);
@@ -726,12 +810,70 @@ pub fn exec_shell_watched(
                 status = terminate_child_group(&mut child);
                 break;
             }
+            // Keep the CPU baseline near the start of any silence while output flows.
+            if let Some(probe) = cpu_probe.as_mut() {
+                if tracker.last_activity_at() > probe.baseline_at()
+                    && probe.baseline_at().elapsed() >= rebaseline_every
+                {
+                    probe.rebaseline();
+                }
+            }
             let idle_ms = tracker.idle_ms();
-            if idle_ms >= cfg.idle_timeout_ms {
+            let quiet_ms = idle_ms.min(quiet_anchor.elapsed().as_millis() as u64);
+            // Sample during silence too, so short-lived workers that start and
+            // exit inside one idle window still count as CPU activity.
+            if let Some(probe) = cpu_probe.as_mut() {
+                if quiet_ms >= cpu_sample_every.as_millis() as u64
+                    && quiet_ms < cfg.idle_timeout_ms
+                    && probe.last_sample_at().elapsed() >= cpu_sample_every
+                {
+                    probe.sample();
+                }
+            }
+            if quiet_ms >= cfg.idle_timeout_ms {
+                let cpu_ceiling_ms = cfg
+                    .idle_timeout_ms
+                    .saturating_mul(MAX_CPU_ACTIVE_IDLE_WINDOWS);
+                let activity_before_probe = tracker.last_activity_at();
+                let cpu_active = cpu_probe
+                    .as_mut()
+                    .is_some_and(CpuActivityProbe::active_since_baseline);
+                // The probe can take a while (`ps` on macOS). Do not kill a
+                // command that exited or printed while it ran.
+                match recheck_after_probe(
+                    &mut child,
+                    &rx,
+                    &mut tracker,
+                    &mut eofs_seen,
+                    activity_before_probe,
+                ) {
+                    PostProbe::Exited | PostProbe::NewOutput => {
+                        quiet_anchor = Instant::now();
+                        continue;
+                    }
+                    PostProbe::StillQuiet => {}
+                }
+                if cpu_active && idle_ms < cpu_ceiling_ms {
+                    // Quiet but busy (for example a runner that buffers output
+                    // until the end): grant another idle window. The probe
+                    // already moved its baseline to this sample.
+                    quiet_anchor = Instant::now();
+                    continue;
+                }
                 stuck = true;
                 stuck_trigger = Some("idle".to_string());
                 stuck_source = Some("offline-idle".to_string());
-                stuck_reason = format!("no output for {}", format_duration_brief(idle_ms));
+                stuck_reason = if cpu_active {
+                    format!(
+                        "no output for {} while still using CPU; pass --timeout MIN to allow longer silent runs",
+                        format_duration_brief(idle_ms)
+                    )
+                } else {
+                    format!(
+                        "no output and no CPU activity for {}",
+                        format_duration_brief(idle_ms)
+                    )
+                };
                 status = terminate_child_group(&mut child);
                 break;
             }
@@ -772,22 +914,439 @@ pub fn exec_shell_watched(
     )
 }
 
+pub(crate) fn signal_name_for_number(sig: i32) -> String {
+    match sig {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        3 => "SIGQUIT".to_string(),
+        6 => "SIGABRT".to_string(),
+        9 => "SIGKILL".to_string(),
+        11 => "SIGSEGV".to_string(),
+        13 => "SIGPIPE".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("SIG{other}"),
+    }
+}
+
+/// CPU time (ms) of one live process. `reaped_ms` is CPU of children it already
+/// waited for (Linux `cutime + cstime`; 0 where `ps` cannot report it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcCpu {
+    own_ms: u64,
+    reaped_ms: u64,
+}
+
+/// Samples the CPU time used by a process group, so the offline idle watcher can
+/// tell a quiet-but-busy runner from a hung one (#3972).
+///
+/// It keeps the last CPU time of each PID and sums only forward progress, so a
+/// worker that exits (or a pool that rotates workers) never makes the group look
+/// idle because the group total dropped. The watcher also samples on a short
+/// cadence during silence, so a worker that starts and exits between the window
+/// edges is still seen (on macOS `ps` cannot report reaped-child CPU).
+struct CpuActivityProbe {
+    pgid: u32,
+    /// Start of the current measurement window.
+    baseline_at: Instant,
+    /// Last per-PID sample (`None` when it could not be read).
+    last: Option<HashMap<u32, ProcCpu>>,
+    last_sample_at: Instant,
+    /// Positive CPU growth summed over all samples in the current window.
+    accumulated_ms: u64,
+    /// True once two consecutive samples in this window were readable.
+    measured: bool,
+}
+
+impl CpuActivityProbe {
+    fn new(pgid: u32) -> Self {
+        Self::with_sample(pgid, process_group_cpu(pgid))
+    }
+
+    fn with_sample(pgid: u32, first: Option<HashMap<u32, ProcCpu>>) -> Self {
+        let now = Instant::now();
+        Self {
+            pgid,
+            baseline_at: now,
+            last: first,
+            last_sample_at: now,
+            accumulated_ms: 0,
+            measured: false,
+        }
+    }
+
+    fn baseline_at(&self) -> Instant {
+        self.baseline_at
+    }
+
+    fn last_sample_at(&self) -> Instant {
+        self.last_sample_at
+    }
+
+    /// Start a new window from a fresh sample.
+    fn rebaseline(&mut self) {
+        let now = process_group_cpu(self.pgid);
+        self.reset_window(now);
+    }
+
+    fn reset_window(&mut self, now: Option<HashMap<u32, ProcCpu>>) {
+        self.baseline_at = Instant::now();
+        self.last_sample_at = self.baseline_at;
+        self.last = now;
+        self.accumulated_ms = 0;
+        self.measured = false;
+    }
+
+    /// Take an intermediate sample and add its forward progress to the window.
+    fn sample(&mut self) {
+        let now = process_group_cpu(self.pgid);
+        self.observe(now);
+    }
+
+    fn observe(&mut self, now: Option<HashMap<u32, ProcCpu>>) {
+        if let (Some(before), Some(after)) = (self.last.as_ref(), now.as_ref()) {
+            self.accumulated_ms += cpu_progress_ms(before, after);
+            self.measured = true;
+        }
+        self.last_sample_at = Instant::now();
+        // A failed read keeps the last good sample, so the next good one still
+        // measures progress across the gap.
+        if now.is_some() {
+            self.last = now;
+        }
+    }
+
+    /// True when the group used a real share of CPU since the window start. A
+    /// final sample is taken, then a new window starts from it. Fails closed (not
+    /// active) when CPU time could never be read in this window.
+    fn active_since_baseline(&mut self) -> bool {
+        let now = process_group_cpu(self.pgid);
+        self.finish_window(now)
+    }
+
+    fn finish_window(&mut self, now: Option<HashMap<u32, ProcCpu>>) -> bool {
+        let wall_ms = self.baseline_at.elapsed().as_millis() as u64;
+        self.observe(now);
+        let (measured, used_ms) = (self.measured, self.accumulated_ms);
+        let last = self.last.take();
+        self.reset_window(last);
+        if !measured {
+            return false;
+        }
+        let needed = (wall_ms * CPU_ACTIVE_MIN_PERCENT / 100).max(CPU_ACTIVE_FLOOR_MS);
+        used_ms >= needed
+    }
+}
+
+/// How often the watcher samples group CPU during silence: every tenth of the
+/// idle window, between 50ms and 10s.
+fn cpu_sample_interval(idle_timeout_ms: u64) -> Duration {
+    Duration::from_millis((idle_timeout_ms / 10).clamp(50, 10_000))
+}
+
+/// CPU used between two per-PID samples. Each surviving PID adds its positive
+/// growth; a new PID adds all of its CPU (it started after the earlier sample, or
+/// its PID was reused). A PID that exited adds nothing and subtracts nothing. A
+/// child reaped by a surviving member shows up as growth in that member's
+/// `reaped_ms`; the part already seen while the child was alive is removed so it
+/// is not counted twice.
+fn cpu_progress_ms(before: &HashMap<u32, ProcCpu>, after: &HashMap<u32, ProcCpu>) -> u64 {
+    let mut own = 0u64;
+    let mut reaped = 0u64;
+    for (pid, now) in after {
+        match before.get(pid) {
+            Some(prev) => {
+                own += now.own_ms.saturating_sub(prev.own_ms);
+                reaped += now.reaped_ms.saturating_sub(prev.reaped_ms);
+            }
+            None => {
+                own += now.own_ms;
+                reaped += now.reaped_ms;
+            }
+        }
+    }
+    let gone_seen: u64 = before
+        .iter()
+        .filter(|(pid, _)| !after.contains_key(pid))
+        .map(|(_, p)| p.own_ms + p.reaped_ms)
+        .sum();
+    own + reaped.saturating_sub(gone_seen)
+}
+
+/// Per-PID CPU time of the live members of process group `pgid`.
+#[cfg(target_os = "linux")]
+fn process_group_cpu(pgid: u32) -> Option<HashMap<u32, ProcCpu>> {
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let ticks = if ticks > 0 { ticks as u64 } else { 100 };
+    let to_ms = |t: u64| t * 1000 / ticks;
+    let mut procs = HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // After the command name: state(0) ppid(1) pgrp(2) ... utime(11) stime(12) cutime(13) cstime(14).
+        if fields.len() < 15 || fields[2].parse::<u32>().ok() != Some(pgid) {
+            continue;
+        }
+        let num = |i: usize| fields[i].parse::<u64>().unwrap_or(0);
+        procs.insert(
+            pid,
+            ProcCpu {
+                own_ms: to_ms(num(11) + num(12)),
+                reaped_ms: to_ms(num(13) + num(14)),
+            },
+        );
+    }
+    (!procs.is_empty()).then_some(procs)
+}
+
+/// Absolute path, so a `ps` earlier on the inherited PATH can never shadow it.
+#[cfg(all(unix, not(target_os = "linux")))]
+const PS_BIN: &str = "/bin/ps";
+/// A hung `ps` is killed after this long, so it can never stall the watcher.
+#[cfg(all(unix, not(target_os = "linux")))]
+const PS_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_group_cpu(pgid: u32) -> Option<HashMap<u32, ProcCpu>> {
+    let text = run_ps_bounded(&["-A", "-o", "pid=,pgid=,time="])?;
+    let mut procs = HashMap::new();
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(pid), Some(group), Some(time)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if group.parse::<u32>().ok() != Some(pgid) {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        procs.insert(
+            pid,
+            ProcCpu {
+                own_ms: parse_ps_cpu_time_ms(time).unwrap_or(0),
+                reaped_ms: 0,
+            },
+        );
+    }
+    (!procs.is_empty()).then_some(procs)
+}
+
+/// Run `/bin/ps` with a hard deadline. Returns stdout on success, `None` on any
+/// failure or timeout (the caller then fails closed).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn run_ps_bounded(args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new(PS_BIN)
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read on a thread so a large process table cannot fill the pipe and block `ps`.
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + PS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let buf = rx
+        .recv_timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+        )
+        .ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(not(unix))]
+fn process_group_cpu(_pgid: u32) -> Option<HashMap<u32, ProcCpu>> {
+    None
+}
+
+/// Parse `ps` CPU time such as `0:01.23`, `12:03.45`, `1:02:03` or `2-01:02:03`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn parse_ps_cpu_time_ms(raw: &str) -> Option<u64> {
+    let (days, clock) = match raw.split_once('-') {
+        Some((d, c)) => (d.parse::<u64>().ok()?, c),
+        None => (0, raw),
+    };
+    let mut parts: Vec<&str> = clock.split(':').collect();
+    let secs_part = parts.pop()?;
+    let (whole, frac) = secs_part.split_once('.').unwrap_or((secs_part, ""));
+    let mut ms = whole.parse::<u64>().ok()? * 1000;
+    if !frac.is_empty() {
+        let digits: String = frac.chars().take(3).collect();
+        let scale = 10u64.pow(3 - digits.len() as u32);
+        ms += digits.parse::<u64>().ok()? * scale;
+    }
+    let mut unit = 60_000u64;
+    for p in parts.iter().rev() {
+        ms += p.parse::<u64>().ok()? * unit;
+        unit *= 60;
+    }
+    Some(ms + days * 86_400_000)
+}
+
 fn exit_status_signal_name(status: &std::process::ExitStatus) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        status.signal().map(|sig| match sig {
-            1 => "SIGHUP".to_string(),
-            2 => "SIGINT".to_string(),
-            3 => "SIGQUIT".to_string(),
-            9 => "SIGKILL".to_string(),
-            15 => "SIGTERM".to_string(),
-            other => format!("SIG{other}"),
-        })
+        status.signal().map(signal_name_for_number)
     }
     #[cfg(not(unix))]
     {
         let _ = status;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cpu_progress_ms, cpu_sample_interval, parse_ps_cpu_time_ms, recheck_after_probe,
+        CpuActivityProbe, PostProbe, ProcCpu, StreamChunk, StreamTracker,
+    };
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn sample(rows: &[(u32, u64, u64)]) -> HashMap<u32, ProcCpu> {
+        rows.iter()
+            .map(|&(pid, own_ms, reaped_ms)| (pid, ProcCpu { own_ms, reaped_ms }))
+            .collect()
+    }
+
+    #[test]
+    fn cpu_progress_ignores_exited_workers_and_counts_new_ones() {
+        // Worker 11 (5s of CPU) exits; worker 12 starts and uses 300ms.
+        let before = sample(&[(10, 100, 0), (11, 5_000, 0)]);
+        let after = sample(&[(10, 150, 0), (12, 300, 0)]);
+        assert_eq!(cpu_progress_ms(&before, &after), 350);
+        // Everyone idle; a worker exits: no progress, never negative.
+        let idle = sample(&[(10, 150, 0)]);
+        assert_eq!(cpu_progress_ms(&after, &idle), 0);
+    }
+
+    #[test]
+    fn cpu_progress_does_not_double_count_reaped_children() {
+        // Child 11 had 900ms when sampled, used 100ms more, then was reaped by 10.
+        let before = sample(&[(10, 100, 0), (11, 900, 0)]);
+        let after = sample(&[(10, 100, 1_000)]);
+        assert_eq!(cpu_progress_ms(&before, &after), 100);
+    }
+
+    #[test]
+    fn parses_ps_cpu_time_formats() {
+        assert_eq!(parse_ps_cpu_time_ms("0:01.23"), Some(1_230));
+        assert_eq!(parse_ps_cpu_time_ms("12:03.45"), Some(723_450));
+        assert_eq!(parse_ps_cpu_time_ms("1:02:03"), Some(3_723_000));
+        assert_eq!(parse_ps_cpu_time_ms("2-01:02:03"), Some(176_523_000));
+        assert_eq!(parse_ps_cpu_time_ms("00:00:05"), Some(5_000));
+        assert_eq!(parse_ps_cpu_time_ms("garbage"), None);
+    }
+
+    #[test]
+    fn probe_accumulates_rotating_workers_across_samples() {
+        // Leader 10 stays idle. Worker 11 runs and exits, then worker 12 runs
+        // and exits, all between the window edges. The edge samples alone show
+        // no growth; the intermediate samples see both workers.
+        let mut probe = CpuActivityProbe::with_sample(1, Some(sample(&[(10, 100, 0)])));
+        probe.observe(Some(sample(&[(10, 100, 0), (11, 200, 0)])));
+        probe.observe(Some(sample(&[(10, 100, 0), (12, 300, 0)])));
+        assert!(probe.finish_window(Some(sample(&[(10, 100, 0)]))));
+
+        // Same edges without intermediate samples: idle.
+        let mut edges_only = CpuActivityProbe::with_sample(1, Some(sample(&[(10, 100, 0)])));
+        assert!(!edges_only.finish_window(Some(sample(&[(10, 100, 0)]))));
+    }
+
+    #[test]
+    fn probe_window_resets_and_fails_closed() {
+        let mut probe = CpuActivityProbe::with_sample(1, Some(sample(&[(10, 0, 0)])));
+        probe.observe(Some(sample(&[(10, 500, 0)])));
+        assert!(probe.finish_window(Some(sample(&[(10, 500, 0)]))));
+        // The next window starts empty: no growth means not active.
+        assert!(!probe.finish_window(Some(sample(&[(10, 500, 0)]))));
+        // A failed read in the middle keeps the last good sample.
+        probe.observe(None);
+        assert!(probe.finish_window(Some(sample(&[(10, 900, 0)]))));
+        // Never readable: fails closed.
+        let mut blind = CpuActivityProbe::with_sample(1, None);
+        blind.observe(None);
+        assert!(!blind.finish_window(None));
+    }
+
+    #[test]
+    fn cpu_sample_interval_is_bounded() {
+        assert_eq!(cpu_sample_interval(100), Duration::from_millis(50));
+        assert_eq!(cpu_sample_interval(2_000), Duration::from_millis(200));
+        assert_eq!(cpu_sample_interval(5 * 60_000), Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recheck_after_probe_sees_exit_and_new_output() {
+        let before = Instant::now();
+        let mut tracker = StreamTracker::new(before);
+        let mut eofs = 0usize;
+
+        // Output that arrived during the probe spares the command.
+        let mut live = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::sleep(Duration::from_millis(5));
+        tx.send(StreamChunk::Stdout(b"progress\n".to_vec()))
+            .unwrap();
+        assert_eq!(
+            recheck_after_probe(&mut live, &rx, &mut tracker, &mut eofs, before),
+            PostProbe::NewOutput
+        );
+        // Nothing new: still quiet.
+        let after = tracker.last_activity_at();
+        assert_eq!(
+            recheck_after_probe(&mut live, &rx, &mut tracker, &mut eofs, after),
+            PostProbe::StillQuiet
+        );
+        let _ = live.kill();
+        let _ = live.wait();
+
+        // A command that exited during the probe is never marked stuck.
+        let mut done = std::process::Command::new("true").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            recheck_after_probe(&mut done, &rx, &mut tracker, &mut eofs, after),
+            PostProbe::Exited
+        );
     }
 }
