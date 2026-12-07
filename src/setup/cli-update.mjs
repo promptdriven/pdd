@@ -242,9 +242,9 @@ export async function runCliUpdate({
     } catch (error) {
       // An uninstall followed by a failed install would leave no pdd, so a legacy migration still stops here.
       if (legacyVoltaUnscoped) return fail(`pdd update could not check the npm registry (${error.message}). Try again in a few minutes.`, currentVersion, currentVersion);
-      // Otherwise continue with the release version and let npm report any real error.
-      writeLine(stderr, `pdd update could not read the npm registry version (${error.message}). Continuing with pdd ${target.version}.`);
-      registryVersion = target.version;
+      // Otherwise continue with the newer of the release and installed versions and let npm report any real error.
+      registryVersion = isNewerRelease(currentVersion, target.version) ? currentVersion : target.version;
+      writeLine(stderr, `pdd update could not read the npm registry version (${error.message}). Continuing with pdd ${registryVersion}.`);
     }
     publishing = !registryVersion || isNewerRelease(target.version, registryVersion);
     if (publishing) {

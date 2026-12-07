@@ -1305,10 +1305,15 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
                 Some(current_version.clone()),
                 Some(current_version),
             ),
-            // Otherwise continue with the release version and let npm report any real error.
+            // Otherwise continue with the newer of the release and installed versions and let npm report any real error.
             Err(error) => {
-                let _ = writeln!(stderr, "pdd update could not read the npm registry version ({error}). Continuing with pdd {release}.");
-                Some(release.to_string())
+                let version = if is_newer_release(&current_version, release) {
+                    current_version.clone()
+                } else {
+                    release.to_string()
+                };
+                let _ = writeln!(stderr, "pdd update could not read the npm registry version ({error}). Continuing with pdd {version}.");
+                Some(version)
             }
         };
         publishing = version
