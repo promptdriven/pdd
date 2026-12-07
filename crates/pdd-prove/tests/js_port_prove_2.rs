@@ -228,7 +228,10 @@ fn fast_checks_run_first_and_idle_abort_reports_completed_phases() {
     assert!(
         reasons(&r)
             .iter()
-            .any(|x| x.to_lowercase().contains("no output for") && x.contains("paths (1/1 ok)")),
+            .any(|x| (x.to_lowercase().contains("no output for")
+                || x.to_lowercase()
+                    .contains("no output and no cpu activity for"))
+                && x.contains("paths (1/1 ok)")),
         "{r}"
     );
 }
