@@ -1,7 +1,7 @@
 import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -252,5 +252,27 @@ test('PyPI fallback without a native binary exits 1 and says how to build pdd wi
       assert.match(res.stderr, /no native build for this platform/);
       assert.ok(res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${tag} pdd-cli pdd-accounts`), res.stderr);
     }
+  }
+});
+
+test('PyPI launcher lets Ctrl+C (SIGINT) reach the native child on the exec and subprocess paths', { skip: process.platform === 'win32' }, async t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, { pdd: "trap 'echo got-sigint; exit 42' INT; echo ready; while :; do sleep 0.1; done" });
+  for (const code of ['raise SystemExit(cli.main())', 'raise SystemExit(cli.main([], {}))']) {
+    const child = spawn(py, ['-B', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(sandbox)}); from pdd_cli import cli; ${code}`], {
+      env: PY_NO_BYTECODE_ENV,
+      detached: true,
+    });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    const exited = new Promise(done => child.on('exit', (status, signal) => done({ status, signal })));
+    for (let i = 0; i < 100 && !out.includes('ready'); i += 1) await new Promise(r => setTimeout(r, 50));
+    process.kill(-child.pid, 'SIGINT'); // Ctrl+C goes to the whole foreground process group.
+    const timer = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 5000);
+    const result = await exited;
+    clearTimeout(timer);
+    assert.deepEqual(result, { status: 42, signal: null }, `${code}: ${out}`);
+    assert.match(out, /got-sigint/);
   }
 });

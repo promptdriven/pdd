@@ -707,25 +707,30 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Wait until PyPI serves the published version
+      - name: Wait until PyPI serves all published wheels
         env:
           EXPECTED_PY_VERSION: ${{ needs.build.outputs.py_version }}
         run: |
           set -euo pipefail
+          # The 5 platform wheels and the py3-none-any fallback must all be live in JSON and /simple/.
+          expected=$(node --input-type=module -e '
+            import { NATIVE_PLATFORMS } from "./scripts/stage-native-packages.mjs";
+            for (const tag of [...NATIVE_PLATFORMS.map(p => p.pypiTag), "any"]) console.log(`pdd_cli-${process.argv[1]}-py3-none-${tag}.whl`);
+          ' -- "$EXPECTED_PY_VERSION")
           for attempt in $(seq 1 96); do
-            if curl -fsSL "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" \
-              | node --input-type=module -e '
-                import { readFileSync } from "node:fs";
-                const data = JSON.parse(readFileSync(0, "utf8"));
-                process.exit(data?.info?.version === process.argv[1] && Array.isArray(data?.urls) && data.urls.length > 0 ? 0 : 1);
-              ' -- "$EXPECTED_PY_VERSION" 2>/dev/null \
-              && curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null | grep -Fq "pdd_cli-${EXPECTED_PY_VERSION}-"; then
-              echo "PyPI serves pdd-cli==$EXPECTED_PY_VERSION in both JSON and /simple/ (attempt $attempt)."
+            json=$(curl -fsSL "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" 2>/dev/null || true)
+            simple=$(curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null || true)
+            missing=""
+            for file in $expected; do
+              if ! grep -Fq "\"$file\"" <<<"$json" || ! grep -Fq "$file" <<<"$simple"; then missing="$missing $file"; fi
+            done
+            if [ -z "$missing" ]; then
+              echo "PyPI serves all $(wc -w <<<"$expected") pdd-cli==$EXPECTED_PY_VERSION wheels in JSON and /simple/ (attempt $attempt)."
               exit 0
             fi
             sleep 5
           done
-          echo "Timed out waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION" >&2
+          echo "Timed out waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION; missing:$missing" >&2
           exit 1
 
       - name: Install live from PyPI and run wheel expect checks

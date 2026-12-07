@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 from typing import Mapping, Sequence
 
 from . import __version__
@@ -69,15 +70,21 @@ def _run(command: str, argv: Sequence[str] | None, env: Mapping[str, str] | None
     try:
         if os.name != "nt" and argv is None and env is None:
             os.execve(binary, args, child_env)
-        # The child gets Ctrl+C itself and decides how to stop.
-        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # On Windows the child gets the console Ctrl+C itself and decides how to stop. (On POSIX an
+        # ignored SIGINT would be inherited by the child, so leave it alone there.)
+        windows_main = os.name == "nt" and threading.current_thread() is threading.main_thread()
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if windows_main else None
         try:
             proc = subprocess.Popen(args, env=child_env)
             if os.name == "nt":
                 _end_child_with_launcher(proc)
-            code = proc.wait()
+            try:
+                code = proc.wait()
+            except KeyboardInterrupt:  # The child got the same Ctrl+C; report how it ended.
+                code = proc.wait()
         finally:
-            signal.signal(signal.SIGINT, previous)
+            if windows_main:
+                signal.signal(signal.SIGINT, previous)
     except OSError as exc:
         sys.stderr.write(f"{command}: cannot run {binary}: {exc.strerror}. Fix: pip install --force-reinstall pdd-cli\n")
         return 1

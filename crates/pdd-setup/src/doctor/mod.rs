@@ -317,7 +317,8 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let install_diag = diagnose_host_installs(&diag_opts);
     let mut findings = Vec::new();
 
-    let is_native = install_diag.current.kind == "native-binary";
+    // A PyPI wheel runs the same native binary, so it needs no Node either.
+    let is_native = matches!(install_diag.current.kind.as_str(), "native-binary" | "pypi");
     let node_version = match opts.node_version {
         Some(v) => Some(v.trim().trim_start_matches(['v', 'V']).to_string()),
         None => probe_node_version(opts.cwd, opts.env, spawn_fn, timeout),

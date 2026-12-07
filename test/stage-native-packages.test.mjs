@@ -309,7 +309,7 @@ writeFileSync(join(out, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), bins.join('\\n'));
   assert.equal(readFileSync(join(outDir, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), 'utf8'), '');
   // One Linux wheel serves glibc and Alpine: the static musl binaries carry both tags.
   for (const key of ['linux-x64', 'linux-arm64']) {
-    assert.match(NATIVE_PLATFORMS.find(p => p.platformKey === key).pypiTag, /^manylinux_2_17_\w+\.manylinux2014_\w+\.musllinux_1_1_\w+$/);
+    assert.match(NATIVE_PLATFORMS.find(p => p.platformKey === key).pypiTag, /^manylinux2014_\w+\.manylinux_2_17_\w+\.musllinux_1_1_\w+$/);
   }
 
   // A wrong binary for one platform stops the build before any wheel for it is written.
