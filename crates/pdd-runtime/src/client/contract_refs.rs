@@ -6,7 +6,7 @@
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::path::is_canonical_repo_path;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
