@@ -228,6 +228,18 @@ test('#3628 src/setup/cli-update.mjs migrates legacy unscoped pdd -> @promptdriv
   assert.equal(pending.toVersion, '0.2.0');
   assert.equal(pending.cliUpdated, false);
 
+  // #3968: an unreadable npm reply never starts the uninstall-then-install migration.
+  const unreadable = await runSetupCliUpdate({
+    packageRoot: pkgRoot, env,
+    stdout: { write() {} }, stderr: { write() {} },
+    fetchImpl: async () => ({ ok: true, json: async () => [{ tag_name: 'v0.2.1' }] }),
+    spawnSyncImpl: (_, args) => {
+      assert.equal(args[0], 'view', 'keep the unscoped installation when npm cannot be read');
+      return { status: 0, stdout: '[]' };
+    },
+  }, { skillsInstall: { syncOwnedUserSkills: () => ({ updated: [] }), findSkills: () => [] }, hostInstallWarnings: null });
+  assert.equal(unreadable.exitCode, 1);
+
   const calls = [];
   let syncedRoot = null;
   let out = '', err = '';
