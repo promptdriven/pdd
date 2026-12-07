@@ -45,7 +45,7 @@ fn root_help_aligns_the_update_description() {
         let line = help.lines().find(|line| line.starts_with(command)).unwrap();
         line.len() - line[command.len()..].trim_start().len()
     };
-    let update = description_column("  pdd update [--main]");
+    let update = description_column("  pdd update");
     for neighbor in [
         "  pdd owner <file...>",
         "  pdd prove [--base REF]",

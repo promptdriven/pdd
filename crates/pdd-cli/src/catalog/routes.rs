@@ -189,8 +189,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--main")],
-        forms: &[HelpForm { form: "pdd update [--main]", description: "Update a user-owned global npm @promptdriven/pdd installation and refresh skills. Use --main for a pinned source install without native agy support." }],
+        options: &[OptionSpec::hidden_flag("--main")],
+        forms: &[HelpForm { form: "pdd update", description: "Update a user-owned global npm @promptdriven/pdd installation and refresh skills." }],
         hidden_forms: &[],
     },
     RouteSpec {

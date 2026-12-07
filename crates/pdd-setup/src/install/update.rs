@@ -264,38 +264,6 @@ pub fn resolve_release_update_target(
         .map(|(target, _)| target)
 }
 
-pub fn resolve_main_commit_target(
-    env: &BTreeMap<String, String>,
-    cwd: &Path,
-    fetch_override: Option<GithubFetchFn<'_>>,
-    spawn_override: Option<ProbeSpawnFn<'_>>,
-) -> Result<UpdateTarget, String> {
-    static SHA_RE: OnceLock<Regex> = OnceLock::new();
-    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("valid regex"));
-    let payload = query_github_json(
-        "repos/promptdriven/pdd/commits/main",
-        env,
-        cwd,
-        fetch_override,
-        spawn_override,
-    )?;
-    let sha = payload
-        .get("sha")
-        .and_then(|v| v.as_str())
-        .filter(|s| sha_re.is_match(s))
-        .ok_or_else(|| "Could not read promptdriven/pdd main commit".to_string())?
-        .to_string();
-    let spec = format!("github:promptdriven/pdd#{sha}");
-    Ok(UpdateTarget {
-        channel: "main".to_string(),
-        r#ref: sha.clone(),
-        version: None,
-        sha: Some(sha),
-        npm_spec: None,
-        spec,
-    })
-}
-
 struct NpmActionResult {
     ok: bool,
     raw: String,
@@ -319,7 +287,9 @@ fn run_npm_action(
         spec,
         env,
     );
-    if repairing {
+    // The native program lives in an optional platform package. Ask for it on every install,
+    // so an `omit=optional` npm config cannot leave the updated pdd without it.
+    if repairing || action == "install" {
         invocation
             .args
             .insert(invocation.args.len() - 1, "--include=optional".to_string());
@@ -582,7 +552,6 @@ fn parse_setup_update_output(raw_stdout: &str) -> ParsedSetupOutput {
 
 pub struct CliUpdateOptions<'a> {
     pub env: &'a BTreeMap<String, String>,
-    pub main: bool,
     pub package_root: &'a Path,
     pub current_bin: Option<&'a Path>,
     pub home: Option<&'a Path>,
@@ -875,17 +844,12 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
         }
     };
 
-    let target = if opts.main {
-        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-            .map(|t| (t, Value::Null))
-    } else {
-        resolve_release_update_target_with_release(
-            opts.env,
-            opts.cwd,
-            opts.fetch_override,
-            opts.spawn_override,
-        )
-    };
+    let target = resolve_release_update_target_with_release(
+        opts.env,
+        opts.cwd,
+        opts.fetch_override,
+        opts.spawn_override,
+    );
     let (target, release_obj) = match target {
         Ok(pair) => pair,
         Err(err) => {
@@ -916,24 +880,6 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
             };
         }
     };
-
-    if opts.main {
-        let short_sha: String = target.r#ref.chars().take(12).collect();
-        let _ = writeln!(
-            stdout,
-            "Latest promptdriven/pdd main commit: {short_sha} (installed: pdd {current_version}, {}).",
-            install.kind
-        );
-        return CliUpdateResult {
-            exit_code: 0,
-            cli_updated: false,
-            from_version: Some(current_version),
-            to_version: target.version.or(Some(target.r#ref)),
-            updated_skills: Vec::new(),
-            skipped_skills: Vec::new(),
-            failed_skills: Vec::new(),
-        };
-    }
 
     let latest_version = target
         .version
@@ -1010,27 +956,6 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
             failed_skills: Vec::new(),
         }
     };
-
-    if opts.main {
-        let sha_note = resolve_main_commit_target(
-            opts.env,
-            opts.cwd,
-            opts.fetch_override,
-            opts.spawn_override,
-        )
-        .ok()
-        .map(|t| {
-            format!(
-                " (latest main commit: {})",
-                &t.r#ref[..t.r#ref.len().min(12)]
-            )
-        })
-        .unwrap_or_default();
-        let msg = format!(
-            "pdd update --main is not supported for a native binary installation ({bin_display}){sha_note}.\n  Invariant: native Rust pdd binaries are never overwritten via npm.\n  Fix: Run `pdd update` for the latest release, or build from https://github.com/promptdriven/pdd.\n  Rerun: pdd --version"
-        );
-        return fail_native(stderr, &msg, Some(current_version.clone()));
-    }
 
     let (target, release_obj) = match resolve_release_update_target_with_release(
         opts.env,
@@ -1280,12 +1205,12 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         );
     };
 
-    let target = if opts.main {
-        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-    } else {
-        resolve_release_update_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-    };
-    let target = match target {
+    let target = match resolve_release_update_target(
+        opts.env,
+        opts.cwd,
+        opts.fetch_override,
+        opts.spawn_override,
+    ) {
         Ok(t) => t,
         Err(err) => {
             let msg = format!(
@@ -1305,7 +1230,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     let is_volta = install.kind == "volta";
     let legacy_volta_unscoped = is_volta
         && (install.is_legacy_unscoped || has_legacy_unscoped_pdd(&install, opts.uid_override));
-    let missing_native = !opts.main && npm_native_installed(real_pkg_root) == Some(false);
+    let missing_native = npm_native_installed(real_pkg_root) == Some(false);
     let mut publishing = false;
     let registry_version = if let Some(release) = target.version.as_deref().filter(|release| {
         legacy_volta_unscoped || missing_native || is_newer_release(release, &current_version)
@@ -1354,19 +1279,14 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         && !legacy_volta_unscoped
         && registry_version.as_deref() == Some(&current_version);
     let mut cli_updated = false;
-    let spec = if opts.main {
-        let _ = writeln!(stderr, "Warning: --main installs PDD from source without a native engine. agy launch and account enrollment will not work.");
-        Some(target.spec.clone())
-    } else {
-        registry_version
-            .as_deref()
-            .filter(|version| {
-                repair_current
-                    || is_newer_release(version, &current_version)
-                    || (legacy_volta_unscoped && !is_newer_release(&current_version, version))
-            })
-            .map(|version| format!("@promptdriven/pdd@{version}"))
-    };
+    let spec = registry_version
+        .as_deref()
+        .filter(|version| {
+            repair_current
+                || is_newer_release(version, &current_version)
+                || (legacy_volta_unscoped && !is_newer_release(&current_version, version))
+        })
+        .map(|version| format!("@promptdriven/pdd@{version}"));
 
     if let Some(spec) = spec.as_deref() {
         if legacy_volta_unscoped {
@@ -1460,8 +1380,14 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
             }
         });
 
-    if repair_current && npm_native_installed(&target_pkg_root) != Some(true) {
-        let reason = format!("npm reinstalled pdd {to_version}, but the native engine is still unavailable. Check the platform package and retry pdd update.");
+    // npm can still skip the platform package (for example a failed optional download).
+    // Without it the new pdd cannot start, so stop with the exact command that repairs it.
+    if cli_updated && npm_native_installed(&target_pkg_root) == Some(false) {
+        let fix = format!(
+            "{} --include=optional",
+            format_npm_install_command(&install, &format!("@promptdriven/pdd@{to_version}"))
+        );
+        let reason = format!("npm installed pdd {to_version}, but its native package is missing, so pdd cannot start. Run: {fix}");
         return CliUpdateResult {
             cli_updated,
             ..fail(stderr, &reason, Some(current_version), Some(to_version))
@@ -1589,9 +1515,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
             "Reinstalled pdd {to_version} from npm to restore the native engine."
         );
     } else if cli_updated {
-        let label = if opts.main {
-            "main"
-        } else if registry_version == target.version {
+        let label = if registry_version == target.version {
             &target.r#ref
         } else {
             "npm"

@@ -165,13 +165,13 @@ function makeReconciliationBody(requestId, overrides = {}) {
 test('#3431 / #3594: runtime-client >= 1.1.1 uses exact or same-major caret semver with verified lockfile, accepts pdd-bindings.json without stories, and supports bounded pdd-workspace.json', async t => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
-  const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
+  const pinned = pkg.devDependencies[RUNTIME_CLIENT_PKG];
   const locked = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`];
   assert.equal(typeof pinned, 'string');
   assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver, got ${JSON.stringify(pinned)}`);
   const floor = pinned.replace(/^\^/, '');
   assert.ok(compareExactSemver(floor, '1.1.1') >= 0, `expected runtime-client floor >= 1.1.1, got ${pinned}`);
-  assert.equal(lockfile.packages[''].dependencies[RUNTIME_CLIENT_PKG], pinned);
+  assert.equal(lockfile.packages[''].devDependencies[RUNTIME_CLIENT_PKG], pinned);
   assert.match(locked.version, /^\d+\.\d+\.\d+$/);
   if (pinned.startsWith('^')) {
     assert.equal(locked.version.split('.')[0], floor.split('.')[0], 'caret lockfile must stay on same major');
@@ -704,39 +704,20 @@ test('#3594: pdd test --reconcile exercises real >= 1.1.1 read-only HTTP reconci
   assert.equal(readFileSync(batchPath, 'utf8'), rawSaved, '--reconcile must remain strictly read-only');
 });
 
-test('#3594: checkRuntimeClientParity validates real repo package.json (exact or same-major caret >= 1.1.1) cleanly offline', () => {
+test('#3594: the npm package ships no runtime-client, so the publish parity check skips it without asking npm', () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
-  const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
-  const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
-  const lockedVersion = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`].version;
-  assert.match(pinned, /^\^?\d+\.\d+\.\d+$/);
-  const floor = pinned.replace(/^\^/, '');
-  assert.ok(compareExactSemver(floor, '1.1.1') >= 0);
-  const [major, minor] = lockedVersion.split('.').map(Number);
-  const newer = `${major}.${minor + 1}.0`;
-
-  const matched = checkRuntimeClientParity({
+  assert.equal(pkg.dependencies?.[RUNTIME_CLIENT_PKG], undefined);
+  assert.match(pkg.devDependencies[RUNTIME_CLIENT_PKG], /^\^?\d+\.\d+\.\d+$/);
+  let asked = false;
+  const result = checkRuntimeClientParity({
     root: repoRoot,
     dryRun: false,
-    runCommand: () => ({ status: 0, stdout: `${lockedVersion}\n`, stderr: '' }),
+    runCommand: () => { asked = true; return { status: 0, stdout: '99.0.0\n', stderr: '' }; },
     log: () => {},
   });
-  assert.equal(matched.ok, true);
-  assert.equal(matched.skipped, false);
-  assert.equal(matched.stale, false);
-  assert.equal(matched.pinned, pinned);
-  assert.equal(matched.effectiveVersion, lockedVersion);
-  assert.equal(matched.latest, lockedVersion);
-
-  assert.throws(
-    () => checkRuntimeClientParity({
-      root: repoRoot,
-      dryRun: false,
-      runCommand: () => ({ status: 0, stdout: `${newer}\n`, stderr: '' }),
-      log: () => {},
-    }),
-    err => err instanceof Error && err.message.includes(`behind latest published ${newer}`),
-  );
+  assert.equal(result.ok, true);
+  assert.equal(result.skipped, true);
+  assert.equal(asked, false);
 });
 
 test('#3617: .github/dependabot.yml schedules daily npm updates scoped strictly to the runtime client package', () => {

@@ -184,7 +184,7 @@ test('INSTALL3: project-local skills do not block global pdd setup install, Clau
 // Wrong: an update keeps stale files, a newer copy is downgraded, or a person's own folder or symlink is overwritten.
 test('INSTALL4: setup updates only older or changed copies that carry the pdd marker', t => {
   const { pkg, home } = packageCopy(t);
-  const opts = { packageRoot: pkg, cwd: join(home, 'none'), home, env: { HOME: home, PATH: '' } };
+  const opts = { packageRoot: pkg, cwd: join(home, 'none'), home, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '' } };
   setupSkills(opts);
   const [agents, claude] = ROOTS.map(skillRoot => join(home, skillRoot));
   const marker = dir => JSON.parse(readFileSync(join(dir, MARKER), 'utf8'));
@@ -343,7 +343,7 @@ test('INSTALL9: the SKILL.md version line decides older or different, and pdd --
 // or setup deletes a copy that the person or npx skills owns.
 test('INSTALL12: setup removes pdd-owned copies of retired skills (including pdd-setup and retired split skills) and keeps unmarked copies, symlinks and project copies', t => {
   const { pkg, home, project } = packageCopy(t);
-  const opts = { packageRoot: pkg, cwd: project, home, env: { HOME: home, PATH: '' } };
+  const opts = { packageRoot: pkg, cwd: project, home, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: '' } };
   assert.deepEqual([...RETIRED_SKILL_NAMES], [
     'pdd-autopilot', 'pdd-check', 'pdd-merge', 'pdd-setup',
     'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph',
@@ -533,7 +533,7 @@ test('INSTALL15: #3424 syncOwnedUserSkills and post-update CLI auto-sync write z
     writeFileSync(join(claudeConfig, 'skills', retiredName, MARKER), JSON.stringify({ package: 'pdd', version: '0.1.12', digest: 'old' }));
   }
 
-  const env = { HOME: home, CLAUDE_CONFIG_DIR: claudeConfig, CODEX_HOME: customCodex, PDD_STATE_DIR: stateRoot, PDD_NO_UPDATE_CHECK: '1', PATH: '' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, CLAUDE_CONFIG_DIR: claudeConfig, CODEX_HOME: customCodex, PDD_STATE_DIR: stateRoot, PDD_NO_UPDATE_CHECK: '1', PATH: '' };
   const capture = (isTTY = false) => ({ text: '', isTTY, write(s) { this.text += s; } });
 
   // 4. Discovery, completion, status/owner and --json routes skip auto-sync completely.
@@ -712,7 +712,7 @@ test('INSTALL16: #3645 unmarked pdd-skills: retired folders and npx-skills/dangl
   const deepTarget = join(deepGitRepo, 'a/b/c/d/e/f/g/skills/pdd-feature');
   symlinkSync(deepTarget, join(secAgents, 'pdd-feature'));
 
-  setupSkills({ packageRoot: pkg, cwd: sandbox, home: secHome, env: { HOME: secHome, PATH: '' } });
+  setupSkills({ packageRoot: pkg, cwd: sandbox, home: secHome, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: secHome, PATH: '' } });
   assert.equal(readFileSync(join(secAgents, 'pdd-bug/notes.txt'), 'utf8'), 'keep my custom notes\n', 'folder with symlinked SKILL.md must stay untouched');
   assert.equal(existsSync(join(secTarget, 'SKILL.md')), true);
   assert.throws(() => statSync(join(secAgents, 'pdd-feature')), { code: 'ENOENT' });
@@ -724,7 +724,7 @@ test('INSTALL16: #3645 unmarked pdd-skills: retired folders and npx-skills/dangl
   writeFileSync(join(homeCwdSandbox, '.agents/skills/pdd-bug/SKILL.md'), '---\nname: pdd-bug\nmetadata:\n  pdd-skills: 0.1.39\n---\n');
   const verAtHome = spawnSync(process.execPath, [join(pkg, 'bin/pdd.mjs'), '--version'], {
     cwd: homeCwdSandbox,
-    env: { HOME: homeCwdSandbox, PATH: '/usr/bin:/bin', PDD_NO_UPDATE_CHECK: '1' },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: homeCwdSandbox, PATH: '/usr/bin:/bin', PDD_NO_UPDATE_CHECK: '1' },
     encoding: 'utf8',
     timeout: 10000,
   });
@@ -758,7 +758,7 @@ test('INSTALL16: #3645 unmarked pdd-skills: retired folders and npx-skills/dangl
   mkdirSync(join(realDotHome, '.claude/skills'), { recursive: true });
   symlinkSync(realDotHome, linkDotHome);
   symlinkSync('../../.agents/skills/pdd-bug', join(linkDotHome, '.claude/skills/pdd-bug'));
-  setupSkills({ packageRoot: pkg, cwd: sandbox, home: linkDotHome, env: { HOME: linkDotHome, PATH: '' } });
+  setupSkills({ packageRoot: pkg, cwd: sandbox, home: linkDotHome, env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: linkDotHome, PATH: '' } });
   assert.throws(() => lstatSync(join(linkDotHome, '.claude/skills/pdd-bug')), { code: 'ENOENT' });
 
   //    (g) CODEX_HOME pointing inside cwd classifies overlapping retired-only root as 'user' (not 'project').

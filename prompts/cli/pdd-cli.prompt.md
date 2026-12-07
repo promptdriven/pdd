@@ -57,9 +57,10 @@ All existing interface declarations and transport defaults remain in force.
   - Skips post-command automatic skill sync and release-notice network checks.
 - **`status [PATH...] [--files] [--changed] [--from RANGE] [--branch] [--all] [--check] [--json]` (offline repo overview, files list, and changed-code check):**
   - Calls [repo status](status.prompt.md) `runStatus({ cwd, paths, files, changed, from, branch, all, check, json }, { stdout, stderr })`. Zero network or AI calls; skips skill sync and release-notice checks.
-- **`update [--main]`:**
-  - The hidden `upgrade` alias uses exactly the same parser plan and dispatch. `pdd upgrade --help` prints the canonical `pdd update [--main]` help and exits 0 without invoking the updater.
-  - Dispatches directly to [CLI update](cli-update.prompt.md) `runCliUpdate({ cwd, env, main, packageRoot }, ports)` with zero Autopilot imports.
+- **`update`:**
+  - The hidden `upgrade` alias uses exactly the same parser plan and dispatch. `pdd upgrade --help` prints the canonical `pdd update` help and exits 0 without invoking the updater.
+  - The hidden flag `--main` runs nothing: it writes the one-line `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts` build hint to stderr and exits 2.
+  - Dispatches directly to [CLI update](cli-update.prompt.md) `runCliUpdate({ cwd, env, packageRoot }, ports)` with zero Autopilot imports.
 - **Release-notice exclusions:** skip the cached release-notice check on discovery, `--json`, `test --files` (including `--affected --files`), `setup`, `doctor`, `init`, and `status` routes.
 
 ## Authoring
@@ -82,7 +83,7 @@ skills.
 - [Formal-to-Vector Short JSON export](vector-export.prompt.md): required native generation and verification context for offline `pdd vector export` dispatch.
 - [Detailed version](interpreter-version.prompt.md): required generation, runtime and verification context for the single detailed-version call and result.
 - [Repo status](status.prompt.md): required generation, runtime and verification context for offline `pdd status` (including `--files` and `--changed [--check]`).
-- [CLI update](cli-update.prompt.md): required generation, runtime and verification context for `pdd update [--main]`.
+- [CLI update](cli-update.prompt.md): required generation, runtime and verification context for `pdd update`.
 - [PDD to Runtime seam](runtime-seam.prompt.md#public-contract): required generation and verification context for Runtime command and reader dispatch (`check`, `lint`, `runTry`, `jobs`, `mcp`, and `causeText`).
 - [File owner lookup](file-owner.prompt.md): required generation/verification/testing context for the read-only owner command and its exits.
 - [Stateless proof](prove.prompt.md): required generation and verification context for `pdd prove` dispatch.
@@ -92,7 +93,7 @@ skills.
 - [Argument parser](argument-parser.prompt.md) is required for authoring,
   generation, runtime, verification and testing: it owns command validation and
   exact input-error messages. The CLI owns only their stream and exit handling.
-- [Skills install](skills-install.prompt.md), [CLI update](cli-update.prompt.md), [Host doctor](doctor.prompt.md), [project setup](project-setup.prompt.md), [agent MCP setup](agent-mcp-setup.prompt.md), [PATH diagnostics](path-diagnostic.prompt.md), and [cached release notice](release-notice.prompt.md): required authoring/generation/runtime/verification/testing context for laptop `pdd setup`, read-only `pdd doctor [--json]`, per-repo `pdd init`, automatic post-update sync of marker-owned user skill folders, `pdd update [--main]` dispatch, their streams and consent, optional PATH reporting, and the 24-hour cached CLI update notice.
+- [Skills install](skills-install.prompt.md), [CLI update](cli-update.prompt.md), [Host doctor](doctor.prompt.md), [project setup](project-setup.prompt.md), [agent MCP setup](agent-mcp-setup.prompt.md), [PATH diagnostics](path-diagnostic.prompt.md), and [cached release notice](release-notice.prompt.md): required authoring/generation/runtime/verification/testing context for laptop `pdd setup`, read-only `pdd doctor [--json]`, per-repo `pdd init`, automatic post-update sync of marker-owned user skill folders, `pdd update` dispatch, their streams and consent, optional PATH reporting, and the 24-hour cached CLI update notice.
 
 Native integration uses the public APIs linked in the route sections below. Runtime bindings cover only the declared operations and supplied replies; unrelated command effects remain native.
 
@@ -1012,4 +1013,4 @@ Dispatch local `tool` plans before PDD skill sync and release notices. Call the 
 
 Dispatch local `accounts` by dynamically importing [Cloud accounts CLI](accounts-cli.prompt.md) (`accountsCli ?? await import('./accounts-cli.mjs')`) and calling `runAccountsCli({commandId: plan.commandId, operands: [...plan.operands], options: {...plan.options}, cwd, env, stdin, stdout}, accountsPorts)`. Terminal formatting follows the selected stdout stream. When `result.message` is non-empty, write it to `stdout` on exit 0 or `stderr` otherwise; keep `stdout` silent when `result.message === ''` (such as `pdd accounts sync --quiet`).
 
-Before command dispatch on normal CLI invocations (excluding `help`, `version`, `version-detailed`, `completion`, `file-owner`, `status`, `init`, `mcp`, `setup`, `doctor`, `update`, `autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`, `accounts` with `--quiet`, and any command with `--json` in `plan.options` or `argv`), call [skills install](skills-install.prompt.md) `syncOwnedUserSkills({packageRoot, home: env.HOME || homedir(), claudeConfigDir: env.CLAUDE_CONFIG_DIR, codexHome: env.CODEX_HOME, stateRoot: env.PDD_STATE_DIR, env})` (or injected `syncOwnedUserSkills`) fail-open (#3424). When `updated.length > 0` and `stderr?.isTTY === true`, write `Updated PDD skills to VERSION (FOLDERS).` to `stderr`. Dispatch local `update` by dynamically importing [CLI update](cli-update.prompt.md) (`cliUpdate ?? await import('./setup/cli-update.mjs')`) and calling `runCliUpdate({env, stdout, stderr, main: plan.options['--main'] === true, packageRoot, home: env.HOME || homedir(), cwd}, cliUpdatePorts)`; return its `exitCode` without running the post-command release notice.
+Before command dispatch on normal CLI invocations (excluding `help`, `version`, `version-detailed`, `completion`, `file-owner`, `status`, `init`, `mcp`, `setup`, `doctor`, `update`, `autopilot-start`, `autopilot-stop`, `autopilot-status`, `autopilot-tick`, `autopilot-cluster`, `autopilot-investigate`, `autopilot-eject`, `accounts` with `--quiet`, and any command with `--json` in `plan.options` or `argv`), call [skills install](skills-install.prompt.md) `syncOwnedUserSkills({packageRoot, home: env.HOME || homedir(), claudeConfigDir: env.CLAUDE_CONFIG_DIR, codexHome: env.CODEX_HOME, stateRoot: env.PDD_STATE_DIR, env})` (or injected `syncOwnedUserSkills`) fail-open (#3424). When `updated.length > 0` and `stderr?.isTTY === true`, write `Updated PDD skills to VERSION (FOLDERS).` to `stderr`. Dispatch local `update` by dynamically importing [CLI update](cli-update.prompt.md) (`cliUpdate ?? await import('./setup/cli-update.mjs')`) and calling `runCliUpdate({env, stdout, stderr, packageRoot, home: env.HOME || homedir(), cwd}, cliUpdatePorts)`; return its `exitCode` without running the post-command release notice.

@@ -44,6 +44,8 @@ function assertPackagePaths(text, packageRoot) {
   assert.ok(JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).bin.pdd, 'the folder is a pdd package');
 }
 
+const JS_CLI = 'test/helpers/js-cli/pdd.js';
+
 test('root help names pdd help prompting/all cleanly and pdd help prompting names the guide and skill of this package as absolute paths that exist', async () => {
   for (const argv of ROOT_HELP) {
     const result = await pdd(argv);
@@ -64,10 +66,10 @@ test('the paths in pdd help prompting come from the module location, never from 
   assert.deepEqual(namedPaths(injected), { skill: join(elsewhere, 'pkg', FILES.skill), guide: join(elsewhere, 'pkg', FILES.guide) });
   // A copy of the package, run from another folder, names its own files.
   const copy = join(elsewhere, 'copy'), cwd = join(elsewhere, 'work');
-  for (const part of ['bin', 'src', 'skills', 'package.json']) cpSync(join(root, part), join(copy, part), { recursive: true });
+  for (const part of ['bin', 'src', 'skills', 'package.json', 'test/helpers/js-cli']) cpSync(join(root, part), join(copy, part), { recursive: true });
   symlinkSync(join(root, 'node_modules'), join(copy, 'node_modules'), 'dir');
   mkdirSync(cwd);
-  const result = spawnSync(process.execPath, [join(copy, 'bin', 'pdd.mjs'), ...TOPIC], { cwd, encoding: 'utf8', timeout: 5000 });
+  const result = spawnSync(process.execPath, [join(copy, JS_CLI), ...TOPIC], { cwd, encoding: 'utf8', timeout: 5000 });
   assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, '');
   assertPackagePaths(result.stdout, copy);
   assert.deepEqual(readdirSync(cwd), []);
@@ -87,8 +89,9 @@ for(const key of ['readFileSync','readdirSync','statSync','lstatSync','existsSyn
   const original=fs[key];fs[key]=function(path,...rest){if(String(path)===home||String(path).startsWith(home+'/'))stop('fs.'+key+' in HOME')();return original.call(this,path,...rest);};}
 syncBuiltinESMExports();`);
   const env = { HOME: home, PATH: '', CLAUDE_CONFIG_DIR: '' };
+  // The JavaScript CLI in one process (bin/pdd.mjs now only starts the native program).
   for (const argv of [...ROOT_HELP, TOPIC]) {
-    const result = spawnSync(process.execPath, ['--import', guard, join(root, 'bin', 'pdd.mjs'), ...argv], { cwd, env, encoding: 'utf8', timeout: 5000 });
+    const result = spawnSync(process.execPath, ['--import', guard, join(root, JS_CLI), ...argv], { cwd, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 0, `${argv.join(' ')}: ${result.stderr}`); assert.equal(result.stderr, '', argv.join(' '));
     if (argv === TOPIC) assertPackagePaths(result.stdout, root);
     else assert.ok(result.stdout.includes('pdd help prompting'), argv.join(' '));

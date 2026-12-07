@@ -5,7 +5,7 @@ reason: The launcher uses native subprocess signals, private filesystem state, T
 
 # pdd-agy
 
-Own the native `pdd-agy` binary, its session and proxy modules, and the npm launcher. Run the stock Antigravity CLI with a revocable Cloud account grant with private sign-in state and shared personal data directories.
+Own the native `pdd-agy` binary and its session and proxy modules. The npm executable `bin/pdd-agy.mjs` belongs to the [npm launcher](bin-entry.prompt.md). Run the stock Antigravity CLI with a revocable Cloud account grant with private sign-in state and shared personal data directories.
 
 ## Dependencies
 
@@ -14,7 +14,7 @@ Own the native `pdd-agy` binary, its session and proxy modules, and the npm laun
 
 ## Boundary and runtime contract
 
-- `pdd-agy [AGY_ARGS...]` forwards provider arguments, in order, with inherited stdio and exit status. Leading `--pdd-help` prints wrapper help without Cloud I/O. Leading `--account LABEL` requests a pinned lease with rotation disabled. The npm launcher delegates through `runNativeOrJs`. Both launch forms print the shared native-required diagnostic to stderr and exit 1 when falling back to JavaScript.
+- `pdd-agy [AGY_ARGS...]` forwards provider arguments, in order, with inherited stdio and exit status. Leading `--pdd-help` prints wrapper help without Cloud I/O. Leading `--account LABEL` requests a pinned lease with rotation disabled. The npm launcher runs the native binary and passes its process id in `PDD_AGY_LAUNCHER_PID`.
 - `pdd agy [AGY_ARGS...]` shares the native wrapper contract and preserves every separator after consuming leading PDD flags. Its cleanup worker re-enters the same executable through `agy` when started from native `pdd` and directly when started from native `pdd-agy`. The internal cleanup operation still requires its dedicated environment marker and a valid session UUID.
 - Request `POST /v1/accounts/lease` using the shared client and an `agy` provider. A usable reply has `state: "leased"`, a `lease` with string `lease_id`, `gateway_bearer_token` (a `pddg_` grant), `agy_gateway_url`, `expires_at` (UTC RFC3339) and `delivery_mode: "gateway_grant"`. Normalize the gateway URL to the route prefix. An optional account email supplies the placeholder identity. A pinned launch has a private lease. Concurrent unpinned launches reuse a live lease under a filesystem lock with process references and shared heartbeat. Revoke after the last reference exits.
 - A launch has a private 0700 directory, a session HOME, and the public certificate of an ephemeral CA. Keep its private key in memory. Stage a mode 0600 plaintext JSON token with `auth_method: "consumer"`, `id_token_email` (string), and `token` containing `access_token: "pdd-agy-placeholder"`, `refresh_token: ""`, `token_type: "Bearer"`, and a far-future RFC3339 `expiry`. When the lease supplies no email, use the local placeholder `agy@pdd.invalid` so Antigravity can initialize its Models & Quota panel. The placeholder does not identify a Google account or affect the gateway's authorization. The CA key and grant never enter the child environment. Keep the personal OAuth file and sign-in cache outside the session profile.

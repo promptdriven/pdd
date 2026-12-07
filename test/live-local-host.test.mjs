@@ -654,6 +654,7 @@ test('runtime-seam wires --live-local host ports to @promptdriven/runtime-client
     PDD_RUNTIME_URL: fake.origin,
     PDD_STATE_DIR: setup.state,
     PATH: `${bin}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     LOCAL_API_SECRET: 'super-secret-live-local-value-99',
   };
   const { ports } = portsFor(env);
@@ -779,6 +780,7 @@ test('real CLI subprocess invocation handles validation errors and live-local te
     PDD_RUNTIME_URL: checkFake.origin,
     PDD_STATE_DIR: setup.state,
     PATH: `${bin}:/usr/bin:/bin`,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     LOCAL_API_SECRET: 'cli-subprocess-secret',
   };
   const checkRes = await execFileAsync(

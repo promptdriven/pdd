@@ -30,7 +30,8 @@ function scrubHostEnv(base = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(base ?? {})) {
     if (typeof v !== 'string') continue;
-    if (HOST_SCRUB_KEYS.has(k) || k.startsWith('PDD_')) continue;
+    // PDD_NATIVE_BIN_DIR picks the program behind the npm launcher, so it passes through.
+    if (HOST_SCRUB_KEYS.has(k) || (k.startsWith('PDD_') && k !== 'PDD_NATIVE_BIN_DIR')) continue;
     out[k] = v;
   }
   return out;

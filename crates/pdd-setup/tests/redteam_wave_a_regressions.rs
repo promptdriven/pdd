@@ -190,7 +190,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -233,7 +232,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let chk = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -273,7 +271,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &npm_native_pkg,
             current_bin: None,
             home: Some(&home),
@@ -459,7 +456,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     );
     assert_eq!(report_old_node.checks.runtime.status, "ok");
 
-    // 4. Explicit incompatible node_version override (DI compatibility with doctor.test.mjs Test D)
+    // 4. An explicit old node_version is reported, never an error: pdd needs no Node version.
     let report_explicit_old = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -475,13 +472,71 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_explicit_old.exit_code, 1);
-    assert_eq!(report_explicit_old.checks.runtime.status, "error");
-    assert!(!report_explicit_old.checks.runtime.node_compatible);
-    assert!(report_explicit_old
+    assert_eq!(report_explicit_old.exit_code, 0);
+    assert_eq!(report_explicit_old.checks.runtime.status, "ok");
+    assert!(!report_explicit_old
         .findings
         .iter()
-        .any(|f| f.code == "node-incompatible"));
+        .any(|f| f.check == "runtime"));
+}
+
+// An npm install starts pdd with the Node it already runs. Doctor must not ask for Node 22.16.
+#[test]
+fn doctor_on_npm_install_accepts_any_node_version() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let bin_dir = tmp.path().join("npm-global/bin");
+    let pkg_root = tmp
+        .path()
+        .join("npm-global/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(pkg_root.join("bin")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(
+        pkg_root.join("package.json"),
+        r#"{"name":"@promptdriven/pdd","version":"0.1.64","bin":{"pdd":"bin/pdd.mjs"}}"#,
+    )
+    .unwrap();
+    fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(
+        pkg_root.join("bin/pdd.mjs"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let current_bin = bin_dir.join("pdd");
+    std::os::unix::fs::symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    for node in [Some("v18.19.0"), Some("20.11.1"), Some("v24.1.0"), None] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&current_bin),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        let runtime = &report.checks.runtime;
+        assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
+        assert_eq!(runtime.status, "ok", "{node:?}: {:?}", report.findings);
+        assert!(
+            !report.findings.iter().any(|f| f.check == "runtime"),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
 }
 
 #[test]
@@ -540,7 +595,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -569,7 +623,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let chk_res = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -665,7 +718,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let standalone_res = run_cli_update(
         &CliUpdateOptions {
             env: &standalone_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -696,7 +748,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let launcher_res = run_cli_update(
         &CliUpdateOptions {
             env: &launcher_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -757,7 +808,6 @@ fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
             let res = run_cli_update(
                 &CliUpdateOptions {
                     env: &env,
-                    main: false,
                     package_root: &pkg,
                     current_bin: Some(&native_bin),
                     home: Some(&home),
@@ -794,7 +844,6 @@ fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
         let res = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: tmp.path(),
                 current_bin: Some(&link),
                 home: Some(&home),
@@ -900,7 +949,10 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                     assert!(!args
                         .iter()
                         .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
-                    assert_eq!(args.iter().any(|arg| arg == "--include=optional"), repair);
+                    assert!(
+                        args.iter().any(|arg| arg == "--include=optional"),
+                        "{args:?}"
+                    );
                     if repair {
                         write_bin(b"#!/bin/sh\nexit 0\n");
                     }
@@ -921,7 +973,6 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
         let result = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: &package,
                 current_bin: None,
                 home: Some(tmp.path()),
@@ -1053,7 +1104,6 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         let result = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: &package,
                 current_bin: None,
                 home: Some(tmp.path()),
@@ -1084,9 +1134,8 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
             Some(format!("@promptdriven/pdd@{installed}").as_str()),
             "{view_script}"
         );
-        assert_eq!(
+        assert!(
             calls[1].iter().any(|arg| arg == "--include=optional"),
-            current == installed,
             "{view_script} from {current}"
         );
         assert_eq!(
@@ -1097,52 +1146,160 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
     }
 }
 
+// A PyPI wheel runs the native binary with no Node at all. Doctor must not ask for Node.
 #[test]
-fn doctor_needs_no_node_for_a_pypi_wheel_install() {
+fn doctor_on_pypi_native_install_never_requires_node() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
-    let cwd = tmp.path().join("cwd");
+    let cwd = tmp.path().join("work");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&cwd).unwrap();
     let pkg = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
-    let pdd_bin = pkg.join("_bin/pdd");
-    write_fake_native_binary(&pdd_bin, b"\x7fELF");
-    fs::set_permissions(&pdd_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let native = pkg.join("_bin/pdd");
+    write_fake_native_binary(&native, b"\x7fELF");
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert(
         "PATH".to_string(),
-        tmp.path().join("no-node").to_string_lossy().into_owned(),
+        tmp.path().join("venv/bin").to_string_lossy().into_owned(),
     );
     env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
     env.insert(
         "PDD_PACKAGE_ROOT".to_string(),
         pkg.to_string_lossy().into_owned(),
     );
-    let report = collect_doctor_report(&DoctorOptions {
-        package_root: Some(&pkg),
-        current_bin: Some(&pdd_bin),
-        cwd: &cwd,
-        env: &env,
-        home: Some(&home),
-        json: true,
-        check_login_shells: false,
-        probe_timeout_ms: Some(1000),
-        node_version: None,
-        system_roots: Some(&[]),
-        login_shells: Some(&[]),
-        uid_override: None,
-        spawn_override: None,
-    });
-    assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
-    assert_eq!(report.checks.runtime.node_version, None);
-    assert!(report.checks.runtime.node_compatible, "{report:?}");
-    assert!(
-        !report
-            .findings
-            .iter()
-            .any(|f| f.code == "node-incompatible"),
-        "{:?}",
-        report.findings
-    );
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+    for node in [None, Some("v18.19.0")] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg),
+            current_bin: Some(&native),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+        let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
+        assert!(text.contains("native binary"), "{text}");
+        assert!(!text.contains("Node not found"), "{text}");
+        assert!(
+            !report.findings.iter().any(|f| f.message.contains("Node")
+                || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+// An `omit=optional` npm config can leave the updated pdd without its platform package.
+// pdd update asks for it, and if it is still missing it stops with the exact fix.
+#[test]
+fn npm_update_requires_the_platform_package_after_install() {
+    use std::cell::RefCell;
+
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        _ => return,
+    };
+    for npm_keeps_native in [true, false] {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version("0.1.64");
+        let native_dir = package
+            .join("node_modules/@promptdriven")
+            .join(format!("pdd-{platform}"));
+        let native_bin = native_dir.join("bin").join(binary);
+        let write_native = || {
+            fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
+            fs::write(native_dir.join("package.json"), "{}").unwrap();
+            fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_native();
+
+        let installs = RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            let script = match args[0].as_str() {
+                "view" => "printf '%s\\n' '\"0.1.65\"'".to_string(),
+                "install" => {
+                    installs.borrow_mut().push(args.to_vec());
+                    // npm replaces the package; with optional packages off it drops the native one.
+                    fs::remove_dir_all(&native_dir).unwrap();
+                    if npm_keeps_native {
+                        write_native();
+                    }
+                    write_version("0.1.65");
+                    "exit 0".into()
+                }
+                other => panic!("unexpected npm action {other}"),
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        let installs = installs.borrow();
+        assert_eq!(installs.len(), 1, "{installs:?}");
+        assert!(
+            installs[0].iter().any(|a| a == "--include=optional"),
+            "{installs:?}"
+        );
+        assert!(result.cli_updated);
+        if npm_keeps_native {
+            assert_eq!(result.exit_code, 0, "{err}");
+        } else {
+            assert_eq!(result.exit_code, 1, "{err}");
+            assert!(err.contains("native package is missing"), "{err}");
+            assert!(
+                err.contains("@promptdriven/pdd@0.1.65 --include=optional"),
+                "{err}"
+            );
+        }
+    }
 }

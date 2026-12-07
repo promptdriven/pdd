@@ -406,6 +406,97 @@ fn pr_3786_git_install_spec_and_allow_git_root_for_npm_12() {
     assert!(!uninstall_cmd.args.contains(&"--allow-git=root".to_string()));
 }
 
+// Started by the npm launcher, the running binary sits in the platform package. The npm
+// `bin/pdd` on PATH is the same install, not a competing one (nested and hoisted layouts).
+#[test]
+fn npm_launcher_install_is_not_reported_as_competing_with_itself() {
+    for hoisted in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let modules = root.join("prefix/lib/node_modules/@promptdriven");
+        let pkg_root = modules.join("pdd");
+        fs::create_dir_all(pkg_root.join("bin")).unwrap();
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"@promptdriven/pdd","version":"0.1.65","bin":{"pdd":"bin/pdd.mjs"}}"#,
+        )
+        .unwrap();
+        make_exec(&pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n");
+        let platform = if hoisted {
+            modules.join("pdd-linux-x64")
+        } else {
+            pkg_root.join("node_modules/@promptdriven/pdd-linux-x64")
+        };
+        let native = platform.join("bin/pdd");
+        make_exec(&native, "\x7fELF fake native pdd\n");
+        let bin_dir = root.join("prefix/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(
+            "../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs",
+            bin_dir.join("pdd"),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", bin_dir.display()),
+        );
+        env.insert("PDD_LAUNCHER".to_string(), "npm-native".to_string());
+        env.insert(
+            "PDD_PACKAGE_ROOT".to_string(),
+            pkg_root.to_string_lossy().into_owned(),
+        );
+        let diag = diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&native),
+            cwd: root,
+            env: &env,
+            home: Some(&home),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: None,
+        });
+        assert!(!diag.has_conflict, "hoisted={hoisted}: {diag:?}");
+        assert!(diag.duplicates.is_empty(), "hoisted={hoisted}: {diag:?}");
+        assert!(!diag.shadowed_on_path, "hoisted={hoisted}: {diag:?}");
+        assert_eq!(diag.current.kind, "npm-global");
+        assert_eq!(diag.current.version.as_deref(), Some("0.1.65"));
+
+        // A cargo-built pdd that only inherited PDD_LAUNCHER from an npm-launched parent stays itself.
+        let cargo_pdd = root.join("cargo/bin/pdd");
+        make_exec(&cargo_pdd, "\x7fELF fake cargo pdd\n");
+        let other = diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&cargo_pdd),
+            cwd: root,
+            env: &env,
+            home: Some(&home),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: None,
+        });
+        assert!(
+            !other.current.path.ends_with("bin/pdd.mjs"),
+            "hoisted={hoisted}: {:?}",
+            other.current
+        );
+    }
+}
+
 #[test]
 fn running_native_binary_reports_its_own_version_without_package_json() {
     // A PyPI wheel runs `site-packages/pdd_cli/_bin/pdd` with PDD_PACKAGE_ROOT=pdd_cli (no package.json).

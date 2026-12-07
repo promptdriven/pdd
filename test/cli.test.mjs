@@ -1,16 +1,15 @@
 import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, symlinkSync, existsSync, statSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, symlinkSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { parseArgv, CommandInputError } from '../src/argument-parser.mjs';
-import { PUBLIC_COMMAND_IDS, PUBLIC_COMMAND_MANIFEST } from '../src/command-catalog.mjs';
+import { PUBLIC_COMMAND_IDS } from '../src/command-catalog.mjs';
 import { runPdd } from '../src/pdd-cli.mjs';
 import { renderCompletion } from '../src/completion.mjs';
-import { bundleInstalledDependencies } from './helpers/pack-offline.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const temp = t => { const p = mkdtempSync(join(tmpdir(), 'pdd-alpha-')); t.after(() => rmSync(p, { recursive: true, force: true })); return p; };
@@ -48,93 +47,29 @@ test('pdd update selects the requested release channel', async () => {
 });
 
 // Wrong: source-only smoke passes while packed dependencies, bin mappings or bundled guidance fail in a clean consumer.
-test('ALPHA4: actual packed package runs every advertised local command without private Host network or auth', t => {
-  const sandbox = temp(t), home = join(sandbox, 'home'), consumer = join(sandbox, 'consumer'), project = join(sandbox, 'project');
-  for (const p of [home, consumer, project]) mkdirSync(p);
+test('ALPHA4: the packed npm package ships the launcher, skills and docs, and no JavaScript CLI', t => {
+  const sandbox = temp(t);
   const emptyConfig = join(sandbox, 'empty-user-npmrc'), globalConfig = join(sandbox, 'empty-global-npmrc');
   writeFileSync(emptyConfig, ''); writeFileSync(globalConfig, '');
-  const env = { PATH: process.env.PATH, HOME: home, TMPDIR: sandbox,
+  const env = { PATH: process.env.PATH, HOME: join(sandbox, 'home'), TMPDIR: sandbox,
     npm_config_cache: join(sandbox, 'cache'), npm_config_userconfig: emptyConfig, npm_config_globalconfig: globalConfig,
     npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false' };
-  const pack = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', sandbox],
+  const pack = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'],
     { cwd: root, env, encoding: 'utf8', timeout: 30000 }))[0];
-  const archive = join(sandbox, pack.filename), names = pack.files.map(f => f.path);
-  for (const required of ['bin/pdd.mjs', 'skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md',
-    'skills/pdd/references/stories.md', 'skills/pdd/references/verification.md', 'src/autopilot/playbooks/WORKFLOW.md']) assert.ok(names.includes(required), required);
+  const names = pack.files.map(f => f.path);
+  for (const required of ['bin/launcher.mjs', 'bin/pdd.mjs', 'bin/pdd-codex.mjs', 'bin/pdd-claude.mjs', 'bin/pdd-agy.mjs',
+    'skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md', 'skills/pdd/references/stories.md', 'skills/pdd/references/verification.md']) assert.ok(names.includes(required), required);
   for (const file of readdirSync(join(root, 'skills'), { recursive: true }))
     if (file.startsWith('pdd/') && statSync(join(root, 'skills', file)).isFile()) assert.ok(names.includes(`skills/${file}`), file);
+  // The native program does the work: no JavaScript CLI and no runtime dependency ships.
+  assert.deepEqual(names.filter(name => name.startsWith('src/')), []);
+  assert.equal(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).dependencies, undefined);
   // Installed examples require these six runnable scenarios; no native tests, fixtures or other test assets ship.
   assert.deepEqual(names.filter(name => name.startsWith('test/')).sort(), [
     'test/runtime/fake-database.json', 'test/runtime/fake-decision.json', 'test/runtime/fake-factory.json',
     'test/runtime/fake-files.json', 'test/runtime/fake-hash.json', 'test/runtime/fake-service.json'
   ]);
-  assert.equal(names.some(name => name.includes('host-adapter') || /^(?:ops|infra|ui|\.pdd)\//.test(name) || name.startsWith('prompts/cli/') || name === 'src/guidance.mjs'), false);
-  bundleInstalledDependencies(root, archive, sandbox);
-  execFileSync('npm', ['install', '--prefix', consumer, archive, '--ignore-scripts', '--offline', '--no-audit', '--no-fund', '--package-lock=false'],
-    { cwd: consumer, env, encoding: 'utf8', timeout: 30000 });
-  const metadata = JSON.parse(readFileSync(join(root, 'package.json'))), packed = join(consumer, 'node_modules', metadata.name);
-  const bin = join(consumer, 'node_modules/.bin/pdd'); assert.ok(existsSync(bin));
-  const guard = join(sandbox, 'no-private-effects.mjs');
-  writeFileSync(guard, `import fs from 'node:fs';import http from 'node:http';import https from 'node:https';import net from 'node:net';import child from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
-const stop=()=>{throw Error('Forbidden private/network/process effect');};
-for(const x of [http,https]){x.request=stop;x.get=stop;}net.connect=stop;net.createConnection=stop;globalThis.fetch=stop;
-for(const key of ['spawn','spawnSync','exec','execFile','execSync','execFileSync','fork'])child[key]=stop;
-for(const key of ['readFileSync','readdirSync','statSync','lstatSync']){const original=fs[key];fs[key]=function(path,...args){if(/(?:\\/toolbox\\/|\\/\\.ssh(?:\\/|$)|\\/credentials(?:\\/|$)|\\/\\.npmrc$)/.test(String(path)))stop();return original.call(this,path,...args);};}syncBuiltinESMExports();`);
-  const run = (args, cwd = project) => spawnSync(process.execPath, ['--import', guard, bin, ...args],
-    { cwd, env, encoding: 'utf8', timeout: 5000 });
-  for (const argv of [[], ['--help'], ['-h'], ['help'], ['completion', '--help'], ['setup','--help'], ['doctor','--help'], ['init','--help'], ['status','--help'], ['lint','--help'], ['prove','--help'], ['test','--help'], ['product','--help'], ['autopilot','--help']]) {
-    const answer = run(argv); assert.equal(answer.status, 0, answer.stderr); assert.equal(answer.stderr, '');
-    assert.ok(answer.stdout.includes('pdd')); assert.doesNotMatch(answer.stdout, /pdd (?:run|verify|runtime|phone)\b/);
-  }
-  // help-teaches-pdd: `pdd help prompting` names the skill and guide files of the installed package, not of the cwd.
-  const promptingHelp = run(['help', 'prompting']);
-  assert.equal(promptingHelp.status, 0, promptingHelp.stderr); assert.equal(promptingHelp.stderr, '');
-  for (const file of ['skills/pdd/SKILL.md', 'skills/pdd/references/prompting.md']) {
-    const path = promptingHelp.stdout.split('\n').find(line => line.endsWith(`/${file}`))?.replace(/^[^/]*/, '');
-    assert.equal(path, join(realpathSync(packed), file)); assert.ok(existsSync(path), file);
-  }
-  const rootHelpAll = run(['help', 'all']);
-  assert.equal(rootHelpAll.status, 0, rootHelpAll.stderr); assert.equal(rootHelpAll.stderr, '');
-  assert.ok(rootHelpAll.stdout.includes('pdd mcp'));
-  const version = run(['--version']); assert.equal(version.status, 0); assert.equal(version.stdout, `${metadata.version}\n`);
-  const skill = run(['--skill']); assert.equal(skill.status, 2); assert.equal(skill.stdout, '');
-  for (const shell of ['bash', 'zsh']) {
-    const result = run(['completion', shell]); assert.equal(result.status, 0, result.stderr);
-    // Top-level `pdd doctor` and `pdd autopilot status`/`tick` are supported; excluded commands remain absent.
-    const autopilotChoices = result.stdout.split('\n').filter(line => /^\s*autopilot\) choices=/.test(line));
-    assert.equal(autopilotChoices.length, 1); assert.match(autopilotChoices[0], /\bstatus\b/); assert.match(autopilotChoices[0], /\btick\b/);
-    assert.doesNotMatch(result.stdout.split('\n').filter(line => !line.includes('--kind)')).join('\n'), /\b(?:verify|phone|machine)\b|(?<!-)\bruntime\b/);
-    const script = join(sandbox, `completion.${shell}`); writeFileSync(script, result.stdout);
-    for (const context of ['root', 'autopilot']) {
-      const probe = shell === 'bash'
-        ? 'source "$1"; if [ "$2" = root ]; then COMP_WORDS=(pdd ""); COMP_CWORD=1; else COMP_WORDS=(pdd autopilot ""); COMP_CWORD=2; fi; _pdd_complete; printf "%s\\n" "${COMPREPLY[@]}"'
-        : 'autoload -Uz compinit; compinit -D -i || exit 1; source "$1"; _describe() { print -rl -- "${choices[@]}"; }; if [[ $2 == root ]]; then words=(pdd ""); CURRENT=2; else words=(pdd autopilot ""); CURRENT=3; fi; _pdd';
-      const completed = spawnSync(shell, [...(shell === 'bash' ? ['--noprofile', '--norc'] : ['-f']), '-c', probe, 'test', script, context], {env, encoding:'utf8'});
-      assert.equal(completed.status, 0, completed.stderr);
-      assert.equal(completed.stdout.trim().split('\n').includes(context === 'root' ? 'doctor' : 'tick'), true);
-    }
-    if (shell === 'bash') {
-      const loaded = spawnSync('bash', ['--noprofile', '--norc', '-c', 'source "$1"; COMP_WORDS=(pdd product ""); COMP_CWORD=2; _pdd_complete; printf "%s\\n" "${COMPREPLY[@]}"', 'test', script], { env, encoding: 'utf8' });
-      assert.equal(loaded.status, 0, loaded.stderr); assert.ok(loaded.stdout.split('\n').includes('status'));
-      const selected=spawnSync('bash',['--noprofile','--norc','-c','source "$1"; COMP_WORDS=(pdd product start --agent ""); COMP_CWORD=4; _pdd_complete; printf "%s\\n" "${COMPREPLY[@]}"','test',script],{env,encoding:'utf8'});
-      assert.equal(selected.status,0,selected.stderr);assert.deepEqual(selected.stdout.trim().split('\n').sort(),['agy','claude','codex','gemini']);
-    } else {
-      const loaded = spawnSync('zsh', ['-f', '-c', 'autoload -Uz compinit; compinit -D -i || exit 1; source "$1"; [[ $_comps[pdd] == _pdd ]] || exit 3; _describe() { print -rl -- "${choices[@]}"; }; words=(pdd product ""); CURRENT=3; _pdd', 'test', script], { env, encoding: 'utf8' });
-      assert.equal(loaded.status, 0, loaded.stderr); assert.ok(loaded.stdout.split('\n').includes('status'));
-      const selected=spawnSync('zsh',['-f','-c','autoload -Uz compinit; compinit -D -i || exit 1; source "$1"; _describe() { print -rl -- "${choices[@]}"; }; words=(pdd product start --agent ""); CURRENT=5; _pdd','test',script],{env,encoding:'utf8'});
-      assert.equal(selected.status,0,selected.stderr);assert.deepEqual(selected.stdout.trim().split('\n').sort(),['agy','claude','codex','gemini']);
-    }
-  }
-  for (const word of ['run', 'verify', 'runtime', 'replay', 'call', 'tests', 'phone', 'machine', 'repo', 'agents', 'workbench', 'unknown', 'workflow', 'sim', 'simulate', 'graph', 'contracts']) {
-    for (const args of [[word], [word, '--help'], [word, '-h']]) {
-      const result = run(args); assert.equal(result.status, 2, JSON.stringify(args)); assert.equal(result.stdout, ''); assert.ok(result.stderr.trim());
-    }
-  }
-  for (const args of [['session'], ['session', '--agent', 'claude', 'Help'], ['workflow', 'feature'], ['workflow', 'bug', '--', 'Fix it']]) {
-    const refused = run(args); assert.equal(refused.status, 2, args.join(' ')); assert.equal(refused.stdout, '');
-  }
-  assert.deepEqual(readdirSync(home), []); assert.deepEqual(readdirSync(project), []);
-  assert.ok(PUBLIC_COMMAND_MANIFEST.length > 0);
+  assert.equal(names.some(name => name.includes('host-adapter') || /^(?:ops|infra|ui|\.pdd)\//.test(name) || name.startsWith('prompts/cli/')), false);
 });
 
 test('Direct Prompt Interpreter and product accept named local launchers; product completion keeps the built-in agent choices', () => {
@@ -182,7 +117,7 @@ test('3578 pdd lint --local enforces default-on structural errors without pdd.js
   execFileSync('git', ['add', '.'], { cwd: repo });
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
 
-  const env = { HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PDD_STATE_DIR: state, PDD_RUNTIME_URL: 'invalid' };
   const errOut = capture(), errErr = capture();
   const failCode = await runPdd(['lint', '--local'], { cwd: repo, env, stdout: errOut, stderr: errErr });
   assert.equal(failCode, 1);
@@ -233,7 +168,7 @@ test('3537 CLI: pdd --help omits approve, pdd approve exits 2 cleanly, and lefto
   execFileSync('git', ['add', '.'], { cwd: repo, env: gitEnv });
   execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo, env: gitEnv });
 
-  const env = { PATH: process.env.PATH, HOME: home, PDD_STATE_DIR: state };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: process.env.PATH, HOME: home, PDD_STATE_DIR: state };
   const lintRes = spawnSync(process.execPath, [bin, 'lint', '--local'], { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
   assert.equal(lintRes.status, 0, `lint stderr: ${lintRes.stderr}\nstdout: ${lintRes.stdout}`);
 

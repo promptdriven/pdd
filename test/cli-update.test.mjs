@@ -24,7 +24,7 @@ test('#3424/#3645 pdd update updates global CLI via npm-first, spawns newly inst
   const binDir = join(prefix, 'bin');
   const competingPrefix = join(sandbox, 'competing');
   const competingBin = join(competingPrefix, 'bin/pdd');
-  const env = { HOME: home, PATH: binDir, PDD_USE_JS: '1' };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: home, PATH: binDir, PDD_USE_JS: '1' };
   const updatePorts = {
     uid: process.getuid(),
     // Install discovery also checks system directories and login shells outside PATH.
@@ -296,7 +296,7 @@ test('#3424/#3645 pdd update passes env to skillsInstall port, handles exit-2 ol
   const outB = captureStream(), errB = captureStream();
   const setupFlags = [];
   const resB = await runCliUpdate({
-    env: { HOME: homeB, PDD_STATE_DIR: join(sandbox, 'state-b') },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: homeB, PDD_STATE_DIR: join(sandbox, 'state-b') },
     stdout: outB,
     stderr: errB,
     fetchImpl,

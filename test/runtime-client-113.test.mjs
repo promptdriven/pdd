@@ -114,12 +114,12 @@ const SHOUT_TEST = `${JSON.stringify({
 test('#3716: runtime-client >= 1.1.3 uses exact or same-major caret semver with verified lockfile, parses/forwards --serve options, and enforces loopback HTTP origin/proxy/token gates', async t => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   const lockfile = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
-  const pinned = pkg.dependencies[RUNTIME_CLIENT_PKG];
+  const pinned = pkg.devDependencies[RUNTIME_CLIENT_PKG];
   const locked = lockfile.packages[`node_modules/${RUNTIME_CLIENT_PKG}`];
   assert.match(pinned, /^\^?\d+\.\d+\.\d+$/, `expected exact or same-major caret semver, got ${JSON.stringify(pinned)}`);
   const floor = pinned.replace(/^\^/, '');
   assert.ok(compareExactSemver(floor, '1.1.3') >= 0, `expected runtime-client floor >= 1.1.3, got ${pinned}`);
-  assert.equal(lockfile.packages[''].dependencies[RUNTIME_CLIENT_PKG], pinned);
+  assert.equal(lockfile.packages[''].devDependencies[RUNTIME_CLIENT_PKG], pinned);
   assert.match(locked.version, /^\d+\.\d+\.\d+$/);
   if (pinned.startsWith('^')) {
     assert.equal(locked.version.split('.')[0], floor.split('.')[0], 'caret lockfile must stay on same major');

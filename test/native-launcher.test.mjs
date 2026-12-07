@@ -78,38 +78,6 @@ test('resolveNativeBinary prefers PDD_NATIVE_BIN then npm optional package then 
   }
 });
 
-test('PDD_USE_JS=1 instant rollback never executes a native binary even when PDD_NATIVE_BIN is set', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'pdd-rollback-test-'));
-  try {
-    const poisonBin = path.join(dir, 'poison-pdd');
-    writeFileSync(poisonBin, '#!/bin/sh\necho POISON >&2\nexit 99\n');
-    chmodSync(poisonBin, 0o755);
-
-    // Without PDD_USE_JS=1, bin/pdd.mjs executes the native binary.
-    const nativeRes = spawnSync(process.execPath, [PDD_BIN, '--version'], {
-      cwd: dir,
-      env: { ...process.env, HOME: path.join(dir, 'home'), PDD_NATIVE_BIN: poisonBin, PDD_USE_JS: '0' },
-      encoding: 'utf8',
-      timeout: 10000,
-    });
-    assert.equal(nativeRes.status, 99);
-    assert.match(nativeRes.stderr, /POISON/);
-
-    // With PDD_USE_JS=1, bin/pdd.mjs bypasses native resolution and runs JS cleanly.
-    const jsRes = spawnSync(process.execPath, [PDD_BIN, '--version'], {
-      cwd: dir,
-      env: { ...process.env, HOME: path.join(dir, 'home'), PDD_NATIVE_BIN: poisonBin, PDD_USE_JS: '1', PDD_PATH_DIAG_DONE: '1' },
-      encoding: 'utf8',
-      timeout: 10000,
-    });
-    assert.equal(jsRes.status, 0, jsRes.stderr);
-    assert.equal(jsRes.stdout, `${PKG_VERSION}\n`);
-    assert.equal(jsRes.stderr, '');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('corrupt random bytes, truncated ELF (ENOEXEC), and non-executable binary all fall back cleanly to JS', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'pdd-fallback-test-'));
   try {

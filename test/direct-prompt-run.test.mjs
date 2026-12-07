@@ -40,6 +40,7 @@ function runBin(args, { cwd, home, state, extraEnv = {}, preload } = {}) {
     cwd,
     env: {
       PATH: '/usr/bin:/bin',
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       HOME: home,
       PDD_STATE_DIR: state,
       PDD_RUNTIME_URL: 'http://127.0.0.1:1',

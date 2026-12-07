@@ -65,6 +65,7 @@ function makeSandbox() {
     env: {
       HOME: home,
       PATH: process.env.PATH || '',
+      PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
       PDD_STATE_DIR: state,
       PDD_CLAUDE_RUNTIME_ROOT: runtime,
     },
@@ -184,6 +185,7 @@ test('buildPddClaudeChildEnv strips PDD_* and Anthropic auth vars without settin
   const childEnv = buildPddClaudeChildEnv({
     HOME: '/tmp/h',
     PATH: '/usr/bin',
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     MY_USER_VAR: 'keep-me',
     CLAUDE_CONFIG_DIR: '/tmp/custom-claude',
     PDD_API_KEY: 'secret',

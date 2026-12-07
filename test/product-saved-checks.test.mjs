@@ -47,7 +47,7 @@ async function produced(t) {
     const checks = seed.steps[0].checks.map(check => ({ ...check, expected: check.value, actual: check.value, passed: true }));
     return { status: 200, json: server.check(id, 'passed', checks) };
   });
-  const env = { HOME: f.home, PATH: process.env.PATH, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: fake.origin };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: f.home, PATH: process.env.PATH, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: fake.origin };
   const { ports } = portsFor(env, { now: Date.now, sleep: ms => new Promise(done => setTimeout(done, ms)) });
   assert.equal(await runtime.runCheck({ words: selected, options: { '--json': true }, cwd: f.repo }, ports), 0, ports.stderr.text + ports.stdout.text);
   assert.equal(fake.posts.filter(entry => entry.command === 'check').length, 5);
@@ -232,7 +232,7 @@ for (const name of ['whole-story-cases', 'partial-criteria', 'merged-base']) tes
 test('native default reader leaves a nonexistent state directory absent', async t => {
   const f = harbor(t), before = snapshot(f.sandbox);
   assert.equal(existsSync(f.state), false);
-  const result = await runtime.savedStoryEvidence({ root: f.repo }, { env: { HOME: f.home, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: 'invalid-reader-must-not-resolve-runtime' } });
+  const result = await runtime.savedStoryEvidence({ root: f.repo }, { env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: f.home, PDD_STATE_DIR: f.state, PDD_RUNTIME_URL: 'invalid-reader-must-not-resolve-runtime' } });
   assert.deepEqual(result, { stories: [], warnings: [] }); assert.equal(existsSync(f.state), false);
   assert.deepEqual(snapshot(f.sandbox), before);
 });

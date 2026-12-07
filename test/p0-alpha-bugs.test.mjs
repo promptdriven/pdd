@@ -155,7 +155,7 @@ test("#3742: pdd test reports missing or signed-out gh (exit 5) instead of inter
 
   const missingGh = spawnSync(process.execPath, [BIN, "test"], {
     cwd: fx.repo,
-    env: { PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
     encoding: "utf8",
     timeout: 15000,
   });
@@ -173,7 +173,7 @@ test("#3742: pdd test reports missing or signed-out gh (exit 5) instead of inter
 
   const signedOut = spawnSync(process.execPath, [BIN, "test"], {
     cwd: fx.repo,
-    env: { PATH: signedOutBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: signedOutBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
     encoding: "utf8",
     timeout: 15000,
   });
@@ -184,7 +184,7 @@ test("#3742: pdd test reports missing or signed-out gh (exit 5) instead of inter
   // 3. Offline `pdd lint --local` still succeeds with exit 0 when `gh` is missing
   const localLint = spawnSync(process.execPath, [BIN, "lint", "--local"], {
     cwd: fx.repo,
-    env: { PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state },
     encoding: "utf8",
     timeout: 15000,
   });
@@ -193,7 +193,7 @@ test("#3742: pdd test reports missing or signed-out gh (exit 5) instead of inter
   // 4. `pdd test --json` without `gh` exits 5 and emits valid JSON on stdout
   const missingGhJson = spawnSync(process.execPath, [BIN, "test", "--json"], {
     cwd: fx.repo,
-    env: { PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: emptyBin, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: "http://127.0.0.1:1" },
     encoding: "utf8",
     timeout: 15000,
   });
@@ -258,7 +258,7 @@ test("#3743: pdd test falls back cleanly to private TMPDIR when HOME is read-onl
   chmodSync(roStateParent, 0o555);
   t.after(() => { try { chmodSync(roStateParent, 0o755); } catch {} });
 
-  const { ports: pRo } = portsFor({ HOME: setup.home, PDD_STATE_DIR: join(roStateParent, "nested"), PDD_RUNTIME_URL: fake.origin });
+  const { ports: pRo } = portsFor({ PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: setup.home, PDD_STATE_DIR: join(roStateParent, "nested"), PDD_RUNTIME_URL: fake.origin });
   const codeRo = await runCheck({ cwd: setup.repo, words: [], options: {} }, pRo);
   assert.equal(codeRo, 2, `expected exit 2 for unwritable explicit PDD_STATE_DIR: stderr=${pRo.stderr.text}`);
   assert.match(pRo.stderr.text, /PDD_STATE_DIR/);
@@ -301,7 +301,7 @@ test("#3744: pdd test and --read --details --json expose offending fields from n
     return f.normal(entry);
   });
 
-  const runEnv = { HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: fake.origin };
+  const runEnv = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: setup.home, PDD_STATE_DIR: setup.state, PDD_RUNTIME_URL: fake.origin };
   const { ports: p1 } = portsFor(runEnv);
   const code = await runCheck({ cwd: setup.repo, words: [], options: {} }, p1);
   assert.equal(code, 4, `stdout=${p1.stdout.text}\nstderr=${p1.stderr.text}`);
@@ -339,7 +339,7 @@ test("#3744: pdd test and --read --details --json expose offending fields from n
     return f.normal(entry);
   });
   const setupSingle = harbor(t);
-  const { ports: pSingle } = portsFor({ HOME: setupSingle.home, PDD_STATE_DIR: setupSingle.state, PDD_RUNTIME_URL: fakeSingle.origin });
+  const { ports: pSingle } = portsFor({ PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: setupSingle.home, PDD_STATE_DIR: setupSingle.state, PDD_RUNTIME_URL: fakeSingle.origin });
   const singleCode = await runCheck({ cwd: setupSingle.repo, words: [], options: { "--json": true } }, pSingle);
   assert.equal(singleCode, 4);
   const singleParsed = JSON.parse(pSingle.stdout.text.trim());
@@ -387,7 +387,7 @@ test("#3764: standalone PROMPT.md --cli works on plain CLI prompts, --no-open is
   });
 
   fake.capacity = () => ({ status: 200, json: { features: ["lazy-interfaces"], engine_sha: "eae2202a68d00ab762fcbbf1eba0d8607a132a15" } });
-  const env = { HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: fake.origin };
+  const env = { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, HOME: fx.home, PDD_STATE_DIR: fx.state, PDD_RUNTIME_URL: fake.origin };
 
   // 1. `pdd prompts/tempconv.prompt.md --cli` passes through to runtime-client runProgramTry -> openCli
   const { ports: cliPorts } = portsFor(env);
@@ -446,7 +446,7 @@ test("#3764: standalone PROMPT.md --cli works on plain CLI prompts, --no-open is
   // 5. `pdd . --help` shows concise everyday help (with --no-open) and `pdd . --help --all` separates direct CLI prefix options from session options
   const helpRes = spawnSync(process.execPath, [BIN, ".", "--help"], {
     cwd: fx.repo,
-    env: { PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
     encoding: "utf8",
     timeout: 15000,
   });
@@ -456,7 +456,7 @@ test("#3764: standalone PROMPT.md --cli works on plain CLI prompts, --no-open is
 
   const helpAllRes = spawnSync(process.execPath, [BIN, ".", "--help", "--all"], {
     cwd: fx.repo,
-    env: { PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
+    env: { PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR, PATH: process.env.PATH, HOME: fx.home, PDD_STATE_DIR: fx.state },
     encoding: "utf8",
     timeout: 15000,
   });

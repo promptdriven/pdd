@@ -59,6 +59,7 @@ function makeSandbox(t) {
     PDD_STATE_DIR: stateDir,
     PDD_CODEX_RUNTIME_ROOT: runtimeRoot,
     PATH: process.env.PATH,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
   };
   return { root, home, stateDir, runtimeRoot, env };
 }
@@ -908,6 +909,7 @@ test('pdd accounts status human layout: minimal organized sections, compact read
     PDD_STATE_DIR: stateUnderHome,
     PDD_CODEX_RUNTIME_ROOT: join(stateUnderHome, 'codex-runtime'),
     PATH: process.env.PATH,
+    PDD_NATIVE_BIN_DIR: process.env.PDD_NATIVE_BIN_DIR,
     PDD_ACCOUNTS_URL: server.url,
     PDD_TOKEN: 'pdd_test_status_layout',
   };
