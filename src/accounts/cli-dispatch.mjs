@@ -32,6 +32,7 @@ import {
   runSyncCommand,
   syncStateAfterAccountRemoval,
 } from './cli-status-sync.mjs';
+import { listCloudAccounts, shouldRetryCloudFailure } from './cloud-client.mjs';
 import { enrollOrImportAccount } from './enroll-iteration.mjs';
 import { applyMaterializedLease, askPromptRaw, hasLocalMaterializedFile } from './enroll-login.mjs';
 import { runInteractiveCodexWithAutoRotate } from './legacy-pty-rotate.mjs';
@@ -317,6 +318,20 @@ async function handleAccept(operands, { cwd, env }, ports) {
   return { exitCode: 0, message: redactSecrets(`Accepted shared account${acceptedAcc?.label ? ` "${acceptedAcc.label}"` : ` invite ${inviteId}`}.${syncWarning}`) };
 }
 
+// A failed live refresh falls back to the saved Cloud list when the failure is a short server problem.
+async function fetchAccountsListOrSaved({ cwd, env }, ports) {
+  try {
+    return { listed: await fetchAccountsList({ cwd, env, refresh: true }, ports), staleNote: '' };
+  } catch (error) {
+    // A body code such as "timeout" on an HTTP reply is not a transport failure.
+    const failure = error?.status ? null : ({ timeout: 'timeout', network_error: 'network' }[error?.code] ?? null);
+    if (!shouldRetryCloudFailure({ method: 'GET', path: '/v1/accounts', status: error?.status, body: error?.payload, failure })) throw error;
+    const saved = await listCloudAccounts({ cwd, env, timeoutMs: 5000, maxRetries: 0 }, ports).catch(() => { throw error; });
+    const listed = { accounts: Array.isArray(saved?.accounts) ? saved.accounts : [], pendingInvites: Array.isArray(saved?.pending_invites) ? saved.pending_invites : [] };
+    return { listed, staleNote: 'Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.' };
+  }
+}
+
 export async function runAccountsCli({
   commandId = 'accounts',
   operands = [],
@@ -332,16 +347,17 @@ export async function runAccountsCli({
     switch (sub) {
       case 'list': {
         const nowMs = (ports.now ?? Date.now)();
-        const { accounts, pendingInvites } = await fetchAccountsList({ cwd, env, refresh: true }, ports);
+        const { listed: { accounts, pendingInvites }, staleNote } = await fetchAccountsListOrSaved({ cwd, env }, ports);
         const { accessible, updatedState } = reconcileListedState(accounts, readCloudAccountsState({ env }, ports), { env }, ports);
         const normalizedAccounts = accessible.map(acc => withLeftPercentFields({ ...acc, state: accountDisplayState(acc, updatedState.active?.[acc.provider], updatedState.reauth) }));
+        if (staleNote && options['--json'] === true) (ports.stderr ?? process.stderr).write(`${staleNote}\n`);
         return {
           exitCode: 0,
           message: options['--json'] === true
             ? redactSecrets(JSON.stringify({ accounts: normalizedAccounts, pending_invites: pendingInvites, active: withLeftPercentActiveMap(updatedState.active, normalizedAccounts) }, null, 2))
             : renderAccountsTable(normalizedAccounts, pendingInvites, updatedState.active, {
               nowMs, wide: options['--wide'] === true, color: stdout?.isTTY === true && !env.NO_COLOR,
-            }),
+            }) + (staleNote ? `\n\n${staleNote}` : ''),
         };
       }
       case 'status':

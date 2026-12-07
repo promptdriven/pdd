@@ -37,7 +37,9 @@ use crate::cloud::classify::{
     extract_error_account_id, is_local_reauth_unresolved, is_reauth_required_account,
     is_reauth_required_error,
 };
-use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
+use crate::cloud::client::{
+    cloud_accounts_request, encode_path_segment, should_retry_cloud_failure, CloudRequestOptions,
+};
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
     StateUpdate,
@@ -739,6 +741,34 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
     ))
 }
 
+/// Shown after `pdd accounts` falls back to the saved Cloud list.
+pub const STALE_LIST_NOTE: &str =
+    "Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.";
+
+/// A failed live refresh falls back to the saved Cloud list when the failure is a short server
+/// problem. The `bool` is true when the list is the saved one.
+fn fetch_accounts_list_or_saved(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(share::ListedAccounts, bool), CloudAccountsError> {
+    let err = match fetch_accounts_list(cwd, env, true) {
+        Ok(listed) => return Ok((listed, false)),
+        Err(err) => err,
+    };
+    // A body code such as "timeout" on an HTTP reply is not a transport failure.
+    let status = Some(err.status()).filter(|s| *s != 0);
+    let failure = match (status, err.code()) {
+        (None, "timeout") => Some("timeout"),
+        (None, "network_error") => Some("network"),
+        _ => None,
+    };
+    if !should_retry_cloud_failure("GET", "/v1/accounts", status, err.payload(), failure) {
+        return Err(err);
+    }
+    let listed = share::fetch_saved_accounts_list(cwd, env).map_err(|_| err)?;
+    Ok((listed, true))
+}
+
 fn dispatch_accounts_inner(
     sub: &str,
     input: &AccountsCliInput<'_>,
@@ -746,7 +776,7 @@ fn dispatch_accounts_inner(
     match sub {
         "list" => {
             let now_ms = now_epoch_ms();
-            let listed = fetch_accounts_list(input.cwd, input.env, true)?;
+            let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             let (accounts, pending_invites) = listed.into_parts();
             let current = read_cloud_accounts_state(input.env);
             let (accessible, updated) =
@@ -767,7 +797,11 @@ fn dispatch_accounts_inner(
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
-            let msg = if opt_flag(input.options, "--json") {
+            let json_output = opt_flag(input.options, "--json");
+            if stale && json_output {
+                eprintln!("{STALE_LIST_NOTE}");
+            }
+            let mut msg = if json_output {
                 let payload = json!({
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
@@ -788,6 +822,9 @@ fn dispatch_accounts_inner(
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
+            if stale && !json_output {
+                msg = format!("{msg}\n\n{STALE_LIST_NOTE}");
+            }
             Ok(AccountsCliResult::new(0, msg))
         }
         "status" => {

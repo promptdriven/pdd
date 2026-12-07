@@ -1,0 +1,15 @@
+{
+  "schema_version": "pdd.formal-vectors.v1",
+  "story_path": "user_stories/ledger.md",
+  "entry_path": "prompts/ledger.prompt.md",
+  "default_op": "transfer",
+  "default_criterion": "2",
+  "initial_world": { "zeta": { "y": 1, "x": 2 }, "alpha": [] },
+  "simulation": { "seed": 7, "clock": "fixed" },
+  "seeds": { "base": { "to": "b", "from": "a", "amount": 5 } },
+  "cases": [
+    { "id": "t1", "from": "base", "set": { "/amount": 9 }, "expect": { "/ok": true }, "expect_world": { "/zeta/y": 0, "/alpha/0": "t1" } },
+    { "id": "t2", "op": "audit", "criterion": "1", "input": { "who": "a" }, "expect_world": { "/zeta/x": 2, "/alpha": [] }, "expect": { "/total": 5, "/count": 1 } },
+    { "id": "t3", "input": { "z": 1, "a": 2 }, "error": "LOCKED", "expect_world": { "/zeta/y": 1 } }
+  ]
+}
