@@ -1131,9 +1131,8 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
             Some(format!("@promptdriven/pdd@{installed}").as_str()),
             "{view_script}"
         );
-        assert_eq!(
+        assert!(
             calls[1].iter().any(|arg| arg == "--include=optional"),
-            current == installed,
             "{view_script} from {current}"
         );
         assert_eq!(
@@ -1285,7 +1284,7 @@ fn npm_update_requires_the_platform_package_after_install() {
         let installs = installs.borrow();
         assert_eq!(installs.len(), 1, "{installs:?}");
         assert!(installs[0].iter().any(|a| a == "--include=optional"), "{installs:?}");
-        assert_eq!(result.cli_updated, true);
+        assert!(result.cli_updated);
         if npm_keeps_native {
             assert_eq!(result.exit_code, 0, "{err}");
         } else {
