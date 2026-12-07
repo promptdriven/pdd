@@ -6,7 +6,7 @@ use crate::rules::{
 };
 use pdd_core::discovery::discover_project_with_files;
 use pdd_core::workspace::WorkspaceError;
-use pdd_infra::git::{git_files, git_root, walk_workspace_files};
+use pdd_infra::git::{git_files, git_root, git_show, walk_workspace_files};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
@@ -336,6 +336,10 @@ fn run_lint(
         diff_result = Some(dr);
     }
 
+    let base_bindings = diff_result
+        .as_ref()
+        .and_then(|d| d.base_sha())
+        .and_then(|sha| git_show(&root, &format!("{sha}:pdd-bindings.json")).ok());
     let mut scope = resolve_lint_scope(&LintScopeRequest {
         root: &root,
         cwd: req.cwd,
@@ -345,6 +349,7 @@ fn run_lint(
         diff_entries: diff_result.as_ref().map(|d| d.changed_entries()),
         extra_deleted_paths: diff_result.as_ref().map(|d| d.deleted_paths()),
         workspace_policy: None,
+        base_bindings: base_bindings.as_deref(),
     });
 
     if !scope.unmatched().is_empty() {
