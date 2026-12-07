@@ -1,0 +1,93 @@
+---
+mode: observe
+code_space: auto
+allow_same_family_in_observe: false
+base: main
+label: pdd:autopilot
+require_label: false
+exclude_labels: []
+max_concurrent: 2
+max_triage_per_tick: 10
+max_turns: 40
+timeout_minutes: 30
+max_cost_usd: 15
+max_repair_rounds: 2
+verify_command: ""
+merge_strategy: merge-queue
+trusted_users: []
+protected_paths:
+  - WORKFLOW.md
+  - REVIEW.md
+  - .pdd/autopilot/**
+  - .github/**
+  - pdd.json
+  - package.json
+  - package-lock.json
+  - Cargo.toml
+  - Cargo.lock
+  - rust-toolchain.toml
+  - python/pyproject.toml
+  - scripts/publish-release.mjs
+  - scripts/sync-pypi-version.mjs
+  - crates/pdd-autopilot/**
+  - crates/pdd-runtime/src/client/auth.rs
+hooks:
+  after_create: ""
+  before_remove: ""
+metrics:
+  timezone: America/Los_Angeles
+  day_start: "09:00"
+  days: 4
+providers:
+  default: agy
+  reviewer: ""
+  codex:
+    family: openai
+    cmd: ["codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "-"]
+    read_only_cmd: ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-"]
+    prompt_via: stdin
+    account_pool: codex
+  claude:
+    family: anthropic
+    cmd: ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"]
+    read_only_cmd: ["claude", "-p", "--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--output-format", "json", "--no-session-persistence"]
+    prompt_via: stdin
+    account_pool: claude
+  agy:
+    family: google
+    cmd: ["agy", "--input-format", "text", "--output-format", "stream-json", "--dangerously-skip-permissions"]
+    read_only_cmd: ["agy", "--input-format", "text", "--output-format", "stream-json", "--mode", "plan", "--sandbox"]
+    prompt_via: stdin
+    account_pool: agy
+  gemini:
+    family: google
+    cmd: ["gemini", "-p", "", "--output-format", "stream-json", "--approval-mode", "yolo"]
+    read_only_cmd: ["gemini", "-p", "", "--output-format", "json", "--approval-mode", "plan", "--sandbox"]
+    prompt_via: stdin
+    account_pool: gemini
+---
+
+# Autopilot workflow for promptdriven/pdd
+
+Autopilot reads this file only from `origin/main`. It works with the `pdd-autopilot` skill and with `pdd autopilot`. Start from `skills/pdd-autopilot/SKILL.md`.
+
+## Mode
+
+- `mode: observe` — Autopilot opens verified, reviewed pull requests. A maintainer merges every one.
+- `code_space: auto` — a pure code bug goes straight to code. A settled bug or feature changes the owning prompt first, then code, in one PR. A new command, flag, file format, or breaking contract stops after the prompt change for a maintainer.
+
+## How to verify a change here
+
+- Product rules: `AGENTS.md` and `CONTRIBUTING.md`. Change the owning prompt (`pdd owner <path>`) before the code.
+- Focused checks on the laptop: `cargo test --locked -p <crate>` and `npm run test:tooling`.
+- Full suite: `npm test`. It is offline and needs no account or model call.
+- Docs: `cargo test -p pdd-cli --test docs`.
+- Live surface: run the built `pdd` binary as a subprocess with the command from the issue.
+
+## Review
+
+The blind review contract is `REVIEW.md` at the base commit. Repository triage rules are `.pdd/autopilot/triage.md`.
+
+## Public hygiene
+
+This is a public repository. Pull requests, comments, and logs name no private repository, internal host, account, token, or personal address.

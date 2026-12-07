@@ -41,8 +41,8 @@ const slugify = heading => heading
   .trim()
   .replace(/\s+/g, '-');
 
-test('SKILLS1: literally one visible /pdd skill, with legacy split skill folders retired', () => {
-  assert.deepEqual(readdirSync(skills).sort(), ['pdd']);
+test('SKILLS1: bundled skills are /pdd and /pdd-autopilot, with legacy split skill folders retired', () => {
+  assert.deepEqual(readdirSync(skills).sort(), ['pdd', 'pdd-autopilot']);
   for (const name of RETIRED_SKILLS) {
     assert.equal(existsSync(join(skills, name)), false, `${name} is retired`);
   }
