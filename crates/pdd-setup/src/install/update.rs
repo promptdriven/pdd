@@ -1311,10 +1311,19 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
                 Some(release.to_string())
             }
         };
-        publishing = version.as_deref().is_none_or(|version| is_newer_release(release, version));
+        publishing = version
+            .as_deref()
+            .is_none_or(|version| is_newer_release(release, version));
         if publishing {
-            let _ = writeln!(stderr, "pdd {release} is still publishing to npm. Try again in a few minutes.");
-        } else if missing_native && version.as_deref().is_some_and(|v| is_newer_release(&current_version, v)) {
+            let _ = writeln!(
+                stderr,
+                "pdd {release} is still publishing to npm. Try again in a few minutes."
+            );
+        } else if missing_native
+            && version
+                .as_deref()
+                .is_some_and(|v| is_newer_release(&current_version, v))
+        {
             let _ = writeln!(stderr, "npm does not yet serve pdd {current_version} to restore its native engine. Try again in a few minutes.");
             publishing = true;
         }

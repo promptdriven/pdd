@@ -870,16 +870,25 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
 fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_ones() {
     // Saved stdout of `npm view -g --prefix P @promptdriven/pdd@latest version --json --prefer-online`
     // from npm 10.9, 11.21 and 12.2, shared with test/cli-update.test.mjs.
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
     let mut cases: Vec<(String, &str)> = ["npm-10.json", "npm-11.json", "npm-12.json"]
         .iter()
         .map(|name| (format!("cat '{}'", fixtures.join(name).display()), "0.1.64"))
         .collect();
     // Unreadable replies install the GitHub release and let npm report a real error.
-    for reply in ["[]", r#"["0.1.64","0.1.63"]"#, "[64]", r#"{"version":"0.1.64"}"#] {
+    for reply in [
+        "[]",
+        r#"["0.1.64","0.1.63"]"#,
+        "[64]",
+        r#"{"version":"0.1.64"}"#,
+    ] {
         cases.push((format!("printf '%s\\n' '{reply}'"), "0.1.65"));
     }
-    cases.push(("echo 'npm error code ECONNRESET' >&2; exit 1".into(), "0.1.65"));
+    cases.push((
+        "echo 'npm error code ECONNRESET' >&2; exit 1".into(),
+        "0.1.65",
+    ));
 
     for (view_script, installed) in cases {
         let tmp = tempdir().unwrap();
@@ -887,8 +896,11 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         fs::create_dir_all(&package).unwrap();
         let metadata = package.join("package.json");
         let write_version = |version: &str| {
-            fs::write(&metadata, json!({"name": "@promptdriven/pdd", "version": version}).to_string())
-                .unwrap();
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
         };
         write_version("0.1.63");
         let calls = std::cell::RefCell::new(Vec::new());
@@ -936,8 +948,23 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         let stderr = String::from_utf8_lossy(&err);
         assert_eq!(result.exit_code, 0, "{view_script}\n{stderr}");
         let calls = calls.borrow();
-        assert_eq!(calls.iter().map(|args| args[0].as_str()).collect::<Vec<_>>(), ["view", "install"], "{view_script}");
-        assert_eq!(calls[1].last().map(String::as_str), Some(format!("@promptdriven/pdd@{installed}").as_str()), "{view_script}");
-        assert_eq!(result.to_version.as_deref(), Some(installed), "{view_script}");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            ["view", "install"],
+            "{view_script}"
+        );
+        assert_eq!(
+            calls[1].last().map(String::as_str),
+            Some(format!("@promptdriven/pdd@{installed}").as_str()),
+            "{view_script}"
+        );
+        assert_eq!(
+            result.to_version.as_deref(),
+            Some(installed),
+            "{view_script}"
+        );
     }
 }
