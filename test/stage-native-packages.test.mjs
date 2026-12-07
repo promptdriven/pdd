@@ -278,26 +278,38 @@ test('buildPypiWheels builds one platform-tagged pdd-cli wheel per native platfo
       writeFileSync(join(nativeDir, platform.artifactKey, `${bin}${platform.ext}`), makeSyntheticBinary(platform, bin));
     }
   }
-  // Stub `python -m build`: record the staged _bin folder and the platform tag, then write a wheel.
+  // Stub `python -m build` (writes a pure wheel listing the staged _bin files) and `python -m wheel tags` (renames it).
   const fakePython = join(sandbox, 'python3');
   writeFileSync(fakePython, `#!${process.execPath}
-const { readdirSync, readFileSync, statSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const args = process.argv.slice(2);
-const pyDir = args.at(-1);
-const tag = args.find(a => a.startsWith('-C--build-option=--plat-name=')).split('=').at(-1);
-const binDir = join(pyDir, 'pdd_cli', '_bin');
-const bins = readdirSync(binDir).sort().map(name => name + ':' + (statSync(join(binDir, name)).mode & 0o111 ? 'x' : '-') + ':' + readFileSync(join(binDir, name)).toString('utf8', 64).split('\\0')[0]);
-writeFileSync(join(args[args.indexOf('--outdir') + 1], 'pdd_cli-0.2.0rc1-py3-none-' + tag + '.whl'), bins.join('\\n'));
+if (args[1] === 'wheel') {
+  const file = args.at(-1);
+  renameSync(file, file.replace(/-any\\.whl$/, '-' + args[args.indexOf('--platform-tag') + 1] + '.whl'));
+  process.exit(0);
+}
+const binDir = join(args.at(-1), 'pdd_cli', '_bin');
+const bins = existsSync(binDir) ? readdirSync(binDir).map(name => name + ':' + (statSync(join(binDir, name)).mode & 0o111 ? 'x' : '-') + ':' + readFileSync(join(binDir, name)).toString('utf8', 64).split('\\0')[0]) : [];
+const out = args[args.indexOf('--outdir') + 1];
+mkdirSync(out, { recursive: true });
+writeFileSync(join(out, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), bins.join('\\n'));
 `);
   chmodSync(fakePython, 0o755);
 
   const outDir = join(sandbox, 'dist', 'pypi');
   const wheels = buildPypiWheels({ root: repo, nativeDir, outDir, python: fakePython });
-  assert.deepEqual(wheels, NATIVE_PLATFORMS.map(p => `pdd_cli-0.2.0rc1-py3-none-${p.pypiTag}.whl`).sort());
+  const tags = [...NATIVE_PLATFORMS.map(p => p.pypiTag), 'any'];
+  assert.deepEqual(wheels, tags.map(tag => `pdd_cli-0.2.0rc1-py3-none-${tag}.whl`).sort());
   for (const platform of NATIVE_PLATFORMS) {
     const staged = readFileSync(join(outDir, `pdd_cli-0.2.0rc1-py3-none-${platform.pypiTag}.whl`), 'utf8').split('\n').sort();
     assert.deepEqual(staged, NATIVE_BINARIES.map(bin => `${bin}${platform.ext}:x:${platform.platformKey}:${bin}`).sort());
+  }
+  // The fallback wheel has no native binary (stale local _bin files are never copied).
+  assert.equal(readFileSync(join(outDir, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), 'utf8'), '');
+  // One Linux wheel serves glibc and Alpine: the static musl binaries carry both tags.
+  for (const key of ['linux-x64', 'linux-arm64']) {
+    assert.match(NATIVE_PLATFORMS.find(p => p.platformKey === key).pypiTag, /^manylinux_2_17_\w+\.manylinux2014_\w+\.musllinux_1_1_\w+$/);
   }
 
   // A wrong binary for one platform stops the build before any wheel for it is written.

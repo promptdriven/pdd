@@ -239,15 +239,18 @@ test('PyPI launcher passes exit codes and signals through on the exec and subpro
   assert.equal(killed.stdout.trim(), '143', killed.stderr);
 });
 
-test('PyPI launcher without a bundled binary exits 1 and names the missing file and a fix', t => {
+test('PyPI fallback without a native binary exits 1 and says how to build pdd with cargo for this release', t => {
   const py = findPython3();
   if (!py) return t.skip('python3 not available');
   const sandbox = launcherSandbox(t, { pdd: 'exit 0' });
-  for (const fn of ['main_codex', 'main_agy']) {
-    const res = runLauncher(py, sandbox, `raise SystemExit(cli.${fn}())`);
-    assert.equal(res.status, 1);
-    assert.equal(res.stdout, '');
-    assert.ok(res.stderr.includes(join(sandbox, 'pdd_cli', '_bin')), res.stderr);
-    assert.match(res.stderr, /pip install --force-reinstall pdd-cli|npm install -g @promptdriven\/pdd/);
+  for (const [version, tag] of [['0.1.65', 'alpha-v0.1.65'], ['0.1.66rc2', 'alpha-v0.1.66-rc.2'], ['0.2.0b1', 'alpha-v0.2.0-beta.1']]) {
+    writeFileSync(join(sandbox, 'pdd_cli', '__init__.py'), `__version__ = "${version}"\n`);
+    for (const fn of ['main_codex', 'main_agy']) {
+      const res = runLauncher(py, sandbox, `raise SystemExit(cli.${fn}())`);
+      assert.equal(res.status, 1);
+      assert.equal(res.stdout, '');
+      assert.match(res.stderr, /no native build for this platform/);
+      assert.ok(res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${tag} pdd-cli pdd-accounts`), res.stderr);
+    }
   }
 });

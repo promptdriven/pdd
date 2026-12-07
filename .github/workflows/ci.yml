@@ -160,7 +160,7 @@ jobs:
           node-version: '22'
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      # The native pdd-cli wheels need release binaries for all 5 platforms; release.yml builds and verifies them.
+      # release.yml builds and verifies the 5 native pdd-cli wheels; the rust job smoke-tests a Linux x64 wheel.
       - name: Build npm tarball once
         run: |
           set -euo pipefail
@@ -295,6 +295,19 @@ jobs:
         run: |
           cargo build --locked --bin pdd
           PDD_ACCOUNTS_TEST_BINARY="$PWD/target/debug/pdd" node --import ./test/helpers/test-net-guard.mjs --test --test-name-pattern='\(Rust\)$' test/accounts-list-table.test.mjs
+      - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin pdd --bin pdd-codex --bin pdd-claude --bin pdd-agy
+          mkdir -p "$RUNNER_TEMP/native/linux-x64"
+          for b in pdd pdd-codex pdd-claude pdd-agy; do cp "target/debug/$b" "$RUNNER_TEMP/native/linux-x64/"; done
+          python3 -m venv "$RUNNER_TEMP/build-venv" && "$RUNNER_TEMP/build-venv/bin/pip" install -q build wheel
+          PYTHON="$RUNNER_TEMP/build-venv/bin/python" node scripts/sync-pypi-version.mjs --build-wheels \
+            --native-dir "$RUNNER_TEMP/native" --out-dir "$RUNNER_TEMP/pypi" --platforms linux-x64
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --no-index --pre --find-links "$RUNNER_TEMP/pypi" pdd-cli
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          test "$(pdd --version)" = "$(node -p 'require("./package.json").version')"
+          for cmd in pdd-codex pdd-claude pdd-agy; do "$cmd" --pdd-help >/dev/null; done
       - run: deslop-please
 
   main-gate:

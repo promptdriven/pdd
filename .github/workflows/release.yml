@@ -297,7 +297,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/npm dist/pypi
           npm pack --ignore-scripts --pack-destination dist/npm
-          python -m pip install --upgrade pip build twine
+          python -m pip install --upgrade pip build twine wheel
           PYTHON=python node scripts/sync-pypi-version.mjs --build-wheels --native-dir dist/native --out-dir dist/pypi
           python -m twine check dist/pypi/*
           node scripts/stage-native-packages.mjs \

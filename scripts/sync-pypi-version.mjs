@@ -351,8 +351,10 @@ export function setReleaseVersion({ root = DEFAULT_ROOT, version } = {}) {
 
 const PYTHON_COPY_SKIP = new Set(['_bin', 'build', 'dist', '__pycache__']);
 
-/** Build one platform-tagged `pdd-cli` wheel per native platform. Each wheel carries the same
- *  `pdd`, `pdd-codex`, `pdd-claude` and `pdd-agy` binaries as the matching npm platform package. */
+/** Build one platform-tagged `pdd-cli` wheel per native platform, plus one `py3-none-any` fallback.
+ *  Each platform wheel carries the same `pdd`, `pdd-codex`, `pdd-claude` and `pdd-agy` binaries as the
+ *  matching npm platform package. pip picks the fallback only when no platform wheel matches; its
+ *  commands say how to build pdd with cargo. Needs the Python `build` and `wheel` packages. */
 export function buildPypiWheels({
   root = DEFAULT_ROOT,
   nativeDir,
@@ -367,27 +369,37 @@ export function buildPypiWheels({
   const outResolved = resolve(outDir);
   mkdirSync(outResolved, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'pdd-pypi-wheel-'));
+  const run = args => execFileSync(python, args, { env: { ...env, PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['ignore', 'inherit', 'inherit'] });
+  // Build a pure wheel from a copy of python/ (plus `_bin/` files), and give it its platform tag.
+  const buildWheel = (name, binaries, pypiTag) => {
+    const pyDir = join(scratch, name);
+    cpSync(join(root, 'python'), pyDir, {
+      recursive: true,
+      filter: src => !PYTHON_COPY_SKIP.has(basename(src)) && !src.endsWith('.egg-info'),
+    });
+    if (binaries.length) mkdirSync(join(pyDir, 'pdd_cli', '_bin'));
+    for (const [src, file] of binaries) {
+      copyFileSync(src, join(pyDir, 'pdd_cli', '_bin', file));
+      chmodSync(join(pyDir, 'pdd_cli', '_bin', file), 0o755);
+    }
+    const built = join(scratch, `${name}-dist`);
+    run(['-m', 'build', '--wheel', '--outdir', built, pyDir]);
+    // `wheel tags` keeps compound tags such as `manylinux_2_17_x86_64.musllinux_1_1_x86_64`.
+    if (pypiTag) run(['-m', 'wheel', 'tags', '--remove', '--platform-tag', pypiTag, join(built, readdirSync(built)[0])]);
+    const [wheel] = readdirSync(built);
+    copyFileSync(join(built, wheel), join(outResolved, wheel));
+  };
   try {
-    for (const platform of selectPlatforms(platforms)) {
+    const staged = selectPlatforms(platforms).map(platform => {
       const srcBinDir = resolvePlatformBinaryDir(resolve(nativeDir), platform);
-      const pyDir = join(scratch, platform.platformKey);
-      cpSync(join(root, 'python'), pyDir, {
-        recursive: true,
-        filter: src => !PYTHON_COPY_SKIP.has(basename(src)) && !src.endsWith('.egg-info'),
-      });
-      const binDir = join(pyDir, 'pdd_cli', '_bin');
-      mkdirSync(binDir, { recursive: true });
-      for (const bin of NATIVE_BINARIES) {
+      return [platform, NATIVE_BINARIES.map(bin => {
         const file = `${bin}${platform.ext}`;
         validateBinaryHeader(join(srcBinDir, file), platform);
-        copyFileSync(join(srcBinDir, file), join(binDir, file));
-        chmodSync(join(binDir, file), 0o755);
-      }
-      execFileSync(python, ['-m', 'build', '--wheel', '--outdir', outResolved, `-C--build-option=--plat-name=${platform.pypiTag}`, pyDir], {
-        env: { ...env, PYTHONDONTWRITEBYTECODE: '1' },
-        stdio: ['ignore', 'inherit', 'inherit'],
-      });
-    }
+        return [join(srcBinDir, file), file];
+      })];
+    });
+    for (const [platform, binaries] of staged) buildWheel(platform.platformKey, binaries, platform.pypiTag);
+    buildWheel('any', [], null);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

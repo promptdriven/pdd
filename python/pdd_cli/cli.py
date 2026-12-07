@@ -4,25 +4,64 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import platform
+import re
 import signal
 import subprocess
 import sys
 from typing import Mapping, Sequence
 
+from . import __version__
+
 PACKAGE_ROOT = Path(__file__).resolve().parent
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def _release_tag() -> str:
+    # PEP 440 `0.1.65rc1` -> release tag `alpha-v0.1.65-rc.1`.
+    labels = {"a": "alpha", "b": "beta", "rc": "rc"}
+    semver = re.sub(r"(a|b|rc)(\d+)$", lambda m: f"-{labels[m.group(1)]}.{m.group(2)}", __version__)
+    return f"alpha-v{semver}"
+
+
+def _no_native_build(command: str) -> int:
+    sys.stderr.write(
+        f"{command}: pdd has no native build for this platform ({platform.system()} {platform.machine()}); "
+        "build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd "
+        f"--tag {_release_tag()} pdd-cli pdd-accounts\n"
+        "Then run `pip uninstall pdd-cli` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n"
+    )
+    return 1
+
+
+def _end_child_with_launcher(proc: subprocess.Popen) -> None:
+    """On Windows, put the child in a job that closes, and so ends the child, when this launcher ends."""
+    try:
+        import ctypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("user_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", ctypes.c_uint32),
+                        ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("procs", ctypes.c_uint32),
+                        ("affinity", ctypes.c_size_t), ("priority", ctypes.c_uint32), ("scheduling", ctypes.c_uint32)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("sizes", ctypes.c_size_t * 4)]
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        job = kernel32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(ctypes.c_void_p(job), 9, ctypes.byref(info), ctypes.sizeof(info))
+        kernel32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc._handle)))
+    except Exception:  # Best effort: the child still runs without the job.
+        pass
 
 
 def _run(command: str, argv: Sequence[str] | None, env: Mapping[str, str] | None) -> int:
     binary = PACKAGE_ROOT / "_bin" / f"{command}{EXE_SUFFIX}"
     if not binary.is_file():
-        sys.stderr.write(
-            f"{command}: this pdd-cli install has no native binary ({binary} is missing).\n"
-            "pdd-cli ships wheels for macOS (arm64, x64), Linux (x64, arm64) and Windows x64.\n"
-            "Fix: reinstall on one of these platforms (for example `pip install --force-reinstall pdd-cli`),"
-            " or use `npm install -g @promptdriven/pdd`.\n"
-        )
-        return 1
+        return _no_native_build(command)
     args = [str(binary), *(sys.argv[1:] if argv is None else argv)]
     child_env = dict(os.environ if env is None else env)
     child_env["PDD_LAUNCHER"] = "pypi-native"
@@ -33,7 +72,10 @@ def _run(command: str, argv: Sequence[str] | None, env: Mapping[str, str] | None
         # The child gets Ctrl+C itself and decides how to stop.
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            code = subprocess.run(args, env=child_env).returncode
+            proc = subprocess.Popen(args, env=child_env)
+            if os.name == "nt":
+                _end_child_with_launcher(proc)
+            code = proc.wait()
         finally:
             signal.signal(signal.SIGINT, previous)
     except OSError as exc:
