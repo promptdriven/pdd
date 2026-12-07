@@ -28,16 +28,12 @@ The [product guide](../skills/pdd/references/product.md) covers the product map 
 | `product/plan.md` | Boundaries, planned runs, `After every tap` operations, the prompt inventory and optional `Through:`, `Base:` and `Issue:` settings |
 | `prompts/<part>/*.prompt.md` | Plain-English prompts with links to exact contract sections under `## Dependencies`, such as `../../contracts/orders.md#order` |
 | `contracts/world.md` | An index of contract files and a `Who writes what` table that links world keys to their records |
-| `contracts/<topic>.md` | An `## Entity map` section and a table of fields and rules for each record or message |
+| `contracts/<topic>.md` | An authored Mermaid `erDiagram` under `## Entity map` and field and rule tables under `## Records` and `## Messages` |
 | `contracts/seed-world.json` | Starting data for runs and tests |
-| `product/architecture.md` | Sections for the whole product, each part and saved data, plus journeys and design rules |
-
-Until automatic drawing ships, leave *To be drawn by PDD* under `## Entity map`
-and the first three architecture headings. Write the journeys and design rules now.
+| `product/architecture.md` | Free-form Markdown you write with a system overview, an optional sketch, journeys and design rules. PDD preserves this file. |
 
 Keep Stories in `user_stories/`, checks in `test/`, and screen references in
-`views/`. Multi-part product mode uses `app/maps/` until the runtime builds
-those maps.
+`views/`. Keep the part maps for multi-part product mode in `app/maps/`.
 
 `plan PR` means `product/plan.md` is present on the integration base branch.
 Planned-run needs wait for the implementation PR to merge by default, or for the
