@@ -20,7 +20,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 
 ## All commands
 
-The command tables on this page come from the command catalog of pdd. To refresh them, run `node scripts/generate-cli-docs.mjs`. Do not edit them by hand.
+The command tables on this page come from the command catalog of pdd. To refresh them, run `PDD_WRITE_CLI_DOCS=1 cargo test -p pdd-cli --test docs`. Do not edit them by hand.
 
 | Group | Commands |
 |---|---|

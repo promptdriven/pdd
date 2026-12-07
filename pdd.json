@@ -20,7 +20,7 @@
           "src/setup/**",
           "python/pdd_cli/**"
         ],
-        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/cloud-tool-subcommands.test.mjs test/cli.test.mjs test/docs-commands.test.mjs test/project-setup.test.mjs test/update-sync.test.mjs"
+        "run": "node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test test/cloud-tool-subcommands.test.mjs test/cli.test.mjs test/project-setup.test.mjs test/update-sync.test.mjs"
       },
       {
         "id": "agy-account-client",
@@ -63,7 +63,8 @@
           "src/pdd-claude.mjs",
           "src/codex-limits.mjs"
         ],
-        "run": "node scripts/verify-accounts-pty.mjs --offline"
+        "run": "cargo test --locked -p pdd-accounts --test wrappers_and_pty_harness",
+        "needs": ["cargo", "loopback"]
       },
       {
         "id": "accounts-list",

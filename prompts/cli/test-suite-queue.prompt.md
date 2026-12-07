@@ -1,9 +1,9 @@
 # Shared full-suite queue
 
 Own `src/test-suite-queue.mjs`, `src/shared/suite-executor.mjs`, the compatibility entrypoint
-`scripts/vm-suite-lock.sh`, `src/test-suite-entry.mjs` and the detached native
-recorder `src/test-suite-recorder.mjs`, full-suite execution and validation
-state selection in `scripts/vm-suite.sh`, and evidence adapter
+`src/test-suite-entry.mjs` and the detached native
+recorder `src/test-suite-recorder.mjs`, the VM full suite `scripts/vm-suite.sh` and its
+lock `scripts/vm-suite-lock.sh` (see VM full suite below), and evidence adapter
 `src/validation-evidence.mjs`. This queue bounds full-suite resource use for all
 repositories and parallel workflow runs on one machine. It runs only an explicit
 operator or worker command; it does not schedule tests or approve publication.
@@ -55,9 +55,9 @@ Reject relative paths, blank commands and invalid timeouts before execution.
 Timeout is an integer of 1 to 120 minutes, default 30, measured only after admission.
 A timeout of 0 means no time limit (`timeoutMs` 0: `executeSuite` starts no timer), for a
 caller that watches the run itself.
-The compatibility script accepts `--check` without executing, uses `SUITE` when
+Without arguments, `src/test-suite-entry.mjs` accepts `--check` without executing, uses `SUITE` when
 nonblank, otherwise `POCKET_BROWSER_BIN=/usr/bin/google-chrome npm test`, and
-returns the child's status. `src/test-suite-entry.mjs` also accepts direct CLI
+returns the child's status. It also accepts direct CLI
 arguments `[suite] --command COMMAND [--timeout MIN]` (running `runTestSuite`
 directly with default timeout 30, or 0 for no time limit, returning exit code 2
 with an actionable diagnostic when `--command` or `--timeout` is invalid), so
@@ -66,20 +66,37 @@ log lines and history file at `PDD_VM_SUITE_LOCK.history`, else
 `HOME/.local/state/pdd/vm-suite/fullsuite.lock.history`. An explicit legacy lock
 path still needs an existing writable parent; the default log parent is created. No GitHub writes, private paths or live agent calls.
 
-`scripts/vm-suite.sh` runs `node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test`
-with TAP reporting and concurrency 4 across the test files discovered recursively
-by `scripts/list-tests.mjs` in its isolated checkout so offline unit tests run
-with isolated test homes and fail fast on accidental non-loopback network calls.
+## VM full suite
 
-Both VM scripts preserve a nonempty caller `PDD_STATE_DIR`. Otherwise they set
-it to `PDD_SUITE_QUEUE.state` when a nonempty queue selector is supplied, or
-`LOCK.queue.state` beside the resolved compatibility lock (including its default).
-This is the caller state for durable validation logs, separate from the temporary
-child state below. Retain these logs after suite cleanup, including nonzero exits.
-Without a caller state override, an external lock and queue keep both scripts
-from writing into the caller HOME; legacy history remains beside the selected lock. `--check` creates no validation
-logs. Factory and test callers must keep their state inside their disposable
-fixture; tests of the HOME state fallback may use their private HOME explicitly.
+The VM scripts need only bash, coreutils `flock` and `timeout`, Git, `gh`, cargo and Node; they
+never load `src/`. `scripts/vm-suite-lock.sh` runs `SUITE` with `bash -c` while it holds an
+exclusive `flock` on the lock file `PDD_VM_SUITE_LOCK` (absolute, in an existing writable
+folder; default `HOME/.local/state/pdd/vm-suite/fullsuite.lock`, folder made if missing), so one
+suite runs at a time on the machine and later callers wait. It prints `queued HH:MM:SS in CWD`,
+then `started ...` and `finished ... exit N in CWD` (Los Angeles time), and appends the last two
+to `LOCK.history`. It stops the suite's process group after `PDD_VM_SUITE_TIMEOUT_MIN` minutes
+(default 60) and returns the suite's status. `--check` only checks the lock folder. A blank
+`SUITE` exits 2.
+
+`scripts/vm-suite.sh <full commit SHA>` fetches exactly that commit into a fresh checkout under a
+temporary run folder (printed first; logs stay there) and, under the lock, runs these steps with
+`env -i`: an empty temporary `HOME`, `PDD_STATE_DIR` and `TMPDIR`, the caller `PATH` plus
+`CARGO_HOME/bin`, the caller `CARGO_HOME`, `RUSTUP_HOME` and npm cache, and one shared
+`CARGO_TARGET_DIR` (`PDD_VM_SUITE_TARGET_DIR`, default `HOME/.cache/pdd-vm-suite/target`). No
+caller credentials reach the steps. Steps: `cargo fmt --all --check`; `cargo clippy --locked
+--workspace --all-targets -- -D warnings`; `cargo test --locked --workspace`; `npm ci`, then
+`npm run test:tooling` (the JS tests of the npm launcher, PyPI and release tooling); a release
+build of the four binaries staged as this machine's npm platform package, paired with the packed
+root package, then `scripts/evidence-run.mjs` with `scripts/evidence/public.suite.mjs`
+(base: the released `@promptdriven/pdd@latest`). A failed step does not stop the later steps,
+except that the JS tests need `npm ci` and the evidence run needs its packages.
+
+It sums the counts: cargo `test result:` lines, the final top-level TAP `# pass`/`# fail`/
+`# cancelled`/`# skipped`/`# todo` lines, and the evidence `Verdict:` line (not-proved counts as
+skipped). A step without counts counts as one check, and a failed step counts at least one
+failure. It posts the `vm-suite` commit status (`success` only when the lock run exited 0 and
+nothing failed; description `PASSED/TOTAL, FAILED failed`) with the caller's `gh` login, and
+exits nonzero unless success. If no step ran, it posts nothing and exits 1.
 
 ## Clean suite environment
 
