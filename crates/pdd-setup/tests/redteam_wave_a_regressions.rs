@@ -1110,9 +1110,15 @@ fn doctor_needs_no_node_for_a_pypi_wheel_install() {
     fs::set_permissions(&pdd_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), tmp.path().join("no-node").to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        tmp.path().join("no-node").to_string_lossy().into_owned(),
+    );
     env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
-    env.insert("PDD_PACKAGE_ROOT".to_string(), pkg.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        pkg.to_string_lossy().into_owned(),
+    );
     let report = collect_doctor_report(&DoctorOptions {
         package_root: Some(&pkg),
         current_bin: Some(&pdd_bin),
@@ -1132,7 +1138,10 @@ fn doctor_needs_no_node_for_a_pypi_wheel_install() {
     assert_eq!(report.checks.runtime.node_version, None);
     assert!(report.checks.runtime.node_compatible, "{report:?}");
     assert!(
-        !report.findings.iter().any(|f| f.code == "node-incompatible"),
+        !report
+            .findings
+            .iter()
+            .any(|f| f.code == "node-incompatible"),
         "{:?}",
         report.findings
     );
