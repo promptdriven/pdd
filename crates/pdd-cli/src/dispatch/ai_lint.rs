@@ -428,10 +428,9 @@ fn parse_verifier_decisions(raw_verifier: &Value) -> Option<Vec<VerifierDecision
         let unwrapped =
             extract_json_object(s, |doc| doc.get("decisions").is_some_and(Value::is_array))?;
         unwrapped.get("decisions")?.as_array()?.clone()
-    } else if let Some(obj) = raw_verifier.as_object() {
-        obj.get("decisions")?.as_array()?.clone()
     } else {
-        return None;
+        let obj = raw_verifier.as_object()?;
+        obj.get("decisions")?.as_array()?.clone()
     };
 
     let mut out = Vec::with_capacity(arr.len());
