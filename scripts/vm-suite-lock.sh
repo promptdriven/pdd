@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Prompt: prompts/cli/test-suite-queue.prompt.md
-# Shared full-suite queue: machine-sized check slots, first come first served.
-# Usage: cd <clone> && <pdd checkout>/scripts/vm-suite-lock.sh > <log> 2>&1
-# SUITE is the command to run. Without SUITE, it runs the plain suite: npm test with Chrome.
+# Shared full-suite lock: one suite at a time on this machine, waiting callers queue on the lock.
+# Usage: cd <clone> && SUITE='<command>' <pdd checkout>/scripts/vm-suite-lock.sh > <log> 2>&1
 # PDD_VM_SUITE_LOCK is the lock file that the jobs on the VM share. It must be an absolute path
 # in a folder that exists. Default: ~/.local/state/pdd/vm-suite/fullsuite.lock (made if missing).
-# Validation logs use PDD_STATE_DIR when nonempty; otherwise PDD_SUITE_QUEUE.state,
-# or LOCK.queue.state beside the resolved lock. Logs survive child HOME/state cleanup.
-# By default, an external lock/queue keeps validation state outside HOME.
+# The queued/started/finished lines also go to LOCK.history. SUITE runs with `bash -c` and
+# stops after PDD_VM_SUITE_TIMEOUT_MIN minutes (default 60).
 # --check: check the lock folder only, then exit.
+set -uo pipefail
 if [ -n "${PDD_VM_SUITE_LOCK:-}" ]; then
   L=$PDD_VM_SUITE_LOCK
 else
@@ -20,7 +19,19 @@ if [ ! -d "$(dirname "$L")" ] || [ ! -w "$(dirname "$L")" ]; then
   echo "vm-suite-lock: lock folder not found or not writable: $(dirname "$L")" >&2
   exit 1
 fi
-export PDD_STATE_DIR="${PDD_STATE_DIR:-${PDD_SUITE_QUEUE:-$L.queue}.state}"
-umask 022
-# The packaged queue is shared with pdd workflow suite, across repositories and profiles.
-exec node "$(cd "$(dirname "${BASH_SOURCE[0]}")/../src" && pwd)/test-suite-entry.mjs" "${1:-}"
+[ "${1:-}" = --check ] && exit 0
+if [ -z "${SUITE//[[:space:]]/}" ]; then
+  echo 'vm-suite-lock: SUITE is empty. Set SUITE to the command to run.' >&2
+  exit 2
+fi
+minutes=${PDD_VM_SUITE_TIMEOUT_MIN:-60}
+stamp() { TZ=America/Los_Angeles date +%H:%M:%S; }
+log() { printf '%s\n' "$1"; printf '%s\n' "$1" >> "$L.history"; }
+exec 9>>"$L" || exit 1
+printf 'queued %s in %s\n' "$(stamp)" "$PWD"
+flock 9 || exit 1
+log "started $(stamp) in $PWD"
+status=0
+timeout --kill-after=30s "${minutes}m" bash -c "$SUITE" 9>&- || status=$?
+log "finished $(stamp) exit $status in $PWD"
+exit "$status"

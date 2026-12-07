@@ -23,7 +23,7 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const NATIVE_BINARIES = Object.freeze(['pdd', 'pdd-codex', 'pdd-claude', 'pdd-agy']);
 
-// Keep aligned 1-to-1 with src/shared/native-launcher.mjs (PLATFORM_MAP) and .github/workflows/rust-matrix.yml.
+// Keep aligned 1-to-1 with bin/launcher.mjs (TARGETS) and .github/workflows/rust-matrix.yml.
 // `pypiTag` is the platform tag of the matching pdd-cli wheel (scripts/sync-pypi-version.mjs --build-wheels);
 // the static musl Linux binaries get one wheel tagged for both glibc (manylinux) and Alpine (musllinux).
 // Tags are listed in the sorted order `wheel tags` writes into the file name.

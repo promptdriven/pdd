@@ -164,7 +164,7 @@ test('corrupt queue ownership cannot admit a suite command', async t => {
   assert.equal(await f.run(1), 1); assert.equal(f.started.length, 0);
 });
 
-test('separate CLI processes and the compatibility script share the same three native slots', async t => {
+test('separate CLI processes and the compatibility entrypoint share the same three native slots', async t => {
   const root = mkdtempSync(join(tmpdir(),'pdd-native-suite-')), queue = join(root,'queue'), children = [];
   t.after(async () => {
     for (const item of children) if (!item.ended) item.child.kill('SIGTERM');
@@ -179,7 +179,7 @@ test('separate CLI processes and the compatibility script share the same three n
   for (let index=1; index<=5; index++) {
     const cwd=join(root,`repo-${index}`), home=join(root,`profile-${index}`); mkdirSync(cwd); mkdirSync(home);
     const env={...process.env, HOME:home, PDD_SUITE_QUEUE:queue, PDD_VM_SUITE_LOCK:undefined, SUITE:command};
-    const child=index===5 ? spawn('/bin/bash',[resolve('scripts/vm-suite-lock.sh')],{cwd,env})
+    const child=index===5 ? spawn(process.execPath,[resolve('src/test-suite-entry.mjs')],{cwd,env})
       : spawn(process.execPath,[resolve('src/test-suite-entry.mjs'),'suite','--command',command],{cwd,env});
     const item={child,cwd,output:'',ended:false}; child.stdout.on('data',value=>item.output+=value); child.stderr.on('data',value=>item.output+=value);
     item.done=new Promise(done=>child.once('close',code=>{item.ended=true;done(code);})); children.push(item);

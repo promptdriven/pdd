@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_MAP } from '../src/shared/native-launcher.mjs';
+import { TARGETS } from '../bin/launcher.mjs';
 import {
   buildOptionalDependenciesMap,
   buildPlatformManifest,
@@ -52,16 +52,11 @@ function makeSyntheticBinary(platform, tag = 'bin') {
   return buf;
 }
 
-test('NATIVE_PLATFORMS stays aligned 1-to-1 with src/shared/native-launcher.mjs PLATFORM_MAP', () => {
-  const launcherKeys = Object.keys(PLATFORM_MAP).sort();
-  const stageKeys = NATIVE_PLATFORMS.map(p => p.platformKey).sort();
-  assert.deepEqual(stageKeys, launcherKeys);
-
+test('NATIVE_PLATFORMS stays aligned 1-to-1 with the npm launcher targets', () => {
+  assert.deepEqual(NATIVE_PLATFORMS.map(p => p.platformKey).sort(), [...TARGETS].sort());
   for (const p of NATIVE_PLATFORMS) {
-    const entry = PLATFORM_MAP[p.platformKey];
-    assert.equal(p.npmPkg, entry.pkg, `npm package mismatch for ${p.platformKey}`);
-    assert.equal(p.target, entry.target, `Rust target mismatch for ${p.platformKey}`);
-    assert.equal(p.ext, entry.ext, `extension mismatch for ${p.platformKey}`);
+    assert.equal(p.npmPkg, `@promptdriven/pdd-${p.platformKey}`, `npm package mismatch for ${p.platformKey}`);
+    assert.equal(p.ext, p.os === 'win32' ? '.exe' : '', `extension mismatch for ${p.platformKey}`);
   }
 });
 

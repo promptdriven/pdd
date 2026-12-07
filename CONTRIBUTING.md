@@ -38,7 +38,7 @@ Run the full suite, architecture check, and CLI docs check:
 ```sh
 npm test
 npm run check:arch
-node scripts/generate-cli-docs.mjs --check
+cargo test -p pdd-cli --test docs
 ```
 
 `npm test` is 100% offline — it needs no account, no live service, and no AI calls.
@@ -56,8 +56,8 @@ Keep changes small, and keep prompts, tests, and code in the same PR. Never comm
 
 ## Changing docs
 
-- Docs describe `pdd` as it works today — history and change notes go in GitHub release notes (`test/docs-first-time.test.mjs` enforces this).
-- Command tables in `docs/cli.md` are generated. After editing `src/command-catalog.mjs`, run `node scripts/generate-cli-docs.mjs`.
+- Docs describe `pdd` as it works today — history and change notes go in GitHub release notes (`cargo test -p pdd-cli --test docs` enforces this).
+- Command tables in `docs/cli.md` are generated. After editing `crates/pdd-cli/src/catalog/routes.rs`, run `PDD_WRITE_CLI_DOCS=1 cargo test -p pdd-cli --test docs`.
 - When adding a new page under `docs/`, also add it to `docs/index.md` and to `"files"` in `package.json`.
 
 ## License
