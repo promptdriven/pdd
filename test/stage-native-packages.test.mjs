@@ -251,7 +251,7 @@ test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rus
   assert.equal(checkVersionParity({ root: sandbox, tag: 'v0.2.0' }).ok, true);
 });
 
-test('release.yml wires Stage B 5-platform build, platform-first npm publish, GitHub assets, and native/rollback verification', () => {
+test('release.yml wires Stage B 5-platform build, platform-first npm publish, GitHub assets, and native verification', () => {
   const workflow = readFileSync(join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
   assert.match(workflow, /^\s*build-native:\s*\n/m);
   for (const key of ['darwin-arm64', 'darwin-x64', 'linux-x64-musl', 'linux-arm64-musl', 'win32-x64']) {
@@ -262,6 +262,7 @@ test('release.yml wires Stage B 5-platform build, platform-first npm publish, Gi
   assert.match(workflow, /^\s*publish-npm:\s*\n[\s\S]*?needs:\s*\[build,\s*verify,\s*publish-npm-platforms\]/m);
   assert.match(workflow, /^\s*publish-github-assets:\s*\n[\s\S]*?gh release upload/m);
   assert.match(workflow, /PDD_REQUIRE_RUST=1/);
-  assert.match(workflow, /PDD_USE_JS=1/);
+  // The npm package has no JavaScript CLI to roll back to; verify pairs the root with its platform package.
+  assert.match(workflow, /with-local-native\.mjs/);
   assert.match(workflow, /pypi\.org\/simple\/pdd-cli\//);
 });
