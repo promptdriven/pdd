@@ -1767,3 +1767,40 @@ pub fn save_door_case_to_repo(
     write_atomic(&full, format!("{serialized}\n").as_bytes())?;
     Ok(format!("Saved case to {rel_test_path}."))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_route_query_keys_keep_one_stable_order() {
+        let names = ["q", "page", "limit", "sort", "a", "zone", "m", "b"];
+        let props: Map<String, Value> = names
+            .iter()
+            .map(|n| (n.to_string(), serde_json::json!({ "type": "string" })))
+            .collect();
+        let entry = HttpRouteEntry {
+            method: "GET".into(),
+            path: "/x".into(),
+            entry_path: "prompts/x.prompt.md".into(),
+            operation: "get".into(),
+            input_schema: serde_json::json!({
+                "properties": { "query": { "properties": Value::Object(props) } }
+            }),
+        };
+        let query = names.map(|n| format!("{n}=1")).join("&");
+        let input = build_http_route_input(
+            &entry,
+            &HashMap::new(),
+            "/x",
+            Some(&query),
+            &Map::new(),
+            "",
+        )
+        .unwrap();
+        let keys: Vec<&String> = input["query"].as_object().unwrap().keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+}
