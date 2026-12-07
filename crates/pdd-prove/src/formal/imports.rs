@@ -1131,10 +1131,9 @@ impl CmdEvaluator<'_> {
             m.end() - 1
         } else if expr.starts_with('[') || expr.starts_with('(') {
             0
-        } else if let Some(rest) = expr.strip_prefix("vec!") {
-            expr.len() - rest.trim_start().len()
         } else {
-            return None;
+            let rest = expr.strip_prefix("vec!")?;
+            expr.len() - rest.trim_start().len()
         };
         if find_matching_close(expr, body_start) != Some(expr.len()) {
             return None;
