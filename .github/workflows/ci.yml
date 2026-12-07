@@ -7,6 +7,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_set:
+        description: 'Also run the release-set jobs (pnpm, Volta, macOS) on this ref'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -36,7 +42,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
-          HAS_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:release') }}
+          HAS_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:release') || inputs.release_set == true }}
         run: |
           set -euo pipefail
           rust=false
