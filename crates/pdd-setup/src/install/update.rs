@@ -287,7 +287,9 @@ fn run_npm_action(
         spec,
         env,
     );
-    if repairing {
+    // The native program lives in an optional platform package. Ask for it on every install,
+    // so an `omit=optional` npm config cannot leave the updated pdd without it.
+    if repairing || action == "install" {
         invocation
             .args
             .insert(invocation.args.len() - 1, "--include=optional".to_string());
@@ -1378,8 +1380,14 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
             }
         });
 
-    if repair_current && npm_native_installed(&target_pkg_root) != Some(true) {
-        let reason = format!("npm reinstalled pdd {to_version}, but the native engine is still unavailable. Check the platform package and retry pdd update.");
+    // npm can still skip the platform package (for example a failed optional download).
+    // Without it the new pdd cannot start, so stop with the exact command that repairs it.
+    if cli_updated && npm_native_installed(&target_pkg_root) == Some(false) {
+        let fix = format!(
+            "{} --include=optional",
+            format_npm_install_command(&install, &format!("@promptdriven/pdd@{to_version}"))
+        );
+        let reason = format!("npm installed pdd {to_version}, but its native package is missing, so pdd cannot start. Run: {fix}");
         return CliUpdateResult {
             cli_updated,
             ..fail(stderr, &reason, Some(current_version), Some(to_version))

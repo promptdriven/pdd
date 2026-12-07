@@ -47,7 +47,10 @@ export function problemMessage(command, found, root = PACKAGE_ROOT) {
 
 // Starts the native command and sets process.exitCode to its exit code.
 export function run(command, args, extraEnv = {}) {
-  const env = { ...process.env, ...extraEnv };
+  // Only agy launches get the launcher pid; never pass on a parent pdd's value.
+  const env = { ...process.env };
+  delete env.PDD_AGY_LAUNCHER_PID;
+  Object.assign(env, extraEnv);
   const found = findNative(command, { env });
   if (!found.path) {
     process.stderr.write(problemMessage(command, found));

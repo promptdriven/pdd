@@ -949,7 +949,7 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
                     assert!(!args
                         .iter()
                         .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
-                    assert_eq!(args.iter().any(|arg| arg == "--include=optional"), repair);
+                    assert!(args.iter().any(|arg| arg == "--include=optional"), "{args:?}");
                     if repair {
                         write_bin(b"#!/bin/sh\nexit 0\n");
                     }
@@ -1184,11 +1184,117 @@ fn doctor_on_pypi_native_install_never_requires_node() {
             spawn_override: None,
         });
         assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+        let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
+        assert!(text.contains("native binary"), "{text}");
+        assert!(!text.contains("Node not found"), "{text}");
         assert!(
             !report.findings.iter().any(|f| f.message.contains("Node")
                 || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
             "{node:?}: {:?}",
             report.findings
         );
+    }
+}
+
+// An `omit=optional` npm config can leave the updated pdd without its platform package.
+// pdd update asks for it, and if it is still missing it stops with the exact fix.
+#[test]
+fn npm_update_requires_the_platform_package_after_install() {
+    use std::cell::RefCell;
+
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        _ => return,
+    };
+    for npm_keeps_native in [true, false] {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version("0.1.64");
+        let native_dir = package
+            .join("node_modules/@promptdriven")
+            .join(format!("pdd-{platform}"));
+        let native_bin = native_dir.join("bin").join(binary);
+        let write_native = || {
+            fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
+            fs::write(native_dir.join("package.json"), "{}").unwrap();
+            fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_native();
+
+        let installs = RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            let script = match args[0].as_str() {
+                "view" => "printf '%s\\n' '\"0.1.65\"'".to_string(),
+                "install" => {
+                    installs.borrow_mut().push(args.to_vec());
+                    // npm replaces the package; with optional packages off it drops the native one.
+                    fs::remove_dir_all(&native_dir).unwrap();
+                    if npm_keeps_native {
+                        write_native();
+                    }
+                    write_version("0.1.65");
+                    "exit 0".into()
+                }
+                other => panic!("unexpected npm action {other}"),
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        let installs = installs.borrow();
+        assert_eq!(installs.len(), 1, "{installs:?}");
+        assert!(installs[0].iter().any(|a| a == "--include=optional"), "{installs:?}");
+        assert_eq!(result.cli_updated, true);
+        if npm_keeps_native {
+            assert_eq!(result.exit_code, 0, "{err}");
+        } else {
+            assert_eq!(result.exit_code, 1, "{err}");
+            assert!(err.contains("native package is missing"), "{err}");
+            assert!(
+                err.contains("@promptdriven/pdd@0.1.65 --include=optional"),
+                "{err}"
+            );
+        }
     }
 }

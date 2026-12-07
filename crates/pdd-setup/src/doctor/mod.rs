@@ -559,7 +559,7 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
         .find(|i| i.is_current)
         .map(|i| i.path.as_str())
         .unwrap_or(&runtime.current_bin);
-    let is_native = runtime.install_kind == "native-binary";
+    let is_native = matches!(runtime.install_kind.as_str(), "native-binary" | "pypi");
     let node = runtime
         .node_version
         .as_deref()

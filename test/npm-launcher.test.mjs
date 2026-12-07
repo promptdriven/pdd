@@ -63,6 +63,14 @@ test('pdd agy passes the launcher process id; other pdd commands do not', t => {
   fakeNative(dir, 'pdd');
   assert.match(launch('pdd.mjs', ['agy', '--pdd-help'], { PDD_NATIVE_BIN_DIR: dir }).stdout, /agy_pid=\d+ /);
   assert.match(launch('pdd.mjs', ['status'], { PDD_NATIVE_BIN_DIR: dir }).stdout, /agy_pid= /);
+  // A value inherited from a parent pdd agy is dropped for other commands and replaced for agy.
+  for (const command of ['pdd-codex', 'pdd-claude']) fakeNative(dir, command);
+  for (const [file, args] of [['pdd.mjs', ['status']], ['pdd-codex.mjs', []], ['pdd-claude.mjs', []]]) {
+    assert.match(launch(file, args, { PDD_NATIVE_BIN_DIR: dir, PDD_AGY_LAUNCHER_PID: '424242' }).stdout, /agy_pid= /, file);
+  }
+  const agy = launch('pdd.mjs', ['agy'], { PDD_NATIVE_BIN_DIR: dir, PDD_AGY_LAUNCHER_PID: '424242' }).stdout;
+  assert.match(agy, /agy_pid=\d+ /);
+  assert.doesNotMatch(agy, /agy_pid=424242 /);
 });
 
 test('PDD_NATIVE_BIN selects the pdd program and inherited launcher variables are replaced', t => {
