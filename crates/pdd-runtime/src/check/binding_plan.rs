@@ -5,6 +5,7 @@
 use pdd_core::discovery::{
     plain_prose_section_calls, prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest,
 };
+use pdd_core::ownership::changed_map::BINDINGS_FILE_LIMIT;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_basename, posix_dirname};
 use regex::Regex;
@@ -1055,7 +1056,7 @@ pub fn build_binding_coverage(
         });
     }
     let ReadStatus::Ok(bytes) =
-        read_regular_bytes(root, "pdd-bindings.json", DEFAULT_MAX_FILE_BYTES, false)
+        read_regular_bytes(root, "pdd-bindings.json", BINDINGS_FILE_LIMIT, false)
     else {
         return serde_json::json!({
             "available": false,
