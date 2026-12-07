@@ -194,6 +194,8 @@ fn pr3765_local_lint_refuses_step_ref_inside_scenario_checks() {
             trust_working_tree: false,
             include_svg: true,
             include_upstream: false,
+            max_warnings: None,
+            warning_baseline: None,
         },
         &mut out,
         &mut err,
