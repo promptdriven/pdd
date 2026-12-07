@@ -1058,3 +1058,47 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         );
     }
 }
+
+// A PyPI wheel runs the native binary with no Node at all. Doctor must not ask for Node.
+#[test]
+fn doctor_on_pypi_native_install_never_requires_node() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let pkg = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
+    let native = pkg.join("_bin/pdd");
+    write_fake_native_binary(&native, b"\x7fELF");
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), tmp.path().join("venv/bin").to_string_lossy().into_owned());
+    env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
+    env.insert("PDD_PACKAGE_ROOT".to_string(), pkg.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+    for node in [None, Some("v18.19.0")] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg),
+            current_bin: Some(&native),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("Node") || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
+}
