@@ -413,7 +413,10 @@ fn running_native_binary_reports_its_own_version_without_package_json() {
     let pkg_root = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
     fs::create_dir_all(&pkg_root).unwrap();
     let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), tmp.path().to_string_lossy().into_owned());
+    env.insert(
+        "HOME".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
     env.insert("PATH".to_string(), "/nonexistent".to_string());
     let spawn_fn = |_: &str, _: &[String], cwd: &Path, env: &BTreeMap<String, String>, _: u64| {
         run_direct_command("true", &[], cwd, env, 1_000)
@@ -456,7 +459,10 @@ fn pypi_console_script_is_the_same_install_as_the_wheel_native_binary() {
     let make_venv = |prefix: &Path| {
         let pkg = prefix.join("lib/python3.12/site-packages/pdd_cli");
         make_exec(&pkg.join("_bin/pdd"), "\x7fELF native pdd");
-        let script = format!("#!{}/bin/python3\nfrom pdd_cli.cli import main\n", prefix.display());
+        let script = format!(
+            "#!{}/bin/python3\nfrom pdd_cli.cli import main\n",
+            prefix.display()
+        );
         make_exec(&prefix.join("bin/pdd"), &script);
         pkg
     };
@@ -506,6 +512,9 @@ fn pypi_console_script_is_the_same_install_as_the_wheel_native_binary() {
         // Another venv's pdd-cli stays a separate install.
         let others: Vec<_> = diag.installs.iter().filter(|i| !i.is_current).collect();
         assert_eq!(others.len(), 1, "{venv}: {diag:?}");
-        assert!(others[0].path.starts_with(&*other.to_string_lossy()), "{diag:?}");
+        assert!(
+            others[0].path.starts_with(&*other.to_string_lossy()),
+            "{diag:?}"
+        );
     }
 }

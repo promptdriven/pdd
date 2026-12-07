@@ -258,7 +258,8 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
         .or_else(|| {
             // The running binary knows its own version (a PyPI wheel has no package.json).
             let running = std::env::current_exe().ok().and_then(|p| safe_realpath(&p));
-            (running.as_deref() == Some(current_real.as_path())).then(|| BUNDLED_VERSION.to_string())
+            (running.as_deref() == Some(current_real.as_path()))
+                .then(|| BUNDLED_VERSION.to_string())
         })
         .or_else(|| {
             if opts.package_root.is_none() {
