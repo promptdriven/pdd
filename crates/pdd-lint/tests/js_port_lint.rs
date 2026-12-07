@@ -592,12 +592,11 @@ fn project_lint_config_loads_rules_disable_notes_and_refuses_invalid() {
         );
     }
 
-    for bad in [json!({"lint": {"rules": {"prompt-missing-title": "fatal"}}})] {
-        let c = load_project_lint_config_from_value(&bad);
-        assert!(c.is_configured());
-        assert_eq!(c.config_errors().len(), 1, "{bad}");
-        assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
-    }
+    let bad = json!({"lint": {"rules": {"prompt-missing-title": "fatal"}}});
+    let c = load_project_lint_config_from_value(&bad);
+    assert!(c.is_configured());
+    assert_eq!(c.config_errors().len(), 1, "{bad}");
+    assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
 
     let bad_json = tempdir().unwrap();
     fs::write(bad_json.path().join("pdd.json"), "{ \"lint\": ").unwrap();
