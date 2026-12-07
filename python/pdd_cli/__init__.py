@@ -1,3 +1,3 @@
 """PyPI package for the native pdd CLI."""
 
-__version__ = "0.1.64"
+__version__ = "0.1.65"
