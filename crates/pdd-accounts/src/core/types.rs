@@ -60,7 +60,8 @@ pub struct CloudAccountsError {
     message: String,
     status: u16,
     code: String,
-    payload: Option<Value>,
+    // Boxed: keeps the error small (clippy::result_large_err).
+    payload: Option<Box<Value>>,
     exit_code: i32,
 }
 
@@ -81,7 +82,7 @@ impl CloudAccountsError {
     }
 
     pub fn with_payload(mut self, payload: Option<Value>) -> Self {
-        self.payload = payload;
+        self.payload = payload.map(Box::new);
         self
     }
 
@@ -103,7 +104,7 @@ impl CloudAccountsError {
     }
 
     pub fn payload(&self) -> Option<&Value> {
-        self.payload.as_ref()
+        self.payload.as_deref()
     }
 
     pub fn exit_code(&self) -> i32 {

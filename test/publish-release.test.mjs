@@ -653,7 +653,7 @@ test('#3533 secret redaction, control-char token rejection, strict 404 matching,
   );
 });
 
-test('#3533 subprocess --dry-run and npm_config_dry_run=true build & smoke-test npm + PyPI without mutating git tree', t => {
+test('#3533 subprocess --dry-run and npm_config_dry_run=true build & smoke-test npm, refuse local PyPI wheels, and leave the git tree clean', t => {
   const fixtureDir = createFixtureRepo(t, { version: '0.1.37', tag: 'alpha-v0.1.37' });
   const stubDir = mkdtempSync(join(tmpdir(), 'pdd-publish-stubs-'));
   const decoyPddDir = mkdtempSync(join(tmpdir(), 'pdd-decoy-bin-'));
@@ -680,8 +680,6 @@ test('#3533 subprocess --dry-run and npm_config_dry_run=true build & smoke-test 
       'const mIdx = args.indexOf("-m");',
       'if (mIdx >= 0 && args[mIdx + 1] === "build") {',
       '  const outdir = args[args.indexOf("--outdir") + 1];',
-      '  const srcDir = args[args.length - 1];',
-      '  if (!existsSync(join(srcDir, "pdd_cli", "_bundled", "bin", "pdd.mjs"))) { console.error("missing staged _bundled CLI"); process.exit(1); }',
       '  writeFileSync(join(outdir, "pdd_cli-0.1.37.tar.gz"), "sdist");',
       '  writeFileSync(join(outdir, "pdd_cli-0.1.37-py3-none-any.whl"), "wheel");',
       '  process.exit(0);',
@@ -698,26 +696,24 @@ test('#3533 subprocess --dry-run and npm_config_dry_run=true build & smoke-test 
 
   assert.equal(buildIsolatedPddPath(join(stubDir, 'smoke-bin'), subEnv.PATH).split(delimiter).includes(decoyPddDir), false);
 
-  // Full --dry-run (npm + PyPI)
+  // Full --dry-run: npm passes; the PyPI wheels need every platform's native binaries, so only release.yml builds them.
   const fullDry = spawnSync(process.execPath, [publishScript, '--dry-run', '--root', fixtureDir, '--tag', 'alpha-v0.1.37'], { cwd: fixtureDir, env: subEnv, encoding: 'utf8' });
-  assert.equal(fullDry.status, 0, `stdout:\n${fullDry.stdout}\nstderr:\n${fullDry.stderr}`);
+  assert.equal(fullDry.status, 1, `stdout:\n${fullDry.stdout}\nstderr:\n${fullDry.stderr}`);
   assert.match(fullDry.stdout, /Mode: DRY RUN/);
   assert.match(fullDry.stdout, /npm tarball verified:/);
-  assert.match(fullDry.stdout, /PyPI artifacts built and checked with twine:/);
-  assert.equal(existsSync(join(fixtureDir, 'python', 'pdd_cli', '_bundled')), false);
+  assert.match(fullDry.stderr, /release\.yml[\s\S]*--npm-only/);
   assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: fixtureDir, encoding: 'utf8' }).trim(), '');
 
-  // Finding 2: npm_config_dry_run=true and uppercase NPM_CONFIG_DRY_RUN=true run BOTH npm + PyPI dry-run cleanly.
+  // Finding 2: npm_config_dry_run=true and uppercase NPM_CONFIG_DRY_RUN=true run the npm dry-run cleanly.
   for (const dryEnv of [{ npm_config_dry_run: 'true' }, { NPM_CONFIG_DRY_RUN: 'true' }]) {
     const npmEnvDry = spawnSync(
       process.execPath,
-      [publishScript, '--root', fixtureDir, '--tag', 'alpha-v0.1.37'],
+      [publishScript, '--npm-only', '--root', fixtureDir, '--tag', 'alpha-v0.1.37'],
       { cwd: fixtureDir, env: { ...subEnv, ...dryEnv }, encoding: 'utf8' },
     );
     assert.equal(npmEnvDry.status, 0, `stdout:\n${npmEnvDry.stdout}\nstderr:\n${npmEnvDry.stderr}`);
     assert.match(npmEnvDry.stdout, /Mode: DRY RUN/);
     assert.match(npmEnvDry.stdout, /Detected npm_config_dry_run/);
-    assert.match(npmEnvDry.stdout, /PyPI artifacts built and checked with twine:/);
   }
 
   // Uppercase NPM_CONFIG_NPM_ONLY=true fails closed at the CLI boundary.
@@ -737,7 +733,7 @@ test('#3533 subprocess --dry-run and npm_config_dry_run=true build & smoke-test 
   assert.match(npmOnlyDry.stdout, /Skipping PyPI build and verification \(--npm-only\)/);
 
   const pypiOnlyDry = spawnSync(process.execPath, [publishScript, '--dry-run', '--pypi-only', '--root', fixtureDir, '--tag', 'alpha-v0.1.37'], { cwd: fixtureDir, env: subEnv, encoding: 'utf8' });
-  assert.equal(pypiOnlyDry.status, 0, pypiOnlyDry.stderr);
+  assert.equal(pypiOnlyDry.status, 1);
   assert.match(pypiOnlyDry.stdout, /Skipping npm build and smoke test \(--pypi-only\)/);
 
   writeFileSync(join(fixtureDir, 'dirty.tmp'), 'dirty\n');

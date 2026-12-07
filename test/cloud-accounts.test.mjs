@@ -2510,7 +2510,7 @@ test('3445 T1: isolated pddManagedCodexHome never touches ~/.codex/auth.json, sy
   assert.equal(readFileSync(userAuthFile, 'utf8'), sentinelAuthRaw, '~/.codex/auth.json untouched across entire lifecycle');
 });
 
-test('3445 T2: cold-start default timeouts (20s GET / 15s lease) and 1 bounded retry on timeout/abort for idempotent GET and /v1/accounts/lease', async t => {
+test('3445 T2: default timeouts (20s GET / 15s lease), 1 bounded retry on timeout/abort for GET, and no timeout retry for /v1/accounts/lease', async t => {
   const sb = makeTempSandbox(t, 'https://cloud.example.com');
 
   // 1. GET /v1/accounts retries once on AbortError and succeeds on attempt 2.
@@ -2533,25 +2533,20 @@ test('3445 T2: cold-start default timeouts (20s GET / 15s lease) and 1 bounded r
   assert.equal(getCalls, 2, 'GET /v1/accounts retried once on cold-start abort');
   assert.equal(listRes.accounts.length, 1);
 
-  // 2. POST /v1/accounts/lease retries once on TimeoutError, then throws timeout after 2 total attempts if still timing out.
+  // 2. POST /v1/accounts/lease is not retried on TimeoutError: the timed-out lease may already exist.
   let leaseCalls = 0;
-  const leasedRes = await leaseCloudAccount({ provider: 'codex', updateState: false }, { cwd: sb.cwd, env: sb.env }, {
-    fetch: async () => {
-      leaseCalls += 1;
-      if (leaseCalls === 1) {
+  await assert.rejects(
+    () => leaseCloudAccount({ provider: 'codex', updateState: false }, { cwd: sb.cwd, env: sb.env }, {
+      fetch: async () => {
+        leaseCalls += 1;
         const err = new Error('Timed out');
         err.name = 'TimeoutError';
         throw err;
-      }
-      return new Response(JSON.stringify({
-        state: 'leased',
-        account: { account_id: 'acc_1', label: 'cx-1', provider: 'codex', state: 'ready' },
-        lease: { lease_id: 'lse_1', expires_at: '2026-11-16T22:00:00Z', delivery_mode: 'direct_stripped', codex_auth_json: { auth_mode: 'chatgpt', tokens: { access_token: 'tok', refresh_token: '', id_token: 'id', account_id: 'org_1' } } },
-      }), { status: 200, headers: { 'content-type': 'application/json' } });
-    },
-  });
-  assert.equal(leaseCalls, 2, 'POST /v1/accounts/lease retried once on cold-start timeout');
-  assert.equal(leasedRes.state, 'leased');
+      },
+    }),
+    err => err instanceof CloudAccountsError && err.code === 'timeout',
+  );
+  assert.equal(leaseCalls, 1, 'POST /v1/accounts/lease is not retried after a timeout');
 
   let doubleTimeoutCalls = 0;
   await assert.rejects(
@@ -2565,9 +2560,9 @@ test('3445 T2: cold-start default timeouts (20s GET / 15s lease) and 1 bounded r
     }),
     err => err instanceof CloudAccountsError && err.code === 'timeout',
   );
-  assert.equal(doubleTimeoutCalls, 2, 'bounded at 1 retry (2 total attempts)');
+  assert.equal(doubleTimeoutCalls, 1, 'one lease attempt only');
 
-  // Real wall-clock budget check: 2 attempts under timeoutMs: 120 share one deadline and never take 2x (240ms)!
+  // Real wall-clock budget check: the single lease attempt uses the timeoutMs: 120 deadline and never takes 2x (240ms)!
   let realTimerCalls = 0;
   const wallStart = performance.now();
   await assert.rejects(
@@ -2584,7 +2579,7 @@ test('3445 T2: cold-start default timeouts (20s GET / 15s lease) and 1 bounded r
     err => err instanceof CloudAccountsError && err.code === 'timeout',
   );
   const wallElapsed = performance.now() - wallStart;
-  assert.equal(realTimerCalls, 2, 'both transport attempts executed within shared deadline');
+  assert.equal(realTimerCalls, 1, 'one transport attempt within the deadline');
   assert.ok(wallElapsed < 210, 'shared deadline respected (<210ms)');
 
   // 3. Non-idempotent POST /v1/accounts does NOT retry on AbortError (1 attempt only).

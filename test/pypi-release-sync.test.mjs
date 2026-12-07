@@ -1,19 +1,17 @@
 import './helpers/test-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   checkVersionParity,
   normalizeReleaseTag,
   readPyprojectVersion,
   readPythonInitVersion,
-  resolveProductionDependencies,
   setReleaseVersion,
-  stagePypiBundle,
   syncPypiVersion,
   toPep440Version,
 } from '../scripts/sync-pypi-version.mjs';
@@ -21,7 +19,6 @@ import { npmDistTagForVersion } from '../scripts/publish-release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const syncScript = join(root, 'scripts', 'sync-pypi-version.mjs');
-const pythonPkgRoot = join(root, 'python');
 const PY_NO_BYTECODE_ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
 
 function findPython3() {
@@ -50,6 +47,7 @@ test('#3498 package.json, python/pyproject.toml, and python/pdd_cli/__init__.py 
   assert.match(pyproject, /^pdd\s*=\s*"pdd_cli\.cli:main"/m);
   assert.match(pyproject, /^pdd-codex\s*=\s*"pdd_cli\.cli:main_codex"/m);
   assert.match(pyproject, /^pdd-claude\s*=\s*"pdd_cli\.cli:main_claude"/m);
+  assert.match(pyproject, /^pdd-agy\s*=\s*"pdd_cli\.cli:main_agy"/m);
   assert.match(pyproject, /^\[tool\.setuptools\]\s*\npackages\s*=\s*\["pdd_cli"\]/m);
   assert.doesNotMatch(pyproject, /packages\.find/);
 
@@ -105,7 +103,6 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /INPUT_TAG#refs\/tags\//);
   assert.match(workflow, /\^\[A-Za-z0-9\._-\]\+\$/);
   assert.match(workflow, /sync-pypi-version\.mjs --check/);
-  assert.match(workflow, /sync-pypi-version\.mjs --stage-bundle/);
   assert.match(workflow, /mkdir -p dist\/npm dist\/pypi[\s\S]*npm pack --ignore-scripts --pack-destination dist\/npm/);
   assert.match(workflow, /actions\/upload-artifact@v\d+/);
   assert.match(workflow, /actions\/download-artifact@v\d+/);
@@ -196,141 +193,117 @@ test('#3677 rc -> @next parity and 1-commit release/X.Y.Z promotion touch only v
   assert.throws(() => setReleaseVersion({ root: sandbox, version: 'not-a-version' }), /Invalid release version/);
 });
 
-test('stagePypiBundle stages full resolved production npm dependency closure (scoped, hoisted, nested, cyclic, optional) and excludes devDependencies', t => {
-  const sandbox = mkdtempSync(join(tmpdir(), 'pdd-pypi-closure-'));
+function launcherSandbox(t, binaries) {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-pypi-launcher-')));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  cpSync(join(root, 'python', 'pdd_cli'), join(sandbox, 'pdd_cli'), { recursive: true, filter: src => !src.includes('__pycache__') });
+  const binDir = join(sandbox, 'pdd_cli', '_bin');
+  mkdirSync(binDir, { recursive: true });
+  for (const [name, body] of Object.entries(binaries)) {
+    writeFileSync(join(binDir, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(binDir, name), 0o755);
+  }
+  return sandbox;
+}
 
-  const writePkg = (relDir, manifest, indexSource) => {
-    const abs = join(sandbox, relDir);
-    mkdirSync(abs, { recursive: true });
-    writeFileSync(join(abs, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-    if (indexSource !== undefined) writeFileSync(join(abs, 'index.mjs'), indexSource);
-  };
-
-  mkdirSync(join(sandbox, 'bin'), { recursive: true });
-  mkdirSync(join(sandbox, 'python', 'pdd_cli'), { recursive: true });
-  writeFileSync(
-    join(sandbox, 'package.json'),
-    `${JSON.stringify({
-      name: '@promptdriven/pdd',
-      version: '0.9.1',
-      type: 'module',
-      bin: {
-        pdd: 'bin/pdd.mjs',
-        'pdd-codex': 'bin/pdd-codex.mjs',
-        'pdd-claude': 'bin/pdd-claude.mjs',
-      },
-      files: ['bin/'],
-      dependencies: {
-        '@scope/direct-dep': '1.0.0',
-        'cycle-a': '1.0.0',
-      },
-      optionalDependencies: {
-        'opt-present': '1.0.0',
-        'opt-missing': '1.0.0',
-      },
-      devDependencies: {
-        'dev-only-pkg': '1.0.0',
-      },
-    }, null, 2)}\n`,
-  );
-  writeFileSync(
-    join(sandbox, 'bin', 'pdd.mjs'),
-    [
-      '#!/usr/bin/env node',
-      'import { directValue } from "@scope/direct-dep";',
-      'import { cycleA } from "cycle-a";',
-      'import { optPresent } from "opt-present";',
-      'if (process.argv[2] === "--version") { console.log("0.9.1"); process.exit(0); }',
-      'console.log(JSON.stringify({ directValue, cycleA, optPresent }));',
-    ].join('\n') + '\n',
-    { mode: 0o755 },
-  );
-  writeFileSync(join(sandbox, 'bin', 'pdd-codex.mjs'), '#!/usr/bin/env node\nconsole.log("codex");\n', { mode: 0o644 });
-  writeFileSync(join(sandbox, 'bin', 'pdd-claude.mjs'), '#!/usr/bin/env node\nconsole.log("claude");\n', { mode: 0o644 });
-  writeFileSync(
-    join(sandbox, 'python', 'pyproject.toml'),
-    '[project]\nname = "pdd-cli"\nversion = "0.9.1"\n',
-  );
-  writeFileSync(join(sandbox, 'python', 'pdd_cli', '__init__.py'), '__version__ = "0.9.1"\n');
-
-  writePkg(
-    'node_modules/@scope/direct-dep',
-    { name: '@scope/direct-dep', version: '1.0.0', type: 'module', main: 'index.mjs', dependencies: { 'hoisted-trans': '1.0.0', 'nested-trans': '1.0.0' } },
-    'import { hoisted } from "hoisted-trans";\nimport { nested } from "nested-trans";\nexport const directValue = `${hoisted}+${nested}`;\n',
-  );
-  writePkg(
-    'node_modules/hoisted-trans',
-    { name: 'hoisted-trans', version: '1.0.0', type: 'module', main: 'index.mjs' },
-    'export const hoisted = "hoisted-ok";\n',
-  );
-  writePkg(
-    'node_modules/@scope/direct-dep/node_modules/nested-trans',
-    { name: 'nested-trans', version: '1.0.0', type: 'module', main: 'index.mjs', dependencies: { '@scope/deep-trans': '1.0.0' } },
-    'import { deep } from "@scope/deep-trans";\nexport const nested = `nested(${deep})`;\n',
-  );
-  writePkg(
-    'node_modules/@scope/deep-trans',
-    { name: '@scope/deep-trans', version: '1.0.0', type: 'module', main: 'index.mjs' },
-    'export const deep = "deep-ok";\n',
-  );
-  writePkg(
-    'node_modules/cycle-a',
-    { name: 'cycle-a', version: '1.0.0', type: 'module', main: 'index.mjs', dependencies: { 'cycle-b': '1.0.0' } },
-    'import { cycleB } from "cycle-b";\nexport const cycleA = `a->${cycleB}`;\n',
-  );
-  writePkg(
-    'node_modules/cycle-b',
-    { name: 'cycle-b', version: '1.0.0', type: 'module', main: 'index.mjs', dependencies: { 'cycle-a': '1.0.0' } },
-    'export const cycleB = "b-ok";\n',
-  );
-  writePkg(
-    'node_modules/opt-present',
-    { name: 'opt-present', version: '1.0.0', type: 'module', main: 'index.mjs' },
-    'export const optPresent = "opt-ok";\n',
-  );
-  writePkg(
-    'node_modules/dev-only-pkg',
-    { name: 'dev-only-pkg', version: '1.0.0', type: 'module', main: 'index.mjs' },
-    'export const devOnly = true;\n',
-  );
-
-  const resolved = resolveProductionDependencies(sandbox).map(item => item.relPath);
-  assert.deepEqual(resolved, [
-    'node_modules/@scope/deep-trans',
-    'node_modules/@scope/direct-dep',
-    'node_modules/@scope/direct-dep/node_modules/nested-trans',
-    'node_modules/cycle-a',
-    'node_modules/cycle-b',
-    'node_modules/hoisted-trans',
-    'node_modules/opt-present',
-  ]);
-
-  const outBundle = join(sandbox, 'staged-bundle');
-  stagePypiBundle({ root: sandbox, bundleDir: outBundle });
-  assert.equal(existsSync(join(outBundle, 'node_modules', 'dev-only-pkg')), false, 'devDependencies must not be staged');
-  assert.equal(existsSync(join(outBundle, 'node_modules', '@scope', 'deep-trans', 'index.mjs')), true);
-  assert.equal(existsSync(join(outBundle, 'node_modules', '@scope', 'direct-dep', 'node_modules', 'nested-trans', 'index.mjs')), true);
-
-  const probe = spawnSync(process.execPath, [join(outBundle, 'bin', 'pdd.mjs'), '--probe'], {
-    cwd: tmpdir(),
+function runLauncher(py, sandbox, code, args = []) {
+  return spawnSync(py, ['-B', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(sandbox)}); from pdd_cli import cli; ${code}`, ...args], {
+    env: { ...PY_NO_BYTECODE_ENV, PDD_LAUNCHER: 'stale', PDD_PACKAGE_ROOT: '/stale' },
     encoding: 'utf8',
   });
-  assert.equal(probe.status, 0, probe.stderr);
-  assert.deepEqual(JSON.parse(probe.stdout.trim()), {
-    directValue: 'hoisted-ok+nested(deep-ok)',
-    cycleA: 'a->b-ok',
-    optPresent: 'opt-ok',
-  });
+}
 
-  // Missing required transitive dependency fails closed with a 4-part diagnostic.
-  rmSync(join(sandbox, 'node_modules', '@scope', 'deep-trans'), { recursive: true, force: true });
-  assert.throws(
-    () => resolveProductionDependencies(sandbox),
-    err => /^Location: /m.test(err.message)
-      && /^Invariant: /m.test(err.message)
-      && /^Fix: /m.test(err.message)
-      && /^Rerun: /m.test(err.message)
-      && err.message.includes('@scope/deep-trans'),
-  );
+test('PyPI launcher execs the bundled native binary for all 4 commands with PDD_LAUNCHER=pypi-native and the package root', { skip: process.platform === 'win32' }, t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const echo = 'echo "$(basename "$0") $* launcher=$PDD_LAUNCHER root=$PDD_PACKAGE_ROOT"';
+  const sandbox = launcherSandbox(t, { pdd: echo, 'pdd-codex': echo, 'pdd-claude': echo, 'pdd-agy': echo });
+  for (const [fn, command] of [['main', 'pdd'], ['main_codex', 'pdd-codex'], ['main_claude', 'pdd-claude'], ['main_agy', 'pdd-agy']]) {
+    const res = runLauncher(py, sandbox, `raise SystemExit(cli.${fn}())`, ['--version', 'two words']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr, '');
+    assert.equal(res.stdout.trim(), `${command} --version two words launcher=pypi-native root=${join(sandbox, 'pdd_cli')}`);
+  }
+});
+
+test('PyPI launcher passes exit codes and signals through on the exec and subprocess paths', { skip: process.platform === 'win32' }, t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, { pdd: 'exit "${1:-0}"', 'pdd-agy': 'kill -TERM $$' });
+  for (const code of ['0', '2', '7']) {
+    assert.equal(runLauncher(py, sandbox, 'raise SystemExit(cli.main())', [code]).status, Number(code));
+    const sub = runLauncher(py, sandbox, `print(cli.main([${JSON.stringify(code)}], {}))`);
+    assert.equal(sub.stdout.trim(), code, sub.stderr);
+  }
+  const killed = runLauncher(py, sandbox, 'print(cli.main_agy([], {}))');
+  assert.equal(killed.stdout.trim(), '143', killed.stderr);
+});
+
+const fakeTarget = (system, machine, extra = '') =>
+  `cli.platform.system = lambda: ${JSON.stringify(system)}; cli.platform.machine = lambda: ${JSON.stringify(machine)}; ${extra}`;
+
+test('PyPI fallback on an unsupported OS/CPU exits 1 and says how to build pdd with cargo for this release', t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, { pdd: 'exit 0' });
+  const targets = [['FreeBSD', 'amd64'], ['Linux', 'riscv64'], ['Windows', 'ARM64'], ['Linux', 'armv7l']];
+  for (const [i, [version, tag]] of [['0.1.65', 'alpha-v0.1.65'], ['0.1.66rc2', 'alpha-v0.1.66-rc.2'], ['0.2.0b1', 'alpha-v0.2.0-beta.1']].entries()) {
+    writeFileSync(join(sandbox, 'pdd_cli', '__init__.py'), `__version__ = "${version}"\n`);
+    for (const fn of ['main_codex', 'main_agy']) {
+      const [system, machine] = targets[(i + fn.length) % targets.length];
+      const res = runLauncher(py, sandbox, `${fakeTarget(system, machine)} raise SystemExit(cli.${fn}())`);
+      assert.equal(res.status, 1);
+      assert.equal(res.stdout, '');
+      assert.ok(res.stderr.includes(`no native build for this platform (${system} ${machine})`), res.stderr);
+      assert.ok(res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${tag} pdd-cli pdd-accounts`), res.stderr);
+    }
+  }
+});
+
+test('PyPI fallback on a supported OS/CPU (old pip or 32-bit Python) exits 1 and says to upgrade pip and reinstall, not to use cargo', t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, {}); // the fallback wheel has no _bin files
+  const uvTool = join(sandbox, 'uv-tools', 'pdd-cli');
+  mkdirSync(uvTool, { recursive: true });
+  writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
+  const pipx = join(sandbox, '.local', 'pipx', 'venvs', 'pdd-cli');
+  mkdirSync(pipx, { recursive: true });
+  const pip = 'python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli';
+  for (const [system, machine, extra, bits, fix] of [
+    ['Linux', 'x86_64', '', '64-bit', pip],
+    ['Linux', 'aarch64', `cli.sys.prefix = ${JSON.stringify(uvTool)};`, '64-bit', 'uv tool install --reinstall pdd-cli'],
+    ['Darwin', 'arm64', `cli.sys.prefix = ${JSON.stringify(pipx)};`, '64-bit', 'pipx upgrade-shared && pipx reinstall pdd-cli'],
+    ['Windows', 'AMD64', 'cli.sys.maxsize = 2**31 - 1;', '32-bit', pip],
+  ]) {
+    const res = runLauncher(py, sandbox, `${fakeTarget(system, machine, extra)} raise SystemExit(cli.main())`);
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.ok(res.stderr.includes(`pip installed the generic pdd-cli package`), res.stderr);
+    assert.ok(res.stderr.includes(`${system} ${machine} has a native build (${bits} Python here)`), res.stderr);
+    assert.ok(res.stderr.includes(fix), res.stderr);
+    assert.doesNotMatch(res.stderr, /cargo install/);
+  }
+});
+
+test('PyPI launcher lets Ctrl+C (SIGINT) reach the native child on the exec and subprocess paths', { skip: process.platform === 'win32' }, async t => {
+  const py = findPython3();
+  if (!py) return t.skip('python3 not available');
+  const sandbox = launcherSandbox(t, { pdd: "trap 'echo got-sigint; exit 42' INT; echo ready; while :; do sleep 0.1; done" });
+  for (const code of ['raise SystemExit(cli.main())', 'raise SystemExit(cli.main([], {}))']) {
+    const child = spawn(py, ['-B', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(sandbox)}); from pdd_cli import cli; ${code}`], {
+      env: PY_NO_BYTECODE_ENV,
+      detached: true,
+    });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    const exited = new Promise(done => child.on('exit', (status, signal) => done({ status, signal })));
+    for (let i = 0; i < 100 && !out.includes('ready'); i += 1) await new Promise(r => setTimeout(r, 50));
+    process.kill(-child.pid, 'SIGINT'); // Ctrl+C goes to the whole foreground process group.
+    const timer = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 5000);
+    const result = await exited;
+    clearTimeout(timer);
+    assert.deepEqual(result, { status: 42, signal: null }, `${code}: ${out}`);
+    assert.match(out, /got-sigint/);
+  }
 });

@@ -158,20 +158,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Build npm tarball and Python wheel once
+      # release.yml builds and verifies the 5 native pdd-cli wheels; the rust job smoke-tests a Linux x64 wheel.
+      - name: Build npm tarball once
         run: |
           set -euo pipefail
-          trap 'rm -rf python/pdd_cli/_bundled' EXIT
-          mkdir -p dist/npm dist/pypi
+          mkdir -p dist/npm
           npm pack --ignore-scripts --pack-destination dist/npm
-          node scripts/sync-pypi-version.mjs --stage-bundle
-          python -m pip install --upgrade pip build
-          python -m build --wheel --outdir dist/pypi python
       - uses: actions/upload-artifact@v7
         with:
           name: pdd-package
@@ -195,9 +189,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
           name: pdd-package
@@ -211,17 +202,13 @@ jobs:
           set -euo pipefail
           node scripts/stage-native-packages.mjs --native-dir dist/native --out-dir dist/stage --platforms linux-x64
           node scripts/evidence/with-local-native.mjs dist/npm/*.tgz dist/npm-local/pdd.tgz dist/stage/npm-platform/*.tgz
-      - name: Run public npm and wheel evidence suites
+      - name: Run public npm evidence suite
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/base"
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
             --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm-local/pdd.tgz --out "$RUNNER_TEMP/public-rows.json"
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
-          node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
-            --cand "$RUNNER_TEMP/venv/bin/pdd" --out "$RUNNER_TEMP/wheel-rows.json"
 
   release-set:
     name: release-set (${{ matrix.target }})
@@ -252,10 +239,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
-        if: matrix.target == 'macos'
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
           name: pdd-package
@@ -295,7 +278,7 @@ jobs:
       - name: Verify real Volta install and real pdd update (#3628)
         if: matrix.target == 'volta'
         run: node scripts/evidence/probes/volta-upgrade.mjs dist/npm-local/pdd.tgz
-      - name: Run public npm and wheel evidence suites on macOS
+      - name: Run public npm evidence suite on macOS
         if: matrix.target == 'macos'
         run: |
           set -euo pipefail
@@ -303,10 +286,6 @@ jobs:
           npm pack @promptdriven/pdd@latest --pack-destination "$RUNNER_TEMP/base"
           node scripts/evidence-run.mjs --suite scripts/evidence/public.suite.mjs \
             --base "$RUNNER_TEMP"/base/*.tgz --cand dist/npm-local/pdd.tgz --out "$RUNNER_TEMP/macos-public-rows.json"
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
-          node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
-            --cand "$RUNNER_TEMP/venv/bin/pdd" --out "$RUNNER_TEMP/macos-wheel-rows.json"
 
   rust:
     name: rust
@@ -345,6 +324,19 @@ jobs:
         run: |
           cargo build --locked --bin pdd
           PDD_ACCOUNTS_TEST_BINARY="$PWD/target/debug/pdd" node --import ./test/helpers/test-net-guard.mjs --test --test-name-pattern='\(Rust\)$' test/accounts-list-table.test.mjs
+      - name: Build and smoke-test the Linux x64 pdd-cli wheel from the native binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin pdd --bin pdd-codex --bin pdd-claude --bin pdd-agy
+          mkdir -p "$RUNNER_TEMP/native/linux-x64"
+          for b in pdd pdd-codex pdd-claude pdd-agy; do cp "target/debug/$b" "$RUNNER_TEMP/native/linux-x64/"; done
+          python3 -m venv "$RUNNER_TEMP/build-venv" && "$RUNNER_TEMP/build-venv/bin/pip" install -q build wheel
+          PYTHON="$RUNNER_TEMP/build-venv/bin/python" node scripts/sync-pypi-version.mjs --build-wheels \
+            --native-dir "$RUNNER_TEMP/native" --out-dir "$RUNNER_TEMP/pypi" --platforms linux-x64
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q --no-index --pre --find-links "$RUNNER_TEMP/pypi" pdd-cli
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          test "$(pdd --version)" = "$(node -p 'require("./package.json").version')"
+          for cmd in pdd-codex pdd-claude pdd-agy; do "$cmd" --pdd-help >/dev/null; done
       - run: deslop-please
 
   main-gate:

@@ -314,7 +314,8 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let install_diag = diagnose_host_installs(&diag_opts);
     let mut findings = Vec::new();
 
-    let is_native = install_diag.current.kind == "native-binary";
+    // A PyPI wheel runs the same native binary.
+    let is_native = matches!(install_diag.current.kind.as_str(), "native-binary" | "pypi");
     // pdd runs as a native program. An npm install starts it with the Node that is
     // already running, so the Node version is reported for information only.
     let node_version = match opts.node_version {

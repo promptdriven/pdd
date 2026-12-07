@@ -219,6 +219,28 @@ function extractCloudErrorInfo(parsed, status) {
   return { code: code || `http_${status}`, message: message || `HTTP ${status}`, payload };
 }
 
+// One retry rule for idempotent calls; test/fixtures/cloud-retry-cases.json holds the shared cases.
+export function shouldRetryCloudFailure({ method, path, status = null, body = null, failure = null } = {}) {
+  const upper = String(method ?? 'GET').toUpperCase();
+  const pathname = String(path ?? '').split('?')[0];
+  const isRead = upper === 'GET';
+  // A repeated lease issues a new lease, so retry it only when the server says it issued none.
+  if (!isRead && !(upper === 'POST' && pathname === '/v1/accounts/lease')) return false;
+  // A timed-out or reset lease may already exist on the server.
+  if (failure === 'timeout' || failure === 'network') return isRead;
+  if (status === 503) return true;
+  if (status === 500) return body?.retryable === true || body?.detail?.retryable === true;
+  return isRead && (status === 502 || status === 504);
+}
+
+export function cloudRetryDelayMs({ retryAfter = null, failure = null } = {}, random = Math.random) {
+  if (failure === 'timeout') return 0;
+  const text = String(retryAfter ?? '').trim();
+  const seconds = /^\d+$/.test(text) ? Number(text) : null;
+  const base = seconds === null ? 250 : Math.min(seconds * 1000, 2000);
+  return base + Math.floor(random() * 251);
+}
+
 export async function cloudAccountsRequest(method, path, { body, cwd = process.cwd(), env = process.env, timeoutMs = 20_000, maxRetries, deadlineMs } = {}, ports = {}) {
   const nowFn = ports.now ?? Date.now;
   const upperMethod = String(method ?? 'GET').toUpperCase();
@@ -226,6 +248,7 @@ export async function cloudAccountsRequest(method, path, { body, cwd = process.c
   const pathnameOnly = normalizedPath.split('?')[0];
   const isIdempotentRetryable = upperMethod === 'GET' || (upperMethod === 'POST' && pathnameOnly === '/v1/accounts/lease');
   const retries = maxRetries !== undefined ? Math.max(0, Math.trunc(Number(maxRetries) || 0)) : (isIdempotentRetryable ? 1 : 0);
+  const sleep = ports.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
 
   const totalLimit = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
   const effectiveDeadline = typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) ? deadlineMs : (nowFn() + totalLimit);
@@ -246,12 +269,16 @@ export async function cloudAccountsRequest(method, path, { body, cwd = process.c
     ...(serializedBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
   };
 
+  // Keep time for a second attempt only when a timeout would be retried (GET).
+  const timeoutRetryable = shouldRetryCloudFailure({ method: upperMethod, path: normalizedPath, failure: 'timeout' });
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const remainingMs = effectiveDeadline - nowFn();
     if (remainingMs <= 0) throw new CloudAccountsError('Cloud Accounts request timed out.', { code: 'timeout' });
-    const attemptLimit = attempt < retries ? Math.max(1, Math.ceil(remainingMs * 0.65)) : Math.max(1, remainingMs);
+    const attemptLimit = attempt < retries && timeoutRetryable ? Math.max(1, Math.ceil(remainingMs * 0.65)) : Math.max(1, remainingMs);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('timeout')), attemptLimit);
+    let failure;
+    let failureError;
     try {
       const response = await fetchImpl(`${baseUrl}${normalizedPath}`, {
         method: upperMethod,
@@ -265,21 +292,27 @@ export async function cloudAccountsRequest(method, path, { body, cwd = process.c
       if (parsed) rememberLeaseSecrets(parsed);
       if (!response.ok) {
         const info = extractCloudErrorInfo(parsed, response.status);
-        throw new CloudAccountsError(`Cloud Accounts ${upperMethod} ${path} failed (${response.status}): ${info.message}`, {
+        failure = { status: response.status, body: parsed, retryAfter: response.headers?.get?.('retry-after') ?? null };
+        failureError = new CloudAccountsError(`Cloud Accounts ${upperMethod} ${path} failed (${response.status}): ${info.message}`, {
           status: response.status, code: String(info.code), payload: info.payload,
         });
+      } else {
+        return parsed ?? {};
       }
-      return parsed ?? {};
     } catch (error) {
-      if (error instanceof CloudAccountsError) throw error;
       const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError' || /timed?\s*out|aborted/i.test(String(error?.message ?? ''));
-      if (timedOut && isIdempotentRetryable && attempt < retries && (effectiveDeadline - nowFn()) > 0) continue;
-      throw new CloudAccountsError(timedOut ? 'Cloud Accounts request timed out.' : `Cloud Accounts unreachable: ${error?.message ?? 'network error'}`, {
+      failure = { failure: timedOut ? 'timeout' : 'network' };
+      failureError = new CloudAccountsError(timedOut ? 'Cloud Accounts request timed out.' : `Cloud Accounts unreachable: ${error?.message ?? 'network error'}`, {
         code: timedOut ? 'timeout' : 'network_error',
       });
     } finally {
       clearTimeout(timer);
     }
+    if (attempt >= retries || !shouldRetryCloudFailure({ method: upperMethod, path: normalizedPath, ...failure })) throw failureError;
+    const waitMs = cloudRetryDelayMs(failure);
+    // After a wait, the next attempt needs at least 1 s to be useful; else keep the real error.
+    if (effectiveDeadline - nowFn() - waitMs < (waitMs > 0 ? 1000 : 1)) throw failureError;
+    if (waitMs > 0) await sleep(waitMs);
   }
   throw new CloudAccountsError('Cloud Accounts request timed out.', { code: 'timeout' });
 }

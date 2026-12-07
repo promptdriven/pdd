@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkVersionParity, readPyprojectField, stagePypiBundle, toPep440Version } from './sync-pypi-version.mjs';
+import { checkVersionParity, readPyprojectField, toPep440Version } from './sync-pypi-version.mjs';
 
 export { toPep440Version };
 
@@ -44,7 +44,7 @@ const NPM_SCRUB_ENV_KEYS = [
   'npm_config_cache', 'npm_config_prefix', 'npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_registry',
 ];
 const TWINE_REPO_ENV_KEYS = ['TWINE_REPOSITORY', 'TWINE_REPOSITORY_URL'];
-const PYTHON_COPY_SKIP = new Set(['_bundled', 'build', 'dist', '__pycache__']);
+const PYTHON_COPY_SKIP = new Set(['_bin', 'build', 'dist', '__pycache__']);
 const USAGE = `Usage: node scripts/publish-release.mjs [options]
        npm run release:publish -- [options]
 
@@ -741,6 +741,11 @@ export async function verifyPypiLiveVersion({
   });
 }
 
+// pdd-cli wheels carry each platform's native binaries, which only the Release workflow builds.
+function refuseLocalPypiBuild() {
+  throw new Error('pdd-cli wheels carry the native pdd binaries for each platform, and only the Release workflow (.github/workflows/release.yml) builds them. Publish PyPI from that workflow, or run this script with --npm-only.');
+}
+
 /** Execute maintainer release verification, build/smoke-test, and (when not `--dry-run`) live publish. */
 export async function publishRelease(options = {}, deps = {}) {
   const {
@@ -752,7 +757,7 @@ export async function publishRelease(options = {}, deps = {}) {
   } = options;
   if (npmOnly && pypiOnly) throw new Error('Cannot combine --npm-only and --pypi-only.');
 
-  const { runCommand = defaultRunCommand, fetchImpl = globalThis.fetch, sleep = defaultSleep, stageBundle = stagePypiBundle, env = process.env, log = console.log } = deps;
+  const { runCommand = defaultRunCommand, fetchImpl = globalThis.fetch, sleep = defaultSleep, stageBundle = refuseLocalPypiBuild, env = process.env, log = console.log } = deps;
   const [runNpm, runPypi] = [!pypiOnly, !npmOnly];
 
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
