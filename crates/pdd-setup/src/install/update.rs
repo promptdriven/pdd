@@ -454,7 +454,9 @@ fn read_npm_release_version(
     if reply.stdout.trim().is_empty() {
         return Ok(None);
     }
+    // npm 10 and 11 print "x.y.z"; npm 12 prints ["x.y.z"].
     let version = serde_json::from_str::<String>(&reply.stdout)
+        .or_else(|_| serde_json::from_str::<[String; 1]>(&reply.stdout).map(|[version]| version))
         .ok()
         .filter(|version| parse_release_version(version).as_deref() == Some(version.as_str()));
     version
@@ -1296,24 +1298,43 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     let registry_version = if let Some(release) = target.version.as_deref().filter(|release| {
         legacy_volta_unscoped || missing_native || is_newer_release(release, &current_version)
     }) {
-        match read_npm_release_version(spawn_fn, &install, opts.cwd, opts.env) {
-            Ok(version) => {
-                publishing = version.as_deref().is_none_or(|version| is_newer_release(release, version));
-                if publishing {
-                    let _ = writeln!(stderr, "pdd {release} is still publishing to npm. Try again in a few minutes.");
-                } else if missing_native && version.as_deref().is_some_and(|v| is_newer_release(&current_version, v)) {
-                    let _ = writeln!(stderr, "npm does not yet serve pdd {current_version} to restore its native engine. Try again in a few minutes.");
-                    publishing = true;
-                }
-                version
-            }
-            Err(error) => return fail(
+        let version = match read_npm_release_version(spawn_fn, &install, opts.cwd, opts.env) {
+            Ok(version) => version,
+            // An uninstall followed by a failed install would leave no pdd, so a legacy migration still stops here.
+            Err(error) if legacy_volta_unscoped => return fail(
                 stderr,
                 &format!("pdd update could not check the npm registry ({error}). Try again in a few minutes."),
                 Some(current_version.clone()),
                 Some(current_version),
             ),
+            // Otherwise continue with the newer of the release and installed versions and let npm report any real error.
+            Err(error) => {
+                let version = if is_newer_release(&current_version, release) {
+                    current_version.clone()
+                } else {
+                    release.to_string()
+                };
+                let _ = writeln!(stderr, "pdd update could not read the npm registry version ({error}). Continuing with pdd {version}.");
+                Some(version)
+            }
+        };
+        publishing = version
+            .as_deref()
+            .is_none_or(|version| is_newer_release(release, version));
+        if publishing {
+            let _ = writeln!(
+                stderr,
+                "pdd {release} is still publishing to npm. Try again in a few minutes."
+            );
+        } else if missing_native
+            && version
+                .as_deref()
+                .is_some_and(|v| is_newer_release(&current_version, v))
+        {
+            let _ = writeln!(stderr, "npm does not yet serve pdd {current_version} to restore its native engine. Try again in a few minutes.");
+            publishing = true;
         }
+        version
     } else {
         None
     };
