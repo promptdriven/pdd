@@ -1269,10 +1269,13 @@ fn focused_mode_runs_full_suite_for_unmapped_surfaces() {
     commit(&root, "unmapped");
     let (code, r) = prove(&root, focused());
     assert_eq!(code, 3, "{r}");
-    assert!(!r["test"].is_null());
     assert!(
-        root.join(".full-suite-ran").exists(),
-        "unmapped surface must still run verify.test"
+        r["test"].is_null(),
+        "focused mode skips repo-wide verify.test even when surfaces are unmapped (#3972)"
+    );
+    assert!(
+        !root.join(".full-suite-ran").exists(),
+        "focused mode must not run verify.test for unmapped surfaces (#3972)"
     );
 }
 
