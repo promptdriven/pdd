@@ -1,0 +1,62 @@
+{
+  "entry_path": "prompts/ledger.prompt.md",
+  "initial_world": {
+    "2": "two",
+    "10": "ten",
+    "b": 1,
+    "a": 0
+  },
+  "steps": [
+    {
+      "id": "n1",
+      "op": "lookup",
+      "input": {
+        "2": 3,
+        "10": 2,
+        "b": 1,
+        "01": 4
+      },
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/rows",
+            "=",
+            {
+              "2": "y",
+              "10": "x",
+              "k": "z"
+            }
+          ],
+          [
+            "result",
+            "/10",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/2",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "n2",
+      "op": "lookup",
+      "input": {},
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/count",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

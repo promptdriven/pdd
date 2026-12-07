@@ -943,3 +943,50 @@ fn item9_reconcile_already_resolved_batch_and_stale_skip_gh_auth_and_network() {
         "already-resolved --reconcile / --reconcile-stale must never invoke gh"
     );
 }
+
+/// #3964: `$contract` expansion replaces values in place, so every key keeps its
+/// authoring position (like the JS assignment), in schemas and in prompt interfaces.
+#[test]
+fn contract_expansion_keeps_key_positions() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+    fs::write(
+        repo.join("contracts/item.json"),
+        r#"{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"}},"required":["z"]}"#,
+    )
+    .unwrap();
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let schema = r#"{"type":"object","properties":{"zeta":{"description":"d","$contract":"contracts/item.json","title":"Z"},"alpha":{"type":"array","items":{"$contract":"contracts/item.json"},"minItems":1}},"required":["zeta"],"additionalProperties":false}"#;
+
+    let out = expand_source(repo, "schemas/s.json", schema, ExpandFormat::JsonSchema).unwrap();
+    let doc: Value = serde_json::from_str(&out.text).unwrap();
+    assert_eq!(
+        keys(&doc),
+        ["type", "properties", "required", "additionalProperties"]
+    );
+    assert_eq!(keys(&doc["properties"]), ["zeta", "alpha"]);
+    assert_eq!(
+        keys(&doc["properties"]["zeta"]),
+        ["type", "properties", "required", "description", "title"]
+    );
+    assert_eq!(keys(&doc["properties"]["zeta"]["properties"]), ["z", "a"]);
+    assert_eq!(
+        keys(&doc["properties"]["alpha"]),
+        ["type", "items", "minItems"]
+    );
+
+    let prompt = format!(
+        "# P\n\n<details><summary>Runtime interface</summary>\n\n```json\n{{\"world_schema\":{schema},\"entries\":[{{\"name\":\"op\",\"input_schema\":{{\"$contract\":\"contracts/item.json\"}},\"kind\":\"command\"}}],\"version\":1}}\n```\n\n</details>\n"
+    );
+    let out = expand_source(repo, "prompts/p.prompt.md", &prompt, ExpandFormat::Prompt).unwrap();
+    let start = out.text.find("```json").unwrap() + 7;
+    let end = out.text[start..].find("```").unwrap() + start;
+    let iface: Value = serde_json::from_str(&out.text[start..end]).unwrap();
+    assert_eq!(keys(&iface), ["world_schema", "entries", "version"]);
+    assert_eq!(
+        keys(&iface["world_schema"]),
+        ["type", "properties", "required", "additionalProperties"]
+    );
+    assert_eq!(keys(&iface["entries"][0]), ["name", "input_schema", "kind"]);
+}

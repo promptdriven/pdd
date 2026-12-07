@@ -1,0 +1,10 @@
+{
+  "schema_version": "pdd.formal-vectors.v1",
+  "entry_path": "prompts/ledger.prompt.md",
+  "default_op": "apply",
+  "initial_world": { "balance": 0 },
+  "cases": [
+    { "id": "c1", "input": { "amount": 1 }, "expect": { "/z_field": 1, "/a_field": 2 } },
+    { "id": "c2", "input": { "amount": 2 }, "expect": { "/m_field": 3, "/b_field": 4 } }
+  ]
+}
