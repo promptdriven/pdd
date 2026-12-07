@@ -1,0 +1,113 @@
+{
+  "story_path": "user_stories/ledger.md",
+  "entry_path": "prompts/ledger.prompt.md",
+  "seeds": {
+    "base": {
+      "to": "b",
+      "from": "a",
+      "amount": 5
+    }
+  },
+  "initial_world": {
+    "zeta": {
+      "y": 1,
+      "x": 2
+    },
+    "alpha": []
+  },
+  "simulation": {
+    "seed": 7,
+    "clock": "fixed"
+  },
+  "steps": [
+    {
+      "id": "t1",
+      "op": "transfer",
+      "from": "base",
+      "set": {
+        "/amount": 9
+      },
+      "checks": {
+        "2": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "world",
+            "/zeta/y",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/alpha/0",
+            "=",
+            "t1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "t2",
+      "op": "audit",
+      "input": {
+        "who": "a"
+      },
+      "checks": {
+        "1": [
+          [
+            "result",
+            "/total",
+            "=",
+            5
+          ],
+          [
+            "result",
+            "/count",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/zeta/x",
+            "=",
+            2
+          ],
+          [
+            "world",
+            "/alpha",
+            "=",
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "id": "t3",
+      "op": "transfer",
+      "input": {
+        "z": 1,
+        "a": 2
+      },
+      "error": "LOCKED",
+      "checks": {
+        "2": [
+          [
+            "error",
+            "=",
+            "LOCKED"
+          ],
+          [
+            "world",
+            "/zeta/y",
+            "=",
+            1
+          ]
+        ]
+      }
+    }
+  ]
+}
