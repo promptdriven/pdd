@@ -342,14 +342,21 @@ pub fn should_retry_cloud_failure(
 
 /// Wait before a retry: none after a timeout, else `Retry-After` seconds (capped at 2 s,
 /// 250 ms when missing or not a number) plus `jitter_ms`.
-pub fn cloud_retry_delay_ms(retry_after: Option<&str>, failure: Option<&str>, jitter_ms: u64) -> u64 {
+pub fn cloud_retry_delay_ms(
+    retry_after: Option<&str>,
+    failure: Option<&str>,
+    jitter_ms: u64,
+) -> u64 {
     if failure == Some("timeout") {
         return 0;
     }
     let base = retry_after
         .map(str::trim)
         .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(250, |t| t.parse::<u64>().map_or(2_000, |secs| secs.saturating_mul(1_000).min(2_000)));
+        .map_or(250, |t| {
+            t.parse::<u64>()
+                .map_or(2_000, |secs| secs.saturating_mul(1_000).min(2_000))
+        });
     base + jitter_ms
 }
 

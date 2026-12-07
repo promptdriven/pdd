@@ -3,8 +3,8 @@
 
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::client::{
-    cloud_accounts_request, cloud_retry_delay_ms, list_cloud_accounts,
-    should_retry_cloud_failure, CloudRequestOptions,
+    cloud_accounts_request, cloud_retry_delay_ms, list_cloud_accounts, should_retry_cloud_failure,
+    CloudRequestOptions,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -17,7 +17,8 @@ use tempfile::tempdir;
 
 #[test]
 fn shared_retry_table_decision_and_wait_before_jitter() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/cloud-retry-cases.json");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/cloud-retry-cases.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = doc["cases"].as_array().unwrap();
     assert!(cases.len() >= 20);
@@ -95,7 +96,10 @@ fn env_for(origin: &str, home: &Path) -> BTreeMap<String, String> {
         ("HOME".to_string(), home.display().to_string()),
         ("PDD_STATE_DIR".to_string(), home.display().to_string()),
         ("PDD_ACCOUNTS_URL".to_string(), origin.to_string()),
-        ("PDD_TOKEN".to_string(), "synthetic-test-credential".to_string()),
+        (
+            "PDD_TOKEN".to_string(),
+            "synthetic-test-credential".to_string(),
+        ),
     ])
 }
 
@@ -112,7 +116,11 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
     let temp = tempdir().unwrap();
 
     let (origin, seen) = scripted_server(Box::new(|_, nth| {
-        if nth == 1 { (503, Some("0"), busy()) } else { (200, None, listed()) }
+        if nth == 1 {
+            (503, Some("0"), busy())
+        } else {
+            (200, None, listed())
+        }
     }));
     let env = env_for(&origin, temp.path());
     let res = list_cloud_accounts(true, temp.path(), &env, 10_000, None).unwrap();
@@ -120,19 +128,31 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     let (origin, seen) = scripted_server(Box::new(|_, nth| {
-        if nth == 1 { (502, None, json!({})) } else { (200, None, listed()) }
+        if nth == 1 {
+            (502, None, json!({}))
+        } else {
+            (200, None, listed())
+        }
     }));
     let env = env_for(&origin, temp.path());
     assert!(list_cloud_accounts(false, temp.path(), &env, 10_000, None).is_ok());
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     let (origin, seen) = scripted_server(Box::new(|_, _| {
-        (500, None, json!({ "error": "cloud_account_error", "message": "Cloud account operation failed." }))
+        (
+            500,
+            None,
+            json!({ "error": "cloud_account_error", "message": "Cloud account operation failed." }),
+        )
     }));
     let env = env_for(&origin, temp.path());
     let err = list_cloud_accounts(false, temp.path(), &env, 10_000, None).unwrap_err();
     assert_eq!(err.status(), 500);
-    assert_eq!(seen.lock().unwrap().len(), 1, "an unknown 500 is not retried");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "an unknown 500 is not retried"
+    );
 
     let (origin, seen) = scripted_server(Box::new(|_, _| (503, Some("0"), busy())));
     let env = env_for(&origin, temp.path());
@@ -146,7 +166,14 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
     let err = cloud_accounts_request(
         "POST",
         "/v1/accounts",
-        &CloudRequestOptions { body: Some(&body), cwd: temp.path(), env: &env, timeout_ms: 10_000, max_retries: None, deadline_ms: None },
+        &CloudRequestOptions {
+            body: Some(&body),
+            cwd: temp.path(),
+            env: &env,
+            timeout_ms: 10_000,
+            max_retries: None,
+            deadline_ms: None,
+        },
     )
     .unwrap_err();
     assert_eq!(err.status(), 503);
@@ -155,7 +182,11 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
     let (origin, seen) = scripted_server(Box::new(|_, _| (503, Some("1"), busy())));
     let env = env_for(&origin, temp.path());
     assert!(list_cloud_accounts(false, temp.path(), &env, 500, None).is_err());
-    assert_eq!(seen.lock().unwrap().len(), 1, "a 1 s wait does not fit in a 500 ms budget");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a 1 s wait does not fit in a 500 ms budget"
+    );
 }
 
 fn run_list(env: &BTreeMap<String, String>, cwd: &Path, json_out: bool) -> (i32, String) {
@@ -180,7 +211,11 @@ fn run_list(env: &BTreeMap<String, String>, cwd: &Path, json_out: bool) -> (i32,
 fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     let temp = tempdir().unwrap();
     let (origin, seen) = scripted_server(Box::new(|path, _| {
-        if path.contains("refresh=true") { (503, Some("0"), busy()) } else { (200, None, listed()) }
+        if path.contains("refresh=true") {
+            (503, Some("0"), busy())
+        } else {
+            (200, None, listed())
+        }
     }));
     let env = env_for(&origin, temp.path());
     let (exit, out) = run_list(&env, temp.path(), false);
@@ -189,11 +224,19 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     assert!(out.contains("numbers may be old"), "{out}");
     assert_eq!(
         *seen.lock().unwrap(),
-        vec!["/v1/accounts?refresh=true", "/v1/accounts?refresh=true", "/v1/accounts"]
+        vec![
+            "/v1/accounts?refresh=true",
+            "/v1/accounts?refresh=true",
+            "/v1/accounts"
+        ]
     );
 
     let (origin, _) = scripted_server(Box::new(|path, _| {
-        if path.contains("refresh=true") { (500, None, busy()) } else { (200, None, listed()) }
+        if path.contains("refresh=true") {
+            (500, None, busy())
+        } else {
+            (200, None, listed())
+        }
     }));
     let env = env_for(&origin, temp.path());
     let (exit, out) = run_list(&env, temp.path(), true);
@@ -201,9 +244,15 @@ fn accounts_list_falls_back_to_saved_list_when_refresh_keeps_failing() {
     let parsed: Value = serde_json::from_str(&out).expect("stdout stays plain JSON");
     assert_eq!(parsed["accounts"][0]["label"], "cx-1");
 
-    let (origin, seen) = scripted_server(Box::new(|_, _| (401, None, json!({ "error": "unauthorized" }))));
+    let (origin, seen) = scripted_server(Box::new(|_, _| {
+        (401, None, json!({ "error": "unauthorized" }))
+    }));
     let env = env_for(&origin, temp.path());
     let (exit, _) = run_list(&env, temp.path(), false);
     assert_ne!(exit, 0);
-    assert_eq!(seen.lock().unwrap().len(), 1, "a 401 is not a short server problem");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a 401 is not a short server problem"
+    );
 }
