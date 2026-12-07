@@ -84,18 +84,20 @@ temporary run folder (printed first; logs stay there) and, under the lock, runs 
 `CARGO_HOME/bin`, the caller `CARGO_HOME`, `RUSTUP_HOME` and npm cache, and one shared
 `CARGO_TARGET_DIR` (`PDD_VM_SUITE_TARGET_DIR`, default `HOME/.cache/pdd-vm-suite/target`). No
 caller credentials reach the steps. Steps: `cargo fmt --all --check`; `cargo clippy --locked
---workspace --all-targets -- -D warnings`; `cargo test --locked --workspace`; `npm ci`, then
+--workspace --all-targets -- -D warnings`; `cargo test --locked --workspace --no-fail-fast`; `npm ci`, then
 `npm run test:tooling` (the JS tests of the npm launcher, PyPI and release tooling); a release
 build of the four binaries staged as this machine's npm platform package, paired with the packed
 root package, then `scripts/evidence-run.mjs` with `scripts/evidence/public.suite.mjs`
-(base: the released `@promptdriven/pdd@latest`). A failed step does not stop the later steps,
+(base: the released `@promptdriven/pdd@latest`). The steps come from the tested commit's
+`scripts/vm-suite.sh --steps` when that commit has them, else from the caller's script. A failed step does not stop the later steps,
 except that the JS tests need `npm ci` and the evidence run needs its packages.
 
 It sums the counts: cargo `test result:` lines, the final top-level TAP `# pass`/`# fail`/
 `# cancelled`/`# skipped`/`# todo` lines, and the evidence `Verdict:` line (not-proved counts as
 skipped). A step without counts counts as one check, and a failed step counts at least one
-failure. It posts the `vm-suite` commit status (`success` only when the lock run exited 0 and
-nothing failed; description `PASSED/TOTAL, FAILED failed`) with the caller's `gh` login, and
+failure; a nonzero lock run (for example a timeout) counts at least one failure. It posts the
+`vm-suite` commit status (`success` only when the lock run exited 0 and nothing failed; description
+`PASSED/TOTAL, FAILED failed`, plus `(suite exit N)` after a nonzero lock run) with the caller's `gh` login, and
 exits nonzero unless success. If no step ran, it posts nothing and exits 1.
 
 ## Clean suite environment

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +34,7 @@ const env = process.env;
 appendFileSync(${JSON.stringify(join(dir, 'events'))}, JSON.stringify({ name, args, cwd: process.cwd(),
   home: env.HOME, token: env.GH_TOKEN ?? null, target: env.CARGO_TARGET_DIR ?? null }) + '\\n');
 const key = name + ' ' + args[0];
+if (s.sleep?.[key]) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.sleep[key]);
 const out = (text, code = 0) => { process.stdout.write(text ?? ''); process.exit(s.exit?.[key] ?? code); };
 const after = flag => args[args.indexOf(flag) + 1];
 if (name === 'git') {
@@ -74,7 +75,7 @@ out(name === 'gh' ? '{}\\n' : '');
 
 function run(t, scenario = {}, argument = sha) {
   const fake = fakes(t, scenario);
-  const result = spawnSync('bash', [script, argument], { cwd: fake.dir, encoding: 'utf8', timeout: 30000, env: fake.env });
+  const result = spawnSync('bash', [script, argument], { cwd: fake.dir, encoding: 'utf8', timeout: 30000, env: { ...fake.env, ...scenario.env } });
   assert.ifError(result.error);
   const events = fake.events();
   const posts = events.filter(e => e.name === 'gh');
@@ -130,6 +131,14 @@ test('vm-suite keeps going after a failed step and posts failure', { skip }, t =
   }
 });
 
+test('vm-suite posts failure with the suite exit when the lock stops a slow suite', { skip }, t => {
+  const result = run(t, { sleep: { 'cargo test': 5000 }, env: { PDD_VM_SUITE_TIMEOUT_MIN: '0.03' } });
+  assert.equal(result.status, 1);
+  // fmt and clippy finished; the timeout stopped cargo test before it wrote a result.
+  expectStatus(result, 'failure', '2/3, 1 failed (suite exit 124)');
+  assert.ok(!result.ran.includes('npm ci'));
+});
+
 test('vm-suite never runs or posts for a bad argument, a different commit or a dirty checkout', { skip }, t => {
   for (const argument of ['main', sha.slice(1), `${sha}0`]) {
     const result = run(t, {}, argument);
@@ -167,7 +176,7 @@ test('the lock runs one suite at a time and returns its exit code', { skip }, as
   const dir = mkdtempSync(join(tmpdir(), 'pdd-vm-lock-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const first = done(lock(t, dir, `echo A >> ${dir}/order; sleep 1; echo A >> ${dir}/order; exit 3`));
-  await new Promise(resolve => setTimeout(resolve, 300));
+  while (!existsSync(join(dir, 'order'))) await new Promise(resolve => setTimeout(resolve, 20));
   const second = done(lock(t, dir, `echo B >> ${dir}/order; echo B >> ${dir}/order`));
   const [a, b] = await Promise.all([first, second]);
   assert.equal(a.code, 3);
@@ -181,8 +190,12 @@ test('the lock runs one suite at a time and returns its exit code', { skip }, as
 test('the lock stops a suite that runs too long, and checks its inputs', { skip }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-vm-lock-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const slow = await done(lock(t, dir, `sleep 30 & wait`, { PDD_VM_SUITE_TIMEOUT_MIN: '0.02' }));
+  const slow = await done(lock(t, dir, `sleep 30 & echo $! > ${dir}/bg.pid; wait`, { PDD_VM_SUITE_TIMEOUT_MIN: '0.02' }));
   assert.equal(slow.code, 124);
+  // The whole process group stops, including the background child.
+  const bg = Number(readFileSync(join(dir, 'bg.pid'), 'utf8'));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.throws(() => process.kill(bg, 0), { code: 'ESRCH' });
   assert.match(slow.out, /finished \d\d:\d\d:\d\d exit 124 in /);
   assert.equal((await done(lock(t, dir, ' '))).code, 2);
   assert.equal((await done(lock(t, dir, ' ', { PDD_VM_SUITE_LOCK: 'relative.lock' }))).code, 1);

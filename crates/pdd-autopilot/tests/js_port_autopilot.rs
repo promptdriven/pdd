@@ -38,6 +38,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("HOME", test_home())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", "tester@example.com")
         .env("GIT_COMMITTER_NAME", "Tester")
@@ -88,8 +91,16 @@ fn repo_with_origin(branch: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf, 
 fn base_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
-    env.insert("HOME".into(), std::env::var("HOME").unwrap_or_default());
+    env.insert("HOME".into(), test_home().to_string_lossy().into_owned());
+    env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
     env
+}
+
+// One empty HOME for the whole test binary, so no test reads the real ~/.gitconfig or agent files.
+fn test_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| TempDir::new().unwrap()).path()
 }
 
 fn workflow_map() -> Map<String, Value> {
@@ -2157,7 +2168,7 @@ fn stage_timeout_and_stall_kill_the_process_group() {
         (
             "( exec sleep 30 ) </dev/null >/dev/null 2>&1 & echo $! > \"$1\"; while :; do echo tick; sleep 0.05; done",
             300,
-            Some(300),
+            None,
             "timeout",
             "stage timed out after 300ms",
         ),

@@ -25,7 +25,7 @@ if [[ ${1:-} == --steps ]]; then
   }
   step fmt cargo fmt --all --check || true
   step clippy cargo clippy --locked --workspace --all-targets -- -D warnings || true
-  step cargo-test cargo test --locked --workspace || true
+  step cargo-test cargo test --locked --workspace --no-fail-fast || true
   if step npm-ci npm ci --ignore-scripts --no-audit --no-fund; then
     step js-tooling npm run --silent test:tooling || true
   fi
@@ -76,10 +76,13 @@ mkdir "$run_dir/home" "$run_dir/state" "$run_dir/tmp"
 # The suite gets an empty HOME and state and no caller credentials. Cargo, rustup and the npm
 # cache stay the caller's, so the toolchain and downloads are reused; builds share one target folder.
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# The tested commit's own steps run when its script has them; older commits use this script's steps.
+steps_script="$script_dir/vm-suite.sh"
+if grep -q -- '--steps RUN_DIR' scripts/vm-suite.sh 2>/dev/null; then steps_script="$PWD/scripts/vm-suite.sh"; fi
 printf -v suite 'env -i PATH=%q HOME=%q PDD_STATE_DIR=%q TMPDIR=%q LANG=C.UTF-8 TERM=dumb CI=1 CARGO_HOME=%q RUSTUP_HOME=%q CARGO_TARGET_DIR=%q npm_config_cache=%q PDD_NO_UPDATE_CHECK=1 bash %q --steps %q' \
   "$cargo_home/bin:$PATH" "$run_dir/home" "$run_dir/state" "$run_dir/tmp" "$cargo_home" \
   "${RUSTUP_HOME:-$HOME/.rustup}" "${PDD_VM_SUITE_TARGET_DIR:-$HOME/.cache/pdd-vm-suite/target}" \
-  "$HOME/.npm" "$script_dir/vm-suite.sh" "$run_dir"
+  "$HOME/.npm" "$steps_script" "$run_dir"
 suite_result=0
 SUITE="$suite" "$lock_runner" > "$run_dir/suite.log" 2>&1 || suite_result=$?
 
@@ -105,6 +108,12 @@ while read -r name status; do
   passed=$((passed + p)) failed=$((failed + f)) skipped=$((skipped + s))
   echo "vm-suite: $name exit $status: $p passed, $f failed, $s skipped"
 done < "$run_dir/results"
+# A timeout or a lock failure fails the run even when every finished step passed.
+note=""
+if [[ $suite_result != 0 ]]; then
+  if [[ $failed == 0 ]]; then failed=1; fi
+  note=" (suite exit $suite_result)"
+fi
 total=$((passed + failed + skipped))
 state=failure
 if [[ $suite_result == 0 && $failed == 0 ]]; then
@@ -113,6 +122,6 @@ fi
 # HOME and authentication remain the caller's, not the isolated suite's.
 gh api --method POST "repos/promptdriven/pdd/statuses/$tested" \
   -f context=vm-suite -f state="$state" \
-  -f description="$passed/$total, $failed failed" > "$run_dir/status.json"
-echo "vm-suite: $state, $passed/$total, $failed failed ($tested)"
+  -f description="$passed/$total, $failed failed$note" > "$run_dir/status.json"
+echo "vm-suite: $state, $passed/$total, $failed failed$note ($tested)"
 test "$state" = success
