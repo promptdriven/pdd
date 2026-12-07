@@ -6,15 +6,16 @@
 //   setup -> {setup, shared}
 //   accounts -> {accounts, shared}
 //   shared -> {shared}
+// bin/ is the npm launcher: it imports only Node built-ins and belongs to no layer.
 
 const CLI =
-  '(?:^bin/pdd\\.mjs$|^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors)\\.mjs$)';
+  '(?:^src/cli/|^src/(?:pdd-cli|command-catalog|argument-parser|completion|try-doors)\\.mjs$)';
 const SETUP =
   '(?:^src/setup/|^src/(?:skills-install|agent-mcp-setup|project-setup|setup-interaction|cli-update)\\.mjs$)';
 const CORE =
   '(?:^src/core/|^src/(?:interpreter-version|file-owner|repo-hygiene-lint|story-lint|runtime-seam|scenario-compile|test-selection|compiled-test|svg-layout|screen-compare|screen-design-check|product|product-documents|prompt-tests-words|approval-evidence)\\.mjs$|^src/(?:product|screen-|test-suite-)[^/]*\\.mjs$)';
 const ACCOUNTS =
-  '(?:^bin/pdd-(?:codex|claude)\\.mjs$|^src/accounts/|^src/(?:accounts-cli|login-pool|pdd-codex|pdd-claude|codex-limits)\\.mjs$)';
+  '(?:^src/accounts/|^src/(?:accounts-cli|login-pool|pdd-codex|pdd-claude|codex-limits)\\.mjs$)';
 const AUTOPILOT = '(?:^src/autopilot/)';
 const SHARED =
   '(?:^src/shared/|^src/(?:toml-string|secret-redaction|runtime-exit|path-diagnostic|release-notice|github-calls|agent-config|validation-evidence|machine-resources)\\.mjs$)';
