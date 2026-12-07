@@ -292,15 +292,13 @@ jobs:
           path: dist/native
           merge-multiple: true
 
-      - name: Build npm tarball, 5 native platform packages, GitHub Release binaries, Python wheel, and sdist once
+      - name: Build npm tarball, 5 native platform packages, GitHub Release binaries, and 5 native Python wheels once
         run: |
           set -euo pipefail
-          trap 'rm -rf python/pdd_cli/_bundled' EXIT
           mkdir -p dist/npm dist/pypi
           npm pack --ignore-scripts --pack-destination dist/npm
-          node scripts/sync-pypi-version.mjs --stage-bundle
-          python -m pip install --upgrade pip build twine
-          python -m build --outdir dist/pypi python
+          python -m pip install --upgrade pip build twine wheel
+          PYTHON=python node scripts/sync-pypi-version.mjs --build-wheels --native-dir dist/native --out-dir dist/pypi
           python -m twine check dist/pypi/*
           node scripts/stage-native-packages.mjs \
             --native-dir dist/native \
@@ -373,19 +371,18 @@ jobs:
           git -C "$smoke_dir/harbor" init -q && git -C "$smoke_dir/harbor" add .
           (cd "$smoke_dir/harbor" && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" lint --json >/dev/null && "${native_env[@]}" PDD_REQUIRE_RUST=1 "$native_pdd" status --json >/dev/null)
 
-          # Install exact built wheel offline and verify CLI entrypoints + wheel suite.
+          # Install the exact built wheel for this runner offline (pip picks it from the 5 wheels) and verify all 4 commands + wheel suite.
           python -m venv "$smoke_dir/venv"
-          "$smoke_dir/venv/bin/pip" install --no-index --no-deps dist/pypi/*.whl
-          export HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state" PDD_CLI_CACHE_DIR="$smoke_dir/cache" PDD_NO_UPDATE_CHECK=1 PYTHONDONTWRITEBYTECODE=1
-          pypi_version=$(PATH="$smoke_dir/venv/bin:$PATH" PDD_CLI_OFFLINE=1 PDD_CLI_IGNORE_CHECKOUT=1 "$smoke_dir/venv/bin/pdd" --version 2>"$smoke_dir/ver.err")
+          "$smoke_dir/venv/bin/pip" install --no-index --pre --find-links dist/pypi pdd-cli
+          export HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state" PDD_NO_UPDATE_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+          pypi_version=$("$smoke_dir/venv/bin/pdd" --version 2>"$smoke_dir/ver.err")
           test "$pypi_version" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/ver.err"
-          PATH="$smoke_dir/venv/bin:$PATH" PDD_CLI_OFFLINE=1 PDD_CLI_IGNORE_CHECKOUT=1 "$smoke_dir/venv/bin/pdd-codex" --pdd-help >"$smoke_dir/codex.out" 2>"$smoke_dir/codex.err"
-          grep -q "pdd-codex" "$smoke_dir/codex.out"
-          test ! -s "$smoke_dir/codex.err"
-          PATH="$smoke_dir/venv/bin:$PATH" PDD_CLI_OFFLINE=1 PDD_CLI_IGNORE_CHECKOUT=1 "$smoke_dir/venv/bin/pdd-claude" --pdd-help >"$smoke_dir/claude.out" 2>"$smoke_dir/claude.err"
-          grep -q "pdd-claude" "$smoke_dir/claude.out"
-          test ! -s "$smoke_dir/claude.err"
+          for cmd in pdd-codex pdd-claude pdd-agy; do
+            "$smoke_dir/venv/bin/$cmd" --pdd-help >"$smoke_dir/$cmd.out" 2>"$smoke_dir/$cmd.err"
+            grep -q "$cmd" "$smoke_dir/$cmd.out"
+            test ! -s "$smoke_dir/$cmd.err"
+          done
 
           node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
             --cand "$smoke_dir/venv/bin/pdd" --out "$smoke_dir/wheel-rows.json"
@@ -537,7 +534,7 @@ jobs:
           set -euo pipefail
           gh release upload "$TARGET_TAG" dist/github-release/* --repo "$REPO" --clobber
 
-  # Publish exact tested PyPI wheel + sdist behind human approval (`environment: pypi-publish`).
+  # Publish the exact tested PyPI wheels behind human approval (`environment: pypi-publish`).
   publish-pypi:
     name: publish-pypi
     needs: [build, verify]
@@ -567,7 +564,7 @@ jobs:
           fi
 
       # Keep PyPI publish steps in this workflow file (PyPI rejects OIDC from called workflows).
-      - name: Publish exact tested wheel + sdist to PyPI via Trusted Publishing (OIDC)
+      - name: Publish exact tested wheels to PyPI via Trusted Publishing (OIDC)
         if: steps.auth.outputs.mode == 'oidc'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -575,7 +572,7 @@ jobs:
           skip-existing: true
           attestations: true
 
-      - name: Publish exact tested wheel + sdist to PyPI via PYPI_API_TOKEN
+      - name: Publish exact tested wheels to PyPI via PYPI_API_TOKEN
         if: steps.auth.outputs.mode == 'token'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -710,25 +707,30 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Wait until PyPI serves the published version
+      - name: Wait until PyPI serves all published wheels
         env:
           EXPECTED_PY_VERSION: ${{ needs.build.outputs.py_version }}
         run: |
           set -euo pipefail
+          # The 5 platform wheels and the py3-none-any fallback must all be live in JSON and /simple/.
+          expected=$(node --input-type=module -e '
+            import { NATIVE_PLATFORMS } from "./scripts/stage-native-packages.mjs";
+            for (const tag of [...NATIVE_PLATFORMS.map(p => p.pypiTag), "any"]) console.log(`pdd_cli-${process.argv[1]}-py3-none-${tag}.whl`);
+          ' -- "$EXPECTED_PY_VERSION")
           for attempt in $(seq 1 96); do
-            if curl -fsSL "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" \
-              | node --input-type=module -e '
-                import { readFileSync } from "node:fs";
-                const data = JSON.parse(readFileSync(0, "utf8"));
-                process.exit(data?.info?.version === process.argv[1] && Array.isArray(data?.urls) && data.urls.length > 0 ? 0 : 1);
-              ' -- "$EXPECTED_PY_VERSION" 2>/dev/null \
-              && curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null | grep -Fq "pdd_cli-${EXPECTED_PY_VERSION}-"; then
-              echo "PyPI serves pdd-cli==$EXPECTED_PY_VERSION in both JSON and /simple/ (attempt $attempt)."
+            json=$(curl -fsSL "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" 2>/dev/null || true)
+            simple=$(curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null || true)
+            missing=""
+            for file in $expected; do
+              if ! grep -Fq "\"$file\"" <<<"$json" || ! grep -Fq "$file" <<<"$simple"; then missing="$missing $file"; fi
+            done
+            if [ -z "$missing" ]; then
+              echo "PyPI serves all $(wc -w <<<"$expected") pdd-cli==$EXPECTED_PY_VERSION wheels in JSON and /simple/ (attempt $attempt)."
               exit 0
             fi
             sleep 5
           done
-          echo "Timed out waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION" >&2
+          echo "Timed out waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION; missing:$missing" >&2
           exit 1
 
       - name: Install live from PyPI and run wheel expect checks
@@ -741,15 +743,16 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
           python -m venv "$smoke_dir/venv"
           "$smoke_dir/venv/bin/pip" install --no-cache-dir --pre "pdd-cli==$EXPECTED_PY_VERSION"
-          export HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state" PDD_CLI_CACHE_DIR="$smoke_dir/cache"
-          export PDD_CLI_OFFLINE=1 PDD_CLI_IGNORE_CHECKOUT=1 PDD_NO_UPDATE_CHECK=1 PDD_RUNTIME_URL=http://127.0.0.1:1 PYTHONDONTWRITEBYTECODE=1
-          mkdir -p "$HOME/.gemini/config" "$PDD_STATE_DIR" "$PDD_CLI_CACHE_DIR"
+          export HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state"
+          export PDD_NO_UPDATE_CHECK=1 PDD_RUNTIME_URL=http://127.0.0.1:1 PYTHONDONTWRITEBYTECODE=1
+          mkdir -p "$HOME/.gemini/config" "$PDD_STATE_DIR"
           export PATH="$smoke_dir/venv/bin:$PATH"
 
           test "$("$smoke_dir/venv/bin/pdd" --version 2>"$smoke_dir/ver.err")" = "$EXPECTED_VERSION"
           test ! -s "$smoke_dir/ver.err"
           "$smoke_dir/venv/bin/pdd-codex" --pdd-help >/dev/null
           "$smoke_dir/venv/bin/pdd-claude" --pdd-help >/dev/null
+          "$smoke_dir/venv/bin/pdd-agy" --pdd-help >/dev/null
           if [ -f scripts/evidence-run.mjs ] && [ -f scripts/evidence/wheel.suite.mjs ]; then
             node scripts/evidence-run.mjs --suite scripts/evidence/wheel.suite.mjs \
               --cand "$smoke_dir/venv/bin/pdd" --out "$smoke_dir/live-wheel-rows.json"

@@ -3,7 +3,7 @@ import './helpers/test-net-guard.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -18,10 +18,10 @@ import {
   validateBinaryHeader,
 } from '../scripts/stage-native-packages.mjs';
 import {
+  buildPypiWheels,
   checkVersionParity,
   readCargoWorkspaceVersion,
   readSkillFrontmatterVersion,
-  resolveProductionDependencies,
   setReleaseVersion,
 } from '../scripts/sync-pypi-version.mjs';
 
@@ -194,7 +194,7 @@ test('stageNativePackages packs all 5 platform tarballs with 0755 bits, stages G
   }
 });
 
-test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rust SKILL.md, and excludes native pkgs from PyPI wheel', t => {
+test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rust SKILL.md', t => {
   const sandbox = mkdtempSync(join(tmpdir(), 'pdd-cargo-sync-'));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
 
@@ -226,10 +226,6 @@ test('sync-pypi-version checks and syncs Cargo.toml, Cargo.lock, and bundled Rus
     join(sandbox, 'Cargo.lock'),
     '[[package]]\nname = "pdd-cli"\nversion = "0.1.59"\n\n[[package]]\nname = "serde"\nversion = "1.0.229"\n',
   );
-
-  // PyPI dependency closure must exclude host-specific @promptdriven/pdd-<os>-<arch> binaries.
-  const prodDeps = resolveProductionDependencies(sandbox).map(d => d.name);
-  assert.deepEqual(prodDeps, ['@example/helper-pkg']);
 
   // Baseline parity passes.
   assert.equal(checkVersionParity({ root: sandbox }).ok, true);
@@ -264,4 +260,62 @@ test('release.yml wires Stage B 5-platform build, platform-first npm publish, Gi
   assert.match(workflow, /PDD_REQUIRE_RUST=1/);
   assert.match(workflow, /PDD_USE_JS=1/);
   assert.match(workflow, /pypi\.org\/simple\/pdd-cli\//);
+});
+
+test('buildPypiWheels builds one platform-tagged pdd-cli wheel per native platform from the npm platform binaries', t => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'pdd-pypi-wheels-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  const repo = join(sandbox, 'repo');
+  mkdirSync(join(repo, 'python', 'pdd_cli', '_bin'), { recursive: true });
+  writeFileSync(join(repo, 'package.json'), '{"name":"@promptdriven/pdd","version":"0.2.0-rc.1"}\n');
+  writeFileSync(join(repo, 'python', 'pyproject.toml'), '[project]\nname = "pdd-cli"\nversion = "0.2.0rc1"\n');
+  writeFileSync(join(repo, 'python', 'pdd_cli', '__init__.py'), '__version__ = "0.2.0rc1"\n');
+  writeFileSync(join(repo, 'python', 'pdd_cli', '_bin', 'stale'), 'left over from a local build');
+  const nativeDir = join(sandbox, 'native');
+  for (const platform of NATIVE_PLATFORMS) {
+    mkdirSync(join(nativeDir, platform.artifactKey), { recursive: true });
+    for (const bin of NATIVE_BINARIES) {
+      writeFileSync(join(nativeDir, platform.artifactKey, `${bin}${platform.ext}`), makeSyntheticBinary(platform, bin));
+    }
+  }
+  // Stub `python -m build` (writes a pure wheel listing the staged _bin files) and `python -m wheel tags` (renames it).
+  const fakePython = join(sandbox, 'python3');
+  writeFileSync(fakePython, `#!${process.execPath}
+const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const args = process.argv.slice(2);
+if (args[1] === 'wheel') {
+  const file = args.at(-1);
+  renameSync(file, file.replace(/-any\\.whl$/, '-' + args[args.indexOf('--platform-tag') + 1] + '.whl'));
+  process.exit(0);
+}
+const binDir = join(args.at(-1), 'pdd_cli', '_bin');
+const bins = existsSync(binDir) ? readdirSync(binDir).map(name => name + ':' + (statSync(join(binDir, name)).mode & 0o111 ? 'x' : '-') + ':' + readFileSync(join(binDir, name)).toString('utf8', 64).split('\\0')[0]) : [];
+const out = args[args.indexOf('--outdir') + 1];
+mkdirSync(out, { recursive: true });
+writeFileSync(join(out, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), bins.join('\\n'));
+`);
+  chmodSync(fakePython, 0o755);
+
+  const outDir = join(sandbox, 'dist', 'pypi');
+  const wheels = buildPypiWheels({ root: repo, nativeDir, outDir, python: fakePython });
+  const tags = [...NATIVE_PLATFORMS.map(p => p.pypiTag), 'any'];
+  assert.deepEqual(wheels, tags.map(tag => `pdd_cli-0.2.0rc1-py3-none-${tag}.whl`).sort());
+  for (const platform of NATIVE_PLATFORMS) {
+    const staged = readFileSync(join(outDir, `pdd_cli-0.2.0rc1-py3-none-${platform.pypiTag}.whl`), 'utf8').split('\n').sort();
+    assert.deepEqual(staged, NATIVE_BINARIES.map(bin => `${bin}${platform.ext}:x:${platform.platformKey}:${bin}`).sort());
+  }
+  // The fallback wheel has no native binary (stale local _bin files are never copied).
+  assert.equal(readFileSync(join(outDir, 'pdd_cli-0.2.0rc1-py3-none-any.whl'), 'utf8'), '');
+  // One Linux wheel serves glibc and Alpine: the static musl binaries carry both tags.
+  for (const key of ['linux-x64', 'linux-arm64']) {
+    assert.match(NATIVE_PLATFORMS.find(p => p.platformKey === key).pypiTag, /^manylinux2014_\w+\.manylinux_2_17_\w+\.musllinux_1_1_\w+$/);
+  }
+
+  // A wrong binary for one platform stops the build before any wheel for it is written.
+  const linuxArm64 = NATIVE_PLATFORMS.find(p => p.platformKey === 'linux-arm64');
+  writeFileSync(join(nativeDir, linuxArm64.artifactKey, 'pdd-agy'), makeSyntheticBinary(NATIVE_PLATFORMS.find(p => p.platformKey === 'linux-x64')));
+  rmSync(outDir, { recursive: true, force: true });
+  assert.throws(() => buildPypiWheels({ root: repo, nativeDir, outDir, platforms: 'linux-arm64', python: fakePython }), /ELF architecture mismatch/);
+  assert.deepEqual(readdirSync(outDir), []);
 });

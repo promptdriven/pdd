@@ -47,7 +47,7 @@
    Install and set up pdd-cli
    ```
 
-   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Requires Node.js 22.16+.</sub>
+   <sub>Or run in your terminal: <code>uv tool install pdd-cli &amp;&amp; pdd setup</code> (or <code>pip install pdd-cli &amp;&amp; pdd setup</code>). Wheels for macOS, Linux (x64, arm64) and Windows x64.</sub>
 
 2. **Sign in for live previews (optional):** Sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account as `gh auth login`. Approved accounts connect within 1 minute. Local PDD needs no account.
 

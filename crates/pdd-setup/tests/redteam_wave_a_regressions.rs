@@ -720,6 +720,102 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
 }
 
 #[test]
+fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fetch_same = |_url: &str| {
+        Ok(json!({
+            "tag_name": format!("v{BUNDLED_VERSION}"),
+            "assets": []
+        }))
+    };
+    let pip = tmp.path().join("venv");
+    let uv = tmp.path().join("uv-tools/pdd-cli");
+    fs::create_dir_all(&uv).unwrap();
+    fs::write(uv.join("uv-receipt.toml"), "[tool]\n").unwrap();
+    let pipx = tmp.path().join(".local/pipx/venvs/pdd-cli");
+    for (venv, hint) in [
+        (&pip, "pip install -U pdd-cli"),
+        (&uv, "uv tool upgrade pdd-cli"),
+        (&pipx, "pipx upgrade pdd-cli"),
+    ] {
+        let pkg = venv.join("lib/python3.12/site-packages/pdd_cli");
+        let native_bin = pkg.join("_bin/pdd");
+        write_fake_native_binary(&native_bin, b"\x7fELF");
+        fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let update = |launcher: Option<&str>| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "PDD_PACKAGE_ROOT".to_string(),
+                pkg.to_string_lossy().into_owned(),
+            );
+            if let Some(value) = launcher {
+                env.insert("PDD_LAUNCHER".to_string(), value.to_string());
+            }
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let res = run_cli_update(
+                &CliUpdateOptions {
+                    env: &env,
+                    main: false,
+                    package_root: &pkg,
+                    current_bin: Some(&native_bin),
+                    home: Some(&home),
+                    cwd: tmp.path(),
+                    state_home: Some(&tmp.path().join("state")),
+                    uid_override: None,
+                    fetch_override: Some(&fetch_same),
+                    spawn_override: None,
+                    skip_host_warnings: true,
+                    skip_delegated_setup: true,
+                },
+                &mut out,
+                &mut err,
+            );
+            (res.exit_code, String::from_utf8_lossy(&err).into_owned())
+        };
+
+        let (code, err) = update(Some("pypi-native"));
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains("a Python (PyPI) installation"), "{err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
+
+        // Run directly without the launcher, the wheel binary is still a PyPI install.
+        let (code, err) = update(None);
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
+
+        // The same through a symlink outside the wheel (for example ~/.local/bin/pdd).
+        let link = venv.join("link-bin/pdd");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&native_bin, &link).unwrap();
+        let env = BTreeMap::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                main: false,
+                package_root: tmp.path(),
+                current_bin: Some(&link),
+                home: Some(&home),
+                cwd: tmp.path(),
+                state_home: Some(&tmp.path().join("state")),
+                uid_override: None,
+                fetch_override: Some(&fetch_same),
+                spawn_override: None,
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8_lossy(&err);
+        assert_eq!(res.exit_code, 1, "symlink: {err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "symlink: {err}");
+    }
+}
+
+#[test]
 fn npm_release_update_waits_for_publication_without_installing_source() {
     use std::cell::RefCell;
 
@@ -999,4 +1095,54 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
             "{view_script}"
         );
     }
+}
+
+#[test]
+fn doctor_needs_no_node_for_a_pypi_wheel_install() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let pkg = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
+    let pdd_bin = pkg.join("_bin/pdd");
+    write_fake_native_binary(&pdd_bin, b"\x7fELF");
+    fs::set_permissions(&pdd_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        tmp.path().join("no-node").to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        pkg.to_string_lossy().into_owned(),
+    );
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: Some(&pkg),
+        current_bin: Some(&pdd_bin),
+        cwd: &cwd,
+        env: &env,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1000),
+        node_version: None,
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: None,
+        spawn_override: None,
+    });
+    assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+    assert_eq!(report.checks.runtime.node_version, None);
+    assert!(report.checks.runtime.node_compatible, "{report:?}");
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.code == "node-incompatible"),
+        "{:?}",
+        report.findings
+    );
 }

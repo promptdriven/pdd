@@ -405,3 +405,116 @@ fn pr_3786_git_install_spec_and_allow_git_root_for_npm_12() {
     );
     assert!(!uninstall_cmd.args.contains(&"--allow-git=root".to_string()));
 }
+
+#[test]
+fn running_native_binary_reports_its_own_version_without_package_json() {
+    // A PyPI wheel runs `site-packages/pdd_cli/_bin/pdd` with PDD_PACKAGE_ROOT=pdd_cli (no package.json).
+    let tmp = tempdir().unwrap();
+    let pkg_root = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
+    fs::create_dir_all(&pkg_root).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert(
+        "HOME".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
+    env.insert("PATH".to_string(), "/nonexistent".to_string());
+    let spawn_fn = |_: &str, _: &[String], cwd: &Path, env: &BTreeMap<String, String>, _: u64| {
+        run_direct_command("true", &[], cwd, env, 1_000)
+    };
+    let diagnose = |bin: &Path| {
+        diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(bin),
+            cwd: tmp.path(),
+            env: &env,
+            home: Some(tmp.path()),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: Some(0),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: Some(&spawn_fn),
+        })
+        .current
+        .version
+    };
+    let running = std::env::current_exe().unwrap();
+    assert_eq!(
+        diagnose(&running).as_deref(),
+        Some(pdd_setup::skills::BUNDLED_VERSION)
+    );
+    // Another binary in the same package is not the running one, so its version stays unknown.
+    let other = pkg_root.join("_bin/pdd");
+    make_exec(&other, "\x7fELF");
+    assert_eq!(diagnose(&other), None);
+}
+
+#[test]
+fn pypi_console_script_is_the_same_install_as_the_wheel_native_binary() {
+    let spawn_fn = |_: &str, _: &[String], cwd: &Path, env: &BTreeMap<String, String>, _: u64| {
+        run_direct_command("true", &[], cwd, env, 1_000)
+    };
+    let make_venv = |prefix: &Path| {
+        let pkg = prefix.join("lib/python3.12/site-packages/pdd_cli");
+        make_exec(&pkg.join("_bin/pdd"), "\x7fELF native pdd");
+        let script = format!(
+            "#!{}/bin/python3\nfrom pdd_cli.cli import main\n",
+            prefix.display()
+        );
+        make_exec(&prefix.join("bin/pdd"), &script);
+        pkg
+    };
+    // (venv relative to home, folder on PATH that links to `<venv>/bin/pdd`, if any)
+    for (venv, link_dir) in [
+        ("work/venv", None),
+        (".local/share/uv/tools/pdd-cli", Some("uv-bin")),
+        (".local/pipx/venvs/pdd-cli", Some(".local/bin")),
+    ] {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let prefix = home.join(venv);
+        let pkg = make_venv(&prefix);
+        let path_dir = match link_dir {
+            Some(dir) => {
+                let dir = home.join(dir);
+                fs::create_dir_all(&dir).unwrap();
+                symlink(prefix.join("bin/pdd"), dir.join("pdd")).unwrap();
+                dir
+            }
+            None => prefix.join("bin"),
+        };
+        let other = tmp.path().join("other-venv");
+        make_venv(&other);
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        let path = format!("{}:{}", path_dir.display(), other.join("bin").display());
+        env.insert("PATH".to_string(), path);
+        let diag = diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg),
+            current_bin: Some(&pkg.join("_bin/pdd")),
+            cwd: tmp.path(),
+            env: &env,
+            home: Some(&home),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: Some(0),
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: Some(&spawn_fn),
+        });
+        let selected = diag.path_selected.as_ref().expect("pdd on PATH");
+        assert!(selected.is_current, "{venv}: {diag:?}");
+        assert!(!diag.shadowed_on_path, "{venv}: {diag:?}");
+        // Another venv's pdd-cli stays a separate install.
+        let others: Vec<_> = diag.installs.iter().filter(|i| !i.is_current).collect();
+        assert_eq!(others.len(), 1, "{venv}: {diag:?}");
+        assert!(
+            others[0].path.starts_with(&*other.to_string_lossy()),
+            "{diag:?}"
+        );
+    }
+}

@@ -256,6 +256,12 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
         .map(str::to_string)
         .or_else(|| current_class.version.clone())
         .or_else(|| {
+            // The running binary knows its own version (a PyPI wheel has no package.json).
+            let running = std::env::current_exe().ok().and_then(|p| safe_realpath(&p));
+            (running.as_deref() == Some(current_real.as_path()))
+                .then(|| BUNDLED_VERSION.to_string())
+        })
+        .or_else(|| {
             if opts.package_root.is_none() {
                 Some(BUNDLED_VERSION.to_string())
             } else {
@@ -710,10 +716,10 @@ pub fn path_diagnostic(
         return Vec::new();
     }
     let home = resolve_safe_home(None, env);
-    let (version, running) = if let Some(root) = package_root {
-        let Some(pkg) = read_json_object_quiet(&root.join("package.json")) else {
-            return Vec::new();
-        };
+    // A package root without package.json (a PyPI wheel's pdd_cli folder) runs this binary.
+    let package = package_root
+        .and_then(|root| Some((root, read_json_object_quiet(&root.join("package.json"))?)));
+    let (version, running) = if let Some((root, pkg)) = package {
         let Some(ver) = pkg
             .get("version")
             .and_then(|v| v.as_str())

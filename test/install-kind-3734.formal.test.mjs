@@ -1,18 +1,11 @@
 import './helpers/test-home.mjs';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   formatNpmInstallCommand,
   isGitInstallSpec,
   npmCommandForInstall,
 } from '../src/shared/install-kind.mjs';
-
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const PY_NO_BYTECODE_ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
 
 function mulberry32(seed) {
   let state = seed >>> 0;
@@ -22,17 +15,6 @@ function mulberry32(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function findPython3() {
-  for (const cmd of ['python3', 'python']) {
-    const res = spawnSync(cmd, ['-B', '-c', 'import sys; assert sys.version_info >= (3, 9); print(sys.executable)'], {
-      env: PY_NO_BYTECODE_ENV,
-      encoding: 'utf8',
-    });
-    if (!res.error && res.status === 0 && res.stdout.trim()) return res.stdout.trim();
-  }
-  return null;
 }
 
 const pick = (rng, list) => list[Math.floor(rng() * list.length)];
@@ -54,14 +36,13 @@ const randHostLabel = (rng, min = 2, max = 10) => {
   return out.replace(/-+$/, 'a');
 };
 
-test('#3734 formal Tier-1 seeded PRNG invariants: fail-closed security, least-privilege --allow-git=root, and JS/Python classifier parity', () => {
+test('#3734 formal Tier-1 seeded PRNG invariants: fail-closed security, least-privilege --allow-git=root', () => {
   const rng = mulberry32(0x3734cafe);
   const installs = [
     { kind: 'volta', npmBin: '/v/bin/npm', voltaHome: '/v', prefix: '/v' },
     { kind: 'npm-global', prefix: '/opt/npm' },
   ];
   const refs = ['', '#main', '#v0.1.56', '#0123456789abcdef0123456789abcdef01234567', '#semver:^1.2.0', '#path:packages/a'];
-  const paritySamples = [];
 
   // 1. Valid Git spec families (120 generated cases): always true, always --allow-git=root on install, never on uninstall.
   for (let i = 0; i < 120; i += 1) {
@@ -84,7 +65,6 @@ test('#3734 formal Tier-1 seeded PRNG invariants: fail-closed security, least-pr
     else spec = `${rng() < 0.5 ? `@${org}/${repo}` : repo}@github:${org}/${repo}${ref}`;
 
     assert.equal(isGitInstallSpec(spec), true, `valid git spec failed: ${spec}`);
-    paritySamples.push([spec, true]);
 
     const install = installs[i % installs.length];
     const installCmd = npmCommandForInstall(install, 'install', spec, {});
@@ -111,7 +91,6 @@ test('#3734 formal Tier-1 seeded PRNG invariants: fail-closed security, least-pr
     else spec = `${a}/${b}/${randIdent(rng)}`;
 
     assert.equal(isGitInstallSpec(spec), false, `non-git spec false-positive: ${spec}`);
-    paritySamples.push([spec, false]);
 
     const install = installs[i % installs.length];
     assert.equal(npmCommandForInstall(install, 'install', spec, {}).args.some(arg => arg.startsWith('--allow-git')), false);
@@ -141,33 +120,11 @@ test('#3734 formal Tier-1 seeded PRNG invariants: fail-closed security, least-pr
     const base = `github:${randIdent(rng)}/${randIdent(rng)}#v1`;
     const mutated = hostilePayloads[i % hostilePayloads.length](base);
     assert.equal(isGitInstallSpec(mutated), false, `hostile spec accepted: ${JSON.stringify(mutated)}`);
-    paritySamples.push([mutated, false]);
     const install = installs[i % installs.length];
     const cmd = npmCommandForInstall(install, 'install', mutated, {});
     assert.equal(cmd.args.slice(0, -1).some(arg => arg.startsWith('--allow-git')), false);
     const formatted = formatNpmInstallCommand(install, mutated);
     assert.doesNotMatch(formatted, /--ignore-scripts --allow-git=root/);
     assert.ok(formatted.includes("--ignore-scripts '"), `hostile spec must be shell-quoted: ${formatted}`);
-  }
-
-  // 4. Verify 100% JS <-> Python parity across all 340 generated worlds in a single clean `-B` process.
-  const py = findPython3();
-  if (py) {
-    const pythonRoot = join(REPO_ROOT, 'python');
-    const pyScript = [
-      'import json, sys',
-      `sys.path.insert(0, ${JSON.stringify(pythonRoot)})`,
-      'from pdd_cli.cli import _is_git_install_spec',
-      'samples = json.loads(sys.stdin.read())',
-      'bad = [(s, exp, _is_git_install_spec(s)) for s, exp in samples if _is_git_install_spec(s) is not exp]',
-      'assert not bad, f"JS/Python parity mismatch: {bad[:5]}"',
-    ].join('\n');
-    const res = spawnSync(py, ['-B', '-I', '-c', pyScript], {
-      input: JSON.stringify(paritySamples),
-      env: PY_NO_BYTECODE_ENV,
-      encoding: 'utf8',
-    });
-    assert.equal(res.status, 0, res.stderr || res.stdout);
-    assert.equal(existsSync(join(pythonRoot, 'pdd_cli', '__pycache__')), false, 'formal parity check must not write __pycache__');
   }
 });
