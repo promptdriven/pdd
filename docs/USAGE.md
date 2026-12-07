@@ -39,7 +39,7 @@ uv tool install pdd-cli && pdd setup
 
 `pdd setup` installs the `/pdd` skill for Claude Code, Codex, and Antigravity. It also offers to connect the live preview tools to your agent, and asks before changing your agent settings. It never edits your repositories.
 
-You need [Node.js](https://nodejs.org) 22.16 or newer, Git, and one signed-in coding agent. PDD is tested on macOS and Linux.
+You need Git and one signed-in coding agent. The npm install also needs [Node.js](https://nodejs.org) 16 or newer. PDD is tested on macOS and Linux.
 
 Check that everything is healthy:
 

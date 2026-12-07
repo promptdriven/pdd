@@ -7,5 +7,6 @@ mod agy_proxy;
 pub mod claude;
 pub mod claude_args;
 pub mod codex;
+pub mod live_seats;
 pub mod seat_visibility;
 pub mod session;

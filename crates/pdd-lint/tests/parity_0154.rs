@@ -152,6 +152,84 @@ fn vector_export_converts_formal_spec_itf_traces_splits_and_guards_writes() {
     assert_eq!(payload["written"], json!(true));
 }
 
+/// #3964: `pdd vector export` must keep JSON key order and `checks` order exactly as the
+/// JS CLI and 0.1.59 do. The `.export.golden` files are the JS (`PDD_USE_JS=1`) output.
+#[test]
+fn vector_export_keeps_js_key_order_and_skips_step_warning_for_independent_cases() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vector_export_order");
+    for name in ["a_minimal", "b_world", "c_numeric_keys"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::write(
+            root.join("user_stories/ledger.md"),
+            "# Ledger\n\n## Acceptance criteria\n\n1. The ledger reports totals.\n2. Transfers move money between accounts.\n",
+        )
+        .unwrap();
+        let spec = fs::read_to_string(fixtures.join(format!("{name}.json"))).unwrap();
+        let expected = fs::read_to_string(fixtures.join(format!("{name}.export.golden"))).unwrap();
+        let out = format!("tests/{name}.formal.json");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let rc = run_vector_export_with_io(
+            &VectorExportRequest {
+                cwd: root,
+                input_path: Some("-"),
+                out_path: Some(&out),
+                story_path: None,
+                entry_path: None,
+                op: None,
+                criterion: None,
+                max_steps: 15,
+                split: true,
+                write: true,
+                json: true,
+            },
+            Some(&spec),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(rc, 0, "{name}: {}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            fs::read_to_string(root.join(&out)).unwrap(),
+            expected,
+            "{name}"
+        );
+
+        let payload: Value = serde_json::from_slice(&stdout).expect("json stdout");
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            keys(&payload),
+            ["schema_version", "ok", "written", "files", "warnings"]
+        );
+        assert_eq!(
+            keys(&payload["files"][0]),
+            ["path", "step_count", "check_count", "doc"]
+        );
+        let doc_text = serde_json::to_string_pretty(&payload["files"][0]["doc"]).unwrap();
+        assert_eq!(format!("{doc_text}\n"), expected, "{name}: --json doc");
+        assert_eq!(payload["warnings"], json!([]), "{name}");
+    }
+
+    // An explicit chain declaration still asks for $step edges.
+    let chained = json!({
+        "schema_version": FORMAL_VECTORS_SCHEMA,
+        "stateful": true,
+        "entry_path": "prompts/ledger.prompt.md",
+        "default_op": "apply",
+        "cases": [
+            { "id": "s1", "input": { "n": 1 }, "expect": { "/ok": true } },
+            { "id": "s2", "input": { "n": 2 }, "expect": { "/ok": true } }
+        ]
+    });
+    let res = export_formal_vectors(&chained, &VectorExportOptions::default()).expect("export");
+    assert!(
+        res.warnings().iter().any(|w| w.contains("$step")),
+        "{:?}",
+        res.warnings()
+    );
+}
+
 #[test]
 fn lint_repo_project_has_no_c1_false_positive_on_rust_src_test_modules() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -353,20 +353,12 @@ pub fn classify_http_access_error(
         ));
     }
     if code == "no-cloud-access" || code == "signup-required" {
-        let state = err_obj
-            .and_then(|error| error.get("details"))
-            .and_then(|details| details.get("state").or_else(|| details.get("access_state")))
-            .or_else(|| body.and_then(|value| value.get("state")))
-            .and_then(Value::as_str);
-        let command = match state {
-            Some("pending" | "rejected") => "pdd request-access --status",
-            _ => "pdd request-access",
+        let msg = if server_msg.is_empty() {
+            "Sign up for PDD Cloud at https://promptdriven.ai/login.".to_string()
+        } else {
+            server_msg
         };
-        return Some(RuntimeHttpError::new(
-            5,
-            code,
-            format!("PDD Cloud access is required. Run {command}."),
-        ));
+        return Some(RuntimeHttpError::new(5, code, msg));
     }
     if matches!(
         code,

@@ -4,8 +4,8 @@ use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{SessionProxy, PLACEHOLDER};
 use super::session::{
     assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
-    HeartbeatConfig, HeartbeatHandle, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::release_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
@@ -390,8 +390,12 @@ impl<'a> CleanupProcess<'a> {
         session: &'a Path,
         cwd: &'a Path,
         env: &'a BTreeMap<String, String>,
+        invocation: WrapperInvocation,
     ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
+        if invocation == WrapperInvocation::Subcommand {
+            command.arg("agy");
+        }
         command
             .args([CLEANUP_FLAG, &id.to_string()])
             .current_dir(cwd)
@@ -479,6 +483,7 @@ fn run_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     signals: &WrapperSignalGuard,
+    invocation: WrapperInvocation,
 ) -> Result<i32, CloudAccountsError> {
     #[cfg(unix)]
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
@@ -487,10 +492,11 @@ fn run_session(
     let id = Uuid::new_v4();
     let session = root.join(format!("session-{id}"));
     create_private_dir_atomic(&session, false).map_err(io_error)?;
-    let _cleanup = CleanupProcess::start(id, &root, &session, cwd, env).map_err(|error| {
-        let _ = fs::remove_dir_all(&session);
-        io_error(error)
-    })?;
+    let _cleanup =
+        CleanupProcess::start(id, &root, &session, cwd, env, invocation).map_err(|error| {
+            let _ = fs::remove_dir_all(&session);
+            io_error(error)
+        })?;
 
     let personal = env
         .get("HOME")
@@ -592,6 +598,41 @@ pub fn run_pdd_agy_cli(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
+    run_agy(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Standalone,
+    )
+}
+
+pub fn run_pdd_agy_subcommand(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    run_agy(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Subcommand,
+    )
+}
+
+fn run_agy(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    invocation: WrapperInvocation,
+) -> i32 {
     if let [flag, id] = argv {
         if flag == CLEANUP_FLAG
             && env
@@ -613,13 +654,14 @@ pub fn run_pdd_agy_cli(
         "Missing label in --account=.",
         "missing_account_label",
         2,
+        invocation,
     )
     .and_then(|parsed| {
         if parsed.show_pdd_help() {
             let _ = stdout.write_all(HELP.as_bytes());
             return Ok(0);
         }
-        run_session(parsed, cwd, env, &WrapperSignalGuard::install())
+        run_session(parsed, cwd, env, &WrapperSignalGuard::install(), invocation)
     });
     match result {
         Ok(code) => code,

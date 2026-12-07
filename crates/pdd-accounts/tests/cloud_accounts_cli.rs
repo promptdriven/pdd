@@ -633,11 +633,11 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     // 3. List & status (table + --json)
     let (code_list, msg_list) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(code_list, 0);
-    assert!(msg_list.contains("LABEL"));
+    assert!(msg_list.starts_with("CODEX"));
     assert!(msg_list.contains("alice"));
     assert!(msg_list.contains("bob-pro"));
     assert!(msg_list.contains("cl-work"));
-    assert!(msg_list.contains("88% left"));
+    assert!(msg_list.split_whitespace().any(|field| field == "88%"));
 
     let (code_lj, msg_lj) = run_cmd(
         "accounts.list",
@@ -925,4 +925,66 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_self_heals_stale_blocks()
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[test]
+fn accounts_list_active_json_uses_current_quota_observation() {
+    let server = MockCloudServer::start();
+    let account = json!({
+        "account_id": "acc_measured",
+        "provider": "codex",
+        "label": "measured",
+        "state": "ready",
+        "five_hour_used_percent": null,
+        "five_hour_reset_at": null,
+        "weekly_used_percent": 10,
+        "weekly_reset_at": "2030-01-07T00:00:00Z",
+        "quota_as_of": "2030-01-01T00:00:00Z",
+        "quota_unknown_reasons": { "five_hour": "window_not_reported" },
+    });
+    server.state.lock().unwrap().accounts.push(account.clone());
+    let temp = tempdir().unwrap();
+    let env = BTreeMap::from([
+        ("HOME".to_string(), temp.path().display().to_string()),
+        (
+            "PDD_STATE_DIR".to_string(),
+            temp.path().display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL".to_string(), server.origin.clone()),
+        (
+            "PDD_TOKEN".to_string(),
+            "synthetic-test-credential".to_string(),
+        ),
+    ]);
+    fs::write(
+        temp.path().join("accounts-state.json"),
+        json!({ "active": { "codex": {
+            "account_id": "acc_measured",
+            "five_hour_used_percent": 0,
+            "five_hour_reset_at": "2030-01-01T05:00:00Z",
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (exit, output) = run_cmd(
+        "accounts.list",
+        &[],
+        vec![("--json", AccountsOptionValue::Flag(true))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit, 0);
+    let json: Value = serde_json::from_str(&output).unwrap();
+    let active = &json["active"]["codex"];
+    assert_eq!(json["accounts"][0]["five_hour_left_percent"], Value::Null);
+    assert_eq!(active["five_hour_left_percent"], Value::Null);
+    assert_eq!(active["five_hour_reset_at"], Value::Null);
+    assert_eq!(active["weekly_left_percent"], 90);
+    assert_eq!(active["quota_as_of"], account["quota_as_of"]);
+    assert_eq!(
+        active["quota_unknown_reasons"],
+        account["quota_unknown_reasons"]
+    );
 }

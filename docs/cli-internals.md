@@ -24,7 +24,7 @@ Setup also reports PATH conflicts, competing `pdd` installs across version manag
 
 `pdd doctor [--json]` runs a read-only host health check without creating or modifying any files in `$HOME` or the repository. It checks five areas:
 
-1. **CLI & Node runtime:** running `pdd` version, install kind, binary path, and Node.js version (`>=22.16.0`).
+1. **CLI & Node runtime:** running `pdd` version, install kind, binary path, and the Node.js version on `PATH` (information only; pdd needs no particular Node version).
 2. **Installs & shell PATH:** all `pdd` executables across `PATH`, Volta, nvm, fnm, mise, asdf, pnpm, global npm, Homebrew, and Python/conda/uv/pipx (deduplicated by realpath, Volta shims, and pnpm wrappers), plus login-subshell (`zsh -lc` and `bash -lc`) parity with exact single-command cleanup hints.
 3. **Agent skills:** checks `~/.agents/skills`, `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`, respecting Claude Code plugin installs), `~/.gemini/config/skills`, and `~/.codex/skills` (plus `$CODEX_HOME/skills`) for current, missing, stale, or retired PDD skills.
 4. **Agent MCP configs:** read-only inspection of detected Codex, Claude Code, Gemini CLI, and Antigravity MCP config files for missing entries, stale paths pointing to another `pdd` install, 0-byte or malformed JSON/TOML, and symlinks.
@@ -229,7 +229,7 @@ The [Autopilot guide](AUTOPILOT.md) has the short path. The [CLI reference](cli.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-Autopilot ships nine bundled playbooks under `src/autopilot/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to your base branch so `origin/<base>` serves it.
+Autopilot ships nine bundled playbooks under `crates/pdd-autopilot/assets/playbooks/`: `WORKFLOW.md`, `BACKLOG-PLANNER.md`, `ISSUE-CLASSIFIER.md`, `ISSUE-BEEFER.md`, `SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, `LAND.md`, and `INVESTIGATE.md`. Run `pdd autopilot eject <PLAYBOOK>` (`--force` to overwrite) to copy `WORKFLOW.md` to the repository root or another playbook to `.pdd/autopilot/<NAME>.md`, then commit and push it to your base branch so `origin/<base>` serves it.
 
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
@@ -282,12 +282,13 @@ as an external outage without penalizing the issue until quota resets.
 of `@openai/codex` (isolated in `$PDD_STATE_DIR/codex-home`, default `~/.local/state/pdd/codex-home`, leaving `~/.codex/auth.json` untouched) and `@anthropic-ai/claude-code`
 (isolated in `$PDD_STATE_DIR/claude-home`, leaving `~/.claude/settings.json` and `~/.claude.json` untouched). PDD never spends or triggers usage-reset credits.
 
-Standalone gateway launchers:
+Launchers for PDD Cloud accounts. The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work.
 
 | Command | What it does |
 |---|---|
-| `pdd-codex [CODEX_ARGS...]` | Launch your installed `codex` binary through the PDD Cloud `/backend-api` gateway using your `~/.codex` chats, skills, plugins, and `config.toml` while sharing one temporary machine runtime lease and leaving personal `~/.codex/auth.json` untouched (`--account LABEL` pins a single account; `pdd-codex logout` revokes the runtime lease only) |
-| `pdd-claude [CLAUDE_ARGS...]` | Launch your installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway using a private `0600` temporary `--settings` file while keeping your `~/.claude` chats, plugins, skills, hooks, MCP servers, Claude in Chrome, and `~/.claude/settings.json` untouched (`--account LABEL` pins a single account; `pdd-claude logout` revokes the runtime lease only) |
+| `pdd codex [CODEX_ARGS...]` | Launch your installed `codex` binary through the PDD Cloud `/backend-api` gateway using your `~/.codex` chats, skills, plugins, and `config.toml` while sharing one temporary machine runtime lease and leaving personal `~/.codex/auth.json` untouched (`--account LABEL` pins a single account; `pdd codex logout` revokes the runtime lease only) |
+| `pdd claude [CLAUDE_ARGS...]` | Launch your installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway using a private `0600` temporary `--settings` file while keeping your `~/.claude` chats, plugins, skills, hooks, MCP servers, Claude in Chrome, and `~/.claude/settings.json` untouched (`--account LABEL` pins a single account; `pdd claude logout` revokes the runtime lease only) |
+| `pdd agy [AGY_ARGS...]` | Launch your installed `agy` with a PDD Cloud lease and a private sign-in profile. Requires native PDD. |
 
 - **Encrypted vault, zero-plaintext gateway grants, and constant gateway URLs.** PDD
   Cloud encrypts each account's refresh credential with envelope encryption bound

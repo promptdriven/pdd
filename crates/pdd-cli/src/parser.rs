@@ -606,7 +606,8 @@ fn parse_route(
 ) -> Result<ParsedPlan, CommandInputError> {
     static ISSUE_RE: OnceLock<Regex> = OnceLock::new();
     if route.passthrough {
-        let forwarded = if words.first().map(String::as_str) == Some("--") {
+        let forwarded = if route.local != "tool" && words.first().map(String::as_str) == Some("--")
+        {
             words[1..].to_vec()
         } else {
             words.to_vec()
@@ -739,6 +740,9 @@ where
     }
 
     let matched = find_route(&argv);
+    if let Some(route) = matched.filter(|r| r.local == "tool") {
+        return parse_route(route, &argv[route.prefix.len()..], false, false);
+    }
     if let Some(route) = matched.filter(|r| r.passthrough) {
         if argv.len() == route.prefix.len() + 1
             && argv

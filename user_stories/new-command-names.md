@@ -17,7 +17,9 @@ As a developer using PDD in the terminal, I want `pdd test`, `pdd lint`, `pdd up
 
 ## Rules to check
 
-- The former update command name returns an unknown-command error, even with a help flag, when it does not match a local prompt or Story.
+- `pdd upgrade` accepts the same options and shows the same help as `pdd update`. Help and completion advertise only `update`.
+
+- When the latest GitHub release is still publishing to npm, `pdd update` and `pdd upgrade` use the newest available npm version without downgrading. Both tell the developer to try again in a few minutes. On a supported platform, when npm serves the current version and its native package is missing, both commands reinstall that version with the native package. `pdd update --main` warns that its source install cannot run agy commands.
 
 - Retired names (`check`, `check --lint`, `try`, `simulate`, `sim`, `workflow`) run nothing before refusing with exit 2 and one stderr line. Forbidden: help on stdout, a second line, a usage error about another option, "Unknown command", or any alias that still runs a removed name.
 - No user-facing line that pdd writes itself names `pdd check`, `pdd try`, `pdd sim`, `pdd simulate`, or "Simulator", except the removal lines.
