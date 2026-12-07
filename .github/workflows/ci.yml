@@ -25,6 +25,7 @@ jobs:
       rust: ${{ steps.detect.outputs.rust }}
       release: ${{ steps.detect.outputs.release }}
       release_set: ${{ steps.detect.outputs.release_set }}
+      native: ${{ steps.detect.outputs.native }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,10 +56,22 @@ jobs:
             release_set=true
           fi
 
+          # A pull request that changes only Markdown outside crates/ and skills/ (docs, prompts,
+          # README) cannot change the native binaries or the npm package, so it skips the 5 native
+          # builds and the npm evidence jobs. Pushes to main and the merge queue always build.
+          native=true
+          if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if [ -n "$changed" ] && ! grep -vE '\.md$' <<<"$changed" >/dev/null && ! grep -E '^(crates|skills)/' <<<"$changed" >/dev/null; then
+              native=false
+            fi
+          fi
+
           {
             echo "rust=$rust"
             echo "release=$release"
             echo "release_set=$release_set"
+            echo "native=$native"
           } >> "$GITHUB_OUTPUT"
 
   unit:
@@ -175,6 +188,8 @@ jobs:
   # The 5 release-built native binaries; the npm evidence jobs install them with the npm tarball.
   native:
     name: native
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     uses: ./.github/workflows/rust-matrix.yml
 
   evidence-public:
@@ -351,7 +366,9 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
             {"rust": ${{ needs.changes.outputs.rust != 'true' }},
-             "release-set": ${{ needs.changes.outputs.release_set != 'true' }}}
+             "native": ${{ needs.changes.outputs.native != 'true' }},
+             "evidence-public": ${{ needs.changes.outputs.native != 'true' }},
+             "release-set": ${{ needs.changes.outputs.release_set != 'true' || needs.changes.outputs.native != 'true' }}}
         run: |
           echo "$NEEDS" | jq -e --argjson ok "$MAY_SKIP" \
             'to_entries | all(.value.result == "success" or (.value.result == "skipped" and $ok[.key] == true))'
