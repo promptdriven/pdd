@@ -230,3 +230,4 @@ Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md), or follo
 - [CLI reference](cli.md) — 7-command cheat sheet and every `pdd` command.
 - [Autopilot](AUTOPILOT.md) — Let PDD work on your GitHub issues automatically.
 - [Build a whole product](build-a-whole-product.md) — Plan and build a product with several parts.
+
