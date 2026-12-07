@@ -228,7 +228,10 @@ fn fast_checks_run_first_and_idle_abort_reports_completed_phases() {
     assert!(
         reasons(&r)
             .iter()
-            .any(|x| x.to_lowercase().contains("no output for") && x.contains("paths (1/1 ok)")),
+            .any(|x| (x.to_lowercase().contains("no output for")
+                || x.to_lowercase()
+                    .contains("no output and no cpu activity for"))
+                && x.contains("paths (1/1 ok)")),
         "{r}"
     );
 }
@@ -630,7 +633,7 @@ fn multi_part_integration_guard_and_unwired_boundaries() {
         Some(&serde_json::from_str::<Value>(core_cfg).unwrap()),
         "pdd.json",
     );
-    let g = inspect_multi_part_integration_guard(&shop, &shop_cfg, None, None);
+    let g = inspect_multi_part_integration_guard(&shop, &shop_cfg, None, None, None);
     assert!(g.applicable() && !g.covered());
     assert_eq!(g.parts(), &["checkout", "pricing"]);
     assert!(g
@@ -659,7 +662,7 @@ fn multi_part_integration_guard_and_unwired_boundaries() {
     put(&shop, "product/map.md", "# ShopFlow: map\n\nProse only.\n");
     put(&shop, "product/plan.md", "# ShopFlow: plan\n\n## Boundaries\n| Alpha | Beta | Gamma |\n|---|---|---|\n| a | b | c |\n");
     let empty_cfg = parse_verify_config(Some(&json!({"verify": {"paths": []}})), "pdd.json");
-    let g = inspect_multi_part_integration_guard(&shop, &empty_cfg, None, None);
+    let g = inspect_multi_part_integration_guard(&shop, &empty_cfg, None, None, None);
     assert!(g.applicable() && !g.covered());
     assert!(
         g.reason()

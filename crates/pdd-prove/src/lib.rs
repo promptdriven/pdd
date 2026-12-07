@@ -2,6 +2,7 @@ pub mod detect;
 pub mod formal;
 pub mod polyglot;
 pub mod runner;
+mod script_trust;
 pub mod stuck_watch;
 
 pub use formal::{
