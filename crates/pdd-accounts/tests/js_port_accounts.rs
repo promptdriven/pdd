@@ -447,10 +447,10 @@ fn claude_import_falls_back_to_credentials_json() {
             opts.push(("--from", &from_s));
         }
         let (code, msg) = sb.cli("accounts.import", &[], &opts);
-        assert_eq!(code, 0, "{label}: {msg}");
+        assert_eq!(code, 0, "import Claude account {label}");
         assert!(
             msg.contains(&format!("Enrolled Claude account \"{label}\"")),
-            "{msg}"
+            "expected enrollment confirmation for Claude account {label}"
         );
         assert!(!msg.contains(token) && !msg.contains("fakeRefresh"));
         let upload = cloud
@@ -561,10 +561,10 @@ fn claude_add_isolates_setup_token_and_unwraps_wrapped_output() {
         &[],
         &[("--provider", "claude"), ("--label", "non-tty")],
     );
-    assert_eq!(code, 1, "{msg}");
+    assert_eq!(code, 1, "add Claude account without a terminal");
     assert!(
         msg.contains("interactive terminal") && msg.contains("import --provider claude"),
-        "{msg}"
+        "expected terminal requirement and Claude import hint"
     );
     assert!(cloud.posts_to("/v1/accounts").is_empty());
 
@@ -574,14 +574,14 @@ fn claude_add_isolates_setup_token_and_unwraps_wrapped_output() {
         .insert("FAKE_TOKEN_A".into(), token[..68].to_string());
     sb.env
         .insert("FAKE_TOKEN_B".into(), token[68..].to_string());
-    let (code, msg) = sb.cli_tty(
+    let (code, _) = sb.cli_tty(
         "accounts.add",
         &[],
         &[("--provider", "claude"), ("--label", "glt")],
         true,
         None,
     );
-    assert_eq!(code, 0, "{msg}");
+    assert_eq!(code, 0, "add Claude account with a setup token");
     let seen = fs::read_to_string(&env_out).unwrap();
     let dir = seen
         .lines()
@@ -616,8 +616,11 @@ fn claude_add_isolates_setup_token_and_unwraps_wrapped_output() {
         true,
         None,
     );
-    assert_eq!(code, 1, "{msg}");
-    assert!(msg.contains("No Claude OAuth token found"), "{msg}");
+    assert_eq!(code, 1, "add Claude account with no setup token");
+    assert!(
+        msg.contains("No Claude OAuth token found"),
+        "expected missing Claude OAuth token message"
+    );
     assert!(cloud
         .posts_to("/v1/accounts")
         .iter()
@@ -678,10 +681,13 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
     // Labels come from the signed-in email; `+` becomes `-`; a taken label gets `-2`.
     for want in ["glt", "glt-oai2", "glt-2"] {
         let (code, msg) = sb.cli("accounts.add", &[], &[("--provider", "codex")]);
-        assert_eq!(code, 0, "{msg}");
-        assert!(msg.contains(&format!("\"{want}\"")), "want {want}: {msg}");
+        assert_eq!(code, 0, "add Codex account with derived label {want}");
+        assert!(
+            msg.contains(&format!("\"{want}\"")),
+            "expected derived label {want} in enrollment message"
+        );
     }
-    let (code, msg) = sb.cli(
+    let (code, _) = sb.cli(
         "accounts.add",
         &[],
         &[
@@ -690,7 +696,7 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
             ("--device-auth", ""),
         ],
     );
-    assert_eq!(code, 0, "{msg}");
+    assert_eq!(code, 0, "add Codex account with --device-auth");
     let log = fs::read_to_string(&login_log).unwrap();
     assert_eq!(
         log.lines().filter(|l| l.contains("--device-auth")).count(),
@@ -702,16 +708,20 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
         &[],
         &[("--provider", "claude"), ("--device-auth", "")],
     );
-    assert_eq!((code, msg.contains("--device-auth")), (2, true), "{msg}");
+    assert_eq!(
+        (code, msg.contains("--device-auth")),
+        (2, true),
+        "expected Claude to reject and name --device-auth"
+    );
     let (code, msg) = sb.cli(
         "accounts.add",
         &[],
         &[("--provider", "codex"), ("--loop", "")],
     );
-    assert_eq!(code, 2, "{msg}");
+    assert_eq!(code, 2, "add Codex account with --loop and no terminal");
     assert!(
         msg.contains("--loop requires an interactive terminal"),
-        "{msg}"
+        "expected --loop terminal requirement"
     );
 
     // Pure label rules behind the above.
@@ -737,7 +747,7 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
         .unwrap()["account_id"]
         .clone();
     let rep = replacement.display().to_string();
-    let (code, msg) = sb.cli(
+    let (code, _) = sb.cli(
         "accounts.import",
         &[],
         &[
@@ -747,7 +757,7 @@ fn codex_add_labels_device_auth_replace_and_loop_guard() {
             ("--replace", ""),
         ],
     );
-    assert_eq!(code, 0, "{msg}");
+    assert_eq!(code, 0, "replace Codex account glt with accounts.import");
     let glt: Vec<Value> = cloud
         .accounts()
         .into_iter()
@@ -796,16 +806,16 @@ fn shared_labels_need_a_provider_and_share_skips_existing_targets() {
         ("accounts.share", vec![("--with", "@promptdriven")]),
     ] {
         let (code, msg) = sb.cli(cmd, &["glt"], &extra);
-        assert_eq!(code, 2, "{cmd}: {msg}");
+        assert_eq!(code, 2, "{cmd} with an ambiguous account label");
         assert!(
             msg.contains("multiple providers")
                 && msg.contains("--provider codex")
                 && msg.contains("--provider claude"),
-            "{msg}"
+            "expected {cmd} to report an ambiguous label and name both provider flags"
         );
     }
-    let (code, msg) = sb.cli("accounts.pause", &["glt"], &[("--provider", "claude")]);
-    assert_eq!(code, 0, "{msg}");
+    let (code, _) = sb.cli("accounts.pause", &["glt"], &[("--provider", "claude")]);
+    assert_eq!(code, 0, "pause Claude account glt by provider");
     let state_of = |id: &str| {
         cloud
             .accounts()
@@ -820,8 +830,8 @@ fn shared_labels_need_a_provider_and_share_skips_existing_targets() {
     );
 
     // `+` in a typed label finds the stored `-` label.
-    let (code, msg) = sb.cli("accounts.pause", &["glt+oai2"], &[]);
-    assert_eq!(code, 0, "{msg}");
+    let (code, _) = sb.cli("accounts.pause", &["glt+oai2"], &[]);
+    assert_eq!(code, 0, "pause Codex account by the typed label glt+oai2");
     assert_eq!(state_of("acc_plus"), "paused");
 
     // An org that already has access is skipped; --all shares every owned seat of the provider.
@@ -835,8 +845,11 @@ fn shared_labels_need_a_provider_and_share_skips_existing_targets() {
         &["glt"],
         &[("--provider", "codex"), ("--with", "@promptdriven")],
     );
-    assert_eq!(code, 0, "{msg}");
-    assert!(msg.contains("already shared"), "{msg}");
+    assert_eq!(code, 0, "share Codex account glt with an existing target");
+    assert!(
+        msg.contains("already shared"),
+        "expected the share message to say the account was already shared"
+    );
     assert_eq!(
         cloud
             .requests()
@@ -845,7 +858,7 @@ fn shared_labels_need_a_provider_and_share_skips_existing_targets() {
             .count(),
         before
     );
-    let (code, msg) = sb.cli(
+    let (code, _) = sb.cli(
         "accounts.share",
         &[],
         &[
@@ -854,7 +867,7 @@ fn shared_labels_need_a_provider_and_share_skips_existing_targets() {
             ("--with", "@newteam"),
         ],
     );
-    assert_eq!(code, 0, "{msg}");
+    assert_eq!(code, 0, "share all owned Codex accounts with @newteam");
     let mut shared: Vec<String> = cloud
         .requests()
         .into_iter()
