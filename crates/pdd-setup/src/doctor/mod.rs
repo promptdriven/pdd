@@ -11,7 +11,7 @@ use crate::install::path_diag::{
     ProbeSpawnFn, UnscopedNpmInfo,
 };
 use crate::skills::executable_on_path;
-use checks::{check_mcp_health, check_skills_health, compare_semver, parse_semver};
+use checks::{check_mcp_health, check_skills_health, parse_semver};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
@@ -20,7 +20,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MIN_NODE_VERSION: &str = "22.16.0";
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,8 +37,6 @@ pub struct DoctorRuntimeCheck {
     pub status: String,
     pub pdd_version: Option<String>,
     pub node_version: Option<String>,
-    pub min_node_version: String,
-    pub node_compatible: bool,
     pub install_kind: String,
     pub current_bin: String,
     pub package_root: String,
@@ -318,24 +315,14 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let mut findings = Vec::new();
 
     let is_native = install_diag.current.kind == "native-binary";
+    // pdd runs as a native program. An npm install starts it with the Node that is
+    // already running, so the Node version is reported for information only.
     let node_version = match opts.node_version {
         Some(v) => Some(v.trim().trim_start_matches(['v', 'V']).to_string()),
         None => probe_node_version(opts.cwd, opts.env, spawn_fn, timeout),
     };
     let pdd_version = install_diag.current.version.clone();
-    let node_compatible = match node_version.as_deref() {
-        Some(ver) => {
-            compare_semver(ver, MIN_NODE_VERSION).is_some_and(|c| c != std::cmp::Ordering::Less)
-        }
-        None => is_native,
-    };
-    let enforce_node_compat = !is_native || opts.node_version.is_some();
-    let node_error = enforce_node_compat && !node_compatible;
-    let runtime_remediation = if node_error {
-        Some(format!(
-            "Install Node.js >= {MIN_NODE_VERSION} (https://nodejs.org)"
-        ))
-    } else if pdd_version.is_none() {
+    let runtime_remediation = if pdd_version.is_none() {
         Some(if is_native {
             "Reinstall the native pdd binary from https://github.com/promptdriven/pdd/releases and run: pdd setup".to_string()
         } else {
@@ -345,23 +332,6 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         None
     };
 
-    if node_error {
-        let message = match node_version.as_deref() {
-            Some(ver) => format!(
-                "Node.js v{} is older than required >= {MIN_NODE_VERSION}",
-                clean_diag_text(ver)
-            ),
-            None => format!("Node.js not found on PATH (required >= {MIN_NODE_VERSION})"),
-        };
-        findings.push(DoctorFinding {
-            check: "runtime".to_string(),
-            severity: "error".to_string(),
-            code: "node-incompatible".to_string(),
-            message,
-            path: None,
-            remediation: runtime_remediation.clone(),
-        });
-    }
     if pdd_version.is_none() {
         findings.push(DoctorFinding {
             check: "runtime".to_string(),
@@ -380,15 +350,13 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     }
 
     let runtime_check = DoctorRuntimeCheck {
-        status: if !node_error && pdd_version.is_some() {
+        status: if pdd_version.is_some() {
             "ok".to_string()
         } else {
             "error".to_string()
         },
         pdd_version: pdd_version.clone(),
         node_version,
-        min_node_version: MIN_NODE_VERSION.to_string(),
-        node_compatible,
         install_kind: install_diag.current.kind.clone(),
         current_bin: install_diag.current.path.clone(),
         package_root: install_diag.current.package_root.clone(),
@@ -591,22 +559,15 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
         .map(|i| i.path.as_str())
         .unwrap_or(&runtime.current_bin);
     let is_native = runtime.install_kind == "native-binary";
-    let node_detail = match (
-        is_native && runtime.status == "ok",
-        runtime.node_version.as_deref(),
-    ) {
-        (true, Some(v)) => format!("native binary (Node v{} on PATH)", clean_diag_text(v)),
+    let node = runtime
+        .node_version
+        .as_deref()
+        .map(|v| format!("Node v{}", clean_diag_text(v)));
+    let node_detail = match (is_native, node) {
+        (true, Some(n)) => format!("native binary ({n} on PATH)"),
         (true, None) => "native binary".to_string(),
-        (false, Some(v)) if runtime.node_compatible => format!("Node v{}", clean_diag_text(v)),
-        (false, Some(v)) => format!(
-            "Node v{} (requires >= {})",
-            clean_diag_text(v),
-            clean_diag_text(&runtime.min_node_version)
-        ),
-        (false, None) => format!(
-            "Node not found (requires >= {})",
-            clean_diag_text(&runtime.min_node_version)
-        ),
+        (false, Some(n)) => n,
+        (false, None) => "Node not found".to_string(),
     };
     lines.push(format!(
         "{runtime_icon} CLI & Node      pdd {safe_version} ({} · {}) · {node_detail}",

@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import os, { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-test-home-')));
 process.env.HOME = home;
@@ -16,6 +17,11 @@ for (const key of [
   // Outer suite controls must not select a test's queue or subprocess command.
   'PDD_SUITE_QUEUE', 'PDD_VM_SUITE_LOCK', 'SUITE',
 ]) delete process.env[key];
+
+// The npm launcher runs only a native program. Until src/ is deleted, tests that spawn
+// bin/pdd*.mjs reach the JavaScript CLI through the shims in ./js-cli.
+process.env.PDD_NATIVE_BIN_DIR = fileURLToPath(new URL('./js-cli', import.meta.url));
+delete process.env.PDD_NATIVE_BIN;
 
 // Native tests and their children must never join the caller's live sessions.
 // Tests can install their own synthetic selectors after this bootstrap.

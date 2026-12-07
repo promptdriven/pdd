@@ -23,7 +23,6 @@
     "CONTRIBUTING.md",
     "AGENTS.md",
     "bin/",
-    "src/",
     "docs/index.md",
     "docs/USAGE.md",
     "docs/PROMPTING.md",
@@ -51,17 +50,15 @@
     "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock crates/pdd-setup/assets/skills/pdd/SKILL.md",
     "release:publish": "node scripts/publish-release.mjs"
   },
-  "dependencies": {
-    "@promptdriven/runtime-client": "^2.0.1"
-  },
   "engines": {
-    "node": ">=22.16.0"
+    "node": ">=16"
   },
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
   "devDependencies": {
+    "@promptdriven/runtime-client": "^2.0.1",
     "dependency-cruiser": "18.9.0",
     "oxlint": "1.95.0"
   }

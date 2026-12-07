@@ -66,11 +66,8 @@ if (args.includes('--fixture-wait')) setInterval(() => {}, 1000);
     const entry = join(root, 'bin', `${command}.mjs`);
     const binary = mode === 'native' ? join(nativeDir, command) : process.execPath;
     const argv = mode === 'native' ? args : [entry, ...args];
-    const childEnv = { ...env, FAKE_ARG_COUNT: String(count), PDD_USE_JS: mode === 'js' ? '1' : '0' };
-    if (mode === 'npm-native') {
-      childEnv.PDD_NATIVE_BIN_DIR = nativeDir;
-      childEnv.PDD_REQUIRE_RUST = '1';
-    }
+    // In 'js' mode the launcher runs test-home's shims for the JavaScript CLI.
+    const childEnv = { ...env, FAKE_ARG_COUNT: String(count), PDD_NATIVE_BIN_DIR: mode === 'js' ? process.env.PDD_NATIVE_BIN_DIR : nativeDir };
     return new Promise(resolve => {
       const child = execFile(binary, argv, { cwd, env: childEnv, timeout: 15000 },
         (error, stdout, stderr) => resolve({ code: error ? error.code : 0, signal: error?.signal, stdout, stderr }));

@@ -459,7 +459,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     );
     assert_eq!(report_old_node.checks.runtime.status, "ok");
 
-    // 4. Explicit incompatible node_version override (DI compatibility with doctor.test.mjs Test D)
+    // 4. An explicit old node_version is reported, never an error: pdd needs no Node version.
     let report_explicit_old = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -475,13 +475,71 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_explicit_old.exit_code, 1);
-    assert_eq!(report_explicit_old.checks.runtime.status, "error");
-    assert!(!report_explicit_old.checks.runtime.node_compatible);
-    assert!(report_explicit_old
+    assert_eq!(report_explicit_old.exit_code, 0);
+    assert_eq!(report_explicit_old.checks.runtime.status, "ok");
+    assert!(!report_explicit_old
         .findings
         .iter()
-        .any(|f| f.code == "node-incompatible"));
+        .any(|f| f.check == "runtime"));
+}
+
+// An npm install starts pdd with the Node it already runs. Doctor must not ask for Node 22.16.
+#[test]
+fn doctor_on_npm_install_accepts_any_node_version() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let bin_dir = tmp.path().join("npm-global/bin");
+    let pkg_root = tmp
+        .path()
+        .join("npm-global/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(pkg_root.join("bin")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(
+        pkg_root.join("package.json"),
+        r#"{"name":"@promptdriven/pdd","version":"0.1.64","bin":{"pdd":"bin/pdd.mjs"}}"#,
+    )
+    .unwrap();
+    fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(
+        pkg_root.join("bin/pdd.mjs"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let current_bin = bin_dir.join("pdd");
+    std::os::unix::fs::symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    for node in [Some("v18.19.0"), Some("20.11.1"), Some("v24.1.0"), None] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&current_bin),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        let runtime = &report.checks.runtime;
+        assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
+        assert_eq!(runtime.status, "ok", "{node:?}: {:?}", report.findings);
+        assert!(
+            !report.findings.iter().any(|f| f.check == "runtime"),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
 }
 
 #[test]
