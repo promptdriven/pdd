@@ -57,15 +57,17 @@ export function run(command, args, extraEnv = {}) {
   env.PDD_LAUNCHER = env.PDD_LAUNCHER || 'npm-native';
   env.PDD_PACKAGE_ROOT = env.PDD_PACKAGE_ROOT || PACKAGE_ROOT;
   env.PDD_NODE_EXEC_PATH = env.PDD_NODE_EXEC_PATH || process.execPath;
-  const child = spawn(found.path, args, { stdio: 'inherit', env });
+  // Listen before the spawn, so a signal that comes at once is not lost.
+  let child;
   const forward = signal => () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    if (child && child.exitCode === null && child.signalCode === null) child.kill(signal);
   };
   // On a terminal, Ctrl+C already reaches the child. Ignore it here so it arrives once.
   const onInt = process.stdin.isTTY || process.stdout.isTTY ? () => {} : forward('SIGINT');
   const onTerm = forward('SIGTERM');
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
+  child = spawn(found.path, args, { stdio: 'inherit', env });
   child.on('error', err => {
     process.stderr.write(`${command}: could not start ${found.path}: ${err.message}\n`
       + `Reinstall with: ${reinstallCommand()}\n`);

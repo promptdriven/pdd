@@ -144,7 +144,7 @@ function startWithSignal(t, signal) {
 trap 'echo got-TERM; exit 7' TERM
 trap 'echo got-INT; exit 9' INT
 echo ready
-while :; do sleep 0.05; done
+i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
 `);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(bin, 'pdd.mjs')], {
