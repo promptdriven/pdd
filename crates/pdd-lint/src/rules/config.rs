@@ -1,4 +1,3 @@
-use crate::rules::scenario_hygiene::ScenarioHygieneConfig;
 use crate::rules::RawFinding;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
@@ -19,7 +18,10 @@ fn is_valid_severity(s: &str) -> bool {
 }
 
 fn is_removed_legacy_key(k: &str) -> bool {
-    matches!(k, "commands" | "mutation_command" | "custom_rules")
+    matches!(
+        k,
+        "commands" | "mutation_command" | "custom_rules" | "scenario"
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -27,7 +29,6 @@ pub struct ProjectLintConfig {
     configured: bool,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    scenario_config: ScenarioHygieneConfig,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -44,10 +45,6 @@ impl ProjectLintConfig {
 
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
-    }
-
-    pub fn scenario_config(&self) -> ScenarioHygieneConfig {
-        self.scenario_config
     }
 
     pub fn config_errors(&self) -> &[RawFinding] {
@@ -69,7 +66,6 @@ pub struct BaseTrustedOverrides {
     base_sha: Option<String>,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    scenario_config: ScenarioHygieneConfig,
 }
 
 impl BaseTrustedOverrides {
@@ -88,18 +84,12 @@ impl BaseTrustedOverrides {
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
     }
-
-    pub fn scenario_config(&self) -> ScenarioHygieneConfig {
-        self.scenario_config
-    }
 }
 
 #[derive(Default)]
 struct ConfigAccumulator {
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
-    max_steps: Option<usize>,
-    max_world_bytes: Option<usize>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -200,43 +190,6 @@ impl ConfigAccumulator {
                 }
             }
         }
-
-        if let Some(sc_val) = obj.get("scenario") {
-            match sc_val.as_object() {
-                Some(sc_obj) => {
-                    if let Some(ms_val) = sc_obj.get("max_steps") {
-                        let ok_int = ms_val.as_i64().filter(|&n| (1..=10_000).contains(&n));
-                        match ok_int {
-                            Some(n) => self.max_steps = Some(n as usize),
-                            None => self.add_config_error(
-                                source_path,
-                                format!(
-                                    "\"lint.scenario.max_steps\" in {source_path} must be an integer between 1 and 10000."
-                                ),
-                            ),
-                        }
-                    }
-                    if let Some(mw_val) = sc_obj.get("max_world_bytes") {
-                        let ok_int = mw_val.as_i64().filter(|&n| (256..=10_000_000).contains(&n));
-                        match ok_int {
-                            Some(n) => self.max_world_bytes = Some(n as usize),
-                            None => self.add_config_error(
-                                source_path,
-                                format!(
-                                    "\"lint.scenario.max_world_bytes\" in {source_path} must be an integer between 256 and 10000000."
-                                ),
-                            ),
-                        }
-                    }
-                }
-                None => {
-                    self.add_config_error(
-                        source_path,
-                        format!("\"lint.scenario\" in {source_path} must be a JSON object."),
-                    );
-                }
-            }
-        }
     }
 
     fn finalize(self, configured: bool) -> ProjectLintConfig {
@@ -244,7 +197,6 @@ impl ConfigAccumulator {
             configured,
             disabled_rules: self.disabled_rules,
             rule_severities: self.rule_severities,
-            scenario_config: ScenarioHygieneConfig::new(self.max_steps, self.max_world_bytes),
             config_errors: self.config_errors,
             json_errors: self.json_errors,
             notes: self.notes,
@@ -365,50 +317,17 @@ pub fn load_base_trusted_lint_overrides(
         base_sha: Some(base_sha),
         disabled_rules: acc.disabled_rules,
         rule_severities: acc.rule_severities,
-        scenario_config: ScenarioHygieneConfig::new(acc.max_steps, acc.max_world_bytes),
     }
 }
 
 pub(crate) fn merge_base_trusted_policy(
     lint_config: &ProjectLintConfig,
     base_trusted: &BaseTrustedOverrides,
-    default_max_steps: usize,
-    default_max_world_bytes: usize,
-) -> (
-    HashSet<String>,
-    HashMap<String, String>,
-    ScenarioHygieneConfig,
-    Vec<String>,
-) {
+) -> (HashSet<String>, HashMap<String, String>, Vec<String>) {
     let mut effective_disabled = base_trusted.disabled_rules.clone();
     let mut effective_severities = base_trusted.rule_severities.clone();
     let mut untrusted: Vec<String> = Vec::new();
 
-    let base_max_steps = base_trusted
-        .scenario_config
-        .max_steps()
-        .unwrap_or(default_max_steps);
-    let base_max_world = base_trusted
-        .scenario_config
-        .max_world_bytes()
-        .unwrap_or(default_max_world_bytes);
-    let mut effective_max_steps = base_max_steps;
-    let mut effective_max_world = base_max_world;
-
-    if let Some(wt_steps) = lint_config.scenario_config.max_steps() {
-        if wt_steps > base_max_steps {
-            untrusted.push("lint.scenario.max_steps".to_string());
-        } else {
-            effective_max_steps = wt_steps;
-        }
-    }
-    if let Some(wt_world) = lint_config.scenario_config.max_world_bytes() {
-        if wt_world > base_max_world {
-            untrusted.push("lint.scenario.max_world_bytes".to_string());
-        } else {
-            effective_max_world = wt_world;
-        }
-    }
     for id in &lint_config.disabled_rules {
         if !base_trusted.disabled_rules.contains(id) {
             untrusted.push(format!("lint.disable:{id}"));
@@ -428,10 +347,5 @@ pub(crate) fn merge_base_trusted_policy(
         }
     }
 
-    (
-        effective_disabled,
-        effective_severities,
-        ScenarioHygieneConfig::new(Some(effective_max_steps), Some(effective_max_world)),
-        untrusted,
-    )
+    (effective_disabled, effective_severities, untrusted)
 }

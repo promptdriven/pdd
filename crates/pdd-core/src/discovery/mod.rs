@@ -1226,8 +1226,16 @@ pub fn discover_project(
     root: &Path,
     exclude_fixture_projects: bool,
 ) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_files(root, None, exclude_fixture_projects)
+}
+
+pub fn discover_project_with_files(
+    root: &Path,
+    files: Option<&[String]>,
+    exclude_fixture_projects: bool,
+) -> Result<DiscoveredProject, WorkspaceError> {
     let (visible, discovery_visible, excluded_fixtures, workspace) =
-        discovery_visible_files_with_excluded(root, None, exclude_fixture_projects)?;
+        discovery_visible_files_with_excluded(root, files, exclude_fixture_projects)?;
     let visible_set = Arc::new(visible.iter().cloned().collect::<HashSet<String>>());
     let root_arc = Arc::new(root.to_path_buf());
 

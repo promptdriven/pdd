@@ -325,54 +325,11 @@ fn list_repo_files_safe(real_root: &Path, provided: Option<&[String]>) -> Vec<St
     found
 }
 
-fn read_declared_formal_targets_from_disk(real_root: &Path) -> Vec<String> {
-    let Some(raw) = read_safe_utf8(real_root, "pdd.json", DEFAULT_MAX_FILE_BYTES) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for list in [
-        parsed
-            .get("verify")
-            .and_then(|v| v.get("formal_targets"))
-            .and_then(serde_json::Value::as_array),
-        parsed
-            .get("formal")
-            .and_then(|v| v.get("target_files"))
-            .and_then(serde_json::Value::as_array),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for item in list {
-            if let Some(s) = item.as_str() {
-                let clean = s.trim().strip_prefix("./").unwrap_or(s.trim());
-                if is_canonical_repo_path(clean) && !out.iter().any(|x| x == clean) {
-                    out.push(clean.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 pub fn inspect_formal_file_binding(
     root: &Path,
     file_path: &str,
     target_modules: &[String],
     all_repo_files: Option<&[String]>,
-) -> FormalBinding {
-    inspect_formal_file_binding_with_declared(root, file_path, target_modules, all_repo_files, None)
-}
-
-pub fn inspect_formal_file_binding_with_declared(
-    root: &Path,
-    file_path: &str,
-    target_modules: &[String],
-    all_repo_files: Option<&[String]>,
-    declared_targets: Option<&[String]>,
 ) -> FormalBinding {
     let empty = |reason: String| FormalBinding {
         file: file_path.to_string(),
@@ -421,33 +378,13 @@ pub fn inspect_formal_file_binding_with_declared(
             import_specs = extract_go_imported_packages(&lexed);
             resolve_go_production_imports(&real_root, file_path, &lexed, &repo_files)
         }
-        "rust" => resolve_rust_production_imports(&real_root, &lexed, &repo_set),
+        "rust" => resolve_rust_production_imports(&real_root, file_path, &lexed, &repo_set),
         _ => Vec::new(),
     }
     .into_iter()
     .collect();
     for target in resolve_subprocess_production_targets(file_path, &lexed, &repo_set) {
         imported_set_ordered.insert(target);
-    }
-    let disk_targets;
-    let configured_targets: &[String] = match declared_targets {
-        Some(list) => list,
-        None => {
-            disk_targets = read_declared_formal_targets_from_disk(&real_root);
-            &disk_targets
-        }
-    };
-    for raw_target in configured_targets {
-        let clean = raw_target
-            .trim()
-            .strip_prefix("./")
-            .unwrap_or(raw_target.trim());
-        if is_canonical_repo_path(clean)
-            && repo_set.contains(clean)
-            && is_production_code_file(clean)
-        {
-            imported_set_ordered.insert(clean.to_string());
-        }
     }
     let imported_production_modules: Vec<String> = imported_set_ordered.into_iter().collect();
 
@@ -1415,12 +1352,11 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             req.env,
         );
         let binding = match fp_opt.as_deref() {
-            Some(fp) => inspect_formal_file_binding_with_declared(
+            Some(fp) => inspect_formal_file_binding(
                 &real_root,
                 fp,
                 &effective_targets,
                 Some(&scope.all_repo_files),
-                Some(req.base_verify.map_or(&[], |v| v.formal_targets())),
             ),
             None => {
                 let cmd_s = formal_command.unwrap_or("");

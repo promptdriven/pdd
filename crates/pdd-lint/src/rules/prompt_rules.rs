@@ -1,14 +1,13 @@
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::RawFinding;
 use pdd_core::prompt_meta::{
-    extract_relative_markdown_links, interface_blocks, is_markdown_table_separator,
-    is_native_only_prompt, prose_sha256_with_blocks, scan_markdown_lines_and_fences,
-    split_markdown_table_row, strip_frontmatter_preserving_lines,
+    extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
+    scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
     strip_prompt_metadata_preserving_lines,
 };
 use pdd_infra::redact::format_teaching_detail;
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -266,54 +265,6 @@ pub fn collect_prompt_structure_findings(
     findings
 }
 
-pub fn collect_interface_staleness_findings(text: &str, path: &str) -> Vec<RawFinding> {
-    let blocks = interface_blocks(text);
-    if blocks.is_empty() {
-        return Vec::new();
-    }
-    let expected_digest = prose_sha256_with_blocks(text, &blocks);
-    let mut findings = Vec::new();
-    for blk in &blocks {
-        let json_slice = &text[blk.json_start()..blk.json_end()];
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) else {
-            continue;
-        };
-        let Some(actual_sha) = parsed
-            .get("prose_sha256")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        if actual_sha != expected_digest {
-            let line = text[..blk.full_start()]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            let detail = format_teaching_detail(
-                &format!(
-                    "{path} has an embedded Runtime interface block with stale prose_sha256 (\"{actual_sha}\" !== \"{expected_digest}\")"
-                ),
-                &format!(
-                    "Refresh prose_sha256 in {path} to \"{expected_digest}\" or remove the legacy embedded Runtime interface block to use plain-prose mode"
-                ),
-                "pdd lint",
-            );
-            findings.push(RawFinding::new(
-                path,
-                line,
-                1,
-                "interface-stale",
-                "runtime interface",
-                "error",
-                detail,
-                None,
-            ));
-        }
-    }
-    findings
-}
-
 pub fn collect_prompt_dependency_findings<F>(
     target_prompts: &[String],
     all_visible_files: &[String],
@@ -518,192 +469,109 @@ where
         vec
     };
 
-    // Single deduplicated `inverted-native-only-dependency` check with transitive BFS over `## Dependencies`.
-    for prompt_path in target_prompts {
-        if is_prompt_native_only(prompt_path, &mut get_prompt_text) {
+    for prompt in target_prompts {
+        if is_prompt_native_only(prompt, &mut get_prompt_text) {
             continue;
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        seen.insert(prompt_path.clone());
-        let mut queue: VecDeque<(String, String, Vec<String>)> = VecDeque::new();
-        for first_dep in get_adj(prompt_path, &mut adj, &mut edge_line, &mut get_prompt_text) {
-            seen.insert(first_dep.clone());
-            queue.push_back((
-                first_dep.clone(),
-                first_dep.clone(),
-                vec![prompt_path.clone(), first_dep],
-            ));
-        }
-        let mut reported_native: HashSet<String> = HashSet::new();
-        while let Some((node, first_hop, chain)) = queue.pop_front() {
-            if is_prompt_native_only(&node, &mut get_prompt_text) {
-                if reported_native.insert(node.clone()) {
-                    let via_note = if chain.len() > 2 {
-                        format!(
-                            " transitively via {}",
-                            chain[1..chain.len() - 1].join(" -> ")
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let line = edge_line
-                        .get(&(prompt_path.clone(), first_hop.clone()))
-                        .copied()
-                        .unwrap_or(1);
-                    let detail = format_teaching_detail(
-                        &format!(
-                            "Checkable prompt \"{prompt_path}\" depends{via_note} on native-only prompt \"{node}\" (layering inversion: pure/checkable domain prompts must not import native-only host/IO adapters)"
-                        ),
-                        &format!(
-                            "Invert the dependency by declaring an injected port in {prompt_path} and having {node} depend on {prompt_path} instead, or mark {prompt_path} with `kind: native-only` if it genuinely owns host IO"
-                        ),
-                        "pdd lint",
-                    );
-                    findings.push(RawFinding::new(
-                        prompt_path,
-                        line,
-                        3,
-                        "inverted-native-only-dependency",
-                        "prompt dependency",
-                        "warn",
-                        detail,
-                        None,
-                    ));
-                }
+        for dependency in adj.get(prompt).into_iter().flatten() {
+            if !is_prompt_native_only(dependency, &mut get_prompt_text) {
                 continue;
             }
-            for next_dep in get_adj(&node, &mut adj, &mut edge_line, &mut get_prompt_text) {
-                if seen.insert(next_dep.clone()) {
-                    let mut next_chain = chain.clone();
-                    next_chain.push(next_dep.clone());
-                    queue.push_back((next_dep, first_hop.clone(), next_chain));
-                }
-            }
+            findings.push(RawFinding::with_fix(
+                prompt,
+                edge_line[&(prompt.clone(), dependency.clone())],
+                3,
+                "inverted-native-only-dependency",
+                "prompt dependency",
+                "warn",
+                format!(
+                    "Checkable prompt \"{prompt}\" links to native-only prompt \"{dependency}\"."
+                ),
+                format!(
+                    "Declare an injected port in {prompt} and have {dependency} depend on {prompt}"
+                ),
+            ));
         }
     }
 
-    // `prompt-dependency-cycle` over `## Dependencies` edges only (matches src/core/lint/prompt-rules.mjs).
-    let target_set: HashSet<&str> = target_prompts.iter().map(String::as_str).collect();
-    let mut state: HashMap<String, u8> = HashMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut reported: HashSet<String> = HashSet::new();
+    #[derive(Default)]
+    struct Components {
+        indices: HashMap<String, usize>,
+        active: HashSet<String>,
+        stack: Vec<String>,
+        groups: Vec<Vec<String>>,
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dfs<F>(
-        u: &str,
-        state: &mut HashMap<String, u8>,
-        stack: &mut Vec<String>,
-        reported: &mut HashSet<String>,
-        adj: &mut HashMap<String, Vec<String>>,
-        edge_line: &mut HashMap<(String, String), usize>,
-        file_set: &HashSet<&str>,
-        target_set: &HashSet<&str>,
-        getter: &mut F,
-        findings: &mut Vec<RawFinding>,
-    ) where
-        F: FnMut(&str) -> Option<String>,
-    {
-        state.insert(u.to_string(), 1);
-        stack.push(u.to_string());
-        let neighbors = if let Some(v) = adj.get(u) {
-            v.clone()
-        } else if let Some(content) = getter(u) {
-            let mut next: BTreeSet<String> = BTreeSet::new();
-            for link in extract_relative_markdown_links(&content, u) {
-                if !link.in_dependencies() || !link.is_canonical() {
-                    continue;
-                }
-                let tc = link.target().trim_end_matches('/');
-                if !tc.ends_with(".prompt.md") || tc == u || !file_set.contains(tc) {
-                    continue;
-                }
-                next.insert(tc.to_string());
-                edge_line
-                    .entry((u.to_string(), tc.to_string()))
-                    .or_insert(link.line());
+    impl Components {
+        fn visit_unseen(&mut self, node: &str, neighbors: &mut impl FnMut(&str) -> Vec<String>) {
+            if !self.indices.contains_key(node) {
+                self.visit(node.to_string(), neighbors);
             }
-            let vec: Vec<String> = next.into_iter().collect();
-            adj.insert(u.to_string(), vec.clone());
-            vec
-        } else {
-            adj.insert(u.to_string(), Vec::new());
-            Vec::new()
+        }
+
+        fn visit(
+            &mut self,
+            node: String,
+            neighbors: &mut impl FnMut(&str) -> Vec<String>,
+        ) -> usize {
+            let index = self.indices.len();
+            self.indices.insert(node.clone(), index);
+            self.active.insert(node.clone());
+            self.stack.push(node.clone());
+            let mut low = index;
+            for next in neighbors(&node) {
+                if !self.indices.contains_key(&next) {
+                    low = low.min(self.visit(next, neighbors));
+                } else if self.active.contains(&next) {
+                    low = low.min(self.indices[&next]);
+                }
+            }
+            if low == index {
+                let mut group = Vec::new();
+                while let Some(member) = self.stack.pop() {
+                    self.active.remove(&member);
+                    let root = member == node;
+                    group.push(member);
+                    if root {
+                        break;
+                    }
+                }
+                if group.len() > 1 {
+                    self.groups.push(group);
+                }
+            }
+            low
+        }
+    }
+
+    let mut components = Components::default();
+    for prompt in target_prompts {
+        components.visit_unseen(prompt, &mut |node| {
+            get_adj(node, &mut adj, &mut edge_line, &mut get_prompt_text)
+        });
+    }
+    let targets: HashSet<_> = target_prompts.iter().collect();
+    for mut group in components.groups {
+        group.sort();
+        let Some(from) = group.iter().find(|member| targets.contains(member)) else {
+            continue;
         };
-
-        for v in neighbors {
-            let st = state.get(&v).copied().unwrap_or(0);
-            if st == 1 {
-                if let Some(pos) = stack.iter().position(|n| n == &v) {
-                    let mut cycle_path: Vec<String> = stack[pos..].to_vec();
-                    cycle_path.push(v.clone());
-                    if !cycle_path.iter().any(|n| target_set.contains(n.as_str())) {
-                        continue;
-                    }
-                    let mut report_from = u.to_string();
-                    let mut report_to = v.clone();
-                    if !target_set.contains(report_from.as_str()) {
-                        if let Some(idx) = cycle_path
-                            .iter()
-                            .position(|n| target_set.contains(n.as_str()))
-                        {
-                            report_from = cycle_path[idx].clone();
-                            report_to = cycle_path
-                                .get(idx + 1)
-                                .cloned()
-                                .unwrap_or_else(|| v.clone());
-                        }
-                    }
-                    let key = format!("{report_from}->{report_to}");
-                    if reported.insert(key) {
-                        let line = edge_line
-                            .get(&(report_from.clone(), report_to.clone()))
-                            .copied()
-                            .unwrap_or(1);
-                        let detail = format!(
-                            "Prompt dependency cycle detected ({}). Break the cycle by extracting a shared contract or inverting the dependency over an injected port.",
-                            cycle_path.join(" -> ")
-                        );
-                        let fix = format!(
-                            "Break the dependency cycle \"{report_from} -> {report_to}\" by extracting a shared contract or injecting a <port>.<op> interface"
-                        );
-                        findings.push(RawFinding::with_fix(
-                            report_from,
-                            line,
-                            4,
-                            "prompt-dependency-cycle",
-                            "prompt dependency",
-                            "warn",
-                            detail,
-                            fix,
-                        ));
-                    }
-                }
-            } else if st == 0 {
-                dfs(
-                    &v, state, stack, reported, adj, edge_line, file_set, target_set, getter,
-                    findings,
-                );
-            }
-        }
-        stack.pop();
-        state.insert(u.to_string(), 2);
-    }
-
-    for prompt_path in target_prompts {
-        if state.get(prompt_path).copied().unwrap_or(0) == 0 {
-            dfs(
-                prompt_path,
-                &mut state,
-                &mut stack,
-                &mut reported,
-                &mut adj,
-                &mut edge_line,
-                &file_set,
-                &target_set,
-                &mut get_prompt_text,
-                &mut findings,
-            );
-        }
+        let Some(to) = adj[from]
+            .iter()
+            .find(|member| group.binary_search(member).is_ok())
+        else {
+            continue;
+        };
+        findings.push(RawFinding::with_fix(
+            from,
+            edge_line[&(from.clone(), to.clone())],
+            4,
+            "prompt-dependency-cycle",
+            "prompt dependency",
+            "warn",
+            format!("Prompt dependency cycle among {} prompts ({}).", group.len(), group.join(", ")),
+            format!("Break the cycle starting at \"{from} -> {to}\" by extracting a shared contract or injecting a <port>.<op> interface"),
+        ));
     }
 
     findings

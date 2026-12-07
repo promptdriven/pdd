@@ -1,5 +1,3 @@
-use pdd_lint::rules::config::load_project_lint_config_from_value;
-use pdd_lint::rules::scenario_hygiene::{evaluate_scenario_hygiene, ScenarioHygieneConfig};
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::vector_export::{
@@ -27,48 +25,6 @@ fn git(root: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-#[test]
-fn scenario_hygiene_warns_oversized_and_respects_config_and_base_trust() {
-    let steps: Vec<Value> = (1..=16)
-        .map(|i| {
-            json!({
-                "id": format!("s{i}"),
-                "op": "ping",
-                "input": {},
-                "checks": {"1": [["result", "/ok", "=", true]]}
-            })
-        })
-        .collect();
-    let doc = json!({
-        "entry_path": "prompts/app.prompt.md",
-        "steps": steps
-    });
-    let eval = evaluate_scenario_hygiene(&doc, "tests/big.json", ScenarioHygieneConfig::default());
-    assert!(eval.is_oversized());
-    let finding = eval.finding().expect("finding");
-    assert_eq!(finding.code(), "scenario-oversized");
-    assert_eq!(finding.default_severity(), "warn");
-    assert_eq!(finding.rerun(), Some("pdd lint"));
-
-    // Raising max_steps to 20 silences it
-    let relaxed = evaluate_scenario_hygiene(
-        &doc,
-        "tests/big.json",
-        ScenarioHygieneConfig::new(Some(20), None),
-    );
-    assert!(!relaxed.is_oversized());
-
-    // Config validation & merge-base clamping
-    let wt_cfg = load_project_lint_config_from_value(&json!({
-        "lint": {
-            "scenario": { "max_steps": 50, "max_world_bytes": 65536 }
-        }
-    }));
-    assert!(wt_cfg.config_errors().is_empty());
-    assert_eq!(wt_cfg.scenario_config().max_steps(), Some(50));
-    assert_eq!(wt_cfg.scenario_config().max_world_bytes(), Some(65536));
 }
 
 #[test]

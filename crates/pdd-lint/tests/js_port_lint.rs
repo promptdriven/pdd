@@ -11,10 +11,6 @@ use pdd_lint::rules::diff_spotlight::{
 use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
 };
-use pdd_lint::rules::scenario_hygiene::{
-    evaluate_scenario_hygiene, ScenarioHygieneConfig, DEFAULT_SCENARIO_MAX_STEPS,
-    DEFAULT_SCENARIO_MAX_WORLD_BYTES,
-};
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use pdd_lint::story::{is_lintable_story_path, lint_story};
 use pdd_lint::ui::screen_compare::{evaluate_screen_comparison, ScreenPart, ScreenViewport};
@@ -342,7 +338,7 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
         );
     }
 
-    // Comments: valid ones ignored, malformed ones warn in drawing and in prompt source.
+    // Comments: valid ones ignored, malformed ones warn in drawing.
     let prose = "![drawing](game.ui.svg)\nVisible\n<!-- Missing -->";
     let d = svg_setup(prose, Some("<svg viewBox=\"0 0 100 50\"><!-- <script>unsafe only as active markup</script> --><text>Visible</text></svg>"));
     let w = svg_warnings(d.path(), GAME);
@@ -355,16 +351,6 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
         let w = svg_warnings(d.path(), GAME);
         assert_eq!(w.len(), 1, "{comment}: {w:?}");
         assert!(w[0].contains("drawing:"), "{w:?}");
-        let d = svg_setup(
-            &format!("{prose}\n{comment}"),
-            Some("<svg viewBox=\"0 0 100 50\"><text>Visible</text></svg>"),
-        );
-        let w = svg_warnings(d.path(), GAME);
-        assert_eq!(w.len(), 1, "{comment}: {w:?}");
-        assert!(
-            w[0].contains("source:") && w[0].contains("comment"),
-            "{w:?}"
-        );
     }
     let d = svg_setup(
         prose,
@@ -573,179 +559,9 @@ fn screen_label_ownership_formal_all_108_configurations() {
     assert_eq!(cases, 108);
 }
 
-// test/core/lint/scenario-hygiene.test.mjs (vector replay + simulated ports)
-#[test]
-fn scenario_hygiene_vector_replay_and_simulated_port_context() {
-    assert_eq!(DEFAULT_SCENARIO_MAX_STEPS, 15);
-    assert_eq!(DEFAULT_SCENARIO_MAX_WORLD_BYTES, 16_384);
-    let raw =
-        fs::read_to_string(repo_root().join("test/runtime/scenario-size-hygiene.json")).unwrap();
-    let scenario: Value = serde_json::from_str(&raw).unwrap();
-    let steps = scenario["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 5);
-    for step in steps {
-        let opts = &step["input"]["options"];
-        let cfg = ScenarioHygieneConfig::new(
-            opts["maxSteps"].as_u64().map(|n| n as usize),
-            opts["maxWorldBytes"].as_u64().map(|n| n as usize),
-        );
-        let res =
-            evaluate_scenario_hygiene(&step["input"]["doc"], opts["path"].as_str().unwrap(), cfg);
-        let detail = res
-            .finding()
-            .map(|f| f.detail().to_string())
-            .unwrap_or_default();
-        match step["id"].as_str().unwrap() {
-            "oversized-16-steps" => {
-                assert!(res.is_oversized());
-                assert_eq!(res.metrics().steps(), 16);
-                let f = res.finding().unwrap();
-                assert_eq!(
-                    (f.code(), f.default_severity()),
-                    ("scenario-oversized", "warn")
-                );
-                assert!(detail.contains("16 scenario steps (limit: 15)"), "{detail}");
-                assert!(
-                    f.fix().unwrap_or("").contains("tests/ledger.<focus>.json"),
-                    "{:?}",
-                    f.fix()
-                );
-            }
-            "healthy-15-steps" => {
-                assert!(!res.is_oversized());
-                assert_eq!(res.metrics().steps(), 15);
-                assert!(res.finding().is_none());
-            }
-            "oversized-state-bytes" => {
-                assert!(res.is_oversized());
-                assert!(res.metrics().state_bytes() > 32);
-                assert!(detail.contains("limit: 32"), "{detail}");
-            }
-            "custom-max-steps-10" => {
-                assert!(res.is_oversized());
-                assert!(detail.contains("12 scenario steps (limit: 10)"), "{detail}");
-            }
-            "healthy-6-steps-10-ports" => {
-                assert!(!res.is_oversized());
-                assert_eq!(res.metrics().steps(), 6);
-                assert_eq!(res.metrics().simulated_ports(), 10);
-                assert!(res.finding().is_none());
-            }
-            other => panic!("unexpected vector {other}"),
-        }
-    }
-
-    let make_steps = |n: usize| -> Vec<Value> {
-        (1..=n)
-            .map(|i| json!({"id": format!("s{i}"), "op": "step", "input": {"n": i}, "checks": {"1": [["result", "/ok", "=", true]]}}))
-            .collect()
-    };
-    let ports = |n: usize| -> Value {
-        Value::Object(
-            (1..=n)
-                .map(|i| {
-                    (
-                        format!("connector.port{i}"),
-                        json!({"action": "port.write", "world_pointer": "/ok"}),
-                    )
-                })
-                .collect(),
-        )
-    };
-    for (n_ports, n_steps, want_suffix) in [
-        (
-            10usize,
-            16usize,
-            Some("16 scenario steps (limit: 15) (10 simulated ports)."),
-        ),
-        (1, 16, Some("(1 simulated port).")),
-        (0, 16, None),
-        (16, 4, None),
-    ] {
-        let mut doc = json!({"entry_path": "prompts/ledger.prompt.md", "initial_world": {"ok": true}, "steps": make_steps(n_steps)});
-        if n_ports > 0 {
-            doc["simulation"] = ports(n_ports);
-        }
-        let res = evaluate_scenario_hygiene(&doc, "tests/p.json", ScenarioHygieneConfig::default());
-        assert_eq!(res.metrics().simulated_ports(), n_ports);
-        assert_eq!(res.is_oversized(), n_steps > 15);
-        if let Some(f) = res.finding() {
-            assert!(!f
-                .detail()
-                .to_lowercase()
-                .contains("default per-request cap"));
-            match want_suffix {
-                Some(s) => assert!(
-                    f.detail().ends_with(s) || f.detail().contains(s),
-                    "{}",
-                    f.detail()
-                ),
-                None => assert!(!f.detail().contains("simulated port"), "{}", f.detail()),
-            }
-        }
-    }
-}
-
-// test/core/lint/scenario-hygiene.test.mjs: merge-base trust (pdd prove path) vs everyday lint.
-#[test]
-fn scenario_hygiene_base_trust_rejects_working_tree_relaxation() {
-    let dir = tempdir().unwrap();
-    let repo = dir.path();
-    let steps: Vec<Value> = (1..=12)
-        .map(|i| json!({"id": format!("s{i}"), "op": "step", "input": {"n": i}, "checks": {"1": [["result", "/ok", "=", true]]}}))
-        .collect();
-    let scenario = json!({"entry_path": "prompts/ledger.prompt.md", "initial_world": {"balance": 100}, "steps": steps});
-    init_repo(
-        repo,
-        &[
-            ("prompts/ledger.prompt.md", "# Ledger\n\nApply one step.\n\n## Dependencies\n\nNone.\n"),
-            ("user_stories/ledger.md", "# Run ledger step\n\nAs an operator, I want ok.\n\n## Acceptance criteria\n\n1. Calling step returns ok true.\n"),
-            ("tests/ledger.json", &serde_json::to_string_pretty(&scenario).unwrap()),
-            ("pdd.json", "{\"lint\":{\"scenario\":{\"max_steps\":10},\"rules\":{\"scenario-oversized\":\"error\"}}}\n"),
-        ],
-    );
-    write(repo, "pdd.json", "{\"lint\":{\"scenario\":{\"max_steps\":50},\"rules\":{\"scenario-oversized\":\"error\"}}}\n");
-
-    let everyday = project(repo, Some("main"), false);
-    assert!(everyday.ok(), "{:?}", everyday.errors());
-    assert!(!everyday
-        .warnings()
-        .iter()
-        .any(|w| w.contains("[lint-config-untrusted]")));
-
-    let trusted = project(repo, Some("main"), true);
-    assert!(!trusted.ok());
-    assert!(
-        trusted
-            .errors()
-            .iter()
-            .any(|e| e.contains("[scenario-oversized]")),
-        "{:?}",
-        trusted.errors()
-    );
-    let untrusted: Vec<&String> = trusted
-        .warnings()
-        .iter()
-        .chain(trusted.notes().iter())
-        .filter(|w| w.contains("[lint-config-untrusted]"))
-        .collect();
-    assert!(
-        !untrusted.is_empty(),
-        "{:?} {:?}",
-        trusted.warnings(),
-        trusted.notes()
-    );
-    assert!(
-        untrusted
-            .iter()
-            .any(|w| w.contains("lint.scenario.max_steps")),
-        "{untrusted:?}"
-    );
-}
-
 // test/core/lint/lint-config.test.mjs
 #[test]
-fn project_lint_config_loads_rules_disable_scenario_notes_and_refuses_invalid() {
+fn project_lint_config_loads_rules_disable_notes_and_refuses_invalid() {
     let dir = tempdir().unwrap();
     fs::write(
         dir.path().join("pdd.json"),
@@ -753,8 +569,7 @@ fn project_lint_config_loads_rules_disable_scenario_notes_and_refuses_invalid() 
             "commands": ["echo ignored"],
             "mutation_command": "echo ignored",
             "disable": ["prompt-dependency-cycle"],
-            "rules": {"prompt-missing-title": "error"},
-            "scenario": {"max_steps": 20, "max_world_bytes": 32768}
+            "rules": {"prompt-missing-title": "error"}
         }})
         .to_string(),
     )
@@ -769,8 +584,6 @@ fn project_lint_config_loads_rules_disable_scenario_notes_and_refuses_invalid() 
         Some("error")
     );
     assert!(cfg.disabled_rules().contains("prompt-dependency-cycle"));
-    assert_eq!(cfg.scenario_config().max_steps(), Some(20));
-    assert_eq!(cfg.scenario_config().max_world_bytes(), Some(32768));
     for key in ["lint.commands", "lint.mutation_command"] {
         assert!(
             cfg.notes().iter().any(|n| n.contains(key)),
@@ -779,15 +592,11 @@ fn project_lint_config_loads_rules_disable_scenario_notes_and_refuses_invalid() 
         );
     }
 
-    for bad in [
-        json!({"lint": {"rules": {"prompt-missing-title": "fatal"}}}),
-        json!({"lint": {"scenario": {"max_steps": 0}}}),
-    ] {
-        let c = load_project_lint_config_from_value(&bad);
-        assert!(c.is_configured());
-        assert_eq!(c.config_errors().len(), 1, "{bad}");
-        assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
-    }
+    let bad = json!({"lint": {"rules": {"prompt-missing-title": "fatal"}}});
+    let c = load_project_lint_config_from_value(&bad);
+    assert!(c.is_configured());
+    assert_eq!(c.config_errors().len(), 1, "{bad}");
+    assert_eq!(c.config_errors()[0].code(), "lint-config-invalid");
 
     let bad_json = tempdir().unwrap();
     fs::write(bad_json.path().join("pdd.json"), "{ \"lint\": ").unwrap();

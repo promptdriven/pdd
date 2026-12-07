@@ -230,7 +230,16 @@ fn copy_working_tree_overlay(
 fn raw_verify_fingerprint(raw_text: Option<&str>) -> Option<Result<Value, ()>> {
     let text = raw_text?;
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => map.get("verify").cloned().map(Ok),
+        Ok(Value::Object(map)) => {
+            let mut verify = map.get("verify").cloned()?;
+            // A retired key has no effect, so removing it is not an edit to the trusted config.
+            if let Some(section) = verify.as_object_mut() {
+                if section.remove("formal_targets").is_some() && section.is_empty() {
+                    return None;
+                }
+            }
+            Some(Ok(verify))
+        }
         Ok(_) => None,
         Err(_) => Some(Err(())),
     }
@@ -856,6 +865,11 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     } else {
         None
     };
+    // An invalid working-tree `verify` config (for example a retired `verify.formal_targets`
+    // or `formal.target_files` key) fails the proof; it is never ignored. Errors that only the
+    // merge base has do not fail it: a branch that removes a retired key must be able to pass.
+    // The merge base never credits a retired key, because the parser no longer reads them.
+    let config_errors: Vec<String> = worktree_verify.errors().to_vec();
     let base_fp = raw_verify_fingerprint(base_raw_str.as_deref());
     let wt_raw = read_safe_utf8(&root, "pdd.json", DEFAULT_MAX_FILE_BYTES);
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
@@ -1582,7 +1596,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
-    let mut failed_errors: Vec<String> = Vec::new();
+    let mut failed_errors: Vec<String> = config_errors.clone();
     failed_errors.extend(lint.errors().iter().cloned());
     failed_errors.extend(
         diff.errors()
@@ -1667,6 +1681,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         receipt_map.insert("dirtyFiles".into(), json!(truncated));
     }
     receipt_map.insert("configSource".into(), json!(config_source));
+    if !config_errors.is_empty() {
+        receipt_map.insert("configErrors".into(), json!(config_errors));
+    }
     receipt_map.insert("touchedFiles".into(), json!(diff.touched_files()));
     receipt_map.insert(
         "changedSurfaces".into(),
