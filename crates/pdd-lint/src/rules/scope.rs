@@ -3,6 +3,7 @@ use pdd_core::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use pdd_core::prompt_meta::{extract_dependency_links, is_native_only_prompt};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::git_show;
 use pdd_infra::path::{
     is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_basename,
     posix_dirname, rel_posix,
@@ -603,6 +604,7 @@ pub struct LintScopeRequest<'a> {
     pub cwd: &'a Path,
     pub files: &'a [String],
     pub words: &'a [String],
+    pub diff_base_sha: Option<&'a str>,
     pub diff_entries: Option<&'a [DiffEntryLite]>,
     pub touched_files: Option<&'a [String]>,
     pub extra_deleted_paths: Option<&'a [String]>,
@@ -1375,6 +1377,17 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         } else {
             None
         };
+        if is_scenario_json_path(old_path) {
+            let old_doc = req
+                .diff_base_sha
+                .and_then(|base| git_show(&real_root, &format!("{base}:{old_path}")).ok())
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(story) =
+                infer_story_for_scenario(&story_by_stem, old_doc.as_ref(), old_path)
+            {
+                add_story(&story, &mut stories);
+            }
+        }
         for rec in &scenario_index {
             let stem_match = old_story_slug.as_deref().is_some_and(|slug| {
                 rec.base_stem == slug || rec.base_stem.starts_with(&format!("{slug}."))
