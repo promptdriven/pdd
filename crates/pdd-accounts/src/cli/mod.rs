@@ -48,7 +48,7 @@ use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use pdd_infra::redact::redact_secrets;
+use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -807,10 +807,8 @@ fn dispatch_accounts_inner(
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
                 });
-                redact_secrets(
-                    &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
-                    &[],
-                )
+                serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
+                    .unwrap_or_else(|_| "{}".to_string())
             } else {
                 render_accounts_table(
                     &normalized_accounts,
@@ -1261,9 +1259,9 @@ fn dispatch_accounts_inner(
                     "label": lbl,
                     "entries": entries,
                 });
-                let raw =
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-                return Ok(AccountsCliResult::new(0, redact_secrets(&raw, &[])));
+                let body = serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
+                    .unwrap_or_else(|_| "{}".to_string());
+                return Ok(AccountsCliResult::new(0, body));
             }
             if entries.is_empty() {
                 return Ok(AccountsCliResult::new(

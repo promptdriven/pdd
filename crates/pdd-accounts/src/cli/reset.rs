@@ -10,7 +10,7 @@ use crate::cloud::state::{
 };
 use crate::config::local_pool::load_login_pool;
 use crate::core::types::CloudAccountsError;
-use pdd_infra::redact::redact_secrets;
+use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -162,8 +162,9 @@ pub fn run_reset_command(
 
     if input.dry_run {
         if input.json {
-            let body = serde_json::to_string_pretty(&reply).unwrap_or_else(|_| "{}".to_string());
-            return Ok((0, redact_secrets(&body, &[])));
+            let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))
+                .unwrap_or_else(|_| "{}".to_string());
+            return Ok((0, body));
         }
         let count = reply
             .get("available_count")
@@ -269,8 +270,9 @@ pub fn run_reset_command(
     }
 
     if input.json {
-        let body = serde_json::to_string_pretty(&reply).unwrap_or_else(|_| "{}".to_string());
-        return Ok((0, redact_secrets(&body, &[])));
+        let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))
+            .unwrap_or_else(|_| "{}".to_string());
+        return Ok((0, body));
     }
     let rem = reply
         .get("remaining_credits")
