@@ -8,6 +8,7 @@ A **Story** states one cohesive standalone user loop — who acts, what they do,
 - **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
 - **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small single-module apps; size larger products to genuinely independent user loops, each `<= 35` lines with `1–6` criteria).
 - **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
+- **Responsive UI checks belong in the browser.** Keep headless-only controls such as `Desktop | Tablet | Mobile` presets and contrast or overlay test toggles out of Story criteria, public `contracts/*.md`, prompts and production navigation. Sweep viewport sizes against the real app with `pdd test --screen` and matching drawings or a headless browser test.
 
 ## 2. Story structure
 

@@ -8,6 +8,7 @@ A **Story** states one cohesive standalone user loop — who acts, what they do,
 - **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
 - **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small single-module apps; size larger products to genuinely independent user loops, each `<= 35` lines with `1–6` criteria).
 - **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
+- **Responsive UI checks belong in the browser.** Keep headless-only controls such as `Desktop | Tablet | Mobile` presets and contrast or overlay test toggles out of Story criteria, public `contracts/*.md`, prompts and production navigation. Sweep viewport sizes against the real app with `pdd test --screen` and matching drawings or a headless browser test.
 
 ## 2. Story structure
 
@@ -50,7 +51,7 @@ Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtim
 - Chain `{"$step": "step-id#/field"}` directly against the step's returned object (for example `{"$step": "init#/state"}`, never `init#/result/state`), or mutate shared `"initial_world"` only for persistence criteria. `$step` works only inside step `"input"`; in `"checks"`, write the expected value literally (`pdd lint` refuses `$step` there).
 - **UI steps:** Open a screen with a `render` step whose input is `{"state": {}}`. Send each user action as a `handle_event` step with `state` and `event`. Event shapes: button `{"kind": "button", "target": "start", "value": null}`; key `{"kind": "key", "target": "board", "value": "ArrowUp"}`; form `{"kind": "submit", "target": "order-form", "fields": {"qty": "5"}}`; link `{"kind": "link", "target": "nav-history", "href": "/history"}`; timer tick `{"kind": "tick", "timer_id": "main-tick", "generation": 1, "sequence": 1, "elapsed_ms": 1000}`. `target` is the HTML id that the prompt names.
 - **HTML vs. `state` checks:** Check `html_*` on the first render and on steps that change what the person sees. Check `/state/...` on logic-only steps, so the runtime can skip HTML there.
-- Keep scenarios compact: **every criterion needs at least one exact check** (one cohesive step may verify multiple criteria; `5–8` steps typical, cap `15` steps, `<= 16 KiB` serialized `initial_world` + `seeds`, `<= 10` moves/rows/calls per step, `10` min server cap per step; split larger suites into focused companion files `tests/<Story>.<focus>.json`). Omit step `"model"`. Plain `pdd lint` shows the runtime size warnings as `runtime-warning`.
+- Keep scenarios compact: **every criterion needs at least one exact check** (one cohesive step may verify multiple criteria; `5–8` steps typical, cap `15` steps, `<= 16 KiB` serialized `initial_world` + `seeds`, `<= 10` moves/rows/calls per step, `10` min server cap per step; split larger suites into focused companion files `tests/<Story>.<focus>.json`). Omit step `"model"`. Offline `pdd lint` emits a non-blocking `scenario-oversized` warning above these limits (configurable via `pdd.json` `"lint.scenario"`).
 
 ```json
 {

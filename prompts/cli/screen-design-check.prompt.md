@@ -1,20 +1,20 @@
 # Screen design check
 
-Own `src/screen-design-check.mjs` (backed by `src/core/ui/screen-design-check.mjs`); export pure module functions
-`lintScreenDesign({appMaps, stylesheets, prompts})` and
-`evaluateScreenLook({viewport, reference, actual})`. These functions catch HTML
-screens that drop their approved `.ui.svg` design by omitting stylesheets or CSS
-classes before simulation, or by rendering bare browser defaults without painted
-surfaces, matching colors, box bounds or card spacing during an optional look
-comparison. Preserve supplied inputs without mutation, file reads, network calls
-or AI calls.
+Specify the pure checks in `crates/pdd-lint/src/ui/screen_design.rs`.
+`lint_screen_design` checks supplied app-map records for stylesheet advisories.
+`evaluate_screen_look` compares painted surfaces, colors, box dimensions and
+spacing when `pdd test --screen` runs with `--look`. Both checks preserve
+supplied inputs and run over data supplied by the caller. Screen authors
+describe behavior in plain prose and put appearance in linked `.ui.svg` drawings.
 
-## Stylesheet and class-name advisory (`lintScreenDesign`)
+## App-map stylesheet advisories
 
-`lintScreenDesign({appMaps, stylesheets, prompts})` returns a fresh `{warnings}`
-object whose `warnings` array holds sorted, deduplicated `Warning: SVG layout ...`
-strings. Keep advisory behavior: warnings never refuse admission or approve a
-prompt.
+`lint_screen_design` accepts slices of app-map, stylesheet and prompt records
+and returns a sorted, deduplicated list of `Warning: SVG layout ...` strings.
+The scenario operation `lintScreenDesign({appMaps, stylesheets, prompts})`
+wraps the list in `{warnings}`. These diagnostics are advisory. The app-map
+helper's selector heuristic applies to supplied stylesheet records. Screen
+authoring and the browser comparison require no CSS class names in prompt prose.
 
 Inputs use these record shapes:
 
@@ -65,13 +65,19 @@ order:
 Return `{warnings}` deduplicated and sorted in standard ascending code-unit
 order.
 
-## Optional look comparison (`evaluateScreenLook`)
+## Optional look comparison
 
-`evaluateScreenLook({viewport, reference, actual})` compares rendered canvas and
-box appearance within layout tolerances, never requiring pixel equality, and
-returns a fresh `{rows, passed}` object. Each row is `{part, kind: "look",
-expected, actual, status}` with `status` equal to `"pass"` or `"look"`, and
-`passed` equal to `rows.every(row => row.status === "pass")`.
+`evaluate_screen_look(reference, actual)` compares two `ScreenLookSnapshot`
+records within layout tolerances. The scenario operation
+`evaluateScreenLook({viewport, reference, actual})` uses the same comparison,
+which needs only the snapshots. Each snapshot has an optional RGB
+`canvas_color` (also accepted as `canvasColor`) and a list of `boxes`. Each box
+has a string `id`, a `box` with numeric `x`, `y`, `width` and `height` in
+pixels, boolean `visible` and `painted` flags and optional RGB `fill` and
+`stroke`. A box can also carry the active-state markers described below.
+The result is `{rows, passed}`. Each row has string fields `part`, `kind`
+(`"look"`), `expected`, `actual` and `status` (`"pass"` or `"look"`).
+`passed` is true when every row passes.
 
 Format any `[r, g, b]` color (`0..255` integers) as lowercase `#rrggbb`, and
 measure color distance with Euclidean RGB distance
@@ -111,13 +117,15 @@ measure color distance with Euclidean RGB distance
      b. **Box fill color:** when `ref.fill !== null` and
         (`reference.canvasColor === null` or
         `rgbDistance(ref.fill, reference.canvasColor) > 12`), skip fill-color
-        mismatch checks for intentionally painted active/selected interactive
-        states (marked via `activeState: true`, `active: true`, `selected: true`,
-        `aria-current` other than `"false"`, `aria-selected="true"`,
-        `aria-pressed="true"`, `aria-checked="true"`, `data-active="true"`,
-        `data-selected="true"`, `data-state` in
-        `active|selected|current|checked|on`, `:active`/`:checked` pseudo-states,
-        or active/selected CSS class tokens while `hit.painted` is true).
+        mismatch checks when `hit.painted` is true and the snapshot marks the
+        box as active. Accept `active_state: true` (alias `activeState`),
+        `state` or the `data-state` attribute set to `active`, `selected`,
+        `current`, `checked`, `pressed` or `on`, or a nonempty `aria-current`
+        attribute other than `false`. Also accept `true` for `aria-selected`,
+        `aria-pressed`, `aria-checked`, `data-active` or `data-selected`, and
+        `active`, `selected` or `current` class tokens with an optional `is-`
+        prefix. Read attributes from the string map `attributes`, with
+        camel-case aliases. Trim and compare marker values case-insensitively.
         Otherwise, if `hit.fill !== null` and `rgbDistance(ref.fill, hit.fill) > 90`,
         record `"color #<hex(hit.fill)>"`; else if `hit.fill === null`,
         `ref.stroke === null`, and (`reference.canvasColor === null` or
