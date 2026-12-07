@@ -13,7 +13,7 @@ use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -251,7 +251,7 @@ fn build_http_route_input(
         .and_then(|p| p.get("properties"))
         .and_then(Value::as_object);
 
-    let mut grouped_query: HashMap<String, Vec<String>> = HashMap::new();
+    let mut grouped_query: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(q) = query.filter(|s| !s.is_empty()) {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()).into_owned() {
             grouped_query.entry(k).or_default().push(v);
