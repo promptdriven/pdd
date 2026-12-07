@@ -420,6 +420,6 @@ test('pdd update shortens checkout path under $HOME, screen formatter shows repo
   }
   const upHelp = sink();
   await runPdd(['update', '--help'], { stdout: upHelp, stderr: sink() });
-  assert.equal(upHelp.text.trimEnd().split('\n').length, 4);
+  assert.equal(upHelp.text.trimEnd().split('\n').length, 6);
   void spawnSync;
 });
