@@ -311,6 +311,55 @@ fn extract_cloud_error_info(
     )
 }
 
+/// One retry rule for idempotent calls (see `prompts/cli/login-pool.prompt.md`);
+/// `test/fixtures/cloud-retry-cases.json` holds the cases shared with the JS client.
+/// `failure` is `Some("timeout")` or `Some("network")` when no HTTP reply arrived.
+pub fn should_retry_cloud_failure(
+    method: &str,
+    path: &str,
+    status: Option<u16>,
+    body: Option<&Value>,
+    failure: Option<&str>,
+) -> bool {
+    let is_read = method.eq_ignore_ascii_case("GET");
+    let pathname = path.split('?').next().unwrap_or(path);
+    // A repeated lease issues a new lease, so retry it only when the server says it issued none.
+    if !is_read && !(method.eq_ignore_ascii_case("POST") && pathname == "/v1/accounts/lease") {
+        return false;
+    }
+    match (failure, status) {
+        (Some("timeout"), _) => true,
+        (Some("network"), _) => is_read,
+        (_, Some(503)) => true,
+        (_, Some(500)) => body.is_some_and(|b| {
+            b.get("retryable") == Some(&Value::Bool(true))
+                || b.pointer("/detail/retryable") == Some(&Value::Bool(true))
+        }),
+        (_, Some(502 | 504)) => is_read,
+        _ => false,
+    }
+}
+
+/// Wait before a retry: none after a timeout, else `Retry-After` seconds (capped at 2 s,
+/// 250 ms when missing or not a number) plus `jitter_ms`.
+pub fn cloud_retry_delay_ms(retry_after: Option<&str>, failure: Option<&str>, jitter_ms: u64) -> u64 {
+    if failure == Some("timeout") {
+        return 0;
+    }
+    let base = retry_after
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(250, |t| t.parse::<u64>().map_or(2_000, |secs| secs.saturating_mul(1_000).min(2_000)));
+    base + jitter_ms
+}
+
+fn random_jitter_ms() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(now_epoch_ms() as u128);
+    hasher.finish() % 251
+}
+
 pub struct CloudRequestOptions<'a> {
     pub body: Option<&'a Value>,
     pub cwd: &'a Path,
@@ -417,10 +466,15 @@ pub fn cloud_accounts_request(
                 .body(payload.clone());
         }
 
-        match req.send() {
+        let (status, body, retry_after, failure, error) = match req.send() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 let ok = resp.status().is_success();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let raw_text = resp.text().unwrap_or_default();
                 let parsed: Option<Value> = if raw_text.trim().is_empty() {
                     None
@@ -430,30 +484,21 @@ pub fn cloud_accounts_request(
                 if let Some(ref p) = parsed {
                     remember_lease_secrets(p);
                 }
-                if !ok {
-                    let (code, message, payload) =
-                        extract_cloud_error_info(parsed.as_ref(), status);
-                    return Err(CloudAccountsError::new(
-                        format!(
-                            "Cloud Accounts {upper_method} {path} failed ({status}): {message}"
-                        ),
-                        code,
-                    )
-                    .with_status(status)
-                    .with_payload(payload));
+                if ok {
+                    return Ok(parsed.unwrap_or_else(|| json!({})));
                 }
-                return Ok(parsed.unwrap_or_else(|| json!({})));
+                let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
+                let error = CloudAccountsError::new(
+                    format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}"),
+                    code,
+                )
+                .with_status(status)
+                .with_payload(payload);
+                (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
                 let timed_out = err.is_timeout();
-                if timed_out
-                    && is_idempotent_retryable
-                    && attempt < retries
-                    && (effective_deadline - now_epoch_ms()) > 0
-                {
-                    continue;
-                }
-                return Err(CloudAccountsError::new(
+                let error = CloudAccountsError::new(
                     if timed_out {
                         "Cloud Accounts request timed out.".to_string()
                     } else {
@@ -464,8 +509,28 @@ pub fn cloud_accounts_request(
                     } else {
                         "network_error"
                     },
-                ));
+                );
+                let failure = if timed_out { "timeout" } else { "network" };
+                (None, None, None, Some(failure), error)
             }
+        };
+        if attempt >= retries
+            || !should_retry_cloud_failure(
+                &upper_method,
+                &normalized_path,
+                status,
+                body.as_ref(),
+                failure,
+            )
+        {
+            return Err(error);
+        }
+        let wait_ms = cloud_retry_delay_ms(retry_after.as_deref(), failure, random_jitter_ms());
+        if effective_deadline - now_epoch_ms() - (wait_ms as i64) <= 0 {
+            return Err(error);
+        }
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
         }
     }
     Err(CloudAccountsError::new(

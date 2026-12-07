@@ -1,0 +1,33 @@
+{
+  "about": "Cloud Accounts retry rule (prompts/cli/login-pool.prompt.md). Read by test/cloud-retry.test.mjs and crates/pdd-accounts/tests/cloud_retry.rs. delay_ms is the wait before jitter; it is checked only when retry is true.",
+  "cases": [
+    { "name": "GET 503 store_busy with Retry-After 1", "method": "GET", "path": "/v1/accounts?refresh=true", "status": 503, "body": { "error": "store_busy", "retryable": true }, "retry_after": "1", "retry": true, "delay_ms": 1000 },
+    { "name": "GET 503 without Retry-After", "method": "GET", "path": "/v1/accounts", "status": 503, "body": null, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "GET 503 Retry-After is capped", "method": "GET", "path": "/v1/accounts", "status": 503, "body": null, "retry_after": "30", "retry": true, "delay_ms": 2000 },
+    { "name": "GET 503 Retry-After 0", "method": "GET", "path": "/v1/accounts", "status": 503, "body": null, "retry_after": "0", "retry": true, "delay_ms": 0 },
+    { "name": "GET 503 Retry-After is not a number", "method": "GET", "path": "/v1/accounts", "status": 503, "body": null, "retry_after": "Wed, 21 Oct 2026 07:28:00 GMT", "retry": true, "delay_ms": 250 },
+    { "name": "GET 502", "method": "GET", "path": "/v1/accounts", "status": 502, "body": null, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "GET 504", "method": "GET", "path": "/v1/accounts/acc_1/usage", "status": 504, "body": null, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "GET 500 marked retryable", "method": "GET", "path": "/v1/accounts?refresh=true", "status": 500, "body": { "error": "store_busy", "retryable": true }, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "GET 500 marked retryable inside detail", "method": "GET", "path": "/v1/accounts", "status": 500, "body": { "detail": { "error": "store_busy", "retryable": true } }, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "GET 500 unknown server error", "method": "GET", "path": "/v1/accounts?refresh=true", "status": 500, "body": { "error": "cloud_account_error", "message": "Cloud account operation failed." }, "retry_after": null, "retry": false },
+    { "name": "GET 500 marked not retryable", "method": "GET", "path": "/v1/accounts", "status": 500, "body": { "error": "x", "retryable": false }, "retry_after": null, "retry": false },
+    { "name": "GET 500 with an empty body", "method": "GET", "path": "/v1/accounts", "status": 500, "body": null, "retry_after": null, "retry": false },
+    { "name": "GET 429", "method": "GET", "path": "/v1/accounts", "status": 429, "body": null, "retry_after": "1", "retry": false },
+    { "name": "GET 401", "method": "GET", "path": "/v1/accounts", "status": 401, "body": null, "retry_after": null, "retry": false },
+    { "name": "GET 404", "method": "GET", "path": "/v1/accounts/acc_1", "status": 404, "body": null, "retry_after": null, "retry": false },
+    { "name": "GET network error", "method": "GET", "path": "/v1/accounts", "failure": "network", "retry": true, "delay_ms": 250 },
+    { "name": "GET timeout", "method": "GET", "path": "/v1/accounts", "failure": "timeout", "retry": true, "delay_ms": 0 },
+    { "name": "lease 503", "method": "POST", "path": "/v1/accounts/lease", "status": 503, "body": { "error": "store_busy", "retryable": true }, "retry_after": "1", "retry": true, "delay_ms": 1000 },
+    { "name": "lease 500 marked retryable", "method": "POST", "path": "/v1/accounts/lease", "status": 500, "body": { "retryable": true }, "retry_after": null, "retry": true, "delay_ms": 250 },
+    { "name": "lease 500 unknown server error", "method": "POST", "path": "/v1/accounts/lease", "status": 500, "body": { "error": "cloud_account_error" }, "retry_after": null, "retry": false },
+    { "name": "lease 502 may have issued a lease", "method": "POST", "path": "/v1/accounts/lease", "status": 502, "body": null, "retry_after": null, "retry": false },
+    { "name": "lease 504 may have issued a lease", "method": "POST", "path": "/v1/accounts/lease", "status": 504, "body": null, "retry_after": null, "retry": false },
+    { "name": "lease network error may have issued a lease", "method": "POST", "path": "/v1/accounts/lease", "failure": "network", "retry": false },
+    { "name": "lease timeout", "method": "POST", "path": "/v1/accounts/lease", "failure": "timeout", "retry": true, "delay_ms": 0 },
+    { "name": "lease 409", "method": "POST", "path": "/v1/accounts/lease", "status": 409, "body": { "error": "preferred_account_unavailable" }, "retry_after": null, "retry": false },
+    { "name": "enroll POST 503", "method": "POST", "path": "/v1/accounts", "status": 503, "body": { "retryable": true }, "retry_after": "1", "retry": false },
+    { "name": "heartbeat POST 503", "method": "POST", "path": "/v1/accounts/leases/lse_1/heartbeat", "status": 503, "body": { "retryable": true }, "retry_after": "1", "retry": false },
+    { "name": "release POST network error", "method": "POST", "path": "/v1/accounts/leases/lse_1/release", "failure": "network", "retry": false }
+  ]
+}
