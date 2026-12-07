@@ -2,7 +2,7 @@
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/new-command-names.md",
   "criteria": [
-    {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd update`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0. `pdd update --main` selects the latest commit on main, and `pdd update --help` lists `--main`."},
+    {"id": "AC1", "text": "`pdd --help` lists `pdd <PROMPT.md|STORY|.>`, `pdd test`, `pdd lint`, and `pdd update`, never says \"pdd check\", \"pdd try\", \"pdd sim\", \"pdd simulate\", or \"Simulator\", prints nothing to stderr, and exits with code 0. `pdd update --help` names `pdd update` and the cargo command for running main."},
     {"id": "AC2", "text": "`pdd test --help` lists the everyday `pdd test` forms (`pdd test`, `--target code`, `--files`, `--read`, and `--screen`) and points to `pdd test --help --all`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC3", "text": "`pdd lint --help` lists the `pdd lint` forms including `pdd lint --ai`, prints nothing to stderr, and exits with code 0."},
     {"id": "AC4", "text": "`pdd check`, `pdd check --lint`, `pdd try`, `pdd simulate`, `pdd sim` (with any options, help flags, or after `pdd help`) each print nothing to stdout, print one refusal line to stderr naming the removed command and replacement, and exit with code 2 without side effects."},
@@ -33,7 +33,7 @@
       ]
     },
     {
-      "step_id": "update-shows-main-option",
+      "step_id": "update-help-shows-cargo-hint",
       "entry_path": "prompts/cli/pdd-cli.prompt.md",
       "operation": "runPdd",
       "input": {"argv": ["update", "--help"]},

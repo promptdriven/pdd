@@ -54,9 +54,10 @@ export function run(command, args, extraEnv = {}) {
     process.exitCode = 1;
     return;
   }
-  env.PDD_LAUNCHER = env.PDD_LAUNCHER || 'npm-native';
-  env.PDD_PACKAGE_ROOT = env.PDD_PACKAGE_ROOT || PACKAGE_ROOT;
-  env.PDD_NODE_EXEC_PATH = env.PDD_NODE_EXEC_PATH || process.execPath;
+  // Always this launcher's values: a parent pdd's values may name another install.
+  env.PDD_LAUNCHER = 'npm-native';
+  env.PDD_PACKAGE_ROOT = PACKAGE_ROOT;
+  env.PDD_NODE_EXEC_PATH = process.execPath;
   // Listen before the spawn, so a signal that comes at once is not lost.
   let child;
   const forward = signal => () => {

@@ -470,6 +470,30 @@ fn npm_launcher_install_is_not_reported_as_competing_with_itself() {
         assert!(!diag.shadowed_on_path, "hoisted={hoisted}: {diag:?}");
         assert_eq!(diag.current.kind, "npm-global");
         assert_eq!(diag.current.version.as_deref(), Some("0.1.65"));
+
+        // A cargo-built pdd that only inherited PDD_LAUNCHER from an npm-launched parent stays itself.
+        let cargo_pdd = root.join("cargo/bin/pdd");
+        make_exec(&cargo_pdd, "\x7fELF fake cargo pdd\n");
+        let other = diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&cargo_pdd),
+            cwd: root,
+            env: &env,
+            home: Some(&home),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: None,
+        });
+        assert!(
+            !other.current.path.ends_with("bin/pdd.mjs"),
+            "hoisted={hoisted}: {:?}",
+            other.current
+        );
     }
 }
 

@@ -376,7 +376,7 @@ const routes = [
     forms: [form('pdd jobs', 'List active and waiting interpreter jobs on this machine without contacting the interpreter.')] },
   { id: 'mcp', prefix: ['mcp'], local: 'mcp', operands: [], options: [],
     forms: [form('pdd mcp', 'Serve the current repository’s Try tools over stdio MCP.')] },
-  { id: 'update', prefix: ['update'], local: 'update', quiet: ['upgrade'], operands: [], options: [{ name: '--main', kind: 'flag' }],
+  { id: 'update', prefix: ['update'], local: 'update', quiet: ['upgrade'], operands: [], options: [{ name: '--main', kind: 'flag', hidden: true }],
     forms: [form('pdd update', 'Update a user-owned global npm @promptdriven/pdd installation and refresh skills.')] },
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },

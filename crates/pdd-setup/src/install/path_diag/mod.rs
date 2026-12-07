@@ -222,10 +222,17 @@ pub fn diagnose_host_installs(opts: &DiagnoseHostOptions<'_>) -> HostInstallDiag
     let default_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pdd"));
     // Started by the npm launcher, the install the person runs is the package's bin/pdd.mjs,
     // not the platform binary inside node_modules/@promptdriven/pdd-<os>-<cpu>/bin/.
-    let npm_entry = (opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native"))
-        .then(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
-        .flatten()
-        .filter(|entry| entry.is_file());
+    // A pdd started some other way can inherit PDD_LAUNCHER from an npm-launched parent, so
+    // also require that the running binary sits in a platform package.
+    let in_platform_package = opts.current_bin.is_some_and(|bin| {
+        let real = safe_realpath(bin).unwrap_or_else(|| bin.to_path_buf());
+        norm_path(&real.to_string_lossy()).contains("/node_modules/@promptdriven/pdd-")
+    });
+    let npm_entry = (in_platform_package
+        && opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native"))
+    .then(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))
+    .flatten()
+    .filter(|entry| entry.is_file());
     let current_bin = npm_entry
         .or_else(|| opts.current_bin.map(Path::to_path_buf))
         .or_else(|| opts.package_root.map(|r| r.join("bin/pdd.mjs")))

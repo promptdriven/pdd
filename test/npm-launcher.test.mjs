@@ -65,14 +65,15 @@ test('pdd agy passes the launcher process id; other pdd commands do not', t => {
   assert.match(launch('pdd.mjs', ['status'], { PDD_NATIVE_BIN_DIR: dir }).stdout, /agy_pid= /);
 });
 
-test('PDD_NATIVE_BIN selects the pdd program and explicit launcher variables are kept', t => {
+test('PDD_NATIVE_BIN selects the pdd program and inherited launcher variables are replaced', t => {
   const dir = tempDir(t, 'pdd-launch-bin-');
   fakeNative(dir, 'custom-pdd', 5);
   const result = launch('pdd.mjs', ['--version'], {
-    PDD_NATIVE_BIN: join(dir, 'custom-pdd'), PDD_LAUNCHER: 'mine', PDD_PACKAGE_ROOT: '/pkg',
+    PDD_NATIVE_BIN: join(dir, 'custom-pdd'), PDD_LAUNCHER: 'pypi-native', PDD_PACKAGE_ROOT: '/other/install',
+    PDD_NODE_EXEC_PATH: '/other/node',
   });
   assert.equal(result.status, 5);
-  assert.match(result.stdout, /^custom-pdd --version\nlauncher=mine root=\/pkg /);
+  assert.match(result.stdout, new RegExp(`^custom-pdd --version\\nlauncher=npm-native root=${root} .*node=${process.execPath}$`, 'm'));
 });
 
 test('the platform package is found nested, hoisted next to the package, and through pnpm links', t => {
