@@ -16,7 +16,7 @@ prompts/cli/screen-design-check.prompt.md
 ## Rules to check
 
 - SVG mockup screens (`"source": "mockup"`) and HTML screens without `.ui.svg` drawings need no external stylesheet in `"stylesheets"`. Forbidden: a missing-stylesheet warning for a mockup screen or an HTML screen prompt with no `.ui.svg` link.
-- Without `--look`, `pdd test --screen` checks only parts, text, regions and order. Forbidden: a color, box-paint, size or spacing failure when `--look` is omitted.
+- Without `--look`, `pdd test --screen` checks only parts, text, regions and order. Forbidden: a color, box-paint or spacing failure when `--look` is omitted. A matched ID whose width or height differs by more than 15% of the corresponding viewport dimension fails as `region` in either mode.
 - A collapsed box (`320×14` against a `320×320` reference box) fails `--look` even when painted and centered. Forbidden: `passed: true` on a collapsed box under `--look`.
 
 ## Verification boundary
