@@ -7,7 +7,15 @@ A UI screen is a prompt in plain prose plus a realistic `.ui.svg` mockup. The pr
 - Say what the person sees at first open and in every other state, and what each control does. Use exact words and numbers.
 - Name each state field and HTML id that the Story checks. A check also matches the HTML tag, so name it: "the score is a span with id `score`".
 - Give every action a button. A key can repeat it. Name keys by browser name, such as `ArrowUp`, `Enter`, `Escape` or `p`.
-- Give each separate screen its own prompt and mockup. List the other screen prompts under `## Dependencies` of the first screen.
+- Give each independently opened screen its own prompt and mockup. List the other screen prompts under `## Dependencies` of the first screen.
+- Keep a persistent shell that switches views in place in one composite `.prompt.md`. Link multiple scoped `.ui.svg` views under `## Appearance` and name the viewer slots and the content each shows. Specify and check the case where competing states are both non-empty. Concurrent slots keep showing their own content when another slot fills or changes. Use an empty-state check only for the slot it describes.
+
+### Choose the drawing for the surface
+
+- **Single-screen interactive UI.** Draw a fixed viewport for a game, calculator or similar interaction. Keep the board or working area, feedback and primary controls in view together.
+- **Operational app or cockpit.** Draw the fixed-viewport shell with its active panes, navigation and status. Keep frequently used controls within reach and show which panes scroll when content overflows.
+- **Scrollable marketing, editorial or landing page.** Draw the page flow through the below-the-fold sections and compare it with `pdd test --screen URL --drawing PATH --full-page`. Use custom SVG artwork where a hero illustration or architecture diagram helps explain the content. Keep skip links visually hidden off-screen until `:focus` reveals them, for example with an `.sr-only` utility and a focus override. Leave them out of the default drawing and verify that keyboard focus reveals the link and activation jumps to the main content. Keep sticky or fixed mobile headers compact and match their height to the mobile drawing.
+- Give each control an observable effect on the surface. Tabs and filters update the displayed content as well as selection indicators and metadata. A privacy-hide action blanks all protected content in its scope, including values, labels, charts and previews.
 
 ## 2. Timers
 
@@ -37,5 +45,6 @@ timer: 1000ms
 
 - `pdd prompts/<app>.prompt.md` opens the screen. Add `--new` after a prompt change.
 - A Story opens the screen with a `render` step. It sends each click, key, form or timer tick as a `handle_event` step. [stories.md](stories.md) shows the event shapes.
+- Keep headless test controls such as `Desktop | Tablet | Mobile` viewport presets and contrast or overlay test toggles out of public `contracts/*.md`, prompts and production navigation. Sweep viewport sizes externally against the real app. Run `pdd test --screen` with a drawing for each target viewport, or set the dimensions in a headless browser test.
 - Before the pre-code pause, you can check the live screen with the `pdd mcp` try tools or `pdd prompts/<app>.prompt.md --no-open --no-wait`.
 - **Link privacy & approvals:** keep Prompt Interpreter URLs private (never paste into files, PRs, issues, or shared channels). Only the person saves cases or approves expected values — never call `try_save_case` or invent expected values.
