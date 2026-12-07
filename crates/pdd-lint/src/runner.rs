@@ -590,6 +590,19 @@ fn runtime_findings(
         .filter(|finding| finding.severity() == "error")
         .map(LintFinding::path)
         .collect();
+    let offline_messages: HashSet<(&str, &str)> = project
+        .findings()
+        .iter()
+        .map(|finding| (finding.path(), finding.message()))
+        .collect();
+    let patch_null_suppressed = project
+        .effective_disabled()
+        .contains("patch-null-deletes-key")
+        || project
+            .effective_severities()
+            .get("patch-null-deletes-key")
+            .map(String::as_str)
+            == Some("off");
     let mut causes = BTreeMap::new();
     for test in found.tests().iter().filter(|test| {
         !is_fixture_dir(test.path())
@@ -640,12 +653,18 @@ fn runtime_findings(
             add(refusal.code(), "error", refusal.message(), refusal.hint());
         }
         for warning in checked.warnings() {
-            add(
-                "runtime-warning",
-                "warn",
-                warning.strip_prefix("Warning: ").unwrap_or(warning),
-                None,
-            );
+            let detail = warning
+                .strip_prefix("Warning:")
+                .or_else(|| warning.strip_prefix("warning:"))
+                .unwrap_or(warning)
+                .trim();
+            if detail.is_empty()
+                || offline_messages.contains(&(test.path(), detail))
+                || (patch_null_suppressed && detail.contains("RFC 7396"))
+            {
+                continue;
+            }
+            add("runtime-warning", "warn", detail, None);
         }
     }
     Ok(causes

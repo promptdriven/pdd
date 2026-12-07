@@ -642,15 +642,20 @@ fn lint_config_disables_promotes_and_refuses_invalid_rules() {
     assert_eq!(r.code, 1, "{r:?}");
     assert!(r.stderr.contains("[prompt-missing-title]") && r.stderr.contains("Error:"));
 
-    for bad in [
-        json!({"lint": {"rules": {"prompt-missing-title": "bogus"}}}),
-        json!({"lint": {"scenario": {"max_steps": 0}}}),
-    ] {
-        s.write_json("pdd.json", &bad);
-        let r = s.run(&["lint"]);
-        assert_eq!(r.code, 1, "{bad}: {r:?}");
-        assert!(r.stderr.contains("[lint-config-invalid]"), "{r:?}");
-    }
+    let bad = json!({"lint": {"rules": {"prompt-missing-title": "bogus"}}});
+    s.write_json("pdd.json", &bad);
+    let r = s.run(&["lint"]);
+    assert_eq!(r.code, 1, "{bad}: {r:?}");
+    assert!(r.stderr.contains("[lint-config-invalid]"), "{r:?}");
+
+    s.write_json("pdd.json", &json!({"lint": {"scenario": {"max_steps": 0}}}));
+    let r = s.run(&["lint"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Note: pdd.json: \"lint.scenario\" is ignored by pdd lint."),
+        "{r:?}"
+    );
     s.write("pdd.json", "{ \"lint\": ");
     let r = s.run(&["lint", "--json"]);
     assert_eq!(r.code, 1, "{r:?}");
@@ -1405,119 +1410,39 @@ fn ledger_repo(
     s
 }
 
-// test/core/lint/scenario-hygiene.test.mjs (AC1-AC6)
+// Oversized Story warnings now come from runtime preflight; retired lint.scenario is ignored.
 #[test]
-fn scenario_oversized_warns_and_follows_lint_scenario_config() {
+fn scenario_oversized_warns_via_runtime_preflight_and_ignores_retired_lint_scenario_config() {
     let over = ledger_repo(16, json!({"balance": 100}), None, None);
     for args in [&["lint"][..], &["lint", "--local"][..]] {
         let r = over.run(args);
         assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
         assert!(
-            r.stdout.contains("[scenario-oversized]")
-                && r.stdout.contains("16 scenario steps (limit: 15)")
-                && r.stdout.contains("tests/ledger.<focus>.json"),
+            r.stdout.contains("[runtime-warning]")
+                && r.stdout.contains("16 scenario steps (limit: 15)"),
             "{r:?}"
         );
     }
     let healthy = ledger_repo(15, json!({"balance": 100, "note": "small"}), None, None);
     let r = healthy.run(&["lint"]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert!(!r.all().contains("scenario-oversized"));
+    assert!(!r.all().contains("oversized Story"));
     assert!(
         r.stdout
             .contains("Lint OK: 1 prompt, 1 Story, 1 test (0 errors, 0 warnings)"),
         "{r:?}"
     );
 
-    let big = ledger_repo(
-        8,
-        json!({"ledger_blob": "a".repeat(12000)}),
-        Some(("seeds", json!({"base_seed": {"extra": "b".repeat(8000)}}))),
-        None,
-    );
-    let r = big.run(&["lint", "--json"]);
-    assert_eq!(r.code, 0, "{r:?}");
-    let f = r.json()["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["code"] == "scenario-oversized")
-        .cloned()
-        .expect("finding");
-    assert_eq!(f["severity"], "warn");
-    assert!(
-        f["message"]
-            .as_str()
-            .unwrap()
-            .contains("serialized state bytes (limit: 16384)"),
-        "{f}"
-    );
-
-    let ports: serde_json::Map<String, Value> = (1..=10)
-        .map(|i| {
-            (
-                format!("connector.port{i}"),
-                json!({"action": "port.write", "world_pointer": "/ok"}),
-            )
-        })
-        .collect();
-    let six = ledger_repo(
-        6,
-        json!({"ok": true}),
-        Some(("simulation", Value::Object(ports))),
-        None,
-    );
-    let r = six.run(&["lint"]);
-    assert_eq!(r.code, 0, "{r:?}");
-    assert!(!r.all().contains("scenario-oversized"));
-
-    for (steps, cfg, code, needle) in [
-        (
-            12,
-            json!({"lint": {"scenario": {"max_steps": 10}}}),
-            0,
-            Some("12 scenario steps (limit: 10)"),
-        ),
-        (
-            12,
-            json!({"lint": {"scenario": {"max_steps": 10}, "rules": {"scenario-oversized": "off"}}}),
-            0,
-            None,
-        ),
-        (
-            16,
-            json!({"lint": {"rules": {"scenario-oversized": "error"}}}),
-            1,
-            Some("Error: scenario hygiene: tests/ledger.json:1 [scenario-oversized]"),
-        ),
-        (
-            4,
-            json!({"lint": {"scenario": {"max_steps": 0}}}),
-            1,
-            Some("[lint-config-invalid]"),
-        ),
-    ] {
-        let s = ledger_repo(steps, json!({"balance": 100}), None, Some(cfg.clone()));
-        let r = s.run(&["lint"]);
-        assert_eq!(r.code, code, "{cfg}: {r:?}");
-        match needle {
-            Some(n) => assert!(r.all().contains(n), "{cfg}: {r:?}"),
-            None => assert!(!r.all().contains("scenario-oversized"), "{cfg}: {r:?}"),
-        }
-    }
-
     // Everyday `pdd lint --diff` honors working-tree pdd.json edits (no base-trust warning).
     let fx = ledger_repo(
         12,
         json!({"balance": 100}),
         None,
-        Some(
-            json!({"lint": {"scenario": {"max_steps": 10}, "rules": {"scenario-oversized": "error"}}}),
-        ),
+        Some(json!({"lint": {"rules": {"prompt-missing-title": "error"}}})),
     );
     fx.write_json(
         "pdd.json",
-        &json!({"lint": {"scenario": {"max_steps": 50}, "rules": {"scenario-oversized": "error"}}}),
+        &json!({"lint": {"rules": {"prompt-missing-title": "warn"}}}),
     );
     let r = fx.run(&["lint", "--diff", "main"]);
     assert_eq!(r.code, 0, "{r:?}");
