@@ -1789,15 +1789,9 @@ mod tests {
             }),
         };
         let query = names.map(|n| format!("{n}=1")).join("&");
-        let input = build_http_route_input(
-            &entry,
-            &HashMap::new(),
-            "/x",
-            Some(&query),
-            &Map::new(),
-            "",
-        )
-        .unwrap();
+        let input =
+            build_http_route_input(&entry, &HashMap::new(), "/x", Some(&query), &Map::new(), "")
+                .unwrap();
         let keys: Vec<&String> = input["query"].as_object().unwrap().keys().collect();
         let mut sorted = keys.clone();
         sorted.sort();
