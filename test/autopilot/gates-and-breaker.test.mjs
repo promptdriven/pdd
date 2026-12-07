@@ -2969,6 +2969,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   // 6. Invalid/string verifyConfig (no disk read leak) and invalid baseWorktreePath (no fallthrough) fail closed
   git(repo, ['checkout', '--detach', fastSha]);
   const strCfgReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: fastSha,
@@ -2981,6 +2982,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   assert.ok(strCfgReceipt.checks.some(c => c.name === 'verify-config' && c.passed === false));
 
   const badBaseWtReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: fastSha,
@@ -2995,6 +2997,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   // 7. Host env PDD_CAPABILITIES reaches detectHostCapabilities while child GH_TOKEN is stripped inside external/perf
   git(repo, ['checkout', 'feat/ui-change']);
   const envCheckReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: uiSha,
@@ -3021,6 +3024,7 @@ test('PR B: base-trusted verify.external (CLI/Playwright) and verify.perf (base-
   writeFileSync(join(repo, 'node_modules', 'pkg', 'index.js'), 'export const ok = 1;\n');
   const failPerfSha = git(repo, ['rev-parse', 'HEAD']).trim();
   const failSampleReceipt = await runVerifyGate({
+    pddBinPath: JS_PDD_CLI,
     worktreePath: repo,
     baseRef: 'main',
     expectedHeadSha: failPerfSha,
