@@ -961,11 +961,20 @@ fn contract_expansion_keeps_key_positions() {
 
     let out = expand_source(repo, "schemas/s.json", schema, ExpandFormat::JsonSchema).unwrap();
     let doc: Value = serde_json::from_str(&out.text).unwrap();
-    assert_eq!(keys(&doc), ["type", "properties", "required", "additionalProperties"]);
+    assert_eq!(
+        keys(&doc),
+        ["type", "properties", "required", "additionalProperties"]
+    );
     assert_eq!(keys(&doc["properties"]), ["zeta", "alpha"]);
-    assert_eq!(keys(&doc["properties"]["zeta"]), ["type", "properties", "required", "description", "title"]);
+    assert_eq!(
+        keys(&doc["properties"]["zeta"]),
+        ["type", "properties", "required", "description", "title"]
+    );
     assert_eq!(keys(&doc["properties"]["zeta"]["properties"]), ["z", "a"]);
-    assert_eq!(keys(&doc["properties"]["alpha"]), ["type", "items", "minItems"]);
+    assert_eq!(
+        keys(&doc["properties"]["alpha"]),
+        ["type", "items", "minItems"]
+    );
 
     let prompt = format!(
         "# P\n\n<details><summary>Runtime interface</summary>\n\n```json\n{{\"world_schema\":{schema},\"entries\":[{{\"name\":\"op\",\"input_schema\":{{\"$contract\":\"contracts/item.json\"}},\"kind\":\"command\"}}],\"version\":1}}\n```\n\n</details>\n"
@@ -975,6 +984,9 @@ fn contract_expansion_keeps_key_positions() {
     let end = out.text[start..].find("```").unwrap() + start;
     let iface: Value = serde_json::from_str(&out.text[start..end]).unwrap();
     assert_eq!(keys(&iface), ["world_schema", "entries", "version"]);
-    assert_eq!(keys(&iface["world_schema"]), ["type", "properties", "required", "additionalProperties"]);
+    assert_eq!(
+        keys(&iface["world_schema"]),
+        ["type", "properties", "required", "additionalProperties"]
+    );
     assert_eq!(keys(&iface["entries"][0]), ["name", "input_schema", "kind"]);
 }

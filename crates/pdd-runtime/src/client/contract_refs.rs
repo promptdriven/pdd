@@ -534,7 +534,10 @@ impl<'a> Expander<'a> {
             let child_ptr = format!("{pointer}/items");
             *items = self.expand_schema(items.take(), &child_ptr, chain, originating)?;
         }
-        if let Some(addl) = obj.get_mut("additionalProperties").filter(|a| a.is_object()) {
+        if let Some(addl) = obj
+            .get_mut("additionalProperties")
+            .filter(|a| a.is_object())
+        {
             let child_ptr = format!("{pointer}/additionalProperties");
             *addl = self.expand_schema(addl.take(), &child_ptr, chain, originating)?;
         }
