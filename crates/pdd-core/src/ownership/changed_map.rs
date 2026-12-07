@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_BINDINGS_BYTES: usize = 65_536;
+pub const BINDINGS_FILE_LIMIT: usize = super::PROMPT_BINDINGS_LIMIT;
+const MAX_CONFIG_BYTES: usize = 65_536;
 const BINARY_PROBE_BYTES: usize = 8_192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -268,7 +269,7 @@ struct BindingEntry {
 }
 
 fn validate_bindings(root: &Path) -> Result<Option<Vec<BindingEntry>>, Stop> {
-    match read_regular_bytes(root, "pdd-bindings.json", MAX_BINDINGS_BYTES, false) {
+    match read_regular_bytes(root, "pdd-bindings.json", BINDINGS_FILE_LIMIT, false) {
         ReadStatus::Missing => Ok(None),
         ReadStatus::Symlink => Err(Stop(
             2,
@@ -325,7 +326,7 @@ fn validate_bindings(root: &Path) -> Result<Option<Vec<BindingEntry>>, Stop> {
 }
 
 fn load_workspace_policy_soft(root: &Path) -> Result<WorkspacePolicy, Stop> {
-    match read_regular_bytes(root, "pdd-workspace.json", MAX_BINDINGS_BYTES, false) {
+    match read_regular_bytes(root, "pdd-workspace.json", MAX_CONFIG_BYTES, false) {
         ReadStatus::Missing => Ok(WorkspacePolicy::unconfigured()),
         ReadStatus::Symlink => Err(Stop(
             2,
@@ -360,7 +361,7 @@ fn load_workspace_policy_soft(root: &Path) -> Result<WorkspacePolicy, Stop> {
 }
 
 fn load_ignore_matchers(root: &Path) -> Result<Vec<GlobMatcher>, Stop> {
-    match read_regular_bytes(root, "pdd.json", MAX_BINDINGS_BYTES, false) {
+    match read_regular_bytes(root, "pdd.json", MAX_CONFIG_BYTES, false) {
         ReadStatus::Missing => Ok(Vec::new()),
         ReadStatus::Symlink => Err(Stop(2, "Symlinks are not allowed: pdd.json.".to_string())),
         ReadStatus::Ok(bytes) if !bytes.contains(&0) => {

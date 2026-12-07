@@ -389,8 +389,24 @@ fn owner_reads_headers_in_first_4kib_and_refuses_oversized_or_ignored_bindings()
         ]
     );
 
-    // pdd-bindings.json over 64 KiB is not read: unowned rows become uncertain.
-    let padded = format!("{}{}", bindings(&[]), " ".repeat(65 * 1024));
+    // pdd-bindings.json over 64 KiB (up to 1 MiB) is read cleanly (matching changed-map & runtime-client 2.1.0).
+    let medium_padded = format!(
+        "{}{}",
+        bindings(&[("src/bound.mjs", "prompts/bound.prompt.md")]),
+        " ".repeat(70 * 1024)
+    );
+    repo.write("pdd-bindings.json", &medium_padded);
+    assert_eq!(
+        summary(&repo, &["src/bound.mjs"]),
+        vec![(
+            json!("src/bound.mjs"),
+            json!("prompts/bound.prompt.md"),
+            json!(true)
+        )]
+    );
+
+    // pdd-bindings.json over 1 MiB is not read: unowned rows become uncertain.
+    let padded = format!("{}{}", bindings(&[]), " ".repeat(1024 * 1024 + 1024));
     repo.write("pdd-bindings.json", &padded);
     let (_, out, _) = repo.pdd(&["owner", "--json", "README.md"]);
     let doc: Value = serde_json::from_str(&out).unwrap();

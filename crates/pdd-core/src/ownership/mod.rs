@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const HEAD_LIMIT: usize = 4096;
-pub const PROMPT_BINDINGS_LIMIT: usize = 65_536;
+pub const PROMPT_BINDINGS_LIMIT: usize = 1024 * 1024;
+const PROMPT_CLAIMS_HEAD_LIMIT: usize = 65_536;
 const LINE_LIMIT: usize = 1100;
 const WHOLE_LIMIT: usize = 10 * 1024 * 1024;
 
@@ -663,8 +664,8 @@ pub fn prompt_claims(prompt_path: &str, content: &str) -> Vec<String> {
         TOKEN_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9_@+~./-]+").expect("valid regex"));
 
     let folder = posix_dirname(prompt_path);
-    let head = if content.len() > PROMPT_BINDINGS_LIMIT {
-        String::from_utf8_lossy(&content.as_bytes()[..PROMPT_BINDINGS_LIMIT]).into_owned()
+    let head = if content.len() > PROMPT_CLAIMS_HEAD_LIMIT {
+        String::from_utf8_lossy(&content.as_bytes()[..PROMPT_CLAIMS_HEAD_LIMIT]).into_owned()
     } else {
         content.to_string()
     };
