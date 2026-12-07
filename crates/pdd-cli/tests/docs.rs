@@ -69,7 +69,9 @@ fn render(markdown: &str, routes: &[RouteSpec]) -> Result<(String, Vec<&'static 
         let start = format!("<!-- BEGIN GENERATED: cli-commands:{group} -->");
         let end = format!("<!-- END GENERATED: cli-commands:{group} -->");
         if out.matches(&start).count() != 1 || out.matches(&end).count() != 1 {
-            return Err(format!("docs/cli.md needs exactly one {start} and one {end}"));
+            return Err(format!(
+                "docs/cli.md needs exactly one {start} and one {end}"
+            ));
         }
         let inner_start = out.find(&start).unwrap() + start.len();
         let inner_end = out[inner_start..]
@@ -123,19 +125,23 @@ fn docs_cli_md_shows_every_command_form_as_a_code_span() {
 
 #[test]
 fn render_finds_and_fixes_a_stale_table() {
-    let doc = fs::read_to_string(repo_root().join("docs/cli.md")).unwrap();
     let routes = public_command_routes();
+    let read = fs::read_to_string(repo_root().join("docs/cli.md")).unwrap();
+    let doc = render(&read, routes).unwrap().0;
     for (from, to) in [
         ("| `pdd init` |", "| `pdd init-stale` |"),
         ("| `pdd codex [ARGS...]` |", "| `pdd codex` |"),
-        ("|---|---|\n| `pdd product", "|---|---|\n| `pdd product-x` |  |\n| `pdd product"),
+        (
+            "|---|---|\n| `pdd product",
+            "|---|---|\n| `pdd product-x` |  |\n| `pdd product",
+        ),
     ] {
         assert!(doc.contains(from), "fixture text missing: {from}");
         let broken = doc.replacen(from, to, 1);
         let (fixed, stale) = render(&broken, routes).unwrap();
         assert_eq!(stale.len(), 1, "one stale group for {from}");
         assert_eq!(render(&fixed, routes).unwrap().1, Vec::<&str>::new());
-        assert_eq!(fixed, render(&doc, routes).unwrap().0);
+        assert_eq!(fixed, doc);
     }
     let unmarked = doc.replace("<!-- END GENERATED: cli-commands:mcp -->", "");
     assert!(render(&unmarked, routes).is_err());
@@ -190,7 +196,12 @@ fn history_words_pattern_matches_cousins_and_skips_ordinary_words() {
     ] {
         assert!(history.is_match(hit), "{hit}");
     }
-    for miss in ["a new install", "new information", "piano longer", "unused tool"] {
+    for miss in [
+        "a new install",
+        "new information",
+        "piano longer",
+        "unused tool",
+    ] {
         assert!(!history.is_match(miss), "{miss}");
     }
 }
