@@ -53,7 +53,9 @@ pub fn fetch_accounts_list(
     env: &BTreeMap<String, String>,
     refresh: bool,
 ) -> Result<ListedAccounts, CloudAccountsError> {
-    Ok(listed_from(&list_cloud_accounts(refresh, cwd, env, 30_000, None)?))
+    Ok(listed_from(&list_cloud_accounts(
+        refresh, cwd, env, 30_000, None,
+    )?))
 }
 
 /// The saved Cloud list (no live refresh) with a short budget and no retry, for the
@@ -62,7 +64,13 @@ pub fn fetch_saved_accounts_list(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<ListedAccounts, CloudAccountsError> {
-    Ok(listed_from(&list_cloud_accounts(false, cwd, env, 5_000, Some(0))?))
+    Ok(listed_from(&list_cloud_accounts(
+        false,
+        cwd,
+        env,
+        5_000,
+        Some(0),
+    )?))
 }
 
 fn listed_from(data: &Value) -> ListedAccounts {

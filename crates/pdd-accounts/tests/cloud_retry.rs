@@ -199,15 +199,33 @@ fn get_retries_503_once_then_succeeds_and_cousins_follow_the_rule() {
         if nth == 1 {
             (503, Some("0"), busy())
         } else {
-            (200, None, json!({ "state": "all_cooling", "wake_at": null, "lease": null }))
+            (
+                200,
+                None,
+                json!({ "state": "all_cooling", "wake_at": null, "lease": null }),
+            )
         }
     }));
-    assert_eq!(post(&origin, "/v1/accounts/lease").unwrap()["state"], "all_cooling");
-    assert_eq!(seen.lock().unwrap().len(), 2, "a busy lease issued nothing, so it retries");
+    assert_eq!(
+        post(&origin, "/v1/accounts/lease").unwrap()["state"],
+        "all_cooling"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "a busy lease issued nothing, so it retries"
+    );
 
     let (origin, seen) = scripted_server(Box::new(|_, _| (502, None, json!({}))));
-    assert_eq!(post(&origin, "/v1/accounts/lease").unwrap_err().status(), 502);
-    assert_eq!(seen.lock().unwrap().len(), 1, "a 502 may come after the server issued a lease");
+    assert_eq!(
+        post(&origin, "/v1/accounts/lease").unwrap_err().status(),
+        502
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a 502 may come after the server issued a lease"
+    );
 
     let (origin, seen) = scripted_server(Box::new(|_, _| (503, Some("1"), busy())));
     let env = env_for(&origin, temp.path());
