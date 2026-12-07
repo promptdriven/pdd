@@ -623,6 +623,244 @@ fn hosted_check_env(server: &MockRuntimeServer, state_dir: &Path) -> BTreeMap<St
     ])
 }
 
+#[cfg(unix)]
+fn batch_receipt_test_env(server: &MockRuntimeServer, state: &Path) -> BTreeMap<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gh = state.join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$1\" in auth) echo fixture-token;; api) echo fixture-user 1001;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = hosted_check_env(server, state);
+    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", state.display()));
+    env
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_receipts_preserve_preflight_refusal() {
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    write_sample_short_project(repo.path());
+    commit_all(repo.path());
+    let server = MockRuntimeServer::start(2, |method, path, _| {
+        let doc = match (method, path) {
+            ("GET", "/v1/capacity") => json!({"ok": true}),
+            ("POST", "/v1/lint") => json!({
+                "state": "refused",
+                "reason_code": "invalid-source",
+                "reason": "The source was refused."
+            }),
+            _ => panic!("unexpected request: {method} {path}"),
+        };
+        (200, "application/json".into(), doc.to_string())
+    });
+    let env = batch_receipt_test_env(&server, state.path());
+    assert_eq!(
+        run_check(repo.path(), &[], &CheckOptions::default(), &env),
+        4
+    );
+
+    let batches: Vec<_> = fs::read_dir(state.path().join("batches"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    let saved = load_batch(state.path(), batch).expect("refused lint must save batch.json");
+    let summary =
+        load_batch_summary(state.path(), batch).expect("refused lint must save summary.json");
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].test, "tests/calc.json");
+    assert_eq!(saved.rows[0].state, "refused");
+    assert_eq!(saved.rows[0].reason_code.as_deref(), Some("invalid-source"));
+    assert_eq!(summary["batch"], batch.as_str());
+    assert_eq!(summary["exit_code"], 4);
+    assert_eq!(
+        summary["summary_line"],
+        "Lint refused (invalid-source): 0 of 1 tests pass. 0 AI calls. No checks were sent."
+    );
+    assert_eq!(summary["rows"][0]["state"], "refused");
+    let read = CheckOptions {
+        read: Some(Some(batch.clone())),
+        json: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(repo.path(), &[], &read, &env), 4);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_receipts_preserve_passes_and_provider_call_cap() {
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    write_sample_short_project(repo.path());
+    let scenario = fs::read_to_string(repo.path().join("tests/calc.json")).unwrap();
+    let story = fs::read_to_string(repo.path().join("user_stories/calc.md")).unwrap();
+    for name in ["count", "total"] {
+        fs::write(
+            repo.path().join(format!("tests/{name}.json")),
+            scenario.replace("user_stories/calc.md", &format!("user_stories/{name}.md")),
+        )
+        .unwrap();
+        fs::write(repo.path().join(format!("user_stories/{name}.md")), &story).unwrap();
+    }
+    commit_all(repo.path());
+
+    let server = MockRuntimeServer::start(5, |method, path, body| {
+        let doc = match (method, path) {
+            ("GET", "/v1/capacity") => json!({"ok": true}),
+            ("POST", "/v1/lint") => {
+                json!({"state": "passed", "result": {"problems_complete": true}})
+            }
+            ("POST", "/v1/check") if body.contains(r#""scenario":"tests/total.json""#) => json!({
+                "state": "partial",
+                "reason": {"code": "provider-call-cap", "message": "Provider call cap reached."},
+                "usage": {"calls": 1, "accounting_complete": true}
+            }),
+            ("POST", "/v1/check") => json!({
+                "state": "passed",
+                "usage": {"calls": 1, "accounting_complete": true}
+            }),
+            _ => panic!("unexpected request: {method} {path}"),
+        };
+        (200, "application/json".into(), doc.to_string())
+    });
+    let env = batch_receipt_test_env(&server, state.path());
+    let opts = CheckOptions {
+        json: true,
+        max_total_calls: Some(10),
+        ..Default::default()
+    };
+    assert_eq!(run_check(repo.path(), &[], &opts, &env), 3);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 5);
+    for (req, path) in
+        reqs[2..]
+            .iter()
+            .zip(["tests/calc.json", "tests/count.json", "tests/total.json"])
+    {
+        assert_eq!(req.path, "/v1/check");
+        assert!(req.body_text.contains(&format!(r#""scenario":"{path}""#)));
+    }
+
+    let batch = load_repo_state(state.path(), repo.path())
+        .last_batch
+        .unwrap();
+    let saved = load_batch(state.path(), &batch).unwrap();
+    let summary = load_batch_summary(state.path(), &batch).unwrap();
+    let expected = [
+        ("tests/calc.json", "passed"),
+        ("tests/count.json", "passed"),
+        ("tests/total.json", "partial"),
+    ];
+    assert_eq!(
+        saved
+            .rows
+            .iter()
+            .map(|r| (r.test.as_str(), r.state.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        summary["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["test"].as_str().unwrap(), r["state"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        saved.rows[2].reason_code.as_deref(),
+        Some("provider-call-cap")
+    );
+    assert_eq!(summary["rows"][2]["reason"]["code"], "provider-call-cap");
+    assert_eq!(summary["exit_code"], 3);
+    for row in &saved.rows {
+        assert_eq!(row.request_ids.len(), 1);
+        assert_eq!(
+            load_run_receipt(state.path(), &batch, &row.request_ids[0]).unwrap()["state"],
+            row.state
+        );
+    }
+    let read = CheckOptions {
+        read: Some(Some(batch)),
+        json: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(repo.path(), &[], &read, &env), 3);
+    assert_eq!(server.requests().len(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_receipts_read_run_details_json() {
+    const RUN_ID: &str = "00000000-0000-4000-8000-000000000002";
+    const CHILD: &str = "PDD_RECEIPT_READ_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let env = std::env::vars().collect();
+        let opts = CheckOptions {
+            read: Some(Some(RUN_ID.to_string())),
+            json: true,
+            details: true,
+            ..Default::default()
+        };
+        std::process::exit(run_check(
+            &std::env::current_dir().unwrap(),
+            &[],
+            &opts,
+            &env,
+        ));
+    }
+
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    let check = json!({"criterion_id": "AC1", "passed": true});
+    let reply = json!({
+        "requestId": RUN_ID,
+        "state": "passed",
+        "scenario": "tests/count.json",
+        "result": {"checks": [check]}
+    });
+    let server = MockRuntimeServer::start(1, move |method, path, _| {
+        assert_eq!(method, "GET");
+        assert_eq!(path, format!("/v1/runs/{RUN_ID}"));
+        (200, "application/json".into(), reply.to_string())
+    });
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "batch_receipts_read_run_details_json",
+            "--nocapture",
+        ])
+        .envs(batch_receipt_test_env(&server, state.path()))
+        .env(CHILD, "1")
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let receipt: Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("run read emitted JSON");
+    assert_eq!(receipt["requestId"], RUN_ID);
+    assert_eq!(receipt["exit_code"], 0);
+    assert_eq!(receipt["summary_line"], "Prompt tests: 1 passed");
+    assert_eq!(receipt["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["rows"][0]["test"], "tests/count.json");
+    assert_eq!(receipt["rows"][0]["request_ids"], json!([RUN_ID]));
+    assert_eq!(receipt["rows"][0]["all_checks"], json!([check]));
+}
+
 #[test]
 fn check_recovers_interrupted_post_without_resubmitting() {
     for (post_status, stream, get_status, expected_code) in [

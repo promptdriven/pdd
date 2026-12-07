@@ -1743,3 +1743,141 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
             "usage": {"calls": 1, "accounting_complete": true}}).to_string())
     })
 }
+
+#[test]
+fn read_json_reports_saved_lint_batch_and_individual_run() {
+    const RUN_ID: &str = "00000000-0000-4000-8000-000000000001";
+    let check = json!({"criterion_id": "AC1", "step_id": "s1", "status": "passed"});
+    let run = json!({
+        "requestId": RUN_ID,
+        "state": "passed",
+        "scenario": "tests/count.json",
+        "exit_code": null,
+        "summary_line": null,
+        "rows": [],
+        "usage": {"calls": 1, "accounting_complete": true},
+        "result": {"checks": [check]},
+    });
+    let hosted_run = run.clone();
+    let server = pd_server(move |req| {
+        let doc = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/capacity") => json!({"ok": true}),
+            ("POST", "/v1/lint") => json!({
+                "state": "refused",
+                "reason_code": "invalid-source",
+                "reason": "The source was refused."
+            }),
+            ("GET", "/v1/runs/00000000-0000-4000-8000-000000000001") => hosted_run.clone(),
+            _ => return (404, "{}".into()),
+        };
+        (200, doc.to_string())
+    });
+    let scenario = pd_test_doc("prompts/math.prompt.md", "count", "add").to_string();
+    let repo = pd_repo(&[
+        ("prompts/math.prompt.md", PD_MATH),
+        ("user_stories/count.md", &pd_story("Count")),
+        ("tests/count.json", &scenario),
+    ]);
+    let home = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let gh = pd_gh("fixture-user", "fixture-token");
+    let pdd = |args: &[&str]| {
+        pd_run(
+            repo.path(),
+            args,
+            home.path(),
+            state.path(),
+            gh.path(),
+            &server.origin,
+        )
+    };
+
+    let output = pdd(&["test", "--json"]);
+    assert_eq!(output.code, 4, "{}", output.err);
+    let refused: Value = serde_json::from_str(&output.out).unwrap();
+    let batch = refused["batch"].as_str().unwrap();
+    let output = pdd(&["test", "--read", batch, "--json"]);
+    assert_eq!(output.code, 4, "{}", output.err);
+    let read: Value = serde_json::from_str(&output.out).unwrap();
+    assert_eq!(read["exit_code"], 4);
+    assert_eq!(
+        read["summary_line"],
+        "Lint refused (invalid-source): 0 of 1 tests pass. 0 AI calls. No checks were sent."
+    );
+    let mut expected_batch = refused.clone();
+    expected_batch.as_object_mut().unwrap().remove("report_url");
+    assert_eq!(read, expected_batch);
+    assert_eq!(read["rows"][0]["test"], "tests/count.json");
+    assert_eq!(read["rows"][0]["state"], "refused");
+
+    let mut expected = run.clone();
+    expected["schema_version"] = json!("pdd-runtime.check-result.v1");
+    expected["ok"] = json!(true);
+    expected["exit_code"] = json!(0);
+    expected["summary_line"] = json!("Prompt tests: 1 passed");
+    expected["warnings"] = json!([]);
+    expected["rows"] = json!([{
+        "test": "tests/count.json",
+        "story": RUN_ID,
+        "state": "passed",
+        "request_ids": [RUN_ID],
+        "calls": 1,
+        "accounting_complete": true,
+        "checks": [check],
+        "all_checks": [check]
+    }]);
+
+    let output = pdd(&["test", "--read", RUN_ID, "--details", "--json"]);
+    assert_eq!(output.code, 0, "{}", output.err);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.out).unwrap(),
+        expected
+    );
+
+    let dir = state.path().join("batches").join(batch);
+    let mut saved_run = run;
+    saved_run["saved_receipt"] = json!(true);
+    fs::write(dir.join(format!("{RUN_ID}.json")), saved_run.to_string()).unwrap();
+
+    let other_gh = pd_gh("other-user", "other-token");
+    let output = pd_run(
+        repo.path(),
+        &["test", "--read", RUN_ID, "--details", "--json"],
+        home.path(),
+        state.path(),
+        other_gh.path(),
+        &server.origin,
+    );
+    assert_eq!(output.code, 0, "{}", output.err);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.out).unwrap(),
+        expected
+    );
+
+    let output = pdd(&["test", "--read", RUN_ID, "--json"]);
+    assert_eq!(output.code, 0, "{}", output.err);
+    expected["saved_receipt"] = json!(true);
+    expected["rows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("all_checks");
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.out).unwrap(),
+        expected
+    );
+    assert_eq!(
+        server
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/v1/capacity",
+            "/v1/lint",
+            &format!("/v1/runs/{RUN_ID}"),
+            &format!("/v1/runs/{RUN_ID}"),
+        ]
+    );
+}

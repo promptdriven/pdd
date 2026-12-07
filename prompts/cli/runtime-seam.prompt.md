@@ -74,6 +74,11 @@ Expose every active public binding and scoped slice loader of `@promptdriven/run
 
 The seam holds no mutable request state and loads zero additional pdd or Runtime modules when `src/runtime-seam.mjs` itself evaluates; each caller loads only its requested slice or command graph. Both static imports and dynamic `import('./runtime-seam.mjs')` callers receive the same namespace. Guard standalone `.prompt.md`/`app-map.json` invocations under `--stop`, `--save-last`, and `--product` (plus `app-map.json` under `--cli`/`--shell`) so they never inadvertently launch a new Prompt Interpreter session when delegating single-file targets to `runProgramTry`, while allowing standalone `.prompt.md` targets with `--cli`/`--shell` through to `@promptdriven/runtime-client` CLI door setup. Normalize any legacy hosted `pdd test --fill-hash` (`--fill-hash`) hint and narrow PDD-owned legacy `pdd simulate` / `PDD Simulator` / `Product Simulator` diagnostic hints to `pdd test` / direct `pdd` / `PDD Prompt Interpreter` without `Proxy` wrappers, without touching MCP JSON-RPC `stdout`, user program `stdout`, URLs, `ios-simulator`, or wire/JSON schema contracts.
 
+## Native CLI batch receipts and reads
+
+- When hosted lint or scenario execution creates a local batch, finalize it on every command outcome. Save a version-1 `batch.json` with the repository, batch ID, intent, and ordered rows, and a `summary.json` with the integer command `exit_code`, nonempty string `summary_line`, and matching `rows` array. Keep both files for text and JSON invocations. Keep every completed or cached scenario alongside any later refused, partial, or aborted scenario, including `provider-call-cap` outcomes. A hosted lint refusal records its diagnostics and exit code 4 without dispatching checks. Failures before any receipt exists need no batch directory.
+- `pdd test --read <run-uuid> [--details] --json` renders the standard check result envelope with integer `exit_code`, nonempty string `summary_line`, and one row with the run state, request UUID, and available scenario identity, usage, and diagnostics. Use a settled receipt saved for the current repository and account when available, and use the hosted read otherwise. Preserve the raw receipt fields alongside the standard envelope. With `--details`, include the available per-check details in the row. The process exit code matches the envelope and follows [PDD exit codes](runtime-exit.prompt.md).
+
 ## Dependencies
 
 - `@promptdriven/runtime-client`: installed Runtime client package providing the exported Runtime bindings and their contracts.
@@ -89,6 +94,6 @@ The seam holds no mutable request state and loads zero additional pdd or Runtime
 <details><summary>Runtime interface</summary>
 
 ```json
-{"kind":"native-only","status":"draft","prose_sha256":"1c104ad1f3cec07505f6f1e369cec316390a98889b89a78dbe21fbcaeb1ec45b","reason":"Re-exports live JavaScript ESM module bindings from @promptdriven/runtime-client as pdd's sole import seam, which bound Runtime ports cannot fake."}
+{"kind":"native-only","status":"draft","prose_sha256":"0dbd72d3f34fdf035c340f3a208e2cb7a7c7c8dcfa6b950dddc42103ce1a1c46","reason":"Re-exports live JavaScript ESM module bindings from @promptdriven/runtime-client as pdd's sole import seam, which bound Runtime ports cannot fake."}
 ```
 </details>

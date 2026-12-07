@@ -303,7 +303,11 @@ pub fn extract_try_session_id(doc: &Value, fallback_request_id: Option<&str>) ->
     None
 }
 
-fn job_identity_conflicts(doc: &Value, request_id: &str, expected_command: Option<&str>) -> bool {
+pub(crate) fn job_identity_conflicts(
+    doc: &Value,
+    request_id: &str,
+    expected_command: Option<&str>,
+) -> bool {
     if let Some(rid) = doc.get("requestId").and_then(Value::as_str) {
         if !rid.is_empty() && rid != request_id {
             return true;

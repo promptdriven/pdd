@@ -173,7 +173,7 @@ pub struct SlotRecord {
     pub host: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchRow {
     pub test: String,
     #[serde(default)]

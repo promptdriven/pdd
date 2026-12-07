@@ -16,10 +16,13 @@ use crate::client::archive::{
 };
 use crate::client::auth::resolve_runtime_state_dir;
 use crate::client::state::{
-    load_batch, load_batch_summary, load_repo_state, load_run_receipt, save_batch,
-    save_batch_summary, save_run_receipt, BatchRecord, BatchRow,
+    list_repo_batches, load_batch, load_batch_summary, load_repo_state, load_run_receipt,
+    save_batch, save_batch_summary, save_run_receipt, BatchRecord, BatchRow,
 };
-use crate::client::{is_terminal_job_state, valid_browser_link, BrowserLinkKind, RuntimeClient};
+use crate::client::{
+    is_terminal_job_state, job_identity_conflicts, valid_browser_link, BrowserLinkKind,
+    RuntimeClient,
+};
 use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
 use pdd_core::discovery::{
@@ -442,6 +445,133 @@ pub(crate) fn run_files_preview(
     exit_code
 }
 
+fn render_run_receipt(
+    id: &str,
+    doc: &Value,
+    saved_row: Option<&BatchRow>,
+    origin: Option<&str>,
+    opts: &CheckOptions,
+) -> i32 {
+    let state = doc["state"].as_str().unwrap_or("unknown");
+    let string_at = |path| doc.pointer(path).and_then(Value::as_str).map(str::to_owned);
+    let array_at = |path| doc.pointer(path).and_then(Value::as_array).cloned();
+    let report_checks = super::parse::collect_report_checks(doc);
+    let checks = (!report_checks.is_empty())
+        .then_some(report_checks)
+        .or_else(|| array_at("/result/checks"))
+        .or_else(|| array_at("/result/report/checks"));
+    let (reason_code, reason) = super::parse::job_reason(doc);
+    let mut row = BatchRow {
+        test: string_at("/scenario")
+            .or_else(|| string_at("/test"))
+            .or_else(|| saved_row.map(|row| row.test.clone()))
+            .unwrap_or_else(|| id.to_owned()),
+        story: saved_row.map_or_else(|| id.to_owned(), |row| row.story.clone()),
+        story_path: saved_row.and_then(|row| row.story_path.clone()),
+        title: saved_row.and_then(|row| row.title.clone()),
+        state: state.to_owned(),
+        reason_code: reason_code.map(str::to_owned),
+        reason: reason.map(str::to_owned),
+        request_ids: vec![id.to_owned()],
+        calls: doc
+            .pointer("/usage/calls")
+            .or_else(|| doc.pointer("/usage/ai_calls"))
+            .or_else(|| doc.pointer("/result/calls"))
+            .cloned(),
+        accounting_complete: doc
+            .pointer("/usage/accounting_complete")
+            .and_then(Value::as_bool)
+            .or_else(|| Some(is_terminal_job_state(state))),
+        report_url: safe_report_url(
+            doc["report_url"]
+                .as_str()
+                .or_else(|| doc.pointer("/result/report_url").and_then(Value::as_str)),
+            origin,
+        ),
+        engine_sha: string_at("/engine_sha"),
+        requested_model: string_at("/requested_model"),
+        failed_checks: array_at("/result/failed_checks"),
+        checks,
+        refusals: array_at("/result/refusals").or_else(|| array_at("/result/problems")),
+        ..Default::default()
+    };
+    if opts.details {
+        row.all_checks = row.checks.clone().or_else(|| row.failed_checks.clone());
+    }
+    let report = row.report_url.as_deref();
+    let rows = std::slice::from_ref(&row);
+    let out = if opts.json {
+        let mut result = render::check_result_json(rows, None, report, &[]);
+        if let (Some(result), Some(raw)) = (result.as_object_mut(), doc.as_object()) {
+            for (key, value) in raw {
+                result.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        format!("{result}\n")
+    } else {
+        render_text(rows, None, report, opts.details, &[])
+    };
+    let _ = write_stdout_epipe_safe(&out);
+    render::exit_for(&row.state)
+}
+
+fn read_run(
+    root: &Path,
+    state_dir: &Path,
+    id: &str,
+    opts: &CheckOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let client = match RuntimeClient::from_env(env) {
+        Ok(client) => client,
+        Err(err) => {
+            write_stderr_safe(&format!("{}\n", err.message()));
+            return err.exit_code();
+        }
+    };
+    for batch in list_repo_batches(state_dir, root).into_iter().rev() {
+        if client.login() == "unknown"
+            || batch.login.as_deref() != Some(client.login())
+            || !is_valid_batch_id(&batch.batch)
+            || !std::fs::symlink_metadata(state_dir.join("batches").join(&batch.batch))
+                .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            continue;
+        }
+        let Some(doc) = load_run_receipt(state_dir, &batch.batch, id) else {
+            continue;
+        };
+        let settled = doc["state"].as_str().is_some_and(|state| {
+            !state.is_empty() && state != "unknown" && is_terminal_job_state(state)
+        });
+        if settled && !job_identity_conflicts(&doc, id, None) {
+            let row = batch
+                .rows
+                .iter()
+                .find(|row| row.request_ids.last().is_some_and(|last| last == id));
+            return render_run_receipt(id, &doc, row, batch.origin.as_deref(), opts);
+        }
+    }
+
+    match client.poll_run(id, None, false, |_| {}) {
+        Ok(reply) => {
+            if let Some(doc) = reply.json() {
+                if job_identity_conflicts(doc, id, None) {
+                    write_stderr_safe("The interpreter answered with another request ID.\n");
+                    return 3;
+                }
+                return render_run_receipt(id, doc, None, Some(client.origin()), opts);
+            }
+            write_stderr_safe(&format!("Run {id} returned HTTP {}.\n", reply.status()));
+            3
+        }
+        Err(err) => {
+            write_stderr_safe(&format!("{}\n", err.message()));
+            err.exit_code()
+        }
+    }
+}
+
 pub(crate) fn run_read_mode(
     real_root: &Path,
     target: Option<&str>,
@@ -456,108 +586,8 @@ pub(crate) fn run_read_mode(
         }
     };
 
-    if let Some(t) = target.filter(|s| !s.is_empty()) {
-        if is_valid_uuid(t) {
-            let client = match RuntimeClient::from_env(env) {
-                Ok(c) => c,
-                Err(e) => {
-                    write_stderr_safe(&format!("{}\n", e.message()));
-                    return e.exit_code();
-                }
-            };
-            match client.poll_run(t, None, false, |_| {}) {
-                Ok(reply) => {
-                    if let Some(doc) = reply.json() {
-                        if opts.json {
-                            let _ = write_stdout_epipe_safe(&format!(
-                                "{}\n",
-                                serde_json::to_string(doc).unwrap_or_default()
-                            ));
-                        } else {
-                            let state = doc
-                                .get("state")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let row = BatchRow {
-                                test: doc
-                                    .get("scenario")
-                                    .or_else(|| doc.get("test"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(t)
-                                    .to_string(),
-                                story: t.to_string(),
-                                story_path: None,
-                                title: None,
-                                state: state.to_string(),
-                                reason_code: None,
-                                reason: doc.get("reason").and_then(Value::as_str).map(String::from),
-                                request_ids: vec![t.to_string()],
-                                calls: doc.get("usage").and_then(|u| u.get("calls")).cloned(),
-                                accounting_complete: Some(is_terminal_job_state(state)),
-                                seconds: None,
-                                report_url: doc.get("report_url").and_then(Value::as_str).and_then(
-                                    |u| {
-                                        valid_browser_link(
-                                            u,
-                                            client.origin(),
-                                            BrowserLinkKind::Report,
-                                        )
-                                    },
-                                ),
-                                engine_sha: doc
-                                    .get("engine_sha")
-                                    .and_then(Value::as_str)
-                                    .map(String::from),
-                                requested_model: None,
-                                failed_checks: doc
-                                    .get("result")
-                                    .and_then(|r| r.get("failed_checks"))
-                                    .and_then(Value::as_array)
-                                    .cloned(),
-                                checks: doc
-                                    .get("result")
-                                    .and_then(|r| r.get("checks"))
-                                    .and_then(Value::as_array)
-                                    .cloned(),
-                                all_checks: None,
-                                refusals: doc
-                                    .get("result")
-                                    .and_then(|r| r.get("refusals"))
-                                    .and_then(Value::as_array)
-                                    .cloned(),
-                                cached_at: None,
-                                draft: None,
-                                restarted_once: None,
-                                cap: None,
-                                dropped_clause_citations: None,
-                                clause_warnings: None,
-                                targeted_scenario: None,
-                                sibling_covered_criteria: None,
-                                reservation_reconciled: None,
-                                note: None,
-                                recovery_state: None,
-                                binding_plan: None,
-                            };
-                            let valid_rep = row.report_url.clone();
-                            let out =
-                                render_text(&[row], None, valid_rep.as_deref(), opts.details, &[]);
-                            let _ = write_stdout_epipe_safe(&out);
-                        }
-                        let st = doc
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        return render::exit_for(st);
-                    }
-                    write_stderr_safe(&format!("Run {t} returned HTTP {}.\n", reply.status()));
-                    return 3;
-                }
-                Err(e) => {
-                    write_stderr_safe(&format!("{}\n", e.message()));
-                    return e.exit_code();
-                }
-            }
-        }
+    if let Some(id) = target.filter(|id| is_valid_uuid(id)) {
+        return read_run(real_root, &state_dir, id, opts, env);
     }
 
     let batch_id = match target.filter(|s| !s.is_empty()) {
@@ -702,9 +732,17 @@ pub(crate) fn run_read_mode(
         }
     }
 
-    let exit_code = access_exit.unwrap_or_else(|| outcome_exit_code(&record.rows));
+    let saved = load_batch_summary(&state_dir, &record.batch);
+    // A standalone lint can refuse even when it has no selected scenario rows.
+    let lint_exit = saved
+        .as_ref()
+        .filter(|_| record.intent == "lint" && !updated)
+        .and_then(|summary| summary["exit_code"].as_i64())
+        .and_then(|code| i32::try_from(code).ok());
+    let exit_code = access_exit
+        .or(lint_exit)
+        .unwrap_or_else(|| outcome_exit_code(&record.rows));
     let read_json = (updated || opts.json).then(|| {
-        let saved = load_batch_summary(&state_dir, &record.batch);
         let current = saved
             .as_ref()
             .and_then(|summary| summary["rows"].as_array())

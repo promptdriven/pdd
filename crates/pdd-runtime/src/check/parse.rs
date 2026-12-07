@@ -13,33 +13,9 @@ pub(crate) fn empty_batch_row(test: &MatchedTest, state: &str, cap: Option<u64>)
         test: test.path().to_string(),
         story: test.story().to_string(),
         story_path: test.story_path().map(String::from),
-        title: None,
         state: state.to_string(),
-        reason_code: None,
-        reason: None,
-        request_ids: Vec::new(),
-        calls: None,
-        accounting_complete: None,
-        seconds: None,
-        report_url: None,
-        engine_sha: None,
-        requested_model: None,
-        failed_checks: None,
-        checks: None,
-        all_checks: None,
-        refusals: None,
-        cached_at: None,
-        draft: None,
-        restarted_once: None,
         cap,
-        dropped_clause_citations: None,
-        clause_warnings: None,
-        targeted_scenario: None,
-        sibling_covered_criteria: None,
-        reservation_reconciled: None,
-        note: None,
-        recovery_state: None,
-        binding_plan: None,
+        ..Default::default()
     }
 }
 
@@ -103,7 +79,7 @@ fn collect_step_clauses(
     (by_step, dropped)
 }
 
-fn collect_report_checks(job: &Value) -> Vec<Value> {
+pub(super) fn collect_report_checks(job: &Value) -> Vec<Value> {
     let mut collected = Vec::new();
     for step in collect_report_steps(job) {
         let step_id = step.get("step_id").and_then(Value::as_str);
@@ -312,25 +288,16 @@ pub(crate) fn parse_job_into_row(
         })
         .filter(|v| !v.is_empty());
 
-    let reason_code = job
-        .get("reason_code")
-        .or_else(|| result.and_then(|r| r.get("reason_code")))
-        .or_else(|| job.get("error").and_then(|e| e.get("code")))
-        .and_then(Value::as_str)
-        .map(String::from);
-    let raw_reason = job
-        .get("reason")
-        .or_else(|| result.and_then(|r| r.get("reason")))
-        .or_else(|| job.get("error").and_then(|e| e.get("message")))
-        .and_then(Value::as_str)
-        .map(|m| {
-            rewrite_legacy_criterion_mismatch(
-                found,
-                test.path(),
-                reason_code.as_deref().unwrap_or(""),
-                m,
-            )
-        });
+    let (reason_code, reason) = job_reason(job);
+    let reason_code = reason_code.map(str::to_owned);
+    let raw_reason = reason.map(|m| {
+        rewrite_legacy_criterion_mismatch(
+            found,
+            test.path(),
+            reason_code.as_deref().unwrap_or(""),
+            m,
+        )
+    });
 
     let mut row = empty_batch_row(test, &state, cap);
     row.title = test
@@ -360,6 +327,29 @@ pub(crate) fn parse_job_into_row(
     row.dropped_clause_citations = (dropped_clauses > 0).then_some(dropped_clauses);
     row.clause_warnings = clause_warnings;
     row
+}
+
+pub(super) fn job_reason(job: &Value) -> (Option<&str>, Option<&str>) {
+    let string_at = |path| job.pointer(path).and_then(Value::as_str);
+    let code = [
+        "/reason_code",
+        "/reason/code",
+        "/result/reason_code",
+        "/result/reason/code",
+        "/error/code",
+    ]
+    .into_iter()
+    .find_map(string_at);
+    let message = [
+        "/reason",
+        "/reason/message",
+        "/result/reason",
+        "/result/reason/message",
+        "/error/message",
+    ]
+    .into_iter()
+    .find_map(string_at);
+    (code, message)
 }
 
 pub(crate) fn is_service_restarted(job: &Value) -> bool {

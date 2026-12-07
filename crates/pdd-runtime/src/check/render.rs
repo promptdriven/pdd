@@ -351,6 +351,16 @@ pub fn render_json(
     report_url: Option<&str>,
     warnings: &[String],
 ) -> String {
+    let result = check_result_json(rows, batch_id, report_url, warnings);
+    format!("{result}\n")
+}
+
+pub(super) fn check_result_json(
+    rows: &[BatchRow],
+    batch_id: Option<&str>,
+    report_url: Option<&str>,
+    warnings: &[String],
+) -> Value {
     let exit_code = outcome_exit_code(rows);
     let mut payload = Map::new();
     payload.insert(
@@ -410,10 +420,7 @@ pub fn render_json(
         "warnings".to_string(),
         Value::Array(warnings.iter().cloned().map(Value::String).collect()),
     );
-    format!(
-        "{}\n",
-        serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
-    )
+    Value::Object(payload)
 }
 
 /// Build lookup for legacy server `story-criterion-mismatch` rewrites so users receive

@@ -824,10 +824,61 @@ pub fn render_remote_lint_outcome_with_origin(
     origin: Option<&str>,
     json: bool,
 ) -> i32 {
+    remote_lint_outcome(
+        real_root,
+        found,
+        selected_tests,
+        captured,
+        batch_id,
+        job,
+        requested_cap,
+        origin,
+    )
+    .emit(json, false)
+}
+
+pub(super) struct RemoteLintOutcome {
+    pub(super) exit_code: i32,
+    pub(super) rows: Vec<BatchRow>,
+    pub(super) summary: Value,
+    problem_lines: Vec<String>,
+}
+
+impl RemoteLintOutcome {
+    pub(super) fn emit(&self, json: bool, suppress_stdout: bool) -> i32 {
+        if json {
+            if !suppress_stdout {
+                let _ = write_stdout_epipe_safe(&format!("{}\n", self.summary));
+            }
+        } else {
+            for problem in &self.problem_lines {
+                let clean =
+                    normalize_runtime_hints(&pdd_infra::redact::redact_secrets(problem, &[]), true);
+                write_stderr_safe(&format!("{clean}\n"));
+            }
+            if !suppress_stdout {
+                if let Some(line) = self.summary["summary_line"].as_str() {
+                    let _ = write_stdout_epipe_safe(&format!("{line}\n"));
+                }
+            }
+        }
+        self.exit_code
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remote_lint_outcome(
+    real_root: &std::path::Path,
+    found: &pdd_core::discovery::DiscoveredProject,
+    selected_tests: &[pdd_core::discovery::MatchedTest],
+    captured: &crate::client::archive::CapturedSource,
+    batch_id: &str,
+    job: &Value,
+    requested_cap: Option<u64>,
+    origin: Option<&str>,
+) -> RemoteLintOutcome {
     use crate::check::binding_plan::{build_binding_coverage, build_binding_plan};
-    use crate::check::render::{self, normalize_runtime_hints, rewrite_legacy_criterion_mismatch};
-    use pdd_infra::redact::redact_secrets;
-    use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
+    use crate::check::render::{self, rewrite_legacy_criterion_mismatch};
 
     let verdict = lint_fail_closed(job, &[], None);
     let raw_state = job
@@ -1009,89 +1060,96 @@ pub fn render_remote_lint_outcome_with_origin(
         .unwrap_or(Value::Null);
     let coverage = build_binding_coverage(real_root, found, selected_tests);
 
-    if json {
-        let rows: Vec<Value> = selected_tests
-            .iter()
-            .zip(per_test_meta)
-            .map(|(t, (compat, preflight, bplan, advice))| {
-                let story_title = t
-                    .story_path()
-                    .and_then(|sp| {
-                        found
-                            .stories()
-                            .iter()
-                            .find(|s| s.path() == sp)
-                            .and_then(|s| s.title())
-                    })
-                    .unwrap_or_else(|| t.story());
-                let mut row_map = serde_json::Map::new();
-                row_map.insert("story".to_string(), Value::String(t.story().to_string()));
-                row_map.insert("title".to_string(), Value::String(story_title.to_string()));
-                row_map.insert("test".to_string(), Value::String(t.path().to_string()));
-                row_map.insert("state".to_string(), Value::String(lint_state.to_string()));
-                row_map.insert(
-                    "reason".to_string(),
-                    reason_obj.clone().unwrap_or(Value::Null),
-                );
-                row_map.insert("refusals".to_string(), Value::Array(Vec::new()));
-                row_map.insert("call_preflight".to_string(), preflight);
-                let has_bplan = bplan.is_object();
-                row_map.insert("binding_plan".to_string(), bplan);
-                if has_bplan {
-                    row_map.insert("binding_diagnostics".to_string(), Value::Array(Vec::new()));
-                }
-                row_map.insert("compatibility".to_string(), compat);
-                row_map.insert("client_advice".to_string(), advice);
-                Value::Object(row_map)
-            })
-            .collect();
-        let payload = serde_json::json!({
-            "batch": batch_id,
-            "repo": real_root.to_string_lossy(),
-            "exit_code": exit_code,
-            "lint_state": lint_state,
-            "state": lint_state,
-            "reason": reason_obj,
-            "report_url": job
-                .get("report_url")
-                .and_then(Value::as_str)
-                .and_then(|u| match origin {
-                    Some(orig) => crate::client::valid_browser_link(
-                        u,
-                        orig,
-                        crate::client::BrowserLinkKind::Report,
-                    ),
-                    None => crate::client::is_safe_http_browser_url(u).then(|| u.to_string()),
+    let (rows, summary_rows): (Vec<_>, Vec<_>) = selected_tests
+        .iter()
+        .zip(per_test_meta)
+        .map(|(t, (compat, preflight, bplan, advice))| {
+            let story_title = t
+                .story_path()
+                .and_then(|sp| {
+                    found
+                        .stories()
+                        .iter()
+                        .find(|s| s.path() == sp)
+                        .and_then(|s| s.title())
                 })
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-            "summary_line": summary_line,
-            "capabilities_complete": cap_complete,
-            "coverage": coverage,
-            "problems": problems,
-            "rows": rows,
-            "warnings": if selected_tests.len() < found.tests().len() {
-                captured
-                    .warnings()
-                    .iter()
-                    .filter(|w| !w.contains(" has no test: expected "))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            } else {
-                captured.warnings().to_vec()
-            },
-            "call_preflight_context": call_preflight_context,
-            "call_preflight_requested_cap": requested_cap.map(Value::from).unwrap_or(Value::Null),
-        });
-        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-    } else {
-        for p in &problem_lines {
-            let clean = normalize_runtime_hints(&redact_secrets(p, &[]), true);
-            write_stderr_safe(&format!("{clean}\n"));
-        }
-        let _ = write_stdout_epipe_safe(&format!("{summary_line}\n"));
+                .unwrap_or_else(|| t.story());
+            let mut row = empty_batch_row(t, lint_state, requested_cap);
+            row.title = Some(story_title.to_owned());
+            row.reason_code = reason_obj
+                .as_ref()
+                .and_then(|reason| reason["code"].as_str())
+                .map(str::to_owned);
+            row.reason = reason_obj
+                .as_ref()
+                .and_then(|reason| reason["message"].as_str())
+                .map(str::to_owned);
+            row.binding_plan = bplan.is_object().then(|| bplan.clone());
+            let mut row_map = serde_json::Map::new();
+            row_map.insert("story".to_string(), Value::String(t.story().to_string()));
+            row_map.insert("title".to_string(), Value::String(story_title.to_string()));
+            row_map.insert("test".to_string(), Value::String(t.path().to_string()));
+            row_map.insert("state".to_string(), Value::String(lint_state.to_string()));
+            row_map.insert(
+                "reason".to_string(),
+                reason_obj.clone().unwrap_or(Value::Null),
+            );
+            row_map.insert("refusals".to_string(), Value::Array(Vec::new()));
+            row_map.insert("call_preflight".to_string(), preflight);
+            let has_bplan = bplan.is_object();
+            row_map.insert("binding_plan".to_string(), bplan);
+            if has_bplan {
+                row_map.insert("binding_diagnostics".to_string(), Value::Array(Vec::new()));
+            }
+            row_map.insert("compatibility".to_string(), compat);
+            row_map.insert("client_advice".to_string(), advice);
+            (row, Value::Object(row_map))
+        })
+        .unzip();
+    let summary = serde_json::json!({
+        "batch": batch_id,
+        "repo": real_root.to_string_lossy(),
+        "exit_code": exit_code,
+        "lint_state": lint_state,
+        "state": lint_state,
+        "reason": reason_obj,
+        "report_url": job
+            .get("report_url")
+            .and_then(Value::as_str)
+            .and_then(|u| match origin {
+                Some(orig) => crate::client::valid_browser_link(
+                    u,
+                    orig,
+                    crate::client::BrowserLinkKind::Report,
+                ),
+                None => crate::client::is_safe_http_browser_url(u).then(|| u.to_string()),
+            })
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+        "summary_line": summary_line,
+        "capabilities_complete": cap_complete,
+        "coverage": coverage,
+        "problems": problems,
+        "rows": summary_rows,
+        "warnings": if selected_tests.len() < found.tests().len() {
+            captured
+                .warnings()
+                .iter()
+                .filter(|w| !w.contains(" has no test: expected "))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            captured.warnings().to_vec()
+        },
+        "call_preflight_context": call_preflight_context,
+        "call_preflight_requested_cap": requested_cap.map(Value::from).unwrap_or(Value::Null),
+    });
+    RemoteLintOutcome {
+        exit_code,
+        rows,
+        summary,
+        problem_lines,
     }
-    exit_code
 }
 
 pub(crate) fn maybe_promote_targeted_slice(

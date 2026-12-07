@@ -37,7 +37,7 @@ use crate::check::modes::{
 use crate::check::outcome::{
     client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
     format_sse_stage_progress, is_clause_table_invalid_request, lint_fail_closed,
-    maybe_promote_targeted_slice, post_error_batch_row, render_remote_lint_outcome_with_origin,
+    maybe_promote_targeted_slice, post_error_batch_row, remote_lint_outcome,
     selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
@@ -126,6 +126,49 @@ fn batch_report_url(rows: &[BatchRow]) -> Option<&str> {
         .find(|row| row.state != "passed" && row.report_url.is_some())
         .or_else(|| rows.iter().find(|row| row.report_url.is_some()))
         .and_then(|row| row.report_url.as_deref())
+}
+
+fn finalize_batch(
+    state_dir: &Path,
+    record: &BatchRecord,
+    mut summary: Value,
+    env: &BTreeMap<String, String>,
+    remember_batch: bool,
+) -> Value {
+    let batch_saved = save_batch(state_dir, record);
+    if let Err(err) = &batch_saved {
+        write_stderr_safe(&format!("Could not save batch {}: {err}\n", record.batch));
+    }
+    let root = Path::new(&record.root);
+    if batch_saved.is_ok() && record.intent == "check" {
+        let exit_code = outcome_exit_code(&record.rows);
+        let enriched =
+            uncited::attach_uncited_to_json(&summary.to_string(), exit_code, state_dir, root);
+        if let Ok(parsed) = serde_json::from_str(&enriched) {
+            summary = parsed;
+        }
+    }
+    let summary_saved = save_batch_summary(state_dir, &record.batch, &summary);
+    if let Err(err) = &summary_saved {
+        write_stderr_safe(&format!(
+            "Could not save summary for batch {}: {err}\n",
+            record.batch
+        ));
+    }
+    if batch_saved.is_ok() && summary_saved.is_ok() {
+        prune_expired_batches(state_dir, env, Some(&record.batch));
+        if remember_batch {
+            let mut repo_state = load_repo_state(state_dir, root);
+            repo_state.last_batch = Some(record.batch.clone());
+            if let Err(err) = save_repo_state(state_dir, root, &repo_state) {
+                write_stderr_safe(&format!(
+                    "Could not remember batch {}: {err}\n",
+                    record.batch
+                ));
+            }
+        }
+    }
+    summary
 }
 
 /// Extended options for `0.1.54` `pdd test` ergonomics & owner-local execution (`#3720`, `#3687`).
@@ -909,6 +952,24 @@ pub fn run_check_ext(
 
     let host_key = host_key_for_origin(client.origin());
     let batch_id = generate_batch_id();
+    let single_attempt = opts.no_restart_replacement || live_local_enabled;
+    let mut batch_record = BatchRecord {
+        version: 1,
+        batch: batch_id.clone(),
+        intent: "check".to_string(),
+        root: real_root.to_string_lossy().into_owned(),
+        origin: Some(client.origin().to_string()),
+        login: Some(client.login().to_string()),
+        source_sha256: Some(captured.sha256().to_string()),
+        created_at: Some(now_epoch_secs()),
+        max_calls: opts.max_calls,
+        max_total_calls: opts.max_total_calls,
+        no_restart_replacement: single_attempt,
+        report_url: None,
+        rows: Vec::new(),
+        check_plan: None,
+        clauses: None,
+    };
     let mut slot = acquire_slot(
         &state_dir,
         &host_key,
@@ -1090,7 +1151,7 @@ pub fn run_check_ext(
             );
         }
         if opts.lint_only || state != "passed" || fail_closed.is_some() {
-            return render_remote_lint_outcome_with_origin(
+            let mut outcome = remote_lint_outcome(
                 &real_root,
                 &found,
                 &selected_tests,
@@ -1099,8 +1160,18 @@ pub fn run_check_ext(
                 &job,
                 opts.max_calls,
                 Some(client.origin()),
-                opts.json,
             );
+            batch_record.intent = "lint".to_string();
+            batch_record.rows = std::mem::take(&mut outcome.rows);
+            batch_record.report_url = outcome.summary["report_url"].as_str().map(str::to_owned);
+            outcome.summary = finalize_batch(
+                &state_dir,
+                &batch_record,
+                outcome.summary,
+                env,
+                !opts.lint_only,
+            );
+            return outcome.emit(opts.json, ext.suppress_stdout);
         }
         lint_job_doc = Some(job);
     }
@@ -1109,7 +1180,6 @@ pub fn run_check_ext(
         && !ci_disables_cache(env)
         && !live_local_enabled
         && !captured.recovery.has_extra();
-    let single_attempt = opts.no_restart_replacement || live_local_enabled;
     let batch_deadline = opts.batch_deadline(Instant::now());
 
     let clause_index = index_clause_table(captured.clauses());
@@ -1698,30 +1768,6 @@ pub fn run_check_ext(
     let rows: Vec<BatchRow> = rows_slots.into_iter().flatten().collect();
     let first_report_url = batch_report_url(&rows).map(str::to_owned);
 
-    // Save batch, summary.json, repo state, and last-failed.json.
-    let batch_record = BatchRecord {
-        version: 1,
-        batch: batch_id.clone(),
-        intent: "check".to_string(),
-        root: real_root.to_string_lossy().into_owned(),
-        origin: Some(client.origin().to_string()),
-        login: Some(client.login().to_string()),
-        source_sha256: Some(captured.sha256().to_string()),
-        created_at: Some(now_epoch_secs()),
-        max_calls: opts.max_calls,
-        max_total_calls: opts.max_total_calls,
-        no_restart_replacement: single_attempt,
-        report_url: first_report_url.clone(),
-        rows: rows.clone(),
-        check_plan: None,
-        clauses: saved_clauses,
-    };
-    let _ = save_batch(&state_dir, &batch_record);
-    prune_expired_batches(&state_dir, env, Some(&batch_id));
-    let mut repo_state = load_repo_state(&state_dir, &real_root);
-    repo_state.last_batch = Some(batch_id.clone());
-    let _ = save_repo_state(&state_dir, &real_root, &repo_state);
-
     let failed_tests: Vec<String> = rows
         .iter()
         .filter(|r| r.state != "passed")
@@ -1836,19 +1882,25 @@ pub fn run_check_ext(
             }
         }
     }
-    let json_rendered =
-        uncited::attach_uncited_to_json(&base_json, exit_code, &state_dir, &real_root);
-    if let Ok(sum_val) = serde_json::from_str::<Value>(&json_rendered) {
-        let _ = save_batch_summary(&state_dir, &batch_id, &sum_val);
-    }
+    batch_record.rows = rows;
+    batch_record.report_url = first_report_url;
+    batch_record.clauses = saved_clauses;
+    let summary = finalize_batch(
+        &state_dir,
+        &batch_record,
+        serde_json::from_str(&base_json).expect("check renderer produces valid JSON"),
+        env,
+        true,
+    );
+    let rows = &batch_record.rows;
 
     let output = if opts.json {
-        json_rendered
+        format!("{summary}\n")
     } else {
         let base_text = render_text(
-            &rows,
+            rows,
             Some(&batch_id),
-            first_report_url.as_deref(),
+            batch_record.report_url.as_deref(),
             opts.details,
             &base_warnings,
         );
