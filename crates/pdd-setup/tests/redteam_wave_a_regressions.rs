@@ -874,7 +874,13 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
     let mut cases: Vec<(String, &str, &str)> = ["npm-10.json", "npm-11.json", "npm-12.json"]
         .iter()
-        .map(|name| (format!("cat '{}'", fixtures.join(name).display()), "0.1.64", "0.1.63"))
+        .map(|name| {
+            (
+                format!("cat '{}'", fixtures.join(name).display()),
+                "0.1.64",
+                "0.1.63",
+            )
+        })
         .collect();
     // Unreadable replies install the GitHub release and let npm report a real error.
     for reply in [
@@ -928,8 +934,13 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
             let script = if args[0] == "view" {
                 view_script.clone()
             } else {
-                if let Some(platform) = platform.filter(|_| args.iter().any(|a| a == "--include=optional")) {
-                    write_fake_native_binary(&package.join("bin/native").join(platform).join("pdd"), b"#!/bin/sh\n");
+                if let Some(platform) =
+                    platform.filter(|_| args.iter().any(|a| a == "--include=optional"))
+                {
+                    write_fake_native_binary(
+                        &package.join("bin/native").join(platform).join("pdd"),
+                        b"#!/bin/sh\n",
+                    );
                 }
                 write_version(installed);
                 "exit 0".to_string()
