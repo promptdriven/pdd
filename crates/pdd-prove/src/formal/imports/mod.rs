@@ -8,6 +8,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
+mod cargo;
+mod eval;
+mod subprocess;
+#[cfg(test)]
+mod tests;
+
+pub(super) use cargo::resolve_rust_production_imports;
+use eval::*;
+pub(super) use subprocess::resolve_subprocess_production_targets;
 const JS_RESOLVE_EXTS: &[&str] = &[
     "",
     ".mjs",
@@ -142,6 +151,31 @@ fn nl_mask(s: &str) -> String {
         .collect()
 }
 
+/// Byte offset just past the `/* ... */` comment that opens at `start`, or `None` when it is
+/// never closed. Rust block comments nest, so an inner `*/` does not close the outer comment.
+fn block_comment_end(source: &str, start: usize, nested: bool) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') if nested || depth == 0 => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 pub(super) fn lex_c_style_source(source: &str, rust: bool, go: bool) -> LexedSource {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -181,8 +215,7 @@ pub(super) fn lex_c_style_source(source: &str, rust: bool, go: bool) -> LexedSou
             }
         }
         if ch == b'/' && next == b'*' {
-            if let Some(rel) = source[i + 2..].find("*/") {
-                let end = i + 2 + rel + 2;
+            if let Some(end) = block_comment_end(source, i, rust) {
                 let mask = nl_mask(&source[i..end]);
                 code_only.push_str(&mask);
                 sentinel_code.push_str(&mask);
@@ -214,7 +247,7 @@ pub(super) fn lex_c_style_source(source: &str, rust: bool, go: bool) -> LexedSou
                     push_string(
                         &source[i..stop],
                         val,
-                        false,
+                        true,
                         &mut strings,
                         &mut code_only,
                         &mut sentinel_code,
@@ -276,7 +309,9 @@ pub(super) fn lex_c_style_source(source: &str, rust: bool, go: bool) -> LexedSou
             } else {
                 &raw_lit[1..]
             };
-            let quote_ok = ch == b'\'' || ch == b'"';
+            // A Go backtick string is a raw string literal. A JS template literal is a plain
+            // string only when it has no `${...}` interpolation.
+            let quote_ok = ch != b'`' || go || (closed && !val.contains("${"));
             push_string(
                 raw_lit,
                 val,
@@ -722,65 +757,6 @@ fn join_python_logical_lines(code_only: &str) -> Vec<String> {
     logical
 }
 
-pub(super) fn resolve_subprocess_production_targets(
-    file_path: &str,
-    lexed: &LexedSource,
-    repo_set: &HashSet<String>,
-) -> Vec<String> {
-    static SUBPROC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = SUBPROC_RE.get_or_init(|| {
-        Regex::new(r"\b(?:subprocess\.(?:run|Popen|check_output|check_call|call)|os\.system|execFileSync|execFile|spawnSync|spawn|execSync|exec\.Command(?:Context)?)\b|\bCommand::new\b").expect("re")
-    });
-    if !re.is_match(&lexed.code_only) {
-        return Vec::new();
-    }
-    let mut prod = BTreeSet::new();
-    let base_dir = posix_dirname(file_path);
-    let mut try_candidate = |raw: &str| {
-        let cleaned = raw.trim().replace('\\', "/");
-        if cleaned.is_empty() || cleaned.contains('\0') || cleaned.contains("://") {
-            return;
-        }
-        let norm = normalize_posix_path(&cleaned);
-        if is_canonical_repo_path(&norm)
-            && repo_set.contains(&norm)
-            && is_production_code_file(&norm)
-        {
-            prod.insert(norm);
-        }
-        if !base_dir.is_empty() && base_dir != "." {
-            let rel_joined = normalize_posix_path(&format!("{base_dir}/{cleaned}"));
-            if is_canonical_repo_path(&rel_joined)
-                && repo_set.contains(&rel_joined)
-                && is_production_code_file(&rel_joined)
-            {
-                prod.insert(rel_joined);
-            }
-        }
-    };
-    let vals = &lexed.strings;
-    for i in 0..vals.len() {
-        try_candidate(&vals[i]);
-        let first = vals[i].trim().replace('\\', "/");
-        let first_trimmed = first.trim_matches('/');
-        if first_trimmed.is_empty() || first_trimmed.chars().any(char::is_whitespace) {
-            continue;
-        }
-        let mut joined = first_trimmed.to_string();
-        for seg_raw in vals.iter().skip(i + 1).take(3) {
-            let seg = seg_raw.trim().replace('\\', "/");
-            let seg_trimmed = seg.trim_matches('/');
-            if seg_trimmed.is_empty() || seg_trimmed.chars().any(char::is_whitespace) {
-                break;
-            }
-            joined.push('/');
-            joined.push_str(seg_trimmed);
-            try_candidate(&joined);
-        }
-    }
-    prod.into_iter().collect()
-}
-
 pub(super) fn resolve_python_production_imports(
     real_root: &Path,
     file_path: &str,
@@ -1003,7 +979,7 @@ fn contains_ident(haystack: &str, ident: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        offset = abs + 1;
+        offset = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -1078,104 +1054,4 @@ pub(super) fn resolve_go_production_imports(
         }
     }
     prod.into_iter().collect()
-}
-
-pub(super) fn resolve_rust_production_imports(
-    real_root: &Path,
-    lexed: &LexedSource,
-    repo_set: &HashSet<String>,
-) -> Vec<String> {
-    static NAME_RE: OnceLock<Regex> = OnceLock::new();
-    static USE_RE: OnceLock<Regex> = OnceLock::new();
-    static MOD_RE: OnceLock<Regex> = OnceLock::new();
-    let mut prod = BTreeSet::new();
-    let cargo_toml = read_safe_utf8(real_root, "Cargo.toml", DEFAULT_MAX_FILE_BYTES);
-    let pkg_name = cargo_toml.as_deref().and_then(|s| {
-        NAME_RE
-            .get_or_init(|| Regex::new(r#"(?m)^\s*name\s*=\s*"([^"]+)""#).expect("re"))
-            .captures(s)
-            .map(|c| c[1].replace('-', "_"))
-    });
-
-    let mut add_rust_target = |sub_mod: Option<&str>| {
-        if let Some(sub) = sub_mod {
-            let clean = sub.replace("::", "/");
-            for cand in [format!("src/{clean}.rs"), format!("src/{clean}/mod.rs")] {
-                if repo_set.contains(&cand) && is_production_code_file(&cand) {
-                    prod.insert(cand);
-                    return;
-                }
-            }
-        }
-        if repo_set.contains("src/lib.rs") && is_production_code_file("src/lib.rs") {
-            prod.insert("src/lib.rs".to_string());
-        } else if repo_set.contains("src/main.rs") && is_production_code_file("src/main.rs") {
-            prod.insert("src/main.rs".to_string());
-        }
-    };
-
-    let use_re = USE_RE.get_or_init(|| {
-        Regex::new(
-            r"(?m)^\s*(?:pub\s+)?use\s+([A-Za-z_][A-Za-z0-9_]*)(?:::([A-Za-z_][A-Za-z0-9_:]*))?",
-        )
-        .expect("re")
-    });
-    for cap in use_re.captures_iter(&lexed.code_only) {
-        let root_ident = &cap[1];
-        let sub = cap.get(2).and_then(|m| m.as_str().split("::").next());
-        if root_ident == "crate" || pkg_name.as_deref() == Some(root_ident) {
-            add_rust_target(sub);
-        }
-    }
-    if let Some(ref pn) = pkg_name {
-        if let Ok(ext_re) = Regex::new(&format!(
-            r"\bextern\s+crate\s+{}\b|\b{}::[A-Za-z_]",
-            regex::escape(pn),
-            regex::escape(pn)
-        )) {
-            if ext_re.is_match(&lexed.code_only) {
-                add_rust_target(None);
-            }
-        }
-    }
-    let mod_re = MOD_RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").expect("re")
-    });
-    for cap in mod_re.captures_iter(&lexed.code_only) {
-        add_rust_target(Some(&cap[1]));
-    }
-    prod.into_iter().collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn python_string_scanning_preserves_utf8_and_following_import() {
-        let repo_set = HashSet::from(["target.py".to_string(), "ignored.py".to_string()]);
-        for delimiter in ["\"\"\"", "'''", "\"", "'"] {
-            for value in ["— → ✓ ≤", r"\— → ✓ ≤", "é 🐍"] {
-                let value = if delimiter.len() == 3 {
-                    format!("{value}\nimport ignored\n")
-                } else {
-                    value.to_string()
-                };
-                let source = format!("{delimiter}{value}{delimiter}\nimport target\n");
-                let lexed = lex_python_source(&source);
-
-                assert_eq!(lexed.strings, [value], "{source}");
-                assert_eq!(
-                    resolve_python_production_imports(
-                        Path::new("."),
-                        "tests/test_formal_example.py",
-                        &lexed,
-                        &repo_set,
-                    ),
-                    ["target.py"],
-                    "{source}"
-                );
-            }
-        }
-    }
 }
