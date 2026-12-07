@@ -18,7 +18,7 @@ test('root help aligns the update description with the neighboring commands', as
   const { stdout } = await runHelp(['--help']);
   const lines = stdout.split('\n');
   const [update, ...neighbors] = [
-    '  pdd update [--main]',
+    '  pdd update',
     '  pdd owner <file...>',
     '  pdd prove [--base REF]',
     '  pdd vector export [INPUT]',
@@ -76,7 +76,7 @@ test('3496: root help is concise, grouped human-first, chronological, 80-column 
     '  pdd <PROMPT.md|STORY|.>',
     '  pdd prove [--base REF]',
     '  pdd vector export [INPUT]',
-    '  pdd update [--main]',
+    '  pdd update',
   ];
   let prev = -1;
   for (const needle of orderedCore) {

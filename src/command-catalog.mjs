@@ -25,7 +25,7 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
       "  pdd prove [--base REF]         Run lint, tests & verify paths before a PR.",
       "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
-      "  pdd update [--main]            Update global pdd & installed /pdd skill.",
+      "  pdd update                     Update global pdd & installed /pdd skill.",
     ]),
     group("Product (pdd product --help)", [
       "  pdd product status|next|start  Plan and track multi-part products.",
@@ -126,10 +126,10 @@ export const PUBLIC_HELP_TEXT = Object.freeze({
       "  3  Not proved (missing runner, capability, base ref, or unmapped edit)",
     ].join('\n'),
     update: [
-      "Usage: pdd update [--main]",
+      "Usage: pdd update",
       "",
       "Update a global npm or Volta @promptdriven/pdd install and refresh skills.",
-      "Pass --main to install from source without the native engine for agy.",
+      "To run the latest main, build it with Rust: cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts",
     ].join('\n'),
     [test]: [
       `Usage: pdd ${test} [STORY...] [options]`,
@@ -375,7 +375,7 @@ const routes = [
   { id: 'mcp', prefix: ['mcp'], local: 'mcp', operands: [], options: [],
     forms: [form('pdd mcp', 'Serve the current repository’s Try tools over stdio MCP.')] },
   { id: 'update', prefix: ['update'], local: 'update', quiet: ['upgrade'], operands: [], options: [{ name: '--main', kind: 'flag' }],
-    forms: [form('pdd update [--main]', 'Update a user-owned global npm @promptdriven/pdd installation and refresh skills. Use --main for a pinned source install without native agy support.')] },
+    forms: [form('pdd update', 'Update a user-owned global npm @promptdriven/pdd installation and refresh skills.')] },
   { id: 'doctor', prefix: ['doctor'], local: 'doctor', operands: [], options: [{ name: '--json', kind: 'flag' }],
     forms: [form('pdd doctor [--json]', 'Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found.')] },
   // Cloud accounts

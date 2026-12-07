@@ -38,7 +38,7 @@
       "operation": "runPdd",
       "input": {"argv": ["update", "--help"]},
       "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update [--main]"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     },
@@ -48,7 +48,7 @@
       "operation": "runPdd",
       "input": {"argv": ["upgrade", "--help"]},
       "checks": [
-        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update [--main]"},
+        {"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "contains", "value": "pdd update"},
         {"criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
       ]
     },

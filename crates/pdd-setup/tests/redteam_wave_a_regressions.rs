@@ -190,7 +190,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -233,7 +232,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let chk = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -273,7 +271,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &npm_native_pkg,
             current_bin: None,
             home: Some(&home),
@@ -598,7 +595,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -627,7 +623,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let chk_res = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -723,7 +718,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let standalone_res = run_cli_update(
         &CliUpdateOptions {
             env: &standalone_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -754,7 +748,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let launcher_res = run_cli_update(
         &CliUpdateOptions {
             env: &launcher_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -883,7 +876,6 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
         let result = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: &package,
                 current_bin: None,
                 home: Some(tmp.path()),
@@ -1015,7 +1007,6 @@ fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_
         let result = run_cli_update(
             &CliUpdateOptions {
                 env: &env,
-                main: false,
                 package_root: &package,
                 current_bin: None,
                 home: Some(tmp.path()),

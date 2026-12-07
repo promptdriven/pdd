@@ -36,7 +36,7 @@ Read the full [Prompting guide](../../skills/pdd/references/prompting.md) before
 - `owner` (`owner`, local `file-owner`, [file owner lookup](file-owner.prompt.md)): required repeated text `path`, flag `--json`. Form `pdd owner <file...> [--json]` with plain-English description mentioning `// Prompt:` headers.
 - `jobs` (`jobs`, local `runtime-jobs`): no operands or options. Form `pdd jobs`.
 - `mcp` (`mcp`, local `mcp`): no operands or options. Form `pdd mcp`.
-- `update` (`update`, local `update`, quiet alias `upgrade`): flag `--main`. Form `pdd update [--main]`. Explain that release updates use npm and the pinned `--main` source install has no native engine for agy.
+- `update` (`update`, local `update`, quiet alias `upgrade`): hidden flag `--main` (it only prints the cargo build hint). Form `pdd update`. Explain that release updates use npm.
 - `doctor` (`doctor`, local `doctor`): flag `--json`. Form `pdd doctor [--json]`. Read-only host health check for Node, competing `pdd` installs, login-shell `PATH` parity, agent skills, MCP configs, and `gh` sign-in.
 
 ## Cloud accounts routes

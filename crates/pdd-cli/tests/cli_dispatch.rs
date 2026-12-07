@@ -1636,7 +1636,7 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
 
 #[test]
 fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
-    // 1. #3802 removed `pdd update --check`; parser accepts `pdd update --main` and rejects `--check`.
+    // 1. #3802 removed `pdd update --check`. `--main` still parses so it can print the cargo hint.
     assert!(parse_argv(&["update".to_string(), "--check".to_string()], |_| None).is_err());
     let plan =
         parse_argv(&["update".to_string(), "--main".to_string()], |_| None).expect("parse --main");
@@ -1644,10 +1644,8 @@ fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
     assert!(plan.options.contains_key("--main"));
 
     let help = render_help(&["update".to_string()], "");
-    assert!(
-        help.contains("pdd update [--main]"),
-        "update --help missing the --main form: {help}"
-    );
+    assert!(help.contains("pdd update"), "{help}");
+    assert!(!help.contains("[--main]"), "update --help still offers --main: {help}");
 
     // 2. Real compiled binary with `PDD_PACKAGE_ROOT` pointing at an npm-global JS dir + canary `npm` on PATH.
     #[cfg(unix)]
@@ -1698,6 +1696,27 @@ fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
             "pdd update --help must be recognized, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
+
+        // `pdd update --main` installs nothing: it names the cargo build and exits 2.
+        let main = Command::new(pdd_bin)
+            .args(["update", "--main"])
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PDD_PACKAGE_ROOT", &fake_npm_pkg)
+            .env("PDD_LAUNCHER", "npm-native")
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PATH", format!("{}:/usr/bin:/bin", spy_bin.display()))
+            .output()
+            .unwrap();
+        let main_err = String::from_utf8_lossy(&main.stderr);
+        assert_eq!(main.status.code(), Some(2), "stderr={main_err}");
+        assert!(
+            main_err.contains("cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts"),
+            "{main_err}"
+        );
+        assert_eq!(main_err.lines().count(), 1, "{main_err}");
+        assert!(!npm_log.exists(), "pdd update --main must not run npm");
         assert!(
             !npm_log.exists(),
             "native pdd binary MUST NEVER spawn npm even with npm PDD_PACKAGE_ROOT!"
