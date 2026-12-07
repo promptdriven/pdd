@@ -84,12 +84,14 @@ use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 180;
-const DEFAULT_BATCH_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_RETRY_RUN_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_RETRY_BATCH_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_AGENT_LINT_TIMEOUT_SECS: u64 = 90;
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
@@ -121,6 +123,99 @@ pub struct CheckOptions {
     pub no_restart_replacement: bool,
     pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
+}
+
+fn batch_report_url(rows: &[BatchRow]) -> Option<&str> {
+    rows.iter()
+        .find(|row| row.state != "passed" && row.report_url.is_some())
+        .or_else(|| rows.iter().find(|row| row.report_url.is_some()))
+        .and_then(|row| row.report_url.as_deref())
+}
+
+impl CheckOptions {
+    fn lint_deadline(&self, started: Instant, interactive: bool) -> Option<Instant> {
+        if self.lint_only && self.timeout_secs.is_none() && !interactive {
+            return Some(started + Duration::from_secs(DEFAULT_AGENT_LINT_TIMEOUT_SECS));
+        }
+        self.run_deadline(started, None)
+    }
+
+    fn batch_deadline(&self, started: Instant) -> Option<Instant> {
+        self.batch_timeout_secs
+            .or_else(|| {
+                self.retry
+                    .is_some()
+                    .then_some(DEFAULT_RETRY_BATCH_TIMEOUT_SECS)
+            })
+            .map(|secs| started + Duration::from_secs(secs))
+    }
+
+    fn run_deadline(&self, started: Instant, batch_deadline: Option<Instant>) -> Option<Instant> {
+        self.timeout_secs
+            .or_else(|| {
+                self.retry
+                    .is_some()
+                    .then_some(DEFAULT_RETRY_RUN_TIMEOUT_SECS)
+            })
+            .map(|secs| started + Duration::from_secs(secs))
+            .into_iter()
+            .chain(batch_deadline)
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_finite_wait_limits() {
+        let started = Instant::now();
+        for (retry, timeout_secs, batch_timeout_secs, run_secs, batch_secs) in [
+            (false, None, None, None, None),
+            (true, None, None, Some(180), Some(900)),
+            (true, Some(240), None, Some(240), Some(900)),
+            (true, None, Some(120), Some(120), Some(120)),
+            (true, Some(30), Some(60), Some(30), Some(60)),
+        ] {
+            let opts = CheckOptions {
+                retry: retry.then(|| "saved-batch".into()),
+                timeout_secs,
+                batch_timeout_secs,
+                ..CheckOptions::default()
+            };
+            let deadline = |secs: u64| started + Duration::from_secs(secs);
+            let batch_deadline = opts.batch_deadline(started);
+            assert_eq!(batch_deadline, batch_secs.map(deadline));
+            assert_eq!(
+                opts.run_deadline(started, batch_deadline),
+                run_secs.map(deadline)
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_remote_lint_defaults_to_ninety_seconds_in_agent_shells() {
+        let started = Instant::now();
+        for (lint_only, interactive, timeout_secs, expected_secs) in [
+            (true, false, None, Some(90)),
+            (true, true, None, None),
+            (false, false, None, None),
+            (false, true, None, None),
+            (true, false, Some(120), Some(120)),
+            (true, true, Some(60), Some(60)),
+        ] {
+            let opts = CheckOptions {
+                lint_only,
+                timeout_secs,
+                ..CheckOptions::default()
+            };
+            assert_eq!(
+                opts.lint_deadline(started, interactive),
+                expected_secs.map(|secs| started + Duration::from_secs(secs)),
+            );
+        }
+    }
 }
 
 /// Extended options for `0.1.54` `pdd test` ergonomics & owner-local execution (`#3720`, `#3687`).
@@ -816,13 +911,22 @@ pub fn run_check_ext(
         }
     };
 
+    let standalone_lint_deadline = if opts.lint_only {
+        opts.lint_deadline(
+            Instant::now(),
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        )
+    } else {
+        None
+    };
+
     // Capacity / maintenance & feature negotiation check.
     let (capacity_info, capacity_definitive): (Option<CapacityInfo>, bool) =
         match check_capacity_with_maintenance(
             &client,
             &mut maint_state,
             if opts.lint_only { "lint" } else { "check" },
-            None,
+            standalone_lint_deadline,
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -956,9 +1060,14 @@ pub fn run_check_ext(
         }
         req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
 
-        let timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS));
-        let deadline = Instant::now() + timeout;
-        let (req_id, reply) = loop {
+        let deadline = standalone_lint_deadline.or_else(|| opts.run_deadline(Instant::now(), None));
+        let wait = WaitRunOptions {
+            deadline,
+            poll_ms: opts.poll_ms,
+            use_wait_prefer: supports_wait_prefer,
+            use_sse_events: supports_sse_events,
+        };
+        let (req_id, job) = loop {
             let attempt_id = Uuid::new_v4().to_string();
             if let Some(ref mut sg) = slot {
                 sg.record_request_id(&attempt_id);
@@ -980,6 +1089,9 @@ pub fn run_check_ext(
                 !supports_blob_sync,
             ) {
                 Ok(r) => r,
+                Err(e) if e.interrupted_job_id().is_some() => {
+                    break (attempt_id, client.recover_scoped_job(e, "lint", wait));
+                }
                 Err(e) => {
                     if e.code() == "transport-error" {
                         return emit_unreachable_runtime_outcome(
@@ -996,7 +1108,7 @@ pub fn run_check_ext(
                 }
             };
             if let Some(maint) = extract_post_maintenance(&r) {
-                if let Err(err) = maint_state.wait_or_abort(&maint, "lint", false, Some(deadline)) {
+                if let Err(err) = maint_state.wait_or_abort(&maint, "lint", false, deadline) {
                     return emit_maintenance_runtime_outcome(
                         &selected_tests,
                         opts.max_calls,
@@ -1010,20 +1122,10 @@ pub fn run_check_ext(
                 }
                 continue;
             }
-            break (attempt_id, r);
+            let job = client.wait_for_scoped_job(&attempt_id, "lint", &r, wait, |_, _| {});
+            break (attempt_id, job);
         };
-        let job = match client.wait_for_scoped_job(
-            &req_id,
-            "lint",
-            &reply,
-            WaitRunOptions {
-                deadline: Some(deadline),
-                poll_ms: opts.poll_ms,
-                use_wait_prefer: supports_wait_prefer,
-                use_sse_events: supports_sse_events,
-            },
-            |_, _| {},
-        ) {
+        let job = match job {
             Ok(doc) => doc,
             Err(e) => {
                 if let Some(ref mut sg) = slot {
@@ -1082,13 +1184,7 @@ pub fn run_check_ext(
         && !live_local_enabled
         && !captured.recovery.has_extra();
     let single_attempt = opts.no_restart_replacement || live_local_enabled;
-    let batch_deadline = Instant::now()
-        + Duration::from_secs(
-            opts.batch_timeout_secs
-                .unwrap_or(DEFAULT_BATCH_TIMEOUT_SECS),
-        );
-    let per_test_timeout =
-        Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS));
+    let batch_deadline = opts.batch_deadline(Instant::now());
 
     let clause_index = index_clause_table(captured.clauses());
     let clause_table_json: Option<Value> =
@@ -1173,7 +1269,7 @@ pub fn run_check_ext(
         let decl_cacheable = story_cacheable[idx];
         let story_sha = &story_footprints[idx];
 
-        if Instant::now() >= batch_deadline {
+        if batch_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let mut row = empty_batch_row(test, "unknown", cap);
             row.reason_code = Some("batch-timeout".to_string());
             row.reason = Some("Batch timeout reached before starting this Story.".to_string());
@@ -1277,8 +1373,13 @@ pub fn run_check_ext(
             }
 
             let req_body = Value::Object(req_obj.clone());
-            let step_deadline = (Instant::now() + per_test_timeout).min(batch_deadline);
-            let first_reply = match worker_client.post_scoped_job(
+            let wait = WaitRunOptions {
+                deadline: opts.run_deadline(Instant::now(), batch_deadline),
+                poll_ms: opts.poll_ms,
+                use_wait_prefer: supports_wait_prefer,
+                use_sse_events: supports_sse_events,
+            };
+            let first_reply = worker_client.post_scoped_job(
                 &MultipartJobRequest {
                     command: "check",
                     request_id: &req_id,
@@ -1291,40 +1392,24 @@ pub fn run_check_ext(
                 supports_blob_sync,
                 supports_source_upload,
                 !supports_blob_sync && selected_tests.len() <= 1,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    if e.is_retryable() {
-                        contended = true;
-                    }
-                    if let Some(ref b) = bridge {
-                        b.close(worker_client, None);
-                    }
-                    if let Ok(mut g) = slot_mutex.lock() {
-                        if let Some(ref mut sg) = *g {
-                            sg.keep_uncertain();
-                        }
-                    }
-                    break post_error_batch_row(
-                        test,
-                        cap,
-                        &e,
-                        &all_req_ids,
-                        started.elapsed().as_secs_f64(),
-                        restarted_once,
-                    );
-                }
-            };
-            if first_reply.status() == 429 || first_reply.status() == 503 {
+            );
+            if first_reply
+                .as_ref()
+                .is_ok_and(|reply| matches!(reply.status(), 429 | 503))
+            {
                 contended = true;
             }
-            if let Some(maint) = extract_post_maintenance(&first_reply) {
+            if let Some(maint) = first_reply
+                .as_ref()
+                .ok()
+                .and_then(|reply| extract_post_maintenance(reply))
+            {
                 if let Some(ref b) = bridge {
                     b.close(worker_client, None);
                 }
                 let plan = shared_maint
                     .lock()
-                    .map(|mut m| m.plan_wait_or_abort(&maint, "check", true, Some(batch_deadline)));
+                    .map(|mut m| m.plan_wait_or_abort(&maint, "check", true, batch_deadline));
                 match plan {
                     Ok(Ok(sleep_dur)) => {
                         if !sleep_dur.is_zero() {
@@ -1357,7 +1442,11 @@ pub fn run_check_ext(
                 }
             }
 
-            let reply = if sent_clause_table && is_clause_table_invalid_request(&first_reply) {
+            let reply = if sent_clause_table
+                && first_reply
+                    .as_ref()
+                    .is_ok_and(|reply| is_clause_table_invalid_request(reply))
+            {
                 omit_clause_table = true;
                 write_stderr_safe(
                     "Note: runtime rejected clause_table (invalid-request); retrying without clause citations.\n",
@@ -1384,7 +1473,7 @@ pub fn run_check_ext(
                 req_obj.remove("clause_table");
                 req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
                 let retry_body = Value::Object(req_obj);
-                match worker_client.post_scoped_job(
+                worker_client.post_scoped_job(
                     &MultipartJobRequest {
                         command: "check",
                         request_id: &req_id,
@@ -1397,89 +1486,100 @@ pub fn run_check_ext(
                     supports_blob_sync,
                     supports_source_upload,
                     !supports_blob_sync && selected_tests.len() <= 1,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if let Some(ref b) = bridge {
-                            b.close(worker_client, None);
-                        }
-                        if let Ok(mut g) = slot_mutex.lock() {
-                            if let Some(ref mut sg) = *g {
-                                sg.keep_uncertain();
-                            }
-                        }
-                        break post_error_batch_row(
-                            test,
-                            cap,
-                            &e,
-                            &all_req_ids,
-                            started.elapsed().as_secs_f64(),
-                            restarted_once,
-                        );
-                    }
-                }
+                )
             } else {
                 first_reply
             };
 
-            let job_res = if let Some(ref b) = bridge {
-                let init_state = reply
-                    .json()
-                    .and_then(|v| v.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let r = if matches!(reply.status(), 200 | 202)
-                    && matches!(init_state, "queued" | "running")
-                {
-                    b.service_until_job_ends(
-                        worker_client,
-                        &req_id,
-                        prompt_terminal_write_confirmation,
-                    )
-                    .map_err(|e| crate::client::RuntimeHttpError::new(3, e.code(), e.message()))
-                } else {
-                    worker_client.wait_for_scoped_job(
-                        &req_id,
-                        "check",
-                        &reply,
-                        WaitRunOptions {
-                            deadline: Some(step_deadline),
-                            poll_ms: opts.poll_ms,
-                            use_wait_prefer: supports_wait_prefer,
-                            use_sse_events: supports_sse_events,
-                        },
-                        |_, _| {},
-                    )
-                };
-                b.close(worker_client, None);
-                r
-            } else {
-                let mut last_stage_key = String::new();
-                let test_name = test.path();
-                worker_client.wait_for_scoped_job(
-                    &req_id,
-                    "check",
-                    &reply,
-                    WaitRunOptions {
-                        deadline: Some(step_deadline),
-                        poll_ms: opts.poll_ms,
-                        use_wait_prefer: supports_wait_prefer,
-                        use_sse_events: supports_sse_events,
-                    },
-                    |ev_name, doc_opt| {
-                        if ev_name == "progress" {
-                            if let Some(doc) = doc_opt {
-                                if let Some((key, line)) = format_sse_stage_progress(test_name, doc)
-                                {
-                                    if key != last_stage_key {
-                                        last_stage_key = key;
-                                        write_stderr_safe(&format!("Progress: {line}\n"));
-                                    }
+            let job_res = match reply {
+                Err(post_error) => {
+                    // A live run can be blocked on its local command bridge. Plain
+                    // polling would leave commands unserviced, so close the bridge
+                    // and keep the original interruption for live runs.
+                    let recovered = if bridge.is_none() {
+                        worker_client.recover_scoped_job(post_error, "check", wait)
+                    } else {
+                        Err(post_error)
+                    };
+                    match recovered {
+                        Ok(doc) => Ok(doc),
+                        Err(err) => {
+                            if err.is_retryable() {
+                                contended = true;
+                            }
+                            if let Some(ref b) = bridge {
+                                b.close(worker_client, None);
+                            }
+                            if let Ok(mut g) = slot_mutex.lock() {
+                                if let Some(ref mut sg) = *g {
+                                    sg.keep_uncertain();
                                 }
                             }
+                            break post_error_batch_row(
+                                test,
+                                cap,
+                                &err,
+                                &all_req_ids,
+                                started.elapsed().as_secs_f64(),
+                                restarted_once,
+                            );
                         }
-                    },
-                )
+                    }
+                }
+                Ok(reply) => {
+                    if let Some(ref b) = bridge {
+                        let init_state = reply
+                            .json()
+                            .and_then(|v| v.get("state"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let result = if matches!(reply.status(), 200 | 202)
+                            && matches!(init_state, "queued" | "running")
+                        {
+                            b.service_until_job_ends(
+                                worker_client,
+                                &req_id,
+                                prompt_terminal_write_confirmation,
+                            )
+                            .map_err(|e| {
+                                crate::client::RuntimeHttpError::new(3, e.code(), e.message())
+                            })
+                        } else {
+                            worker_client.wait_for_scoped_job(
+                                &req_id,
+                                "check",
+                                &reply,
+                                wait,
+                                |_, _| {},
+                            )
+                        };
+                        b.close(worker_client, None);
+                        result
+                    } else {
+                        let mut last_stage_key = String::new();
+                        let test_name = test.path();
+                        worker_client.wait_for_scoped_job(
+                            &req_id,
+                            "check",
+                            &reply,
+                            wait,
+                            |ev_name, doc_opt| {
+                                if ev_name == "progress" {
+                                    if let Some(doc) = doc_opt {
+                                        if let Some((key, line)) =
+                                            format_sse_stage_progress(test_name, doc)
+                                        {
+                                            if key != last_stage_key {
+                                                last_stage_key = key;
+                                                write_stderr_safe(&format!("Progress: {line}\n"));
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
             };
 
             let job = match job_res {
@@ -1669,12 +1769,7 @@ pub fn run_check_ext(
     }
 
     let rows: Vec<BatchRow> = rows_slots.into_iter().flatten().collect();
-    // Prefer failing/refused/unknown row's `report_url` over first passing row's `report_url` (P2-2).
-    let first_report_url: Option<String> = rows
-        .iter()
-        .find(|r| r.state != "passed" && r.report_url.is_some())
-        .or_else(|| rows.iter().find(|r| r.report_url.is_some()))
-        .and_then(|r| r.report_url.clone());
+    let first_report_url = batch_report_url(&rows).map(str::to_owned);
 
     // Save batch, summary.json, repo state, and last-failed.json.
     let batch_record = BatchRecord {
