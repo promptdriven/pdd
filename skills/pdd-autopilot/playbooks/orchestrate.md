@@ -10,7 +10,7 @@ One folder per run, under `state_root` from the profile (never inside a reposito
 |---|---|---|
 | `preferences.md` | Standing orders from the person | The person, or the Coordinator on their request |
 | `units.tsv` | Every unit, its repository, issues, fence, and state | Leads |
-| `ledger.tsv` | `ts repo unit pr head_sha event result` for each owner and review event | Leads |
+| `ledger.tsv` | `ts repo unit pr head_sha event result patch_id` for each owner and review event (`patch_id` only on `verdict` rows) | Leads |
 | `decisions.tsv` | `ts repo unit tier kind choice why` | Everyone |
 | `gates.md` | Open questions that only a person can answer | Coordinator (the Lead in a single-repo run) |
 | `<repo>/lead-handoff.md` | One Lead's handoff note | That Lead |

@@ -4,7 +4,7 @@ Goal: turn `ready` issues into an ordered queue that owners can work in parallel
 
 ## 1. Collect
 
-Take every issue that [triage](triage.md) marked `ready`. Skip issues labeled with any `exclude_labels` from `WORKFLOW.md`. Issues with the priority label (default `pdd:autopilot`) go first.
+Take every issue that [triage](triage.md) marked `ready`. A `duplicate` issue joins the unit of its canonical issue in the `issues` column, so the canonical PR can close it. Skip issues labeled with any `exclude_labels` from `WORKFLOW.md`. Issues with the priority label (default `pdd:autopilot`) go first.
 
 Keep issues whose triage `blocked_by` names an open GitHub issue. They enter `units.tsv` with `state=blocked` and start only after that issue closes.
 
@@ -32,6 +32,8 @@ Two kinds of waiting exist. Keep them apart:
 
 For each unit, list the files it will likely touch (from triage `touched_files` plus a read-only look). Two active units must share **zero** files.
 
+When several units would add tests to one shared test file, give each unit its own new test file instead (for example `tests/test_<topic>_issue_<N>.py`). The units stay disjoint and run in parallel. Fence the new file, not the shared one.
+
 Check every path in `files` against the `protected_paths` globs in `WORKFLOW.md`. Any match sets `operator_marked=yes`. Protected globs are not fence entries.
 
 Order `XS` units that touch shared hub files (command tables, route lists, manifests, generated docs) first, so their fences clear quickly.
@@ -44,7 +46,7 @@ u1	#41,#57	-	src/parse.rs;tests/parse.rs	S	no	queued
 u2	#62	u1	docs/cli.md	XS	no	blocked
 ```
 
-- `size`: `XS` (docs or config) | `S` | `M` | `L` (contract or multi-module). Ceremony scales with it.
+- `size`: `XS` (docs or config only) | `S` (a small code change) | `M` | `L` (contract or multi-module). Ceremony scales with it.
 - `operator_marked`: `yes` when a person said they will merge it, or when a file matches `protected_paths`. Those units stop at merge-ready.
 - `state`: `blocked` → `queued` → `building` → `review` → `merge-ready` → `merged` | `closed` | `parked`.
 

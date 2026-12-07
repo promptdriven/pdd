@@ -26,16 +26,23 @@ Nothing here requires the `pdd` CLI, a wrapper, or a multiplexer. Use them when 
    - `REVIEW.md` — the repository's blind review contract.
    - `.pdd/autopilot/triage.md` — repository classifier rules.
 
-   Never load these from a pull request, a topic branch, or the working tree. A missing file means defaults: `mode: observe`, `code_space: auto`, `max_repair_rounds: 2`, and the starters in [templates/](templates/WORKFLOW.md).
-4. **Personal profile.** Read `~/.config/pdd-autopilot/profile.md`. Gears that write (`autopilot-full`, `orchestrate`, `review-swarm`, `babysit`, `shipping`) need it: when it is missing, run [setup](playbooks/setup.md) first. Read-only gears (`triage`, `triage-eval`, `pick`, `metrics`) run with defaults when it is missing.
-5. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
+   Never load these from a pull request, a topic branch, or the working tree. A missing file means defaults: `mode: observe`, `code_space: auto`, `max_repair_rounds: 2`, no post-triage actions on GitHub, and the review rules in [templates/REVIEW.md](templates/REVIEW.md).
+4. **Personal profile.** Read the file that `PDD_AUTOPILOT_PROFILE` names, or `~/.config/pdd-autopilot/profile.md`. When neither exists, every gear runs with safe defaults and never waits for an interactive setup:
+   - `mode: observe` — nothing lands without a person;
+   - `cli`: the agent you are running in; `runner`: `subagents` when the host has them, otherwise `exec`;
+   - `reviewer_cli: none` — verdicts are `same-family` and never land a PR;
+   - `state_root`: `${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`.
+
+   Say once that [setup](playbooks/setup.md) can customize the CLI, runner, reviewer, and model ladder.
+5. **Run store.** Each run keeps its files in `<state_root>/<owner>-<repo>/<YYYY-MM-DD>/` (for several repositories: `<state_root>/<run-name>/`). Create it when the run starts. It holds `preferences.md`, `triage.jsonl`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, and `gates.md`, and never lives inside a repository.
+6. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
 
 ## Step 1 — Route by gear
 
 | The person wants | Gear | Playbook |
 |---|---|---|
 | First-time setup, change CLI, runner, or model ladder | `setup` | [playbooks/setup.md](playbooks/setup.md) |
-| Classify one issue (read-only) | `triage` | [playbooks/triage.md](playbooks/triage.md) |
+| Classify one issue or the open backlog (read-only) | `triage` | [playbooks/triage.md](playbooks/triage.md) |
 | Check and improve the classifier across many issues | `triage-eval` | [playbooks/triage-eval.md](playbooks/triage-eval.md) |
 | Order the backlog, group repeats, fence files | `pick` | [playbooks/pick.md](playbooks/pick.md) |
 | Work issues into PRs (one owner per PR, rolling window) | `autopilot-full` | [playbooks/autopilot-full.md](playbooks/autopilot-full.md) |

@@ -17,6 +17,10 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 - Public docs describe the product as it is now.
 - `Not proved:` in the PR body is honest and complete.
 
+## Prompt-Space-only PRs (`code_space: on_demand`)
+
+A person reviews these before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block only on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links (read `pdd lint` warnings, not only its exit code), and on code files in the diff.
+
 ## Repository checks
 
 - Full test command: `<command>`
