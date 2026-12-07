@@ -17,7 +17,6 @@ mod tests;
 pub(super) use cargo::resolve_rust_production_imports;
 use eval::*;
 pub(super) use subprocess::resolve_subprocess_production_targets;
-use subprocess::*;
 const JS_RESOLVE_EXTS: &[&str] = &[
     "",
     ".mjs",
