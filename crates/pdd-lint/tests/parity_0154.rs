@@ -234,12 +234,22 @@ fn vector_export_keeps_js_key_order_and_skips_step_warning_for_independent_cases
             &mut stderr,
         );
         assert_eq!(rc, 0, "{name}: {}", String::from_utf8_lossy(&stderr));
-        assert_eq!(fs::read_to_string(root.join(&out)).unwrap(), expected, "{name}");
+        assert_eq!(
+            fs::read_to_string(root.join(&out)).unwrap(),
+            expected,
+            "{name}"
+        );
 
         let payload: Value = serde_json::from_slice(&stdout).expect("json stdout");
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        assert_eq!(keys(&payload), ["schema_version", "ok", "written", "files", "warnings"]);
-        assert_eq!(keys(&payload["files"][0]), ["path", "step_count", "check_count", "doc"]);
+        assert_eq!(
+            keys(&payload),
+            ["schema_version", "ok", "written", "files", "warnings"]
+        );
+        assert_eq!(
+            keys(&payload["files"][0]),
+            ["path", "step_count", "check_count", "doc"]
+        );
         let doc_text = serde_json::to_string_pretty(&payload["files"][0]["doc"]).unwrap();
         assert_eq!(format!("{doc_text}\n"), expected, "{name}: --json doc");
         assert_eq!(payload["warnings"], json!([]), "{name}");
@@ -257,7 +267,11 @@ fn vector_export_keeps_js_key_order_and_skips_step_warning_for_independent_cases
         ]
     });
     let res = export_formal_vectors(&chained, &VectorExportOptions::default()).expect("export");
-    assert!(res.warnings().iter().any(|w| w.contains("$step")), "{:?}", res.warnings());
+    assert!(
+        res.warnings().iter().any(|w| w.contains("$step")),
+        "{:?}",
+        res.warnings()
+    );
 }
 
 #[test]

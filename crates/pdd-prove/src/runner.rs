@@ -1856,8 +1856,10 @@ mod tests {
     #[test]
     fn verify_fingerprint_ignores_key_order_but_sees_real_changes() {
         let base = raw_verify_fingerprint(Some(r#"{"verify":{"paths":["a"],"cmd":"npm test"}}"#));
-        let moved = raw_verify_fingerprint(Some(r#"{"x":1,"verify":{"cmd":"npm test","paths":["a"]}}"#));
-        let edited = raw_verify_fingerprint(Some(r#"{"verify":{"cmd":"npm run x","paths":["a"]}}"#));
+        let moved =
+            raw_verify_fingerprint(Some(r#"{"x":1,"verify":{"cmd":"npm test","paths":["a"]}}"#));
+        let edited =
+            raw_verify_fingerprint(Some(r#"{"verify":{"cmd":"npm run x","paths":["a"]}}"#));
         assert_eq!(base, moved);
         assert_ne!(base, edited);
         assert_eq!(raw_verify_fingerprint(Some("{")), Some(Err(())));
