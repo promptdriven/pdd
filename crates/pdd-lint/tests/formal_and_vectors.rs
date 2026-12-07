@@ -19,6 +19,47 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 #[test]
+fn screen_id_sizes_use_viewport_tolerance_and_text_uses_centers() {
+    let viewport = ScreenViewport {
+        width: 390.0,
+        height: 844.0,
+    };
+    for kind in ["id", "text"] {
+        let part = |width, height| ScreenPart {
+            kind: kind.to_string(),
+            value: "header".to_string(),
+            node: 1,
+            ancestors: vec![],
+            region: None,
+            tokens: None,
+            rect: BoundingBox {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            visible: true,
+        };
+        let reference = [part(390.0, 44.0)];
+        for (width, height, oversized) in [
+            (390.0, 264.0, true),
+            (390.0, 44.0, false),
+            (370.0, 54.0, false),
+            (331.5, 44.0, false),
+            (331.0, 44.0, true),
+        ] {
+            let rows = compare_parts(&reference, &[part(width, height)], viewport);
+            let expected = if kind == "id" && oversized {
+                "region"
+            } else {
+                "pass"
+            };
+            assert_eq!(rows[0].status, expected, "{kind} {width}×{height}");
+        }
+    }
+}
+
+#[test]
 fn svg_layout_0157_validates_xml_and_viewbox_without_legacy_control_regex() {
     let tmp = tempdir().unwrap();
     let prompt_file = "prompts/screen.prompt.md";
@@ -323,7 +364,11 @@ fn formal_screen_design_check_rules_1_2_3_and_active_states() {
                     .rows
                     .iter()
                     .any(|r| r.kind == "look" || r.status == "look"));
-                assert_eq!(report.passed, label_visible);
+                assert_eq!(
+                    report.rows[0].status,
+                    if collapsed { "region" } else { "pass" }
+                );
+                assert_eq!(report.passed, label_visible && !collapsed);
                 rule2_checked += 1;
             }
         }

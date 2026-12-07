@@ -1,12 +1,16 @@
 use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
-use crate::rules::scope::{resolve_lint_scope, LintScopeRequest};
+use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
     lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
+    ProjectLintResult, PromptMetrics,
 };
+use pdd_core::discovery::discover_project_with_files;
+use pdd_core::workspace::WorkspaceError;
 use pdd_infra::git::{git_files, git_root, walk_workspace_files};
+use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -47,6 +51,8 @@ struct LocalLintPayload<'a> {
     local_only: bool,
     summary_line: String,
     counts: ProjectLintCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<LintMetrics<'a>>,
     problems: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unmatched: Option<Vec<String>>,
@@ -56,6 +62,11 @@ struct LocalLintPayload<'a> {
     notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<&'a DiffSpotlightResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LintMetrics<'a> {
+    prompts: &'a [PromptMetrics],
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -85,14 +96,51 @@ pub fn format_offline_summary(
     )
 }
 
+fn write_lint_failure(
+    json: bool,
+    metrics: bool,
+    msg: &str,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
+    if json {
+        let payload = LocalLintPayload {
+            schema_version: "pdd.local-lint.v1",
+            ok: false,
+            exit_code: 2,
+            local_only: true,
+            summary_line: msg.to_string(),
+            counts: ProjectLintCounts::default(),
+            metrics: metrics.then_some(LintMetrics { prompts: &[] }),
+            problems: vec![msg.to_string()],
+            unmatched: None,
+            warnings: Vec::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            diff: None,
+        };
+        stdout_buf.push_str(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        ));
+    } else {
+        stderr_buf.push_str(&format!("{msg}\n"));
+    }
+    2
+}
+
 pub fn run_local_lint(req: &LocalLintRequest<'_>) -> i32 {
     run_local_lint_with_no_git(req, false)
 }
 
 pub fn run_local_lint_with_no_git(req: &LocalLintRequest<'_>, no_git: bool) -> i32 {
+    run_local_lint_with_options(req, no_git, false)
+}
+
+pub fn run_local_lint_with_options(req: &LocalLintRequest<'_>, no_git: bool, metrics: bool) -> i32 {
     let mut out = String::new();
     let mut err = String::new();
-    let code = run_local_lint_buffered_with_no_git(req, false, false, no_git, &mut out, &mut err);
+    let code = run_lint(req, no_git, true, metrics, &mut out, &mut err);
     if !err.is_empty() {
         write_stderr_safe(&err);
     }
@@ -139,6 +187,17 @@ pub fn run_local_lint_buffered_with_no_git(
     stdout_buf: &mut String,
     stderr_buf: &mut String,
 ) -> i32 {
+    run_lint(req, no_git, false, false, stdout_buf, stderr_buf)
+}
+
+fn run_lint(
+    req: &LocalLintRequest<'_>,
+    no_git: bool,
+    preflight: bool,
+    metrics: bool,
+    stdout_buf: &mut String,
+    stderr_buf: &mut String,
+) -> i32 {
     let is_diff_requested = req.diff.is_some();
     if no_git && is_diff_requested {
         let msg = "pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.";
@@ -150,6 +209,7 @@ pub fn run_local_lint_buffered_with_no_git(
                 local_only: true,
                 summary_line: msg.to_string(),
                 counts: ProjectLintCounts::default(),
+                metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems: vec![msg.to_string()],
                 unmatched: None,
                 warnings: Vec::new(),
@@ -193,29 +253,7 @@ pub fn run_local_lint_buffered_with_no_git(
     };
     let Ok(repo_files) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
-        if req.json {
-            let payload = LocalLintPayload {
-                schema_version: "pdd.local-lint.v1",
-                ok: false,
-                exit_code: 2,
-                local_only: true,
-                summary_line: msg.to_string(),
-                counts: ProjectLintCounts::default(),
-                problems: vec![msg.to_string()],
-                unmatched: None,
-                warnings: Vec::new(),
-                findings: Vec::new(),
-                notes: Vec::new(),
-                diff: None,
-            };
-            stdout_buf.push_str(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&payload).unwrap_or_default()
-            ));
-        } else {
-            stderr_buf.push_str(&format!("{msg}\n"));
-        }
-        return 2;
+        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
     };
     let resolved_diff_base: Option<&str> = req
         .diff
@@ -243,6 +281,7 @@ pub fn run_local_lint_buffered_with_no_git(
                         local_only: true,
                         summary_line: msg.clone(),
                         counts: ProjectLintCounts::default(),
+                        metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                         problems: vec![msg],
                         unmatched: None,
                         warnings: Vec::new(),
@@ -274,6 +313,7 @@ pub fn run_local_lint_buffered_with_no_git(
                     local_only: true,
                     summary_line,
                     counts,
+                    metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                     problems,
                     unmatched: None,
                     warnings: Vec::new(),
@@ -330,6 +370,7 @@ pub fn run_local_lint_buffered_with_no_git(
                 local_only: true,
                 summary_line,
                 counts: ProjectLintCounts::default(),
+                metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems,
                 unmatched: Some(scope.unmatched().to_vec()),
                 warnings: Vec::new(),
@@ -458,6 +499,33 @@ pub fn run_local_lint_buffered_with_no_git(
         notes.push(note.to_string());
     }
 
+    if !is_git_repo {
+        notes.push("Note: no Git file list; linted the files found on disk.".to_string());
+    }
+    if preflight {
+        match runtime_findings(&root, &effective_files, &scope, &project) {
+            Ok(runtime) => {
+                for finding in runtime {
+                    if finding.severity() == "error" {
+                        problems.push(finding.formatted().to_string());
+                    } else {
+                        warnings.push(finding.formatted().to_string());
+                    }
+                    findings.push(finding);
+                }
+            }
+            Err(error) => {
+                return write_lint_failure(
+                    req.json,
+                    metrics,
+                    &format!("Local lint failed. Reason: {}", error.message()),
+                    stdout_buf,
+                    stderr_buf,
+                );
+            }
+        }
+    }
+
     let exit_code = if problems.is_empty() { 0 } else { 1 };
     let counts = project.counts();
     let summary_line =
@@ -471,6 +539,9 @@ pub fn run_local_lint_buffered_with_no_git(
             local_only: true,
             summary_line,
             counts,
+            metrics: metrics.then_some(LintMetrics {
+                prompts: &project.prompt_metrics,
+            }),
             problems,
             unmatched: None,
             warnings,
@@ -496,4 +567,137 @@ pub fn run_local_lint_buffered_with_no_git(
     }
     stdout_buf.push_str(&format!("{summary_line}\n"));
     exit_code
+}
+
+struct RuntimeCause<'a> {
+    path: String,
+    severity: String,
+    message: String,
+    hint: Option<String>,
+    tests: BTreeSet<&'a str>,
+}
+
+fn runtime_findings(
+    root: &Path,
+    files: &[String],
+    scope: &LintScope,
+    project: &ProjectLintResult,
+) -> Result<Vec<LintFinding>, WorkspaceError> {
+    let found = discover_project_with_files(root, Some(files), true)?;
+    let offline_errors: HashSet<_> = project
+        .findings()
+        .iter()
+        .filter(|finding| finding.severity() == "error")
+        .map(LintFinding::path)
+        .collect();
+    let offline_messages: HashSet<(&str, &str)> = project
+        .findings()
+        .iter()
+        .map(|finding| (finding.path(), finding.message()))
+        .collect();
+    let patch_null_suppressed = project
+        .effective_disabled()
+        .contains("patch-null-deletes-key")
+        || project
+            .effective_severities()
+            .get("patch-null-deletes-key")
+            .map(String::as_str)
+            == Some("off");
+    let mut causes = BTreeMap::new();
+    for test in found.tests().iter().filter(|test| {
+        !is_fixture_dir(test.path())
+            && (scope.is_full_repo()
+                || scope.scenarios().contains(test.path())
+                || test
+                    .story_path()
+                    .is_some_and(|path| scope.stories().contains(path)))
+    }) {
+        let checked = found.inspect_test_streaming(test);
+        let mut add = |code: &str, default_severity: &str, message: &str, hint: Option<&str>| {
+            if project.effective_disabled().contains(code) {
+                return;
+            }
+            let severity = project
+                .effective_severities()
+                .get(code)
+                .map(String::as_str)
+                .unwrap_or(default_severity);
+            if severity == "off" {
+                return;
+            }
+            // The runtime often attaches the test path to a prompt refusal.
+            // Use the source named in its message when one is available.
+            let named = message
+                .split(|c: char| c.is_whitespace() || "(),;:".contains(c))
+                .find(|path| found.visible_set().contains(*path));
+            let path = named.unwrap_or(test.path());
+            if default_severity == "error" && path == test.path() && offline_errors.contains(path) {
+                return;
+            }
+            let mut cause = message.replace(test.path(), "<subject>");
+            if let Some(story) = test.story_path() {
+                cause = cause.replace(story, "<subject>");
+            }
+            let source = named.filter(|p| *p != test.path() && Some(*p) != test.story_path());
+            let key = (code.to_string(), source.map(str::to_string), cause);
+            let finding = causes.entry(key).or_insert_with(|| RuntimeCause {
+                path: path.to_string(),
+                severity: severity.to_string(),
+                message: message.to_string(),
+                hint: hint.map(str::to_string),
+                tests: BTreeSet::new(),
+            });
+            finding.tests.insert(test.path());
+        };
+        for refusal in checked.refusals() {
+            add(refusal.code(), "error", refusal.message(), refusal.hint());
+        }
+        for warning in checked.warnings() {
+            let detail = warning
+                .strip_prefix("Warning:")
+                .or_else(|| warning.strip_prefix("warning:"))
+                .unwrap_or(warning)
+                .trim();
+            if detail.is_empty()
+                || offline_messages.contains(&(test.path(), detail))
+                || (patch_null_suppressed && detail.contains("RFC 7396"))
+            {
+                continue;
+            }
+            add("runtime-warning", "warn", detail, None);
+        }
+    }
+    Ok(causes
+        .into_iter()
+        .map(|((code, _, _), cause)| {
+            let mut message = cause.message;
+            if cause.tests.len() > 1 {
+                message.push_str(&format!(
+                    " This finding applies to {} tests.",
+                    cause.tests.len()
+                ));
+            } else if let Some(test) = cause.tests.first().filter(|test| !message.contains(**test))
+            {
+                message.push_str(&format!(" This finding applies to {test}."));
+            }
+            let spec = DiagnosticSpec {
+                category: "runtime preflight",
+                file_path: &cause.path,
+                line: 1,
+                code: &code,
+                detail: &message,
+                fix: cause.hint.as_deref(),
+                rerun: None,
+            };
+            LintFinding::new(
+                &cause.path,
+                1,
+                &code,
+                spec.category,
+                &cause.severity,
+                &message,
+                format_diagnostic_line(&spec, &cause.severity),
+            )
+        })
+        .collect())
 }

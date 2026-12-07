@@ -1,8 +1,5 @@
 # Protected verification, architecture, CI, and Autopilot merge-gate surfaces (G2 & G4).
 /pdd.json @Serhan-Asad
-/.oxlintrc.json @Serhan-Asad
-/.dependency-cruiser.cjs @Serhan-Asad
-/.dependency-cruiser-known-violations.json @Serhan-Asad
 /.github/CODEOWNERS @Serhan-Asad
 /.github/workflows/ @Serhan-Asad
-/src/autopilot/ @Serhan-Asad
+/crates/pdd-autopilot/ @Serhan-Asad

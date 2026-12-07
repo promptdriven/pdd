@@ -30,12 +30,19 @@ impl Deref for ScopedJobReply {
     }
 }
 
-struct DependencyRetry {
+#[derive(Clone)]
+pub(super) struct DependencyRetry {
     source: SourceRecovery,
     sent: HashSet<String>,
     body: Value,
     prefer_wait_secs: Option<u64>,
     accept_sse: bool,
+}
+
+impl std::fmt::Debug for DependencyRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencyRetry").finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn add_missing_dependencies(
@@ -173,7 +180,7 @@ impl RuntimeClient {
                     ..*req
                 },
                 |_| {},
-            )?
+            )
         } else {
             self.post_job_synced(
                 req,
@@ -181,24 +188,35 @@ impl RuntimeClient {
                 dedup,
                 inline_first,
                 |_| {},
-            )?
-        };
-        let mut scoped = ScopedJobReply {
-            reply,
-            recovery: None,
-            retry_request_id: None,
+            )
         };
         // Live callers must register again before submitting a new job ID.
-        if body.get("resource_setup").is_some() {
-            return Ok(scoped);
-        }
-        let retry = DependencyRetry {
+        let live = body.get("resource_setup").is_some();
+        let retry = || DependencyRetry {
             source: source.recovery.clone(),
             sent,
             body,
             prefer_wait_secs: req.prefer_wait_secs,
             accept_sse: req.accept_sse,
         };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(mut err) => {
+                if !live && err.interrupted_job_id().is_some() {
+                    err.dependency_retry = Some(Box::new(retry()));
+                }
+                return Err(err);
+            }
+        };
+        let mut scoped = ScopedJobReply {
+            reply,
+            recovery: None,
+            retry_request_id: None,
+        };
+        if live {
+            return Ok(scoped);
+        }
+        let retry = retry();
         if let Some(doc) = scoped
             .json()
             .filter(|doc| !job_identity_conflicts(doc, req.request_id, Some(req.command)))
@@ -231,29 +249,89 @@ impl RuntimeClient {
     where
         F: FnMut(&str, Option<&Value>),
     {
-        let actual_id = initial_reply.retry_request_id();
-        let mut doc = self.wait_for_run_reply(
-            actual_id.unwrap_or(request_id),
+        let actual_id = initial_reply.retry_request_id().unwrap_or(request_id);
+        let doc = self.wait_for_run_reply(
+            actual_id,
             expected_command,
             initial_reply,
             opts,
             &mut on_progress,
         )?;
+        self.finish_scoped_job(
+            initial_reply.retry_request_id(),
+            expected_command,
+            doc,
+            initial_reply.recovery.as_ref(),
+            opts,
+            on_progress,
+        )
+    }
+
+    pub(crate) fn recover_scoped_job(
+        &self,
+        mut interruption: RuntimeHttpError,
+        command: &str,
+        opts: WaitRunOptions,
+    ) -> Result<Value, RuntimeHttpError> {
+        let Some(id) = interruption.interrupted_job_id() else {
+            return Err(interruption);
+        };
+        let doc = match self.wait_for_run_checked(
+            id,
+            Some(command),
+            None,
+            opts.deadline,
+            opts.poll_ms,
+            opts.use_wait_prefer,
+            false,
+            |_, _| {},
+        ) {
+            Ok(doc) => doc,
+            Err(err) if err.code() == "run-not-found" => {
+                interruption
+                    .message
+                    .push_str(&format!(" {}", err.message()));
+                return Err(interruption);
+            }
+            Err(err) => return Err(err),
+        };
+        self.finish_scoped_job(
+            Some(id),
+            command,
+            doc,
+            interruption.dependency_retry.as_deref(),
+            opts,
+            |_, _| {},
+        )
+    }
+
+    fn finish_scoped_job<F>(
+        &self,
+        id: Option<&str>,
+        command: &str,
+        mut doc: Value,
+        recovery: Option<&DependencyRetry>,
+        opts: WaitRunOptions,
+        on_progress: F,
+    ) -> Result<Value, RuntimeHttpError>
+    where
+        F: FnMut(&str, Option<&Value>),
+    {
         let mut repaired_id = None;
-        if let Some(retry) = initial_reply.recovery.as_ref().filter(|_| {
+        if let Some(retry) = recovery.filter(|_| {
             opts.deadline
                 .is_none_or(|deadline| Instant::now() < deadline)
         }) {
-            if let Some((id, reply)) =
-                self.retry_dependency_upload(retry, expected_command, &doc)?
+            if let Some((replacement, reply)) =
+                self.retry_dependency_upload(retry, command, &doc)?
             {
-                doc = self.wait_for_run_reply(&id, expected_command, &reply, opts, on_progress)?;
-                repaired_id = Some(id);
+                doc = self.wait_for_run_reply(&replacement, command, &reply, opts, on_progress)?;
+                repaired_id = Some(replacement);
             }
         }
-        if let (Some(id), Some(job)) = (repaired_id.as_deref().or(actual_id), doc.as_object_mut()) {
+        if let (Some(id), Some(job)) = (repaired_id.as_deref().or(id), doc.as_object_mut()) {
             job.entry("requestId")
-                .or_insert_with(|| Value::String(id.to_string()));
+                .or_insert_with(|| Value::String(id.to_owned()));
         }
         Ok(doc)
     }

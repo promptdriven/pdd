@@ -595,10 +595,11 @@ pub fn incident_fingerprint(
         .and_then(Value::as_str)
         .unwrap_or("");
     let target = normalize_signature_text(target_raw, secrets);
+    // Keys stay in sorted order so the fingerprint bytes do not change.
     let payload = json!({
-        "repo": repo,
         "bucket": cls.bucket,
         "reasonCode": cls.reason_code,
+        "repo": repo,
         "target": target,
     });
     let mut h = Sha256::new();

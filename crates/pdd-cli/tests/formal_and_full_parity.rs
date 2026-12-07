@@ -45,7 +45,7 @@ fn root_help_aligns_the_update_description() {
         let line = help.lines().find(|line| line.starts_with(command)).unwrap();
         line.len() - line[command.len()..].trim_start().len()
     };
-    let update = description_column("  pdd update [--main]");
+    let update = description_column("  pdd update");
     for neighbor in [
         "  pdd owner <file...>",
         "  pdd prove [--base REF]",
@@ -58,7 +58,7 @@ fn root_help_aligns_the_update_description() {
 #[test]
 fn unknown_command_diagnostics_also_apply_to_help_requests() {
     let cwd = tempdir().unwrap();
-    for name in ["upgrade", "statis"] {
+    for name in ["statis"] {
         for tail in [&[][..], &["--help"][..], &["-h"][..], &["-help"][..]] {
             let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
                 .arg(name)
@@ -125,8 +125,7 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
     assert!(removed_checked >= 100);
 
     // 2. Quiet aliases use the same route, options, help, and errors.
-    {
-        let (alias, name) = ("-V", "--version");
+    for (alias, name) in [("-V", "--version"), ("upgrade", "update")] {
         for tail in [&[][..], &["--main"][..], &["--help"][..], &["extra"][..]] {
             let argv = |word: &str| {
                 std::iter::once(word)
@@ -181,12 +180,14 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
             continue;
         }
         let mut argv: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
-        argv.push("--help".to_string());
-        assert_eq!(run_cli(&argv, &opts), 0, "help failed for {argv:?}");
+        if route.local != "tool" {
+            argv.push("--help".to_string());
+            assert_eq!(run_cli(&argv, &opts), 0, "help failed for {argv:?}");
 
-        let mut short_h: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
-        short_h.push("-h".to_string());
-        assert_eq!(run_cli(&short_h, &opts), 0, "-h failed for {short_h:?}");
+            let mut short_h: Vec<String> = route.prefix.iter().map(|s| (*s).to_string()).collect();
+            short_h.push("-h".to_string());
+            assert_eq!(run_cli(&short_h, &opts), 0, "-h failed for {short_h:?}");
+        }
 
         let mut help_pref = vec!["help".to_string()];
         help_pref.extend(route.prefix.iter().map(|s| (*s).to_string()));

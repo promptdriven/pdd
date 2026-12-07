@@ -130,6 +130,18 @@ impl InstallClassification {
     }
 }
 
+/// The update command for a Python install (for example `uv tool upgrade pdd-cli`).
+/// Returns `None` for other install kinds, where `pdd update` applies.
+pub fn python_update_command(
+    package_root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    package_root
+        .map(|root| classify_install_kind(root, env, None))
+        .filter(|install| install.kind == "pypi")
+        .and_then(|install| install.hint)
+}
+
 pub fn classify_install_kind(
     package_root: &Path,
     env: &BTreeMap<String, String>,
@@ -176,6 +188,17 @@ pub fn classify_install_kind(
             .expect("valid regex")
     });
     if pypi_re.is_match(&norm) {
+        static VENV_RE: OnceLock<Regex> = OnceLock::new();
+        let venv_re = VENV_RE.get_or_init(|| {
+            Regex::new(r"^(.*?)/(?:lib/[^/]+|Lib)/site-packages/").expect("valid regex")
+        });
+        let hint = match venv_re.captures(&norm) {
+            Some(c) if Path::new(&c[1]).join("uv-receipt.toml").exists() => {
+                "uv tool upgrade pdd-cli"
+            }
+            _ if norm.contains("/pipx/venvs/pdd-cli/") => "pipx upgrade pdd-cli",
+            _ => "pip install -U pdd-cli",
+        };
         return InstallClassification {
             kind: "pypi".to_string(),
             prefix: None,
@@ -184,7 +207,7 @@ pub fn classify_install_kind(
             package_name: None,
             is_legacy_unscoped: false,
             real_package_root: Some(real),
-            hint: Some("pip install -U pdd-cli".to_string()),
+            hint: Some(hint.to_string()),
         };
     }
 
@@ -534,53 +557,32 @@ pub fn npm_command_for_install(
     spec: &str,
     env: &BTreeMap<String, String>,
 ) -> NpmCommandSpec {
-    let allow_git = action == "install" && is_git_install_spec(spec);
-    if install.kind == "volta" {
+    let mut args = vec![action.to_string(), "-g".to_string()];
+    let (command, env) = if install.kind == "volta" {
         let command = install
             .npm_bin
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "npm".to_string());
-        let mut args = vec![
-            action.to_string(),
-            "-g".to_string(),
-            "--ignore-scripts".to_string(),
-        ];
-        if allow_git {
+        (command, scrub_volta_env(env, install.volta_home.as_deref()))
+    } else {
+        let prefix = install.prefix.as_deref().unwrap_or_else(|| Path::new(""));
+        args.extend([
+            "--prefix".to_string(),
+            prefix.to_string_lossy().into_owned(),
+        ]);
+        ("npm".to_string(), env.clone())
+    };
+    if action == "view" {
+        args.extend([spec, "version", "--json", "--prefer-online"].map(str::to_string));
+    } else {
+        args.push("--ignore-scripts".to_string());
+        if action == "install" && is_git_install_spec(spec) {
             args.push("--allow-git=root".to_string());
         }
-        args.push("--no-audit".to_string());
-        args.push("--no-fund".to_string());
-        args.push(spec.to_string());
-        return NpmCommandSpec {
-            command,
-            args,
-            env: scrub_volta_env(env, install.volta_home.as_deref()),
-        };
+        args.extend(["--no-audit", "--no-fund", spec].map(str::to_string));
     }
-    let prefix = install
-        .prefix
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut args = vec![
-        action.to_string(),
-        "-g".to_string(),
-        "--prefix".to_string(),
-        prefix,
-        "--ignore-scripts".to_string(),
-    ];
-    if allow_git {
-        args.push("--allow-git=root".to_string());
-    }
-    args.push("--no-audit".to_string());
-    args.push("--no-fund".to_string());
-    args.push(spec.to_string());
-    NpmCommandSpec {
-        command: "npm".to_string(),
-        args,
-        env: env.clone(),
-    }
+    NpmCommandSpec { command, args, env }
 }
 
 pub fn format_npm_install_command(install: &InstallClassification, spec: &str) -> String {

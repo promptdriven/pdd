@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdd-cli"
-version = "0.1.63"
+version = "0.1.64"
 description = "Prompt Driven Development (PDD) CLI — test and run Markdown prompts before coding, then prove real code with your coding agent"
 readme = "README.md"
 license = "MIT"
@@ -32,8 +32,10 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "Operating System :: OS Independent",
-  "Programming Language :: JavaScript",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.9",
@@ -59,9 +61,10 @@ Issues = "https://github.com/promptdriven/pdd/issues"
 pdd = "pdd_cli.cli:main"
 pdd-codex = "pdd_cli.cli:main_codex"
 pdd-claude = "pdd_cli.cli:main_claude"
+pdd-agy = "pdd_cli.cli:main_agy"
 
 [tool.setuptools]
 packages = ["pdd_cli"]
 
 [tool.setuptools.package-data]
-pdd_cli = ["_bundled/**/*", "_bundled/**/.*"]
+pdd_cli = ["_bin/*"]

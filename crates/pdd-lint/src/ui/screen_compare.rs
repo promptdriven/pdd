@@ -508,9 +508,12 @@ pub fn compare_parts(
             if let Some(f) = found {
                 let (rx, ry) = center(r.rect);
                 let (fx, fy) = center(f.rect);
-                if ((rx - fx).abs() / viewport.width) > 0.15
-                    || ((ry - fy).abs() / viewport.height) > 0.15
-                {
+                let center_outside = (rx - fx).abs() / viewport.width > 0.15
+                    || (ry - fy).abs() / viewport.height > 0.15;
+                let size_outside = r.kind == "id"
+                    && ((r.rect.width - f.rect.width).abs() / viewport.width > 0.15
+                        || (r.rect.height - f.rect.height).abs() / viewport.height > 0.15);
+                if center_outside || size_outside {
                     status = "region";
                 }
             }

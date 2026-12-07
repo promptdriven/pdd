@@ -10,6 +10,7 @@ pub(crate) mod modes;
 pub mod outcome;
 pub(crate) mod parse;
 pub mod reconcile;
+mod recovery;
 pub mod render;
 pub mod selection;
 pub mod uncited;
@@ -27,10 +28,7 @@ use crate::check::binding_plan::{
 use crate::check::concurrency::{
     declaration_cache_eligibility, pass_identity_is_valid, DEFAULT_CHECK_CONCURRENCY,
 };
-use crate::check::ergonomics::{
-    auto_reconcile_stale_if_needed, compute_eligible_targeted_slices, load_repo_check_batch,
-    select_unresolved_batch_tests,
-};
+use crate::check::ergonomics::{auto_reconcile_stale_if_needed, compute_eligible_targeted_slices};
 use crate::check::modes::{
     collect_captured_simulated_resources, run_files_preview, run_local_scenario_lint,
     run_read_mode, run_reconcile_mode, run_reconcile_stale_mode, validate_check_mode_mix,
@@ -43,7 +41,7 @@ use crate::check::outcome::{
     selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
-use crate::check::reconcile::reconcile_check_batch;
+use crate::check::recovery::prepare_retry_unresolved;
 use crate::check::render::{
     format_check_plan_lines, normalize_runtime_hints, outcome_exit_code, render_json,
     render_json_with_meta, render_text, CheckJsonMeta, CheckRowMeta,
@@ -84,12 +82,11 @@ use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::IsTerminal;
+use std::ops::ControlFlow;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
-
-const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 180;
-const DEFAULT_BATCH_TIMEOUT_SECS: u64 = 900;
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
@@ -121,6 +118,13 @@ pub struct CheckOptions {
     pub no_restart_replacement: bool,
     pub app_map: Option<String>,
     pub poll_ms: Option<u64>,
+}
+
+fn batch_report_url(rows: &[BatchRow]) -> Option<&str> {
+    rows.iter()
+        .find(|row| row.state != "passed" && row.report_url.is_some())
+        .or_else(|| rows.iter().find(|row| row.report_url.is_some()))
+        .and_then(|row| row.report_url.as_deref())
 }
 
 /// Extended options for `0.1.54` `pdd test` ergonomics & owner-local execution (`#3720`, `#3687`).
@@ -233,7 +237,12 @@ pub fn run_check_ext(
             );
             return 2;
         }
-        return run_retry_unresolved_mode(&real_root, raw_batch.trim(), ext, env);
+        return match prepare_retry_unresolved(&real_root, raw_batch.trim(), ext, env) {
+            ControlFlow::Break(exit_code) => exit_code,
+            ControlFlow::Continue((retry_tests, forwarded)) => {
+                run_check_ext(&real_root, &retry_tests, &forwarded, env)
+            }
+        };
     }
 
     if let Some(ref target) = opts.reconcile {
@@ -390,7 +399,7 @@ pub fn run_check_ext(
         .collect();
 
     let selected_tests: Vec<MatchedTest> = if let Some(ref retry_batch) = opts.retry {
-        let prev = match load_batch(&state_dir, retry_batch) {
+        let mut prev = match load_batch(&state_dir, retry_batch) {
             Ok(b) => b,
             Err(msg) => {
                 write_stderr_safe(&format!("{msg}\n"));
@@ -453,35 +462,14 @@ pub fn run_check_ext(
             .map(|r| r.test.clone())
             .collect();
         if failed_paths.is_empty() {
-            let valid_prev_url = prev.rows.iter().find_map(|r| {
-                r.report_url
-                    .as_deref()
-                    .and_then(|u| match prev.origin.as_deref() {
-                        Some(orig) => crate::client::valid_browser_link(
-                            u,
-                            orig,
-                            crate::client::BrowserLinkKind::Report,
-                        ),
-                        None => None,
-                    })
-            });
+            modes::sanitize_batch_report_links(&mut prev);
+            let valid_prev_url = batch_report_url(&prev.rows);
             if opts.json {
-                let raw = if let Some(saved) = load_batch_summary(&state_dir, retry_batch) {
-                    serde_json::to_string(&saved).unwrap_or_else(|_| {
-                        render_json(
-                            &prev.rows,
-                            Some(retry_batch),
-                            valid_prev_url.as_deref(),
-                            &[],
-                        )
-                    })
+                let raw = if let Some(mut saved) = load_batch_summary(&state_dir, retry_batch) {
+                    modes::sanitize_saved_report_links(&mut saved, prev.origin.as_deref());
+                    saved.to_string()
                 } else {
-                    render_json(
-                        &prev.rows,
-                        Some(retry_batch),
-                        valid_prev_url.as_deref(),
-                        &[],
-                    )
+                    render_json(&prev.rows, Some(retry_batch), valid_prev_url, &[])
                 };
                 let with_u = uncited::attach_uncited_to_json(&raw, 0, &state_dir, &real_root);
                 let _ = write_stdout_epipe_safe(&format!("{with_u}\n"));
@@ -489,7 +477,7 @@ pub fn run_check_ext(
                 let base_text = render_text(
                     &prev.rows,
                     Some(retry_batch),
-                    valid_prev_url.as_deref(),
+                    valid_prev_url,
                     opts.details,
                     &[],
                 );
@@ -840,13 +828,22 @@ pub fn run_check_ext(
         }
     };
 
+    let standalone_lint_deadline = if opts.lint_only {
+        opts.lint_deadline(
+            Instant::now(),
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        )
+    } else {
+        None
+    };
+
     // Capacity / maintenance & feature negotiation check.
     let (capacity_info, capacity_definitive): (Option<CapacityInfo>, bool) =
         match check_capacity_with_maintenance(
             &client,
             &mut maint_state,
             if opts.lint_only { "lint" } else { "check" },
-            None,
+            standalone_lint_deadline,
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -980,9 +977,14 @@ pub fn run_check_ext(
         }
         req_obj.insert("lazy_interfaces".to_string(), Value::Bool(true));
 
-        let timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS));
-        let deadline = Instant::now() + timeout;
-        let (req_id, reply) = loop {
+        let deadline = standalone_lint_deadline.or_else(|| opts.run_deadline(Instant::now(), None));
+        let wait = WaitRunOptions {
+            deadline,
+            poll_ms: opts.poll_ms,
+            use_wait_prefer: supports_wait_prefer,
+            use_sse_events: supports_sse_events,
+        };
+        let (req_id, job) = loop {
             let attempt_id = Uuid::new_v4().to_string();
             if let Some(ref mut sg) = slot {
                 sg.record_request_id(&attempt_id);
@@ -1004,6 +1006,9 @@ pub fn run_check_ext(
                 !supports_blob_sync,
             ) {
                 Ok(r) => r,
+                Err(e) if e.interrupted_job_id().is_some() => {
+                    break (attempt_id, client.recover_scoped_job(e, "lint", wait));
+                }
                 Err(e) => {
                     if e.code() == "transport-error" {
                         return emit_unreachable_runtime_outcome(
@@ -1020,7 +1025,7 @@ pub fn run_check_ext(
                 }
             };
             if let Some(maint) = extract_post_maintenance(&r) {
-                if let Err(err) = maint_state.wait_or_abort(&maint, "lint", false, Some(deadline)) {
+                if let Err(err) = maint_state.wait_or_abort(&maint, "lint", false, deadline) {
                     return emit_maintenance_runtime_outcome(
                         &selected_tests,
                         opts.max_calls,
@@ -1034,20 +1039,10 @@ pub fn run_check_ext(
                 }
                 continue;
             }
-            break (attempt_id, r);
+            let job = client.wait_for_scoped_job(&attempt_id, "lint", &r, wait, |_, _| {});
+            break (attempt_id, job);
         };
-        let job = match client.wait_for_scoped_job(
-            &req_id,
-            "lint",
-            &reply,
-            WaitRunOptions {
-                deadline: Some(deadline),
-                poll_ms: opts.poll_ms,
-                use_wait_prefer: supports_wait_prefer,
-                use_sse_events: supports_sse_events,
-            },
-            |_, _| {},
-        ) {
+        let job = match job {
             Ok(doc) => doc,
             Err(e) => {
                 if let Some(ref mut sg) = slot {
@@ -1110,13 +1105,7 @@ pub fn run_check_ext(
         && !live_local_enabled
         && !captured.recovery.has_extra();
     let single_attempt = opts.no_restart_replacement || live_local_enabled;
-    let batch_deadline = Instant::now()
-        + Duration::from_secs(
-            opts.batch_timeout_secs
-                .unwrap_or(DEFAULT_BATCH_TIMEOUT_SECS),
-        );
-    let per_test_timeout =
-        Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS));
+    let batch_deadline = opts.batch_deadline(Instant::now());
 
     let clause_index = index_clause_table(captured.clauses());
     let clause_table_json: Option<Value> =
@@ -1201,7 +1190,7 @@ pub fn run_check_ext(
         let decl_cacheable = story_cacheable[idx];
         let story_sha = &story_footprints[idx];
 
-        if Instant::now() >= batch_deadline {
+        if batch_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let mut row = empty_batch_row(test, "unknown", cap);
             row.reason_code = Some("batch-timeout".to_string());
             row.reason = Some("Batch timeout reached before starting this Story.".to_string());
@@ -1305,8 +1294,13 @@ pub fn run_check_ext(
             }
 
             let req_body = Value::Object(req_obj.clone());
-            let step_deadline = (Instant::now() + per_test_timeout).min(batch_deadline);
-            let first_reply = match worker_client.post_scoped_job(
+            let wait = WaitRunOptions {
+                deadline: opts.run_deadline(Instant::now(), batch_deadline),
+                poll_ms: opts.poll_ms,
+                use_wait_prefer: supports_wait_prefer,
+                use_sse_events: supports_sse_events,
+            };
+            let first_reply = worker_client.post_scoped_job(
                 &MultipartJobRequest {
                     command: "check",
                     request_id: &req_id,
@@ -1319,40 +1313,24 @@ pub fn run_check_ext(
                 supports_blob_sync,
                 supports_source_upload,
                 !supports_blob_sync && selected_tests.len() <= 1,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    if e.is_retryable() {
-                        contended = true;
-                    }
-                    if let Some(ref b) = bridge {
-                        b.close(worker_client, None);
-                    }
-                    if let Ok(mut g) = slot_mutex.lock() {
-                        if let Some(ref mut sg) = *g {
-                            sg.keep_uncertain();
-                        }
-                    }
-                    break post_error_batch_row(
-                        test,
-                        cap,
-                        &e,
-                        &all_req_ids,
-                        started.elapsed().as_secs_f64(),
-                        restarted_once,
-                    );
-                }
-            };
-            if first_reply.status() == 429 || first_reply.status() == 503 {
+            );
+            if first_reply
+                .as_ref()
+                .is_ok_and(|reply| matches!(reply.status(), 429 | 503))
+            {
                 contended = true;
             }
-            if let Some(maint) = extract_post_maintenance(&first_reply) {
+            if let Some(maint) = first_reply
+                .as_ref()
+                .ok()
+                .and_then(|reply| extract_post_maintenance(reply))
+            {
                 if let Some(ref b) = bridge {
                     b.close(worker_client, None);
                 }
                 let plan = shared_maint
                     .lock()
-                    .map(|mut m| m.plan_wait_or_abort(&maint, "check", true, Some(batch_deadline)));
+                    .map(|mut m| m.plan_wait_or_abort(&maint, "check", true, batch_deadline));
                 match plan {
                     Ok(Ok(sleep_dur)) => {
                         if !sleep_dur.is_zero() {
@@ -1385,7 +1363,11 @@ pub fn run_check_ext(
                 }
             }
 
-            let reply = if sent_clause_table && is_clause_table_invalid_request(&first_reply) {
+            let reply = if sent_clause_table
+                && first_reply
+                    .as_ref()
+                    .is_ok_and(|reply| is_clause_table_invalid_request(reply))
+            {
                 omit_clause_table = true;
                 write_stderr_safe(
                     "Note: runtime rejected clause_table (invalid-request); retrying without clause citations.\n",
@@ -1412,7 +1394,7 @@ pub fn run_check_ext(
                 req_obj.remove("clause_table");
                 req_obj.insert("requestId".to_string(), Value::String(req_id.clone()));
                 let retry_body = Value::Object(req_obj);
-                match worker_client.post_scoped_job(
+                worker_client.post_scoped_job(
                     &MultipartJobRequest {
                         command: "check",
                         request_id: &req_id,
@@ -1425,89 +1407,100 @@ pub fn run_check_ext(
                     supports_blob_sync,
                     supports_source_upload,
                     !supports_blob_sync && selected_tests.len() <= 1,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if let Some(ref b) = bridge {
-                            b.close(worker_client, None);
-                        }
-                        if let Ok(mut g) = slot_mutex.lock() {
-                            if let Some(ref mut sg) = *g {
-                                sg.keep_uncertain();
-                            }
-                        }
-                        break post_error_batch_row(
-                            test,
-                            cap,
-                            &e,
-                            &all_req_ids,
-                            started.elapsed().as_secs_f64(),
-                            restarted_once,
-                        );
-                    }
-                }
+                )
             } else {
                 first_reply
             };
 
-            let job_res = if let Some(ref b) = bridge {
-                let init_state = reply
-                    .json()
-                    .and_then(|v| v.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let r = if matches!(reply.status(), 200 | 202)
-                    && matches!(init_state, "queued" | "running")
-                {
-                    b.service_until_job_ends(
-                        worker_client,
-                        &req_id,
-                        prompt_terminal_write_confirmation,
-                    )
-                    .map_err(|e| crate::client::RuntimeHttpError::new(3, e.code(), e.message()))
-                } else {
-                    worker_client.wait_for_scoped_job(
-                        &req_id,
-                        "check",
-                        &reply,
-                        WaitRunOptions {
-                            deadline: Some(step_deadline),
-                            poll_ms: opts.poll_ms,
-                            use_wait_prefer: supports_wait_prefer,
-                            use_sse_events: supports_sse_events,
-                        },
-                        |_, _| {},
-                    )
-                };
-                b.close(worker_client, None);
-                r
-            } else {
-                let mut last_stage_key = String::new();
-                let test_name = test.path();
-                worker_client.wait_for_scoped_job(
-                    &req_id,
-                    "check",
-                    &reply,
-                    WaitRunOptions {
-                        deadline: Some(step_deadline),
-                        poll_ms: opts.poll_ms,
-                        use_wait_prefer: supports_wait_prefer,
-                        use_sse_events: supports_sse_events,
-                    },
-                    |ev_name, doc_opt| {
-                        if ev_name == "progress" {
-                            if let Some(doc) = doc_opt {
-                                if let Some((key, line)) = format_sse_stage_progress(test_name, doc)
-                                {
-                                    if key != last_stage_key {
-                                        last_stage_key = key;
-                                        write_stderr_safe(&format!("Progress: {line}\n"));
-                                    }
+            let job_res = match reply {
+                Err(post_error) => {
+                    // A live run can be blocked on its local command bridge. Plain
+                    // polling would leave commands unserviced, so close the bridge
+                    // and keep the original interruption for live runs.
+                    let recovered = if bridge.is_none() {
+                        worker_client.recover_scoped_job(post_error, "check", wait)
+                    } else {
+                        Err(post_error)
+                    };
+                    match recovered {
+                        Ok(doc) => Ok(doc),
+                        Err(err) => {
+                            if err.is_retryable() {
+                                contended = true;
+                            }
+                            if let Some(ref b) = bridge {
+                                b.close(worker_client, None);
+                            }
+                            if let Ok(mut g) = slot_mutex.lock() {
+                                if let Some(ref mut sg) = *g {
+                                    sg.keep_uncertain();
                                 }
                             }
+                            break post_error_batch_row(
+                                test,
+                                cap,
+                                &err,
+                                &all_req_ids,
+                                started.elapsed().as_secs_f64(),
+                                restarted_once,
+                            );
                         }
-                    },
-                )
+                    }
+                }
+                Ok(reply) => {
+                    if let Some(ref b) = bridge {
+                        let init_state = reply
+                            .json()
+                            .and_then(|v| v.get("state"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let result = if matches!(reply.status(), 200 | 202)
+                            && matches!(init_state, "queued" | "running")
+                        {
+                            b.service_until_job_ends(
+                                worker_client,
+                                &req_id,
+                                prompt_terminal_write_confirmation,
+                            )
+                            .map_err(|e| {
+                                crate::client::RuntimeHttpError::new(3, e.code(), e.message())
+                            })
+                        } else {
+                            worker_client.wait_for_scoped_job(
+                                &req_id,
+                                "check",
+                                &reply,
+                                wait,
+                                |_, _| {},
+                            )
+                        };
+                        b.close(worker_client, None);
+                        result
+                    } else {
+                        let mut last_stage_key = String::new();
+                        let test_name = test.path();
+                        worker_client.wait_for_scoped_job(
+                            &req_id,
+                            "check",
+                            &reply,
+                            wait,
+                            |ev_name, doc_opt| {
+                                if ev_name == "progress" {
+                                    if let Some(doc) = doc_opt {
+                                        if let Some((key, line)) =
+                                            format_sse_stage_progress(test_name, doc)
+                                        {
+                                            if key != last_stage_key {
+                                                last_stage_key = key;
+                                                write_stderr_safe(&format!("Progress: {line}\n"));
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
             };
 
             let job = match job_res {
@@ -1698,12 +1691,7 @@ pub fn run_check_ext(
     }
 
     let rows: Vec<BatchRow> = rows_slots.into_iter().flatten().collect();
-    // Prefer failing/refused/unknown row's `report_url` over first passing row's `report_url` (P2-2).
-    let first_report_url: Option<String> = rows
-        .iter()
-        .find(|r| r.state != "passed" && r.report_url.is_some())
-        .or_else(|| rows.iter().find(|r| r.report_url.is_some()))
-        .and_then(|r| r.report_url.clone());
+    let first_report_url = batch_report_url(&rows).map(str::to_owned);
 
     // Save batch, summary.json, repo state, and last-failed.json.
     let batch_record = BatchRecord {
@@ -1886,127 +1874,4 @@ pub fn run_check_ext(
         let _ = write_stdout_epipe_safe(&output);
     }
     exit_code
-}
-
-fn run_retry_unresolved_mode(
-    real_root: &Path,
-    batch_id: &str,
-    ext: &CheckOptionsExt,
-    env: &BTreeMap<String, String>,
-) -> i32 {
-    let state_dir = match resolve_runtime_state_dir(env, Some(real_root), true, false) {
-        Ok(d) => d,
-        Err((code, msg)) => {
-            write_stderr_safe(&format!("{msg}\n"));
-            return code;
-        }
-    };
-    let mut saved = match load_repo_check_batch(&state_dir, real_root, batch_id) {
-        Ok(b) => b,
-        Err((code, msg)) => {
-            write_stderr_safe(&format!("{msg}\n"));
-            return code;
-        }
-    };
-
-    // Reconcile the target batch first (fail-open).
-    let reconciled_batch: Value = match RuntimeClient::from_env(env) {
-        Ok(client) => match reconcile_check_batch(&client, &state_dir, batch_id) {
-            Ok(rep) => {
-                let cleared = rep
-                    .get("cleared_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let rem = rep
-                    .get("remaining_unresolved_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if cleared > 0 {
-                    write_stderr_safe(&format!(
-                        "Reconciled batch {batch_id}: {cleared} reservation{} cleared ({rem} remaining).\n",
-                        if cleared == 1 { "" } else { "s" }
-                    ));
-                }
-                if let Ok(refreshed) = load_batch(&state_dir, batch_id) {
-                    saved = refreshed;
-                }
-                rep
-            }
-            Err(e) => {
-                write_stderr_safe(&format!(
-                    "Warning: reconciliation for batch {batch_id} skipped ({}); continuing retry.\n",
-                    e.message()
-                ));
-                serde_json::json!({ "batch": batch_id, "skipped": true, "error": e.message() })
-            }
-        },
-        Err(e) => {
-            write_stderr_safe(&format!(
-                "Warning: reconciliation for batch {batch_id} skipped ({}); continuing retry.\n",
-                e.message()
-            ));
-            serde_json::json!({ "batch": batch_id, "skipped": true, "error": e.message() })
-        }
-    };
-
-    let selection = select_unresolved_batch_tests(&state_dir, &saved);
-    if !selection.invalid_paths.is_empty() {
-        write_stderr_safe(&format!(
-            "Saved batch {batch_id} contains unsafe scenario path(s): {}.\n",
-            selection.invalid_paths.join(", ")
-        ));
-        return 2;
-    }
-
-    if selection.all_passed {
-        let msg =
-            format!("Batch {batch_id} has no unresolved or failed scenarios to retry. 0 AI calls.");
-        if ext.base.json {
-            let payload = serde_json::json!({
-                "batch": Value::Null,
-                "retried_from": batch_id,
-                "repo": real_root.to_string_lossy(),
-                "exit_code": 0,
-                "ai_calls": 0,
-                "retry_tests": [],
-                "passed_tests": selection.passed_tests,
-                "skipped_passed_tests": selection.passed_tests,
-                "reconciled_batch": reconciled_batch,
-                "summary_line": msg,
-            });
-            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-        } else {
-            let _ = write_stdout_epipe_safe(&format!("{msg}\n"));
-        }
-        return 0;
-    }
-
-    // Also auto-reconcile any other stale repo batches before dispatching retry batch.
-    if let Ok(client) = RuntimeClient::from_env(env) {
-        let _ = auto_reconcile_stale_if_needed(&client, &state_dir, real_root, Some(batch_id), env);
-    }
-
-    write_stderr_safe(&format!(
-        "Retrying {} non-passed scenario{} from batch {batch_id} (skipping {} passed): {}\n",
-        selection.retry_tests.len(),
-        if selection.retry_tests.len() == 1 {
-            ""
-        } else {
-            "s"
-        },
-        selection.skipped_count,
-        selection.retry_tests.join(", ")
-    ));
-
-    let forwarded = CheckOptionsExt {
-        base: CheckOptions {
-            retry: None,
-            ..ext.base.clone()
-        },
-        retry_unresolved: None,
-        live_local: LiveLocalOptions::default(),
-        skip_auto_reconcile: true,
-        suppress_stdout: false,
-    };
-    run_check_ext(real_root, &selection.retry_tests, &forwarded, env)
 }

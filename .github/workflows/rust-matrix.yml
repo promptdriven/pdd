@@ -1,33 +1,12 @@
 name: Rust 5-Platform Matrix
 
 on:
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "bin/**"
-      - "src/shared/native-launcher.mjs"
-      - ".github/workflows/rust-matrix.yml"
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "bin/**"
-      - "src/shared/native-launcher.mjs"
-      - ".github/workflows/rust-matrix.yml"
+  # Called by ci.yml (`native`) on every PR, merge-queue run and push to main; also runnable by hand.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: rust-matrix-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-native:
@@ -150,22 +129,26 @@ jobs:
           "$bin_dir/pdd-claude${ext}" --pdd-help >/dev/null
           "$bin_dir/pdd-agy${ext}" --pdd-help >/dev/null
 
-      - name: Set up Node for launcher and PDD_USE_JS=1 rollback smoke test
+      - name: Set up Node for the npm launcher smoke test
         if: ${{ matrix.can_run_native }}
         uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - name: Verify thin launcher native path and PDD_USE_JS=1 instant rollback
+      - name: Verify the npm launcher runs the native binaries
         if: ${{ matrix.can_run_native }}
         shell: bash
         run: |
           set -euo pipefail
-          native_dir="$PWD/target/${{ matrix.target }}/release"
-          rust_ver="$(PDD_NATIVE_BIN_DIR="$native_dir" PDD_REQUIRE_RUST=1 node bin/pdd.mjs --version)"
-          js_ver="$(PDD_NATIVE_BIN_DIR="$native_dir" PDD_USE_JS=1 node bin/pdd.mjs --version)"
-          echo "launcher(rust)=$rust_ver launcher(PDD_USE_JS=1)=$js_ver"
-          test "$rust_ver" = "$js_ver"
+          export PDD_NATIVE_BIN_DIR="$PWD/target/${{ matrix.target }}/release"
+          test "$(node bin/pdd.mjs --version)" = "$("$PDD_NATIVE_BIN_DIR/pdd${{ matrix.ext }}" --version)"
+          for bin in pdd-codex pdd-claude pdd-agy; do node "bin/$bin.mjs" --pdd-help >/dev/null; done
+
+      - name: Verify Cloud tool subcommands with fake tool binaries and leases
+        if: ${{ matrix.platform_key == 'linux-x64-musl' }}
+        run: |
+          PDD_TEST_NATIVE_DIR="$PWD/target/${{ matrix.target }}/release" \
+            node --test test/cloud-tool-subcommands.test.mjs
 
       - name: Stage binaries and checksums
         shell: bash

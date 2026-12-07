@@ -26,7 +26,7 @@ use pdd_lint::ai_lint::{
     verifier_json_schema, verify_candidate_findings, write_ai_lint_cache, AdaptiveAiLintRequest,
     AdaptiveAiLintResult, AiLintModelRunner, VerifierDecision, AI_LINT_MODES, MAX_AI_LINT_FINDINGS,
 };
-use pdd_lint::runner::{run_local_lint_buffered, run_local_lint_with_no_git, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_buffered, run_local_lint_with_options, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
@@ -1618,7 +1618,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         include_svg: true,
         include_upstream: false,
     };
-    run_local_lint_with_no_git(&req, no_git)
+    run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

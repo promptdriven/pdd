@@ -12,7 +12,7 @@
 use pdd_cli::{parse_argv, render_help};
 use pdd_core::prompt_meta::prose_sha256;
 use pdd_lint::vector_export::{export_formal_vectors, VectorExportOptions};
-use pdd_prove::formal::inspect_formal_file_binding_with_declared;
+use pdd_prove::formal::inspect_formal_file_binding;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -320,6 +320,11 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         "tests/declared_only.formal.test.mjs",
         "// bound via verify.formal_targets\nconsole.log('ok');\n",
     );
+    write_file(
+        &repo,
+        "pdd.json",
+        r#"{ "verify": { "formal_targets": ["src/calc/core.py"] } }"#,
+    );
 
     let all_files: Vec<String> = [
         "src/calc/__init__.py",
@@ -338,7 +343,7 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         "tests/test_backslash_formal.py",
         "tests/cross_lang.formal.test.mjs",
     ] {
-        let b = inspect_formal_file_binding_with_declared(&repo, f, &[], Some(&all_files), None);
+        let b = inspect_formal_file_binding(&repo, f, &[], Some(&all_files));
         assert!(b.code_bound, "expected code_bound for {f}: {b:?}");
         assert!(
             b.imported_production_modules
@@ -348,21 +353,16 @@ fn item2_3828_formal_multiline_python_subprocess_and_declared_targets() {
         );
     }
 
-    let declared = vec!["src/calc/core.py".to_string()];
-    let b_decl = inspect_formal_file_binding_with_declared(
+    // `verify.formal_targets` is not binding evidence: a file with no import or subprocess
+    // reference to production code stays a spec model (#3861).
+    let b_decl = inspect_formal_file_binding(
         &repo,
         "tests/declared_only.formal.test.mjs",
         &[],
         Some(&all_files),
-        Some(&declared),
     );
-    assert!(
-        b_decl.code_bound,
-        "expected code_bound for declared target: {b_decl:?}"
-    );
-    assert!(b_decl
-        .imported_production_modules
-        .contains(&"src/calc/core.py".to_string()));
+    assert!(!b_decl.code_bound, "{b_decl:?}");
+    assert!(b_decl.imported_production_modules.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +498,39 @@ fn item3_3825_vector_export_help_visibility_and_step_chain_preservation() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn lint_refuses_invalid_workspace_policy() {
+    let tmp = tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    init_git(&dir);
+    write_file(&dir, "prompts/hello.prompt.md", "# Hello\n\nSay hello.\n");
+    for (policy, expected) in [
+        ("{invalid", 2),
+        (r#"{"allowed_paths":"prompts/"}"#, 2),
+        (r#"{"allowed_paths":["prompts/"]}"#, 0),
+    ] {
+        write_file(&dir, "pdd-workspace.json", policy);
+        let (code, out, err) = run_pdd(&dir, &["lint"], &[]);
+        assert_eq!(code, expected, "{out}\n{err}");
+        if expected == 2 {
+            assert!(err.contains("workspace-config-invalid"), "{err}");
+            for args in [&["lint", "--json"][..], &["lint", "--local", "--json"][..]] {
+                let (json_code, json_out, json_err) = run_pdd(&dir, args, &[]);
+                assert_eq!(json_code, 2, "{json_out}\n{json_err}");
+                assert!(json_err.is_empty(), "{json_err}");
+                let doc: Value = serde_json::from_str(&json_out).expect("lint failure JSON");
+                assert_eq!(doc["schema_version"], "pdd.local-lint.v1");
+                assert_eq!(doc["exit_code"], 2);
+                assert_eq!(doc["ok"], false);
+                assert!(doc["problems"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace-config-invalid"));
+            }
+        }
+    }
+}
+
+#[test]
 fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_story() {
     let tmp = tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
@@ -508,7 +541,17 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
             serde_json::to_string_pretty(&json!({
                 "status": "draft",
                 "prose_sha256": sha,
-                "entries": [{ "operation": "calc", "input_schema": { "type": "object" }, "result_schema": { "type": "object" }, "errors": [] }],
+                "entries": [{
+                    "operation": "calc",
+                    "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+                    "result_schema": {
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" }, "subtotal": { "type": "integer" }, "total": { "type": "integer" } },
+                        "required": ["ok", "subtotal", "total"],
+                        "additionalProperties": false
+                    },
+                    "errors": []
+                }],
                 "calls": [],
                 "resources": [],
                 "limits": { "max_steps": 1, "max_model_calls": 1 }
@@ -528,34 +571,30 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         "user_stories/invoice.md",
         "# Invoice\n\n## Acceptance criteria\n\n1. Total equals subtotal + 1.\n",
     );
-    write_file(
-        &dir,
-        "tests/invoice.json",
-        &serde_json::to_string_pretty(&json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": "user_stories/invoice.md",
-            "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
-            "initial_world": {},
-            "steps": [{
-                "step_id": "s1",
-                "entry_path": "prompts/invoice.prompt.md",
-                "operation": "calc",
-                "input": {},
-                "checks": [{
-                    "criterion_id": "AC1",
-                    "target": "result",
-                    "path": "",
-                    "op": "integer_relation",
-                    "value": {
-                        "compare": "eq",
-                        "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
-                        "right": { "field": "/total" }
-                    }
-                }]
+    let mut compiled_invoice = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/invoice.md",
+        "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
+        "initial_world": {},
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/invoice.prompt.md",
+            "operation": "calc",
+            "input": {},
+            "checks": [{
+                "criterion_id": "AC1",
+                "target": "result",
+                "path": "",
+                "op": "integer_relation",
+                "value": {
+                    "compare": "eq",
+                    "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
+                    "right": { "field": "/total" }
+                }
             }]
-        }))
-        .unwrap(),
-    );
+        }]
+    });
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(
         &dir,
         "runtime/user_stories/nested.md",
@@ -578,7 +617,7 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         }))
         .unwrap(),
     );
-    // Nested Short JSON scenario omitting story_path must ALSO trigger pdd-no-story.
+    // Short JSON infers its Story. Its invalid relation must be refused by the compiler.
     write_file(
         &dir,
         "runtime/user_stories/nested_short.md",
@@ -593,7 +632,11 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
                 "id": "s1",
                 "op": "calc",
                 "input": {},
-                "checks": [["AC1", "result", "/ok", "=", true]]
+                "checks": [["AC1", "result", "", "integer_relation", {
+                    "compare": "eq",
+                    "left": { "sum": [{ "field": "subtotal" }, { "integer": 1 }] },
+                    "right": { "field": "/total" }
+                }]]
             }]
         }))
         .unwrap(),
@@ -613,43 +656,29 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         }),
         "missing compiled pdd-no-story: {problems:?}"
     );
-    assert!(
-        problems.iter().any(|p| p.as_str().is_some_and(|s| s
-            .contains("runtime/tests/nested_short.json")
-            && s.contains("pdd-no-story"))),
-        "missing Short JSON pdd-no-story: {problems:?}"
-    );
+    let findings = bad_doc["findings"].as_array().unwrap();
+    assert!(!findings
+        .iter()
+        .any(|f| f["path"] == "runtime/tests/nested_short.json" && f["code"] == "pdd-no-story"));
 
-    // Fix all 4 -> offline pdd lint passes cleanly!
+    for path in ["tests/invoice.json", "runtime/tests/nested_short.json"] {
+        assert!(
+            findings.iter().any(|f| {
+                f["path"] == path
+                    && f["code"] == "compact-scenario-compile"
+                    && f["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("integer_relation"))
+            }),
+            "missing integer_relation refusal for {path}: {findings:?}"
+        );
+    }
+
+    // Correcting each input clears the lint errors.
+    compiled_invoice["steps"][0]["checks"][0]["value"]["left"]["sum"] =
+        json!([{ "field": "/subtotal" }, { "integer": "1" }]);
+    write_file(&dir, "tests/invoice.json", &compiled_invoice.to_string());
     write_file(&dir, "prompts/invoice.prompt.md", &make_prompt(&real_sha));
-    write_file(
-        &dir,
-        "tests/invoice.json",
-        &serde_json::to_string_pretty(&json!({
-            "schema_version": "prompt-runtime.program-scenario.v1",
-            "story_path": "user_stories/invoice.md",
-            "criteria": [{ "id": "AC1", "text": "Total equals subtotal + 1." }],
-            "initial_world": {},
-            "steps": [{
-                "step_id": "s1",
-                "entry_path": "prompts/invoice.prompt.md",
-                "operation": "calc",
-                "input": {},
-                "checks": [{
-                    "criterion_id": "AC1",
-                    "target": "result",
-                    "path": "",
-                    "op": "integer_relation",
-                    "value": {
-                        "compare": "eq",
-                        "left": { "sum": [{ "field": "/subtotal" }, { "integer": "1" }] },
-                        "right": { "field": "/total" }
-                    }
-                }]
-            }]
-        }))
-        .unwrap(),
-    );
     write_file(
         &dir,
         "runtime/tests/nested.json",
@@ -672,7 +701,6 @@ fn item4_3821_offline_lint_catches_interface_stale_integer_relation_and_nested_s
         &dir,
         "runtime/tests/nested_short.json",
         &serde_json::to_string_pretty(&json!({
-            "story_path": "runtime/user_stories/nested_short.md",
             "entry_path": "prompts/invoice.prompt.md",
             "steps": [{
                 "id": "s1",
@@ -714,6 +742,10 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
     .flatten()
     .find(|p| Path::new(p).is_file());
     let Some(chrome_path) = chrome else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SKIP #3823 browser checks: Chrome/Chromium unavailable (set PDD_CHROME_PATH)"
+        );
         return;
     };
 
@@ -723,8 +755,19 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 1200\">\n  <rect id=\"header\" x=\"20\" y=\"20\" width=\"360\" height=\"80\" fill=\"#222\"/>\n  <text x=\"40\" y=\"65\" fill=\"#fff\">TOP</text>\n  <line id=\"divider\" x1=\"20\" y1=\"600\" x2=\"380\" y2=\"600\" stroke=\"#111\" stroke-width=\"4\"/>\n  <rect id=\"footer\" x=\"20\" y=\"1080\" width=\"360\" height=\"80\" fill=\"#222\"/>\n  <text x=\"40\" y=\"1125\" fill=\"#fff\">BOTTOM</text>\n</svg>\n",
     );
     let html = "<!doctype html><html><body style=\"margin:0;position:relative;width:400px;height:1200px;background:#fff\"><div id=\"header\" style=\"position:absolute;left:20px;top:20px;width:360px;height:80px;background:#222;color:#fff;padding:24px 20px;box-sizing:border-box\">TOP</div><svg style=\"position:absolute;left:0;top:0;width:400px;height:1200px;overflow:visible\" viewBox=\"0 0 400 1200\"><line id=\"divider\" x1=\"20\" y1=\"600\" x2=\"380\" y2=\"600\" stroke=\"#111\" stroke-width=\"4\"/></svg><div id=\"footer\" style=\"position:absolute;left:20px;top:1080px;width:360px;height:80px;background:#222;color:#fff;padding:24px 20px;box-sizing:border-box\">BOTTOM</div></body></html>";
-    let (origin, stop, handle) = spawn_http_server(move |_req, stream| {
-        send_http(stream, "200 OK", "text/html; charset=utf-8", html);
+    let long_html = include_str!("../../../test/fixtures/screen-compare/long-mobile.html");
+    write_file(
+        &dir,
+        "long-mobile.ui.svg",
+        include_str!("../../../test/fixtures/screen-compare/long-mobile.ui.svg"),
+    );
+    let (origin, stop, handle) = spawn_http_server(move |req, stream| {
+        let page = if req.starts_with("GET /long ") {
+            long_html
+        } else {
+            html
+        };
+        send_http(stream, "200 OK", "text/html; charset=utf-8", page);
     });
 
     let url = format!("{origin}/");
@@ -738,6 +781,24 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
             "--drawing",
             "tall.ui.svg",
             "--full-page",
+            "--json",
+        ],
+        &[
+            ("PDD_CHROME_PATH", &chrome_path),
+            ("PDD_RUNTIME_URL", "invalid-offline"),
+            ("PDD_STATE_DIR", &state_str),
+        ],
+    );
+    let (code_long, out_long, err_long) = run_pdd(
+        &dir,
+        &[
+            "test",
+            "--screen",
+            &format!("{origin}/long"),
+            "--drawing",
+            "long-mobile.ui.svg",
+            "--full-page",
+            "--look",
             "--json",
         ],
         &[
@@ -762,6 +823,15 @@ fn item4_3823_screen_full_page_and_svg_line_bounds() {
     assert!(rows
         .iter()
         .any(|r| r["part"] == "#footer" && r["status"] == "pass"));
+
+    let long_report: Value = serde_json::from_str(&out_long)
+        .unwrap_or_else(|error| panic!("{error}: {out_long} {err_long}"));
+    let long_rows = long_report["rows"].as_array().unwrap();
+    let row_status =
+        |part: &str| &long_rows.iter().find(|row| row["part"] == part).unwrap()["status"];
+    assert_eq!(row_status("#header look"), "look", "{out_long}");
+    assert_eq!(code_long, 1, "{out_long} {err_long}");
+    assert_eq!(row_status("#footer"), "region", "{out_long}");
 }
 
 // ---------------------------------------------------------------------------

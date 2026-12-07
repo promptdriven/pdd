@@ -115,7 +115,6 @@ pub struct UpdateTarget {
     pub version: Option<String>,
     pub sha: Option<String>,
     pub npm_spec: Option<String>,
-    pub fallback_spec: Option<String>,
     pub spec: String,
 }
 
@@ -242,7 +241,6 @@ fn resolve_release_update_target_with_release(
         .ok_or_else(|| "Could not find a valid PDD release tag".to_string())?;
     let release_obj = find_picked_release_object(&payload, &picked.tag);
     let npm_spec = format!("@promptdriven/pdd@{}", picked.version);
-    let fallback_spec = format!("github:promptdriven/pdd#{}", picked.tag);
     Ok((
         UpdateTarget {
             channel: "release".to_string(),
@@ -250,7 +248,6 @@ fn resolve_release_update_target_with_release(
             version: Some(picked.version),
             sha: None,
             npm_spec: Some(npm_spec.clone()),
-            fallback_spec: Some(fallback_spec),
             spec: npm_spec,
         },
         release_obj,
@@ -267,43 +264,11 @@ pub fn resolve_release_update_target(
         .map(|(target, _)| target)
 }
 
-pub fn resolve_main_commit_target(
-    env: &BTreeMap<String, String>,
-    cwd: &Path,
-    fetch_override: Option<GithubFetchFn<'_>>,
-    spawn_override: Option<ProbeSpawnFn<'_>>,
-) -> Result<UpdateTarget, String> {
-    static SHA_RE: OnceLock<Regex> = OnceLock::new();
-    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("valid regex"));
-    let payload = query_github_json(
-        "repos/promptdriven/pdd/commits/main",
-        env,
-        cwd,
-        fetch_override,
-        spawn_override,
-    )?;
-    let sha = payload
-        .get("sha")
-        .and_then(|v| v.as_str())
-        .filter(|s| sha_re.is_match(s))
-        .ok_or_else(|| "Could not read promptdriven/pdd main commit".to_string())?
-        .to_string();
-    let spec = format!("github:promptdriven/pdd#{sha}");
-    Ok(UpdateTarget {
-        channel: "main".to_string(),
-        r#ref: sha.clone(),
-        version: None,
-        sha: Some(sha),
-        npm_spec: None,
-        fallback_spec: None,
-        spec,
-    })
-}
-
 struct NpmActionResult {
     ok: bool,
     raw: String,
     detail: String,
+    stdout: String,
 }
 
 fn run_npm_action(
@@ -315,7 +280,20 @@ fn run_npm_action(
     env: &BTreeMap<String, String>,
     timeout_ms: u64,
 ) -> NpmActionResult {
-    let invocation = npm_command_for_install(install, action, spec, env);
+    let repairing = action == "repair";
+    let mut invocation = npm_command_for_install(
+        install,
+        if repairing { "install" } else { action },
+        spec,
+        env,
+    );
+    // The native program lives in an optional platform package. Ask for it on every install,
+    // so an `omit=optional` npm config cannot leave the updated pdd without it.
+    if repairing || action == "install" {
+        invocation
+            .args
+            .insert(invocation.args.len() - 1, "--include=optional".to_string());
+    }
     let res = spawn_fn(
         &invocation.command,
         &invocation.args,
@@ -339,7 +317,132 @@ fn run_npm_action(
     } else {
         first.lines().next().unwrap_or(first).to_string()
     };
-    NpmActionResult { ok, raw, detail }
+    NpmActionResult {
+        ok,
+        raw,
+        detail,
+        stdout: res.stdout().to_string(),
+    }
+}
+
+fn is_usable_platform_binary(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::with_capacity(64);
+    if file.take(64).read_to_end(&mut header).is_err() || header.len() < 4 {
+        return false;
+    }
+    if header.starts_with(b"#!") {
+        return true;
+    }
+    match std::env::consts::OS {
+        "linux" => {
+            let machine = if cfg!(target_arch = "x86_64") {
+                0x3e
+            } else {
+                0xb7
+            };
+            header.len() == 64
+                && header.starts_with(b"\x7fELF")
+                && header[5] == 1
+                && u16::from_le_bytes([header[18], header[19]]) == machine
+        }
+        "macos" => {
+            header.len() >= 32
+                && !header.starts_with(b"\x7fELF")
+                && !header.starts_with(b"MZ")
+                && is_native_binary_magic(&[header[0], header[1], header[2], header[3]])
+        }
+        "windows" => header.len() == 64 && header.starts_with(b"MZ"),
+        _ => false,
+    }
+}
+
+// Match the npm launcher's platform packages. A caller's executable override is not
+// evidence that the npm installation itself has its native runtime.
+fn npm_native_installed(package: &Path) -> Option<bool> {
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        ("windows", "x86_64") => ("win32-x64", "pdd.exe"),
+        _ => return None,
+    };
+    let native_name = format!("pdd-{platform}");
+    let nested = package
+        .join("node_modules/@promptdriven")
+        .join(&native_name);
+    let hoisted = package.parent().map(|parent| parent.join(&native_name));
+    let version = read_json_object_quiet(&package.join("package.json"));
+    let expected = version
+        .as_ref()
+        .and_then(|p| p.get("version"))
+        .and_then(Value::as_str);
+    let native = std::iter::once(nested)
+        .chain(hoisted)
+        .find(|native| native.join("package.json").is_file());
+    Some(native.is_some_and(|native| {
+        let manifest = read_json_object_quiet(&native.join("package.json"));
+        expected.is_some()
+            && manifest
+                .as_ref()
+                .and_then(|p| p.get("version"))
+                .and_then(Value::as_str)
+                == expected
+            && is_usable_platform_binary(&native.join("bin").join(binary))
+    }))
+}
+
+fn read_npm_release_version(
+    spawn_fn: ProbeSpawnFn<'_>,
+    install: &InstallClassification,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    static MISSING_VERSION: OnceLock<Regex> = OnceLock::new();
+    let reply = run_npm_action(
+        spawn_fn,
+        install,
+        "view",
+        "@promptdriven/pdd@latest",
+        cwd,
+        env,
+        15000,
+    );
+    if !reply.ok {
+        let missing = MISSING_VERSION.get_or_init(|| Regex::new(r"\b(?:E404|ETARGET)\b").unwrap());
+        return if missing.is_match(&reply.raw) {
+            Ok(None)
+        } else {
+            Err(reply.detail)
+        };
+    }
+    if reply.stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    // npm 10 and 11 print "x.y.z"; npm 12 prints ["x.y.z"].
+    let version = serde_json::from_str::<String>(&reply.stdout)
+        .or_else(|_| serde_json::from_str::<[String; 1]>(&reply.stdout).map(|[version]| version))
+        .ok()
+        .filter(|version| parse_release_version(version).as_deref() == Some(version.as_str()));
+    version
+        .map(Some)
+        .ok_or_else(|| "npm did not return a stable release version".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -460,7 +563,6 @@ fn parse_setup_update_output(raw_stdout: &str) -> ParsedSetupOutput {
 
 pub struct CliUpdateOptions<'a> {
     pub env: &'a BTreeMap<String, String>,
-    pub main: bool,
     pub package_root: &'a Path,
     pub current_bin: Option<&'a Path>,
     pub home: Option<&'a Path>,
@@ -487,13 +589,15 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
 fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
-    // When invoked through the npm/Node wrapper (`bin/pdd.mjs`), `PDD_LAUNCHER=npm-native`
-    // is set so `pdd update` classifies the wrapper package root (e.g. `git-checkout` or
-    // `npm-global`). Standalone native binaries never set `PDD_LAUNCHER=npm-native` and
+    // When invoked through the npm launcher (`PDD_LAUNCHER=npm-native`) or the PyPI launcher
+    // (`PDD_LAUNCHER=pypi-native`), `pdd update` classifies the launcher's package root (e.g.
+    // `git-checkout`, `npm-global` or `pypi`). Standalone native binaries set neither and
     // always resolve as `native-binary` first (preserving wave-C item 3).
-    let launched_via_npm_wrapper =
-        opts.env.get("PDD_LAUNCHER").map(String::as_str) == Some("npm-native");
-    let explicit_native = if launched_via_npm_wrapper {
+    let launched_via_package = matches!(
+        opts.env.get("PDD_LAUNCHER").map(String::as_str),
+        Some("npm-native" | "pypi-native")
+    );
+    let explicit_native = if launched_via_package {
         None
     } else {
         opts.current_bin
@@ -502,6 +606,18 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             .or_else(current_exe_if_pdd_binary)
     };
     if let Some(native_bin) = explicit_native {
+        // A pdd-cli wheel binary (`.../pdd_cli/_bin/pdd`) run directly, or through a symlink,
+        // is still a PyPI install.
+        let real_bin = fs::canonicalize(&native_bin).unwrap_or_else(|_| native_bin.clone());
+        let wheel_root = real_bin
+            .parent()
+            .and_then(|bin_dir| (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?));
+        if let Some(root) = wheel_root {
+            let install = classify_install_kind(root, opts.env, opts.uid_override);
+            if install.kind == "pypi" {
+                return (install, None);
+            }
+        }
         let real_root =
             fs::canonicalize(opts.package_root).unwrap_or_else(|_| opts.package_root.to_path_buf());
         let prefix = native_bin
@@ -739,17 +855,12 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
         }
     };
 
-    let target = if opts.main {
-        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-            .map(|t| (t, Value::Null))
-    } else {
-        resolve_release_update_target_with_release(
-            opts.env,
-            opts.cwd,
-            opts.fetch_override,
-            opts.spawn_override,
-        )
-    };
+    let target = resolve_release_update_target_with_release(
+        opts.env,
+        opts.cwd,
+        opts.fetch_override,
+        opts.spawn_override,
+    );
     let (target, release_obj) = match target {
         Ok(pair) => pair,
         Err(err) => {
@@ -780,24 +891,6 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
             };
         }
     };
-
-    if opts.main {
-        let short_sha: String = target.r#ref.chars().take(12).collect();
-        let _ = writeln!(
-            stdout,
-            "Latest promptdriven/pdd main commit: {short_sha} (installed: pdd {current_version}, {}).",
-            install.kind
-        );
-        return CliUpdateResult {
-            exit_code: 0,
-            cli_updated: false,
-            from_version: Some(current_version),
-            to_version: target.version.or(Some(target.r#ref)),
-            updated_skills: Vec::new(),
-            skipped_skills: Vec::new(),
-            failed_skills: Vec::new(),
-        };
-    }
 
     let latest_version = target
         .version
@@ -874,27 +967,6 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
             failed_skills: Vec::new(),
         }
     };
-
-    if opts.main {
-        let sha_note = resolve_main_commit_target(
-            opts.env,
-            opts.cwd,
-            opts.fetch_override,
-            opts.spawn_override,
-        )
-        .ok()
-        .map(|t| {
-            format!(
-                " (latest main commit: {})",
-                &t.r#ref[..t.r#ref.len().min(12)]
-            )
-        })
-        .unwrap_or_default();
-        let msg = format!(
-            "pdd update --main is not supported for a native binary installation ({bin_display}){sha_note}.\n  Invariant: native Rust pdd binaries are never overwritten via npm.\n  Fix: Run `pdd update` for the latest release, or build from https://github.com/promptdriven/pdd.\n  Rerun: pdd --version"
-        );
-        return fail_native(stderr, &msg, Some(current_version.clone()));
-    }
 
     let (target, release_obj) = match resolve_release_update_target_with_release(
         opts.env,
@@ -1144,12 +1216,12 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         );
     };
 
-    let target = if opts.main {
-        resolve_main_commit_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-    } else {
-        resolve_release_update_target(opts.env, opts.cwd, opts.fetch_override, opts.spawn_override)
-    };
-    let target = match target {
+    let target = match resolve_release_update_target(
+        opts.env,
+        opts.cwd,
+        opts.fetch_override,
+        opts.spawn_override,
+    ) {
         Ok(t) => t,
         Err(err) => {
             let msg = format!(
@@ -1169,15 +1241,65 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     let is_volta = install.kind == "volta";
     let legacy_volta_unscoped = is_volta
         && (install.is_legacy_unscoped || has_legacy_unscoped_pdd(&install, opts.uid_override));
-    let mut cli_updated = false;
-    let should_install = opts.main
-        || legacy_volta_unscoped
-        || target
-            .version
+    let missing_native = npm_native_installed(real_pkg_root) == Some(false);
+    let mut publishing = false;
+    let registry_version = if let Some(release) = target.version.as_deref().filter(|release| {
+        legacy_volta_unscoped || missing_native || is_newer_release(release, &current_version)
+    }) {
+        let version = match read_npm_release_version(spawn_fn, &install, opts.cwd, opts.env) {
+            Ok(version) => version,
+            // An uninstall followed by a failed install would leave no pdd, so a legacy migration still stops here.
+            Err(error) if legacy_volta_unscoped => return fail(
+                stderr,
+                &format!("pdd update could not check the npm registry ({error}). Try again in a few minutes."),
+                Some(current_version.clone()),
+                Some(current_version),
+            ),
+            // Otherwise continue with the newer of the release and installed versions and let npm report any real error.
+            Err(error) => {
+                let version = if is_newer_release(&current_version, release) {
+                    current_version.clone()
+                } else {
+                    release.to_string()
+                };
+                let _ = writeln!(stderr, "pdd update could not read the npm registry version ({error}). Continuing with pdd {version}.");
+                Some(version)
+            }
+        };
+        publishing = version
             .as_deref()
-            .is_some_and(|v| is_newer_release(v, &current_version));
+            .is_none_or(|version| is_newer_release(release, version));
+        if publishing {
+            let _ = writeln!(
+                stderr,
+                "pdd {release} is still publishing to npm. Try again in a few minutes."
+            );
+        } else if missing_native
+            && version
+                .as_deref()
+                .is_some_and(|v| is_newer_release(&current_version, v))
+        {
+            let _ = writeln!(stderr, "npm does not yet serve pdd {current_version} to restore its native engine. Try again in a few minutes.");
+            publishing = true;
+        }
+        version
+    } else {
+        None
+    };
+    let repair_current = missing_native
+        && !legacy_volta_unscoped
+        && registry_version.as_deref() == Some(&current_version);
+    let mut cli_updated = false;
+    let spec = registry_version
+        .as_deref()
+        .filter(|version| {
+            repair_current
+                || is_newer_release(version, &current_version)
+                || (legacy_volta_unscoped && !is_newer_release(&current_version, version))
+        })
+        .map(|version| format!("@promptdriven/pdd@{version}"));
 
-    if should_install {
+    if let Some(spec) = spec.as_deref() {
         if legacy_volta_unscoped {
             let uninstall = run_npm_action(
                 spawn_fn,
@@ -1193,7 +1315,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
                     "pdd update failed to remove the unscoped pdd package under Volta ({}). To migrate manually, run: {} && {} && pdd setup",
                     uninstall.detail,
                     format_npm_uninstall_command(&install),
-                    format_npm_install_command(&install, &target.spec)
+                    format_npm_install_command(&install, spec)
                 );
                 return fail(
                     stderr,
@@ -1203,20 +1325,17 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
                 );
             }
         }
-        let mut spec = target.spec.clone();
-        let mut attempt = run_npm_action(
-            spawn_fn, &install, "install", &spec, opts.cwd, opts.env, 120000,
+        let attempt = run_npm_action(
+            spawn_fn,
+            &install,
+            if repair_current { "repair" } else { "install" },
+            spec,
+            opts.cwd,
+            opts.env,
+            120000,
         );
-        if !attempt.ok && !eexist_re.is_match(&attempt.raw) {
-            if let Some(ref fb) = target.fallback_spec {
-                spec = fb.clone();
-                attempt = run_npm_action(
-                    spawn_fn, &install, "install", &spec, opts.cwd, opts.env, 120000,
-                );
-            }
-        }
         if !attempt.ok {
-            let retry_install = format_npm_install_command(&install, &spec);
+            let retry_install = format_npm_install_command(&install, spec);
             if eexist_re.is_match(&attempt.raw) {
                 let prefix_bin = install
                     .prefix
@@ -1250,9 +1369,12 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     }
 
     let base_dir = install.volta_home.as_deref().or(install.prefix.as_deref());
-    let target_pkg_root =
+    let target_pkg_root = if cli_updated {
         resolve_installed_root(Some(&install.kind), base_dir, Some(real_pkg_root))
-            .unwrap_or_else(|| real_pkg_root.to_path_buf());
+    } else {
+        None
+    }
+    .unwrap_or_else(|| real_pkg_root.to_path_buf());
     let to_version = read_json_object_quiet(&target_pkg_root.join("package.json"))
         .and_then(|p| {
             p.get("version")
@@ -1261,14 +1383,27 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         })
         .unwrap_or_else(|| {
             if cli_updated {
-                target
-                    .version
+                registry_version
                     .clone()
                     .unwrap_or_else(|| current_version.clone())
             } else {
                 current_version.clone()
             }
         });
+
+    // npm can still skip the platform package (for example a failed optional download).
+    // Without it the new pdd cannot start, so stop with the exact command that repairs it.
+    if cli_updated && npm_native_installed(&target_pkg_root) == Some(false) {
+        let fix = format!(
+            "{} --include=optional",
+            format_npm_install_command(&install, &format!("@promptdriven/pdd@{to_version}"))
+        );
+        let reason = format!("npm installed pdd {to_version}, but its matching native package is missing or unusable. Run: {fix}");
+        return CliUpdateResult {
+            cli_updated,
+            ..fail(stderr, &reason, Some(current_version), Some(to_version))
+        };
+    }
 
     let state_root = opts
         .state_home
@@ -1385,12 +1520,23 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         );
     }
 
-    if cli_updated {
-        let label = if opts.main { "main" } else { &target.r#ref };
+    if repair_current {
+        let _ = writeln!(
+            stdout,
+            "Reinstalled pdd {to_version} from npm to restore the native engine."
+        );
+    } else if cli_updated {
+        let label = if registry_version == target.version {
+            &target.r#ref
+        } else {
+            "npm"
+        };
         let _ = writeln!(
             stdout,
             "Updated pdd {current_version} -> {to_version} ({label})."
         );
+    } else if publishing {
+        let _ = writeln!(stdout, "Kept pdd {to_version}.");
     } else if updated_skills.is_empty()
         && updated_mcp.is_empty()
         && skipped_skills.is_empty()
@@ -1485,5 +1631,48 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         updated_skills,
         skipped_skills,
         failed_skills,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn npm_native_requires_a_matching_platform_package() {
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "x86_64") => "darwin-x64",
+            ("macos", "aarch64") => "darwin-arm64",
+            _ => return,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("pdd");
+        let write_executable = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_executable(&package.join("bin/native").join(platform).join("pdd"));
+        fs::write(package.join("package.json"), r#"{"version":"0.1.64"}"#).unwrap();
+        assert_eq!(npm_native_installed(&package), Some(false));
+
+        let native_name = format!("pdd-{platform}");
+        for native in [
+            temp.path().join(&native_name),
+            package.join("node_modules/@promptdriven").join(native_name),
+        ] {
+            write_executable(&native.join("bin/pdd"));
+            let manifest = native.join("package.json");
+            for invalid in [r#"{}"#, r#"{"version":"0.1.63"}"#] {
+                fs::write(&manifest, invalid).unwrap();
+                assert_eq!(npm_native_installed(&package), Some(false));
+            }
+            fs::write(&manifest, r#"{"version":"0.1.64"}"#).unwrap();
+            assert_eq!(npm_native_installed(&package), Some(true));
+            fs::remove_dir_all(native).unwrap();
+        }
     }
 }

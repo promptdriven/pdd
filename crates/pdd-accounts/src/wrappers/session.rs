@@ -104,6 +104,12 @@ impl ParsedLeadingArgs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WrapperInvocation {
+    Standalone,
+    Subcommand,
+}
+
 pub fn parse_wrapper_leading_args<F>(
     argv: &[String],
     is_known_option: F,
@@ -111,6 +117,7 @@ pub fn parse_wrapper_leading_args<F>(
     missing_eq_message: &str,
     missing_code: &str,
     exit_code: i32,
+    invocation: WrapperInvocation,
 ) -> Result<ParsedLeadingArgs, CloudAccountsError>
 where
     F: Fn(&str) -> bool,
@@ -125,7 +132,7 @@ where
             let next_is_dash_prompt = argv
                 .get(idx + 1)
                 .is_some_and(|n| n.starts_with('-') && !is_known_option(n));
-            if idx > 0 && !next_is_dash_prompt {
+            if invocation == WrapperInvocation::Standalone && idx > 0 && !next_is_dash_prompt {
                 idx += 1;
             }
             break;
@@ -808,13 +815,55 @@ pub fn read_live_codex_runtime_leases_with_options(
     let is_pid_alive: &dyn Fn(u32) -> bool = opts.is_pid_alive.unwrap_or(&default_is_pid_alive);
 
     let root = resolve_absolute(&resolve_codex_runtime_root(opts.env, opts.tmp_root));
-    if !is_safe_readable_dir(&root, expected_uid) {
+    let shared_dir = shared_codex_runtime_dir_path(opts.env, opts.tmp_root, opts.uid);
+    read_live_runtime_leases_in(
+        &root,
+        &shared_dir,
+        "pdd-codex-pin-",
+        expected_uid,
+        is_pid_alive,
+        false,
+    )
+}
+
+fn settings_file_pid_alive(
+    sessions_dir: &Path,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    expected_uid: Option<u32>,
+) -> bool {
+    if !is_safe_readable_dir(sessions_dir, expected_uid) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return false;
+    };
+    entries.flatten().any(|ent| {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        name.strip_prefix("settings-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid > 0 && is_pid_alive(pid))
+    })
+}
+
+/// Read-only scan of one wrapper runtime root: the shared session dir plus pinned
+/// `<pin_prefix>*` dirs. With `settings_pid_fallback`, a pinned dir whose lease has
+/// no `pid` (older `pdd-claude`) is live when a `sessions/settings-<pid>-*.json`
+/// names a live PID.
+pub(crate) fn read_live_runtime_leases_in(
+    root: &Path,
+    shared_dir: &Path,
+    pin_prefix: &str,
+    expected_uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    settings_pid_fallback: bool,
+) -> Vec<Value> {
+    if !is_safe_readable_dir(root, expected_uid) {
         return Vec::new();
     }
 
     let mut results = Vec::new();
-    let shared_dir = shared_codex_runtime_dir_path(opts.env, opts.tmp_root, opts.uid);
-    if is_safe_readable_dir(&shared_dir, expected_uid) {
+    if is_safe_readable_dir(shared_dir, expected_uid) {
         if let Some(meta) =
             read_safe_json_regular_file(&shared_dir.join("lease.json"), expected_uid)
         {
@@ -831,10 +880,10 @@ pub fn read_live_codex_runtime_leases_with_options(
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&root) {
+    if let Ok(entries) = fs::read_dir(root) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("pdd-codex-pin-") {
+            if !name.starts_with(pin_prefix) {
                 continue;
             }
             let pin_dir = root.join(&name);
@@ -854,6 +903,14 @@ pub fn read_live_codex_runtime_leases_with_options(
                     {
                         live_sessions = 1;
                     }
+                } else if settings_pid_fallback
+                    && settings_file_pid_alive(
+                        &pin_dir.join("sessions"),
+                        is_pid_alive,
+                        expected_uid,
+                    )
+                {
+                    live_sessions = 1;
                 }
             }
             if live_sessions > 0 {
