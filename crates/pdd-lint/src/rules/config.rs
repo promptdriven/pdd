@@ -24,11 +24,37 @@ fn is_removed_legacy_key(k: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptHealthLimits {
+    pub max_bytes: usize,
+    pub max_lines: usize,
+    pub dense_min_bytes: usize,
+    pub max_mean_prose_bytes: usize,
+    pub max_prose_chars: usize,
+    pub max_json_line_chars: usize,
+    pub min_duplicate_files: usize,
+}
+
+impl Default for PromptHealthLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 32 * 1024,
+            max_lines: 500,
+            dense_min_bytes: 16 * 1024,
+            max_mean_prose_bytes: 220,
+            max_prose_chars: 1_500,
+            max_json_line_chars: 500,
+            min_duplicate_files: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectLintConfig {
     configured: bool,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    prompt_health: PromptHealthLimits,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -45,6 +71,10 @@ impl ProjectLintConfig {
 
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
+    }
+
+    pub(crate) fn prompt_health(&self) -> PromptHealthLimits {
+        self.prompt_health
     }
 
     pub fn config_errors(&self) -> &[RawFinding] {
@@ -66,6 +96,7 @@ pub struct BaseTrustedOverrides {
     base_sha: Option<String>,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    prompt_health: PromptHealthLimits,
 }
 
 impl BaseTrustedOverrides {
@@ -84,12 +115,17 @@ impl BaseTrustedOverrides {
     pub fn rule_severities(&self) -> &HashMap<String, String> {
         &self.rule_severities
     }
+
+    pub(crate) fn prompt_health(&self) -> PromptHealthLimits {
+        self.prompt_health
+    }
 }
 
 #[derive(Default)]
 struct ConfigAccumulator {
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    prompt_health: PromptHealthLimits,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -117,6 +153,51 @@ impl ConfigAccumulator {
                 "Fix the \"lint\" configuration in {source_path} (see `pdd help lint`)"
             )),
         ));
+    }
+
+    fn merge_prompt_health(&mut self, value: &Value, source_path: &str) {
+        let Some(thresholds) = value.as_object() else {
+            self.add_config_error(
+                source_path,
+                format!("\"lint.prompt_health\" in {source_path} must be a JSON object."),
+            );
+            return;
+        };
+        for (key, value) in thresholds {
+            let limits = &mut self.prompt_health;
+            let slot = match key.as_str() {
+                "max_bytes" => &mut limits.max_bytes,
+                "max_lines" => &mut limits.max_lines,
+                "dense_min_bytes" => &mut limits.dense_min_bytes,
+                "max_mean_prose_bytes" => &mut limits.max_mean_prose_bytes,
+                "max_prose_chars" => &mut limits.max_prose_chars,
+                "max_json_line_chars" => &mut limits.max_json_line_chars,
+                "min_duplicate_files" => &mut limits.min_duplicate_files,
+                _ => {
+                    self.add_config_error(
+                        source_path,
+                        format!("Unknown \"lint.prompt_health.{key}\" in {source_path}."),
+                    );
+                    continue;
+                }
+            };
+            let min = if key == "min_duplicate_files" { 2 } else { 1 };
+            if let Some(limit) = value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .filter(|&limit| limit >= min)
+            {
+                *slot = limit;
+            } else {
+                self.add_config_error(
+                    source_path,
+                    format!(
+                        "\"lint.prompt_health.{key}\" in {source_path} must be an integer from {min} to {}.",
+                        usize::MAX
+                    ),
+                );
+            }
+        }
     }
 
     fn merge_section(&mut self, raw_lint: &Value, source_path: &str) {
@@ -190,6 +271,10 @@ impl ConfigAccumulator {
                 }
             }
         }
+
+        if let Some(value) = obj.get("prompt_health") {
+            self.merge_prompt_health(value, source_path);
+        }
     }
 
     fn finalize(self, configured: bool) -> ProjectLintConfig {
@@ -197,6 +282,7 @@ impl ConfigAccumulator {
             configured,
             disabled_rules: self.disabled_rules,
             rule_severities: self.rule_severities,
+            prompt_health: self.prompt_health,
             config_errors: self.config_errors,
             json_errors: self.json_errors,
             notes: self.notes,
@@ -317,6 +403,7 @@ pub fn load_base_trusted_lint_overrides(
         base_sha: Some(base_sha),
         disabled_rules: acc.disabled_rules,
         rule_severities: acc.rule_severities,
+        prompt_health: acc.prompt_health,
     }
 }
 
@@ -327,6 +414,10 @@ pub(crate) fn merge_base_trusted_policy(
     let mut effective_disabled = base_trusted.disabled_rules.clone();
     let mut effective_severities = base_trusted.rule_severities.clone();
     let mut untrusted: Vec<String> = Vec::new();
+
+    if lint_config.prompt_health != base_trusted.prompt_health {
+        untrusted.push("lint.prompt_health".to_string());
+    }
 
     for id in &lint_config.disabled_rules {
         if !base_trusted.disabled_rules.contains(id) {

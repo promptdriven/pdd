@@ -1,5 +1,6 @@
 pub mod config;
 pub mod diff_spotlight;
+mod prompt_health;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
@@ -9,6 +10,7 @@ use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, merge_base_trusted_policy,
 };
+use crate::rules::prompt_health::PromptHealth;
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
@@ -607,12 +609,14 @@ pub fn lint_repo_project_with_svg(
     };
     let mut effective_disabled = lint_config.disabled_rules().clone();
     let mut effective_severities = lint_config.rule_severities().clone();
+    let mut prompt_health_limits = lint_config.prompt_health();
     let mut untrusted_overrides: Vec<String> = Vec::new();
     if req.config.is_none() && req.enforce_base_trust {
         let base_trusted = load_base_trusted_lint_overrides(&real_root, req.trust_base_ref);
         let (eff_dis, eff_sev, untrusted) = merge_base_trusted_policy(&lint_config, &base_trusted);
         effective_disabled = eff_dis;
         effective_severities = eff_sev;
+        prompt_health_limits = base_trusted.prompt_health();
         untrusted_overrides = untrusted;
     }
 
@@ -1055,6 +1059,17 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
+    let mut prompt_health = PromptHealth::new(
+        &target_prompts,
+        &all_prompts,
+        prompt_health_limits,
+        |rule| {
+            !effective_disabled.contains(rule)
+                && effective_severities
+                    .get(rule)
+                    .is_none_or(|sev| sev != "off")
+        },
+    );
     let mut prompt_metrics = Vec::new();
     for prompt_path in &target_prompts {
         match read_safe_utf8_detailed(&real_root, prompt_path) {
@@ -1077,11 +1092,13 @@ pub fn lint_repo_project_with_svg(
             }
             DetailedUtf8::Unreadable => continue,
             DetailedUtf8::Ok(content) => {
+                let lines = count_file_lines(&content);
                 prompt_metrics.push(PromptMetrics {
                     path: prompt_path.clone(),
                     bytes: content.len(),
-                    lines: count_file_lines(&content),
+                    lines,
                 });
+                prompt_health.check_prompt(prompt_path, &content, lines, &mut raw_findings);
                 raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
                 raw_findings.extend(collect_prompt_structure_findings(
@@ -1092,6 +1109,12 @@ pub fn lint_repo_project_with_svg(
             }
         }
     }
+    raw_findings.extend(prompt_health.duplicate_findings(|path| {
+        match read_safe_utf8_detailed(&real_root, path) {
+            DetailedUtf8::Ok(content) => Some(content),
+            _ => None,
+        }
+    }));
 
     let stories_with_scenarios =
         build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));
