@@ -1,3 +1,5 @@
+mod contract_cap;
+pub mod contract_sections;
 pub mod markdown_refs;
 mod number_warnings;
 pub mod preflight;
@@ -1569,7 +1571,34 @@ pub fn preflight_test_problems_with_options(
     allow_missing_interfaces: bool,
     local_lint: bool,
 ) -> (Vec<PreflightProblem>, Vec<String>) {
-    let mut cache = preflight::PreflightCache::default();
+    preflight_test_problems_with_cache(
+        found,
+        test,
+        allow_missing_interfaces,
+        local_lint,
+        &mut preflight::PreflightCache::default(),
+    )
+}
+
+pub fn contract_cap_refusals(
+    found: &DiscoveredProject,
+    test: &MatchedTest,
+    cache: &mut preflight::PreflightCache,
+) -> Vec<PreflightProblem> {
+    preflight_test_problems_with_cache(found, test, true, false, cache)
+        .0
+        .into_iter()
+        .filter(|problem| problem.code() == contract_cap::CONTRACT_CAP_REFUSAL)
+        .collect()
+}
+
+fn preflight_test_problems_with_cache(
+    found: &DiscoveredProject,
+    test: &MatchedTest,
+    allow_missing_interfaces: bool,
+    local_lint: bool,
+    cache: &mut preflight::PreflightCache,
+) -> (Vec<PreflightProblem>, Vec<String>) {
     let mut file_cache: HashMap<String, Option<Arc<str>>> = found
         .story_texts
         .iter()
@@ -1588,7 +1617,7 @@ pub fn preflight_test_problems_with_options(
         test.short_refusal(),
         allow_missing_interfaces,
         local_lint,
-        &mut cache,
+        cache,
         &mut file_cache,
     );
     (outcome.refusals, outcome.warnings)
