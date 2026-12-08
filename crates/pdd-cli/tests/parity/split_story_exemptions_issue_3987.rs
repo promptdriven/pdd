@@ -472,6 +472,8 @@ fn run_pdd(cwd: &Path, sb: &Sandbox, origin: &str, args: &[&str]) -> (i32, Strin
     let out = Command::new(PDD_BIN)
         .args(args)
         .current_dir(cwd)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .env("HOME", &sb.home)
         .env("PDD_STATE_DIR", &sb.state)
         .env("PDD_RUNTIME_URL", origin)
