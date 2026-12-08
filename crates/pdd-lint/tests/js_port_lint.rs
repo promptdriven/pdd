@@ -1194,13 +1194,9 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
         .map(|f| (f.path(), f.severity()))
         .collect();
     assert_eq!(ownership, [("tests/test_billing.py", "error")]);
-    assert!(
-        trusted.findings().iter().any(|f| {
-            f.path() == "prompts/empty.prompt.md"
-                && f.code() == "prompt-missing-title"
-                && f.severity() == "error"
-        }),
-        "{:?}",
-        trusted.findings()
-    );
+    assert!(trusted.findings().iter().any(|f| {
+        f.path() == "prompts/empty.prompt.md"
+            && f.code() == "prompt-missing-title"
+            && f.severity() == "error"
+    }));
 }
