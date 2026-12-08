@@ -24,7 +24,7 @@ Only the Lead (or Root) ships. An owner never merges its own PR.
    gh pr merge <PR> --squash --match-head-commit "$head_sha"
    ```
    When the repository uses a merge queue, enqueue instead (`gh pr merge <PR> --auto --match-head-commit "$head_sha"`), and only because the trusted config allows it.
-4. Record `merged` in `ledger.tsv`. When `pdd autopilot record` exists, record it there too.
+4. Record `merged` in `ledger.tsv` and `decisions.tsv`.
 
 ## Post-merge watch
 

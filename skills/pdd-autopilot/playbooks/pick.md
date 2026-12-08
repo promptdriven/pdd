@@ -4,7 +4,13 @@ Goal: turn `ready` issues into an ordered queue that owners can work in parallel
 
 ## 1. Collect
 
-Take every issue that [triage](triage.md) marked `ready`. A `duplicate` issue joins the unit of its canonical issue in the `issues` column, so the canonical PR can close it. Skip issues labeled with any `exclude_labels` from `WORKFLOW.md`. Issues with the priority label (default `pdd:autopilot`) go first.
+Take every issue that [triage](triage.md) marked `ready`. A `duplicate` issue joins the unit of its canonical issue in the `issues` column, so the canonical PR can close it. Skip issues labeled with any `exclude_labels` from `WORKFLOW.md`.
+
+Skip issues that are already claimed so Autopilot never collides with human work or duplicates an in-flight PR (consistent with pre-filtering in [triage](triage.md)):
+- **Assigned issues:** skip any issue whose `assignees` list is non-empty (unless `include_assigned: true` is set in `WORKFLOW.md` or the operator explicitly names the issue). Record `assigned` in `decisions.tsv`.
+- **Open PRs:** skip any issue whose `open_prs` list is non-empty or that matches an open/draft same-repo PR in `$RUN/open-prs.json` via explicit closing ref (`Closes|Fixes|Resolves #<N>`) or `headRefName` `issue-<N>` (never naive `gh pr list --search "#<N>"`). Record `open-pr` in `decisions.tsv`.
+
+Issues with the priority label (default `pdd:autopilot`) go first.
 
 Keep issues whose triage `blocked_by` names an open GitHub issue. They enter `units.tsv` with `state=blocked` and start only after that issue closes.
 

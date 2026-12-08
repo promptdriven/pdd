@@ -1889,3 +1889,55 @@ fn lint_checks_authored_companions_and_story_coverage() {
     assert!(result.all().contains("[unchecked-criteria]"), "{result:?}");
     assert!(result.all().contains("AC2"), "{result:?}");
 }
+
+#[test]
+fn cli_lint_diff_warns_on_legacy_prompt_files_in_human_and_json_modes() {
+    let s = Sandbox::new();
+    s.init("main");
+    s.write("prompts/legacy.prompt", "Legacy v1\n");
+    s.write(
+        "prompts/modern.prompt.md",
+        "# Modern\n\nOwn `src/modern.mjs`.\n\n## Dependencies\nNone.\n",
+    );
+    s.write("src/other.mjs", "export const v = 1;\n");
+    s.commit("init");
+    s.git(&["checkout", "-q", "-b", "feat"]);
+
+    s.write("prompts/legacy.prompt", "Legacy v2\n");
+    let human = s.run(&["lint", "--diff", "main"]);
+    assert_eq!(human.code, 0, "{human:?}");
+    assert!(
+        human.stdout.contains("[diff-legacy-prompt]")
+            && human.stdout.contains("prompts/legacy.prompt")
+            && human.stdout.contains(".prompt.md"),
+        "{human:?}"
+    );
+    assert!(human.stdout.contains("1 warning"), "{human:?}");
+
+    let json_res = s.run(&["lint", "--diff", "main", "--json"]);
+    assert_eq!(json_res.code, 0, "{json_res:?}");
+    let doc = json_res.json();
+    assert_eq!(doc["ok"], true);
+    assert!(has_finding(
+        &doc,
+        "diff-legacy-prompt",
+        "prompts/legacy.prompt"
+    ));
+    assert!(strs(&doc["warnings"])
+        .iter()
+        .any(|w| w.contains("[diff-legacy-prompt]") && w.contains("prompts/legacy.prompt")));
+
+    // Removing the legacy edit and modifying only modern.prompt.md + src/other.mjs stays quiet.
+    s.git(&["checkout", "--", "prompts/legacy.prompt"]);
+    s.write(
+        "prompts/modern.prompt.md",
+        "# Modern\n\nOwn `src/modern.mjs`. Updated.\n\n## Dependencies\nNone.\n",
+    );
+    s.write("src/other.mjs", "export const v = 2;\n");
+    let clean = s.run(&["lint", "--diff", "main", "--json"]);
+    assert_eq!(clean.code, 0, "{clean:?}");
+    assert!(
+        codes_at(&clean.json(), "diff-legacy-prompt").is_empty(),
+        "{clean:?}"
+    );
+}

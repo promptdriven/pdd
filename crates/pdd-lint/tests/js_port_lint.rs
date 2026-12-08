@@ -12,6 +12,7 @@ use pdd_lint::rules::prompt_rules::{
     collect_markdown_integrity_findings, collect_prompt_dependency_findings_with_root,
 };
 use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
+use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
 use pdd_lint::story::{is_lintable_story_path, lint_story};
 use pdd_lint::ui::screen_compare::{evaluate_screen_comparison, ScreenPart, ScreenViewport};
 use pdd_lint::ui::screen_design::BoundingBox;
@@ -221,6 +222,88 @@ fn diff_spotlight_quiet_on_harness_edits_hard_fails_markers_and_rejects_bad_base
         .errors()
         .iter()
         .any(|e| e.code() == "diff-base-unavailable"));
+}
+
+#[test]
+fn lint_diff_warns_on_changed_legacy_prompt_extension_and_stays_quiet_on_prompt_md_or_other_files()
+{
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(
+        repo,
+        &[
+            ("prompts/legacy.prompt", "Legacy prompt text v1\n"),
+            (
+                "prompts/modern.prompt.md",
+                "# Modern\n\nOwn `src/modern.rs`.\n\n## Dependencies\nNone.\n",
+            ),
+            ("src/other.rs", "pub fn x() -> i32 { 1 }\n"),
+        ],
+    );
+    git(repo, &["checkout", "-q", "-b", "feature"]);
+
+    // Modify a legacy *.prompt file: --diff must warn in both human and JSON modes.
+    write(repo, "prompts/legacy.prompt", "Legacy prompt text v2\n");
+    let words: Vec<String> = Vec::new();
+    let mut text_out = String::new();
+    let mut text_err = String::new();
+    let req_text = LocalLintRequest {
+        diff: Some(Some("main")),
+        ..LocalLintRequest::new(repo, &words)
+    };
+    let code = run_local_lint_buffered(&req_text, &mut text_out, &mut text_err);
+    assert_eq!(code, 0, "out={text_out} err={text_err}");
+    assert!(
+        text_out.contains("[diff-legacy-prompt]")
+            && text_out.contains("prompts/legacy.prompt")
+            && text_out.contains(".prompt.md"),
+        "expected diff-legacy-prompt warning, got out={text_out} err={text_err}"
+    );
+    assert!(text_out.contains("1 warning"), "out={text_out}");
+
+    let mut json_out = String::new();
+    let mut json_err = String::new();
+    let req_json = LocalLintRequest {
+        json: true,
+        diff: Some(Some("main")),
+        ..LocalLintRequest::new(repo, &words)
+    };
+    let code_json = run_local_lint_buffered(&req_json, &mut json_out, &mut json_err);
+    assert_eq!(code_json, 0, "out={json_out} err={json_err}");
+    let doc: Value = serde_json::from_str(&json_out).expect("valid json");
+    assert_eq!(doc["ok"], true);
+    assert!(doc["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("[diff-legacy-prompt]")));
+    assert!(doc["findings"].as_array().unwrap().iter().any(|f| {
+        f["code"] == "diff-legacy-prompt"
+            && f["severity"] == "warn"
+            && f["path"] == "prompts/legacy.prompt"
+    }));
+
+    // Revert legacy.prompt and edit modern.prompt.md + src/other.rs: zero legacy warnings.
+    git(repo, &["checkout", "--", "prompts/legacy.prompt"]);
+    write(
+        repo,
+        "prompts/modern.prompt.md",
+        "# Modern\n\nOwn `src/modern.rs`. Updated.\n\n## Dependencies\nNone.\n",
+    );
+    write(repo, "src/other.rs", "pub fn x() -> i32 { 2 }\n");
+    let mut clean_json = String::new();
+    let mut clean_err = String::new();
+    let clean_code = run_local_lint_buffered(&req_json, &mut clean_json, &mut clean_err);
+    assert_eq!(clean_code, 0, "out={clean_json} err={clean_err}");
+    let clean_doc: Value = serde_json::from_str(&clean_json).expect("valid json");
+    assert!(
+        !clean_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "diff-legacy-prompt"),
+        "modern.prompt.md and unrelated files must not trigger diff-legacy-prompt: {clean_doc}"
+    );
 }
 
 fn svg_setup(prose: &str, svg: Option<&str>) -> tempfile::TempDir {

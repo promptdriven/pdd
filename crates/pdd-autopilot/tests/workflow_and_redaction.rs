@@ -238,3 +238,43 @@ fn redaction_strips_ansi_bidi_tokens_and_fails_closed_on_deep_json() {
     let fail_line = redact_json_line(&deep, &[]);
     assert!(fail_line.contains(FAIL_CLOSED_REDACTED) || fail_line.contains("redaction-failed"));
 }
+
+#[test]
+fn workflow_config_supports_optional_code_space_with_auto_default_and_strict_validation() {
+    let base_wf = read_bundled_playbook("WORKFLOW.md").unwrap();
+
+    // Omitted code_space defaults to "auto".
+    let (fm_omitted, _) = parse_yaml_frontmatter(base_wf).expect("parse bundled WORKFLOW.md");
+    assert!(!fm_omitted.contains_key("code_space"));
+    let cfg_omitted = validate_workflow_config(&fm_omitted).expect("omitted code_space valid");
+    assert_eq!(cfg_omitted.code_space, "auto");
+
+    // Valid explicit values: on_demand, auto, always.
+    for valid in ["on_demand", "auto", "always"] {
+        let with_cs = base_wf.replacen(
+            "mode: observe\n",
+            &format!("mode: observe\ncode_space: {valid}\n"),
+            1,
+        );
+        let (fm, _) = parse_yaml_frontmatter(&with_cs).expect("parse valid code_space");
+        let cfg = validate_workflow_config(&fm).expect("validate valid code_space");
+        assert_eq!(cfg.code_space, valid);
+    }
+
+    // Invalid values are rejected cleanly with WorkflowError(code="invalid_field", field="code_space").
+    for bad in ["manual", "true", "123", "on-demand"] {
+        let with_bad = base_wf.replacen(
+            "mode: observe\n",
+            &format!("mode: observe\ncode_space: {bad}\n"),
+            1,
+        );
+        let (fm, _) = parse_yaml_frontmatter(&with_bad).expect("parse yaml");
+        let err = validate_workflow_config(&fm).expect_err("invalid code_space must fail");
+        assert_eq!(err.code, "invalid_field", "bad={bad}: {err:?}");
+        assert_eq!(
+            err.field.as_deref(),
+            Some("code_space"),
+            "bad={bad}: {err:?}"
+        );
+    }
+}

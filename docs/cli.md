@@ -219,8 +219,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd codex [ARGS...]` | Launch codex through PDD Cloud. |
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
-| `pdd accounts [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for sign-in email, full timestamps, and token timing. |
-| `pdd accounts list [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for sign-in email, full timestamps, and token timing. |
+| `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
+| `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
 | `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account. |
@@ -243,7 +243,7 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 
-`pdd accounts show LABEL` and `pdd accounts list --wide` display the owner's sign-in email when Cloud supplies it. The sign-in guidance includes that email when the account needs re-authentication. Owned Codex accounts without a recorded email show `unavailable` until a successful sign-in supplies one. Cloud returns `provider_email: null` for borrowed accounts. The `show`, `list`, and `status` JSON forms include `provider_email` from Cloud.
+`pdd accounts show LABEL` displays the owner's sign-in email when Cloud supplies it. The sign-in guidance includes that email when the account needs re-authentication. Owned accounts without a recorded email show `unavailable` until a successful sign-in supplies one. Cloud returns `provider_email: null` for borrowed accounts. The `show`, `list`, and `status` JSON forms include `provider_email` from Cloud.
 
 Run `pdd codex resume`, `pdd claude`, or `pdd agy` to use a PDD Cloud account with your installed tool. Put `--account LABEL` or `--account=LABEL` first to pin a seat. Put `--pdd-help` first for wrapper help. Tool flags such as `--help` and `--version` go to the tool. Antigravity requires native PDD.
 

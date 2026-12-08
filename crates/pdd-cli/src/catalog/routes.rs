@@ -317,8 +317,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json"), OptionSpec::flag("--wide")],
-        forms: &[HelpForm { form: "pdd accounts [--json] [--wide]", description: "List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for sign-in email, full timestamps, and token timing." }],
+        options: &[OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts [--json]", description: "List Cloud accounts by provider with quota left, reset credits, and pending invites." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -331,8 +331,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--json"), OptionSpec::flag("--wide")],
-        forms: &[HelpForm { form: "pdd accounts list [--json] [--wide]", description: "List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for sign-in email, full timestamps, and token timing." }],
+        options: &[OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts list [--json]", description: "List Cloud accounts by provider with quota left, reset credits, and pending invites." }],
         hidden_forms: &[],
     },
     RouteSpec {

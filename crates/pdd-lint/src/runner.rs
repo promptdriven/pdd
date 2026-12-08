@@ -70,6 +70,10 @@ struct LintMetrics<'a> {
     prompts: &'a [PromptMetrics],
 }
 
+fn is_legacy_prompt_path(path: &str) -> bool {
+    path.len() > 7 && path[path.len() - 7..].eq_ignore_ascii_case(".prompt")
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -479,6 +483,62 @@ fn run_lint(
                 diff_problems.push(formatted);
             } else {
                 diff_warnings.push(formatted);
+            }
+        }
+
+        if !disabled.contains("diff-legacy-prompt") {
+            let sev = severities
+                .get("diff-legacy-prompt")
+                .map(String::as_str)
+                .unwrap_or("warn");
+            if sev != "off" {
+                let scoped_filter = (!req.words.is_empty()).then(|| scope.all_scoped_paths());
+                let legacy_paths: BTreeSet<&str> = dr
+                    .changed_entries()
+                    .iter()
+                    .map(|entry| entry.new_path())
+                    .filter(|path| {
+                        !path.is_empty()
+                            && is_legacy_prompt_path(path)
+                            && !is_fixture_dir(path)
+                            && !project.ignores_path(path)
+                            && scoped_filter
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(*path))
+                    })
+                    .collect();
+                for path in legacy_paths {
+                    let detail = format!(
+                        "Legacy prompt file \"{path}\" uses the .prompt extension and is not parsed by pdd lint --diff (0 prompts parsed from it)"
+                    );
+                    let fix = format!(
+                        "Migrate \"{path}\" to a .prompt.md file so pdd lint and pdd test can validate it"
+                    );
+                    let spec = DiagnosticSpec {
+                        category: "diff gate",
+                        file_path: path,
+                        line: 1,
+                        code: "diff-legacy-prompt",
+                        detail: &detail,
+                        fix: Some(&fix),
+                        rerun: Some("pdd lint --diff"),
+                    };
+                    let formatted = format_diagnostic_line(&spec, sev);
+                    diff_findings.push(LintFinding::new(
+                        path,
+                        1,
+                        "diff-legacy-prompt",
+                        spec.category,
+                        sev,
+                        &detail,
+                        &formatted,
+                    ));
+                    if sev == "error" {
+                        diff_problems.push(formatted);
+                    } else {
+                        diff_warnings.push(formatted);
+                    }
+                }
             }
         }
     }
