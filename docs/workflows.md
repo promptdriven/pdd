@@ -73,7 +73,60 @@ For multi-part products with shared contracts, use `/pdd` in `product` mode to p
 - `pdd product next [--through prompt-pr|code]`
 - `pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]` (creates or reuses the scoped run issue and prints a `/pdd` handoff prompt)
 
-See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
+Each shared topic contract shows its entities in a Mermaid `erDiagram` that GitHub draws, then gives one field table per entity. Prompts link the exact section they need, such as `../../contracts/orders.md#order`, so each prompt loads only those sections:
+
+````markdown
+# Orders contract
+
+Owner: server-1.
+
+## Entity map
+
+```mermaid
+erDiagram
+  OrderRequest ||..|| Order : "creates"
+  Order {
+    text id PK
+    text status "Ordered, Ready or Refused"
+  }
+```
+
+## Records
+
+### Order
+Writer: server. One customer's order and its status.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Same ID as its [OrderRequest](#orderrequest). |
+| status | text | yes | `Ordered`, `Ready` or `Refused`. |
+
+## Messages
+
+### OrderRequest
+The phone sends this to the server. It is never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Chosen by the phone. |
+````
+
+`product/architecture.md` is free-form Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
+
+```markdown
+# Coffee pickup: architecture
+
+## System overview
+The phone sends orders to the server. The barista board reads them from the server.
+
+## Journeys
+A customer orders on the phone, and the order appears on the board.
+
+## Design rules
+The phone dials the server; the server never dials the phone.
+```
+
+The [product guide](../skills/pdd/references/product.md#4-topic-contracts) has the full rules. See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
 
 ## Where skills live
 

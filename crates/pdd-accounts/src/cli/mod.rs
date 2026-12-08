@@ -48,6 +48,7 @@ use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::agy::invalidate_shared_agy_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -595,6 +596,9 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
         .and_then(|a| a.get("provider").and_then(Value::as_str))
         .or_else(|| res.get("provider").and_then(Value::as_str))
         .map(String::from);
+    if matches!(provider.as_deref(), None | Some("agy")) {
+        invalidate_shared_agy_lease(input.env);
+    }
 
     let mut next_providers = current.providers().to_vec();
     if let Some(ref p) = provider {
@@ -967,6 +971,9 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
+            if prov == "agy" {
+                invalidate_shared_agy_lease(input.env);
+            }
             let saved = read_cloud_accounts_state(input.env);
             if !prov.is_empty()
                 && saved
@@ -1176,6 +1183,9 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
+            if account["provider"] == "agy" {
+                invalidate_shared_agy_lease(input.env);
+            }
             sync_state_after_account_removal(account, resolved.accounts(), input.env);
             Ok(AccountsCliResult::new(
                 0,
@@ -1211,6 +1221,9 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
+            if account["provider"] == "agy" {
+                invalidate_shared_agy_lease(input.env);
+            }
             sync_state_after_account_removal(account, resolved.accounts(), input.env);
             Ok(AccountsCliResult::new(
                 0,
