@@ -12,7 +12,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
 import { findExecutable, parseJson, stringifyJson } from '../runtime-jit/module-host.mjs';
@@ -166,15 +166,12 @@ function script(file, lines) {
   chmodSync(file, 0o755);
 }
 
-// A plain PDD repo for the real Check path: Story vectors only, an approved interface, no sim-ast block (the
+// A plain PDD repo for the real Check path: a plain-prose prompt, Story vectors only, no sim-ast block (the
 // local agent compiles it), committed to Git. PATH holds only a fake gh, a fake claude, python3, git and tar.
-async function hostedRepo(runtime, work) {
+async function hostedRepo(work) {
   const root = makeRepo(join(work, 'hosted'));
   rmSync(join(root, 'test', 'client-jit'), { recursive: true, force: true });
-  const { format } = await import(pathToFileURL(join(runtime.dir, 'src', 'index.mjs')).href);
-  let text = readFileSync(join(root, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, '')
-    .replace('{"entries"', '{"status":"draft","prose_sha256":"' + '0'.repeat(64) + '","entries"');
-  write(root, PROMPT, text.replace('0'.repeat(64), format.proseSha256(text)));
+  write(root, PROMPT, readFileSync(join(root, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
   const git = findExecutable('git');
   for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.email=prove@example.com', '-c', 'user.name=prove', 'commit', '-qm', 'init']]) {
     await run(git, args, { cwd: root });
@@ -199,7 +196,7 @@ async function hostedRepo(runtime, work) {
 
 export async function proveOptionA(runtime, work) {
   const projectId = 'loopback-project';
-  const { root, bin, agentCalls } = await hostedRepo(runtime, work);
+  const { root, bin, agentCalls } = await hostedRepo(work);
   const server = await startHostedServer(runtime, { projectId });
   const stateDir = join(work, 'option-a-state');
   const env = {

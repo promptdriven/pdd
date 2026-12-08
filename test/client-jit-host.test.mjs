@@ -405,7 +405,7 @@ test('the repository root and workspace come from --root, PDD_JIT_WORKSPACE as a
 // Operation discovery
 // ---------------------------------------------------------------------------
 
-test('discovery reads the Runtime interface, dependency closure and approved vectors', t => {
+test('discovery finds operations from plain-prose prompts and Story steps, with the dependency closure', t => {
   const root = makeRepo(scratch(t));
   const capture = captureRepository(root);
   const [row] = discoverOperations({ sources: capture.sources });
@@ -414,13 +414,37 @@ test('discovery reads the Runtime interface, dependency closure and approved vec
   assert.deepEqual(row.files.map(file => [file.path, file.kind]), [[PROMPT, 'source'], [RULE, 'contract']]);
   assert.equal(row.vectors.length, 2);
   assert.deepEqual(row.profile, ['value']);
+  assert.deepEqual([row.called_interfaces, row.declared_resources, row.declaration.bindings], [{}, {}, {}]);
   assert.equal(row.declaration.validateInput({ value: 1 }), true);
-  assert.equal(row.declaration.validateInput({ value: 'x' }), false);
-  assert.equal(row.declaration.validateInput({ value: 1, extra: 1 }), false);
+  assert.equal(row.declaration.validateInput(1), false, 'Story inputs are objects');
+  assert.equal(row.declaration.validateResult(Number.NaN), false);
+  assert.equal(row.declaration.validateError({ code: 'negative' }), true);
+  assert.equal(row.declaration.validateError({ code: '' }), false);
   assert(capture.sources.every(file => !file.path.startsWith('test/client-jit/') || !row.files.some(f => f.path === file.path)));
   assert.deepEqual(capture.stories, [{ story_path: 'user_stories/increment.md', tests: [SCENARIO] }]);
   write(root, RULE, '# Increment rule\n\n## Dependencies\n\n- [bad](100%25off%zz.md)\n');
   assert.equal(discoverOperations({ sources: captureRepository(root).sources }).length, 1);
+  // A step whose prompt is missing or outside prompts/ names no operation.
+  write(root, 'test/runtime/other.json', { story_path: STORY, steps: [
+    { entry_path: 'prompts/missing.prompt.md', op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2]] } },
+    { entry_path: 'docs/increment.prompt.md', op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2]] } },
+  ] });
+  assert.deepEqual(discoverOperations({ sources: captureRepository(root).sources }).map(item => item.path), [PROMPT]);
+});
+
+test('Story world checks give the world fields and the profile', t => {
+  const root = makeRepo(scratch(t));
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  write(root, 'tests/tally.json', { story_path: STORY, entry_path: PROMPT, initial_world: { count: 1, old: true }, steps: [
+    { op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2], ['world', '', '=', { count: 2, seen: 1 }]] } },
+  ] });
+  const [row] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual(row.declaration.readFields, ['count', 'old', 'seen']);
+  assert.deepEqual(Object.keys(row.declaration.writeFields), ['count', 'seen']);
+  assert.deepEqual(row.declaration.deleteFields, ['old']);
+  assert.deepEqual(row.profile, ['value', 'world-read', 'world-write']);
+  assert.deepEqual(row.vectors, [{ input: { value: 1 }, expected: 2, expected_world: { count: 2, seen: 1 },
+    world: { count: 1, old: true }, world_fields: ['count', 'old', 'seen'] }]);
 });
 
 // A repo with only a normal Story scenario in tests/*.json (compact form) and no test/client-jit/ folder.

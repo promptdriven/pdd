@@ -80,7 +80,7 @@ Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above
 }
 ```
 
-- `eligible`: the operation has a Runtime interface entry, a complete source closure and approved vectors.
+- `eligible`: a Story step or vector file names the operation of a plain-prose prompt under `prompts/`, its source closure is complete, and it has approved vectors.
 - `vector_source`: `"vectors"` when explicit vector files `test/client-jit/*.json` or `tests/client-jit/*.json` name the operation (they win), `"stories"` when the vectors come from Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`), else `null`. A Story step gives a vector only when its checks fix the whole outcome with `equals`: the whole result, the error code or whole error, and for world writes the whole world. The generator never sees vectors.
 - `compiled`: the inventory pins the current spec (semantic digest, profile and vectors). `test` uses the same check, so the two never disagree. When only the vectors changed (for example, a new Story input), the host first validates the stored artifact for the same semantic digest against the new vectors on this machine with 0 AI calls. If it passes, it is stored again and counts as compiled (counter `revalidations`). If it fails, the operation is not compiled until the next `compile`.
 - `percent_compiled`: `round(100 * compiled / eligible)`, or 0 when nothing is eligible.

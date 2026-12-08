@@ -9,22 +9,10 @@ export const STORY = 'user_stories/increment.md';
 
 export const SOURCE = 'def increment(inp):\n    return inp["value"] + 1\n';
 
-const INTERFACE = {
-  status: 'approved', prose_sha256: '0'.repeat(64),
-  entries: [{
-    operation: 'increment',
-    input_schema: { type: 'object', properties: { value: { type: 'integer' } }, required: ['value'], additionalProperties: false },
-    result_schema: { type: 'integer' },
-    errors: [],
-  }],
-  calls: [], resources: [], limits: { max_steps: 5, max_model_calls: 1 },
-};
-
 export function promptText(source = SOURCE) {
   return '# Increment\n\nThe increment operation returns the supplied value plus one.\n\n' +
     '```sim-ast increment\n' + source + '```\n\n' +
-    '## Dependencies\n\n- [Increment rule](../contracts/increment.md).\n\n' +
-    '<details><summary>Runtime interface</summary>\n\n```json\n' + JSON.stringify(INTERFACE) + '\n```\n</details>\n';
+    '## Dependencies\n\n- [Increment rule](../contracts/increment.md).\n';
 }
 
 export function scenario(value, expected) {
