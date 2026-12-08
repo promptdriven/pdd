@@ -69,6 +69,8 @@ Read the entire [Prompting guide](../../skills/pdd/references/prompting.md) befo
 
 Dispatch default `lint` offline (`pdd lint [TARGET...] [--diff [BASE]] [--json]`) — as well as the 1-release silent alias `pdd lint --local` — directly to `src/core/lint/run-local-lint.mjs` (`runLocalLint`) with 0 AI calls, 0 network calls, and 0 writes. Forward `--ai` (and hidden `--ai-emit-pack`, `--ai-emit-verify`, `--ai-apply`) to [Adaptive AI lint](ai-lint.prompt.md) `runAdaptiveAiLint` (accepting `--diff`, `--base`, `--provider` and alias `--agent`, hidden `--model`, `--json`, `--timeout`; refusing conflicting `--remote`/`--local`/`--max-calls` or `--provider`/`--agent`/`--model` without `--ai` (or on `pdd test` without `--blind-build`) with exit 2). Forward hidden `--remote` to [Runtime seam](runtime-seam.prompt.md) `lint` (rejecting `--remote --diff` with exit 2). Remove legacy `--codex`, `--issue`, `--emit-v1`, `--write`, and `--bind-criteria` from `pdd lint` (`--bind-criteria` remains available on `pdd test --bind-criteria` so `pdd lint` stays 100% read-only). Dispatch `vector-export` offline directly to [Formal-to-Vector Short JSON export](vector-export.prompt.md) `runVectorExport` (0 AI calls, 0 network calls; skips skill sync and release notice). Dispatch `prove` directly to [Stateless proof](prove.prompt.md) `runProve`.
 
+The native (Rust) CLI dispatches `pdd lint --graph [--no-git] [--json]` before any other lint routing; see [Architecture graph](arch-graph.prompt.md). It refuses targets and any option other than `--no-git` and `--json` with exit `2` and `pdd lint --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json.` The JS fallback does not build the graph: it refuses `--graph` with exit `2` and `pdd lint --graph needs the native pdd. Run it again without PDD_USE_JS=1.`
+
 Dispatch `file-owner` to `runOwner({cwd,paths,json}, {stdout,stderr})` from the
 file owner module, with the PATH operands and json from --json. Return its exit
 code. This local route imports no Runtime client, reads no token and installs no
@@ -162,7 +164,7 @@ Optional fields in the existing `dependencies` object may inject `setupSkills`, 
 {
   "kind": "partial",
   "status": "draft",
-  "prose_sha256": "ad04d6a7feb40d39376c8d5708cd16d3da0162845534b3f038a195cf6f034c8e",
+  "prose_sha256": "8620fa17e5e8258dcb68428c3dee257a12ec806a07f267871ef122daa563d6ef",
   "entries": [
     {
       "operation": "runPdd",

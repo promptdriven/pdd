@@ -1,5 +1,6 @@
 use crate::rules::scope::{is_contract_doc_path, is_custom_rule_test_file};
 use crate::story::is_lintable_story_path;
+use pdd_core::graph::product::ArchBoundary;
 use pdd_core::prompt_meta::scan_markdown_lines_and_fences;
 use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::test_paths::is_test_scenario_json_path;
@@ -239,14 +240,33 @@ pub struct LinkedManifest {
     pub paired_stories: Vec<String>,
     pub paired_scenarios: Vec<String>,
     pub paired_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub svg_drawings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_code: Vec<String>,
     pub all_linked: Vec<String>,
+}
+
+/// One target prompt's `## Dependencies`: the linked prompts and contracts, plus each
+/// `#anchor` kept as `path#anchor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredLink {
+    pub from: String,
+    pub kind: String,
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GraphFacts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_links: Vec<DeclaredLink>,
     pub cycles: Vec<Vec<String>>,
     pub layering_violations: Vec<String>,
     pub native_only_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundaries: Vec<ArchBoundary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
