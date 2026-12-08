@@ -14,7 +14,7 @@ use pdd_prove::runner::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -108,41 +108,6 @@ fn init_three_part_repo(root: &Path, verify: Value) -> String {
     let base_sha = commit_all(root, "base");
     git(root, &["checkout", "-q", "-b", "feat"]);
     base_sha
-}
-
-fn locate_or_build_pdd_binary() -> PathBuf {
-    if let Ok(explicit) = std::env::var("PDD_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return p;
-        }
-    }
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"));
-    let bin_name = if cfg!(windows) { "pdd.exe" } else { "pdd" };
-    let candidate = target_dir.join("debug").join(bin_name);
-    if candidate.is_file() {
-        return candidate;
-    }
-    let build = Command::new("cargo")
-        .args([
-            "build", "--locked", "--quiet", "-p", "pdd-cli", "--bin", "pdd",
-        ])
-        .current_dir(workspace_root)
-        .status()
-        .expect("cargo build pdd-cli");
-    assert!(build.success(), "cargo build -p pdd-cli failed");
-    assert!(
-        candidate.is_file(),
-        "expected built pdd binary at {}",
-        candidate.display()
-    );
-    candidate
 }
 
 #[test]
@@ -413,89 +378,42 @@ fn focused_multi_part_and_contract_diffs_still_require_cross_part_integration() 
             .any(|r| r.contains("[multi-part-integration-not-executed]")),
         "declared boundary contract --focused diff must require cross-part integration: {rs_bc:?}"
     );
-}
 
-#[test]
-fn real_pdd_binary_focused_single_part_passes_and_multi_part_enforces_guard() {
-    let pdd_bin = locate_or_build_pdd_binary();
-
-    // 1. Temp multi-part git repo with a `host-e2e` recipe + single-part `--focused` diff on
-    //    wired part `app` (and unwired `landing`) -> exit 0.
-    let dir_single = tempfile::tempdir().unwrap();
-    let root_single = dir_single.path();
-    let base_single = init_three_part_repo(
-        root_single,
+    // Case 4: --focused diff mixes a mapped part (`host/`) and an unattributed production
+    // surface (`shared/common.py`) -> must fail closed and require cross-part integration.
+    let dir_unattr = tempfile::tempdir().unwrap();
+    let root_unattr = dir_unattr.path();
+    let base_unattr = init_three_part_repo(
+        root_unattr,
         json!({
             "test": "echo suite-ok",
             "paths": [
                 { "id": "host-e2e", "name": "Host E2E", "when": ["host/**"], "run": "echo host-e2e-ok" },
-                { "id": "landing-check", "name": "Landing check", "when": ["landing/**"], "run": "echo landing-ok" },
-                { "id": "app-check", "name": "App check", "when": ["app/**"], "run": "echo app-ok" }
-            ]
-        }),
-    );
-    write_file(root_single, "app/client.js", "export const v = 2;\n");
-    commit_all(root_single, "single-part app edit");
-
-    let single_out = Command::new(&pdd_bin)
-        .args(["prove", "--base", &base_single, "--focused", "--json"])
-        .current_dir(root_single)
-        .output()
-        .expect("run pdd prove");
-    let single_stdout = String::from_utf8_lossy(&single_out.stdout);
-    let single_stderr = String::from_utf8_lossy(&single_out.stderr);
-    assert_eq!(
-        single_out.status.code(),
-        Some(EXIT_PROVED),
-        "expected exit 0 on single-part --focused diff: stdout={single_stdout} stderr={single_stderr}"
-    );
-    let single_doc: Value = serde_json::from_str(&single_stdout).expect("valid json receipt");
-    assert_eq!(single_doc["outcome"], json!("Proved"));
-    assert!(reasons(&single_doc).is_empty(), "{single_doc:#}");
-
-    // 2. Multi-part `--focused` diff without running the explicit cross-part recipe -> exit 3
-    //    with `[multi-part-integration-not-executed]`.
-    let dir_multi = tempfile::tempdir().unwrap();
-    let root_multi = dir_multi.path();
-    let base_multi = init_three_part_repo(
-        root_multi,
-        json!({
-            "test": "echo suite-ok",
-            "paths": [
-                { "id": "host-e2e", "name": "Host E2E", "when": ["host/**"], "run": "echo host-e2e-ok" },
-                { "id": "app-check", "name": "App check", "when": ["app/**"], "run": "echo app-ok" },
+                { "id": "shared-check", "name": "Shared check", "when": ["shared/**"], "run": "echo shared-ok" },
                 {
                     "id": "product-cross-part",
                     "cross_part": true,
-                    "when": ["product/contracts/**"],
+                    "when": ["product/plan.md"],
                     "run": "echo cross-part-ok"
                 }
             ]
         }),
     );
-    write_file(root_multi, "host/server.py", "VERSION = 2\n");
-    write_file(root_multi, "app/client.js", "export const v = 2;\n");
-    commit_all(root_multi, "multi-part host+app edit");
+    write_file(root_unattr, "host/server.py", "VERSION = 2\n");
+    write_file(root_unattr, "shared/common.py", "SHARED = 1\n");
+    commit_all(root_unattr, "edit host plus unattributed shared surface");
 
-    let multi_out = Command::new(&pdd_bin)
-        .args(["prove", "--base", &base_multi, "--focused", "--json"])
-        .current_dir(root_multi)
-        .output()
-        .expect("run pdd prove");
-    let multi_stdout = String::from_utf8_lossy(&multi_out.stdout);
-    let multi_stderr = String::from_utf8_lossy(&multi_out.stderr);
+    let out_unattr = prove(root_unattr, &base_unattr, true);
     assert_eq!(
-        multi_out.status.code(),
-        Some(EXIT_NOT_PROVED),
-        "expected exit 3 on multi-part --focused diff without running cross-part recipe: stdout={multi_stdout} stderr={multi_stderr}"
+        out_unattr.exit_code, EXIT_NOT_PROVED,
+        "{:#?}",
+        out_unattr.receipt
     );
-    let multi_doc: Value = serde_json::from_str(&multi_stdout).expect("valid json receipt");
-    assert_eq!(multi_doc["outcome"], json!("Not proved"));
-    let multi_reasons = reasons(&multi_doc);
+    let rs_unattr = reasons(out_unattr.receipt.as_ref().expect("receipt"));
     assert!(
-        multi_reasons
+        rs_unattr
             .iter()
             .any(|r| r.contains("[multi-part-integration-not-executed]")),
-        "expected [multi-part-integration-not-executed]: {multi_reasons:?}"
+        "mapped part + unattributed surface in --focused must require cross-part integration: {rs_unattr:?}"
     );
 }

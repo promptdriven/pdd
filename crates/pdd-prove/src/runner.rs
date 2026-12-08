@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/prove.prompt.md
+
 //! Unified stateless `pdd prove`:
 //! - zero-flag merge-base verification (offline lint, diff spotlight, repository tests,
 //!   merge-base trusted `verify.paths` recipes, multi-part integration guard, and code-bound formal verification)
