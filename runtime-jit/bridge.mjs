@@ -391,7 +391,8 @@ function rejection(event) {
   const message = event.code === 'vector-mismatch'
     ? 'The artifact gave a different outcome for approved vector ' + (event.vector + 1) + ' of ' + event.vectors + '.'
     : event.code === 'profile-not-covered' ? "The artifact uses a capability outside the operation's profile."
-      : String(event.code).startsWith('ast-') ? 'The artifact uses Python that the sandbox does not allow (' + event.code + ').'
+      : String(event.code).startsWith('ast-') ? 'The artifact uses Python that the sandbox does not allow (' + event.code + ')' +
+        (event.reason ? ': ' + event.reason : '.')
         : 'Validation rejected the artifact (' + event.code + ').';
   return { code: event.code, message };
 }

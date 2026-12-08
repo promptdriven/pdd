@@ -116,6 +116,27 @@ test('the AST validator rejects imports, dunder access, eval, open and getattr',
   }
 });
 
+test('is and is not work with None, True and False, and other identity checks are refused with the reason', async () => {
+  const source = 'def op(inp):\n    v = inp["v"]\n    return [v is True, v is False, v is not None, None is v]\n';
+  for (const [v, expected] of [[true, [true, false, true, false]], [false, [false, true, true, false]],
+    [1, [false, false, true, false]], [null, [false, false, false, true]]]) {
+    assert.deepEqual(await execute(source, { v }), { status: 'returned', result: expected }, String(v));
+  }
+  const events = [];
+  const checked = createPddModuleHost({ onEvent: event => events.push(event) });
+  const vectors = [{ input: { v: true }, expected: [true, false, true, false] }];
+  assert.equal((await checked.validate(artifact(source), vectors, { target, profile: ['value'] })).approved, true);
+  for (const [bad, code, reason] of [
+    ['def op(inp):\n    a = inp\n    return a is inp\n', 'ast-rejected', /is and is not may only compare with None, True or False/],
+    ['import os\ndef op(inp):\n    return 1\n', 'ast-import', /Imports are not allowed/],
+  ]) {
+    const verdict = await checked.validate(artifact(bad), vectors, { target, profile: ['value'] });
+    assert.deepEqual([verdict.approved, verdict.evidence.code], [false, code]);
+    assert.match(verdict.evidence.reason, reason);
+    assert.match(events.pop().reason, reason);
+  }
+});
+
 test('an infinite loop, a memory bomb, deep recursion and a slow loop end as unknown', async () => {
   const loop = await execute('def op(inp):\n    while True:\n        pass\n');
   assert.equal(loop.status, 'unknown');
@@ -666,6 +687,20 @@ test('a new Story input after one compile runs locally with 0 AI generations, an
   const failed = await bridgeIn(repo, env, 'compile');
   assert.deepEqual([failed.code, failed.json.results[0].status, failed.json.results[0].reason],
     [1, 'rejected', 'claude exited with code 1: Not logged in']);
+});
+
+test('a compile that the sandbox refuses names the refused construct', { skip: needsRuntime }, async t => {
+  const repo = makeRepo(scratch(t));
+  write(repo, PROMPT, readFileSync(join(repo, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const bin = scratch(t);
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  fakeAgent(bin, 'claude', join(bin, 'calls.log'), { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+    classification: 'compilable', operations: { increment: { mode: 'ast', entry_fn: 'increment' } },
+    python_source: 'def increment(inp):\n    v = inp["value"]\n    if v is inp:\n        return 0\n    return v + 1\n' } });
+  const env = { ...process.env, PATH: bin, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: repo };
+  const failed = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([failed.code, failed.json.results[0].status, failed.json.results[0].error.code], [1, 'rejected', 'ast-rejected']);
+  assert.match(failed.json.results[0].reason, /\(ast-rejected\): is and is not may only compare with None, True or False/);
 });
 
 // The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
