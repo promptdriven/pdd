@@ -766,11 +766,39 @@ fn interrupt_label(signal: Option<&str>, exit_code: Option<i32>) -> Option<Strin
     }
 }
 
-fn command_test_counts(
-    stage: &command::Stage<'_>,
+fn is_node_empty_file_wrapper(
+    root: &Path,
+    file: &str,
     stdout: &str,
-    stderr: &str,
-) -> Option<TestCounts> {
+    counts: Option<&TestCounts>,
+) -> bool {
+    let record = format!("# Subtest: {file}");
+    let dot_record = format!("# Subtest: ./{file}");
+    let absolute = format!("# Subtest: {}", root.join(file).display());
+    let reports = parse_tap_report(stdout);
+    if reports.ok
+        && reports.cases.len() == 1
+        && stdout
+            .lines()
+            .any(|line| line == record || line == dot_record || line == absolute)
+    {
+        return true;
+    }
+    if counts.is_some_and(|c| c.format == "node-spec" && c.total == 1) {
+        let clean = pdd_infra::redact::strip_ansi(stdout);
+        let rel = format!("✔ {file} (");
+        let dot_rel = format!("✔ ./{file} (");
+        let abs = format!("✔ {} (", root.join(file).display());
+        return clean.lines().any(|raw| {
+            let line = raw.trim();
+            line.ends_with("ms)")
+                && (line.starts_with(&rel) || line.starts_with(&dot_rel) || line.starts_with(&abs))
+        });
+    }
+    false
+}
+
+fn command_test_counts(stage: &command::Stage, stdout: &str, stderr: &str) -> Option<TestCounts> {
     match stage.runner {
         "unittest" => {
             static RAN: OnceLock<Regex> = OnceLock::new();
@@ -805,7 +833,7 @@ fn command_test_counts(
 
 fn gradle_test_counts(
     root: &Path,
-    stage: &command::Stage<'_>,
+    stage: &command::Stage,
     started: std::time::SystemTime,
 ) -> Option<Vec<TestCounts>> {
     stage
@@ -830,7 +858,7 @@ fn run_isolated_formal_file(
     runner_root: Option<&Path>,
     file_path: Option<&str>,
     formal_command: Option<&str>,
-    stage: Option<&command::Stage<'_>>,
+    stage: Option<&command::Stage>,
     timeout_ms: u64,
     env: &BTreeMap<String, String>,
 ) -> IsolatedFormalRun {
@@ -846,7 +874,7 @@ fn run_isolated_formal_file(
         .tempdir()
         .ok();
     let (runner_kind, command_display, junit_path, proc) =
-        if let Some(cmd) = formal_command.or_else(|| stage.map(|stage| stage.command)) {
+        if let Some(cmd) = formal_command.or_else(|| stage.map(|stage| stage.command.as_str())) {
             let mut cmd_env = scrubbed.clone();
             cmd_env.insert("CI".to_string(), "true".to_string());
             if let Some(fp) = file_path {
@@ -958,13 +986,7 @@ fn run_isolated_formal_file(
         };
         if stage.runner == "node:test"
             && file_path.is_some_and(|file| {
-                let record = format!("# Subtest: {file}");
-                let absolute = format!("# Subtest: {}", root.join(file).display());
-                let reports = parse_tap_report(stdout);
-                reports.cases.len() == 1
-                    && stdout
-                        .lines()
-                        .any(|line| line == record || line == absolute)
+                is_node_empty_file_wrapper(root, file, stdout, parsed.counts.as_ref())
             })
         {
             // Node reports a passing subprocess as a test when the file
@@ -1054,7 +1076,7 @@ fn run_isolated_formal_file(
 
 fn run_formal_command_stages<'a>(
     root: &Path,
-    stages: &'a [command::Stage<'_>],
+    stages: &'a [command::Stage],
     timeout_ms: u64,
     env: &BTreeMap<String, String>,
 ) -> Vec<(IsolatedFormalRun, Vec<Option<&'a str>>)> {
@@ -1067,7 +1089,7 @@ fn run_formal_command_stages<'a>(
         }
         let invocations = if stage.isolated.is_empty() {
             vec![(
-                stage.command,
+                stage.command.as_str(),
                 stage.tests.iter().map(|file| Some(file.as_str())).collect(),
             )]
         } else {

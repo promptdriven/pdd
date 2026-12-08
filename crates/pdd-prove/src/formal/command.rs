@@ -17,8 +17,8 @@ pub(super) enum Separator {
     OnSuccess,
 }
 
-pub(super) struct Stage<'a> {
-    pub command: &'a str,
+pub(super) struct Stage {
+    pub command: String,
     pub after: Separator,
     pub runner: &'static str,
     pub tests: Vec<String>,
@@ -41,11 +41,7 @@ fn literal_word(raw: &str) -> String {
     word
 }
 
-pub(super) fn resolve<'a>(
-    root: &Path,
-    command: &'a str,
-    repo_files: &[String],
-) -> Option<Vec<Stage<'a>>> {
+pub(super) fn resolve(root: &Path, command: &str, repo_files: &[String]) -> Option<Vec<Stage>> {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     // Shell expansion, redirections, comments, and control flow are deliberately opaque.
     // Literal quoted arguments may contain separators or Gradle wildcard selectors.
@@ -104,13 +100,38 @@ pub(super) fn resolve<'a>(
     (!stages.is_empty()).then_some(stages)
 }
 
-fn resolve_stage<'a>(
+fn format_words_with_insertion(
+    words: &[&str],
+    excluded: Option<&[bool]>,
+    keep: Option<std::ops::Range<usize>>,
+    insert: Option<(usize, &str)>,
+) -> String {
+    let mut parts = Vec::with_capacity(words.len() + usize::from(insert.is_some()));
+    for (i, word) in words.iter().enumerate() {
+        if let Some((pos, extra)) = insert {
+            if i == pos {
+                parts.push(extra);
+            }
+        }
+        if excluded.is_none_or(|ex| !ex[i] || keep.as_ref().is_some_and(|r| r.contains(&i))) {
+            parts.push(*word);
+        }
+    }
+    if let Some((pos, extra)) = insert {
+        if pos >= words.len() {
+            parts.push(extra);
+        }
+    }
+    parts.join(" ")
+}
+
+fn resolve_stage(
     root: &Path,
-    command: &'a str,
+    command: &str,
     after: Separator,
     words: &[&str],
     repo_files: &[String],
-) -> Option<Stage<'a>> {
+) -> Option<Stage> {
     let argv: Vec<_> = words.iter().map(|word| literal_word(word)).collect();
     let first = argv.iter().position(|arg| {
         !arg.split_once('=')
@@ -119,6 +140,7 @@ fn resolve_stage<'a>(
     let (bin, args) = argv[first..].split_first()?;
     let mut reports = Vec::new();
     let mut selections = Vec::new();
+    let mut insert_word = None;
     let (runner, tests) = match (bin.as_str(), args) {
         ("python" | "python3", [module, runner, args @ ..]) if module == "-m" => {
             match runner.as_str() {
@@ -142,11 +164,22 @@ fn resolve_stage<'a>(
                 .take_while(|arg| arg.starts_with('-') && arg.as_str() != "--");
             let option_count = options.clone().count();
             if !options.clone().any(|arg| arg == "--test")
-                || !options
-                    .clone()
-                    .all(|arg| matches!(arg.as_str(), "--test" | "--test-reporter=tap"))
+                || !options.clone().all(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "--test" | "--test-reporter=tap" | "--test-reporter=spec"
+                    )
+                })
             {
                 return None;
+            }
+            if !options
+                .clone()
+                .any(|arg| arg.starts_with("--test-reporter="))
+            {
+                // Node 22+/24+ defaults to the spec reporter (including non-TTY on Node 24+).
+                // Pass --test-reporter=tap when no reporter flag is specified for uniform TAP v13.
+                insert_word = Some((first + 1 + option_count, "--test-reporter=tap"));
             }
             let start =
                 option_count + usize::from(args.get(option_count).is_some_and(|arg| arg == "--"));
@@ -188,6 +221,11 @@ fn resolve_stage<'a>(
     {
         return None;
     }
+    let stage_command = if insert_word.is_some() {
+        format_words_with_insertion(words, None, None, insert_word)
+    } else {
+        command.to_string()
+    };
     let isolated = if selections.len() > 1 {
         let mut excluded = vec![false; words.len()];
         for (start, len) in &selections {
@@ -197,13 +235,12 @@ fn resolve_stage<'a>(
             .into_iter()
             .zip(&tests)
             .map(|((start, len), file)| {
-                let command = words
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !excluded[*i] || (start..start + len).contains(i))
-                    .map(|(_, word)| *word)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let command = format_words_with_insertion(
+                    words,
+                    Some(&excluded),
+                    Some(start..start + len),
+                    insert_word,
+                );
                 (command, file.clone())
             })
             .collect()
@@ -211,7 +248,7 @@ fn resolve_stage<'a>(
         Vec::new()
     };
     Some(Stage {
-        command,
+        command: stage_command,
         after,
         runner,
         tests,

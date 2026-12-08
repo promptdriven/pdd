@@ -440,3 +440,99 @@ fn node_file_wrapper_does_not_count_as_a_test() {
         "{receipt}"
     );
 }
+
+#[test]
+fn node_spec_reporter_parses_counts_and_rejects_empty_file_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let spec_cmd = "node --test --test-reporter=spec 'tests/checkout.formal.test.mjs'";
+    fixture(root, &format!("{PY_COMMAND} && {spec_cmd}"), PY_TEST_SOURCE);
+    put(
+        root,
+        "src/billing.py",
+        "def total(a, b):\n    return b + a\n",
+    );
+    commit(root, "Update billing");
+    let (code, receipt) = prove(root);
+    assert_eq!(code, 0, "{receipt}");
+    assert_compound_bound(&receipt);
+
+    // An import-only Node file under spec reporter must still fail with [formal-zero-tests].
+    put(root, JS_TEST, "import '../src/checkout.mjs';\n");
+    commit(root, "Make checkout test import-only");
+    let (code, receipt) = prove(root);
+    assert_eq!(code, 1, "{receipt}");
+    assert!(
+        receipt["formal"]["errors"]
+            .to_string()
+            .contains(&format!("{JS_TEST}:1 [formal-zero-tests]")),
+        "{receipt}"
+    );
+
+    // A skipped Node test under spec reporter must fail with [formal-skipped-tests].
+    put(
+        root,
+        JS_TEST,
+        "import test from 'node:test';\nimport '../src/checkout.mjs';\ntest('skip', { skip: true }, () => {});\n",
+    );
+    commit(root, "Skip checkout test");
+    let (code, receipt) = prove(root);
+    assert_eq!(code, 1, "{receipt}");
+    assert!(
+        receipt["formal"]["errors"]
+            .to_string()
+            .contains("[formal-skipped-tests]"),
+        "{receipt}"
+    );
+
+    // A failing Node test under spec reporter must parse failed=1 even when diagnostics follow the summary.
+    put(root, JS_TEST, &JS_TEST_SOURCE.replace(", 7)", ", 8)"));
+    commit(root, "Fail checkout test");
+    let (code, receipt) = prove(root);
+    assert_eq!(code, 1, "{receipt}");
+    assert_eq!(
+        receipt["formal"]["files"][1]["failed"],
+        json!(1),
+        "{receipt}"
+    );
+    assert!(
+        receipt["formal"]["errors"]
+            .to_string()
+            .contains("[formal-test-failed]"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn node_command_without_reporter_injects_tap_for_single_and_isolated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let second_js = "tests/checkout_extra.formal.test.mjs";
+    fixture(
+        root,
+        &format!("node --test '{JS_TEST}' '{second_js}'"),
+        PY_TEST_SOURCE,
+    );
+    put(root, second_js, JS_TEST_SOURCE);
+    commit(root, "Add second js formal test");
+    put(
+        root,
+        "src/checkout.mjs",
+        "export const total = (a, b) => b + a;\n",
+    );
+    commit(root, "Update checkout");
+    let (code, receipt) = prove(root);
+    assert_eq!(code, 0, "{receipt}");
+    let files = receipt["formal"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{receipt}");
+    for file in files {
+        assert!(
+            file["command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--test-reporter=tap"),
+            "expected injected --test-reporter=tap in command: {file}"
+        );
+        assert_eq!(file["passed"], json!(1), "{file}");
+    }
+}
