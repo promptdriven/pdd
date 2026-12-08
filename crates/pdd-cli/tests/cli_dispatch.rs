@@ -1410,6 +1410,42 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(bad_live_try.status.code(), Some(2));
 }
 
+/// Assert that stdout's `{label}: <path>` line names the same existing file as `expected`.
+///
+/// The CLI prints OS paths that may mix `\` and `/` on Windows, so compare
+/// canonicalized paths instead of raw strings.
+fn assert_stdout_names_existing_path(stdout: &str, label: &str, expected: &Path) {
+    let expected = fs::canonicalize(expected)
+        .unwrap_or_else(|err| panic!("expected {label} path is missing: {expected:?}: {err}"));
+    let printed = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{label}: ")))
+        .unwrap_or_else(|| panic!("missing `{label}:` line in stdout: {stdout}"));
+    let printed = std::path::PathBuf::from(printed.trim());
+    let actual = fs::canonicalize(&printed).unwrap_or_else(|err| {
+        panic!("printed {label} path does not name an existing file: {printed:?}: {err}")
+    });
+    assert_eq!(
+        actual, expected,
+        "unexpected {label} path in stdout: {stdout}"
+    );
+}
+
+/// Whether `text` contains `path` spelled with either separator style.
+///
+/// Windows accepts both `\` and `/`, so normalize only there; Unix text is
+/// compared exactly as printed.
+fn text_contains_path(text: &str, path: &Path) -> bool {
+    let normalize = |s: &str| {
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_string()
+        }
+    };
+    normalize(text).contains(&normalize(&path.to_string_lossy()))
+}
+
 #[test]
 fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
     let sandbox = tempdir().unwrap();
@@ -1447,11 +1483,11 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            !stdout.contains(&work_str),
+            !text_contains_path(&stdout, &work_dir),
             "standalone help must never print cwd path ({work_str}): {stdout}"
         );
         assert!(
-            !stdout.contains(&cwd_fake_skill.to_string_lossy().into_owned()),
+            !text_contains_path(&stdout, &cwd_fake_skill),
             "must never print nonexistent cwd skill path: {stdout}"
         );
         assert!(
@@ -1496,17 +1532,11 @@ fn help_prompting_never_prints_nonexistent_cwd_skill_path() {
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            !stdout.contains(&work_str),
+            !text_contains_path(&stdout, &work_dir),
             "help must never use cwd path: {stdout}"
         );
-        assert!(
-            stdout.contains(&format!("Skill: {}", installed_skill.display())),
-            "expected installed skill path in stdout: {stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("Prompting guide: {}", installed_guide.display())),
-            "expected installed guide path in stdout: {stdout}"
-        );
+        assert_stdout_names_existing_path(&stdout, "Skill", &installed_skill);
+        assert_stdout_names_existing_path(&stdout, "Prompting guide", &installed_guide);
     }
 
     // 3. `resolve_help_doc_paths` also discovers `~/.claude/skills/pdd` when `~/.agents` is absent.
