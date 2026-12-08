@@ -4,16 +4,17 @@ Thank you for helping. Small changes are welcome: a typo fix, a clearer sentence
 
 Not sure where to start? Ask on [Discord](https://discord.gg/Yp4RTh8bG7) or open an [issue](https://github.com/promptdriven/pdd/issues).
 
-## Set up in 2 minutes
+## Set up
 
-You need **Node.js 22.16** or newer (**22.20+** for Autopilot) and Git. There is no build step, and the only runtime dependency is `@promptdriven/runtime-client`.
+You need **Rust** (install it from [rustup.rs](https://rustup.rs); `rust-toolchain.toml` selects the pinned toolchain and its clippy and rustfmt components; on Windows, the MSVC toolchain also needs the Visual Studio C++ build tools), **Node.js 22.16** or newer (**22.20+** for Autopilot) for the launcher and tooling tests, and Git.
 
 ```sh
 git clone --depth 1 https://github.com/promptdriven/pdd.git
 cd pdd
-npm ci --ignore-scripts
-node bin/pdd.mjs --help
+cargo run --locked --bin pdd -- --help
 ```
+
+The first run downloads dependencies and builds the CLI, so it can take several minutes, longer on slower machines. `bin/pdd.mjs` is only a launcher for the native binary: to run it against your build from the repository root, use `PDD_NATIVE_BIN_DIR=target/debug node bin/pdd.mjs --help` (PowerShell: `$env:PDD_NATIVE_BIN_DIR='target/debug'; node bin/pdd.mjs --help`).
 
 *Need full Git history? Run `git fetch --unshallow`.*
 
