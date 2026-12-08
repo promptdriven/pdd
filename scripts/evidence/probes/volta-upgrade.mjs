@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Real Volta install and PDD update verification (#3628) for `release-set`.
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { installedUpdateCommand, stageRelease } from './stage-release.mjs';
+import { installedUpdateCommand, prepareUpgradeCandidate, stageRelease } from './stage-release.mjs';
 
 const [candArg] = process.argv.slice(2);
 if (!candArg || !existsSync(candArg)) { console.error('Usage: volta-upgrade.mjs <candidate.tgz>'); process.exit(2); }
@@ -51,26 +51,7 @@ try {
   writeFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), '');
   run(pddBin, ['setup', '--yes']);
 
-  const parse = v => String(v || '').match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [0, 0, 0];
-  const pkg = JSON.parse(execFileSync('tar', ['-xOf', candTarball, 'package/package.json'], { encoding: 'utf8' }));
-  const [a, b] = [parse(pkg.version), parse(oldVer)];
-  const newer = a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])));
-  const targetVer = newer ? pkg.version : `${b[0]}.${b[1]}.${b[2] + 1}`;
-  const servedTarball = join(smokeDir, 'cand-upgrade.tgz');
-  if (newer) copyFileSync(candTarball, servedTarball);
-  else {
-    const work = join(smokeDir, 'repack');
-    mkdirSync(work, { recursive: true });
-    execFileSync('tar', ['-xzf', candTarball, '-C', work]);
-    pkg.version = targetVer;
-    writeFileSync(join(work, 'package', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
-    const skillMd = join(work, 'package', 'skills', 'pdd', 'SKILL.md');
-    if (existsSync(skillMd)) {
-      writeFileSync(skillMd, readFileSync(skillMd, 'utf8').replace(/^(  pdd-skills:\s*).+$/m, `$1${targetVer}`));
-    }
-    execFileSync('tar', ['-czf', servedTarball, '-C', work, 'package']);
-  }
-
+  const { targetVersion: targetVer, tarball: servedTarball, pkg } = prepareUpgradeCandidate(candTarball, oldVer, join(smokeDir, 'repack'));
   const tgz = readFileSync(servedTarball);
   const shasum = createHash('sha1').update(tgz).digest('hex');
   const integrity = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
