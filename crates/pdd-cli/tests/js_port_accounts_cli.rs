@@ -1088,3 +1088,163 @@ fn automatic_lint_provider_skips_an_enrolled_agy() {
         assert_eq!(pack["provider"], want, "tools on PATH: {tools:?}");
     }
 }
+
+#[test]
+fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection() {
+    // 1. `pdd accounts --help` and `pdd accounts use --help` surface `pdd agy --account LABEL [AGY_ARGS...]`.
+    let help_root = tempdir().unwrap();
+    let help_env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", help_root.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            help_root.path().join("state").display().to_string(),
+        ),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let accounts_help = run(&["accounts", "--help"], help_root.path(), &help_env);
+    assert_eq!(accounts_help.code, 0, "{}", accounts_help.stderr);
+    assert!(
+        accounts_help
+            .stdout
+            .contains("pdd agy --account LABEL [AGY_ARGS...]"),
+        "accounts --help missing agy selection:\n{}",
+        accounts_help.stdout
+    );
+    assert!(
+        accounts_help.stdout.contains("--conversation"),
+        "accounts --help missing --conversation hint:\n{}",
+        accounts_help.stdout
+    );
+    for line in accounts_help.stdout.lines() {
+        assert!(
+            line.chars().count() <= 80,
+            "accounts --help line exceeds 80 cols: {line:?}"
+        );
+    }
+
+    let use_help = run(&["accounts", "use", "--help"], help_root.path(), &help_env);
+    assert_eq!(use_help.code, 0, "{}", use_help.stderr);
+    let unwrapped_use_help = use_help
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        unwrapped_use_help.contains("pdd agy --account LABEL [AGY_ARGS...]"),
+        "accounts use --help missing agy selection:\n{}",
+        use_help.stdout
+    );
+    assert!(
+        unwrapped_use_help.contains("--conversation"),
+        "accounts use --help missing --conversation hint:\n{}",
+        use_help.stdout
+    );
+
+    // 2. `pdd agy --pdd-help` uses `pdd agy` as primary form, notes `pdd-agy` alias, and documents `--account` ordering.
+    let agy_help = run(&["agy", "--pdd-help"], help_root.path(), &help_env);
+    assert_eq!(agy_help.code, 0, "{}", agy_help.stderr);
+    assert!(
+        agy_help.stdout.starts_with("pdd agy —"),
+        "{}",
+        agy_help.stdout
+    );
+    assert!(agy_help.stdout.contains("  pdd agy [AGY_ARGS...]"));
+    assert!(agy_help
+        .stdout
+        .contains("  pdd agy --account <label> [AGY_ARGS...]"));
+    assert!(agy_help.stdout.contains("  pdd agy --pdd-help"));
+    assert!(agy_help.stdout.contains("--conversation"));
+    assert!(agy_help.stdout.contains("pdd-agy"));
+
+    // 3. `pdd accounts use <agy-label>` resolves the seat, prints shell-quoted command + ordering line on stderr,
+    //    exits 2, sends zero lease POSTs, and leaves `accounts-state.json` untouched.
+    let fx = TableFixture::new(vec![
+        seat("test-agy2", json!({ "provider": "agy" })),
+        seat(r"legacy\seat's 1", json!({ "provider": "agy" })),
+    ]);
+    let accounts_cloud = FakeCloud::start(|req, _| {
+        if req.method == "GET" && req.path == "/v1/accounts" {
+            (
+                200,
+                json!({
+                    "accounts": [
+                        { "account_id": "agy-1", "label": "test-agy2", "provider": "agy", "state": "ready", "is_owner": true },
+                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true }
+                    ],
+                    "pending_invites": []
+                }),
+            )
+        } else {
+            (500, json!({ "error": "unexpected_request" }))
+        }
+    });
+    let mut use_env = fx.env.clone();
+    use_env.insert("PDD_CLOUD_URL".into(), accounts_cloud.origin.clone());
+    let state_file = PathBuf::from(&use_env["PDD_STATE_DIR"]).join("accounts-state.json");
+    let before_state = fs::read_to_string(&state_file).unwrap();
+
+    let out = run(&["accounts", "use", "test-agy2"], &fx.cwd, &use_env);
+    assert_eq!(out.code, 2);
+    assert_eq!(out.stdout, "");
+    assert_eq!(
+        out.stderr.lines().collect::<Vec<_>>(),
+        [
+            "Select an agy account with: pdd agy --account test-agy2",
+            "Put --account before Antigravity flags (for example: pdd agy --account test-agy2 --conversation=ID).",
+        ]
+    );
+
+    let legacy_out = run(&["accounts", "use", r"legacy\seat's 1"], &fx.cwd, &use_env);
+    assert_eq!(legacy_out.code, 2);
+    assert_eq!(legacy_out.stdout, "");
+    assert_eq!(
+        legacy_out.stderr.lines().collect::<Vec<_>>(),
+        [
+            r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'",
+            r"Put --account before Antigravity flags (for example: pdd agy --account 'legacy'\\'seat'\''s 1' --conversation=ID).",
+        ]
+    );
+
+    let reqs = accounts_cloud.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs
+        .iter()
+        .all(|r| r.method == "GET" && r.path == "/v1/accounts"));
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), before_state);
+
+    // 4. Native subprocess argv test: `--account` before `--conversation=ID` pins the lease and
+    //    passes `--conversation=ID` to child `agy`; putting `--conversation=ID` first forwards `--account`.
+    let tool_fx = ToolFixture::new();
+    let pinned_resume = tool_fx.run(
+        &["agy", "--account", "test-agy2", "--conversation=conv-123"],
+        1,
+    );
+    assert_eq!(pinned_resume.code, 37, "{}", pinned_resume.stderr);
+    assert_eq!(
+        printed_args(&pinned_resume.stdout),
+        ["--conversation=conv-123"]
+    );
+    let leases = tool_fx.leases();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["provider"], "agy");
+    assert_eq!(leases[0]["preferred_label"], "test-agy2");
+    assert_eq!(leases[0]["auto_rotate"], false);
+
+    let misplaced = tool_fx.run(
+        &["agy", "--conversation=conv-123", "--account", "test-agy2"],
+        3,
+    );
+    assert_eq!(misplaced.code, 37, "{}", misplaced.stderr);
+    assert_eq!(
+        printed_args(&misplaced.stdout),
+        ["--conversation=conv-123", "--account", "test-agy2"]
+    );
+    let leases = tool_fx.leases();
+    assert_eq!(leases.len(), 2);
+    assert_eq!(leases[1]["provider"], "agy");
+    assert_eq!(leases[1]["preferred_label"], Value::Null);
+    assert_eq!(leases[1]["auto_rotate"], true);
+    tool_fx.wait_for_releases(2);
+    assert_eq!(tool_fx.releases(), 2);
+}

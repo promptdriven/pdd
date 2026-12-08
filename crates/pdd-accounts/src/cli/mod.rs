@@ -19,7 +19,7 @@ use enroll::{
     EnrollCommandInput,
 };
 use format::{
-    account_display_state, format_account_quota_summary, sanitize_label,
+    account_display_state, format_account_quota_summary, format_agy_select_hint, sanitize_label,
     with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -149,6 +149,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     let acc_label = account
         .get("label")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .unwrap_or(acc_id);
     let acc_provider = account
         .get("provider")
@@ -165,7 +166,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     if acc_provider == "agy" {
         return Ok(AccountsCliResult::new(
             2,
-            "Select an agy account with pdd-agy --account LABEL.",
+            redact_secrets(&format_agy_select_hint(Some(acc_label)), &[]),
         ));
     }
     let mut req = LeaseRequest::for_provider(acc_provider);
@@ -300,10 +301,7 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
             }
         });
     if provider == "agy" {
-        return Ok(AccountsCliResult::new(
-            2,
-            "Select an agy account with pdd-agy --account LABEL.",
-        ));
+        return Ok(AccountsCliResult::new(2, format_agy_select_hint(None)));
     }
     let current_id = saved
         .active_for(&provider)

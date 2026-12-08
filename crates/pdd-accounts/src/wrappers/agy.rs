@@ -36,12 +36,16 @@ const LOCK_LABEL: &str = "pdd-agy runtime";
 const REUSE_PROBE_TIMEOUT_MS: i64 = 2500;
 
 const HELP: &str = "\
-pdd-agy — Launch Antigravity CLI through your PDD Cloud account pool.
+pdd agy — Launch Antigravity CLI through your PDD Cloud account pool.
 
 Usage:
-  pdd-agy [AGY_ARGS...]
-  pdd-agy --account <label> [AGY_ARGS...]
-  pdd-agy --pdd-help
+  pdd agy [AGY_ARGS...]
+  pdd agy --account <label> [AGY_ARGS...]
+  pdd agy --pdd-help
+
+Put --account <label> (or --account=<label>) before Antigravity flags such as
+--conversation (for example: pdd agy --account <label> --conversation=ID).
+The pdd-agy alias also works.
 
 Enroll with pdd accounts add --provider agy or pdd accounts import --provider agy.
 ";

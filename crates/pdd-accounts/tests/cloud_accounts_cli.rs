@@ -999,3 +999,117 @@ fn accounts_list_active_json_uses_current_quota_observation() {
         account["quota_unknown_reasons"]
     );
 }
+
+#[test]
+fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_mutating_state() {
+    let server = MockCloudServer::start();
+    server.state.lock().unwrap().accounts.extend([
+        json!({
+            "account_id": "acc_agy_simple",
+            "label": "test-agy2",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+        }),
+        json!({
+            "account_id": "acc_agy_legacy",
+            "label": r"legacy\seat's 1",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": true,
+        }),
+    ]);
+
+    let temp = tempdir().unwrap();
+    let state_path = temp.path().join("accounts-state.json");
+    let initial_state = json!({
+        "version": 1,
+        "enrolled": true,
+        "providers": ["codex", "agy"],
+        "active": {
+            "codex": {
+                "account_id": "acc_codex_1",
+                "label": "codex-main",
+                "provider": "codex"
+            }
+        }
+    })
+    .to_string();
+    fs::write(&state_path, &initial_state).unwrap();
+
+    let env = BTreeMap::from([
+        ("HOME".to_string(), temp.path().display().to_string()),
+        (
+            "PDD_STATE_DIR".to_string(),
+            temp.path().display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL".to_string(), server.origin.clone()),
+        (
+            "PDD_TOKEN".to_string(),
+            "synthetic-test-credential".to_string(),
+        ),
+    ]);
+
+    // Case-insensitive lookup emits the resolved canonical label.
+    let (exit_simple, msg_simple) = run_cmd(
+        "accounts.use",
+        &["TEST-AGY2"],
+        vec![],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_simple, 2, "{msg_simple}");
+    let simple_lines: Vec<&str> = msg_simple.lines().collect();
+    assert_eq!(simple_lines.len(), 2, "{msg_simple}");
+    assert_eq!(
+        simple_lines[0],
+        "Select an agy account with: pdd agy --account test-agy2"
+    );
+    assert!(simple_lines[1].contains("--account"));
+    assert!(simple_lines[1].contains("--conversation=ID"));
+    assert!(!msg_simple.contains("pdd-agy"));
+
+    // Legacy label containing backslash, apostrophe, and spaces is shell-quoted safely.
+    let (exit_legacy, msg_legacy) = run_cmd(
+        "accounts.use",
+        &[r"legacy\seat's 1"],
+        vec![],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_legacy, 2, "{msg_legacy}");
+    let legacy_lines: Vec<&str> = msg_legacy.lines().collect();
+    assert_eq!(legacy_lines.len(), 2, "{msg_legacy}");
+    assert_eq!(
+        legacy_lines[0],
+        r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'"
+    );
+    assert!(legacy_lines[1].contains("--conversation=ID"));
+
+    // `accounts next --provider agy` also points to `pdd agy --account LABEL` with ordering hint.
+    let (exit_next, msg_next) = run_cmd(
+        "accounts.next",
+        &[],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_next, 2, "{msg_next}");
+    assert!(msg_next.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
+    assert!(msg_next.contains("--conversation=ID"));
+    assert!(!msg_next.contains("pdd-agy"));
+
+    // Zero lease POSTs were sent — only read-only GET /v1/accounts lookups.
+    let reqs = server.state.lock().unwrap().requests.clone();
+    assert_eq!(reqs.len(), 2, "expected only 2 GET lookups: {reqs:?}");
+    for req in &reqs {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/v1/accounts");
+    }
+
+    // Local accounts-state.json is completely unchanged.
+    assert_eq!(fs::read_to_string(&state_path).unwrap(), initial_state);
+}

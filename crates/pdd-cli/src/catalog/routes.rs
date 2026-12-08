@@ -304,7 +304,10 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "arg", ty: OperandType::Text, optional: true, repeat: true }],
         options: &[],
-        forms: &[HelpForm { form: "pdd agy [ARGS...]", description: "Launch agy through PDD Cloud." }],
+        forms: &[
+            HelpForm { form: "pdd agy [ARGS...]", description: "Launch agy through PDD Cloud." },
+            HelpForm { form: "pdd agy --account LABEL [AGY_ARGS...]", description: "Launch agy pinned to an enrolled agy account. Put --account before Antigravity flags such as --conversation." },
+        ],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -360,7 +363,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--label"), OptionSpec::flag("--loop"), OptionSpec::flag("--replace"), OptionSpec::flag("--device-auth"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account." }],
+        forms: &[HelpForm { form: "pdd accounts add [--provider codex|claude|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER|ORG/TEAM[,...]]", description: "Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -374,7 +377,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS), OptionSpec::text("--from"), OptionSpec::text("--label"), OptionSpec::flag("--replace"), OptionSpec::text("--with")],
-        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy to use an enrolled agy account." }],
+        forms: &[HelpForm { form: "pdd accounts import [--provider codex|claude|agy] [--from PATH] [--label NAME] [--replace] [--with USER|ORG/TEAM[,...]]", description: "Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -388,7 +391,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home." }],
+        forms: &[HelpForm { form: "pdd accounts use LABEL [--provider codex|claude]", description: "Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. For an agy seat, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation." }],
         hidden_forms: &[],
     },
     RouteSpec {
