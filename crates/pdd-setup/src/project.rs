@@ -1,6 +1,9 @@
+// Prompt: prompts/cli/project-setup.prompt.md
+
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::fs_safe::{open_options_mode, set_unix_mode};
 use pdd_infra::git::git_root;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +11,12 @@ use std::path::{Path, PathBuf};
 const START: &str = "<!-- pdd:start -->";
 const END: &str = "<!-- pdd:end -->";
 
-pub const PDD_BLOCK: &str = "<!-- pdd:start -->\nThis project uses PDD — edit the owning `.prompt.md` before changing owned code, and verify with `pdd status`, `pdd lint`, `pdd test`, and `pdd prove`.\nUse `/pdd` in Claude Code, Antigravity, or Gemini, or `$pdd` in Codex (first time? `npm i -g @promptdriven/pdd && pdd setup`).\n<!-- pdd:end -->";
+pub const PDD_BLOCK: &str = concat!(
+    "<!-- pdd:start -->\n",
+    "In ordinary coding-agent chats, start new features and behavior changes in Prompt Space. Author or update the owning English `.prompt.md` and Story cases. Run `pdd lint` and the applicable prompt checks or preview, show the results, and wait for the user's approval before writing implementation code. If checks fail or are unavailable, stop and report what is blocked unless the user explicitly opts out.\n",
+    "After approval, move into Code Space. Verify the implementation against the same Story cases and repository checks. Follow the installed `pdd` skill as the canonical workflow. Invoke `$pdd` in Codex or `/pdd` in Claude Code, Gemini, and Antigravity.\n",
+    "<!-- pdd:end -->",
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectStack {
@@ -134,78 +142,88 @@ pub fn detect_project_stack(root: &Path) -> ProjectStack {
     }
 }
 
-fn resolve_writable_target(
-    file: &Path,
-    root: &Path,
-) -> Result<(PathBuf, Option<fs::Metadata>), String> {
-    let st = match fs::symlink_metadata(file) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((file.to_path_buf(), None));
-        }
-        Err(err) => return Err(format!("{}: {err}", file.display())),
-    };
-    if st.file_type().is_symlink() {
-        let in_repo = (|| -> Option<(PathBuf, fs::Metadata)> {
-            let real_root = fs::canonicalize(root).ok()?;
-            let resolved = fs::canonicalize(file).ok()?;
-            let target_stat = fs::metadata(&resolved).ok()?;
-            if !target_stat.is_file() {
-                return None;
-            }
-            let rel = resolved.strip_prefix(&real_root).ok()?;
-            if rel.as_os_str().is_empty() {
-                return None;
-            }
-            Some((resolved, target_stat))
-        })();
-        if let Some((target, target_stat)) = in_repo {
-            return Ok((target, Some(target_stat)));
-        }
-        return Err(format!(
-            "{}: cannot write PDD block because the target is a symbolic link pointing outside the repository (or broken).\n  Invariant: pdd init only updates regular CLAUDE.md / AGENTS.md files inside the repository.\n  Fix: Replace \"{}\" with a regular file (or in-repo symlink) or add the 4-line PDD block manually.\n  Rerun: pdd init",
-            file.display(),
-            file.display()
-        ));
-    }
-    if !st.is_file() {
-        return Err(format!(
-            "{}: cannot write PDD block because the target is not a regular file.\n  Invariant: pdd init only updates regular CLAUDE.md / AGENTS.md files inside the repository.\n  Fix: Replace \"{}\" with a regular file or add the 4-line PDD block manually.\n  Rerun: pdd init",
-            file.display(),
-            file.display()
-        ));
-    }
-    Ok((file.to_path_buf(), Some(st)))
+fn instruction_error(file: &Path, reason: &str, invariant: &str, fix: &str) -> String {
+    format!(
+        "{}: {reason}\n  Invariant: {invariant}\n  Fix: {fix}\n  Rerun: pdd init",
+        file.display()
+    )
 }
 
-fn write_atomic_regular(file: &Path, content: &str, mode: u32) -> Result<(), String> {
-    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
-    let tmp = PathBuf::from(format!(
-        "{}.pdd-tmp-{}-{suffix}",
-        file.display(),
-        std::process::id()
-    ));
-    let res = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        open_options_mode(&mut opts, mode);
-        let mut f = opts
-            .open(&tmp)
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+fn target_error(file: &Path, reason: &str) -> String {
+    instruction_error(
+        file,
+        reason,
+        "Instruction targets must be readable regular files inside the project root.",
+        "Use a readable regular file or repair the symbolic link to point to one inside the project.",
+    )
+}
+
+fn entry_metadata(file: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(file) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(target_error(file, &format!("cannot inspect entry: {err}"))),
+    }
+}
+
+fn resolve_target(
+    file: &Path,
+    root: &Path,
+    entry: Option<&fs::Metadata>,
+) -> Result<(PathBuf, Option<fs::Metadata>), String> {
+    let Some(entry) = entry else {
+        return Ok((file.to_path_buf(), None));
+    };
+    if entry.is_symlink() {
+        let target = fs::canonicalize(file)
+            .map_err(|err| target_error(file, &format!("cannot resolve symbolic link: {err}")))?;
+        if !target.starts_with(root) {
+            return Err(target_error(
+                file,
+                "symbolic link points outside the project root",
+            ));
+        }
+        let metadata = fs::symlink_metadata(&target).map_err(|err| {
+            target_error(file, &format!("cannot inspect symbolic link target: {err}"))
+        })?;
+        if !metadata.is_file() {
+            return Err(target_error(
+                file,
+                "symbolic link target is not a regular file",
+            ));
+        }
+        return Ok((target, Some(metadata)));
+    }
+    if !entry.is_file() {
+        return Err(target_error(file, "target is not a regular file"));
+    }
+    Ok((file.to_path_buf(), Some(entry.clone())))
+}
+
+fn write_atomic_regular(file: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    let tmp = file.with_extension(format!("pdd-tmp-{}", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    open_options_mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp).map_err(|err| {
+        format!(
+            "{}: cannot create sibling temporary file: {err}",
+            file.display()
+        )
+    })?;
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(content)?;
+        set_unix_mode(&tmp, mode)?;
         drop(f);
-        let _ = set_unix_mode(&tmp, mode);
-        fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))?;
-        Ok(())
+        fs::rename(&tmp, file)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    res
+    res.map_err(|err| format!("{}: {err}", file.display()))
 }
 
-fn detect_claude_code(env: &std::collections::BTreeMap<String, String>) -> bool {
+fn detect_claude_code(env: &BTreeMap<String, String>) -> bool {
     let home = env
         .get("HOME")
         .filter(|s| !s.is_empty())
@@ -237,7 +255,7 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o777
+        meta.permissions().mode() & 0o7777
     }
     #[cfg(not(unix))]
     {
@@ -246,148 +264,245 @@ fn metadata_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
-fn canonical_key(file: &Path, has_stat: bool) -> PathBuf {
-    if has_stat {
-        fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
-    } else if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
-        fs::canonicalize(parent)
-            .map(|p| p.join(name))
-            .unwrap_or_else(|_| file.to_path_buf())
-    } else {
-        file.to_path_buf()
+fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> {
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0;
+    for raw_line in old.split_inclusive(|&byte| byte == b'\n') {
+        let line = match raw_line.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => raw_line,
+        };
+        match line {
+            line if line == START.as_bytes() => {
+                if start.replace(offset).is_some() {
+                    return Err(marker_error(file));
+                }
+            }
+            line if line == END.as_bytes() => {
+                if end.replace(offset + line.len()).is_some() {
+                    return Err(marker_error(file));
+                }
+            }
+            _ => {}
+        }
+        offset += raw_line.len();
     }
-}
-
-fn plan_instruction_content(file: &Path, has_stat: bool) -> Result<(String, bool), String> {
-    let old = if has_stat {
-        Some(fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?)
-    } else {
-        None
-    };
-
-    let eol = if old.as_deref().is_some_and(|s| s.contains("\r\n")) {
+    // Appending after a lone final CR completes it as CRLF. Use that
+    // line ending for the new block so a subsequent init is a no-op.
+    let complete_crlf = start.is_none() && end.is_none() && old.ends_with(b"\r");
+    let eol = if complete_crlf || old.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let wanted = if eol == "\r\n" {
-        PDD_BLOCK.replace('\n', "\r\n")
-    } else {
-        PDD_BLOCK.to_string()
-    };
-
-    let text = match old.as_deref() {
-        None => format!("{wanted}{eol}"),
-        Some(old_text) => {
-            let mut lines: Vec<&str> = old_text
-                .split('\n')
-                .map(|l| l.trim_end_matches('\r'))
-                .collect();
-            if old_text.ends_with('\n') || old_text.ends_with('\r') {
-                lines.pop();
-            }
-            let mut start_indexes = Vec::new();
-            let mut end_indexes = Vec::new();
-            for (idx, line) in lines.iter().enumerate() {
-                if *line == START {
-                    start_indexes.push(idx);
+    let block = PDD_BLOCK.replace('\n', eol);
+    let mut text = Vec::new();
+    match (start, end) {
+        (None, None) => {
+            text.extend(old);
+            if !old.is_empty() {
+                if complete_crlf {
+                    text.push(b'\n');
+                } else if !old.ends_with(b"\n") {
+                    text.extend(eol.as_bytes());
                 }
-                if *line == END {
-                    end_indexes.push(idx);
-                }
+                text.extend(eol.as_bytes());
             }
-            if start_indexes.is_empty() && end_indexes.is_empty() {
-                let prefix = if old_text.ends_with('\n') || old_text.ends_with('\r') {
-                    old_text.to_string()
-                } else {
-                    format!("{old_text}{eol}")
-                };
-                format!("{prefix}{eol}{wanted}{eol}")
-            } else if start_indexes.len() == 1
-                && end_indexes.len() == 1
-                && start_indexes[0] < end_indexes[0]
-            {
-                let mut replaced: Vec<&str> = Vec::new();
-                replaced.extend_from_slice(&lines[..start_indexes[0]]);
-                replaced.extend(PDD_BLOCK.split('\n'));
-                replaced.extend_from_slice(&lines[end_indexes[0] + 1..]);
-                format!("{}{eol}", replaced.join(eol))
-            } else {
-                return Err(format!(
-                    "{}: needs exactly one {START} line followed by one {END} line.\n  Invariant: existing PDD marker blocks must be balanced so surrounding instructions are never corrupted.\n  Fix: Repair or remove the unmatched {START} / {END} marker in {}.\n  Rerun: pdd init",
-                    file.display(),
-                    file.display()
-                ));
-            }
+            text.extend(block.as_bytes());
+            text.extend(eol.as_bytes());
         }
-    };
-    let changed = old.as_deref() != Some(text.as_str());
-    Ok((text, changed))
+        (Some(start), Some(end)) if start < end => {
+            text.extend(&old[..start]);
+            text.extend(block.as_bytes());
+            text.extend(&old[end..]);
+        }
+        _ => return Err(marker_error(file)),
+    }
+    Ok(text)
+}
+
+fn marker_error(file: &Path) -> String {
+    instruction_error(
+        file,
+        &format!("expected exactly one {START} line followed by one {END} line"),
+        "Managed markers must be balanced and ordered to preserve surrounding instructions.",
+        "Repair the marker pair or remove all managed marker lines.",
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileSnapshot {
+    modified: Option<std::time::SystemTime>,
+    mode: u32,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileSnapshot {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: metadata.modified().ok(),
+            mode: metadata_mode(metadata),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstructionTarget {
+    path: PathBuf,
+    state: Option<FileSnapshot>,
+    old: Vec<u8>,
+    content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionChange {
+    Create,
+    Update,
+}
+
+/// Read-only repository setup preview. Apply rechecks the worktree and the
+/// instruction inputs before writing any of the planned files.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectPlan {
+    root: PathBuf,
+    entries: Vec<(PathBuf, Option<FileSnapshot>)>,
+    targets: Vec<InstructionTarget>,
+}
+
+impl ProjectPlan {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn changes(&self) -> impl Iterator<Item = (InstructionChange, &Path)> {
+        self.targets
+            .iter()
+            .filter(|target| target.old != target.content)
+            .map(|target| {
+                let change = if target.state.is_some() {
+                    InstructionChange::Update
+                } else {
+                    InstructionChange::Create
+                };
+                (
+                    change,
+                    target
+                        .path
+                        .strip_prefix(&self.root)
+                        .expect("validated target"),
+                )
+            })
+    }
+
+    pub fn apply(
+        self,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SetupProjectOutcome, String> {
+        if preview_repository_setup(cwd, env)?.as_ref() != Some(&self) {
+            return Err(format!(
+                "{}: repository instructions changed after the preview. Rerun pdd init or pdd setup to review them.",
+                self.root.display()
+            ));
+        }
+        self.write()
+    }
+
+    fn write(self) -> Result<SetupProjectOutcome, String> {
+        let mut updated_files = Vec::new();
+        let mut files = Vec::new();
+        for target in self.targets {
+            if target.old != target.content {
+                let mode = target.state.map_or(0o644, |state| state.mode);
+                write_atomic_regular(&target.path, &target.content, mode)?;
+                updated_files.push(target.path.clone());
+            }
+            files.push(target.path);
+        }
+        Ok(SetupProjectOutcome {
+            file: files[0].clone(),
+            files,
+            changed: !updated_files.is_empty(),
+            updated_files,
+        })
+    }
+}
+
+fn plan_project(cwd: &Path, env: &BTreeMap<String, String>) -> Result<ProjectPlan, String> {
+    let root = fs::canonicalize(cwd).map_err(|err| format!("{}: {err}", cwd.display()))?;
+    let mut entries = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let file = root.join(name);
+        let entry = entry_metadata(&file)?;
+        if name == "CLAUDE.md" && entry.is_none() && !detect_claude_code(env) {
+            continue;
+        }
+        let (path, metadata) = resolve_target(&file, &root, entry.as_ref())?;
+        entries.push((
+            path.clone(),
+            entry.as_ref().map(FileSnapshot::from_metadata),
+        ));
+        if seen.insert(path.clone()) {
+            let old = if metadata.is_some() {
+                fs::read(&path)
+                    .map_err(|err| target_error(&path, &format!("cannot read target: {err}")))?
+            } else {
+                Vec::new()
+            };
+            let content = plan_instruction_content(&path, &old)?;
+            let state = metadata.as_ref().map(FileSnapshot::from_metadata);
+            targets.push(InstructionTarget {
+                path,
+                state,
+                old,
+                content,
+            });
+        }
+    }
+    Ok(ProjectPlan {
+        root,
+        entries,
+        targets,
+    })
+}
+
+pub fn preview_repository_setup(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<ProjectPlan>, String> {
+    git_root(cwd)
+        .map(|root| plan_project(&root, env))
+        .transpose()
 }
 
 pub fn setup_project_with_env(
     cwd: &Path,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
 ) -> Result<SetupProjectOutcome, String> {
-    let abs_root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let agents = cwd.join("AGENTS.md");
-    let claude = cwd.join("CLAUDE.md");
-    let claude_present = fs::symlink_metadata(&claude).is_ok();
-
-    let mut candidates = vec![agents];
-    if claude_present || detect_claude_code(env) {
-        candidates.push(claude);
-    }
-
-    let mut seen = std::collections::HashSet::new();
-    let mut resolved_targets = Vec::new();
-    for candidate in candidates {
-        let (target, existing_stat) = resolve_writable_target(&candidate, &abs_root)?;
-        let key = canonical_key(&target, existing_stat.is_some());
-        if seen.insert(key) {
-            resolved_targets.push((target, existing_stat));
-        }
-    }
-
-    let mut plans = Vec::with_capacity(resolved_targets.len());
-    for (target, stat) in resolved_targets {
-        let (text, changed) = plan_instruction_content(&target, stat.is_some())?;
-        plans.push((target, stat, text, changed));
-    }
-
-    let mut updated_files = Vec::new();
-    for (target, stat, text, changed) in &plans {
-        if !*changed {
-            continue;
-        }
-        let mode = stat
-            .as_ref()
-            .map(metadata_mode)
-            .filter(|&m| m != 0)
-            .unwrap_or(0o644);
-        write_atomic_regular(target, text, mode)?;
-        updated_files.push(target.clone());
-    }
-
-    let files: Vec<PathBuf> = plans.into_iter().map(|(t, _, _, _)| t).collect();
-    let file = files[0].clone();
-    let changed = !updated_files.is_empty();
-    Ok(SetupProjectOutcome {
-        file,
-        files,
-        updated_files,
-        changed,
-    })
+    plan_project(cwd, env)?.write()
 }
 
 pub fn setup_project(cwd: &Path) -> Result<SetupProjectOutcome, String> {
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
     setup_project_with_env(cwd, &env)
 }
 
 pub fn init_project_with_env(
     cwd: &Path,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
 ) -> Result<InitProjectOutcome, String> {
     let repo_root = git_root(cwd);
     let in_git = repo_root.is_some();
@@ -407,6 +522,6 @@ pub fn init_project_with_env(
 }
 
 pub fn init_project(cwd: &Path) -> Result<InitProjectOutcome, String> {
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
     init_project_with_env(cwd, &env)
 }

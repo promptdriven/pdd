@@ -37,7 +37,9 @@ With uv (Python):
 uv tool install pdd-cli && pdd setup
 ```
 
-`pdd setup` installs the `/pdd` skill for Claude Code, Codex, and Antigravity. It also offers to connect the live preview tools to your agent, and asks before changing your agent settings. It never edits your repositories.
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` installs the PDD skill for your coding agents and offers to connect live preview tools. `--yes` confirms only MCP registration. `--skills-dir PATH` selects a custom skill folder.
+
+With stdin and stdout on a terminal inside a Git worktree and `CI` unset or empty, setup lists the instruction files it would create or update and asks `Apply repository setup? [Y/n]`. Press Enter to apply or type `n` to skip. Use `--skip-repo` to omit the offer. For scripts and CI, run `pdd init` explicitly if you want the instructions.
 
 You need Git and one signed-in coding agent. The npm install also needs [Node.js](https://nodejs.org) 16 or newer. PDD is tested on macOS and Linux.
 
@@ -175,7 +177,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Optional extras
 
-- **Mark a repo as a PDD repo for teammates:** Run `pdd init` in the repo root. It adds a 4-line note to `CLAUDE.md` (or `AGENTS.md`) and leaves everything else untouched.
+- **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes a four-line Prompt Space first block in `AGENTS.md` and in `CLAUDE.md` when Claude Code is detected or the file exists. It also reports the detected language and test command.
 - **Tab completion:** Add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 - **Project rules (`pdd.json`):** Customize lint rules and real-path checks. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).
 - **Multiple agent accounts:** Configure named accounts in `~/.config/pdd/agents.json`. See [Many accounts](cli-internals.md#many-accounts).
