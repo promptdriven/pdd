@@ -14,7 +14,7 @@ With more than 30 ready issues, split them into topic piles of 12–18 issues ea
 
 ## 3. Group repeats (Rule of Two)
 
-When two or more issues share one root cause and fit in one PR, make **one unit**: the root-cause issue first, the others as children closed by the same PR. When a general fix is too big for one PR, send the root-cause issue back to triage as `needs-beef` instead of patching each symptom.
+When two or more issues share one root cause and fit in one PR (triage `bundle_with`), make **one unit**: the root-cause issue first, the others as children closed by the same PR. When a general fix is too big for one PR, send the root-cause issue back to triage as `needs-beef` instead of patching each symptom.
 
 ## 4. Build the dependency DAG
 
@@ -38,13 +38,34 @@ Check every path in `files` against the `protected_paths` globs in `WORKFLOW.md`
 
 Order `XS` units that touch shared hub files (command tables, route lists, manifests, generated docs) first, so their fences clear quickly.
 
-## 6. Write `units.tsv`
+## 6. Lanes and parallel width
+
+- **Same root cause** → one unit and one PR (step 3).
+- **Different units that share a file** → one **lane**. Two units share a lane when they share any file, directly or through a chain of units. A lane runs its units one after another, in queue order, so its PRs never conflict.
+- **Different lanes** share no file. Only units from different lanes run at the same time.
+
+The number of workers is the smallest of three limits:
 
 ```text
-unit	issues	blocked_by	files	size	operator_marked	state
-u1	#41,#57	-	src/parse.rs;tests/parse.rs	S	no	queued
-u2	#62	u1	docs/cli.md	XS	no	blocked
+workers = min(ceiling, lanes, machine budget)
 ```
+
+- `ceiling` — `max_concurrent` from `WORKFLOW.md`: a number (default 2), or `auto`. With `auto` there is no fixed number: the lanes and the machine decide, up to 16 workers. The headless `pdd autopilot` loader reads only a number from 1 to 16, so write `auto` only in a repository that the headless command does not run.
+- `lanes` — the lanes that have a unit ready to start.
+- `machine budget` — the workers that pass the resource check in [autopilot-full](autopilot-full.md#window) before each start.
+
+Example: `max_concurrent: 100`, with 10 issues in 4 groups of shared files, gives 4 lanes and at most 4 workers.
+
+## 7. Write `units.tsv`
+
+```text
+unit	issues	blocked_by	lane	files	size	operator_marked	state
+u1	#41,#57	-	L1	src/parse.rs;tests/parse.rs	S	no	queued
+u2	#62	u1	L2	docs/cli.md	XS	no	blocked
+u3	#70	-	L1	src/parse.rs	S	no	queued
+```
+
+- `lane`: the lane id from step 6. `u3` waits for `u1` because they share `src/parse.rs`.
 
 - `size`: `XS` (docs or config only) | `S` (a small code change) | `M` | `L` (contract or multi-module). Ceremony scales with it.
 - `operator_marked`: `yes` when a person said they will merge it, or when a file matches `protected_paths`. Those units stop at merge-ready.

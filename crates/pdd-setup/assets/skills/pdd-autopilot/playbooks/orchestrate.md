@@ -9,7 +9,7 @@ One folder per run, under `state_root` from the profile (never inside a reposito
 | File | Holds | Who writes |
 |---|---|---|
 | `preferences.md` | Standing orders from the person | The person, or the Coordinator on their request |
-| `units.tsv` | Every unit, its repository, issues, fence, and state | Leads |
+| `units.tsv` | Every unit, its repository, issues, lane, fence, and state | Leads |
 | `ledger.tsv` | `ts repo unit pr head_sha event result patch_id` for each owner and review event (`patch_id` only on `verdict` rows) | Leads |
 | `decisions.tsv` | `ts repo unit tier kind choice why` | Everyone |
 | `gates.md` | Open questions that only a person can answer | Coordinator (the Lead in a single-repo run) |
@@ -23,7 +23,7 @@ Paste `preferences.md` **verbatim** into every Lead and Owner spawn, and again o
 2. **Tier 2 — Coordinator.**
    - Stop-loss after the last review round (`max_repair_rounds + 1`).
    - A narrow waiver for a unit with zero P0 findings, pinned to `(base_sha, head_sha)`. Any new diff voids it.
-   - Cross-repository order, shared machines, quotas, and disk.
+   - Cross-repository order and shared machine resources: worker count, heavy-run slots, and disk.
 3. **Tier 3 — Person only.** Product or PRD forks, billing or spend, production or other irreversible custody, and a P0 that no round could fix. Each goes into `gates.md` as one question with `A:` / `B:` options and `Recommended:`. Work that does not depend on the answer continues.
 
 ## 30-minute audit tick
@@ -31,6 +31,7 @@ Paste `preferences.md` **verbatim** into every Lead and Owner spawn, and again o
 Every 30 minutes the Coordinator checks:
 
 - **Liveness** — each Lead and owner reported in the last tick. Restart or re-queue a silent one.
+- **Capacity** — each Lead runs `min(ceiling, lanes, machine budget)` workers (see [pick](pick.md#6-lanes-and-parallel-width)). The machine check and the heavy-run slots in [autopilot-full](autopilot-full.md#window) are shared by every Lead on the machine. With `max_concurrent: auto` in several repositories, the machine check alone limits the total. Remove stale heavy-slot folders.
 - **Disk and worktrees** — run [worktree-cleanup](worktree-cleanup.md) when free disk is low.
 - **Protocol** — branch names, PR body contract, base-pinned review, and no self-merge.
 - **Decision trail** — collect new rows from Leads into `decisions.tsv`.

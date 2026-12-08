@@ -27,7 +27,7 @@ gh auth status
 
 Then ask the person in one batch, with the detected value as the **bold default**. Reply `ok` keeps every default.
 
-1. **CLI** — `codex` | `claude` | `agy` | `cursor-agent` | `gemini` | `pdd codex` | `pdd claude` | `pdd agy`. The `pdd <agent>` forms run the agent through a PDD Cloud team account.
+1. **CLI** — `codex` | `claude` | `agy` | `cursor-agent` | `gemini`, or any other agent command that reads a prompt.
 2. **Runner** — how a Lead starts owners and review lanes:
    - `subagents` — the host's native subagents (default when the host has them).
    - `herdr` — one pane per owner, when `herdr` is on `PATH` and the person wants panes.

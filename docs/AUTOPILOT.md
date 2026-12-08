@@ -131,7 +131,7 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
-| `max_concurrent` | Max issues running at once | `2` |
+| `max_concurrent` | Max issues running at once (1–16). The `pdd-autopilot` skill also accepts `auto` and runs `min(ceiling, lanes, machine budget)` workers | `2` |
 | `max_cost_usd` | Stage cost cap in US dollars | `15` |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `providers` | Builder and reviewer agents | `agy` builds |

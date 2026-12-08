@@ -6,8 +6,36 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
 
 ## Window
 
-- Window size: `max_concurrent` from `WORKFLOW.md` (default 2). Lower it when the machine is short on memory or disk, or when the test suite uses fixed ports or shared local services.
-- Start a unit only when its `blocked_by` parents are merged and its files overlap no unit that is `building`, `review`, or `merge-ready`.
+- Window size: `min(ceiling, lanes, machine budget)` from [pick](pick.md#6-lanes-and-parallel-width). Lower the ceiling when the test suite uses fixed ports or shared local services.
+- Start a unit only when its `blocked_by` parents are merged, no other unit of its lane is `building`, `review`, or `merge-ready`, and its files overlap no active unit.
+- **Machine check before each start.** Start a worker only when this check passes. When it fails, wait until a worker finishes, or run [worktree-cleanup](worktree-cleanup.md) when disk is the limit:
+  ```sh
+  room_for_worker() {   # exit 0 when this machine can take one more worker
+    cores=$(getconf _NPROCESSORS_ONLN)
+    load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg | awk '{print $2}')
+    ram=$(awk '/^MemTotal/ {t=$2} /^MemAvailable/ {a=$2} END {if (t) print int(100*a/t)}' /proc/meminfo 2>/dev/null)
+    [ -n "$ram" ] || ram=$(memory_pressure 2>/dev/null | awk -F': *' '/free percentage/ {print int($2)}')
+    df -Pk .. | awk -v load="$load" -v cores="$cores" -v ram="${ram:-0}" 'NR == 2 {
+      gb = $4 / 1048576; pct = 100 - $5
+      printf "disk %.0f GB (%d%%) free, RAM %d%% free, load %.2f on %d cores\n", gb, pct, ram, load, cores
+      exit !(gb >= 10 && pct >= 15 && ram >= 20 && load <= cores) }'
+  }
+  ```
+  The limits are: free disk at least 10 GB and at least 15%, free RAM at least 20%, and a 1-minute load average no higher than the core count. When `WORKFLOW.md` has a `resources:` block, its `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`, and `max_cpu_load` apply too.
+- **Heavy runs share 1–2 slots.** Builds, full test suites, and emulators run in a slot, even when more workers edit in parallel. Use 1 slot, or 2 on a machine with at least 16 cores. The slots are for the whole machine, so they live in `state_root`, not in one run:
+  ```sh
+  heavy() {   # heavy cargo test --locked: run a command in a free slot
+    while :; do
+      for i in $(seq 1 "${HEAVY_SLOTS:-1}"); do
+        if mkdir "$state_root/heavy-slot-$i" 2>/dev/null; then
+          "$@"; rc=$?; rmdir "$state_root/heavy-slot-$i"; return $rc
+        fi
+      done
+      sleep 20
+    done
+  }
+  ```
+  A slot folder whose worker is gone is stale: remove it in the audit tick.
 - A `merge-ready` unit keeps holding its file fence until its PR merges or closes. In `mode: observe` this is normal: later units that touch the same files wait instead of colliding.
 - **Operator-marked units** run the same way but stop at merge-ready. A person merges them.
 

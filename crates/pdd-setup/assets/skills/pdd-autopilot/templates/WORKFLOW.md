@@ -6,7 +6,7 @@ base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
-max_concurrent: 2
+max_concurrent: 2        # ceiling on parallel workers: a number, or auto in skill-only runs (the headless loader reads 1-16)
 max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
@@ -41,25 +41,21 @@ providers:
     cmd: ["codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "-"]
     read_only_cmd: ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-"]
     prompt_via: stdin
-    account_pool: codex
   claude:
     family: anthropic
     cmd: ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"]
     read_only_cmd: ["claude", "-p", "--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--output-format", "json", "--no-session-persistence"]
     prompt_via: stdin
-    account_pool: claude
   agy:
     family: google
     cmd: ["agy", "--input-format", "text", "--output-format", "stream-json", "--dangerously-skip-permissions"]
     read_only_cmd: ["agy", "--input-format", "text", "--output-format", "stream-json", "--mode", "plan", "--sandbox"]
     prompt_via: stdin
-    account_pool: agy
   gemini:
     family: google
     cmd: ["gemini", "-p", "", "--output-format", "stream-json", "--approval-mode", "yolo"]
     read_only_cmd: ["gemini", "-p", "", "--output-format", "json", "--approval-mode", "plan", "--sandbox"]
     prompt_via: stdin
-    account_pool: gemini
 ---
 
 # Autopilot workflow
