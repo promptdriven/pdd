@@ -629,7 +629,7 @@ test('PDD_JIT_WORKSPACE as a repository path and a run from prompts/ give IDs th
   assert.deepEqual([status.code, status.json.workspace, status.json.operations, status.json.percent_compiled],
     [0, workspaceFor(repo), { total: 1, eligible: 1, compiled: 1 }, 100]);
   assert.equal((await bridgeIn(repo, { ...env, PDD_JIT_WORKSPACE: 'bad id' }, 'status')).code, 2);
-  assert.equal((await bridgeIn(repo, env, 'status', '--project-id', 'local-/Users/x')).code, 2);
+  assert.equal((await bridgeIn(repo, env, 'status', '--project-id', 'local/x')).code, 2);
 });
 
 test('a new Story input after one compile runs locally with 0 AI generations, and status agrees with test', { skip: needsRuntime }, async t => {
