@@ -1,9 +1,11 @@
 use crate::rules::RawFinding;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
+use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
+use pdd_infra::path::is_canonical_repo_path;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -29,6 +31,8 @@ pub struct ProjectLintConfig {
     configured: bool,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    denied_rules: HashSet<String>,
+    ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -58,6 +62,29 @@ impl ProjectLintConfig {
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
+
+    pub(crate) fn effective_policy(&self, base: Option<&BaseTrustedOverrides>) -> LintPolicy {
+        let mut policy = match base {
+            Some(base) => merge_base_trusted_policy(self, base),
+            None => LintPolicy {
+                disabled: self.disabled_rules.clone(),
+                severities: self.rule_severities.clone(),
+                ignore_paths: self.ignore_paths.clone(),
+                untrusted: Vec::new(),
+            },
+        };
+        for id in self
+            .denied_rules
+            .iter()
+            .chain(base.into_iter().flat_map(|b| &b.denied_rules))
+        {
+            let severity = policy.severities.entry(id.clone()).or_default();
+            if severity != "off" {
+                *severity = "error".to_string();
+            }
+        }
+        policy
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +93,24 @@ pub struct BaseTrustedOverrides {
     base_sha: Option<String>,
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    denied_rules: HashSet<String>,
+    ignore_paths: BTreeMap<String, GlobMatcher>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LintPolicy {
+    pub(crate) disabled: HashSet<String>,
+    pub(crate) severities: HashMap<String, String>,
+    ignore_paths: BTreeMap<String, GlobMatcher>,
+    pub(crate) untrusted: Vec<String>,
+}
+
+impl LintPolicy {
+    pub(crate) fn ignores(&self, path: &str) -> bool {
+        self.ignore_paths
+            .values()
+            .any(|pattern| pattern.matches(path))
+    }
 }
 
 impl BaseTrustedOverrides {
@@ -90,6 +135,8 @@ impl BaseTrustedOverrides {
 struct ConfigAccumulator {
     disabled_rules: HashSet<String>,
     rule_severities: HashMap<String, String>,
+    denied_rules: HashSet<String>,
+    ignore_paths: BTreeMap<String, GlobMatcher>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -119,6 +166,26 @@ impl ConfigAccumulator {
         ));
     }
 
+    fn read_rule_ids(&mut self, value: &Value, key: &str, source_path: &str) -> HashSet<String> {
+        let ids = value.as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .filter(|id| rule_id_re().is_match(id))
+                        .map(str::to_owned)
+                })
+                .collect()
+        });
+        ids.unwrap_or_else(|| {
+            self.add_config_error(
+                source_path,
+                format!("\"lint.{key}\" in {source_path} must be an array of valid rule IDs."),
+            );
+            HashSet::new()
+        })
+    }
+
     fn merge_section(&mut self, raw_lint: &Value, source_path: &str) {
         let Some(obj) = raw_lint.as_object() else {
             self.add_config_error(
@@ -136,27 +203,34 @@ impl ConfigAccumulator {
             }
         }
 
-        if let Some(disable_val) = obj.get("disable") {
-            match disable_val.as_array() {
-                Some(arr)
-                    if arr
-                        .iter()
-                        .all(|item| item.as_str().is_some_and(|s| rule_id_re().is_match(s))) =>
-                {
-                    for item in arr {
-                        if let Some(id) = item.as_str() {
-                            self.disabled_rules.insert(id.to_string());
+        if let Some(value) = obj.get("disable") {
+            self.disabled_rules = self.read_rule_ids(value, "disable", source_path);
+        }
+        if let Some(value) = obj.get("deny") {
+            self.denied_rules = self.read_rule_ids(value, "deny", source_path);
+        }
+        if let Some(value) = obj.get("ignore_paths") {
+            let patterns = value.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let path = item.as_str()?;
+                        let path = path.strip_prefix("./").unwrap_or(path);
+                        if path.trim() != path || !is_canonical_repo_path(path) {
+                            return None;
                         }
-                    }
-                }
-                _ => {
-                    self.add_config_error(
-                        source_path,
-                        format!(
-                            "\"lint.disable\" in {source_path} must be an array of valid rule IDs."
-                        ),
-                    );
-                }
+                        let matcher = compile_glob_matcher(path)?;
+                        Some((matcher.raw().to_owned(), matcher))
+                    })
+                    .collect()
+            });
+            if let Some(patterns) = patterns {
+                self.ignore_paths = patterns;
+            } else {
+                self.add_config_error(
+                    source_path,
+                    format!("\"lint.ignore_paths\" in {source_path} must be an array of valid repository-relative glob patterns."),
+                );
             }
         }
 
@@ -197,6 +271,8 @@ impl ConfigAccumulator {
             configured,
             disabled_rules: self.disabled_rules,
             rule_severities: self.rule_severities,
+            denied_rules: self.denied_rules,
+            ignore_paths: self.ignore_paths,
             config_errors: self.config_errors,
             json_errors: self.json_errors,
             notes: self.notes,
@@ -317,13 +393,15 @@ pub fn load_base_trusted_lint_overrides(
         base_sha: Some(base_sha),
         disabled_rules: acc.disabled_rules,
         rule_severities: acc.rule_severities,
+        denied_rules: acc.denied_rules,
+        ignore_paths: acc.ignore_paths,
     }
 }
 
-pub(crate) fn merge_base_trusted_policy(
+fn merge_base_trusted_policy(
     lint_config: &ProjectLintConfig,
     base_trusted: &BaseTrustedOverrides,
-) -> (HashSet<String>, HashMap<String, String>, Vec<String>) {
+) -> LintPolicy {
     let mut effective_disabled = base_trusted.disabled_rules.clone();
     let mut effective_severities = base_trusted.rule_severities.clone();
     let mut untrusted: Vec<String> = Vec::new();
@@ -347,5 +425,16 @@ pub(crate) fn merge_base_trusted_policy(
         }
     }
 
-    (effective_disabled, effective_severities, untrusted)
+    for pattern in lint_config.ignore_paths.keys() {
+        if !base_trusted.ignore_paths.contains_key(pattern) {
+            untrusted.push(format!("lint.ignore_paths:{pattern}"));
+        }
+    }
+    untrusted.sort();
+    LintPolicy {
+        disabled: effective_disabled,
+        severities: effective_severities,
+        ignore_paths: base_trusted.ignore_paths.clone(),
+        untrusted,
+    }
 }

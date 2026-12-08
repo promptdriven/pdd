@@ -36,7 +36,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
    - For `small-change` (non-product files only with zero owned/product code touched), skip prompts and Stories.
 4. **Lint, test, and run:**
    - Run offline `pdd lint` (0 AI, 0 network) to catch structural, SVG, scenario, and diff problems immediately.
-   - Run `pdd test --files STORY && pdd test STORY` on the PDD interpreter, or `pdd STORY` / `pdd prompts/<app>.prompt.md` to run the program interactively on the Prompt Interpreter before writing code.
+   - Run `pdd test --files STORY && pdd test STORY` on the PDD interpreter (with Node.js 22+, `pdd test --jit STORY` runs compiled operations locally and falls back to the interpreter for the rest), or `pdd STORY` / `pdd prompts/<app>.prompt.md` to run the program interactively on the Prompt Interpreter before writing code.
 5. **Review and approve prompts:**
    - Review prompt changes in chat or on a GitHub pull request and reply in your own words. Never let an agent invent a person's decision or auto-merge without explicit permission.
 6. **Build, prove, and review:**
