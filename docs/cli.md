@@ -85,6 +85,7 @@ The forms that people use most:
 | `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh. |
 | `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
 | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
+| `pdd test --jit [STORY...] [--json]` | Opt-in Client JIT Check: run the Check through the local Client JIT host, which runs compiled prompt operations on this machine and saves interpreter AI calls. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary interpreter Check, which is also the default. |
 | `pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]` | Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN. |
 | `pdd test --affected --files [--app-map PATH] [--json]` | Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls. |
 | `pdd test --journeys [JOURNEY] [--max-calls N]` | Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN. |
@@ -169,6 +170,9 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 |---|---|
 | `pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]` | Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files). |
 | `pdd jobs` | List active and waiting interpreter jobs on this machine without contacting the interpreter. |
+| `pdd jit status [--json]` | Show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
+| `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
+| `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
 | `pdd` | Show local commands. |
 | `pdd --help` | Show local commands. |
@@ -183,6 +187,16 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 To turn on tab completion, add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 
 More detail: [Version details](cli-internals.md#version-details), [Formal-to-vector export](cli-internals.md#formal-to-vector-export).
+
+### Client JIT (opt-in)
+
+Client JIT compiles prompt operations into small local artifacts. A Check can then run them on your machine instead of on the interpreter, so it uses fewer AI calls. Each artifact must pass your approved cases before pdd keeps it.
+
+- `pdd jit status`, `pdd jit compile`, `pdd jit invalidate` and `pdd test --jit` are the only commands that need Node.js 22 or later. Every other command runs without Node.
+- `pdd test` and `pdd test --no-jit` run the ordinary interpreter Check.
+- Without Node.js 22+, these commands stop with exit code 2 and this line: `Client JIT requires Node.js 22+ (regular pdd commands do not need Node).`
+- The npm package ships the Client JIT host in `runtime-jit/`. To use another copy, set `PDD_JIT_BRIDGE_PATH` to its `bridge.mjs`. pdd never runs a `runtime-jit/` folder from the repository you are in.
+- The host gets `PDD_STATE_DIR`, `PDD_RUNTIME_URL` and `PDD_JIT_WORKSPACE` (the Git root). Its exit code becomes the exit code of pdd. pdd removes secrets from its output.
 
 ## Advanced
 

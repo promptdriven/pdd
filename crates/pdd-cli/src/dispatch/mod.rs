@@ -5,6 +5,7 @@ mod ai_lint;
 mod authoring;
 mod autopilot;
 mod ecosystem;
+mod jit;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
@@ -20,6 +21,8 @@ use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
     dispatch_mcp, dispatch_product, dispatch_setup, dispatch_update, dispatch_version,
 };
+use crate::dispatch::jit::dispatch_jit;
+pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
 use pdd_infra::path::{posix_basename, rel_posix};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -470,7 +473,16 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "lint" => dispatch_lint(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
-        "runtime-check" => dispatch_test(&plan, opts),
+        // Only the opt-in --jit flag starts Node; --no-jit is the ordinary Check.
+        "runtime-check" if plan.options.get("--jit").is_some_and(OptionValue::is_flag) => {
+            dispatch_jit(&plan, opts)
+        }
+        "runtime-check" => {
+            let mut plain = plan.clone();
+            plain.options.remove("--no-jit");
+            dispatch_test(&plain, opts)
+        }
+        "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),

@@ -1,0 +1,98 @@
+// Prompt: prompts/cli/client-jit-cli.prompt.md
+
+//! Dispatch for the opt-in Client JIT routes (`pdd jit ...`, `pdd test --jit`).
+//! Argument guards run before any Node lookup.
+
+use crate::dispatch::RunCliOptions;
+use crate::parser::{OptionValue, ParsedPlan};
+use pdd_infra::subprocess::write_stderr_safe;
+use pdd_runtime::jit::{run_jit, JitCommand, JitRequest, JitRunOptions};
+
+pub(crate) const JIT_TEST_ONLY_MESSAGE: &str =
+    "pdd test --jit accepts only STORY operands and --json.";
+pub(crate) const JIT_BOTH_FLAGS_MESSAGE: &str = "Use either --jit or --no-jit, not both.";
+pub(crate) const JIT_INVALIDATE_MESSAGE: &str =
+    "Name one PROMPT or pass --all: pdd jit invalidate [PROMPT] [--all] [--json].";
+
+fn has_flag(plan: &ParsedPlan, name: &str) -> bool {
+    plan.options.get(name).is_some_and(OptionValue::is_flag)
+}
+
+fn push_text(args: &mut Vec<String>, plan: &ParsedPlan, name: &str) {
+    if let Some(value) = plan.options.get(name).and_then(OptionValue::as_str) {
+        args.push(name.to_string());
+        args.push(value.to_string());
+    }
+}
+
+fn push_flag(args: &mut Vec<String>, plan: &ParsedPlan, name: &str) {
+    if has_flag(plan, name) {
+        args.push(name.to_string());
+    }
+}
+
+/// Build the bridge request for a parsed `pdd jit ...` or `pdd test --jit` plan.
+/// `Err` carries a usage message (exit 2).
+pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static str> {
+    let json = has_flag(plan, "--json");
+    let mut args: Vec<String> = Vec::new();
+    let command = match plan.command_id.as_str() {
+        "jit.status" => JitCommand::Status,
+        "jit.compile" => {
+            args.extend(plan.operands.iter().cloned());
+            push_text(&mut args, plan, "--operation");
+            push_flag(&mut args, plan, "--force");
+            push_text(&mut args, plan, "--provider");
+            JitCommand::Compile
+        }
+        "jit.invalidate" => {
+            let all = has_flag(plan, "--all");
+            if all == !plan.operands.is_empty() {
+                return Err(JIT_INVALIDATE_MESSAGE);
+            }
+            args.extend(plan.operands.iter().cloned());
+            push_flag(&mut args, plan, "--all");
+            JitCommand::Invalidate
+        }
+        "check" => {
+            if has_flag(plan, "--no-jit") {
+                return Err(JIT_BOTH_FLAGS_MESSAGE);
+            }
+            if plan
+                .options
+                .keys()
+                .any(|k| !matches!(k.as_str(), "--jit" | "--json"))
+            {
+                return Err(JIT_TEST_ONLY_MESSAGE);
+            }
+            args.extend(plan.operands.iter().cloned());
+            JitCommand::Test
+        }
+        _ => return Err("Unsupported Client JIT command. Run pdd jit --help."),
+    };
+    if json {
+        args.push("--json".to_string());
+    }
+    Ok(JitRequest {
+        command,
+        args,
+        json,
+    })
+}
+
+pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let request = match jit_request_for_plan(plan) {
+        Ok(req) => req,
+        Err(msg) => {
+            write_stderr_safe(&format!("{msg}\n"));
+            return 2;
+        }
+    };
+    let run_opts = JitRunOptions {
+        cwd: opts.cwd,
+        env: opts.env,
+        package_root: opts.package_root,
+        current_exe: opts.current_bin,
+    };
+    run_jit(&request, &run_opts)
+}
