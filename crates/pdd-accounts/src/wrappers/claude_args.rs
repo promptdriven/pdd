@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-claude.prompt.md
+
 //! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
 //! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
 
@@ -251,6 +253,8 @@ pub struct ClaudeInvocation {
     subcommand_arg: Option<String>,
     has_bare_flag: bool,
     has_background_flag: bool,
+    output_format: Option<String>,
+    effort: Option<String>,
 }
 
 impl ClaudeInvocation {
@@ -273,6 +277,14 @@ impl ClaudeInvocation {
     pub fn has_background_flag(&self) -> bool {
         self.has_background_flag
     }
+
+    pub(super) fn output_format(&self) -> Option<&str> {
+        self.output_format.as_deref()
+    }
+
+    pub(super) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
 }
 
 fn is_reserved_subcommand(name: Option<&str>) -> bool {
@@ -290,6 +302,8 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut has_bare_flag = false;
     let mut has_background_flag = false;
     let mut has_session_only_flag = false;
+    let mut output_format = None;
+    let mut effort = None;
 
     let mut i = 0usize;
     while i < claude_args.len() {
@@ -322,10 +336,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
-        if token.starts_with("--") && token.contains('=') {
-            let flag_name = token.split('=').next().unwrap_or(token);
+        if let Some((flag_name, value)) = token.split_once('=').filter(|_| token.starts_with("--"))
+        {
             if subcommand.is_none() && CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
                 has_session_only_flag = true;
+            }
+            match flag_name {
+                "--output-format" => output_format = Some(value.to_string()),
+                "--effort" => effort = Some(value.to_string()),
+                _ => {}
             }
             i += 1;
             continue;
@@ -334,6 +353,9 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             has_session_only_flag = true;
         }
         if CLAUDE_VARIADIC_VALUE_FLAGS.contains(&token.as_str()) {
+            if claude_args.get(i + 1).is_some_and(|next| next == "--") {
+                break;
+            }
             if i + 1 < claude_args.len() {
                 i += 1;
                 while i + 1 < claude_args.len()
@@ -347,6 +369,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             continue;
         }
         if CLAUDE_VALUE_FLAGS.contains(&token.as_str()) {
+            let value = claude_args.get(i + 1);
+            if value.is_some_and(|next| next == "--") {
+                break;
+            }
+            match token.as_str() {
+                "--output-format" => output_format = value.cloned(),
+                "--effort" => effort = value.cloned(),
+                _ => {}
+            }
             i += 2;
             continue;
         }
@@ -398,6 +429,8 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         subcommand_arg,
         has_bare_flag,
         has_background_flag,
+        output_format,
+        effort,
     }
 }
 
@@ -572,4 +605,74 @@ pub fn inject_claude_settings_arg(stripped_args: &[String], settings_path: &Path
     out.push(settings_path.to_string_lossy().into_owned());
     out.extend_from_slice(stripped_args);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_claude_invocation;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn inspect_tracks_last_effort_and_output_format_before_double_dash() {
+        let inv = inspect_claude_invocation(&args(&[
+            "-p",
+            "hi",
+            "--output-format",
+            "text",
+            "--effort=low",
+            "--output-format=json",
+            "--effort",
+            "max",
+            "--",
+            "--effort",
+            "ignored",
+            "--output-format",
+            "stream-json",
+        ]));
+        assert_eq!(inv.mode(), "leased");
+        assert_eq!(inv.output_format(), Some("json"));
+        assert_eq!(inv.effort(), Some("max"));
+    }
+
+    #[test]
+    fn inspect_ignores_effort_inside_value_and_variadic_flags_and_respects_override() {
+        let inv = inspect_claude_invocation(&args(&[
+            "--output-format=json",
+            "--system-prompt",
+            "--effort=max",
+            "--add-dir",
+            "dir1",
+            "dir2",
+        ]));
+        assert_eq!(inv.output_format(), Some("json"));
+        assert_eq!(inv.effort(), None);
+
+        let inv_after_variadic = inspect_claude_invocation(&args(&[
+            "--add-dir",
+            "dir1",
+            "dir2",
+            "--effort",
+            "high",
+            "--output-format",
+            "json",
+            "--output-format",
+            "stream-json",
+        ]));
+        assert_eq!(inv_after_variadic.effort(), Some("high"));
+        assert_eq!(inv_after_variadic.output_format(), Some("stream-json"));
+
+        let inv_double_dash_after_flag = inspect_claude_invocation(&args(&[
+            "--output-format",
+            "json",
+            "--effort",
+            "--",
+            "--effort",
+            "max",
+        ]));
+        assert_eq!(inv_double_dash_after_flag.output_format(), Some("json"));
+        assert_eq!(inv_double_dash_after_flag.effort(), None);
+    }
 }

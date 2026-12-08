@@ -1045,3 +1045,6 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
         ]
     );
 }
+
+#[path = "support/claude_effort.rs"]
+mod claude_effort;

@@ -1,6 +1,6 @@
 # PDD Claude launcher
 
-Own `src/pdd-claude.mjs`. The npm executable `bin/pdd-claude.mjs` belongs to the [npm launcher](bin-entry.prompt.md) and runs the native binary. Provide a dedicated `pdd-claude` command that launches the user's installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway without modifying `~/.claude/settings.json`, `~/.claude.json`, or the user's personal `claude` login.
+Own `src/pdd-claude.mjs` and the native wrapper modules `crates/pdd-accounts/src/wrappers/claude.rs` and `crates/pdd-accounts/src/wrappers/claude_args.rs`. The npm executable `bin/pdd-claude.mjs` belongs to the [npm launcher](bin-entry.prompt.md) and runs the native binary. Provide a dedicated `pdd-claude` command that launches the user's installed `claude` binary through the PDD Cloud `/v1/claude-gateway` gateway without modifying `~/.claude/settings.json`, `~/.claude.json`, or the user's personal `claude` login.
 
 ## Domain decisions
 
@@ -14,6 +14,20 @@ Own `src/pdd-claude.mjs`. The npm executable `bin/pdd-claude.mjs` belongs to the
 
 - **Tool subcommand:** `pdd claude` shares the wrapper runtime, account selection, sign-in protections, process and exit behavior. In this form only, stop parsing PDD flags at the first other token and preserve the entire remainder, including a `--` immediately after leading PDD flags. The hyphen form keeps its existing separator behavior.
 - Return exit code `127` when spawning `claude` fails with `ENOENT`.
+- **JSON effort provenance (native launcher):** For a foreground session with the last
+  `--output-format` set to `json`, a single upstream JSON object gains the top-level
+  `pdd_effort` object with `requested_effort` (nonempty string) and `source` (one of
+  `flag`, `environment`, `settings`). Report the last `--effort <level>` or
+  `--effort=<level>` before `--`, otherwise `CLAUDE_CODE_EFFORT_LEVEL` from the
+  invocation environment, otherwise the top-level `effortLevel` string from explicit
+  `--settings`. These identify the request visible to the wrapper, without resolving
+  Claude's implicit settings hierarchy or claiming the model applied it. Apply the
+  same rule to a foreground auto fail-open launch. Preserve all upstream bytes apart
+  from the inserted member, preserve stderr and exit status, and leave stdout
+  untouched for other formats, output without a detectable request, malformed or
+  non-object JSON, or an object already containing `pdd_effort`. With
+  `PDD_CLAUDE_PRESERVE_JSON=1`, pass stdout through unchanged. Release session
+  resources before publishing captured JSON.
 - **Argument handling (`parsePddClaudeArgs`):**
   - Parse optional leading `--account <label>` / `--account=<label>` (rejecting empty/whitespace-only or dash-prefixed labels with exit `2`) and `--pdd-help` before `--` and before the first non-option argument; consume `--` only when separating leading PDD flags from non-dash args or known Claude/wrapper options (preserving `--` when at index 0 or followed by an unknown dash token such as `pdd-claude -- -prompt` or `pdd-claude --account a -- -prompt`) and forward all remaining arguments to `claude`.
   - Inspect `claudeArgs` past leading global Claude value/variadic/boolean flags to resolve the real subcommand and detect `--help`/`-h`/`--version`/`-v` before `--` (never treating positional prompts after session-only flags like `-p`/`-r`/`-w`/`-c` as subcommands, and never treating flag values after a prompt as top-level `--help`/`-v`/`--bare`). Reject `--bg` / `--background` with exit `2` because detached Claude exits immediately and revokes its leased session.
