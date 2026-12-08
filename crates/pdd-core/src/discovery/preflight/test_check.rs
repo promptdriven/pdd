@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 use crate::discovery::markdown_refs::story_complexity_warning_line;
 use crate::discovery::preflight::schema::{show_str, show_value};
 use crate::discovery::preflight::{prompt_refusal, prompt_schema_refusals, PreflightCache};
@@ -113,6 +115,92 @@ pub struct CapturedCriterionPlan {
     pub criteria: Vec<(String, String)>,
     pub not_checked: Vec<NotCheckedCriterion>,
     pub checked: usize,
+    /// Map from scenario-local `criterion_id` -> canonical Story-scoped slot key (`"slot:<idx>"`).
+    pub story_key_by_id: HashMap<String, String>,
+    /// Canonical Story-scoped keys in Story order (`"slot:0"`, `"slot:1"`, ...).
+    pub story_keys: Vec<String>,
+    /// Criteria that have at least one inexact check in `steps`.
+    pub has_inexact_check_ids: HashSet<String>,
+    /// `(step_id, criterion_id)` pairs where that step has >=1 exact check and 0 inexact checks.
+    pub exact_only_step_pairs: HashSet<(String, String)>,
+}
+
+impl CapturedCriterionPlan {
+    pub fn story_key_for(&self, criterion_id: &str) -> Option<&str> {
+        self.story_key_by_id.get(criterion_id).map(String::as_str)
+    }
+
+    pub fn all_checks_exact_for(&self, criterion_id: &str) -> bool {
+        !self.has_inexact_check_ids.contains(criterion_id)
+            && !self
+                .not_checked
+                .iter()
+                .any(|nc| nc.criterion_id == criterion_id)
+    }
+
+    pub fn step_checks_only_exact(&self, step_id: &str, criterion_id: &str) -> bool {
+        self.exact_only_step_pairs
+            .contains(&(step_id.to_string(), criterion_id.to_string()))
+    }
+}
+
+fn positional_story_slot(id: &str, story_len: usize) -> Option<usize> {
+    let trimmed = id.trim();
+    let num_str = if let Some(rest) = trimmed
+        .strip_prefix("ac-")
+        .or_else(|| trimmed.strip_prefix("AC-"))
+        .or_else(|| trimmed.strip_prefix("ac"))
+        .or_else(|| trimmed.strip_prefix("AC"))
+    {
+        rest
+    } else {
+        trimmed
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = num_str.parse().ok()?;
+    if idx >= 1 && idx <= story_len {
+        Some(idx - 1)
+    } else {
+        None
+    }
+}
+
+fn content_id_story_slot(
+    id: &str,
+    text: &str,
+    story: &[String],
+    story_path: Option<&str>,
+) -> Option<usize> {
+    let sp = story_path?;
+    if !id.starts_with("ac-sha256-") {
+        return None;
+    }
+    let base = criterion_content_id(text, sp);
+    let occurrence: usize = if id == base {
+        1
+    } else {
+        let suffix = id.strip_prefix(&format!("{base}-"))?;
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: usize = suffix.parse().ok()?;
+        if n < 2 {
+            return None;
+        }
+        n
+    };
+    let mut seen = 0usize;
+    for (slot, item) in story.iter().enumerate() {
+        if item == text {
+            seen += 1;
+            if seen == occurrence {
+                return Some(slot);
+            }
+        }
+    }
+    None
 }
 
 pub fn is_exact_check_obj(check: &Map<String, Value>) -> bool {
@@ -166,8 +254,11 @@ pub fn compute_criterion_plan(
             return None;
         }
     }
+    let story_path = doc
+        .get("story_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let mut declared: HashSet<String> = HashSet::new();
-    let mut remaining: Vec<&str> = story.iter().map(String::as_str).collect();
     let mut criteria: Vec<(String, String)> = Vec::with_capacity(criteria_arr.len());
     for item in criteria_arr {
         let obj = item.as_object()?;
@@ -182,13 +273,54 @@ pub fn compute_criterion_plan(
         if !declared.insert(id.to_string()) {
             return None;
         }
-        let pos = remaining.iter().position(|t| *t == text)?;
-        remaining.remove(pos);
         criteria.push((id.to_string(), text.to_string()));
     }
+    // Resolve declared scenario criteria onto canonical Story slots (`0..story.len()`):
+    // Pass 1 aligns explicit positional (`ac-2`, `AC2`, `2`) or content IDs (`ac-sha256-...`)
+    // to their matching Story slot when the text matches; Pass 2 matches remaining declarations
+    // to the first unused Story slot with identical text.
+    let mut slot_taken: Vec<bool> = vec![false; story.len()];
+    let mut decl_slots: Vec<Option<usize>> = vec![None; criteria.len()];
+    for (i, (id, text)) in criteria.iter().enumerate() {
+        let preferred = positional_story_slot(id, story.len())
+            .or_else(|| content_id_story_slot(id, text, story, story_path));
+        if let Some(slot) = preferred {
+            if !slot_taken[slot] && story[slot] == *text {
+                slot_taken[slot] = true;
+                decl_slots[i] = Some(slot);
+            }
+        }
+    }
+    for (i, (_, text)) in criteria.iter().enumerate() {
+        if decl_slots[i].is_some() {
+            continue;
+        }
+        let slot = story
+            .iter()
+            .enumerate()
+            .position(|(idx, s)| !slot_taken[idx] && s == text)?;
+        slot_taken[slot] = true;
+        decl_slots[i] = Some(slot);
+    }
+
+    let mut story_key_by_id: HashMap<String, String> = HashMap::with_capacity(story.len());
+    for ((id, _), slot) in criteria.iter().zip(decl_slots.iter()) {
+        if let Some(slot) = slot {
+            story_key_by_id.insert(id.clone(), format!("slot:{slot}"));
+        }
+    }
+
     let mut assigned: HashSet<String> = HashSet::new();
     let mut exact: HashSet<String> = HashSet::new();
+    let mut has_inexact_check_ids: HashSet<String> = HashSet::new();
+    let mut exact_step_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut inexact_step_pairs: HashSet<(String, String)> = HashSet::new();
     for step in steps {
+        let step_id = step
+            .get("step_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if let Some(checks) = step.get("checks").and_then(Value::as_array) {
             for chk_val in checks {
                 let chk = chk_val.as_object()?;
@@ -199,6 +331,14 @@ pub fn compute_criterion_plan(
                 assigned.insert(cid.to_string());
                 if exact_check(chk) {
                     exact.insert(cid.to_string());
+                    if !step_id.is_empty() {
+                        exact_step_pairs.insert((step_id.clone(), cid.to_string()));
+                    }
+                } else {
+                    has_inexact_check_ids.insert(cid.to_string());
+                    if !step_id.is_empty() {
+                        inexact_step_pairs.insert((step_id.clone(), cid.to_string()));
+                    }
                 }
             }
         }
@@ -234,19 +374,13 @@ pub fn compute_criterion_plan(
         }
     }
 
-    let mut unmatched: Vec<String> = criteria.iter().map(|(_, t)| t.clone()).collect();
     let mut used: HashSet<String> = criteria.iter().map(|(id, _)| id.clone()).collect();
-    let story_path = doc
-        .get("story_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
     let use_content_ids = story_path.is_some()
         && !criteria.is_empty()
         && criteria.iter().all(|(id, _)| id.starts_with("ac-sha256-"));
 
     for (index, text) in story.iter().enumerate() {
-        if let Some(at) = unmatched.iter().position(|t| t == text) {
-            unmatched.remove(at);
+        if slot_taken[index] {
             continue;
         }
         let base = if use_content_ids {
@@ -261,6 +395,7 @@ pub fn compute_criterion_plan(
             n += 1;
         }
         used.insert(id.clone());
+        story_key_by_id.insert(id.clone(), format!("slot:{index}"));
         criteria.push((id.clone(), text.clone()));
         not_checked.push(NotCheckedCriterion {
             criterion_id: id,
@@ -269,11 +404,22 @@ pub fn compute_criterion_plan(
         });
     }
 
+    let exact_only_step_pairs: HashSet<(String, String)> = exact_step_pairs
+        .difference(&inexact_step_pairs)
+        .cloned()
+        .collect();
+    let story_keys: Vec<String> = (0..story.len())
+        .map(|slot| format!("slot:{slot}"))
+        .collect();
     let checked = criteria.len().saturating_sub(not_checked.len());
     Some(CapturedCriterionPlan {
         criteria,
         not_checked,
         checked,
+        story_key_by_id,
+        story_keys,
+        has_inexact_check_ids,
+        exact_only_step_pairs,
     })
 }
 

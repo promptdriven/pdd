@@ -1,4 +1,4 @@
-// Prompt: prompts/cli/runtime-seam.prompt.md
+// Prompt: prompts/cli/test-ergonomics.prompt.md
 
 //! `0.1.54` test ergonomics (`#3720`):
 //! - `--retry-unresolved <BATCH>` selection from batch + local receipts + summary
@@ -457,15 +457,25 @@ pub fn scenario_checked_criterion_ids(doc: &Value) -> HashSet<String> {
         .collect()
 }
 
+/// Eligibility details for a targeted split-Story scenario slice.
+/// Selected siblings are reconciled strictly from executed batch evidence; ONLY unselected
+/// siblings on disk contribute to `unselected_sibling_covered_keys`.
+#[derive(Debug, Clone)]
+pub struct EligibleTargetedSlice {
+    pub classification: TargetedScenarioClassification,
+    pub unselected_sibling_covered_keys: HashSet<String>,
+    pub story_key_by_id: HashMap<String, String>,
+}
+
 /// Compute eligible targeted single-scenario slices for explicit `.json` scenario operands.
-/// Only marks a scenario as a targeted slice when the Story's selected scenarios in this batch
-/// do NOT already cover the full Story on their own, while unselected siblings on disk cover
-/// the remaining Story criteria with exact checks.
+/// Resolves all scenario declarations against one canonical Story-scoped identity
+/// (`CapturedCriterionPlan` Story slots) and reserves on-disk coverage strictly for unselected
+/// siblings so selected siblings rely exclusively on reconciled execution evidence.
 pub fn compute_eligible_targeted_slices(
     found: &DiscoveredProject,
     explicit_scenario_paths: &[String],
     selected: &[MatchedTest],
-) -> HashMap<String, TargetedScenarioClassification> {
+) -> HashMap<String, EligibleTargetedSlice> {
     let mut eligible = HashMap::new();
     if explicit_scenario_paths.is_empty() {
         return eligible;
@@ -498,11 +508,10 @@ pub fn compute_eligible_targeted_slices(
         let Some(doc) = test.doc() else {
             continue;
         };
-        if doc
-            .as_object()
-            .and_then(|o| partial_test_refusal(o, test.path()))
-            .is_some()
-        {
+        let Some(doc_obj) = doc.as_object() else {
+            continue;
+        };
+        if partial_test_refusal(doc_obj, test.path()).is_some() {
             continue;
         }
 
@@ -510,137 +519,207 @@ pub fn compute_eligible_targeted_slices(
             .story_source()
             .map(|src| extract_story_criteria(Some(src)))
             .unwrap_or_default();
-        let own_plan = doc
-            .as_object()
-            .filter(|_| !story_items.is_empty())
-            .and_then(|o| compute_criterion_plan(o, &story_items));
 
-        let mut story_ids = Vec::new();
-        let mut story_criteria_pairs: Vec<(String, String)> = Vec::new();
-        let own_checked_set: HashSet<String>;
-        if let Some(ref plan) = own_plan {
-            let not_checked_ids: HashSet<&str> = plan
+        let (
+            story_keys,
+            story_key_by_id,
+            own_checked_keys,
+            all_sibling_checked_keys,
+            selected_sibling_checked_keys,
+            unselected_sibling_checked_keys,
+        ) = if !story_items.is_empty() {
+            let Some(own_plan) = compute_criterion_plan(doc_obj, &story_items) else {
+                continue;
+            };
+            let own_not_checked: HashSet<&str> = own_plan
                 .not_checked
                 .iter()
                 .map(|nc| nc.criterion_id.as_str())
                 .collect();
-            for (id, text) in &plan.criteria {
-                story_ids.push(id.clone());
-                story_criteria_pairs.push((id.clone(), text.clone()));
-            }
-            own_checked_set = plan
+            let own_checked: HashSet<String> = own_plan
                 .criteria
                 .iter()
-                .filter(|(id, _)| !not_checked_ids.contains(id.as_str()))
-                .map(|(id, _)| id.clone())
+                .filter(|(id, _)| !own_not_checked.contains(id.as_str()))
+                .filter_map(|(id, _)| own_plan.story_key_for(id).map(String::from))
                 .collect();
+
+            let mut all_sib = HashSet::new();
+            let mut sel_sib = HashSet::new();
+            let mut unsel_sib = HashSet::new();
+            for sib in all_for_story {
+                if sib.path() == test.path()
+                    || sib.error().is_some()
+                    || sib.short_refusal().is_some()
+                {
+                    continue;
+                }
+                let Some(sobj) = sib.doc().and_then(Value::as_object) else {
+                    continue;
+                };
+                if partial_test_refusal(sobj, sib.path()).is_some() {
+                    continue;
+                }
+                let Some(sib_plan) = compute_criterion_plan(sobj, &story_items) else {
+                    continue;
+                };
+                let sib_not_checked: HashSet<&str> = sib_plan
+                    .not_checked
+                    .iter()
+                    .map(|nc| nc.criterion_id.as_str())
+                    .collect();
+                let is_selected_sib = selected_set.contains(sib.path());
+                for (sid, _) in &sib_plan.criteria {
+                    if sib_not_checked.contains(sid.as_str()) {
+                        continue;
+                    }
+                    if let Some(skey) = sib_plan.story_key_for(sid) {
+                        all_sib.insert(skey.to_string());
+                        if is_selected_sib {
+                            sel_sib.insert(skey.to_string());
+                        } else {
+                            unsel_sib.insert(skey.to_string());
+                        }
+                    }
+                }
+            }
+            (
+                own_plan.story_keys,
+                own_plan.story_key_by_id,
+                own_checked,
+                all_sib,
+                sel_sib,
+                unsel_sib,
+            )
         } else {
+            // Degenerate fallback when no Story markdown text is loaded:
+            // match by unique text first, and by ID only when texts do not conflict.
             let Some(crits) = doc.get("criteria").and_then(Value::as_array) else {
                 continue;
             };
-            for c in crits {
+            let mut keys = Vec::new();
+            let mut key_by_id = HashMap::new();
+            let mut text_by_id: HashMap<String, String> = HashMap::new();
+            let mut text_counts: HashMap<String, usize> = HashMap::new();
+            for (idx, c) in crits.iter().enumerate() {
                 if let Some(id) = c.get("id").and_then(Value::as_str) {
-                    story_ids.push(id.to_string());
+                    let key = format!("slot:{idx}");
                     let text = c
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    story_criteria_pairs.push((id.to_string(), text));
+                    keys.push(key.clone());
+                    key_by_id.insert(id.to_string(), key);
+                    if !text.is_empty() {
+                        *text_counts.entry(text.clone()).or_insert(0) += 1;
+                    }
+                    text_by_id.insert(id.to_string(), text);
                 }
             }
-            own_checked_set = scenario_checked_criterion_ids(doc);
-        }
-        if story_ids.is_empty() {
-            continue;
-        }
-        // Story-scoped criterion identity: match exact criterion IDs first, and fall back
-        // to criterion text ONLY when that text occurs uniquely in the Story (never
-        // collapsing distinct criteria that share identical text).
-        let story_id_set: HashSet<&str> = story_ids.iter().map(String::as_str).collect();
-        let mut text_counts: HashMap<&str, usize> = HashMap::new();
-        for (_, text) in &story_criteria_pairs {
-            if !text.is_empty() {
-                *text_counts.entry(text.as_str()).or_insert(0) += 1;
-            }
-        }
-        let mut unique_id_by_text: HashMap<&str, &str> = HashMap::new();
-        for (id, text) in &story_criteria_pairs {
-            if !text.is_empty() && text_counts.get(text.as_str()).copied().unwrap_or(0) == 1 {
-                unique_id_by_text.insert(text.as_str(), id.as_str());
-            }
-        }
-        let own_checked_ids: Vec<String> = story_ids
-            .iter()
-            .filter(|id| own_checked_set.contains(*id))
-            .cloned()
-            .collect();
-
-        let mut sibling_checked_set: HashSet<String> = HashSet::new();
-        let mut selected_sibling_checked_set: HashSet<String> = HashSet::new();
-        for sib in all_for_story {
-            if sib.path() == test.path() || sib.error().is_some() || sib.short_refusal().is_some() {
-                continue;
-            }
-            let Some(sdoc) = sib.doc() else {
-                continue;
-            };
-            if sdoc
-                .as_object()
-                .and_then(|o| partial_test_refusal(o, sib.path()))
-                .is_some()
-            {
-                continue;
-            }
-            let sib_checked = scenario_checked_criterion_ids(sdoc);
-            let is_selected_sib = selected_set.contains(sib.path());
-            for sc in sdoc
-                .get("criteria")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let Some(sid) = sc.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !sib_checked.contains(sid) {
+            let unique_key_by_text: HashMap<&str, &str> = text_by_id
+                .iter()
+                .filter(|(_, t)| !t.is_empty() && text_counts.get(t.as_str()).copied() == Some(1))
+                .filter_map(|(id, t)| key_by_id.get(id).map(|k| (t.as_str(), k.as_str())))
+                .collect();
+            let own_checked_raw = scenario_checked_criterion_ids(doc);
+            let own_checked: HashSet<String> = own_checked_raw
+                .iter()
+                .filter_map(|id| key_by_id.get(id).cloned())
+                .collect();
+            let mut all_sib = HashSet::new();
+            let mut sel_sib = HashSet::new();
+            let mut unsel_sib = HashSet::new();
+            for sib in all_for_story {
+                if sib.path() == test.path()
+                    || sib.error().is_some()
+                    || sib.short_refusal().is_some()
+                {
                     continue;
                 }
-                let mapped = if story_id_set.contains(sid) {
-                    Some(sid.to_string())
-                } else if let Some(stext) = sc.get("text").and_then(Value::as_str) {
-                    unique_id_by_text.get(stext).map(|id| (*id).to_string())
-                } else {
-                    None
+                let Some(sdoc) = sib.doc() else {
+                    continue;
                 };
-                if let Some(mid) = mapped {
-                    sibling_checked_set.insert(mid.clone());
-                    if is_selected_sib {
-                        selected_sibling_checked_set.insert(mid);
+                if sdoc
+                    .as_object()
+                    .and_then(|o| partial_test_refusal(o, sib.path()))
+                    .is_some()
+                {
+                    continue;
+                }
+                let sib_checked = scenario_checked_criterion_ids(sdoc);
+                let is_selected_sib = selected_set.contains(sib.path());
+                for sc in sdoc
+                    .get("criteria")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(sid) = sc.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !sib_checked.contains(sid) {
+                        continue;
+                    }
+                    let stext = sc.get("text").and_then(Value::as_str).unwrap_or("");
+                    let mapped = if !stext.is_empty() {
+                        if let Some(&k) = unique_key_by_text.get(stext) {
+                            Some(k.to_string())
+                        } else if text_by_id.get(sid).is_some_and(|t| t == stext) {
+                            key_by_id.get(sid).cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        key_by_id.get(sid).cloned()
+                    };
+                    if let Some(skey) = mapped {
+                        all_sib.insert(skey.clone());
+                        if is_selected_sib {
+                            sel_sib.insert(skey);
+                        } else {
+                            unsel_sib.insert(skey);
+                        }
                     }
                 }
             }
+            (keys, key_by_id, own_checked, all_sib, sel_sib, unsel_sib)
+        };
+
+        if story_keys.is_empty() {
+            continue;
         }
 
         // If the selected scenarios for this Story already cover 100% of its criteria on their own,
         // this is a complete Story run rather than a partial targeted slice.
-        let selected_covers_full_story = story_ids
+        let selected_covers_full_story = story_keys
             .iter()
-            .all(|id| own_checked_set.contains(id) || selected_sibling_checked_set.contains(id));
+            .all(|k| own_checked_keys.contains(k) || selected_sibling_checked_keys.contains(k));
         if selected_covers_full_story {
             continue;
         }
 
-        let sibling_checked_ids: Vec<String> = sibling_checked_set.into_iter().collect();
+        let own_checked_vec: Vec<String> = story_keys
+            .iter()
+            .filter(|k| own_checked_keys.contains(*k))
+            .cloned()
+            .collect();
+        let all_sibling_vec: Vec<String> = all_sibling_checked_keys.into_iter().collect();
         let cls = classify_targeted_scenario_criteria(
             explicit_scenario_paths,
             test.path(),
-            &story_ids,
-            &own_checked_ids,
-            &sibling_checked_ids,
+            &story_keys,
+            &own_checked_vec,
+            &all_sibling_vec,
         );
-        if cls.can_pass_as_targeted_slice && !cls.sibling_covered_ids.is_empty() {
-            eligible.insert(test.path().to_string(), cls);
+        if cls.can_pass_as_targeted_slice && !unselected_sibling_checked_keys.is_empty() {
+            eligible.insert(
+                test.path().to_string(),
+                EligibleTargetedSlice {
+                    classification: cls,
+                    unselected_sibling_covered_keys: unselected_sibling_checked_keys,
+                    story_key_by_id,
+                },
+            );
         }
     }
     eligible

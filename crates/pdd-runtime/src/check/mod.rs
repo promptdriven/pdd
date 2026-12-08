@@ -1675,12 +1675,8 @@ pub fn run_check_ext(
     let remaining_not_checked =
         reconcile_story_check_rows(&mut rows, &docs_snapshot, captured.criterion_plans());
     for (idx, row) in rows.iter_mut().enumerate() {
-        if maybe_promote_targeted_slice(
-            row,
-            docs_snapshot.get(&row.test),
-            &remaining_not_checked[idx],
-            &eligible_targeted_slices,
-        ) {
+        if maybe_promote_targeted_slice(row, &remaining_not_checked[idx], &eligible_targeted_slices)
+        {
             write_stderr_safe(&format!(
                 "Targeted scenario slice passed ({}); remaining Story criteria are covered by sibling scenario files (full-Story pass cache not updated).\n",
                 row.test

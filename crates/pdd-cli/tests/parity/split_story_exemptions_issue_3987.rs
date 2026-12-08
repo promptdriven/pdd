@@ -232,7 +232,15 @@ fn validate_admission(doc: &Value) -> Result<Vec<(String, bool)>, String> {
     Ok(out)
 }
 
-fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>>) {
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    scenario: Option<String>,
+    archive_test_paths: Vec<String>,
+}
+
+fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -255,6 +263,12 @@ fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>
                 let _ = s.write_all(&bytes);
             };
             if method == "GET" && (path == "/v1/version" || path == "/v1/capacity") {
+                seen_bg.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    scenario: None,
+                    archive_test_paths: Vec::new(),
+                });
                 send(
                     &mut s,
                     "200 OK",
@@ -263,9 +277,20 @@ fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>
                 continue;
             }
             if method == "POST" && path == "/v1/lint" {
-                seen_bg.lock().unwrap().push(path.clone());
                 let (req, arch) = parse_multipart(&ct, &body);
                 let files = arch.map(|a| unpack_tar(&a)).unwrap_or_default();
+                let mut archive_test_paths: Vec<String> = files
+                    .keys()
+                    .filter(|p| p.starts_with("tests/") && p.ends_with(".json"))
+                    .cloned()
+                    .collect();
+                archive_test_paths.sort();
+                seen_bg.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    scenario: None,
+                    archive_test_paths,
+                });
                 let mut targets: Vec<String> = req
                     .get("tests")
                     .and_then(Value::as_array)
@@ -330,7 +355,6 @@ fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>
                 continue;
             }
             if method == "POST" && path == "/v1/check" {
-                seen_bg.lock().unwrap().push(path.clone());
                 let (req, arch) = parse_multipart(&ct, &body);
                 let files = arch.map(|a| unpack_tar(&a)).unwrap_or_default();
                 let t = req
@@ -338,6 +362,18 @@ fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let mut archive_test_paths: Vec<String> = files
+                    .keys()
+                    .filter(|p| p.starts_with("tests/") && p.ends_with(".json"))
+                    .cloned()
+                    .collect();
+                archive_test_paths.sort();
+                seen_bg.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    scenario: (!t.is_empty()).then_some(t.clone()),
+                    archive_test_paths,
+                });
                 let req_id = req
                     .get("requestId")
                     .or_else(|| req.get("request_id"))
@@ -423,6 +459,12 @@ fn start_stub_server(fail_test: Option<&str>) -> (String, Arc<Mutex<Vec<String>>
                 send(&mut s, "200 OK", &outcome);
                 continue;
             }
+            seen_bg.lock().unwrap().push(RecordedRequest {
+                method: method.clone(),
+                path: path.clone(),
+                scenario: None,
+                archive_test_paths: Vec::new(),
+            });
             send(
                 &mut s,
                 "404 Not Found",
@@ -537,13 +579,27 @@ fn cli_split_story_remote_lint_targeted_check_cache_and_uncovered_summary_e2e() 
         err.contains("Targeted scenario slice passed (tests/echo.red.json)"),
         "{err}"
     );
+    let check_reqs: Vec<RecordedRequest> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/check")
+        .cloned()
+        .collect();
     assert_eq!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|p| *p == "/v1/check")
-            .count(),
-        1
+        check_reqs.len(),
+        1,
+        "expected 1 /v1/check request: {check_reqs:?}"
+    );
+    assert_eq!(
+        check_reqs[0].scenario.as_deref(),
+        Some("tests/echo.red.json"),
+        "targeted check must request exact target scenario"
+    );
+    assert_eq!(
+        check_reqs[0].archive_test_paths,
+        vec!["tests/echo.red.json".to_string()],
+        "targeted upload archive must include ONLY the targeted scenario, never unselected sibling"
     );
     assert_eq!(cached_pass_count(repo.path()), 0);
 
@@ -569,7 +625,7 @@ fn cli_split_story_remote_lint_targeted_check_cache_and_uncovered_summary_e2e() 
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|p| *p == "/v1/check")
+            .filter(|r| r.method == "POST" && r.path == "/v1/check")
             .count(),
         0,
         "cached rerun must send 0 checks"
@@ -652,8 +708,9 @@ fn cli_refuses_user_authored_check_exemptions_before_network() {
         &["lint", "--remote", "tests/echo.red.json"],
     );
     assert_eq!(code, 4, "stdout={out}\nstderr={err}");
+    let captured_reqs = seen.lock().unwrap().clone();
     assert!(
-        seen.lock().unwrap().is_empty(),
-        "must refuse locally before network"
+        captured_reqs.is_empty(),
+        "must refuse locally before ANY network traffic (including /v1/version and /v1/capacity): {captured_reqs:?}"
     );
 }

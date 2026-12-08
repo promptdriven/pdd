@@ -4,10 +4,10 @@
 //! Exact pure-Rust port of `@promptdriven/runtime-client@1.1.4/src/runtime/runtime-outcome.mjs`
 //! (`lintFailClosed` + `isLazyPendingOnlyCapabilities`).
 
-use crate::check::ergonomics::TargetedScenarioClassification;
+use crate::check::ergonomics::EligibleTargetedSlice;
 use crate::check::parse::empty_batch_row;
 use crate::check::render::{normalize_runtime_hints, render_json};
-use crate::client::archive::{CapturedCriterionPlan, NotCheckedCriterion};
+use crate::client::archive::{is_exact_check_obj, CapturedCriterionPlan, NotCheckedCriterion};
 use crate::client::state::BatchRow;
 use pdd_core::discovery::MatchedTest;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -962,14 +962,11 @@ pub fn render_remote_lint_outcome_with_origin(
             for (test, rem) in selected_tests.iter().zip(&per_row_not_checked) {
                 let group_key = story_group_key(test.story_path(), test.story())
                     .unwrap_or_else(|| format!("test:{}", test.path()));
-                let keys = captured
-                    .criterion_plans()
-                    .get(test.path())
-                    .map(CriterionKeyMap::from_plan);
+                let plan_opt = captured.criterion_plans().get(test.path());
                 for item in rem {
-                    let crit_key = keys
-                        .as_ref()
-                        .and_then(|k| k.key_for(&item.criterion_id, Some(&item.text)))
+                    let crit_key = plan_opt
+                        .and_then(|p| p.story_key_for(&item.criterion_id))
+                        .map(String::from)
                         .unwrap_or_else(|| format!("id:{}", item.criterion_id));
                     unique_missing.insert((group_key.clone(), crit_key));
                     problem_lines.push(format!(
@@ -1180,44 +1177,9 @@ fn story_group_key(story_path: Option<&str>, story: &str) -> Option<String> {
     None
 }
 
-struct CriterionKeyMap {
-    by_id: HashMap<String, String>,
-    text_counts: HashMap<String, usize>,
-}
-
-impl CriterionKeyMap {
-    fn from_plan(plan: &CapturedCriterionPlan) -> Self {
-        let mut text_counts: HashMap<String, usize> = HashMap::new();
-        for (_, text) in &plan.criteria {
-            *text_counts.entry(text.clone()).or_insert(0) += 1;
-        }
-        let mut by_id = HashMap::with_capacity(plan.criteria.len());
-        for (id, text) in &plan.criteria {
-            let key = if text_counts.get(text).copied().unwrap_or(0) == 1 {
-                format!("text:{text}")
-            } else {
-                format!("id:{id}")
-            };
-            by_id.insert(id.clone(), key);
-        }
-        Self { by_id, text_counts }
-    }
-
-    fn key_for(&self, criterion_id: &str, text: Option<&str>) -> Option<String> {
-        if let Some(k) = self.by_id.get(criterion_id) {
-            return Some(k.clone());
-        }
-        if let Some(t) = text.filter(|t| !t.is_empty()) {
-            if self.text_counts.get(t).copied().unwrap_or(0) <= 1 {
-                return Some(format!("text:{t}"));
-            }
-        }
-        (!criterion_id.is_empty()).then(|| format!("id:{criterion_id}"))
-    }
-}
-
 /// Reconcile Story-level criterion coverage across selected sibling files for `pdd lint --remote`
 /// (`runtime-client.mjs::reconcileStoryCriteria` in lint-only mode).
+/// Uses the canonical Story-scoped slot keys from `CapturedCriterionPlan`.
 pub fn reconcile_story_lint_rows(
     selected_tests: &[MatchedTest],
     criterion_plans: &BTreeMap<String, CapturedCriterionPlan>,
@@ -1239,16 +1201,15 @@ pub fn reconcile_story_lint_rows(
                 let Some(plan) = criterion_plans.get(selected_tests[idx].path()) else {
                     continue;
                 };
-                let keys = CriterionKeyMap::from_plan(plan);
                 let own_unchecked: HashSet<&str> = plan
                     .not_checked
                     .iter()
                     .map(|nc| nc.criterion_id.as_str())
                     .collect();
-                for (id, text) in &plan.criteria {
+                for (id, _) in &plan.criteria {
                     if !own_unchecked.contains(id.as_str()) {
-                        if let Some(k) = keys.key_for(id, Some(text)) {
-                            covered.insert(k);
+                        if let Some(k) = plan.story_key_for(id) {
+                            covered.insert(k.to_string());
                         }
                     }
                 }
@@ -1263,13 +1224,12 @@ pub fn reconcile_story_lint_rows(
                 continue;
             }
             if group.len() > 1 {
-                let keys = CriterionKeyMap::from_plan(plan);
                 remaining[idx] = plan
                     .not_checked
                     .iter()
                     .filter(|item| {
-                        let k = keys.key_for(&item.criterion_id, Some(&item.text));
-                        k.is_none_or(|key| !covered.contains(&key))
+                        plan.story_key_for(&item.criterion_id)
+                            .is_none_or(|key| !covered.contains(key))
                     })
                     .cloned()
                     .collect();
@@ -1314,7 +1274,37 @@ fn downgrade_criteria_not_checked(row: &mut BatchRow) {
     }
 }
 
-fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> HashSet<String> {
+fn check_evidence_is_exact(
+    chk: &Value,
+    step_id_hint: Option<&str>,
+    cid: &str,
+    plan: &CapturedCriterionPlan,
+) -> bool {
+    let Some(obj) = chk.as_object() else {
+        return false;
+    };
+    if obj.get("op").and_then(Value::as_str).is_some() {
+        return is_exact_check_obj(obj);
+    }
+    if let Some(exact) = obj.get("exact").and_then(Value::as_bool) {
+        return exact;
+    }
+    let step_id = obj
+        .get("step_id")
+        .and_then(Value::as_str)
+        .or(step_id_hint)
+        .filter(|s| !s.is_empty());
+    if let Some(sid) = step_id {
+        return plan.step_checks_only_exact(sid, cid);
+    }
+    plan.all_checks_exact_for(cid)
+}
+
+fn executed_exact_criterion_ids_from_evidence(
+    row: &BatchRow,
+    job: Option<&Value>,
+    plan: &CapturedCriterionPlan,
+) -> HashSet<String> {
     let mut executed = HashSet::new();
     let check_was_executed = |item: &Value| {
         matches!(
@@ -1331,10 +1321,16 @@ fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> 
             .and_then(Value::as_array)
         {
             for item in results {
-                if matches!(
+                let status_ok = matches!(
                     item.get("status").and_then(Value::as_str),
                     Some("passed" | "failed")
-                ) {
+                );
+                let exact_ok = item.get("exact").and_then(Value::as_bool) != Some(false)
+                    && item
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .is_none_or(|_| item.as_object().is_some_and(is_exact_check_obj));
+                if status_ok && exact_ok {
                     if let Some(cid) = item.get("criterion_id").and_then(Value::as_str) {
                         executed.insert(cid.to_string());
                     }
@@ -1354,11 +1350,14 @@ fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> 
         .flatten()
         {
             for step in step_arr {
+                let step_id_hint = step.get("step_id").and_then(Value::as_str);
                 if let Some(checks) = step.get("checks").and_then(Value::as_array) {
                     for chk in checks {
                         if check_was_executed(chk) {
                             if let Some(cid) = chk.get("criterion_id").and_then(Value::as_str) {
-                                executed.insert(cid.to_string());
+                                if check_evidence_is_exact(chk, step_id_hint, cid, plan) {
+                                    executed.insert(cid.to_string());
+                                }
                             }
                         }
                     }
@@ -1371,7 +1370,9 @@ fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> 
         for chk in checks {
             if check_was_executed(chk) {
                 if let Some(cid) = chk.get("criterion_id").and_then(Value::as_str) {
-                    executed.insert(cid.to_string());
+                    if check_evidence_is_exact(chk, None, cid, plan) {
+                        executed.insert(cid.to_string());
+                    }
                 }
             }
         }
@@ -1379,7 +1380,9 @@ fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> 
     if let Some(ref fchecks) = row.failed_checks {
         for chk in fchecks {
             if let Some(cid) = chk.get("criterion_id").and_then(Value::as_str) {
-                executed.insert(cid.to_string());
+                if check_evidence_is_exact(chk, None, cid, plan) {
+                    executed.insert(cid.to_string());
+                }
             }
         }
     }
@@ -1387,41 +1390,73 @@ fn executed_criterion_ids_from_evidence(row: &BatchRow, job: Option<&Value>) -> 
 }
 
 fn receipt_not_checked_items(job: Option<&Value>) -> Vec<NotCheckedCriterion> {
-    job.and_then(|j| j.get("result"))
+    let Some(raw) = job
+        .and_then(|j| j.get("result"))
         .and_then(|r| r.get("not_checked"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let cid = item.get("criterion_id").and_then(Value::as_str)?.trim();
-                    if cid.is_empty() {
-                        return None;
-                    }
-                    let text = item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let reason = item
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("criterion was not checked")
-                        .to_string();
-                    Some(NotCheckedCriterion {
-                        criterion_id: cid.to_string(),
-                        text,
-                        reason,
-                    })
-                })
-                .collect()
+    else {
+        return Vec::new();
+    };
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let Some(arr) = raw.as_array() else {
+        return vec![NotCheckedCriterion {
+            criterion_id: String::new(),
+            text: String::new(),
+            reason: "malformed receipt not_checked entry".to_string(),
+        }];
+    };
+    arr.iter()
+        .map(|item| {
+            let cid = item
+                .get("criterion_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let reason = item
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("criterion was not checked")
+                .to_string();
+            NotCheckedCriterion {
+                criterion_id: cid.to_string(),
+                text,
+                reason,
+            }
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+fn combine_not_checked_items(
+    plan_nc: &[NotCheckedCriterion],
+    job_nc: Vec<NotCheckedCriterion>,
+) -> Vec<NotCheckedCriterion> {
+    let mut combined: Vec<NotCheckedCriterion> = plan_nc.to_vec();
+    let mut seen_ids: HashSet<String> = combined
+        .iter()
+        .filter(|item| !item.criterion_id.is_empty())
+        .map(|item| item.criterion_id.clone())
+        .collect();
+    for item in job_nc {
+        if item.criterion_id.is_empty() || seen_ids.insert(item.criterion_id.clone()) {
+            combined.push(item);
+        }
+    }
+    combined
 }
 
 /// Reconcile Story-level criterion coverage across executed sibling files in the same `pdd test`
 /// batch (`runtime-client.mjs::reconcileStoryCriteria`).
-/// Downgrades rows whose own unchecked criteria remain uncovered across the batch to
-/// `not_run` (`criteria-not-checked`), while preserving `passed` for complete sibling suites.
+/// Uses canonical Story-scoped slot keys from `CapturedCriterionPlan`, preserves unresolved
+/// receipt `result.not_checked` entries (including blank/missing IDs), excludes receipt-reported
+/// omissions from that row's contributed coverage, and credits failed sibling rows strictly from
+/// executed exact check evidence.
 pub fn reconcile_story_check_rows(
     rows: &mut [BatchRow],
     job_docs: &HashMap<String, Value>,
@@ -1432,9 +1467,14 @@ pub fn reconcile_story_check_rows(
     for (idx, row) in rows.iter().enumerate() {
         if let Some(key) = story_group_key(row.story_path.as_deref(), &row.story) {
             groups.entry(key).or_default().push(idx);
-        } else if let Some(plan) = criterion_plans.get(&row.test) {
-            if !plan.not_checked.is_empty() {
-                remaining_by_row[idx] = plan.not_checked.clone();
+        } else {
+            let plan_nc: &[NotCheckedCriterion] = criterion_plans
+                .get(&row.test)
+                .map_or(&[], |p| p.not_checked.as_slice());
+            let job_nc = receipt_not_checked_items(job_docs.get(&row.test));
+            let combined = combine_not_checked_items(plan_nc, job_nc);
+            if !combined.is_empty() {
+                remaining_by_row[idx] = combined;
             }
         }
     }
@@ -1455,23 +1495,32 @@ pub fn reconcile_story_check_rows(
                 let Some(plan) = criterion_plans.get(&row.test) else {
                     continue;
                 };
-                let keys = CriterionKeyMap::from_plan(plan);
-                let own_unchecked: HashSet<&str> = plan
+                let job = job_docs.get(&row.test);
+                let job_nc = receipt_not_checked_items(job);
+                let has_unresolved_receipt_omission =
+                    job_nc.iter().any(|nc| nc.criterion_id.is_empty());
+                // Exclude BOTH local plan omissions and receipt-reported omissions from
+                // the criteria this row is allowed to contribute as covered.
+                let mut own_unchecked: HashSet<&str> = plan
                     .not_checked
                     .iter()
                     .map(|nc| nc.criterion_id.as_str())
                     .collect();
-                let job = job_docs.get(&row.test);
+                for nc in &job_nc {
+                    if !nc.criterion_id.is_empty() {
+                        own_unchecked.insert(nc.criterion_id.as_str());
+                    }
+                }
 
-                // For a failed sibling row, derive coverage strictly from executed check
-                // evidence in the receipt — never credit unexecuted planned checks from
-                // steps that did not run after an early failure.
+                // For a failed sibling row, derive coverage strictly from executed exact check
+                // evidence in the receipt — never credit unexecuted planned checks or inexact
+                // checks when a later exact check did not execute.
                 if row_failed_own_checks(row) {
-                    let executed_ids = executed_criterion_ids_from_evidence(row, job);
+                    let executed_ids = executed_exact_criterion_ids_from_evidence(row, job, plan);
                     for cid in executed_ids {
                         if !own_unchecked.contains(cid.as_str()) {
-                            if let Some(k) = keys.key_for(&cid, None) {
-                                covered.insert(k);
+                            if let Some(k) = plan.story_key_for(&cid) {
+                                covered.insert(k.to_string());
                             }
                         }
                     }
@@ -1488,8 +1537,8 @@ pub fn reconcile_story_check_rows(
                     for item in results {
                         if item.get("status").and_then(Value::as_str) == Some("failed") {
                             if let Some(cid) = item.get("criterion_id").and_then(Value::as_str) {
-                                if let Some(k) = keys.key_for(cid, None) {
-                                    unresolved_failed.insert(k);
+                                if let Some(k) = plan.story_key_for(cid) {
+                                    unresolved_failed.insert(k.to_string());
                                 }
                             }
                         }
@@ -1498,8 +1547,8 @@ pub fn reconcile_story_check_rows(
                 if let Some(ref fchecks) = row.failed_checks {
                     for chk in fchecks {
                         if let Some(cid) = chk.get("criterion_id").and_then(Value::as_str) {
-                            if let Some(k) = keys.key_for(cid, None) {
-                                unresolved_failed.insert(k);
+                            if let Some(k) = plan.story_key_for(cid) {
+                                unresolved_failed.insert(k.to_string());
                             }
                         }
                     }
@@ -1512,18 +1561,18 @@ pub fn reconcile_story_check_rows(
                                 if let Some(cid) = item.get("criterion_id").and_then(Value::as_str)
                                 {
                                     if !own_unchecked.contains(cid) {
-                                        if let Some(k) = keys.key_for(cid, None) {
-                                            covered.insert(k);
+                                        if let Some(k) = plan.story_key_for(cid) {
+                                            covered.insert(k.to_string());
                                         }
                                     }
                                 }
                             }
                         }
-                    } else if row.state == "passed" {
-                        for (id, text) in &plan.criteria {
+                    } else if row.state == "passed" && !has_unresolved_receipt_omission {
+                        for (id, _) in &plan.criteria {
                             if !own_unchecked.contains(id.as_str()) {
-                                if let Some(k) = keys.key_for(id, Some(text)) {
-                                    covered.insert(k);
+                                if let Some(k) = plan.story_key_for(id) {
+                                    covered.insert(k.to_string());
                                 }
                             }
                         }
@@ -1545,35 +1594,20 @@ pub fn reconcile_story_check_rows(
                 continue;
             }
 
-            // Combine local planned omissions and receipt-reported `result.not_checked`
-            // (deduplicating by criterion_id) so a row is never promoted when the receipt
-            // disagrees with the local plan.
-            let mut combined: Vec<NotCheckedCriterion> = plan_nc.to_vec();
-            let mut seen_ids: HashSet<String> = combined
-                .iter()
-                .map(|item| item.criterion_id.clone())
-                .collect();
-            for item in job_nc {
-                if seen_ids.insert(item.criterion_id.clone()) {
-                    combined.push(item);
-                }
-            }
+            let combined = combine_not_checked_items(plan_nc, job_nc);
 
             let rem: Vec<NotCheckedCriterion> = if group.len() > 1
                 && (row_passed_own_checks(&rows[idx]) || row_failed_own_checks(&rows[idx]))
             {
-                let keys = plan_opt.map(CriterionKeyMap::from_plan);
                 combined
                     .into_iter()
                     .filter(|item| {
-                        let k = keys
-                            .as_ref()
-                            .and_then(|km| km.key_for(&item.criterion_id, Some(&item.text)))
-                            .or_else(|| {
-                                (!item.criterion_id.is_empty())
-                                    .then(|| format!("id:{}", item.criterion_id))
-                            });
-                        k.is_none_or(|key| !covered.contains(&key))
+                        if item.criterion_id.is_empty() {
+                            return true;
+                        }
+                        plan_opt
+                            .and_then(|p| p.story_key_for(&item.criterion_id))
+                            .is_none_or(|key| !covered.contains(key))
                     })
                     .collect()
             } else {
@@ -1599,43 +1633,31 @@ pub fn reconcile_story_check_rows(
     remaining_by_row
 }
 
-pub(crate) fn maybe_promote_targeted_slice(
+pub fn maybe_promote_targeted_slice(
     row: &mut BatchRow,
-    job: Option<&Value>,
-    local_not_checked: &[NotCheckedCriterion],
-    eligible_slices: &HashMap<String, TargetedScenarioClassification>,
+    remaining_not_checked: &[NotCheckedCriterion],
+    eligible_slices: &HashMap<String, EligibleTargetedSlice>,
 ) -> bool {
-    let Some(cls) = eligible_slices.get(&row.test) else {
+    let Some(slice) = eligible_slices.get(&row.test) else {
         return false;
     };
     let not_checked_downgrade = (row.state == "not_run" || row.state == "not run")
         && row.reason_code.as_deref() == Some("criteria-not-checked")
         && row.failed_checks.as_ref().is_none_or(Vec::is_empty)
         && row.refusals.as_ref().is_none_or(Vec::is_empty);
-    if !not_checked_downgrade {
+    if !not_checked_downgrade || remaining_not_checked.is_empty() {
         return false;
     }
-    let allowed: HashSet<&str> = cls.sibling_covered_ids.iter().map(String::as_str).collect();
-    let job_not_checked = job
-        .and_then(|j| j.get("result"))
-        .and_then(|r| r.get("not_checked"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !job_not_checked.is_empty()
-        && !job_not_checked.iter().all(|item| {
-            item.get("criterion_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| allowed.contains(id))
-        })
-    {
-        return false;
-    }
-    if !local_not_checked.is_empty()
-        && !local_not_checked
-            .iter()
-            .all(|item| allowed.contains(item.criterion_id.as_str()))
-    {
+    // Every remaining omission left after batch reconciliation (combining local plan and
+    // receipt `result.not_checked`) must map to a canonical Story key covered on disk by an
+    // UNSELECTED sibling. Selected siblings rely exclusively on batch reconciliation evidence.
+    if !remaining_not_checked.iter().all(|item| {
+        !item.criterion_id.is_empty()
+            && slice
+                .story_key_by_id
+                .get(&item.criterion_id)
+                .is_some_and(|k| slice.unselected_sibling_covered_keys.contains(k))
+    }) {
         return false;
     }
     row.state = "passed".to_string();
@@ -1643,19 +1665,10 @@ pub(crate) fn maybe_promote_targeted_slice(
     row.reason = None;
     row.note = None;
     row.targeted_scenario = Some(true);
-    let sibling_vals: Vec<Value> = if !job_not_checked.is_empty() {
-        job_not_checked
-    } else if !local_not_checked.is_empty() {
-        local_not_checked
-            .iter()
-            .filter_map(|item| serde_json::to_value(item).ok())
-            .collect()
-    } else {
-        cls.sibling_covered_ids
-            .iter()
-            .map(|id| serde_json::json!({ "criterion_id": id }))
-            .collect()
-    };
+    let sibling_vals: Vec<Value> = remaining_not_checked
+        .iter()
+        .filter_map(|item| serde_json::to_value(item).ok())
+        .collect();
     row.sibling_covered_criteria = Some(sibling_vals);
     true
 }

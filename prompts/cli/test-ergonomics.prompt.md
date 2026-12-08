@@ -1,6 +1,6 @@
 # Test ergonomics decision core
 
-Own `crates/pdd-runtime/src/check/ergonomics.rs`: pure deterministic option planning, unresolved batch row selection, auto-reconciliation preflight planning, and single-scenario sibling-criteria classification for `pdd test`. Perform zero filesystem, Git, network, or AI I/O in the four pure decision functions; never mutate caller inputs.
+Own `src/core/test-ergonomics.mjs` and its native Rust counterpart `crates/pdd-runtime/src/check/ergonomics.rs`: pure deterministic option planning, unresolved batch row selection, auto-reconciliation preflight planning, and single-scenario sibling-criteria classification for `pdd test`. Perform zero filesystem, Git, network, or AI I/O in the four pure decision functions; never mutate caller inputs.
 
 ## Domain decisions
 
@@ -39,7 +39,7 @@ Own `crates/pdd-runtime/src/check/ergonomics.rs`: pure deterministic option plan
 
 6. **Single-scenario sibling-criteria classification (`classifyTargetedScenarioCriteria`):**
    - Inputs: `{ explicit_scenario_paths, target_test_path, story_criteria_ids, own_checked_ids, sibling_checked_ids }` (all string arrays except `target_test_path` string).
-   - `is_targeted_slice`: `true` iff `explicit_scenario_paths` contains `target_test_path`. When resolving sibling coverage across a split Story, preserve Story-scoped criterion identity (match exact criterion IDs first; fall back to criterion text only when that text is unique within the Story, never collapsing distinct criteria with identical text) and treat explicit selections whose selected files already cover 100% of Story criteria as a complete Story run rather than a partial targeted slice.
+   - `is_targeted_slice`: `true` iff `explicit_scenario_paths` contains `target_test_path`. When resolving sibling coverage across a split Story, resolve every scenario declaration against one canonical Story-scoped criterion identity (`CapturedCriterionPlan` Story slots from `compute_criterion_plan`, never equating scenario-local IDs bound to different Story criteria and never collapsing distinct criteria with identical text); treat explicit selections whose selected files already cover 100% of Story criteria as a complete Story run rather than a partial targeted slice; and for targeted fallback after batch reconciliation, use reconciled executed evidence for selected siblings while reserving on-disk sibling coverage strictly for unselected siblings.
    - Deduplicate `story_criteria_ids` preserving order. Let `ownSet` be the subset of `story_criteria_ids` present in `own_checked_ids`, and `siblingSet` be the subset of `story_criteria_ids` present in `sibling_checked_ids`.
    - `sibling_covered_ids`: IDs in `story_criteria_ids` that are NOT in `ownSet` and ARE in `siblingSet`.
    - `uncovered_ids`: IDs in `story_criteria_ids` that are NOT in `ownSet` and NOT in `siblingSet`.
