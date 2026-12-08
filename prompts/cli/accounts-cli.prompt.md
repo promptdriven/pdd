@@ -122,6 +122,8 @@ reset credits cleanly).
   `accept` whenever no active account is set for that provider or the active lease is expired or missing on disk (surfacing a clear warning note if post-accept lease sync fails), and reconcile `accounts-state.json` plus clean up `pddManagedCodexHome(env)`, `pddManagedClaudeHome(env)`, legacy `~/.claude/settings.json` PDD entries (`restoreLocalClaudeGatewayConfig`), and any legacy
   `~/.codex/config.toml` gateway block on `pause` (when pausing the active account), `remove`, `leave`, and `auto off` without touching `~/.codex/auth.json` or genuinely user-managed `~/.claude/settings.json` tokens.
 
+- After successful native `add`, `import`, `pause`, `leave`, or `remove` for an agy account, or successful `accept` for an agy or unknown provider, clear the local `agy-runtime/shared.json` pointer on a best-effort basis under the runtime lock. A successful agy replacement deletion also clears the pointer if a follow-up upload is needed. The next unpinned launch can request a newly available seat. Preserve all active session and lease directories for normal release.
+
 ## Dependencies
 
 - [Codex active seat visibility](codex-seat-visibility.prompt.md) supplies `summarizeCodexRuntimeStatus` for normalizing and formatting live `pdd-codex` runtime leases in `pdd accounts status`.

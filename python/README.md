@@ -59,6 +59,8 @@
 
    <sub>In Codex, type <code>$pdd</code> instead of <code>/pdd</code>.</sub>
 
+The wheel needs no Node.js. Opt-in Client JIT (`pdd jit ...`, `pdd test --jit`) needs Node.js 22+ and the Client JIT host from the npm package (`runtime-jit/`): install `@promptdriven/pdd` from npm, or set `PDD_JIT_BRIDGE_PATH` to its `runtime-jit/bridge.mjs`.
+
 ## Docs
 
 - [**Usage guide**](https://github.com/promptdriven/pdd/blob/main/docs/USAGE.md) — From install to pull request in five steps.

@@ -48,11 +48,11 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// A fresh copy of `examples/coffee-pickup` (3 parts, 12 CORE Stories, 4 runs).
+/// A fresh copy of `test/fixtures/coffee-pickup` (3 parts, 12 CORE Stories, 4 runs).
 fn coffee() -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = fs::canonicalize(tmp.path()).unwrap().join("repo");
-    copy_dir(&repo_root().join("examples/coffee-pickup"), &cwd);
+    copy_dir(&repo_root().join("test/fixtures/coffee-pickup"), &cwd);
     (tmp, cwd)
 }
 
@@ -1165,6 +1165,45 @@ fn single_part_issues_use_contract_fakes_while_journey_issues_require_real_parts
 }
 
 #[test]
+fn start_lists_architecture_notes_only_when_a_regular_file_exists() {
+    let line = "Architecture: product/architecture.md.";
+    let body = |setup: &dyn Fn(&Path)| {
+        let (_t, cwd) = coffee();
+        setup(&cwd);
+        let f = Fake::new(&cwd);
+        assert_eq!(start(&f, "phone-1", true).exit_code, 0);
+        let body = f.w.borrow().creates[0].2.clone();
+        body
+    };
+
+    let absent = body(&|_| {});
+    assert!(!absent.contains("Architecture:"), "{absent}");
+
+    let present = body(&|cwd| {
+        fs::write(
+            cwd.join("product/architecture.md"),
+            "# Coffee: architecture\n",
+        )
+        .unwrap();
+    });
+    assert_eq!(present.matches(line).count(), 1, "{present}");
+    let contracts = present.find("Contracts:").expect("contracts line");
+    let marker = present.find("<!-- pdd-product:").expect("run marker");
+    let at = present.find(line).unwrap();
+    assert!(contracts < at && at < marker, "{present}");
+
+    #[cfg(unix)]
+    {
+        let linked = body(&|cwd| {
+            fs::write(cwd.join("notes.md"), "# Elsewhere\n").unwrap();
+            std::os::unix::fs::symlink(cwd.join("notes.md"), cwd.join("product/architecture.md"))
+                .unwrap();
+        });
+        assert!(!linked.contains("Architecture:"), "{linked}");
+    }
+}
+
+#[test]
 fn completion_accepts_stage_markers_and_closing_prs_without_weakening_prompt_only_guards() {
     let (_t, cwd) = coffee();
     let f = Fake::new(&cwd);
@@ -1518,9 +1557,9 @@ fn symlinked_product_documents_are_refused_and_symlinked_prompts_are_ignored() {
 #[test]
 fn product_documents_keep_boundaries_and_refuse_a_plan_without_runs() {
     let map =
-        fs::read_to_string(repo_root().join("examples/coffee-pickup/product/map.md")).unwrap();
-    let plan =
-        fs::read_to_string(repo_root().join("examples/coffee-pickup/product/plan.md")).unwrap();
+        fs::read_to_string(repo_root().join("test/fixtures/coffee-pickup/product/map.md")).unwrap();
+    let plan = fs::read_to_string(repo_root().join("test/fixtures/coffee-pickup/product/plan.md"))
+        .unwrap();
     let parsed = parse_product_documents(&map, &plan).unwrap();
     let contracts: Vec<&str> = parsed
         .boundaries
