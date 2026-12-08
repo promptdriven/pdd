@@ -15,9 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub(crate) fn normalize_provider_email(raw: &str) -> Option<String> {
+fn strip_ansi_and_collapse(raw: &str) -> String {
     static CSI: OnceLock<Regex> = OnceLock::new();
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
     let stripped = CSI
         .get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("csi"))
         .replace_all(raw, "");
@@ -25,18 +24,22 @@ pub(crate) fn normalize_provider_email(raw: &str) -> Option<String> {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let email = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_valid_email_shape(email: &str) -> bool {
+    static EMAIL: OnceLock<Regex> = OnceLock::new();
     let shape =
         EMAIL.get_or_init(|| Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").expect("email shape"));
-    (email.chars().count() <= 254
+    email.chars().count() <= 254
         && !email.chars().any(char::is_control)
-        && shape.is_match(&email)
-        && redact_secrets(&email, &[]) == email)
-        .then_some(email)
+        && shape.is_match(email)
+        && redact_secrets(email, &[]) == email
+}
+
+pub(crate) fn normalize_provider_email(raw: &str) -> Option<String> {
+    let email = strip_ansi_and_collapse(raw).to_lowercase();
+    has_valid_email_shape(&email).then_some(email)
 }
 
 pub(crate) fn account_provider_email(account: &Value) -> Option<String> {
@@ -48,7 +51,7 @@ pub(crate) fn account_provider_email(account: &Value) -> Option<String> {
     normalize_provider_email(account.get("provider_email")?.as_str()?)
 }
 
-pub(crate) fn account_email_metadata(account: &Value) -> Option<Value> {
+fn account_email_metadata(account: &Value) -> Option<Value> {
     account.get("provider_email")?;
     Some(account_provider_email(account).map_or(Value::Null, Value::String))
 }

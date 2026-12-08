@@ -4,9 +4,7 @@
 //! matching `src/accounts/cli-format.mjs`.
 
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
-pub(crate) use crate::cloud::state::{
-    account_email_metadata, account_provider_email, normalize_provider_email,
-};
+pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
 use crate::wrappers::seat_visibility::sanitize_inline_text;
 use regex::Regex;
@@ -349,6 +347,11 @@ pub fn sanitize_label(raw: &str, fallback: &str) -> String {
     } else {
         truncated
     }
+}
+
+pub(crate) fn account_email_metadata(account: &Value) -> Option<Value> {
+    account.get("provider_email")?;
+    Some(account_provider_email(account).map_or(Value::Null, Value::String))
 }
 
 pub fn extract_codex_email(auth_json: &Value) -> String {
