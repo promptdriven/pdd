@@ -64,7 +64,7 @@ state_root: ~/.local/state/pdd-autopilot
 # pdd-autopilot profile
 ```
 
-`state_root` holds run stores (`preferences.md`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, `gates.md`, and each Lead's `lead-handoff.md`). It must be outside every repository.
+`state_root` holds run stores (`preferences.md`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, `gates.md`, and each Lead's `lead-handoff.md`) and the triage cache. It must be outside every repository and must persist: never a temporary or agent-session folder (`/tmp`, `$TMPDIR`, a scratchpad).
 
 ## 3. Check it
 

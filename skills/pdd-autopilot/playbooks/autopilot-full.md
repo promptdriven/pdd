@@ -2,6 +2,8 @@
 
 The Lead keeps a rolling window of owners. Each owner takes one unit from `units.tsv`, builds it in its own worktree, and opens one PR. When an owner finishes, the next unit starts. There are no batches and no stacked PRs, unless a `blocked_by` edge forces an order.
 
+All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). Read it from `$STATE/current-run` after a resume. Never build it from today's date.
+
 ## Window
 
 - Window size: `max_concurrent` from `WORKFLOW.md` (default 2). Lower it when the machine is short on memory or disk, or when the test suite uses fixed ports or shared local services.

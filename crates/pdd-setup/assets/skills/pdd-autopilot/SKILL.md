@@ -34,7 +34,13 @@ Nothing here requires the `pdd` CLI, a wrapper, or a multiplexer. Use them when 
    - `state_root`: `${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`.
 
    Say once that [setup](playbooks/setup.md) can customize the CLI, runner, reviewer, and model ladder.
-5. **Run store.** Each run keeps its files in `<state_root>/<owner>-<repo>/<YYYY-MM-DD>/` (for several repositories: `<state_root>/<run-name>/`). Create it when the run starts. It holds `preferences.md`, `triage.jsonl`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, and `gates.md`, and never lives inside a repository.
+5. **Run store.** Fix the run folder once, when the run starts, and reuse it until the run ends:
+   ```sh
+   STATE="$state_root/<owner>-<repo>"                 # for several repositories: $state_root/<run-name>
+   RUN="$STATE/run-$(date -u +%Y%m%dT%H%MZ)"          # the start time, never today's date
+   mkdir -p "$RUN" && printf '%s\n' "$RUN" > "$STATE/current-run"
+   ```
+   On a resume, or in a new helper, read `RUN=$(cat "$STATE/current-run")`. Never compute `$RUN` again from the clock, so a run that crosses midnight keeps one store. `$RUN` holds `preferences.md`, `triage.jsonl`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, and `gates.md`. `$STATE` also holds `triage-cache.jsonl`, which lasts across runs. Both stay outside every repository, and outside temporary and agent-session folders (`/tmp`, `$TMPDIR`, a scratchpad), which the system can clear during a run.
 6. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
 
 ## Step 1 — Route by gear

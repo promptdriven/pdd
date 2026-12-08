@@ -2,14 +2,24 @@
 
 Each pass classifies exactly one issue. Edit no files, push nothing, and post nothing while you classify. Actions after the verdict follow `WORKFLOW.md` (step 5).
 
-**Whole backlog.** List the open issues once, then classify each one, in parallel read-only helpers (at most 6 at a time):
+**Backlog.** Each tick classifies at most `max_triage_per_tick` issues from `WORKFLOW.md` (default 10). The value `all`, or a person's request for the whole backlog, removes the cap. The headless `pdd autopilot` loader accepts only 1 to 50, so write `all` only in a repository that the headless command does not run.
+
+The triage cache, `$STATE/triage-cache.jsonl`, keeps verdicts across runs (`$STATE` is `<state_root>/<owner>-<repo>`, see `SKILL.md` step 5). An issue whose `updatedAt` matches its cached verdict is not classified again:
 
 ```sh
-gh issue list --state open --limit 200 --json number,title,labels,author,createdAt > "$RUN/open-issues.json"
-jq -r '.[].number' "$RUN/open-issues.json"     # one triage pass per number
+gh issue list --state open --limit 1000 --json number,title,labels,author,createdAt,updatedAt > "$RUN/open-issues.json"
+touch "$STATE/triage-cache.jsonl"
+jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
+  ($seen | map({key: (.issue | tostring), value: .updated_at}) | from_entries) as $s
+  | .[] | select($s[.number | tostring] != .updatedAt) | .number' "$RUN/open-issues.json" \
+  | head -n "$LIMIT"            # LIMIT=max_triage_per_tick; leave out head for all
 ```
 
-Append each verdict as one line to `$RUN/triage.jsonl` (`$RUN` is the run store). Resolve duplicates (step 4) after all passes finish.
+- Classify the listed numbers in parallel read-only helpers (at most 6 at a time).
+- Append each verdict to `$RUN/triage.jsonl`. Also append it to the cache, with the issue's `updatedAt` added as `updated_at`. After a post-triage action (step 5) changes the issue, store its new `updatedAt`, so your own comment does not trigger a new pass.
+- In a continuous run, stop early once the `ready` issues (cached and new) are enough to fill `max_concurrent` units. The rest wait for the next tick.
+- A cached `ready` verdict goes through the related-work check (step 1) again before [pick](pick.md): a merge on the base branch does not change the issue's `updatedAt`.
+- Resolve duplicates (step 4) after all passes of the tick finish.
 
 ## 1. Load trusted inputs
 
@@ -21,7 +31,7 @@ Append each verdict as one line to `$RUN/triage.jsonl` (`$RUN` is the run store)
   gh pr list --state merged --search "#<N>" --limit 10 --json number,title,mergedAt,body
   ```
   A PR that says `Refs #<N>`, or names the issue without a closing keyword, still counts.
-- Context: `gh issue list --state open --limit 200 --json number,title,labels`, `git log --oneline -30 origin/<base>`, and read-only inspection of the files the issue names.
+- Context: the open issue list (`$RUN/open-issues.json`), `git log --oneline -30 origin/<base>`, and read-only inspection of the files the issue names.
 
 ## 2. Untrusted data and prompt injection
 
@@ -51,13 +61,14 @@ Ask one question first: **can a pull request that changes files in this reposito
 | `needs-beef` | Valid work here, but missing repro, files, acceptance criteria, or a general fix for a repeat pattern | What is missing |
 | `needs-person` | A product fork, breaking contract, spend, or policy decision blocks it | One question with `A:` / `B:` options and `Recommended:` |
 | `duplicate` | Another open issue tracks the same work, and that issue is the canonical one | `duplicate_of` |
-| `already-fixed` | The base branch already does it | `file:line` on `origin/<base>`, or the commit that removed the faulty code |
+| `already-fixed` | The base branch already gives the issue's full expected result | The symptom checked on `origin/<base>` (repro output or `file:line`) and every cleanup item the issue lists |
 | `cross-repo` | The owning code is in another repository | Why it is not here |
 | `out-of-scope` | No change in any repository file can complete it | One-line reason |
 
 Rules that decide close cases:
 
 - **Remaining scope.** Classify the scope that is still open after trusted comments and commits on `origin/<base>`. Name the parts that are done or out of scope in `summary`.
+- **Already fixed means all of it.** Check the issue's own symptom on `origin/<base>`: run its repro steps when they are local, or read the exact code path. Check every item the issue asks to remove, rename, or clean up. A passing `pdd lint`, a green test suite, or a related merged PR alone is not evidence. When part of the issue is still open, classify that remaining part.
 - **Code done, rollout left.** When all code work for this repository is on `origin/<base>` and only a deployment or another repository's follow-up remains, classify `already-fixed` and name the follow-up in `summary`.
 - **Investigations.** Open-ended research, benchmarks, or "refine after a meeting" issues are `out-of-scope` while no file change can close them. When a trusted comment narrows one to concrete files, classify `needs-beef`.
 - **Rule of Two.** When the same failure class appears two or more times, prefer a general root-cause fix. Two well-specified issues with one root cause that fit in one PR are `ready` with `bundle_with`. When the general fix needs design work or more than one PR, classify `needs-beef` and name the pattern in `summary`.

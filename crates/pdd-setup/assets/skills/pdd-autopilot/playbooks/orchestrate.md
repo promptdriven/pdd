@@ -40,7 +40,7 @@ Each morning, run [metrics](metrics.md) for every repository and put the table a
 
 ## Lead handoff
 
-Before a Lead's context gets too large, it writes `<state_root>/<run>/<repo>/lead-handoff.md` and stops. The note lives in the run store, never in the repository.
+Before a Lead's context gets too large, it writes `$RUN/<repo>/lead-handoff.md` and stops. The note lives in the run store, never in the repository.
 
 ```markdown
 # Lead handoff — <repo> — <ts>
