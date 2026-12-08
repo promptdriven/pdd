@@ -50,7 +50,8 @@ Run the change as a real user would, BEFORE and AFTER, in the two Lane 1 worktre
 live() {   # live <before|after> <worktree> <command...>: run one side in a sandbox HOME, keep the receipt
   d="$RUN/live-<PR>-$1"; wt=$2; shift 2
   rm -rf "$d"; mkdir -p "$d/home"
-  (cd "$wt" && HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" "$@") > "$d/out.txt" 2>&1
+  (cd "$wt" && RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+     HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" "$@") > "$d/out.txt" 2>&1   # toolchains stay in the real HOME
   echo "exit $?" >> "$d/out.txt"
 }
 live before ../gate-base-<repo>-<PR> <command from the issue>
@@ -64,7 +65,7 @@ diff "$RUN/live-<PR>-before/out.txt" "$RUN/live-<PR>-after/out.txt"    # the cha
 |---|---|---|
 | CLI | the command's entry point, argument parsing, `bin/`, `cmd/`, a `*-cli` package | Build the binary and run the issue's command with it. |
 | API, backend, or gateway | routes, handlers, middleware, the server, a client for an upstream | Start the server on `127.0.0.1`, with its upstream set to a loopback stub: a local process that returns fixed replies, such as `python3 -m http.server` over a folder of canned files. Send the issue's request with `curl -sS -i`. |
-| Web or UI | pages, components, styles, templates | Start the dev server and take a headless-browser screenshot of the changed page (for example `npx playwright screenshot <url> <file.png>`). Attach both screenshots to the PR. |
+| Web or UI | pages, components, styles, templates | Start the dev server and take a headless-browser screenshot of the changed page (for example `npx playwright screenshot <url> <file.png>`). Attach both screenshots, or a short walkthrough video, to the PR. |
 | Library | a public function with no binary | Import it in a fresh process (`python3 -c ...`, `node -e ...`) and call it with the issue's inputs. |
 | Skill, prompt, or agent instructions | `SKILL.md`, playbooks, `prompts/`, agent-facing docs | Clean-room agent trial: install each side's copy into its own sandbox `HOME`, give the same task to the same agent in a fresh clone of a sample repository (`live_proof_repos`), and compare what it does. Sign the agent in the normal way (for example with an API key variable); never copy an auth file into the sandbox. |
 | PDD Story, when `pdd` is installed | `user_stories/`, prompts with Stories | `pdd <STORY>` or `pdd <STORY> --serve`. |

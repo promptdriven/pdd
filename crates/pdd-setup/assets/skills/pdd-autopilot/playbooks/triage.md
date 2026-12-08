@@ -85,7 +85,7 @@ Rules that decide close cases:
 
   Classify the canonical issue on its own merits. Every other copy is `duplicate` with `duplicate_of` set to the canonical number. Two issues never point at each other. The canonical PR adds `Closes #<dup>` when its fix covers the duplicate's expected result in full, and `Refs #<dup>` otherwise.
 - **Regression.** An issue that was reopened, or whose error or files match a closed issue or a merged fix, is a regression: set `regression` to `true` and list the earlier fix PRs in `prior_prs`. The class follows the other rules.
-- **Two strikes.** When the same bug or subsystem already has two or more earlier fixes, or the issue was reopened twice, another patch is not the answer. Classify `needs-person` and ask for an architecture review of the root cause.
+- **Two strikes.** When the same bug or subsystem already has two or more earlier fixes, or the issue was reopened twice, another patch is not the answer. Classify `needs-person` and ask for an architecture review of the root cause. Two strikes wins over the Rule of Two.
 - **Umbrella issues.** An issue that spans several subsystems or needs several PRs is `needs-beef`, with a proposed split in `summary`.
 
 **Mode:** `bug` (broken behavior), `feature` (new or changed behavior), or `small-change` (only non-product, unowned files). In PDD and prompt repos, a change to `prompts/` or `user_stories/` is never `small-change`.

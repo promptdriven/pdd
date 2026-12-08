@@ -40,6 +40,6 @@ jq -sr 'group_by(.key)[]
 For each key (or when the person asks), draft one small PR with the fix:
 
 - a trap of this repository → `.pdd/autopilot/triage.md`, `REVIEW.md`, `WORKFLOW.md`, a test, or a check in this repository;
-- a gap in this skill → its playbook, in the repository that publishes the skill.
+- a gap in this skill → its playbook, in the repository that publishes the skill. Ask the person before you open a PR or an issue outside this repository.
 
 The PR runs in `observe` mode: open it as a draft, say which runs hit the friction, and leave it for a person. Never merge it. Then append the same `key` with `"pr": "<PR URL>"`, so the next run does not propose it again.
