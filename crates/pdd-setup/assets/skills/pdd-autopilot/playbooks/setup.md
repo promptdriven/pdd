@@ -21,7 +21,7 @@ When `pdd` stays older than 0.1.66, do not run `pdd` commands on this machine du
 Probe first. Each probe is read-only:
 
 ```sh
-for c in codex claude agy cursor-agent gemini pdd herdr gh jq; do command -v "$c" >/dev/null && echo "have $c"; done
+for c in codex claude agy cursor-agent gemini pdd tmux gh jq; do command -v "$c" >/dev/null && echo "have $c"; done
 gh auth status
 ```
 
@@ -30,7 +30,7 @@ Then ask the person in one batch, with the detected value as the **bold default*
 1. **CLI** — `codex` | `claude` | `agy` | `cursor-agent` | `gemini`, or any other agent command that reads a prompt.
 2. **Runner** — how a Lead starts owners and review lanes:
    - `subagents` — the host's native subagents (default when the host has them).
-   - `herdr` — one pane per owner, when `herdr` is on `PATH` and the person wants panes.
+   - `panes` — one terminal pane per owner, through a terminal multiplexer such as `tmux`, when the person wants to watch the owners work.
    - `exec` — headless subprocesses such as `codex exec`, `claude -p`, or `agy` with the prompt on stdin.
 3. **Model ladder** — three rungs, cheapest first. Owners start on `default`. The review swarm steps up after a bad round.
 4. **Mode ceiling** — `observe` (a person merges) or `auto`. Autopilot lands a PR only when this value **and** the trusted `WORKFLOW.md` on `origin/<base>` both say `auto`.

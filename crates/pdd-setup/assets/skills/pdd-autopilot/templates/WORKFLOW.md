@@ -1,6 +1,6 @@
 ---
 mode: observe            # observe: a person merges. auto: Autopilot lands after a clean review swarm.
-code_space: auto         # auto | on_demand | always (PDD repositories; plain repositories ignore it)
+# code_space: auto       # auto (default) | on_demand | always. Only the pdd-autopilot skill reads it: uncomment it only where the headless pdd autopilot command does not run, because that loader rejects the key.
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot

@@ -22,7 +22,7 @@ Both ways read their trusted files from `origin/<base>` only, never from a pull 
 
 | File | Read by | Holds |
 |---|---|---|
-| `WORKFLOW.md` | Skill and command | `mode`, `code_space`, `protected_paths`, and `metrics:` defaults |
+| `WORKFLOW.md` | Skill and command | `mode`, `protected_paths`, and `metrics:` defaults, plus `code_space` for the skill only |
 | `REVIEW.md` | Skill | The blind review contract for this repository |
 | `.pdd/autopilot/triage.md` | Skill | Repository rules for the issue classifier |
 | `.pdd/autopilot/<PLAYBOOK>.md` | Command | Ejected stage playbooks such as `REVIEW.md` and `ISSUE-CLASSIFIER.md` |
@@ -127,7 +127,7 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
-| `code_space` | How far the `pdd-autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always` | `auto` |
+| `code_space` | How far the `pdd-autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always`. Only the skill reads it; the headless loader rejects the key, so set it only in repositories that the headless command does not run | `auto` |
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |

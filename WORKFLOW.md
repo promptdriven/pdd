@@ -1,6 +1,6 @@
 ---
 mode: observe
-code_space: auto
+# code_space: auto      # read by the pdd-autopilot skill; the headless loader rejects this key, so it stays a comment here
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot

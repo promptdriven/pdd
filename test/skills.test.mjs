@@ -117,15 +117,17 @@ test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in c
 
 const relFiles = dir => filesUnder(dir).map(f => f.slice(dir.length + 1)).sort();
 
-test('SKILLS5: skills/pdd and the bundled pdd-setup assets match byte for byte', () => {
-  const assets = join(root, 'crates/pdd-setup/assets/skills/pdd');
-  const files = relFiles(join(skills, 'pdd'));
-  assert.deepEqual(relFiles(assets), files, 'same file list in skills/pdd and crates/pdd-setup/assets/skills/pdd');
-  for (const rel of files) {
-    assert.ok(
-      readFileSync(join(skills, 'pdd', rel)).equals(readFileSync(join(assets, rel))),
-      `crates/pdd-setup/assets/skills/pdd/${rel} differs from skills/pdd/${rel}; copy the skills/pdd file over it`,
-    );
+test('SKILLS5: every bundled skill and its pdd-setup assets match byte for byte', () => {
+  for (const name of ['pdd', 'pdd-autopilot']) {
+    const assets = join(root, 'crates/pdd-setup/assets/skills', name);
+    const files = relFiles(join(skills, name));
+    assert.deepEqual(relFiles(assets), files, `same file list in skills/${name} and crates/pdd-setup/assets/skills/${name}`);
+    for (const rel of files) {
+      assert.ok(
+        readFileSync(join(skills, name, rel)).equals(readFileSync(join(assets, rel))),
+        `crates/pdd-setup/assets/skills/${name}/${rel} differs from skills/${name}/${rel}; copy the skills/${name} file over it`,
+      );
+    }
   }
 });
 
