@@ -1,7 +1,7 @@
 {
   "schema_version": "prompt-runtime.app-map.v1",
-  "name": "phone · Menu",
-  "initial_screen": "menu",
+  "name": "barista · Board",
+  "initial_screen": "board",
   "initial_route": null,
   "initial_state": {},
   "state_schema": {
@@ -13,8 +13,8 @@
   "synthetic": false,
   "screens": [
     {
-      "id": "menu",
-      "prompt_path": "examples/coffee-pickup/prompts/phone/phone.prompt.md",
+      "id": "board",
+      "prompt_path": "prompts/barista/board.prompt.md",
       "operation": "render",
       "source": "operation",
       "format": "html",
@@ -26,22 +26,23 @@
   "routes": [],
   "handlers": [
     {
-      "screen": "menu",
+      "screen": "board",
       "kind": "button",
       "match": {
-        "value": "order-latte"
+        "name": "done"
       },
       "handler": {
-        "prompt_path": "examples/coffee-pickup/prompts/phone/phone.prompt.md",
-        "operation": "order"
+        "prompt_path": "prompts/barista/board.prompt.md",
+        "operation": "mark_done"
       },
       "input": {
-        "drink": "latte",
-        "size": "M"
+        "id": {
+          "$ref": "/event/target"
+        }
       },
       "next": {
         "kind": "screen",
-        "screen": "barista/board",
+        "screen": "phone/menu",
         "route_pointer": null
       },
       "state": null,

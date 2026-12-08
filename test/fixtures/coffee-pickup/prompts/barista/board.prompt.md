@@ -12,7 +12,6 @@ Relational illustrative previews at 390 × 844; sample values come from the cont
 ## Dependencies
 
 - [Shared world](../../contracts/world.md): required generation/runtime context for shared records and single-writer ownership.
-- [Phone/server contract](../../contracts/phone-server.md): required generation/runtime schema authority for order input.
 - [Server/barista contract](../../contracts/server-barista.md): required generation/runtime schema authority for tickets and completion input.
 - [Appearance](../../views/barista-board__stacked.ui.svg)
 - [Appearance](../../views/barista-empty__stacked.ui.svg)
