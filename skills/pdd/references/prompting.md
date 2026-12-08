@@ -16,11 +16,11 @@ A module prompt covers three parts (small modules may combine them):
 
 Make every observable input and output field, unit, and error shape explicit:
 
-- When linking a shared `$contract` schema, that schema owns field types and requiredness; prose states domain rules, invariants, ordering, and nonobvious semantics.
-- Without a shared `$contract` schema, name every input/output field and type (never write bare untyped `"object"` — list concrete properties or explicitly say `"open object"`). Avoid polymorphic write-port payloads; split distinct shapes into separate `<port>.<op>` operations or a tagged envelope.
-- Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line.
+- When linking a shared entity table or using an existing `$contract` schema, use it for field types and requiredness. State domain rules, invariants, ordering, and nonobvious semantics in prose.
+- Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
+- Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line, and never minify a schema to fit the 64 KiB cap; split the contract by topic instead. Never hide a fixed catalog of typed operations or records inside an opaque string field such as `"payload_json": {"type": "string"}`.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table or `flowchart TD` Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences — such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas — are allowed; keep imperative implementation code dumps out of prompts.
+- Use a compact Markdown table or flowchart TD Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
@@ -38,7 +38,8 @@ Make every observable input and output field, unit, and error shape explicit:
 
 ## 3. Dependency declarations and `kind: native-only`
 
-- List required peer prompts and shared contracts under `## Dependencies` using relative Markdown links (plus `#fragment` when only one section applies). Navigation links outside `## Dependencies` are not loaded automatically.
+- List required peer prompts under `## Dependencies` using relative Markdown links. Link each required shared contract section by its heading anchor, for example `[Order](../../contracts/orders.md#order)` for `### Order`. Add one link per needed section. Every Markdown link to a contract file anywhere in the prompt counts toward the 64 KiB cap; use section anchors in those links too.
+- Keep loaded contract text within **64 KiB per prompt**; oversized prompts are refused before execution (`referenced-contract-cap-exceeded`). A link without an anchor loads the whole file, even when other links to that file name exact sections. Use section links to keep unused entities, pictures, and other text out of the prompt's contract budget. See the [topic contract layout](product.md#4-topic-contracts).
 - Inject outside effects (DB, filesystem, HTTP, clock, RNG, IDs, child processes) via explicit inputs or `<port>.<op>` operations ([ports-and-cli.md](ports-and-cli.md)).
 - **Dependency direction:** Checkable domain, CLI, and screen prompts depend only on shared contracts or checkable peers — **never** list a `kind: native-only` adapter under `## Dependencies` of a checkable prompt. Invert the dependency so the thin `kind: native-only` adapter depends on the checkable domain prompt.
 - Use YAML frontmatter **only** for pure physical/OS plumbing with `0` Stories:

@@ -25,6 +25,8 @@ Parse Markdown tables by heading and column name, trimming cells, handling escap
 - `parseProductWorldWriters({ worldText })` selects the single non-fenced table containing `Key` and `Writer`, rejects duplicate tables or conflicting writers (`world-writer-conflict`), and returns ordered `{ key, writer }` records.
 - `auditProductPlan({ mapText, planText, promptFiles })` deterministically checks `## Prompts` inventory drift (`product-prompt-inventory-drift`) under tracked part folders (skipping `examples/` unless tracked) and checks `## Boundaries` dotted operations (`product-boundary-unwired`) using strictly linear scans.
 
+`product/architecture.md` (and `<part folder>/architecture.md`) is an optional, free-form product document for people. Product commands never parse it or write it. `pdd lint --ai` reviews it against the architecture graph as advice. Offline `pdd lint` reuses the 4-column `## Boundaries` table as it is (`product-boundary-violation`, `boundary-contract-one-sided`); the table schema does not change.
+
 Reject missing maps, missing required columns, duplicate part/Story/journey/run/rule IDs, or unknown part/Story/need references with `invalid-product` naming the file and offending token. When `product/map.md` does not exist (`ENOENT`), fail with `invalid-product` and the friendly two-line guidance:
 
 ```text
@@ -52,7 +54,7 @@ Resolve repository identity from `git remote get-url origin` (via Layer-0 `src/s
 ## Start and CLI formatting (`src/core/product/product-cli.mjs`)
 
 - Validate `--through` (`prompt-pr` | `code`), `--base` (strict Git branch ref-format rules), `--agent` (built-ins `codex`/`claude`/`gemini`/`agy` or `~/.config/pdd/agents.json` via Layer-0 `src/agent-config.mjs`, refusing shell-reserved env names), and run name before any GitHub read or write.
-- Issue body includes optional `Part of #N (product).`, plan path, run, slice, Story IDs/texts, leading Story-ID filename guidance, `Folder`, `Contracts` (covering primary part + `sharedSurfaces` + `contracts/world.md`, omitted for `small` products), `Shared surfaces to update`, matching `## Rules to check`, and exactly one `<!-- pdd-product: run=<RUN> -->`.
+- Issue body includes optional `Part of #N (product).`, plan path, run, slice, Story IDs/texts, leading Story-ID filename guidance, `Folder`, `Contracts` (covering primary part + `sharedSurfaces` + `contracts/world.md`, omitted for `small` products), `Shared surfaces to update`, an `Architecture: product/architecture.md.` line when that file exists at issue creation (reused or reopened issues keep their body) (read with the same in-root, no-symlink reader as the map and plan; a missing or unreadable file omits the line and never fails the start), matching `## Rules to check`, and exactly one `<!-- pdd-product: run=<RUN> -->`.
 - **Single-part vs cross-part journey integration guidance:** Emit `Other parts are fakes from their contracts. Do not change contracts/ in this run.` ONLY for single-part runs (`planned.part !== 'all'`) with contracts. For `planned.part === 'all'` (journey/integration runs), emit real unmocked cross-part integration guidance requiring `pdd --product` and no fake parts while retaining `Do not change contracts/ in this run.` when contracts apply.
 - Shorten overlong titles to fit GitHub's 256 Unicode code-point limit while keeping every Story in the body and emitting a warning.
 - After persisting the issue binding (or reopening a closed-unbuilt issue):
