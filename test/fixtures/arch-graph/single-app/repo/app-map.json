@@ -1,0 +1,1 @@
+{ "screens": [{ "prompt": "prompts/tempconv.prompt.md", "drawing": "./drawings/main.ui.svg#help", "story": "user_stories/tempconv.md", "docs": "https://example.com/prompts/tempconv.prompt.md" }] }

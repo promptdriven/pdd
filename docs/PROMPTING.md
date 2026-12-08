@@ -20,7 +20,7 @@ The prompt is the source of truth. Your agent builds code from it and adds a sin
 // Prompt: prompts/tictactoe.prompt.md
 ```
 
-To change behavior later, update the prompt first and let the code follow.
+When behavior changes, update the prompt first and let the code follow.
 
 ## How to ask
 
@@ -94,8 +94,10 @@ A good prompt:
 
 - **Says what and why, not how.** State the rules; let your agent choose internal helpers and data structures.
 - **Uses exact values.** Name units, defaults, error text, and empty/missing/zero behavior.
+- **Uses exact public names.** Match operation names and input and output field names to the Story's tests.
 - **Owns one module completely.** Most prompts are 40 to 120 lines.
 - **Keeps each rule in one place.** Link peer prompts instead of copying rules.
+- **Clarifies branching and state transitions.** Use a compact Markdown table or a Mermaid `flowchart TD` diagram when it makes precedence clearer.
 
 <details>
 <summary>Non-UI example: a tiny CLI Story</summary>
@@ -117,6 +119,16 @@ As a person keeping a to-do list in the terminal, I want to mark a task as done,
 Run `pdd finish-a-task` to try `todo done 4` in a real shell before writing code.
 
 </details>
+
+## How prompts share contracts
+
+Under `## Dependencies`, use one relative Markdown link per required contract section. For example, `[Order](../contracts/orders.md#order)` selects `### Order` for a prompt in `prompts/`. A link without a heading anchor loads the whole file, even if another link selects a section of the same file. Every Markdown link to a contract file anywhere in the prompt counts toward the 64 KiB cap; use section anchors in those links too.
+
+Keep loaded contract text within **64 KiB per prompt**; oversized prompts are refused before execution (`referenced-contract-cap-exceeded`).
+
+Group 3–8 related entities in each `contracts/<topic>.md`. Write a compact Mermaid `erDiagram` directly under `## Entity map` so GitHub renders it inline. Use solid `--` for embedded structs and arrays and dashed `..` for references across records. Give saved records a single `Writer:` under `## Records` and put unsaved messages under `## Messages`. Link related entities in the field table's `Rules` column using `#entity` anchors or relative links across topics. Index writers and topic sections in `contracts/world.md` under `## Who writes what` and `## Contract files`. See the [topic contract layout and diagram conventions](../skills/pdd/references/product.md#4-topic-contracts).
+
+For multi-part products, people write `product/architecture.md` as free-form Markdown. Cover the **System overview** in plain English with an optional Mermaid sketch, trace user **Journeys**, and state **Design rules**. PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
 
 ## What a test looks like
 
