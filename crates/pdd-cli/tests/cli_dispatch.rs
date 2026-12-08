@@ -45,6 +45,22 @@ fn commit_all(dir: &Path) {
     }
 }
 
+/// The directory holding `git.exe` as resolved from the ambient PATH.
+///
+/// Integration tests that run a child with `env_clear()` must capture this once
+/// beforehand instead of inheriting the whole ambient environment.
+#[cfg(windows)]
+fn ambient_git_dir() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let dir = std::path::PathBuf::from(dir.to_string_lossy().trim_matches('"'));
+        if dir.join("git.exe").is_file() {
+            return dir;
+        }
+    }
+    panic!("git.exe not found on the ambient PATH");
+}
+
 fn write_demo_repo(root: &Path) {
     fs::create_dir_all(root.join("prompts")).unwrap();
     fs::create_dir_all(root.join("user_stories")).unwrap();
@@ -1850,6 +1866,19 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         fs::set_permissions(&gh_spy, perms).unwrap();
     }
 
+    // `env_clear()` below drops PATH: rebuild a minimal child PATH with the canary dir
+    // first, the Unix system dirs (unchanged), and the ambient git dir so `pdd test`
+    // can still run git on Windows. The full ambient environment is never inherited.
+    let mut child_path_dirs = vec![empty_bin.clone()];
+    #[cfg(unix)]
+    child_path_dirs.extend([
+        std::path::PathBuf::from("/usr/bin"),
+        std::path::PathBuf::from("/bin"),
+    ]);
+    #[cfg(windows)]
+    child_path_dirs.push(ambient_git_dir());
+    let child_path = std::env::join_paths(&child_path_dirs).expect("child PATH entries are valid");
+
     for (args, needle) in [
         (
             &["test", "--reconcile", batch_id, "--json"][..],
@@ -1876,7 +1905,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
             .env("PDD_STATE_DIR", &state)
             .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
             .env("PDD_NO_UPDATE_CHECK", "1")
-            .env("PATH", format!("{}:/usr/bin:/bin", empty_bin.display()))
+            .env("PATH", &child_path)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
