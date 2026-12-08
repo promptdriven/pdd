@@ -1,8 +1,8 @@
 mod checks;
 
 pub use checks::{
-    DoctorFinding, DoctorMcpAgent, DoctorMcpCheck, DoctorSkillRoot, DoctorSkillsCheck,
-    DoctorStaleSkill,
+    DoctorFinding, DoctorInstructionFile, DoctorInstructionsCheck, DoctorMcpAgent, DoctorMcpCheck,
+    DoctorSkillRoot, DoctorSkillsCheck, DoctorStaleSkill,
 };
 
 use crate::install::path_diag::{
@@ -11,7 +11,7 @@ use crate::install::path_diag::{
     ProbeSpawnFn, UnscopedNpmInfo,
 };
 use crate::skills::executable_on_path;
-use checks::{check_mcp_health, check_skills_health, parse_semver};
+use checks::{check_instruction_blocks, check_mcp_health, check_skills_health, parse_semver};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
@@ -62,6 +62,7 @@ pub struct DoctorChecks {
     pub runtime: DoctorRuntimeCheck,
     pub installs: DoctorInstallsCheck,
     pub skills: DoctorSkillsCheck,
+    pub instructions: DoctorInstructionsCheck,
     pub mcp: DoctorMcpCheck,
     pub gh: DoctorGhCheck,
 }
@@ -475,6 +476,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     );
     findings.extend(skills_findings);
 
+    let (instructions_check, instruction_findings) = check_instruction_blocks(opts.cwd);
+    findings.extend(instruction_findings);
+
     let (mcp_check, mcp_findings) = check_mcp_health(opts.cwd, opts.env, &home, &install_diag);
     findings.extend(mcp_findings);
 
@@ -529,6 +533,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
             runtime: runtime_check,
             installs: installs_check,
             skills: skills_check,
+            instructions: instructions_check,
             mcp: mcp_check,
             gh: gh_check,
         },
@@ -546,6 +551,7 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
     let runtime = &report.checks.runtime;
     let installs = &report.checks.installs;
     let skills = &report.checks.skills;
+    let instructions = &report.checks.instructions;
     let mcp = &report.checks.mcp;
     let gh = &report.checks.gh;
 
@@ -738,6 +744,54 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
         }
         for fx in shared_fixes {
             lines.push(format!("    fix: {fx}"));
+        }
+    }
+
+    let instructions_icon = if instructions.status == "ok" {
+        "✓"
+    } else {
+        "⚠"
+    };
+    if instructions.status == "ok" {
+        let names = instructions
+            .files
+            .iter()
+            .filter_map(|f| {
+                Path::new(&f.file)
+                    .file_name()
+                    .map(|n| clean_diag_text(&n.to_string_lossy()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.is_empty() {
+            lines.push(format!(
+                "{instructions_icon} Instructions    no usable PDD block"
+            ));
+        } else {
+            lines.push(format!(
+                "{instructions_icon} Instructions    {names} block current"
+            ));
+        }
+    } else {
+        let instruction_findings: Vec<&DoctorFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == "instructions")
+            .collect();
+        lines.push(format!(
+            "{instructions_icon} Instructions    {} stale PDD block{}",
+            instruction_findings.len(),
+            if instruction_findings.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+        for finding in instruction_findings {
+            lines.push(format!("  • {}", clean_diag_text(&finding.message)));
+        }
+        for remediation in &instructions.remediations {
+            lines.push(format!("    fix: {}", clean_diag_text(remediation)));
         }
     }
 
