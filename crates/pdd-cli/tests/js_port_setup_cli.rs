@@ -308,7 +308,9 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     assert_eq!(code, Some(0), "{err}");
     for root in ["~/.agents/skills", "~/.claude/skills"] {
         assert!(
-            out.contains(&format!("Installed 1 PDD skill to {root}: pdd\n")),
+            out.contains(&format!(
+                "Installed 2 PDD skills to {root}: pdd, pdd-autopilot\n"
+            )),
             "{out}"
         );
     }
@@ -381,7 +383,7 @@ fn setup_installs_each_agent_folder_once_and_reports_the_gh_state() {
     assert_eq!(code, Some(0), "{err}");
     assert!(
         out.contains(&format!(
-            "Installed 1 PDD skill to {}: pdd\n",
+            "Installed 2 PDD skills to {}: pdd, pdd-autopilot\n",
             config.join("skills").display()
         )),
         "{out}"
