@@ -4,7 +4,9 @@
 
 use pdd_cli::dispatch::jit_request_for_plan;
 use pdd_cli::{parse_argv, OptionValue};
-use pdd_runtime::jit::{check_node, JitCommand, NodeCheck, NODE_REQUIRED_MESSAGE};
+use pdd_runtime::jit::{
+    check_node, workspace_id_for, JitCommand, NodeCheck, NODE_REQUIRED_MESSAGE,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -183,7 +185,7 @@ fn install_fake_node(sb: &Sandbox, version: &str) {
         r#"#!/bin/sh
 echo "$*" >> "{marker}"
 if [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi
-printf '{{"argv":"%s","state":"%s","workspace":"%s","runtime":"%s","client":"%s","cwd":"%s"}}\n' "$*" "$PDD_STATE_DIR" "$PDD_JIT_WORKSPACE" "$PDD_RUNTIME_URL" "$PDD_RUNTIME_CLIENT_PATH" "$(pwd -P)"
+printf '{{"argv":"%s","state":"%s","workspace":"%s","root":"%s","runtime":"%s","client":"%s","cwd":"%s"}}\n' "$*" "$PDD_STATE_DIR" "$PDD_JIT_WORKSPACE" "$PDD_JIT_ROOT" "$PDD_RUNTIME_URL" "$PDD_RUNTIME_CLIENT_PATH" "$(pwd -P)"
 echo "progress {SECRET}" >&2
 exit "${{STUB_EXIT:-0}}"
 "#,
@@ -342,16 +344,27 @@ fn fake_node_bridge_receives_argv_env_and_returns_exit_code() {
         "/opt/runtime-client".to_string(),
     );
     env.insert("STUB_EXIT".to_string(), "7".to_string());
+    // An inherited path here must never reach the bridge as the workspace ID.
+    env.insert(
+        "PDD_JIT_WORKSPACE".to_string(),
+        sb.repo.display().to_string(),
+    );
     let sub = sb.repo.join("src");
     let out = run_pdd(&["jit", "invalidate", "--all", "--json"], &sub, &env);
     assert_eq!(out.status.code(), Some(7));
     let doc: Value = serde_json::from_slice(&out.stdout).expect("JSON stdout");
     assert_eq!(
         doc["argv"],
-        format!("{} invalidate --all --json", bridge.display())
+        format!(
+            "{} invalidate --root {} --all --json",
+            bridge.display(),
+            sb.repo.display()
+        )
     );
     assert_eq!(doc["state"], sb.state.display().to_string());
-    assert_eq!(doc["workspace"], sb.repo.display().to_string());
+    assert_eq!(doc["workspace"], workspace_id_for(&sb.repo));
+    assert!(doc["workspace"].as_str().unwrap().starts_with("repo-"));
+    assert_eq!(doc["root"], sb.repo.display().to_string());
     assert_eq!(doc["runtime"], "https://runtime.promptdriven.ai");
     assert_eq!(doc["client"], "/opt/runtime-client");
     assert_eq!(doc["cwd"], sub.display().to_string());
@@ -387,6 +400,7 @@ const doc = {{
     PDD_STATE_DIR: pick('PDD_STATE_DIR'),
     PDD_RUNTIME_URL: pick('PDD_RUNTIME_URL'),
     PDD_JIT_WORKSPACE: pick('PDD_JIT_WORKSPACE'),
+    PDD_JIT_ROOT: pick('PDD_JIT_ROOT'),
     PDD_RUNTIME_CLIENT_PATH: pick('PDD_RUNTIME_CLIENT_PATH'),
   }},
 }};
@@ -438,6 +452,8 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
     assert_eq!(
         doc["args"],
         serde_json::json!([
+            "--root",
+            sb.repo.display().to_string(),
             "prompts/calc.prompt.md",
             "--operation",
             "add",
@@ -449,10 +465,8 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
     );
     assert_eq!(doc["env"]["PDD_STATE_DIR"], sb.state.display().to_string());
     assert_eq!(doc["env"]["PDD_RUNTIME_URL"], "http://127.0.0.1:9");
-    assert_eq!(
-        doc["env"]["PDD_JIT_WORKSPACE"],
-        sb.repo.display().to_string()
-    );
+    assert_eq!(doc["env"]["PDD_JIT_WORKSPACE"], workspace_id_for(&sb.repo));
+    assert_eq!(doc["env"]["PDD_JIT_ROOT"], sb.repo.display().to_string());
     assert_eq!(doc["env"]["PDD_RUNTIME_CLIENT_PATH"], Value::Null);
     let pretty = format!("{}\n", serde_json::to_string_pretty(&doc).unwrap());
     assert_eq!(String::from_utf8_lossy(&out.stdout), pretty);
@@ -460,9 +474,10 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
 
     // pdd test --jit delegates with Stories; exit code passes through.
     env.insert("STUB_EXIT".to_string(), "3".to_string());
+    // From a subfolder: the root is still the Git root.
     let out = run_pdd(
         &["test", "--jit", "user_stories/calc.md", "--json"],
-        &sb.repo,
+        &sb.repo.join("src"),
         &env,
     );
     assert_eq!(out.status.code(), Some(3));
@@ -470,7 +485,12 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
     assert_eq!(doc["command"], "test");
     assert_eq!(
         doc["args"],
-        serde_json::json!(["user_stories/calc.md", "--json"])
+        serde_json::json!([
+            "--root",
+            sb.repo.display().to_string(),
+            "user_stories/calc.md",
+            "--json"
+        ])
     );
 
     // Human output is redacted line by line.

@@ -3,7 +3,7 @@
 //! Opt-in Client JIT bridge: Node.js 22+ preflight, `runtime-jit/bridge.mjs` location, and a
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
-use crate::client::auth::{resolve_runtime_state_dir, runtime_origin};
+use crate::client::auth::{resolve_runtime_state_dir, runtime_origin, sha256_hex};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::Value;
@@ -223,8 +223,21 @@ pub fn locate_bridge(
     BridgeLocation::NotFound
 }
 
-fn workspace_root(cwd: &Path) -> PathBuf {
+/// The repository root: the canonical Git root of `cwd`, else the canonical `cwd`.
+pub fn workspace_root(cwd: &Path) -> PathBuf {
     git_root(cwd).unwrap_or_else(|| fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+}
+
+/// `repo-` + 16 hex of SHA-256 of the root path text: the bridge's own `workspaceFor(root)`.
+fn workspace_id_for_text(root_text: &str) -> String {
+    let text = root_text.strip_prefix(r"\\?\").unwrap_or(root_text);
+    format!("repo-{}", &sha256_hex(text.as_bytes())[..16])
+}
+
+/// The inventory workspace ID of `root`. It is never a path.
+pub fn workspace_id_for(root: &Path) -> String {
+    let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    workspace_id_for_text(&real.to_string_lossy())
 }
 
 fn write_err(text: &str) {
@@ -310,15 +323,19 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         }
     };
 
+    let root = workspace_root(opts.cwd);
     let spawned = Command::new(&node)
         .arg(&bridge)
         .arg(req.command.as_str())
+        .arg("--root")
+        .arg(&root)
         .args(&req.args)
         .env_clear()
         .envs(opts.env)
         .env("PDD_STATE_DIR", &state_dir)
         .env("PDD_RUNTIME_URL", &runtime_url)
-        .env("PDD_JIT_WORKSPACE", workspace_root(opts.cwd))
+        .env("PDD_JIT_ROOT", &root)
+        .env("PDD_JIT_WORKSPACE", workspace_id_for(&root))
         .current_dir(opts.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -499,6 +516,59 @@ mod tests {
             locate_bridge(&env, cwd.path(), Some(pkg.path()), Some(&exe)),
             BridgeLocation::Found(pkg.path().join(BRIDGE_RELATIVE_PATH))
         );
+    }
+
+    // Contract with runtime-jit/bridge.mjs: PDD_JIT_WORKSPACE is a `repo-<16 hex>` ID, never a
+    // path. A path there made every real compile fail with "Invalid client JIT compilation spec".
+    #[test]
+    fn workspace_id_is_never_a_path_and_matches_the_bridge() {
+        // Known answer from Node: sha256('/repo').slice(0, 16).
+        assert_eq!(workspace_id_for_text("/repo"), "repo-816fc349d3faebf8");
+        assert_eq!(
+            workspace_id_for_text(r"\\?\/repo"),
+            workspace_id_for_text("/repo")
+        );
+        let dir = tempdir().unwrap();
+        let id = workspace_id_for(dir.path());
+        let hex = id.strip_prefix("repo-").expect("repo- prefix");
+        assert_eq!(hex.len(), 16);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(!id.contains('/') && !id.contains('\\'), "{id}");
+        let real = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            id,
+            format!(
+                "repo-{}",
+                &sha256_hex(real.to_string_lossy().as_bytes())[..16]
+            )
+        );
+    }
+
+    #[test]
+    fn workspace_root_is_the_git_root_from_a_subfolder() {
+        let dir = tempdir().unwrap();
+        let repo = fs::canonicalize(dir.path()).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let sub = repo.join("prompts/nested");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(workspace_root(&sub), repo);
+        assert_eq!(
+            workspace_id_for(&workspace_root(&sub)),
+            workspace_id_for(&repo)
+        );
+        // Outside Git: the canonical working directory.
+        let plain = tempdir().unwrap();
+        let plain_real = fs::canonicalize(plain.path()).unwrap();
+        if git_root(&plain_real).is_none() {
+            assert_eq!(workspace_root(plain.path()), plain_real);
+        }
     }
 
     #[test]
