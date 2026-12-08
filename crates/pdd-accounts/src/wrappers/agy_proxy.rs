@@ -38,6 +38,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
+pub(super) type LeaseInvalidator = Arc<dyn Fn() + Send + Sync>;
 
 fn respond(status: StatusCode) -> Response<ProxyBody> {
     let mut response = Response::new(
@@ -83,6 +84,7 @@ struct Router {
     grant: String,
     proxy_auth: String,
     tls: TlsAcceptor,
+    invalidate_lease: Option<LeaseInvalidator>,
 }
 
 pub(super) struct SessionProxy {
@@ -106,7 +108,12 @@ impl SessionProxy {
         );
     }
 
-    pub(super) fn start(dir: &Path, route: Url, grant: String) -> io::Result<Self> {
+    pub(super) fn start(
+        dir: &Path,
+        route: Url,
+        grant: String,
+        invalidate_lease: Option<LeaseInvalidator>,
+    ) -> io::Result<Self> {
         let (tls, ca_cert) = session_tls(dir)?;
         let upstream = reqwest::Client::builder()
             .no_proxy()
@@ -134,6 +141,7 @@ impl SessionProxy {
             grant,
             proxy_auth,
             tls,
+            invalidate_lease,
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -341,6 +349,15 @@ impl Router {
             return respond(StatusCode::BAD_GATEWAY);
         };
         let status = upstream.status();
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            if let Some(invalidate) = self.invalidate_lease.clone() {
+                // Commit the local invalidation before the child can act on the response.
+                let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+            }
+        }
         let mut headers = filtered_headers(upstream.headers());
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
             headers.remove(name);
