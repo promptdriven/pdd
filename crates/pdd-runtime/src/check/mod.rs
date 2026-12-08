@@ -37,7 +37,8 @@ use crate::check::modes::{
 use crate::check::outcome::{
     client_advice_for_test, emit_maintenance_runtime_outcome, emit_unreachable_runtime_outcome,
     format_sse_stage_progress, is_clause_table_invalid_request, lint_fail_closed,
-    maybe_promote_targeted_slice, post_error_batch_row, render_remote_lint_outcome_with_origin,
+    maybe_promote_targeted_slice, post_error_batch_row, reconcile_story_check_rows,
+    reconcile_story_lint_rows, render_remote_lint_outcome_with_origin,
     selected_compatibility_for_test,
 };
 use crate::check::parse::{empty_batch_row, is_service_restarted, parse_job_into_row};
@@ -1135,18 +1136,22 @@ pub fn run_check_ext(
     // Precompute per-Story source footprints, caps, and local pass-cache hits before dispatch.
     // `#3746`: omit client-side default `max_calls` when `--max-calls` is unspecified so
     // prompt-runtime owns the cap.
+    let selected_lint_remaining =
+        reconcile_story_lint_rows(&selected_tests, captured.criterion_plans());
     let mut story_footprints: Vec<String> = Vec::with_capacity(selected_tests.len());
     let mut story_caps: Vec<Option<u64>> = Vec::with_capacity(selected_tests.len());
     let mut story_cacheable: Vec<bool> = Vec::with_capacity(selected_tests.len());
     let mut story_targeted: Vec<bool> = Vec::with_capacity(selected_tests.len());
+    let mut was_cached: Vec<bool> = vec![false; selected_tests.len()];
     let mut rows_slots: Vec<Option<BatchRow>> = vec![None; selected_tests.len()];
     let mut uncached_indices: Vec<usize> = Vec::new();
 
     for (idx, test) in selected_tests.iter().enumerate() {
         let cap = opts.max_calls;
         // `#3703`: Only treat as a partial targeted slice when sibling scenario files exist for the
-        // same Story (NEVER disable caching when targeting a Story's sole test file!).
+        // same Story and the selected tests do not already cover the full Story.
         let is_targeted_slice = eligible_targeted_slices.contains_key(test.path());
+        let story_selected_complete = selected_lint_remaining[idx].is_empty();
         let decl_cacheable = declaration_cache_eligibility(test.doc()).is_ok();
         let story_sha = compute_story_source_footprint(
             &real_root,
@@ -1161,7 +1166,7 @@ pub fn run_check_ext(
         story_cacheable.push(decl_cacheable);
         story_targeted.push(is_targeted_slice);
 
-        if use_pass_cache && !is_targeted_slice && decl_cacheable {
+        if use_pass_cache && !is_targeted_slice && story_selected_complete && decl_cacheable {
             if let Some(cached) = read_cached_pass_opt_checked(
                 &real_root,
                 &state_dir,
@@ -1175,6 +1180,7 @@ pub fn run_check_ext(
                 let mut row = cached.row;
                 row.cached_at = Some(cached.passed_at_secs);
                 rows_slots[idx] = Some(row);
+                was_cached[idx] = true;
                 continue;
             }
         }
@@ -1191,9 +1197,6 @@ pub fn run_check_ext(
      -> (BatchRow, bool) {
         let test = &selected_tests[idx];
         let cap = effective_cap;
-        let is_targeted_slice = story_targeted[idx];
-        let decl_cacheable = story_cacheable[idx];
-        let story_sha = &story_footprints[idx];
 
         if batch_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let mut row = empty_batch_row(test, "unknown", cap);
@@ -1579,42 +1582,9 @@ pub fn run_check_ext(
                 client.origin(),
             );
             row.request_ids = all_req_ids.clone();
-            if maybe_promote_targeted_slice(&mut row, &job, &eligible_targeted_slices) {
-                write_stderr_safe(&format!(
-                    "Targeted scenario slice passed ({}); remaining Story criteria are covered by sibling scenario files (full-Story pass cache not updated).\n",
-                    row.test
-                ));
-            }
             break row;
         };
 
-        // Single-scenario targeted slices & non-deterministic stories NEVER pollute the pass cache!
-        if final_row.state == "passed"
-            && !captured.recovery.has_extra()
-            && !is_targeted_slice
-            && decl_cacheable
-            && !live_local_enabled
-            && final_row.targeted_scenario != Some(true)
-        {
-            let eng = final_row.engine_sha.clone().unwrap_or_default();
-            let mdl = final_row.requested_model.clone().unwrap_or_default();
-            if pass_identity_is_valid(&eng, &mdl, None) {
-                let mut cache_entry = CachedPassEntry {
-                    test: final_row.test.clone(),
-                    story: final_row.story.clone(),
-                    source_sha256: story_sha.clone(),
-                    origin: worker_client.origin().to_string(),
-                    max_calls: cap,
-                    client_version: CLIENT_VERSION.to_string(),
-                    engine_sha: eng,
-                    requested_model: mdl,
-                    passed_at_secs: now_epoch_secs(),
-                    anchor_token: String::new(),
-                    row: final_row.clone(),
-                };
-                let _ = write_cached_pass(&real_root, &state_dir, &mut cache_entry);
-            }
-        }
         (final_row, contended)
     };
 
@@ -1695,7 +1665,96 @@ pub fn run_check_ext(
         }
     }
 
-    let rows: Vec<BatchRow> = rows_slots.into_iter().flatten().collect();
+    let mut rows: Vec<BatchRow> = rows_slots.into_iter().flatten().collect();
+    let docs_snapshot = job_docs.into_inner().unwrap_or_default();
+
+    // Story-level reconciliation across executed sibling files in the same batch,
+    // followed by targeted single-scenario slice promotion (`#3703`, `#3987`).
+    let remaining_not_checked =
+        reconcile_story_check_rows(&mut rows, &docs_snapshot, captured.criterion_plans());
+    for (idx, row) in rows.iter_mut().enumerate() {
+        if maybe_promote_targeted_slice(
+            row,
+            docs_snapshot.get(&row.test),
+            &remaining_not_checked[idx],
+            &eligible_targeted_slices,
+        ) {
+            write_stderr_safe(&format!(
+                "Targeted scenario slice passed ({}); remaining Story criteria are covered by sibling scenario files (full-Story pass cache not updated).\n",
+                row.test
+            ));
+        }
+    }
+
+    // Write full-Story pass cache entries ONLY after Story-level reconciliation succeeds
+    // for every scenario belonging to the Story; targeted slices and incomplete Stories
+    // NEVER pollute the pass cache.
+    let mut discovered_by_story: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for t in found.tests() {
+        if let Some(sp) = t.story_path() {
+            discovered_by_story.entry(sp).or_default().insert(t.path());
+        }
+    }
+    let mut batch_by_story: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(sp) = row.story_path.as_deref().filter(|s| !s.is_empty()) {
+            batch_by_story.entry(sp).or_default().push(idx);
+        }
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        if was_cached[idx]
+            || row.state != "passed"
+            || captured.recovery.has_extra()
+            || story_targeted[idx]
+            || !story_cacheable[idx]
+            || live_local_enabled
+            || row.targeted_scenario == Some(true)
+            || !remaining_not_checked[idx].is_empty()
+        {
+            continue;
+        }
+        let story_full_pass_complete = match row.story_path.as_deref().filter(|s| !s.is_empty()) {
+            Some(sp) => {
+                let batch_indices = batch_by_story.get(sp).map(Vec::as_slice).unwrap_or(&[]);
+                let all_batch_passed = batch_indices.iter().all(|&i| {
+                    rows[i].state == "passed"
+                        && rows[i].targeted_scenario != Some(true)
+                        && remaining_not_checked[i].is_empty()
+                });
+                let batch_paths: HashSet<&str> = batch_indices
+                    .iter()
+                    .map(|&i| rows[i].test.as_str())
+                    .collect();
+                let all_discovered_present = discovered_by_story
+                    .get(sp)
+                    .is_none_or(|all| all.iter().all(|p| batch_paths.contains(p)));
+                all_batch_passed && all_discovered_present
+            }
+            None => true,
+        };
+        if !story_full_pass_complete {
+            continue;
+        }
+        let eng = row.engine_sha.clone().unwrap_or_default();
+        let mdl = row.requested_model.clone().unwrap_or_default();
+        if pass_identity_is_valid(&eng, &mdl, None) {
+            let mut cache_entry = CachedPassEntry {
+                test: row.test.clone(),
+                story: row.story.clone(),
+                source_sha256: story_footprints[idx].clone(),
+                origin: client.origin().to_string(),
+                max_calls: row.cap,
+                client_version: CLIENT_VERSION.to_string(),
+                engine_sha: eng,
+                requested_model: mdl,
+                passed_at_secs: now_epoch_secs(),
+                anchor_token: String::new(),
+                row: row.clone(),
+            };
+            let _ = write_cached_pass(&real_root, &state_dir, &mut cache_entry);
+        }
+    }
+
     let first_report_url = batch_report_url(&rows).map(str::to_owned);
 
     // Save batch, summary.json, repo state, and last-failed.json.
@@ -1767,7 +1826,6 @@ pub fn run_check_ext(
         .iter()
         .map(|s| s.path().to_string())
         .collect();
-    let docs_snapshot = job_docs.into_inner().unwrap_or_default();
     let mut row_meta_map: HashMap<String, CheckRowMeta> = HashMap::new();
     for test in &selected_tests {
         let bp = build_binding_plan(&real_root, &found, test);

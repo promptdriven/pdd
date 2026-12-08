@@ -7,11 +7,14 @@
 //! Exact pure-Rust port of `/ref/pdd-0.1.54/src/core/test-ergonomics.mjs` + `runtime-seam.mjs`.
 
 use crate::check::reconcile::{is_valid_batch_id, is_valid_uuid, reconcile_check_batch};
+use crate::client::archive::{compute_criterion_plan, is_exact_check_obj};
 use crate::client::state::{
     list_repo_batches, load_batch, load_batch_summary, load_run_receipt, BatchRecord, BatchRow,
 };
 use crate::client::RuntimeClient;
+use pdd_core::discovery::preflight::partial_test_refusal;
 use pdd_core::discovery::{DiscoveredProject, MatchedTest};
+use pdd_core::scenario::extract_story_criteria;
 use pdd_infra::subprocess::write_stderr_safe;
 use serde::Serialize;
 use serde_json::Value;
@@ -432,7 +435,7 @@ pub fn classify_targeted_scenario_criteria(
     }
 }
 
-/// Extract checked criterion IDs from a compiled scenario document.
+/// Extract criterion IDs covered by exact checks from a compiled scenario document.
 pub fn scenario_checked_criterion_ids(doc: &Value) -> HashSet<String> {
     doc.get("steps")
         .and_then(Value::as_array)
@@ -441,7 +444,11 @@ pub fn scenario_checked_criterion_ids(doc: &Value) -> HashSet<String> {
         .filter_map(|s| s.get("checks").and_then(Value::as_array))
         .flatten()
         .filter_map(|c| {
-            c.get("criterion_id")
+            let obj = c.as_object()?;
+            if !is_exact_check_obj(obj) {
+                return None;
+            }
+            obj.get("criterion_id")
                 .and_then(Value::as_str)
                 .map(String::from)
         })
@@ -449,6 +456,9 @@ pub fn scenario_checked_criterion_ids(doc: &Value) -> HashSet<String> {
 }
 
 /// Compute eligible targeted single-scenario slices for explicit `.json` scenario operands.
+/// Only marks a scenario as a targeted slice when the Story's selected scenarios in this batch
+/// do NOT already cover the full Story on their own, while unselected siblings on disk cover
+/// the remaining Story criteria with exact checks.
 pub fn compute_eligible_targeted_slices(
     found: &DiscoveredProject,
     explicit_scenario_paths: &[String],
@@ -459,6 +469,7 @@ pub fn compute_eligible_targeted_slices(
         return eligible;
     }
     let explicit_set: HashSet<&str> = explicit_scenario_paths.iter().map(String::as_str).collect();
+    let selected_set: HashSet<&str> = selected.iter().map(MatchedTest::path).collect();
     let mut by_story: HashMap<&str, Vec<&MatchedTest>> = HashMap::new();
     for t in found.tests() {
         if let Some(sp) = t.story_path() {
@@ -467,7 +478,10 @@ pub fn compute_eligible_targeted_slices(
     }
 
     for test in selected {
-        if !explicit_set.contains(test.path()) || test.error().is_some() {
+        if !explicit_set.contains(test.path())
+            || test.error().is_some()
+            || test.short_refusal().is_some()
+        {
             continue;
         }
         let Some(sp) = test.story_path() else {
@@ -482,23 +496,59 @@ pub fn compute_eligible_targeted_slices(
         let Some(doc) = test.doc() else {
             continue;
         };
-        let Some(crits) = doc.get("criteria").and_then(Value::as_array) else {
+        if doc
+            .as_object()
+            .and_then(|o| partial_test_refusal(o, test.path()))
+            .is_some()
+        {
             continue;
-        };
+        }
+
+        let story_items = test
+            .story_source()
+            .map(|src| extract_story_criteria(Some(src)))
+            .unwrap_or_default();
+        let own_plan = doc
+            .as_object()
+            .filter(|_| !story_items.is_empty())
+            .and_then(|o| compute_criterion_plan(o, &story_items));
+
         let mut story_ids = Vec::new();
         let mut id_by_text: HashMap<String, String> = HashMap::new();
-        for c in crits {
-            if let Some(id) = c.get("id").and_then(Value::as_str) {
-                story_ids.push(id.to_string());
-                if let Some(text) = c.get("text").and_then(Value::as_str) {
-                    id_by_text.insert(text.to_string(), id.to_string());
+        let own_checked_set: HashSet<String>;
+        if let Some(ref plan) = own_plan {
+            let not_checked_ids: HashSet<&str> = plan
+                .not_checked
+                .iter()
+                .map(|nc| nc.criterion_id.as_str())
+                .collect();
+            for (id, text) in &plan.criteria {
+                story_ids.push(id.clone());
+                id_by_text.insert(text.clone(), id.clone());
+            }
+            own_checked_set = plan
+                .criteria
+                .iter()
+                .filter(|(id, _)| !not_checked_ids.contains(id.as_str()))
+                .map(|(id, _)| id.clone())
+                .collect();
+        } else {
+            let Some(crits) = doc.get("criteria").and_then(Value::as_array) else {
+                continue;
+            };
+            for c in crits {
+                if let Some(id) = c.get("id").and_then(Value::as_str) {
+                    story_ids.push(id.to_string());
+                    if let Some(text) = c.get("text").and_then(Value::as_str) {
+                        id_by_text.insert(text.to_string(), id.to_string());
+                    }
                 }
             }
+            own_checked_set = scenario_checked_criterion_ids(doc);
         }
         if story_ids.is_empty() {
             continue;
         }
-        let own_checked_set = scenario_checked_criterion_ids(doc);
         let own_checked_ids: Vec<String> = story_ids
             .iter()
             .filter(|id| own_checked_set.contains(*id))
@@ -506,14 +556,23 @@ pub fn compute_eligible_targeted_slices(
             .collect();
 
         let mut sibling_checked_set: HashSet<String> = HashSet::new();
+        let mut selected_sibling_checked_set: HashSet<String> = HashSet::new();
         for sib in all_for_story {
-            if sib.path() == test.path() || sib.error().is_some() {
+            if sib.path() == test.path() || sib.error().is_some() || sib.short_refusal().is_some() {
                 continue;
             }
             let Some(sdoc) = sib.doc() else {
                 continue;
             };
+            if sdoc
+                .as_object()
+                .and_then(|o| partial_test_refusal(o, sib.path()))
+                .is_some()
+            {
+                continue;
+            }
             let sib_checked = scenario_checked_criterion_ids(sdoc);
+            let is_selected_sib = selected_set.contains(sib.path());
             for sc in sdoc
                 .get("criteria")
                 .and_then(Value::as_array)
@@ -526,15 +585,31 @@ pub fn compute_eligible_targeted_slices(
                 if !sib_checked.contains(sid) {
                     continue;
                 }
-                if let Some(stext) = sc.get("text").and_then(Value::as_str) {
-                    if let Some(mapped) = id_by_text.get(stext) {
-                        sibling_checked_set.insert(mapped.clone());
-                    }
+                let mapped = if let Some(stext) = sc.get("text").and_then(Value::as_str) {
+                    id_by_text.get(stext).cloned()
                 } else if story_ids.iter().any(|id| id == sid) {
-                    sibling_checked_set.insert(sid.to_string());
+                    Some(sid.to_string())
+                } else {
+                    None
+                };
+                if let Some(mid) = mapped {
+                    sibling_checked_set.insert(mid.clone());
+                    if is_selected_sib {
+                        selected_sibling_checked_set.insert(mid);
+                    }
                 }
             }
         }
+
+        // If the selected scenarios for this Story already cover 100% of its criteria on their own,
+        // this is a complete Story run rather than a partial targeted slice.
+        let selected_covers_full_story = story_ids
+            .iter()
+            .all(|id| own_checked_set.contains(id) || selected_sibling_checked_set.contains(id));
+        if selected_covers_full_story {
+            continue;
+        }
+
         let sibling_checked_ids: Vec<String> = sibling_checked_set.into_iter().collect();
         let cls = classify_targeted_scenario_criteria(
             explicit_scenario_paths,
