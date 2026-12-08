@@ -1165,6 +1165,45 @@ fn single_part_issues_use_contract_fakes_while_journey_issues_require_real_parts
 }
 
 #[test]
+fn start_lists_architecture_notes_only_when_a_regular_file_exists() {
+    let line = "Architecture: product/architecture.md.";
+    let body = |setup: &dyn Fn(&Path)| {
+        let (_t, cwd) = coffee();
+        setup(&cwd);
+        let f = Fake::new(&cwd);
+        assert_eq!(start(&f, "phone-1", true).exit_code, 0);
+        let body = f.w.borrow().creates[0].2.clone();
+        body
+    };
+
+    let absent = body(&|_| {});
+    assert!(!absent.contains("Architecture:"), "{absent}");
+
+    let present = body(&|cwd| {
+        fs::write(
+            cwd.join("product/architecture.md"),
+            "# Coffee: architecture\n",
+        )
+        .unwrap();
+    });
+    assert_eq!(present.matches(line).count(), 1, "{present}");
+    let contracts = present.find("Contracts:").expect("contracts line");
+    let marker = present.find("<!-- pdd-product:").expect("run marker");
+    let at = present.find(line).unwrap();
+    assert!(contracts < at && at < marker, "{present}");
+
+    #[cfg(unix)]
+    {
+        let linked = body(&|cwd| {
+            fs::write(cwd.join("notes.md"), "# Elsewhere\n").unwrap();
+            std::os::unix::fs::symlink(cwd.join("notes.md"), cwd.join("product/architecture.md"))
+                .unwrap();
+        });
+        assert!(!linked.contains("Architecture:"), "{linked}");
+    }
+}
+
+#[test]
 fn completion_accepts_stage_markers_and_closing_prs_without_weakening_prompt_only_guards() {
     let (_t, cwd) = coffee();
     let f = Fake::new(&cwd);

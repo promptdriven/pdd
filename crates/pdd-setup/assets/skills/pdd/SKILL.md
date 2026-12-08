@@ -15,7 +15,7 @@ To start your coding agent through a PDD Cloud team account, run `pdd codex [ARG
 
 1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
 2. Pick mode in strict fail-safe order (`product` → `bug` → `feature` → `small-change`):
-   - **`product`** — Multi-part roadmap, shared contracts, or `product/plan.md`. Load [references/product.md](references/product.md).
+   - **`product`** — Multi-part roadmap, shared `contracts/`, `product/plan.md`, or `product/architecture.md`. Load [references/product.md](references/product.md). Keep work inside the `## Boundaries` table and the architecture notes when they exist, and link contract sections, not whole files.
    - **`bug`** — Defect, stack trace, or broken existing product behavior/code.
    - **`feature`** — New or changed behavior, OR touching any product code (`src/`, `app/`, `lib/`, `packages/`), owned or unowned.
    - **`small-change`** *(strictly last)* — Allowed **only** when every touched path is non-product (docs, guides, specs, CI, config, lockfiles, test maintenance) **and** `0` prompt-owned or product-code files are touched (verify with `pdd status --changed` or `pdd owner`), including docs-only issues describing a defect.
