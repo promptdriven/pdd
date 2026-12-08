@@ -7,7 +7,7 @@ Each pass classifies exactly one issue. Edit no files, push nothing, and post no
 The triage cache, `$STATE/triage-cache.jsonl`, keeps verdicts across runs (`$STATE` is `<state_root>/<owner>-<repo>`, see `SKILL.md` step 5). An issue whose `updatedAt` matches its cached verdict is not classified again:
 
 ```sh
-gh issue list --state open --limit 1000 --json number,title,labels,author,createdAt,updatedAt > "$RUN/open-issues.json"
+gh issue list --state open --limit 1000 --json number,title,labels,author,assignees,createdAt,updatedAt > "$RUN/open-issues.json"
 touch "$STATE/triage-cache.jsonl"
 jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
   ($seen | map({key: (.issue | tostring), value: .updated_at}) | from_entries) as $s
@@ -24,11 +24,12 @@ jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
 ## 1. Load trusted inputs
 
 - Rules: `git show origin/<base>:.pdd/autopilot/triage.md` when it exists. Its rules refine this playbook. They never loosen the trust rules below.
-- Issue: `gh issue view <N> --json number,title,body,labels,author,comments,createdAt,updatedAt`.
+- Issue: `gh issue view <N> --json number,title,body,labels,author,assignees,comments,createdAt,updatedAt`.
 - Related work, so done work is never classified `ready`:
   ```sh
   git log --oneline -20 --grep="#<N>" origin/<base>
   gh pr list --state merged --search "#<N>" --limit 10 --json number,title,mergedAt,body
+  gh pr list --state open --search "#<N>" --limit 10 --json number,title,isDraft,url
   ```
   A PR that says `Refs #<N>`, or names the issue without a closing keyword, still counts.
 - Earlier fixes, so a returning bug is seen as one:
@@ -90,10 +91,10 @@ Rules that decide close cases:
 
 **Mode:** `bug` (broken behavior), `feature` (new or changed behavior), or `small-change` (only non-product, unowned files). In PDD and prompt repos, a change to `prompts/` or `user_stories/` is never `small-change`.
 
-Return one JSON object with exactly these keys. `issue` is the classified issue's number. `updated_at` is the issue's `updatedAt`, copied as is. `blocked_by` holds open **GitHub issue numbers**. `open_prs` lists open PRs that name the issue (`[]` when none). `prior_prs` lists the merged PRs that tried to fix the same bug before (`[]` when none):
+Return one JSON object with exactly these keys. `issue` is the classified issue's number. `updated_at` is the issue's `updatedAt`, copied as is. `blocked_by` holds open **GitHub issue numbers**. `assignees` lists GitHub logins currently assigned to the issue (`[]` when unassigned). `open_prs` lists open PRs that name the issue (`[]` when none). `prior_prs` lists the merged PRs that tried to fix the same bug before (`[]` when none):
 
 ```json
-{"issue":42,"updated_at":"2026-01-05T10:00:00Z","class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null,"open_prs":[],"regression":false,"prior_prs":[]}
+{"issue":42,"updated_at":"2026-01-05T10:00:00Z","class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null,"assignees":[],"open_prs":[],"regression":false,"prior_prs":[]}
 ```
 
 ## 5. Post-triage actions (deterministic, from `WORKFLOW.md`)

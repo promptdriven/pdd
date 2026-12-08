@@ -6,6 +6,7 @@ base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
+# include_assigned: false  # skill only: false (default) skips issues already assigned to a person
 max_concurrent: 2        # ceiling on parallel workers: a number, or auto in skill-only runs (the headless loader reads 1-16)
 max_triage_per_tick: 10
 max_turns: 40
