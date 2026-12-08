@@ -6,7 +6,7 @@ Use this reference in `product` mode when planning or coordinating a multi-part 
 
 - Size by architecture boundaries, not fixed Story counts:
   - **Single cohesive part:** write `product/map.md` only and deliver via normal `feature` mode.
-  - **Multiple decoupled parts:** define parts, shared contracts (`contracts/*.md`), and planned runs in `product/plan.md`.
+  - **Multiple decoupled parts:** define boundaries and planned runs in `product/plan.md`, write topic contracts in `contracts/`, and keep `product/architecture.md` alongside the map and plan.
   - **Broad cross-part rollouts:** define vertical slices where Slice 1 is one thin end-to-end journey through the parts.
 - Parts share **contracts**, not internal code. Feature tests fake sibling parts strictly through those contracts. Contract changes go through a plan PR.
 - Inspect and advance planned runs with `pdd product status`, `pdd product next`, and `pdd product start <run>`.
@@ -39,6 +39,8 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 | `## Prompts` | List each part's checkable `.prompt.md` files and `kind: native-only` boundary specs, plus how parts start and wire together |
 
 - Name cross-part boundary operations in `What crosses` using dotted `<part>/<prompt>.<op>` or `<prompt>.<op>` tokens so `pdd lint` and `pdd product status` catch unwired operations.
+- Write each `## Boundaries` row in the direction the connection opens. A device behind NAT or USB forwarding (`adb reverse`) dials the server; the server cannot dial it. Put the message shapes for every cross-part socket, HTTP stream, or Server-Sent Events channel in one shared topic contract that both parts link.
+- Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Never divide one part's generated code between two runs or two separately built modules. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
 - **Completion target (`Through:`):** By default, each planned run delivers one implementation PR (`Through: code`). Set `Through: prompt-pr` (or pass `--through prompt-pr`) only when a multi-part product explicitly stages prompt-only PRs ahead of implementation PRs.
 - **Whole-product integration & wiring contracts (where applicable to the product's architecture):** Do not stop at siloed per-part modules or disconnected stubs. Specify in `product/plan.md` and `kind: native-only` integration prompts:
@@ -47,13 +49,46 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
   3. **Client-to-server wiring & Day-0 bootstrap:** real client-to-server transport and a documented startup/bootstrap command when parts communicate across processes.
   4. **Unmocked end-to-end journey recipe:** prove cross-part integration on the integrated branch with at least one unmocked cross-part journey recipe in `pdd.json` `verify.paths` (executed by `pdd prove`).
 
-## 4. Shared contracts (`contracts/*.md`)
+## 4. Topic contracts
 
-- Each `contracts/*.md` starts with a title and an `Owner` line naming the plan run.
-- Each record has a `### record_name` heading and a fenced `json` schema (`properties`, `required`, `"additionalProperties": false`).
-- `contracts/world.md` defines a key table (`Key`, `What it holds`, `Writer`, `Readers`, `How it is written`). Each key has one writer. Put shared seed data in `contracts/seed-world.json`.
-- Reference schemas with `{"$contract": "contracts/<file>.md#record_name"}` (JSON contract files also accept `#/defs/<name>`) and seed worlds with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
+Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Write a compact Mermaid `erDiagram` directly under `## Entity map` in a `mermaid` fence so GitHub renders it inline. Keep `|`, `{}`, `<>`, commas, and postfix `?` out of attribute types; put enums, nullability, and units in the quoted comment. Omit `subgraph` and hardcoded hex `classDef` styles. Keep `%%` comments outside `{ ... }` blocks. Use solid `--` for embedded structs and arrays and dashed `..` for references across records.
+
+If strict JSON Schema is needed, put it in a companion `contracts/<topic>.schema.json`. Store each shape under `$defs` in that file and point to one with its full path, such as `{"$contract": "contracts/<topic>.schema.json#/$defs/Order"}`. One shape reuses another the same way; `$ref` and fragment-only pointers are refused. Refer to the schema file's path in backticks only. Keep JSON Schema out of `<details>` blocks and omit Markdown links to `.schema.json` files.
+
+Put saved records under `## Records` and messages under `## Messages`. Give each entity a PascalCase `###` heading. Start a saved record with `Writer:` naming its one writer and a short description. Start a message with one sentence describing who sends or receives it. Messages are never saved. Use the same four-column field table for both.
+
+```markdown
+### Order
+Writer: server. One customer's order and its status.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Same ID as its [OrderRequest](#orderrequest). |
+| status | text | yes | `Ordered`, `Ready` or `Refused`. |
+```
+
+Link related entities in `Rules` using `#entity` anchors such as `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the source for each topic entity. Repos with existing `$contract` references can keep their H3 sections with one fenced JSON schema per section.
+
+Keep `contracts/world.md` as an index. Under `## Who writes what`, use the table below with exactly one writer per key. Under `## Contract files`, list the topic files and link their records and messages by section. Put starting data for runs and tests in `contracts/seed-world.json`. Stories can load it with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
+
+```markdown
+| Key | What it holds | Writer | Readers | How it is written |
+|---|---|---|---|---|
+| orders | List of [Order](orders.md#order) | server | phone, server, barista | Add an order or update its status. |
+```
+
+Link the exact sections each prompt needs under `## Dependencies`. See the [dependency rules and 64 KiB limit](prompting.md#3-dependency-declarations-and-kind-native-only).
 
 ## 5. `kind: native-only` boundary specs
 
 Follow [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native-only) for `kind: native-only` frontmatter, dependency inversion, boundary contracts, error mapping, and real-host verification cases.
+
+## 6. `product/architecture.md`
+
+People describe the product's intended architecture in free-form Markdown. Cover these topics:
+
+- **System overview** explains how the parts fit together in plain English, with an optional Mermaid sketch.
+- **Journeys** trace user actions across parts through to the visible results.
+- **Design rules** describe the product's boundaries and design decisions.
+
+PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
