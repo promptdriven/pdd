@@ -26,7 +26,7 @@ To start your coding agent through a PDD Cloud team account, run `pdd codex [ARG
 - Read the relevant code, prompts, tests, and ownership *before* asking questions. Settle convention-decided details silently as stated defaults.
 - Skip clarifying questions when there are no consequential forks (public API/schema, UX flow, security/data loss, or major rework).
 - When real forks exist, batch them concisely with **bold recommended defaults** (*"Reply `ok` for defaults, or override by number"*). Keep interactive design checks brief (reserve deeper planning trees for `product`).
-- **Interactive vs. headless:** Use structured question UI (`ask_question`, `AskUserQuestion`, `request_user_input`) only when available and interactive. In headless or Autopilot runs, follow Autopilot's playbooks for real human blockers; for non-blocking defaults, choose the safest option and record it.
+- **Interactive vs. headless:** Use structured question UI (`ask_question`, `AskUserQuestion`, `request_user_input`) only when available and interactive. In headless runs, follow any outer runner's escalation rules for real human blockers; for non-blocking defaults, choose the safest option and record it.
 
 ## Step 2 — Author Story, Prompt, and scenarios before code
 
@@ -52,10 +52,10 @@ Load [references/verification.md](references/verification.md) before finalizing 
 - **Native tests:** Cover every Story criterion 1-to-1 in the repo's native runner (with unchanged-state checks on negative rules). Require Red→Green TDD on bug fixes.
 - **Exit check:** Run offline `pdd lint --diff`, native tests, safe live local smoke checks (ask before touching personal credentials), and **`pdd prove`** (`Proved` / `Failed` / `Not proved`, including code-bound `Formal:` status). Always disclose `Not proved:` honestly.
 
-## Independent verification (scaled to risk)
+## Independent verification (Step 4, scaled to risk)
 
 - **Trivial interactive pure-code fix** (human reviewing a tiny diff with causal `pdd prove --base ... --expect ...` Red→Green): verify in the same session.
-- **Normal or high-risk changes** (behavior/prompt edits, multi-file changes, security/state logic, or any unattended run): use a **writable Fresh Verifier** (runs real checks + Deliberate-Break Probe) and a **Blind Read-Only Reviewer** (strictly read-only; receives only clean file paths and Verifier/harness outputs — zero Builder chat history). Inside Autopilot, builders skip self-spawning a verifier because Autopilot runs its own `BREAK-IT` and `REVIEW` (Blind Read-Only Reviewer) stages next.
+- **Normal or high-risk changes** (before finalizing Step 4 code or a PR on behavior/prompt edits, multi-file changes, security/state logic, or unattended builds): use a **writable Fresh Verifier** (runs real checks + Deliberate-Break Probe) and a **Blind Read-Only Reviewer** (strictly read-only; receives only clean file paths and Verifier/harness outputs — zero Builder chat history). Skip self-spawning during Step 2 prompt-only authoring or when an outer harness runs verification next.
 - On hosts without subagents, run `pdd lint --diff` + `pdd prove` and disclose same-session verification honestly. Escalate to the human if repair loops do not converge.
 
 ## References (load strictly on demand)
