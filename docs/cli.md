@@ -219,8 +219,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd codex [ARGS...]` | Launch codex through PDD Cloud. |
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
-| `pdd accounts [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
-| `pdd accounts list [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
+| `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
+| `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account. |
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy to use an enrolled agy account. |

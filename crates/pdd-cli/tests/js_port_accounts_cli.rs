@@ -478,21 +478,6 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
         .all(|line| line.chars().count() <= 100));
     assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
 
-    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
-    let lines: Vec<_> = wide.lines().collect();
-    assert_match(
-        row(&lines, "seat-a"),
-        r"you\s+ready\s+2026-12-08T01:00:00\.000Z\s+2099-01-01T02:00:00\.000Z\s+2026-12-08T03:00:00\.000Z$",
-    );
-    assert_match(
-        row(&lines, "Gemini"),
-        r"70%\s+92%\s+2026-12-15T00:50:47\.000Z\s+2026-12-08T05:50:47\.000Z$",
-    );
-    assert_match(
-        row(&lines, "Claude/GPT"),
-        r"27%\s+64%\s+2026-12-15T00:49:56\.000Z\s+2026-12-08T05:49:56\.000Z$",
-    );
-
     let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
     for (value, color) in [("70%", 32), ("92%", 32), ("27%", 33), ("64%", 32)] {
         assert!(colored.contains(&format!("\x1b[{color}m{value}\x1b[0m")));
@@ -506,7 +491,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     expected["five_hour_left_percent"] = json!(27);
     expected["weekly_left_percent"] = json!(64);
     assert_eq!(payload["accounts"], json!([expected]));
-    fx.assert_only_refresh_gets(4);
+    fx.assert_only_refresh_gets(3);
 }
 
 #[test]
@@ -536,18 +521,15 @@ fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
     ] }]);
     records.push(seat("seat-f", masked));
     let fx = TableFixture::new(records);
-    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
-    let lines: Vec<_> = wide.lines().collect();
+    let table = fx.invoke(&["accounts", "list"], &[]);
+    let lines: Vec<_> = table.lines().collect();
     for label in ["seat-a", "seat-b", "seat-c", "seat-d", "seat-e"] {
         assert_match(
             row(&lines, label),
-            r"you\s+27%\s+64%\s+2026-12-15T00:49:56\.000Z\s+ready\s+2026-12-08T05:49:56\.000Z",
+            r"you\s+27%\s+64%\s+Mon 12/14 16:49\s+ready$",
         );
     }
-    assert_match(
-        row(&lines, "seat-f"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+—\s+—$",
-    );
+    assert_match(row(&lines, "seat-f"), r"you\s+—\s+—\s+—\s+sign in$");
     assert!(!lines.iter().any(|line| line.starts_with("    ")));
     assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
     assert!(lines.contains(
@@ -630,37 +612,29 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     }
     assert!(!iso_re().is_match(&compact));
 
-    let wide = fx.invoke(&["accounts", "--wide"], &[]);
-    assert!(wide.contains("QUOTA AS OF"));
-    let w = you_rows(&wide);
-    assert_eq!(w["observed"].last().unwrap(), "2026-12-08T20:12:34.000Z");
-    assert_eq!(
-        w["refreshed"][w["refreshed"].len() - 3],
-        "2017-01-01T00:00:00.000Z"
-    );
-    for label in ["untimed", "refreshed", "other-window", "masked"] {
-        assert_eq!(w[label].last().unwrap(), "—", "{label}");
-    }
-
     let json: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
     assert_eq!(json["accounts"][0]["weekly_left_percent"], 100);
     assert_eq!(json["accounts"][2]["quota_as_of"], observed);
-    fx.assert_only_refresh_gets(3);
+    fx.assert_only_refresh_gets(2);
 }
 
 #[test]
-fn accounts_wide_timing_json_contract_and_terminal_color() {
+fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let records = default_seats();
     let fx = TableFixture::new(records.clone());
-    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
-    let wide_lines: Vec<&str> = wide.lines().collect();
-    assert_match(
-        row(&wide_lines, "fast-cx"),
-        r"2026-12-10T20:19:00.*2026-12-09T16:15:48.*2026-12-08T20:12:34.*2026-12-15T20:11:22",
-    );
-    assert!(!Regex::new(r"2001-01-0[12]T12:34:56")
-        .unwrap()
-        .is_match(&wide));
+
+    for args in [
+        &["accounts", "--wide"][..],
+        &["accounts", "list", "--wide"][..],
+    ] {
+        let out = run_pdd(args, &fx.cwd, &fx.env);
+        assert_eq!(out.code, 2, "expected exit 2 for {args:?}: {out:?}");
+        assert!(
+            out.stderr.contains("--wide"),
+            "expected --wide in error for {args:?}: {}",
+            out.stderr
+        );
+    }
 
     let json_text = fx.invoke(&["accounts", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
@@ -702,7 +676,6 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
     assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
-    assert_eq!(json_text, fx.invoke(&["accounts", "--wide", "--json"], &[]));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -724,7 +697,7 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
     let plain = run_on_pty(&["accounts"], &fx.cwd, &no_color_env);
     assert!(!ansi_re().is_match(&plain));
     assert_eq!(ansi_re().replace_all(&colored, ""), plain);
-    fx.assert_only_refresh_gets(6);
+    fx.assert_only_refresh_gets(4);
 }
 
 // ---------------------------------------------------------------------------

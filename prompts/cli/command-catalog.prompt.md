@@ -54,7 +54,7 @@ Opt-in Client JIT runs prompt operations locally through the Node.js 22+ host. [
 
 - `codex`, `claude`, and `agy` are exact top-level prefixes with local disposition `tool`, optional repeated text arguments and no PDD catalog options. Each publishes `pdd TOOL [ARGS...]` in root and full help under Cloud accounts, as the primary form. Route the entire argument tail to its wrapper. The existing `accounts codex` PTY route keeps its own help and separator behavior.
 
-Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts` and `accounts.list` (both accept `--json` and `--wide`), `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
+Catalog local disposition `accounts` ([Cloud accounts CLI](accounts-cli.prompt.md)): `accounts` and `accounts.list` (both accept `--json`), `accounts.status`, `accounts.add`, `accounts.import`, `accounts.use`, `accounts.next`, `accounts.reset`, `accounts.codex` (`passthrough: true`), `accounts.sync` (hidden `--print-codex-home`), `accounts.auto`, `accounts.pause`, `accounts.unpause`, `accounts.share`, `accounts.accept`, `accounts.unshare`, `accounts.leave`, `accounts.remove`, and `accounts.log`.
 Allow `agy` as an explicit provider for sharing, unsharing, leaving, removing, and viewing the audit log. These routes reuse the existing Cloud Accounts authorization and lease revocation behavior.
 
 ## Product routes

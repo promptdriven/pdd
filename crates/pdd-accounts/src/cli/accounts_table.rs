@@ -1,11 +1,11 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Human-readable Cloud accounts listing, including compact and wide tables.
+//! Human-readable Cloud accounts listing table.
 
 use super::format::{compute_left_percent, sanitize_label, sanitize_status_text};
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
-use crate::core::types::{iso_from_epoch_ms, parse_iso_to_epoch_ms};
+use crate::core::types::parse_iso_to_epoch_ms;
 use chrono::{DateTime, Local};
 use pdd_infra::redact::redact_secrets;
 use serde_json::{Map, Value};
@@ -112,8 +112,8 @@ impl QuotaGroup {
         })
     }
 
-    fn cells(&self, date: impl Fn(Option<i64>) -> String, wide: bool) -> Vec<Cell> {
-        let mut cells = vec![
+    fn cells(&self, date: impl Fn(Option<i64>) -> String) -> Vec<Cell> {
+        vec![
             Cell::text(format!("    {}", self.name)),
             Cell::default(),
             Cell::percent(self.five.left),
@@ -123,12 +123,7 @@ impl QuotaGroup {
             Cell::default(),
             Cell::default(),
             Cell::default(),
-        ];
-        if wide {
-            cells.push(Cell::text(date(self.five.reset)));
-            cells.resize_with(13, Cell::default);
-        }
-        cells
+        ]
     }
 }
 
@@ -213,11 +208,11 @@ fn extract_shared_with(account: &Value) -> Vec<String> {
     recipients
 }
 
-fn format_shared_with(recipients: &[String], wide: bool) -> String {
+fn format_shared_with(recipients: &[String]) -> String {
     if recipients.is_empty() {
         return String::new();
     }
-    if wide || recipients.len() <= 3 {
+    if recipients.len() <= 3 {
         recipients.join(", ")
     } else {
         format!("{} +{}", recipients[..3].join(", "), recipients.len() - 3)
@@ -288,7 +283,6 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
 
 struct TableAccount<'a> {
     source: &'a Value,
-    active: Option<&'a Value>,
     marked: bool,
     label: String,
     state: &'a str,
@@ -297,7 +291,6 @@ struct TableAccount<'a> {
     week_reset: Option<i64>,
     quota_groups: Vec<QuotaGroup>,
     shared_with: Vec<String>,
-    as_of: Option<i64>,
     wake: Option<i64>,
 }
 
@@ -401,7 +394,6 @@ pub fn render_accounts_table(
     active_by_provider: &Map<String, Value>,
     live_seats: &BTreeMap<String, BTreeSet<String>>,
     now_ms: i64,
-    wide: bool,
     color: bool,
 ) -> String {
     let mut lines = Vec::new();
@@ -411,7 +403,6 @@ pub fn render_accounts_table(
         );
     } else {
         let date = |ms: Option<i64>| match ms.and_then(DateTime::from_timestamp_millis) {
-            Some(dt) if wide => iso_from_epoch_ms(dt.timestamp_millis()),
             Some(dt) => dt
                 .with_timezone(&Local)
                 .format("%a %m/%d %H:%M")
@@ -441,7 +432,6 @@ pub fn render_accounts_table(
                 };
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
-            let as_of = account_timestamp(account, "quota_as_of");
             let label = sanitize_status_text(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
@@ -450,7 +440,6 @@ pub fn render_accounts_table(
                 .or_default()
                 .push(TableAccount {
                     source: account,
-                    active,
                     marked,
                     label: if label.is_empty() {
                         MISSING.to_string()
@@ -479,7 +468,6 @@ pub fn render_accounts_table(
                         Vec::new()
                     },
                     shared_with: extract_shared_with(account),
-                    as_of,
                     wake: if state == "cooling" {
                         cooling_return(account, five, week)
                     } else {
@@ -540,7 +528,7 @@ pub fn render_accounts_table(
                 } else {
                     String::new()
                 };
-                let mut cells = vec![
+                let cells = vec![
                     Cell::text(format!(
                         "{} {}",
                         if row.marked { '*' } else { ' ' },
@@ -567,7 +555,7 @@ pub fn render_accounts_table(
                     } else {
                         String::new()
                     }),
-                    Cell::text(format_shared_with(&row.shared_with, wide)),
+                    Cell::text(format_shared_with(&row.shared_with)),
                 ];
                 if sign_in && owned {
                     let safe_label = account_text(account, "label")
@@ -596,35 +584,10 @@ pub fn render_accounts_table(
                         safe_label,
                     });
                 }
-                if wide {
-                    let active = row.active;
-                    let refreshed = account_text(account, "last_refresh_at")
-                        .or_else(|| account_text(account, "refreshed_at"))
-                        .or_else(|| {
-                            active.and_then(|active| account_text(active, "last_refresh_at"))
-                        });
-                    let expiry = account_text(account, "access_token_expires_at").or_else(|| {
-                        active.and_then(|active| {
-                            account_text(active, "access_token_expires_at")
-                                .or_else(|| account_text(active, "expires_at"))
-                        })
-                    });
-                    let expiry = current(expiry.and_then(parse_iso_to_epoch_ms));
-                    cells.extend([
-                        quota_reset("five_hour_reset_at"),
-                        Cell::text(date(current(refreshed.and_then(parse_iso_to_epoch_ms)))),
-                        Cell::text(if expiry.is_some_and(|ms| ms <= now_ms) {
-                            format!("expired {}", date(expiry))
-                        } else {
-                            date(expiry)
-                        }),
-                        Cell::text(date(current(row.as_of))),
-                    ]);
-                }
                 let group_rows: Vec<_> = row
                     .quota_groups
                     .iter()
-                    .map(|group| group.cells(date, wide))
+                    .map(|group| group.cells(date))
                     .collect();
                 rows.push((cells, group_rows));
             }
@@ -636,7 +599,7 @@ pub fn render_accounts_table(
         let show_shared = sections
             .iter()
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[8].word.is_empty()));
-        let mut header = vec![
+        let header = vec![
             sections[0].0.as_str(),
             "",
             "5H",
@@ -647,9 +610,6 @@ pub fn render_accounts_table(
             if show_credits { "RC EXPIRES" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
         ];
-        if wide {
-            header.extend(["5H RESETS", "TOKEN REFRESH", "TOKEN EXPIRES", "QUOTA AS OF"]);
-        }
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
         let mut widths = header.iter().map(Cell::width).collect::<Vec<_>>();
         for (_, rows) in &sections {
@@ -674,14 +634,9 @@ pub fn render_accounts_table(
                 lines.extend(groups.iter().map(|row| align_row(row, &widths, color)));
             }
         }
-        let time_note = if wide {
-            "times are UTC"
-        } else {
-            "times are your time zone"
-        };
         lines.extend([
             String::new(),
-            format!("* = seat in use on this machine   % = quota left   RC = reset credits left   {time_note}"),
+            "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone".to_string(),
         ]);
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
@@ -741,7 +696,7 @@ mod tests {
             let ids: BTreeSet<String> = live.iter().map(|s| s.to_string()).collect();
             seats.insert("codex".to_string(), ids);
         }
-        let out = render_accounts_table(accounts, &[], &active, &seats, 0, false, false);
+        let out = render_accounts_table(accounts, &[], &active, &seats, 0, false);
         let rows: Vec<&str> = out
             .lines()
             .filter(|l| l.starts_with("* seat-") || l.starts_with("  seat-"))
@@ -828,7 +783,6 @@ mod tests {
                         &Map::new(),
                         &BTreeMap::new(),
                         0,
-                        true,
                         false,
                     );
                     let group = output
@@ -837,7 +791,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         group.split_whitespace().collect::<Vec<_>>(),
-                        ["Gemini", *expected, "92%", "—", "—"]
+                        ["Gemini", *expected, "92%", "—"]
                     );
                 }
             }
@@ -869,8 +823,7 @@ mod tests {
             grouped("seat-e", json!(99), &[0]),
         ];
         let active = Map::from_iter([("agy".to_string(), json!({ "account_id": "seat-e" }))]);
-        let output =
-            render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false, false);
+        let output = render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false);
         let seats: Vec<_> = output
             .lines()
             .filter_map(|line| line.get(2..)?.strip_prefix("seat-"))
@@ -948,15 +901,8 @@ mod tests {
                 ]
             }),
         ];
-        let out = render_accounts_table(
-            &agy_accounts,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out =
+            render_accounts_table(&agy_accounts, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let agy_order: Vec<_> = out
             .lines()
             .filter_map(|l| l.strip_prefix("  agy-"))
@@ -978,15 +924,8 @@ mod tests {
                 "state": "cooling", "is_owner": false, "owner_login": "teammate"
             }),
         ];
-        let out = render_accounts_table(
-            &borrowed_only,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out =
+            render_accounts_table(&borrowed_only, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let tail: Vec<&str> = out.lines().rev().take(2).collect();
         assert!(tail[0].starts_with("* = seat in use on this machine"));
         assert!(!out.contains("(1)"));
@@ -1008,15 +947,7 @@ mod tests {
                 "state": "reauth_required", "is_owner": false, "owner_login": "teammate"
             }),
         ];
-        let out = render_accounts_table(
-            &one_owned,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out = render_accounts_table(&one_owned, &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert_eq!(
             out.lines().last().unwrap(),
             "Re-sign in your seat (cx6): pdd accounts add --provider codex --label cx6 --replace"
@@ -1034,15 +965,7 @@ mod tests {
                 "state": "reauth_required", "is_owner": true
             }),
         ];
-        let out = render_accounts_table(
-            &two_owned,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out = render_accounts_table(&two_owned, &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert_eq!(
             out.lines().last().unwrap(),
             "Re-sign in your seats (cx6, cx5): pdd accounts add --provider codex --label <label> --replace"
@@ -1053,15 +976,8 @@ mod tests {
             "account_id": "id-only", "label": "bad+label Authorization: Bearer ghp_SYNTHETIC_FIXTURE",
             "provider": "codex", "state": "reauth_required", "is_owner": true
         })];
-        let out = render_accounts_table(
-            &unsafe_owned,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out =
+            render_accounts_table(&unsafe_owned, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let hint = out.lines().last().unwrap();
         assert!(!hint.contains("SYNTHETIC_FIXTURE"));
         assert!(hint.ends_with("pdd accounts add --provider codex --label <label> --replace"));
@@ -1071,15 +987,7 @@ mod tests {
             "account_id": "u1", "label": "u1", "provider": "custom",
             "state": "reauth_required", "is_owner": true
         })];
-        let out = render_accounts_table(
-            &unsupported,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let out = render_accounts_table(&unsupported, &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert_eq!(
             out.lines().last().unwrap(),
             "Sign-in required for your seat (u1)."
@@ -1107,15 +1015,13 @@ mod tests {
             &BTreeMap::new(),
             0,
             false,
-            false,
         );
         assert!(!out.contains("SHARED WITH"));
         assert!(!out.contains("secret-recipient"));
         assert!(!out.contains("other-user"));
 
         // Owned seats with string and object shared_with entries show the SHARED WITH column,
-        // skip inactive entries, deduplicate case-insensitively, sanitize/redact, cap at 3 +N in compact,
-        // and show all in --wide.
+        // skip inactive entries, deduplicate case-insensitively, sanitize/redact, and cap at 3 +N.
         let owned_shared = [
             json!({
                 "account_id": "s1", "label": "s1", "provider": "codex",
@@ -1142,15 +1048,8 @@ mod tests {
                 "shared_with": ["must-not-leak"]
             }),
         ];
-        let compact = render_accounts_table(
-            &owned_shared,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            false,
-            false,
-        );
+        let compact =
+            render_accounts_table(&owned_shared, &[], &Map::new(), &BTreeMap::new(), 0, false);
         assert!(compact.lines().next().unwrap().contains("SHARED WITH"));
         let s1 = compact.lines().find(|l| l.contains("  s1")).unwrap();
         assert!(s1.ends_with("alice, bob, acme/eng +1"), "{s1}");
@@ -1159,20 +1058,5 @@ mod tests {
         assert!(!compact.contains("SYNTHETIC_FIXTURE"));
         let s2 = compact.lines().find(|l| l.contains("  s2")).unwrap();
         assert!(s2.contains("carol Authorization=[redacted]"), "{s2}");
-
-        let wide = render_accounts_table(
-            &owned_shared,
-            &[],
-            &Map::new(),
-            &BTreeMap::new(),
-            0,
-            true,
-            false,
-        );
-        let s1_wide = wide.lines().find(|l| l.contains("  s1")).unwrap();
-        assert!(
-            s1_wide.contains("alice, bob, acme/eng, @pdd-org"),
-            "{s1_wide}"
-        );
     }
 }
