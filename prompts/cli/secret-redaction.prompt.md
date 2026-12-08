@@ -44,7 +44,15 @@ tokens, PDD Cloud `pddg_` gateway grants, `rt_` OAuth refresh tokens, three-segm
 key, token, password, secret, api_key, authorization, cookie and credential.
 Also cover Google `AIza` API keys and `ya29.` access tokens. Pairs accept quoted
 or unquoted values. Redact an entire Authorization header value, including
-other schemes. Basic/Bearer whitespace includes line breaks; bounded stream
+other schemes and any `Authorization: Bearer` or `Authorization: Basic` value.
+For standalone `Bearer` or `Basic` phrases outside an `Authorization` header,
+preserve plain English auth prose words (`token`, `tokens`, `auth`,
+`authentication`, `authorization`, `header`, `headers`, `credential`,
+`credentials`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`,
+optionally followed by trailing sentence punctuation) so messages such as
+`Invalid or expired bearer token.` or `basic auth` remain readable, while
+redacting all non-prose values and actual credentials. Basic/Bearer whitespace
+includes line breaks; bounded stream
 recognition must retain a pending scheme across whitespace and omitted lines,
 then suppress its credential through the next whitespace or EOF. Remove control
 bytes except tab, CR and LF. Unknown encodings, unrecognized formats and

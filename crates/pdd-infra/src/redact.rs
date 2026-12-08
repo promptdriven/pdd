@@ -278,6 +278,36 @@ fn redact_url_secrets(input: &str) -> String {
         .into_owned()
 }
 
+fn is_auth_scheme_prose_word(candidate: &str) -> bool {
+    let trimmed = candidate.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '"' | '\''
+        )
+    });
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "token"
+            | "tokens"
+            | "auth"
+            | "authentication"
+            | "authorization"
+            | "header"
+            | "headers"
+            | "credential"
+            | "credentials"
+            | "scheme"
+            | "prefix"
+            | "format"
+            | "mode"
+            | "access"
+            | "flow"
+    )
+}
+
 fn redact_token_patterns(input: &str) -> String {
     static PEM_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_LINE_RE: OnceLock<Regex> = OnceLock::new();
@@ -302,9 +332,17 @@ fn redact_token_patterns(input: &str) -> String {
     });
     let out = tok_re.replace_all(&out, "[redacted]").into_owned();
 
-    let bearer_re =
-        BEARER_RE.get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+\S+").expect("valid regex"));
-    let out = bearer_re.replace_all(&out, "[redacted]").into_owned();
+    let bearer_re = BEARER_RE
+        .get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+(\S+)").expect("valid regex"));
+    let out = bearer_re
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            if is_auth_scheme_prose_word(&caps[1]) {
+                caps[0].to_string()
+            } else {
+                "[redacted]".to_string()
+            }
+        })
+        .into_owned();
 
     let kv_re = KV_RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(key|token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
