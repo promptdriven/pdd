@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/vector-export.prompt.md
+
 use pdd_core::scenario::compile_scenario;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_root;
@@ -7,7 +9,7 @@ use serde_json::{json, Map, Number, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const FORMAL_VECTORS_SCHEMA: &str = "pdd.formal-vectors.v1";
 pub const FORMAL_EXPORT_RESULT_SCHEMA: &str = "pdd.formal-vectors-export.v1";
@@ -588,7 +590,9 @@ pub fn format_companion_output_paths(base_path: &str, chunk_count: usize) -> Vec
         return vec![clean.to_string()];
     }
     let width = count.to_string().len().max(2);
-    let has_json = clean.len() >= 5 && clean[clean.len() - 5..].eq_ignore_ascii_case(".json");
+    let has_json = clean
+        .get(clean.len().saturating_sub(5)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".json"));
     let (prefix, suffix) = if has_json {
         (&clean[..clean.len() - 5], &clean[clean.len() - 5..])
     } else {
@@ -629,7 +633,7 @@ fn build_step_from_case(
     raw_case: &Value,
     index: usize,
     default_op: Option<&str>,
-    default_entry_path: &str,
+    default_entry_path: Option<&str>,
     default_criterion: &str,
     seen_ids: &mut HashSet<String>,
 ) -> Result<BuiltStep, VectorExportRefusal> {
@@ -841,7 +845,7 @@ fn build_step_from_case(
     step.insert("id".into(), Value::String(trimmed_id));
     step.insert("op".into(), Value::String(op_str.to_string()));
     if let Some(ep) = obj.get("entry_path").and_then(Value::as_str).map(str::trim) {
-        if ep != default_entry_path {
+        if Some(ep) != default_entry_path {
             step.insert("entry_path".into(), Value::String(ep.to_string()));
         }
     }
@@ -886,13 +890,13 @@ fn collect_step_ref_ids(value: &Value, out: &mut HashSet<String>) {
                 if let Some(spec) = map.get("$step") {
                     match spec {
                         Value::String(s) => {
-                            let id = s.split('#').next().unwrap_or(s).trim();
+                            let id = s.split('#').next().unwrap_or(s);
                             if !id.is_empty() {
                                 out.insert(id.to_string());
                             }
                         }
                         Value::Array(arr) => {
-                            if let Some(id) = arr.first().and_then(Value::as_str).map(str::trim) {
+                            if let Some(id) = arr.first().and_then(Value::as_str) {
                                 if !id.is_empty() {
                                     out.insert(id.to_string());
                                 }
@@ -903,7 +907,7 @@ fn collect_step_ref_ids(value: &Value, out: &mut HashSet<String>) {
                     return;
                 }
                 if let Some(Value::Object(sr)) = map.get("$step_result") {
-                    if let Some(id) = sr.get("step_id").and_then(Value::as_str).map(str::trim) {
+                    if let Some(id) = sr.get("step_id").and_then(Value::as_str) {
                         if !id.is_empty() {
                             out.insert(id.to_string());
                         }
@@ -1143,19 +1147,12 @@ pub fn export_formal_vectors(
         }
     }
 
-    let eff_entry_path = opts.entry_path.map(str::trim).or_else(|| {
-        spec.get("entry_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-    });
-    let Some(eff_entry_path) = eff_entry_path.filter(|s| !s.is_empty()) else {
-        return Err(VectorExportRefusal::new(
-            "missing-entry-path",
-            "entry_path",
-            "Formal vector export requires \"entry_path\" (or --entry PATH).",
-            None,
-        ));
-    };
+    let entry_option = opts.entry_path.map(str::trim);
+    let spec_entry = spec
+        .get("entry_path")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let output_entry = entry_option.or(spec_entry);
     let eff_story_path = opts
         .story_path
         .map(str::trim)
@@ -1258,13 +1255,56 @@ pub fn export_formal_vectors(
         ));
     }
 
-    if cases.len() > opts.max_steps && !opts.split {
+    let selection =
+        entry_option.filter(|_| cases.iter().any(|case| case.get("entry_path").is_some()));
+    let inherited_entry = if selection.is_some() {
+        spec_entry.or(entry_option)
+    } else {
+        output_entry
+    };
+    let mut seen_ids = HashSet::new();
+    let mut built_steps = Vec::new();
+    for (i, raw_case) in cases.iter().enumerate() {
+        let step = build_step_from_case(
+            raw_case,
+            i,
+            eff_default_op,
+            output_entry,
+            &eff_default_criterion,
+            &mut seen_ids,
+        )?;
+        let effective_entry = raw_case
+            .get("entry_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .or(inherited_entry)
+            .ok_or_else(|| {
+                VectorExportRefusal::new(
+                    "missing-entry-path",
+                    format!("cases[{i}].entry_path"),
+                    "Formal vector export requires a case or top-level \"entry_path\" (or --entry PATH).",
+                    None,
+                )
+            })?;
+        if selection.is_none_or(|entry| entry == effective_entry) {
+            built_steps.push(step);
+        }
+    }
+    if built_steps.is_empty() {
+        return Err(VectorExportRefusal::new(
+            "missing-cases",
+            "cases",
+            "No formal vector cases match --entry.",
+            None,
+        ));
+    }
+    if built_steps.len() > opts.max_steps && !opts.split {
         return Err(VectorExportRefusal::new(
             "max-steps-exceeded",
             "cases",
             format!(
-                "Input contains {} cases, exceeding --max-steps {}.",
-                cases.len(),
+                "Selected {} cases, exceeding --max-steps {}.",
+                built_steps.len(),
                 opts.max_steps
             ),
             Some(format!(
@@ -1272,19 +1312,6 @@ pub fn export_formal_vectors(
                 opts.max_steps
             )),
         ));
-    }
-
-    let mut seen_ids = HashSet::new();
-    let mut built_steps = Vec::with_capacity(cases.len());
-    for (i, raw_case) in cases.iter().enumerate() {
-        built_steps.push(build_step_from_case(
-            raw_case,
-            i,
-            eff_default_op,
-            eff_entry_path,
-            &eff_default_criterion,
-            &mut seen_ids,
-        )?);
     }
 
     let chunks = partition_into_chain_aware_chunks(built_steps, opts.max_steps)?;
@@ -1299,10 +1326,9 @@ pub fn export_formal_vectors(
         if let Some(sp) = eff_story_path {
             doc_map.insert("story_path".into(), Value::String(sp.to_string()));
         }
-        doc_map.insert(
-            "entry_path".into(),
-            Value::String(eff_entry_path.to_string()),
-        );
+        if let Some(entry) = output_entry {
+            doc_map.insert("entry_path".into(), Value::String(entry.to_string()));
+        }
         if let Some(seeds) = spec
             .get("seeds")
             .and_then(Value::as_object)
@@ -1349,6 +1375,25 @@ pub fn export_formal_vectors(
                 Some(refusal.hint().to_string()),
             ));
         }
+        let compiled_steps = compiled.doc()["steps"].as_array().expect("compiled steps");
+        let step_ids: HashSet<_> = compiled_steps
+            .iter()
+            .filter_map(|step| step["step_id"].as_str())
+            .collect();
+        for (i, step) in compiled_steps.iter().enumerate() {
+            if let Some(id) = step_referenced_ids(step)
+                .into_iter()
+                .filter(|id| !step_ids.contains(id.as_str()))
+                .min()
+            {
+                return Err(VectorExportRefusal::new(
+                    "invalid-step-ref",
+                    format!("steps[{i}].input"),
+                    format!("Referenced step \"{id}\" is missing from the exported companion."),
+                    None,
+                ));
+            }
+        }
         if let Some(patch_warn) = compiled
             .warnings()
             .iter()
@@ -1383,53 +1428,67 @@ pub fn export_formal_vectors(
     })
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(seg) => out.push(seg),
+fn absolute_output_suffix<'a>(path: &'a str, root: &Path) -> Option<&'a str> {
+    let root = root.to_str()?;
+    #[cfg(windows)]
+    let root = {
+        // Canonical Windows paths can have a verbatim drive or UNC prefix.
+        let root = root.replace('\\', "/");
+        if let Some(unc) = root.strip_prefix("//?/UNC/") {
+            format!("//{unc}")
+        } else {
+            root.strip_prefix("//?/").unwrap_or(&root).to_string()
         }
-    }
-    out
+    };
+    path.strip_prefix(root.trim_end_matches('/'))?
+        .strip_prefix('/')
 }
 
 fn validate_safe_output_path(
     real_root: &Path,
     raw_out_path: &str,
 ) -> Result<(String, PathBuf), String> {
-    let trimmed = raw_out_path.trim();
-    if trimmed.is_empty() {
-        return Err("--out PATH must be a nonblank repository-relative path.".to_string());
-    }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
+    let path = raw_out_path.trim();
+    if path.contains('\0') || path.contains('\\') || path.split('/').any(|part| part == "..") {
         return Err(format!("Unsafe --out path \"{raw_out_path}\"."));
     }
-    let abs = if Path::new(trimmed).is_absolute() {
-        normalize_lexical(Path::new(trimmed))
+
+    let absolute = Path::new(path).is_absolute();
+    let temp_root;
+    let repo_relative;
+    let (root, rel, label) = if !absolute {
+        (real_root, path, path)
+    } else if let Some(rel) = absolute_output_suffix(path, real_root) {
+        (real_root, rel, rel)
     } else {
-        normalize_lexical(&real_root.join(trimmed))
+        let temp_dir = std::env::temp_dir();
+        temp_root = fs::canonicalize(&temp_dir)
+            .map_err(|err| format!("Cannot resolve the temporary directory: {err}."))?;
+        let rel = absolute_output_suffix(path, &temp_root)
+            .or_else(|| absolute_output_suffix(path, &temp_dir))
+            .ok_or_else(|| {
+                format!(
+                    "--out path \"{raw_out_path}\" must stay inside the repository root ({}) or temporary directory ({}).",
+                    real_root.display(),
+                    temp_root.display()
+                )
+            })?;
+        if temp_root != real_root && temp_root.starts_with(real_root) {
+            let prefix = rel_posix(real_root, &temp_root)
+                .ok_or_else(|| format!("Unsafe --out path \"{raw_out_path}\"."))?;
+            repo_relative = format!("{prefix}/{rel}");
+            (real_root, repo_relative.as_str(), path)
+        } else {
+            (temp_root.as_path(), rel, path)
+        }
     };
-    let rel = rel_posix(real_root, &abs).ok_or_else(|| {
-        format!(
-            "--out path \"{raw_out_path}\" must stay inside the repository root ({}).",
-            real_root.display()
-        )
-    })?;
-    if !is_canonical_repo_path(&rel) {
-        return Err(format!(
-            "--out path \"{raw_out_path}\" must stay inside the repository root ({}).",
-            real_root.display()
-        ));
+
+    if !is_canonical_repo_path(rel) || (cfg!(windows) && rel.contains(':')) {
+        return Err(format!("Unsafe --out path \"{raw_out_path}\"."));
     }
 
     let parts: Vec<&str> = rel.split('/').collect();
-    let mut cur = real_root.to_path_buf();
+    let mut cur = root.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
         cur.push(part);
         let is_last = i + 1 == parts.len();
@@ -1453,11 +1512,7 @@ fn validate_safe_output_path(
         }
     }
 
-    let mut target = real_root.to_path_buf();
-    for part in parts {
-        target.push(part);
-    }
-    Ok((rel, target))
+    Ok((label.to_string(), root.join(rel)))
 }
 
 fn resolve_repo_root(cwd: &Path) -> Result<PathBuf, String> {
@@ -1577,10 +1632,10 @@ pub fn run_vector_export_with_io(
     };
 
     let output_base_path = if let Some(out_p) = req.out_path {
-        let clean_out = out_p.trim().strip_prefix("./").unwrap_or(out_p.trim());
+        let clean_out = out_p.trim();
         if req.write {
             match validate_safe_output_path(&real_root, clean_out) {
-                Ok((rel, _)) => rel,
+                Ok((label, _)) => label,
                 Err(err) => {
                     let _ = writeln!(stderr, "{err}");
                     return 2;

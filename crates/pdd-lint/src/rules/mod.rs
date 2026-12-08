@@ -1,3 +1,4 @@
+pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
 pub mod prompt_rules;
@@ -5,6 +6,9 @@ pub mod scenario_compile_lint;
 pub mod scope;
 
 use crate::plan_audit::audit_product_plan;
+use crate::rules::boundary_rules::{
+    collect_product_boundary_findings, collect_world_key_findings, is_boundary_graph_input,
+};
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
@@ -23,6 +27,7 @@ use crate::story::{
     lint_story_with_options,
 };
 use crate::ui::{collect_svg_layout_findings, SvgLayoutRequest, SvgLayoutStats};
+use pdd_core::graph::product::WORLD_PATH;
 use pdd_core::ownership::{
     find_test_prompt_violations_with_files, header_entries, is_test_owned_path,
 };
@@ -1398,6 +1403,22 @@ pub fn lint_repo_project_with_svg(
                 } else {
                     is_reporting_scoped
                 };
+                let texts: HashMap<String, String> = scoped_files
+                    .iter()
+                    .filter(|p| is_boundary_graph_input(p))
+                    .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
+                    .collect();
+                let read_input = |p: &str| texts.get(p).cloned();
+                for item in collect_product_boundary_findings(&scoped_files, &read_input) {
+                    if !filter_product_by_prompt
+                        || item
+                            .related_prompts
+                            .iter()
+                            .any(|p| product_prompt_match_set.contains(p))
+                    {
+                        raw_findings.push(item.raw);
+                    }
+                }
                 for item in audit_product_plan(&map_text, &plan_text, &prompt_files).findings() {
                     if !filter_product_by_prompt
                         || item
@@ -1418,6 +1439,20 @@ pub fn lint_repo_project_with_svg(
                     }
                 }
             }
+        }
+    }
+
+    if !target_scenarios.is_empty() && scoped_set.contains(WORLD_PATH) {
+        if let Some(world_text) = caches.get_full(&real_root, WORLD_PATH) {
+            let scenarios: Vec<(String, String)> = target_scenarios
+                .iter()
+                .filter_map(|sc| Some((sc.clone(), caches.get_full(&real_root, sc)?)))
+                .collect();
+            raw_findings.extend(collect_world_key_findings(
+                &world_text,
+                &scenarios,
+                &mut |p| caches.get_full(&real_root, p),
+            ));
         }
     }
 
