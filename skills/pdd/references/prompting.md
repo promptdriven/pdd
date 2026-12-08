@@ -18,7 +18,7 @@ Make every observable input and output field, unit, and error shape explicit:
 
 - When linking a shared entity table or using an existing `$contract` schema, use it for field types and requiredness. State domain rules, invariants, ordering, and nonobvious semantics in prose.
 - Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
-- Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line.
+- Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line, and never minify a schema to fit the 64 KiB cap; split the contract by topic instead. Never hide a fixed catalog of typed operations or records inside an opaque string field such as `"payload_json": {"type": "string"}`.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
 - Use a compact Markdown table or flowchart TD Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
 

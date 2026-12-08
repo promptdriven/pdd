@@ -8,6 +8,8 @@ Check prompts that touch ports, auth/trust, money/pricing, security, or `kind: n
 2. **Caller-trusted auth, identity, or clocks:** Accepting caller-supplied roles, tenant IDs, timestamps, signatures, or override flags without trusted port verification, or failing open when credentials expire or are missing.
 3. **Injection, coercion, and path or encoding tricks:** Symlink traversal, `.git` or case-sensitivity bypasses, command, SQL, header, or template injection, control characters, or type coercion (`"0"`, `null`, `NaN`, arrays) defeating a guard.
 4. **Cross-tenant or secret leaks:** Exposing another tenant data, leaking tokens or credentials in errors or logs, or mutating shared state before rejecting an unauthorized call.
+5. **Caller-chosen randomness:** Draws, shuffles, tokens, or generated IDs come from a caller-supplied seed or nonce instead of an injected `rng.*` port, or a caller nonce changes the outcome instead of only deduplicating a retry.
+6. **Unbounded binary, stream, or variant payloads:** A binary or streamed field has no declared media type, encoding, and byte or chunk cap, or a discriminated `oneOf` lets a caller pick a variant by its tag without that variant's own checks.
 
 ## Reporting rules
 

@@ -78,7 +78,9 @@ order. `pdd product start RUN` finds the exact run marker in
 an existing trusted issue (including closed issues) before creating one, pins
 the integration base commit SHA when available locally, and prints a concise
 `/pdd` handoff for your coding agent (or runs with `pdd autopilot tick --issue N`).
-`--no-run` prepares or reuses the scoped issue without starting a run.
+`--no-run` prepares or reuses the scoped issue without starting a run. A new
+issue names the run's Stories, part folder and contract files, and lists
+`product/architecture.md` when that file exists.
 
 The marker search reads bounded pages, including closed issues. A run belongs to
 an issue by a repository owner, member or collaborator, or by the authenticated
