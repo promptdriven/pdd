@@ -19,9 +19,9 @@ pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding a
 pub const HELP_USAGE_LINE: &str =
     "Usage: pdd <PROMPT.md|STORY|.> [args...]  |  pdd <command> [options]";
 pub const HELP_QUICK_START: &[&str] = &[
-    "  1. pdd setup                   Install /pdd skill & MCP tools (once).",
+    "  1. pdd setup                   Install /pdd and offer repo setup.",
     "  2. pdd doctor                  Check Node, PATH, skills, MCP & gh health.",
-    "  3. pdd init                    Add 4-line PDD block to repo (optional).",
+    "  3. pdd init                    Set up repo instructions explicitly.",
     "  4. /pdd <task>                 Use Claude, Codex ($pdd), Gemini, Antigravity.",
 ];
 
@@ -110,8 +110,8 @@ pub const HELP_PROMPTING_LINES: &[&str] = &[
 
 pub fn focused_command_help(key: &str) -> Option<&'static str> {
     match key {
-        "setup" => Some("Usage: pdd setup [options]\n\nInstall or refresh the /pdd skill for your coding agents and optionally\nregister PDD MCP tools (Codex, Claude Code, Gemini, and Antigravity).\nNever edits repository files.\n\nOptions:\n  --yes               Register previewed MCP tools without prompting.\n  --skills-dir PATH   Install the /pdd skill into one custom folder.\n\nRun `pdd init` inside a repo if you also want the optional 4-line PDD block."),
-        "init" => Some("Usage: pdd init\n\nAdd or refresh the 4-line PDD block in this repository's AGENTS.md (and\nCLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report the\ndetected language and test command. Never edits root .gitignore.\n\nOptional for teams: /pdd already works in any repo after `pdd setup`."),
+        "setup" => Some("Usage: pdd setup [--yes] [--skills-dir PATH] [--skip-repo]\n\nInstall or refresh the /pdd skill and offer MCP registration for Codex,\nClaude Code, Gemini, and Antigravity. In an interactive Git worktree, preview\nrepository instruction changes and offer to apply them. Enter accepts.\nCI and non-interactive setup skip the repository offer.\n\nOptions:\n  --yes               Register previewed MCP tools without prompting.\n  --skills-dir PATH   Install the /pdd skill into one custom folder.\n  --skip-repo         Skip the repository offer.\n\nRun `pdd init` to set up repository instructions explicitly."),
+        "init" => Some("Usage: pdd init\n\nAdd or refresh Prompt Space first instructions in AGENTS.md and in\nCLAUDE.md when Claude Code is detected or CLAUDE.md exists. Report the\ndetected language and test command. Never edits root .gitignore.\n\nUse after `pdd setup` to set up repository instructions explicitly."),
         "doctor" => Some("Usage: pdd doctor [--json]\n\nRun a fast, read-only health check on this machine. Writes zero files.\n\nChecks:\n  • CLI version and install kind (Node version shown for information)\n  • Competing pdd installs and login-shell PATH parity\n  • Installed /pdd agent skills (stale, missing, or retired copies)\n  • Agent MCP configs (Codex, Claude Code, Gemini, Antigravity)\n  • GitHub CLI (gh) sign-in for live previews (advisory only)\n\nOptions:\n  --json   Print the pdd.doctor.v1 JSON report.\n\nExit codes:\n  0  Healthy (advisories may still be shown)\n  1  One or more actionable issues found"),
         "prove" => Some("Usage: pdd prove [options]\n\nVerify lint, diff hygiene, matched verify.paths user paths, and tests\nagainst your base branch (offline, 0 AI calls).\n\nCommon options:\n  --base REF         Compare against REF instead of main/master.\n  --focused          Always skip repo-wide verify.test; edits without a\n                     verify.paths recipe stay Not proved.\n  --timeout MIN      Hard per-step limit in whole minutes (1..120).\n  --verbose          Show formal status and proof-tier details.\n  --json             Print the pdd.prove.v1 JSON receipt.\n\nBug-fix proof (proves a test fails on base with TEXT and passes on head):\n  pdd prove --base main --test \"npm test\" --expect \"ERR_EMPTY\"\n  [--overlay GLOB] [--setup CMD]\n\nExit codes:\n  0  Proved\n  1  Failed (lint, diff, or test failure)\n  2  Invalid options or outside a Git repository\n  3  Not proved (missing runner, capability, base ref, or unmapped edit)"),
         "update" => Some("Usage: pdd update\n\nUpdate a global npm or Volta @promptdriven/pdd install and refresh skills.\nTo run the latest main, build it from source with Rust:\n  cargo install --locked --git https://github.com/promptdriven/pdd \\\n    pdd-cli pdd-accounts"),

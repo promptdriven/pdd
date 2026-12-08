@@ -8,7 +8,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 
 | Command | Use it to |
 |---|---|
-| `pdd setup` | Install the `/pdd` skill for your agents. Run it one time on each machine. |
+| `pdd setup` | Install the PDD skill for your agents and offer repository setup in an interactive Git worktree. |
 | `pdd doctor` | Check your install. It prints the fix for each problem. |
 | `pdd status` | See the prompts, Stories and tests of this repo. It works offline. |
 | `pdd .` | Open a live preview of the whole project. |
@@ -36,8 +36,8 @@ The command tables on this page come from the command catalog of pdd. To refresh
 <!-- BEGIN GENERATED: cli-commands:setup -->
 | Command | What it does |
 |---|---|
-| `pdd setup [--yes] [--skills-dir PATH]` | Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting. |
-| `pdd init` | Add or refresh the 4-line PDD block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore. |
+| `pdd setup [--yes] [--skills-dir PATH] [--skip-repo]` | Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration. |
+| `pdd init` | Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore. |
 | `pdd status [PATH...] [--json]` | Show a compact offline overview of prompts, Stories, tests, file ownership and pdd.json verify paths. No network or AI calls. |
 | `pdd status --files [--all] [--json]` | List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls). |
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
@@ -48,7 +48,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 `pdd update` uses npm for npm and Volta installations. While a newer release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. To run the latest `main`, build it with Rust: `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`.
 
-`pdd setup` changes only your user folders and your agent settings. It asks before it writes agent settings. `pdd init` is optional: it adds a 4-line note to a repository so that teammates and agents know that the repo uses PDD.
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` asks before writing MCP settings unless you pass `--yes`. Use `--skills-dir PATH` to select a custom skill folder. The repository step has its own confirmation. When stdin and stdout are terminals, `CI` is unset or empty, and you are in a Git worktree, setup lists the files it would create or update and asks `Apply repository setup? [Y/n]`. Enter accepts. Type `n` or send EOF to skip the changes. Pass `--skip-repo` to omit the offer. Setup offers repository changes only when there are files to change.
+
+Run `pdd init` to set up repository instructions explicitly, including in scripts and CI. It works from any directory in the Git worktree and uses the current directory outside Git.
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
