@@ -184,12 +184,28 @@ impl Lease {
         }
     }
 
-    fn mark_invalidated(&mut self) -> bool {
-        if self.invalidated {
-            return false;
+    fn invalidate_file(lease_path: &Path) -> Result<(), CloudAccountsError> {
+        if let Some(mut lease) = read_json::<Self>(lease_path) {
+            if !lease.invalidated {
+                lease.invalidated = true;
+                write_json(lease_path, &lease)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_or_invalidate(
+        &mut self,
+        lease_path: &Path,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> bool {
+        if self.validate_for_reuse(cwd, env) && self.reusable() {
+            return true;
         }
         self.invalidated = true;
-        true
+        let _ = write_json(lease_path, self);
+        false
     }
 
     fn refresh(&mut self, beat: &Value) {
@@ -331,10 +347,8 @@ fn find_shared_lease(
     }
 
     remember_secret(&lease.grant);
-    if !lease.validate_for_reuse(cwd, env) || !lease.reusable() {
+    if !lease.validate_or_invalidate(&lease_path, cwd, env) {
         clear_shared_group(root, current.group);
-        lease.mark_invalidated();
-        let _ = write_json(&lease_path, &lease);
         return Ok(None);
     }
     if !has_live_pids() {
@@ -349,12 +363,7 @@ fn lease_invalidator(root: PathBuf, group: Uuid) -> LeaseInvalidator {
     Arc::new(move || {
         let _ = locked(&root, || {
             clear_shared_group(&root, group);
-            if let Some(mut lease) = read_json::<Lease>(&lease_path) {
-                if lease.mark_invalidated() {
-                    write_json(&lease_path, &lease)?;
-                }
-            }
-            Ok(())
+            Lease::invalidate_file(&lease_path)
         });
     })
 }
