@@ -11,7 +11,7 @@ use crate::rules::boundary_rules::{
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
-    load_project_lint_config_from_value, merge_base_trusted_policy,
+    load_project_lint_config_from_value, LintPolicy,
 };
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
@@ -404,9 +404,7 @@ pub struct ProjectLintResult {
     errors: Vec<String>,
     findings: Vec<LintFinding>,
     notes: Vec<String>,
-    effective_disabled: HashSet<String>,
-    effective_severities: HashMap<String, String>,
-    untrusted_config_overrides: Vec<String>,
+    policy: LintPolicy,
     counts: ProjectLintCounts,
     pub(crate) prompt_metrics: Vec<PromptMetrics>,
 }
@@ -437,15 +435,19 @@ impl ProjectLintResult {
     }
 
     pub fn effective_disabled(&self) -> &HashSet<String> {
-        &self.effective_disabled
+        &self.policy.disabled
     }
 
     pub fn effective_severities(&self) -> &HashMap<String, String> {
-        &self.effective_severities
+        &self.policy.severities
     }
 
     pub fn untrusted_config_overrides(&self) -> &[String] {
-        &self.untrusted_config_overrides
+        &self.policy.untrusted
+    }
+
+    pub(crate) fn ignores_path(&self, path: &str) -> bool {
+        self.policy.ignores(path)
     }
 
     pub fn counts(&self) -> ProjectLintCounts {
@@ -610,16 +612,9 @@ pub fn lint_repo_project_with_svg(
         Some(val) => load_project_lint_config_from_value(val),
         None => load_project_lint_config(&real_root),
     };
-    let mut effective_disabled = lint_config.disabled_rules().clone();
-    let mut effective_severities = lint_config.rule_severities().clone();
-    let mut untrusted_overrides: Vec<String> = Vec::new();
-    if req.config.is_none() && req.enforce_base_trust {
-        let base_trusted = load_base_trusted_lint_overrides(&real_root, req.trust_base_ref);
-        let (eff_dis, eff_sev, untrusted) = merge_base_trusted_policy(&lint_config, &base_trusted);
-        effective_disabled = eff_dis;
-        effective_severities = eff_sev;
-        untrusted_overrides = untrusted;
-    }
+    let base_trusted = (req.config.is_none() && req.enforce_base_trust)
+        .then(|| load_base_trusted_lint_overrides(&real_root, req.trust_base_ref));
+    let lint_policy = lint_config.effective_policy(base_trusted.as_ref());
 
     let has_custom_files = req.files.is_some() && req.scope.is_none();
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
@@ -754,7 +749,7 @@ pub fn lint_repo_project_with_svg(
     let mut raw_findings: Vec<RawFinding> = Vec::new();
     raw_findings.extend(lint_config.json_errors().iter().cloned());
     raw_findings.extend(lint_config.config_errors().iter().cloned());
-    if !untrusted_overrides.is_empty() {
+    if !lint_policy.untrusted.is_empty() {
         raw_findings.push(RawFinding::new(
             "pdd.json",
             1,
@@ -765,7 +760,7 @@ pub fn lint_repo_project_with_svg(
             format_teaching_detail(
                 &format!(
                     "Working-tree/branch lint overrides ({}) are not yet trusted on merge base and were ignored",
-                    untrusted_overrides.join(", ")
+                    lint_policy.untrusted.join(", ")
                 ),
                 "Fix the underlying lint errors instead of disabling or weakening lint rules in pdd.json",
                 "pdd prove",
@@ -1014,44 +1009,88 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
-    if !target_prompts.is_empty() {
+    let bindings_selected = scope_direct_files.contains("pdd-bindings.json");
+    let claim_prompts = if bindings_selected
+        || scope_direct_files
+            .iter()
+            .any(|path| is_test_owned_path(path))
+    {
+        &all_prompts
+    } else {
+        &target_prompts
+    };
+    if !claim_prompts.is_empty() {
         let check = find_test_prompt_violations_with_files(
             &real_root,
-            &target_prompts,
+            claim_prompts,
             &[],
             true,
             Some(allowed_files.clone()),
         );
         for v in check.violations() {
-            let trimmed_msg = v
-                .message()
-                .strip_prefix("Error:")
-                .or_else(|| v.message().strip_prefix("error:"))
-                .map(str::trim_start)
-                .unwrap_or(v.message());
-            let fix = if v.kind() == "test-prompt-path" {
-                format!(
-                    "Delete {} and keep test assertions in native test files",
-                    v.prompt()
-                )
-            } else {
-                format!(
-                    "Remove test-file ownership ({}) from {}",
-                    v.targets().join(", "),
-                    v.prompt()
+            let prompt = v.prompt();
+            let prompt_selected = target_prompt_set.contains(prompt);
+            let finding = |path: &str, line, message, fix| {
+                RawFinding::with_fix(
+                    path,
+                    line,
+                    1,
+                    "misplaced-test-prompt",
+                    "prompt ownership",
+                    "warn",
+                    message,
+                    fix,
                 )
             };
-            raw_findings.push(RawFinding::new(
-                v.prompt(),
-                1,
-                1,
-                "misplaced-test-prompt",
-                "prompt ownership",
-                "warn",
-                format!("{trimmed_msg} Prompts own production modules, not test files."),
-                Some(fix),
-            ));
+            if v.kind() == "test-prompt-path" && prompt_selected {
+                raw_findings.push(finding(
+                    prompt,
+                    1,
+                    v.message().trim_start_matches("Error: ").to_owned(),
+                    format!("Delete {prompt} and keep test assertions in native test files"),
+                ));
+            }
+            let mut prose_targets = Vec::new();
+            for claim in v.claims() {
+                let test = claim.test_path();
+                if let Some((path, line)) = claim.declaration() {
+                    if lint_policy.ignores(test) {
+                        continue;
+                    }
+                    if !prompt_selected
+                        && !scope_direct_files.contains(test)
+                        && !(bindings_selected && path == "pdd-bindings.json")
+                    {
+                        continue;
+                    }
+                    let fix = if path == test {
+                        format!("Remove the prompt ownership header from {test}")
+                    } else {
+                        format!("Remove the binding for {test} and {prompt} from {path}")
+                    };
+                    raw_findings.push(finding(
+                        path, line,
+                        format!("{test} is claimed by {prompt}. Prompts own production modules, not test files."),
+                        fix,
+                    ));
+                } else if prompt_selected {
+                    prose_targets.push(test);
+                }
+            }
+            if !prose_targets.is_empty() {
+                let tests = prose_targets.join(", ");
+                raw_findings.push(finding(
+                    prompt,
+                    1,
+                    format!(
+                        "{prompt} claims {tests}. Prompts own production modules, not test files."
+                    ),
+                    format!("Remove test-file ownership ({tests}) from {prompt}"),
+                ));
+            }
         }
+    }
+    if !target_prompts.is_empty() {
         raw_findings.extend(collect_prompt_dependency_findings_with_root(
             &target_prompts,
             &allowed_files,
@@ -1429,14 +1468,18 @@ pub fn lint_repo_project_with_svg(
     let mut findings = Vec::new();
     let mut seen = HashSet::new();
     for item in raw_findings {
-        let non_suppress = is_non_suppressible_config_code(&item.code);
-        if !non_suppress && effective_disabled.contains(&item.code) {
+        let non_suppress = is_non_suppressible_config_code(&item.code)
+            || (item.code == "invalid-json" && item.file_path == "pdd.json");
+        if !non_suppress
+            && (lint_policy.disabled.contains(&item.code) || lint_policy.ignores(&item.file_path))
+        {
             continue;
         }
         let severity = if non_suppress {
             item.default_severity.clone()
         } else {
-            effective_severities
+            lint_policy
+                .severities
                 .get(&item.code)
                 .cloned()
                 .unwrap_or_else(|| item.default_severity.clone())
@@ -1498,9 +1541,7 @@ pub fn lint_repo_project_with_svg(
         errors,
         findings,
         notes: lint_config.notes().to_vec(),
-        effective_disabled,
-        effective_severities,
-        untrusted_config_overrides: untrusted_overrides,
+        policy: lint_policy,
         counts,
         prompt_metrics,
     }
