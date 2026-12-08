@@ -48,6 +48,7 @@ Own the Rust prompt-health rules in `crates/pdd-lint/src/rules/prompt_health.rs`
 | `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed inert XML (allowing inert entity-free `<!DOCTYPE svg>`). |
 | `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | No `<script>`, `on*`, `<iframe>`, `<object>`, `<embed>`, `<foreignObject>`, or external URLs (allowing `data:image/*;base64,` URIs). |
 | `diff-focus-only` | `error` | `--diff` touched test files | No executable focus-only test markers: JS/TS `.only(` and statement-start `fit`/`fdescribe` with a string/template first argument (`const m = fit(x, y)` passes), Python `@pytest.mark.only`, and Ruby RSpec `focus: true` or statement-start string-arg `fit`/`fdescribe`/`fcontext`. |
+| `diff-legacy-prompt` (Rust) | `warn` | `--diff` touched non-deleted legacy `*.prompt` files (ending in `.prompt`, not `.prompt.md`, outside fixtures) | Warn that legacy `.prompt` files are not parsed by `pdd lint --diff` (0 prompts parsed from them) and should be migrated to `.prompt.md` so `pdd lint` and `pdd test` can validate them, instead of silently reporting `Lint OK: 0 prompts`. Honors `lint.ignore_paths`, `lint.disable`, `lint.rules`, and `lint.deny`. |
 | `truncated-markdown-table` | `warn` | `.prompt.md` and lintable Stories in scope | Fires only when the last non-blank line of the file is an unclosed pipe-table row in a closed-pipe table. |
 | `story-no-criteria` | `warn` | Story in scope with NO paired scenario JSON | Story yields 0 criteria via `extractStoryCriteria` (prevents `user_stories/NOTES.md` from hard-failing). |
 | `story-unbound-criteria` | `warn` | Story in scope paired with scenario JSON | Every Story acceptance criterion has >= 1 check in paired scenario JSON (`story-criteria-parity.mjs`). |
@@ -96,7 +97,7 @@ Use `lint.disable` to suppress rules and `lint.rules` to set `off`, `warn`, or `
   - 0-commit repo (unborn `HEAD`): compare against Git empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) + 1-line note (`Note: repository has no commits yet; linting all working-tree files.`).
   - 1-commit local repo / custom branch / detached `HEAD` with clean working tree and no parent commit: compare against Git empty tree + 1-line note (`Note: no default base branch found; linting initial commit files.`).
   - Shallow clone without common ancestor (`git merge-base` fails): fall back to comparing directly against the resolved base commit tip + 1-line note.
-- Check only `diff-focus-only` and `diff-conflict-marker` (complete `<<<<<<<` / `=======` / `>>>>>>>` blocks, skipping Markdown code fences, covering `.prompt.md` and `user_stories/*.md`).
+- Check `diff-focus-only`, `diff-conflict-marker` (complete `<<<<<<<` / `=======` / `>>>>>>>` blocks, skipping Markdown code fences, covering `.prompt.md` and `user_stories/*.md`), and `diff-legacy-prompt` (warn on changed non-deleted legacy `*.prompt` files that `pdd lint --diff` cannot parse, emitted in both human output and `--json` `warnings`/`findings`).
 - Everyday `pdd lint --diff` contains ZERO Autopilot anti-tamper guards (shadow binaries live in `src/core/gate/prove-guards.mjs` for `pdd prove` and Autopilot `verify-gate.mjs`; no harness/snapshot edit nags, no `lint-config-untrusted`, no duplicate `misplaced-test-prompt`, and no empty stub arrays).
 
 ## Dependencies
