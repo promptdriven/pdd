@@ -37,6 +37,8 @@ Preserve exact whole numbers outside IEEE-754 `Number.MAX_SAFE_INTEGER` using `B
 
 `compileScenario(doc, { path = 'tests/story.json', storyPath = null, storySource = null } = {})` returns `{ doc: compiledDoc, changed: boolean, refusal, warnings }` (where `warnings` is an array of structured non-breaking diagnostics, empty when none) and never mutates its input:
 
+Refuse a present `criteria_scope` that is empty, is non-array, or contains a non-string or blank value with `invalid-criteria-scope` before binding any IDs. Scope membership and coverage follow the [Story coverage contract](story-lint.prompt.md#scenario-coverage).
+
 1. **Omitted-`criteria` `V1_SCENARIO_SCHEMA` binding:**
    - When `!isShortScenarioDoc(doc)` and `doc.schema_version === V1_SCENARIO_SCHEMA`, `!Object.hasOwn(doc, 'criteria')`, and `Array.isArray(doc.steps)`, extract numbered Story acceptance criteria under `## Acceptance criteria` (`numberedStoryCriteria(storySource, { requireHeading: true })`). When `effectiveStoryPath` and numbered Story criteria are available, synthesize `criteria: [{ id: criterionContentId(text, effectiveStoryPath), text }, ...]` and map positional `criterion_id` references (`"AC1"`, `"ac-1"`, `"1"`, `1`, or omitted `criterion_id` on a single-criterion Story) across `steps[*].checks`, `steps[*].simulation_overrides`, `check_exemptions`, and `criteria_scope` to those `ac-sha256-...` IDs, leaving out-of-range or unknown IDs unmapped for normal preflight validation. When numbered Story criteria are absent, return `{ doc, changed: false, refusal: null }` so normal preflight reports `story-criteria-missing`.
 

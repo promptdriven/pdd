@@ -805,6 +805,23 @@ pub(crate) fn compile_scenario_exact(
     if !doc.is_object() {
         return (doc.clone(), false, None, Vec::new());
     }
+    if doc.get("criteria_scope").is_some_and(|scope| {
+        scope.as_array().is_none_or(|ids| {
+            ids.is_empty()
+                || ids
+                    .iter()
+                    .any(|id| id.as_str().is_none_or(|id| id.trim().is_empty()))
+        })
+    }) {
+        let refusal = ScenarioRefusal::new(
+            "invalid-criteria-scope",
+            "criteria_scope",
+            "criteria_scope must be a nonempty array of criterion ID strings.",
+            None,
+            None,
+        );
+        return (doc.clone(), false, Some(refusal), Vec::new());
+    }
     if !is_short_scenario_doc_exact(doc, raw_has_dollar) {
         if doc.get("schema_version").and_then(ExactJson::as_str) == Some(V1_SCENARIO_SCHEMA)
             && doc.get("steps").is_some_and(ExactJson::is_array)

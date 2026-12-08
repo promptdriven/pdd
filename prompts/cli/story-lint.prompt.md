@@ -26,4 +26,11 @@ Report at the acceptance heading line when present, otherwise the first non-empt
 ## Dependencies
 
 - [Short scenario compiler](scenario-compile.prompt.md): shared `src/shared/story-criteria.mjs` (`extractStoryCriteria`, `normalizeLineEndings`).
+
+## Scenario coverage
+
+- Local preflight binds scenario criterion IDs to the numbered criteria of the named Story using the resolved criterion texts. Coverage combines the same Story criteria across files even when local IDs differ.
+- A present `criteria_scope` is a nonempty array of nonblank strings. Positional strings follow the scenario compiler's binding rules. Refuse duplicates after binding, IDs that do not name a resolved Story criterion, and any scoped ID without an exact step check in that file. Additional exact checks can contribute coverage.
+- A present `check_exemptions` is an array of objects with a unique `criterion_id` naming a resolved Story criterion and a nonblank string `reason`. A valid exemption accounts for that criterion in Story coverage. Every file still needs an exact step check, and a scoped ID always needs its own exact check.
+- Only scenarios that pass local preflight contribute coverage. For a Story-wide check, report `unchecked-criteria` with the Story path and each uncovered numbered criterion. For an explicitly selected authored companion, validate the selected file's declarations and checks locally.
 - [Story guide](../../skills/pdd/references/stories.md): authoring rules.

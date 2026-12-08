@@ -900,6 +900,55 @@ fn ai_lint_cache_precedence_review_scope_and_candidate_verification() {
 }
 
 #[test]
+fn local_lint_combines_validated_checks_and_exemptions_by_story_criterion() {
+    use pdd_lint::runner::{run_local_lint, LocalLintRequest};
+
+    let root = tempdir().unwrap();
+    init_repo(root.path(), &[
+        ("user_stories/checkout.md", "# Checkout\n\nAs a shopper, I want an order receipt.\n\n## Acceptance criteria\n\n1. Prints the receipt.\n2. Returns the total.\n3. Sends the receipt.\n"),
+        ("prompts/checkout.prompt.md", "# Checkout\n\nProduce an order receipt.\n"),
+    ]);
+    let first = json!({
+        "entry_path": "prompts/checkout.prompt.md",
+        "criteria_scope": ["AC1"],
+        "steps": [{"id": "receipt", "op": "run", "input": {},
+                   "checks": {"1": [["result", "/receipt", "=", "Order accepted"]]}}]
+    });
+    let mut second = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/checkout.md",
+        "criteria": [{"id": "total", "text": "Returns the total."}, {"id": "send", "text": "Sends the receipt."}],
+        "criteria_scope": ["total"],
+        "check_exemptions": [{"criterion_id": "send", "reason": "Verified against the receipt service."}],
+        "initial_world": {},
+        "steps": [{"step_id": "total", "entry_path": "prompts/checkout.prompt.md", "operation": "run", "input": {},
+                   "checks": [{"criterion_id": "total", "target": "result", "path": "/total", "op": "equals", "value": 12}]}]
+    });
+    write(root.path(), "tests/checkout.part1.json", &first.to_string());
+    let request = LocalLintRequest::new(root.path(), &[]);
+    write(
+        root.path(),
+        "tests/checkout.part2.json",
+        &second.to_string(),
+    );
+    assert_eq!(run_local_lint(&request), 0);
+
+    for exemption in [
+        json!([{"criterion_id": "send", "reason": " "}]),
+        json!([{"criterion_id": "unknown", "reason": "Verified manually."}]),
+        json!([]),
+    ] {
+        second["check_exemptions"] = exemption;
+        write(
+            root.path(),
+            "tests/checkout.part2.json",
+            &second.to_string(),
+        );
+        assert_eq!(run_local_lint(&request), 1, "{second}");
+    }
+}
+
+#[test]
 fn misplaced_test_prompt_reports_the_declaration_location() {
     let dir = tempdir().unwrap();
     let root = dir.path();

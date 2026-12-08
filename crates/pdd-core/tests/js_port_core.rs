@@ -876,7 +876,7 @@ fn proto_keys_are_plain_data_and_shorthand_criterion_ids_bind_everywhere() {
     let raw = json!({
         "entry_path": "prompts/app.prompt.md",
         "seeds": {"base": {"ok": 1}},
-        "criteria_scope": ["1", 2],
+        "criteria_scope": ["1", "2"],
         "check_exemptions": [{"criterion_id": "2: Second rule", "reason": "covered separately"}],
         "steps": [{
             "id": "s1", "op": "render",
@@ -895,7 +895,10 @@ fn proto_keys_are_plain_data_and_shorthand_criterion_ids_bind_everywhere() {
     .unwrap();
     assert!(res.refusal().is_none(), "{:?}", res.refusal());
     let first = criterion_content_id("First rule.", "user_stories/app.md");
+    let second = criterion_content_id("Second rule.", "user_stories/app.md");
     let doc = res.doc();
+    assert_eq!(doc["criteria_scope"], json!([first, second]));
+    assert_eq!(doc["check_exemptions"][0]["criterion_id"], json!(second));
     assert_eq!(
         doc["steps"][0]["simulation_overrides"][0]["criterion_id"],
         json!(first)
@@ -1320,6 +1323,76 @@ fn fake_example_scenarios_compile_to_replayable_v1_checks() {
                         .starts_with("ac-sha256-"),
                     "fake-{name}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_coverage_requires_an_exact_check_for_every_claim() {
+    use pdd_core::discovery::preflight::{preflight_test_doc, PreflightCache};
+    use pdd_core::workspace::WorkspacePolicy;
+    use std::collections::{HashMap, HashSet};
+
+    const STORY: &str = "user_stories/checkout.md";
+    const PROMPT: &str = "prompts/checkout.prompt.md";
+    let root = repo_with(&[
+        (STORY, "# Checkout\n\n## Acceptance criteria\n\n1. Prints the receipt.\n2. Exits successfully.\n".into()),
+        (PROMPT, "# Checkout\n\nPrint the receipt.\n".into()),
+    ]);
+    let visible: HashSet<String> = [STORY, PROMPT].into_iter().map(str::to_owned).collect();
+    let mut cache = PreflightCache::default();
+    let mut files = HashMap::new();
+    for checked in 1..4 {
+        for scoped in 1..4 {
+            for exempted in 0..4 {
+                let ids = |mask| {
+                    (0..2)
+                        .filter(move |index| mask & (1 << index) != 0)
+                        .map(|index| format!("AC{}", index + 1))
+                };
+                let doc = json!({
+                    "schema_version": "prompt-runtime.program-scenario.v1",
+                    "story_path": STORY,
+                    "criteria": ["AC1", "AC2"],
+                    "criteria_scope": ids(scoped).collect::<Vec<_>>(),
+                    "check_exemptions": ids(exempted).map(|id| json!({"criterion_id": id, "reason": "Verified manually."})).collect::<Vec<_>>(),
+                    "initial_world": {},
+                    "steps": [{
+                        "step_id": "checkout", "entry_path": PROMPT, "operation": "run", "input": {},
+                        "checks": ids(checked).map(|id| json!({
+                            "criterion_id": id, "target": "result", "path": "/ok", "op": "equals", "value": true
+                        })).collect::<Vec<_>>()
+                    }]
+                });
+                let result = preflight_test_doc(
+                    root.path(),
+                    &visible,
+                    &WorkspacePolicy::default(),
+                    "tests/checkout.part1.json",
+                    Some(STORY),
+                    Some(&doc),
+                    1,
+                    None,
+                    None,
+                    true,
+                    false,
+                    &mut cache,
+                    &mut files,
+                );
+                if scoped & !checked == 0 {
+                    assert!(result.refusals.is_empty(), "{doc}: {:?}", result.refusals);
+                    let coverage = result.coverage.unwrap();
+                    assert_eq!(
+                        coverage.unchecked(STORY).is_none(),
+                        checked | exempted == 3,
+                        "{doc}"
+                    );
+                } else {
+                    assert_eq!(result.refusals[0].section(), "criteria_scope", "{doc}");
+                    assert_eq!(result.refusals[0].code(), "unchecked-criteria", "{doc}");
+                    assert!(result.coverage.is_none(), "{doc}");
+                }
             }
         }
     }
