@@ -30,6 +30,7 @@ pub struct VerifyPathRecipe {
     id: String,
     name: String,
     scope: Option<String>,
+    cross_part: Option<bool>,
     tier: Option<String>,
     when: Vec<String>,
     matchers: Vec<GlobMatcher>,
@@ -48,6 +49,10 @@ impl VerifyPathRecipe {
 
     pub fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
+    }
+
+    pub fn cross_part(&self) -> Option<bool> {
+        self.cross_part
     }
 
     pub fn tier(&self) -> Option<&str> {
@@ -516,6 +521,19 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
                         }
                     }
 
+                    let mut cross_part = None;
+                    if let Some(cp_val) = obj.get("cross_part") {
+                        match cp_val.as_bool() {
+                            Some(b) => cross_part = Some(b),
+                            None => {
+                                errors.push(format!(
+                                    "{source_path}: verify.paths[\"{id}\"].cross_part must be a boolean."
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+
                     let mut tier = None;
                     if let Some(tier_val) = obj.get("tier") {
                         let norm_tier = tier_val
@@ -575,6 +593,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
                         id: id.to_string(),
                         name,
                         scope,
+                        cross_part,
                         tier,
                         when: when_list,
                         matchers: compiled_matchers,
@@ -1415,55 +1434,102 @@ fn list_multi_part_candidate_subdirs(real_root: &Path) -> Vec<String> {
     Vec::new()
 }
 
-fn recipe_covers_cross_part_integration(
-    recipe: &VerifyPathRecipe,
+fn recipe_covers_cross_part_integration(recipe: &VerifyPathRecipe) -> bool {
+    if let Some(cp) = recipe.cross_part() {
+        return cp;
+    }
+    recipe.scope().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "integration" | "cross-part" | "cross_part" | "journey"
+        )
+    })
+}
+
+fn extract_declared_contract_paths(plan_text: &str, map_text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for text in [plan_text, map_text] {
+        if text.is_empty() {
+            continue;
+        }
+        let (heading_opt, rows, _) = parse_section_table_rows(text, "Boundaries", true);
+        if let Some(heading) = heading_opt {
+            let contract_idx = heading
+                .iter()
+                .position(|c| matches!(c.to_ascii_lowercase().as_str(), "contract" | "contracts"));
+            if let Some(idx) = contract_idx {
+                for cells in &rows {
+                    if let Some(cell) = cells.get(idx) {
+                        for tok in csv(cell) {
+                            let cleaned = clean(&tok);
+                            let trimmed = cleaned
+                                .strip_prefix("./")
+                                .unwrap_or(&cleaned)
+                                .trim_end_matches('/');
+                            let low = trimmed.to_ascii_lowercase();
+                            if low.is_empty() || matches!(low.as_str(), "-" | "*" | "all") {
+                                continue;
+                            }
+                            if seen.insert(low.clone()) {
+                                paths.push(low);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn is_cross_part_contract_file(file_path: &str, declared_contracts: &[String]) -> bool {
+    let clean_f = file_path
+        .trim()
+        .strip_prefix("./")
+        .unwrap_or(file_path.trim());
+    if clean_f.is_empty() {
+        return false;
+    }
+    let low_f = clean_f.to_ascii_lowercase();
+    if low_f.starts_with("product/contracts/") {
+        return true;
+    }
+    for cp in declared_contracts {
+        if cp.contains('*') || cp.contains('?') {
+            if compile_glob_matcher(cp).is_some_and(|m| m.matches(&low_f)) {
+                return true;
+            }
+        } else if low_f == *cp || low_f.starts_with(&format!("{cp}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn focused_diff_requires_cross_part_integration(
+    changed_surfaces: &[String],
+    touched_contract_files: &[String],
     parts: &[String],
     folder_by_part: &HashMap<String, String>,
 ) -> bool {
-    static SCOPE_RE: OnceLock<Regex> = OnceLock::new();
-    static LABEL_RE: OnceLock<Regex> = OnceLock::new();
-    static PLAN_GLOB_RE: OnceLock<Regex> = OnceLock::new();
-    let scope_re = SCOPE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:integration|cross[-_]?part|journey|e2e|end[-_]?to[-_]?end)$")
-            .expect("valid")
-    });
-    let label_re = LABEL_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:integration|cross[-_\s]?part|journey|end[-_\s]?to[-_\s]?end|e2e)\b")
-            .expect("valid")
-    });
-    let plan_glob_re = PLAN_GLOB_RE
-        .get_or_init(|| Regex::new(r"(?i)(?:^|/)product/(?:plan\.md|\*+)").expect("valid"));
-
-    if recipe.scope().is_some_and(|s| scope_re.is_match(s.trim())) {
+    if !touched_contract_files.is_empty() {
         return true;
     }
-    if label_re.is_match(&format!("{} {}", recipe.id(), recipe.name())) {
-        return true;
+    if changed_surfaces.is_empty() {
+        return false;
     }
-    if recipe
-        .when()
-        .iter()
-        .any(|g| plan_glob_re.is_match(g.trim()))
-    {
-        return true;
-    }
-
-    let mut covered_parts = HashSet::new();
-    for part in parts {
-        let part_re = Regex::new(&format!(r"(?i)(?:^|/){}(?:/|$)", regex::escape(part))).ok();
-        let folder_re = folder_by_part
-            .get(part)
-            .and_then(|f| Regex::new(&format!(r"(?i)(?:^|/){}(?:/|$)", regex::escape(f))).ok());
-        let hits = recipe.when().iter().any(|g| {
-            let clean_g = g.trim().strip_prefix("./").unwrap_or(g.trim());
-            part_re.as_ref().is_some_and(|r| r.is_match(clean_g))
-                || folder_re.as_ref().is_some_and(|r| r.is_match(clean_g))
-        });
-        if hits {
-            covered_parts.insert(part.as_str());
+    let mut touched_parts = HashSet::new();
+    for surf in changed_surfaces {
+        let surf_parts = surface_matching_parts(surf, parts, folder_by_part);
+        if surf_parts.is_empty() {
+            return true;
+        }
+        for p in surf_parts {
+            touched_parts.insert(p);
         }
     }
-    covered_parts.len() >= 2
+    touched_parts.len() >= 2
 }
 
 fn extract_wired_boundary_parts(plan_text: &str, map_text: &str) -> HashSet<String> {
@@ -1570,6 +1636,15 @@ fn surfaces_exempt_from_integration(
     false
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MultiPartGuardOptions<'a> {
+    pub executed_proved_ids: Option<&'a HashSet<String>>,
+    pub changed_surfaces: Option<&'a [String]>,
+    pub touched_files: Option<&'a [String]>,
+    pub matched_outcomes: Option<&'a BTreeMap<String, String>>,
+    pub focused: bool,
+}
+
 /// `matched_outcomes` maps each matched `verify.paths` recipe that did not prove to
 /// its outcome: `withheld` (the caller chose not to run it, for example because of
 /// untrusted script edits), `missing-capabilities`, `failed`, `interrupted` or
@@ -1581,6 +1656,24 @@ pub fn inspect_multi_part_integration_guard(
     executed_proved_ids: Option<&HashSet<String>>,
     changed_surfaces: Option<&[String]>,
     matched_outcomes: Option<&BTreeMap<String, String>>,
+) -> MultiPartGuardResult {
+    inspect_multi_part_integration_guard_with_options(
+        root,
+        verify_config,
+        &MultiPartGuardOptions {
+            executed_proved_ids,
+            changed_surfaces,
+            touched_files: None,
+            matched_outcomes,
+            focused: false,
+        },
+    )
+}
+
+pub fn inspect_multi_part_integration_guard_with_options(
+    root: &Path,
+    verify_config: &VerifyConfig,
+    opts: &MultiPartGuardOptions<'_>,
 ) -> MultiPartGuardResult {
     let clean_res = MultiPartGuardResult {
         applicable: false,
@@ -1634,29 +1727,63 @@ pub fn inspect_multi_part_integration_guard(
         };
     }
 
+    let declared_contracts = extract_declared_contract_paths(&plan_text, &map_text);
+    let mut touched_contract_set: BTreeSet<String> = BTreeSet::new();
+    for file in opts
+        .touched_files
+        .unwrap_or(&[])
+        .iter()
+        .chain(opts.changed_surfaces.unwrap_or(&[]).iter())
+    {
+        if is_cross_part_contract_file(file, &declared_contracts) {
+            let clean_f = file.trim().strip_prefix("./").unwrap_or(file.trim());
+            touched_contract_set.insert(clean_f.to_string());
+        }
+    }
+    let touched_contract_files: Vec<String> = touched_contract_set.into_iter().collect();
+
+    if opts.focused {
+        let surfaces = opts.changed_surfaces.unwrap_or(&[]);
+        if !focused_diff_requires_cross_part_integration(
+            surfaces,
+            &touched_contract_files,
+            &parts,
+            &folder_by_part,
+        ) {
+            return MultiPartGuardResult {
+                applicable: true,
+                parts,
+                covered: true,
+                reasons: Vec::new(),
+            };
+        }
+    }
+
     let integration_recipes: Vec<&VerifyPathRecipe> = verify_config
         .paths()
         .iter()
-        .filter(|r| recipe_covers_cross_part_integration(r, &parts, &folder_by_part))
+        .filter(|r| recipe_covers_cross_part_integration(r))
         .collect();
     if integration_recipes.is_empty() {
-        if let Some(surfaces) = changed_surfaces {
-            if !surfaces.is_empty() {
-                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
-                if surfaces_exempt_from_integration(
-                    surfaces,
-                    &parts,
-                    &folder_by_part,
-                    &wired_parts,
-                    &integration_recipes,
-                    verify_config.integration_exclude_parts(),
-                ) {
-                    return MultiPartGuardResult {
-                        applicable: true,
-                        parts,
-                        covered: true,
-                        reasons: Vec::new(),
-                    };
+        if touched_contract_files.is_empty() {
+            if let Some(surfaces) = opts.changed_surfaces {
+                if !surfaces.is_empty() {
+                    let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
+                    if surfaces_exempt_from_integration(
+                        surfaces,
+                        &parts,
+                        &folder_by_part,
+                        &wired_parts,
+                        &integration_recipes,
+                        verify_config.integration_exclude_parts(),
+                    ) {
+                        return MultiPartGuardResult {
+                            applicable: true,
+                            parts,
+                            covered: true,
+                            reasons: Vec::new(),
+                        };
+                    }
                 }
             }
         }
@@ -1667,7 +1794,7 @@ pub fn inspect_multi_part_integration_guard(
                 parts.join(", ")
             ),
             &format!(
-                "Add a verify.paths recipe in pdd.json with \"scope\": \"integration\" (covering {} or product/plan.md) that runs an unmocked cross-part integration test",
+                "Add a verify.paths recipe in pdd.json with \"scope\": \"integration\" (or \"scope\": \"cross-part\" / \"cross_part\": true) covering {} that runs an unmocked cross-part integration test",
                 first_two.join(" and ")
             ),
             "pdd prove",
@@ -1682,29 +1809,35 @@ pub fn inspect_multi_part_integration_guard(
         };
     }
 
-    if let (Some(proved_ids), Some(surfaces)) = (executed_proved_ids, changed_surfaces) {
-        if !surfaces.is_empty() {
+    if let Some(proved_ids) = opts.executed_proved_ids {
+        let surfaces = opts.changed_surfaces.unwrap_or(&[]);
+        if !surfaces.is_empty() || !touched_contract_files.is_empty() {
             let integration_ids: Vec<&str> = integration_recipes.iter().map(|r| r.id()).collect();
             let ran_integration = integration_ids.iter().any(|id| proved_ids.contains(*id));
             if !ran_integration {
-                let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
-                if surfaces_exempt_from_integration(
-                    surfaces,
-                    &parts,
-                    &folder_by_part,
-                    &wired_parts,
-                    &integration_recipes,
-                    verify_config.integration_exclude_parts(),
-                ) {
-                    return MultiPartGuardResult {
-                        applicable: true,
-                        parts,
-                        covered: true,
-                        reasons: Vec::new(),
-                    };
+                if touched_contract_files.is_empty() && !surfaces.is_empty() {
+                    let wired_parts = extract_wired_boundary_parts(&plan_text, &map_text);
+                    if surfaces_exempt_from_integration(
+                        surfaces,
+                        &parts,
+                        &folder_by_part,
+                        &wired_parts,
+                        &integration_recipes,
+                        verify_config.integration_exclude_parts(),
+                    ) {
+                        return MultiPartGuardResult {
+                            applicable: true,
+                            parts,
+                            covered: true,
+                            reasons: Vec::new(),
+                        };
+                    }
                 }
-                let outcome_of =
-                    |id: &str| matched_outcomes.and_then(|m| m.get(id)).map(String::as_str);
+                let outcome_of = |id: &str| {
+                    opts.matched_outcomes
+                        .and_then(|m| m.get(id))
+                        .map(String::as_str)
+                };
                 let withheld: Vec<&str> = integration_ids
                     .iter()
                     .copied()
@@ -1756,13 +1889,23 @@ pub fn inspect_multi_part_integration_guard(
                         reasons,
                     };
                 }
-                let detail = format_teaching_detail(
-                    &format!(
+                let invariant = if !surfaces.is_empty() {
+                    format!(
                         "multi-part product ({}) changed production surfaces ({}) without executing a passing cross-part integration recipe ({})",
                         parts.join(", "),
                         surfaces.join(", "),
                         integration_ids.join(", ")
-                    ),
+                    )
+                } else {
+                    format!(
+                        "multi-part product ({}) changed cross-part contract boundary ({}) without executing a passing cross-part integration recipe ({})",
+                        parts.join(", "),
+                        touched_contract_files.join(", "),
+                        integration_ids.join(", ")
+                    )
+                };
+                let detail = format_teaching_detail(
+                    &invariant,
                     "Expand the cross-part integration recipe `when` globs in pdd.json so it executes for touched product surfaces",
                     "pdd prove",
                 );

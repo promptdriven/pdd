@@ -21,8 +21,9 @@ use crate::stuck_watch::{
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
     classify_recipe_tier, detect_host_capabilities, format_proof_tiers_line,
-    inspect_multi_part_integration_guard, load_verify_config, match_verify_paths_with_context,
-    summarize_proof_tiers, MatchVerifyPathsContext, ProofTierPathInput, ProofTierTestInput,
+    inspect_multi_part_integration_guard_with_options, load_verify_config,
+    match_verify_paths_with_context, summarize_proof_tiers, MatchVerifyPathsContext,
+    MultiPartGuardOptions, ProofTierPathInput, ProofTierTestInput,
 };
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
@@ -1553,12 +1554,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         };
         recipe_outcomes.insert(p.id.clone(), outcome);
     }
-    let multi_part = inspect_multi_part_integration_guard(
+    let multi_part = inspect_multi_part_integration_guard_with_options(
         &root,
         &base_verify,
-        Some(&proved_ids),
-        Some(matched_res.changed_surfaces()),
-        Some(&recipe_outcomes),
+        &MultiPartGuardOptions {
+            executed_proved_ids: Some(&proved_ids),
+            changed_surfaces: Some(matched_res.changed_surfaces()),
+            touched_files: Some(diff.touched_files()),
+            matched_outcomes: Some(&recipe_outcomes),
+            focused: opts.focused,
+        },
     );
     if multi_part.applicable() && !multi_part.covered() {
         not_proved_reasons.extend(multi_part.reasons().iter().cloned());
