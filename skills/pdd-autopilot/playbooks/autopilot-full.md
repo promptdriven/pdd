@@ -18,10 +18,11 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
     df -Pk .. | awk -v cpu_load="$load" -v cores="$cores" -v ram="${ram:-0}" 'NR == 2 {
       gb = $4 / 1048576; pct = 100 - $5
       printf "disk %.0f GB (%d%%) free, RAM %d%% free, load %.2f on %d cores\n", gb, pct, ram, cpu_load, cores
-      exit !(gb >= 10 && pct >= 15 && ram >= 20 && cpu_load <= cores) }'   # load is a reserved word in gawk
+      exit !((gb >= 30 || (gb >= 10 && pct >= 15)) && ram >= 20 && cpu_load <= cores) }'   # load is a reserved word in gawk
   }
   ```
-  The limits are: free disk at least 10 GB and at least 15%, free RAM at least 20%, and a 1-minute load average no higher than the core count. When `WORKFLOW.md` has a `resources:` block, its `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`, and `max_cpu_load` apply too.
+  The limits are: free disk at least 30 GB (or at least 10 GB and 15%), free RAM at least 20%, and a 1-minute load average no higher than the core count. When `WORKFLOW.md` has a `resources:` block, its `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`, and `max_cpu_load` apply too.
+- **Provider fallback ladder (zero RC spend).** When a preferred provider pool is cooling or rate-limited (check `pdd accounts`), automatically fall back down the ready pool ladder (`codex` → `claude` → `agy`) rather than stalling or spending Reset Credits (RC). Never spend RC to wake a cooling pool. Always preserve `worker_family != reviewer_family` when choosing the reviewer pool after a fallback (for example, if the worker falls back from `codex` (`openai`) to `claude` (`anthropic`), pick a ready reviewer from `agy` (`google`) or `codex` (`openai`)). If no different-family pool is ready, keep the verdict `same-family` and stop at merge-ready.
 - **Heavy runs share 1–2 slots.** Builds, full test suites, and emulators run in a slot, even when more workers edit in parallel. Use 1 slot, or 2 on a machine with at least 16 cores. The slots are for the whole machine, so they live in `state_root`, not in one run:
   ```sh
   heavy() {   # heavy cargo test --locked: run a command in a free slot
@@ -57,7 +58,7 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
 
    Never treat a file as unowned only because `pdd owner` prints `no owner`. Check `prompts/` by name too.
 3. **Build** inside the limits of the [Code Space policy](#code-space-policy). A regression unit starts with its postmortem ([Regression units](#regression-units)). PDD and prompt repos: change the owning prompt or Story first. When the `pdd` skill is installed, follow its method. Plain repos: write a failing test first, fix, then see it pass.
-4. **Live Proof.** Run the real surface BEFORE (a detached worktree at `origin/<base>`) and AFTER (this branch), with the recipe that fits the diff in Lane 2 of [review-swarm](review-swarm.md). Keep the commands and outputs for the PR body. Mocks and unit tests alone are not live proof.
+4. **Live Proof.** Run the real surface BEFORE (a detached worktree at `origin/<base>`) and AFTER (this branch), with the recipe that fits the diff in Lane 2 of [review-swarm](review-swarm.md). Persist raw BEFORE output to `$RUN/live-<PR>-before/out.txt` and AFTER output to `$RUN/live-<PR>-after/out.txt` — including for Prompt-Space-only PRs (`pdd test` and `pdd <PROMPT.md|STORY>` / `--serve`) — so Lane 3's blind reviewer verifies the saved receipts rather than untrusted PR-body text. Mocks and unit tests alone are not live proof.
 5. **Break-It (owner self-check).** The review swarm repeats it independently.
    1. **Deliberate-Break Probe:** undo the fix (keep the new test) and run the new test. It must fail for the reason the issue describes.
    2. Restore the fix and run the test again. It must pass.
@@ -103,16 +104,18 @@ A unit is a regression unit when its triage verdict has `regression: true` (see 
 
 | Value | Behavior |
 |---|---|
-| `on_demand` | Stay in Prompt Space: `PRD.md` (when it exists) → `prompts/` → `user_stories/` → `.ui.svg` mockups → `tests/*.json`, then `pdd lint`, `pdd test`, and a live preview (`pdd <STORY>` or `pdd <STORY> --serve`). Open a Prompt Space PR and stop until a person approves Code Space. |
+| `on_demand` | Stay in Prompt Space on executable `*.prompt.md` files: `PRD.md` (when it exists) → `prompts/` → `user_stories/` → `.ui.svg` mockups → `tests/*.json`. Workers MUST actually run `pdd lint`, run `pdd test` (creating a Story under `user_stories/` and compact `tests/*.json` when none exists yet — normal `pdd test` spends **0 Reset Credits (RC)**), and run the prompt live in the PDD Simulator (`pdd <PROMPT.md|STORY>`, or `pdd <STORY> --serve` for UI). Never stop after prose edits + `pdd lint` alone. Open a Prompt Space PR using `Refs #<N>` (never `Closes #<N>`) and stop until a person approves Code Space. |
 | `auto` | (a) Pure code bug where the prompt is already right, or a file no prompt owns → go straight to Code Space. (b) Clear bug or settled feature where Code Space exists → Prompt Space first (`pdd lint` + `pdd test`), then continue to Code Space in the same PR. (c) New product surface, a UX or API fork, or a breaking contract → stop after Prompt Space with a demo and a `gates.md` entry. |
 | `always` | Always go Prompt Space → Code Space in one PR. Stop only for a real product or security blocker. |
 
 When a `pdd` step cannot run, do the rest and say why under `Not proved:`:
 
+- **Legacy `*.prompt` files:** `code_space: on_demand` applies to executable modern `*.prompt.md` files. Because `pdd lint` and `pdd test` do not parse legacy `*.prompt` files (`pdd lint --diff` warns on them), either migrate the legacy file to `.prompt.md` first or run with `code_space: auto` (Prompt + Code + native tests) so the change is verified end-to-end.
+- **No RC spend on `pdd test`:** Normal `pdd test` (and `pdd test --jit`) does **not** spend Reset Credits (RC). Do not skip `pdd test` out of RC caution.
 - `pdd` not installed → edit prompts and Stories by hand, run the repository's tests, and write `Not proved: pdd CLI not installed`.
 - Read the `pdd lint` warnings, not only its exit code. Fix a warning such as `story-unbound-criteria` (a criterion with no check), or explain it in the PR.
 - Repeated Prompt Space Checks: use `pdd test --jit` when this `pdd` has it. Steps with a validated local artifact run on this machine with no AI call. When it exits 2 or 5 (no Node.js 22+, no Client JIT runtime, or an older `pdd`), run plain `pdd test`.
-- Large monorepos may use a sparse worktree for Prompt Space work (`git worktree add --no-checkout`, then `git sparse-checkout set prompts user_stories tests PRD.md` and `git checkout`). It is fast, small, and cannot edit code. When prompts link to files outside those folders, use a full checkout: `pdd lint` reports links to files that are not checked out as broken.
+- **Hybrid sparse-checkout safety:** Never use sparse checkout (`git sparse-checkout set prompts user_stories tests PRD.md`) on hybrid repositories where prompts link or reference code targets outside `prompts/` (such as `src/`, `crates/`, or `packages/`): stripping referenced code files causes `pdd lint` to report broken links and missing ownership targets. Always use a full checkout on hybrid repos; reserve sparse worktrees strictly for pure Prompt-Space-only monorepos whose prompts have zero links to external code paths.
 - `pdd test` or a live preview needs an interpreter sign-in that this machine lacks → run `pdd lint` and the repository's tests, and write `Not proved: hosted pdd test (no interpreter sign-in)`.
 
 Plain repos have no Prompt Space. They skip this table and use test-first fixes plus real-surface proof.
@@ -138,7 +141,7 @@ Lines: +<added> / -<removed>
 
 A regression unit adds `- **Regression:** prior #<P>: <why that fix failed>` after `Live Proof:`. When a live proof needs production credentials or an interactive human sign-in, do not run it: name it under `Not proved:` and add a line to `gates.md`. Unit tests never stand in for a live proof.
 
-Write one closing line (`Closes #N` or `Fixes #N`) for each issue in the unit, including a duplicate whose expected result the fix covers in full. The Lead replaces `pending` with the verdict after [review-swarm](review-swarm.md): `- **Blind Review:** <VERDICT> (<family>) at <short_sha>`, for example `- **Blind Review:** SHIP (anthropic) at 1a2b3c4`. `<family>` is the reviewer's model family, or `same-family`. Publish it with:
+Write one closing line (`Closes #N` or `Fixes #N`) for each issue that the PR resolves completely in Code Space, including a duplicate whose expected result the fix covers in full. **For Prompt-Space-only PRs under `code_space: on_demand`, write `Refs #<N>` — never `Closes #<N>` or `Fixes #<N>`** — so merging a Prompt-Space PR never auto-closes an unresolved Code-Space bug before code lands. The Lead replaces `pending` with the verdict after [review-swarm](review-swarm.md): `- **Blind Review:** <VERDICT> (<family>) at <short_sha>`, for example `- **Blind Review:** SHIP (anthropic) at 1a2b3c4`. `<family>` is the reviewer's model family, or `same-family`. Publish it with:
 
 ```sh
 gh pr view <PR> --json body -q .body \

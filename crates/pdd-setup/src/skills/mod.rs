@@ -102,17 +102,61 @@ enum RetiredKind {
     Symlink,
 }
 
-fn version_parts(version: &str) -> [u64; 3] {
+fn parse_semver(version: &str) -> ([u64; 3], Option<&str>) {
+    let without_build = version.split('+').next().unwrap_or(version).trim();
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        _ => (without_build, None),
+    };
     let mut parts = [0u64; 3];
-    for (idx, seg) in version.split('.').take(3).enumerate() {
+    for (idx, seg) in core.split('.').take(3).enumerate() {
         let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
         parts[idx] = digits.parse().unwrap_or(0);
     }
-    parts
+    (parts, pre)
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let a_num = !sa.is_empty() && sa.bytes().all(|c| c.is_ascii_digit());
+                let b_num = !sb.is_empty() && sb.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => {
+                        let na = sa.parse::<u128>().unwrap_or(0);
+                        let nb = sb.parse::<u128>().unwrap_or(0);
+                        na.cmp(&nb)
+                    }
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => sa.cmp(sb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    version_parts(a).cmp(&version_parts(b))
+    let (pa, pre_a) = parse_semver(a);
+    let (pb, pre_b) = parse_semver(b);
+    match pa.cmp(&pb) {
+        std::cmp::Ordering::Equal => match (pre_a, pre_b) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(sa), Some(sb)) => compare_prerelease(sa, sb),
+        },
+        other => other,
+    }
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
@@ -220,13 +264,31 @@ fn copy_state(dest: &Path, version: &str, sum: &str) -> Result<CopyState, String
         return Ok(CopyState::Keep);
     }
     if has_marker_file(dest)? {
+        let frontmatter_ver = skill_frontmatter_version(dest);
         let Ok(raw) = fs::read_to_string(dest.join(MARKER)) else {
+            if frontmatter_ver
+                .as_deref()
+                .is_some_and(|fv| compare_versions(fv, version) == std::cmp::Ordering::Greater)
+            {
+                return Ok(CopyState::Keep);
+            }
             return Ok(CopyState::Update);
         };
         let Ok(marker) = serde_json::from_str::<Value>(&raw) else {
+            if frontmatter_ver
+                .as_deref()
+                .is_some_and(|fv| compare_versions(fv, version) == std::cmp::Ordering::Greater)
+            {
+                return Ok(CopyState::Keep);
+            }
             return Ok(CopyState::Update);
         };
-        let mver = marker.get("version").and_then(Value::as_str).unwrap_or("");
+        let mver = marker
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or(frontmatter_ver.as_deref())
+            .unwrap_or("");
         let mdig = marker.get("digest").and_then(Value::as_str).unwrap_or("");
         let ord = compare_versions(mver, version);
         return Ok(
@@ -352,10 +414,21 @@ fn copy_skill(skill: &BundledSkill, parent: &Path, version: &str) -> Result<Path
 fn found_state(dir: &Path, version: &str, sum: &str) -> Option<(String, Option<String>)> {
     match fs::read_to_string(dir.join(MARKER)) {
         Ok(text) => {
+            let frontmatter_ver = skill_frontmatter_version(dir);
             let Ok(marker) = serde_json::from_str::<Value>(&text) else {
-                return Some(("differs".to_string(), None));
+                if frontmatter_ver
+                    .as_deref()
+                    .is_some_and(|fv| compare_versions(fv, version) == std::cmp::Ordering::Greater)
+                {
+                    return None;
+                }
+                return Some(("differs".to_string(), frontmatter_ver));
             };
-            let mver = marker.get("version").and_then(Value::as_str);
+            let mver = marker
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or(frontmatter_ver.as_deref());
             let mdig = marker.get("digest").and_then(Value::as_str).unwrap_or("");
             let ord = compare_versions(mver.unwrap_or(""), version);
             if ord == std::cmp::Ordering::Less {
@@ -809,7 +882,22 @@ pub fn setup_skills(opts: &SetupSkillsOptions<'_>) -> Result<Vec<AgentSkillSetup
     Ok(results)
 }
 
+fn read_sync_state_version(sync_file: &Path) -> Option<String> {
+    let raw = fs::read_to_string(sync_file).ok()?;
+    let v = serde_json::from_str::<Value>(&raw).ok()?;
+    v.get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 fn write_sync_state(sync_file: &Path, version: &str) {
+    if read_sync_state_version(sync_file)
+        .as_deref()
+        .is_some_and(|existing| compare_versions(existing, version) == std::cmp::Ordering::Greater)
+    {
+        return;
+    }
     let payload = format!("{}\n", serde_json::json!({ "version": version }));
     let _ = write_atomic_private(sync_file, payload.as_bytes(), 0o700, 0o600);
 }
@@ -833,17 +921,15 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         }
     };
     let sync_file = resolved_state_root.join("skills-sync.json");
-    if !opts.force {
-        if let Ok(raw) = fs::read_to_string(&sync_file) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if v.get("version").and_then(Value::as_str) == Some(version.as_str()) {
-                    return SyncSkillsOutcome {
-                        updated: Vec::new(),
-                        errors: Vec::new(),
-                    };
-                }
-            }
-        }
+    if !opts.force
+        && read_sync_state_version(&sync_file)
+            .as_deref()
+            .is_some_and(|synced| compare_versions(synced, &version) != std::cmp::Ordering::Less)
+    {
+        return SyncSkillsOutcome {
+            updated: Vec::new(),
+            errors: Vec::new(),
+        };
     }
 
     let ctx = RetiredCtx {
@@ -1138,5 +1224,211 @@ fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn make_pkg(root: &Path, version: &str, body_tag: &str) -> PathBuf {
+        let pkg = root.join(format!("pkg-{version}-{body_tag}"));
+        fs::create_dir_all(pkg.join("skills/pdd")).unwrap();
+        fs::create_dir_all(pkg.join("skills/pdd-autopilot")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            format!("{{\"name\":\"@promptdriven/pdd\",\"version\":\"{version}\"}}\n"),
+        )
+        .unwrap();
+        for name in PDD_SKILL_NAMES {
+            fs::write(
+                pkg.join("skills").join(name).join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\nmetadata:\n  pdd-skills: {version}\n---\n{name} {version} {body_tag}\n"
+                ),
+            )
+            .unwrap();
+        }
+        pkg
+    }
+
+    #[test]
+    fn compare_versions_handles_semver_and_prereleases() {
+        assert_eq!(compare_versions("0.1.65", "0.1.66"), Ordering::Less);
+        assert_eq!(compare_versions("0.1.66", "0.1.65"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.66", "0.1.66"), Ordering::Equal);
+        assert_eq!(compare_versions("0.1.66-rc.1", "0.1.66"), Ordering::Less);
+        assert_eq!(compare_versions("0.1.66", "0.1.66-rc.1"), Ordering::Greater);
+        assert_eq!(
+            compare_versions("0.1.66-rc.2", "0.1.66-rc.10"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("0.1.66-alpha.1", "0.1.66-beta.1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("0.1.66+build.1", "0.1.66+build.2"),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn sync_owned_user_skills_refuses_downgrade_and_allows_upgrade_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let state = root.join("state");
+        let claude_skills = home.join(".claude/skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        let pkg_65 = make_pkg(root, "0.1.65", "old");
+        let pkg_66 = make_pkg(root, "0.1.66", "new");
+        let pkg_66_rc = make_pkg(root, "0.1.66-rc.1", "rc");
+        let pkg_66_alt = make_pkg(root, "0.1.66", "refresh");
+        let env = BTreeMap::new();
+
+        // Install 0.1.66 initially via setup_skills into ~/.claude/skills.
+        let setup_res = setup_skills(&SetupSkillsOptions {
+            package_root: Some(&pkg_66),
+            cwd: root,
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            skills_dir: None,
+            env: &env,
+        })
+        .unwrap();
+        assert!(setup_res.iter().all(|r| r.error.is_none()));
+        assert!(fs::read_to_string(claude_skills.join("pdd/SKILL.md"))
+            .unwrap()
+            .contains("0.1.66 new"));
+
+        // Seed skills-sync.json at 0.1.66.
+        write_sync_state(&state.join("skills-sync.json"), "0.1.66");
+
+        // 1. Running older 0.1.65 binary (force=false AND force=true) MUST NOT downgrade 0.1.66.
+        for force in [false, true] {
+            let outcome = sync_owned_user_skills(&SyncSkillsOptions {
+                package_root: Some(&pkg_65),
+                home: &home,
+                claude_config_dir: None,
+                codex_home: None,
+                state_root: Some(&state),
+                env: &env,
+                force,
+            });
+            assert!(outcome.errors.is_empty());
+            assert!(
+                outcome.updated.is_empty(),
+                "older 0.1.65 must not overwrite 0.1.66 (force={force}): {:?}",
+                outcome.updated
+            );
+            assert!(fs::read_to_string(claude_skills.join("pdd/SKILL.md"))
+                .unwrap()
+                .contains("0.1.66 new"));
+            assert_eq!(
+                read_sync_state_version(&state.join("skills-sync.json")).as_deref(),
+                Some("0.1.66"),
+                "skills-sync.json must not downgrade to 0.1.65"
+            );
+        }
+
+        // 2. Running prerelease 0.1.66-rc.1 MUST NOT downgrade stable 0.1.66.
+        let rc_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: Some(&pkg_66_rc),
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(rc_out.updated.is_empty());
+        assert!(fs::read_to_string(claude_skills.join("pdd/SKILL.md"))
+            .unwrap()
+            .contains("0.1.66 new"));
+
+        // 3. Corrupt marker alongside 0.1.66 SKILL.md MUST NOT downgrade when 0.1.65 runs.
+        fs::write(claude_skills.join("pdd/.pdd-skill.json"), "{broken json").unwrap();
+        let corrupt_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: Some(&pkg_65),
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(corrupt_out.updated.is_empty());
+        assert!(fs::read_to_string(claude_skills.join("pdd/SKILL.md"))
+            .unwrap()
+            .contains("0.1.66 new"));
+
+        // 4. Same-version differing copy (0.1.66 refresh) DOES update.
+        let same_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: Some(&pkg_66_alt),
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(same_out.updated.contains(&claude_skills));
+        assert!(fs::read_to_string(claude_skills.join("pdd/SKILL.md"))
+            .unwrap()
+            .contains("0.1.66 refresh"));
+
+        // 5. Missing bundled skill still installs cleanly.
+        fs::remove_dir_all(claude_skills.join("pdd-autopilot")).unwrap();
+        let missing_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: Some(&pkg_66_alt),
+            home: &home,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state),
+            env: &env,
+            force: true,
+        });
+        assert!(missing_out.updated.contains(&claude_skills));
+        assert!(claude_skills.join("pdd-autopilot/SKILL.md").is_file());
+
+        // 6. Upgrade 0.1.65 -> 0.1.66 succeeds cleanly.
+        let home2 = root.join("home2");
+        let state2 = root.join("state2");
+        fs::create_dir_all(&home2).unwrap();
+        setup_skills(&SetupSkillsOptions {
+            package_root: Some(&pkg_65),
+            cwd: root,
+            home: &home2,
+            claude_config_dir: None,
+            codex_home: None,
+            skills_dir: None,
+            env: &env,
+        })
+        .unwrap();
+        write_sync_state(&state2.join("skills-sync.json"), "0.1.65");
+        let up_out = sync_owned_user_skills(&SyncSkillsOptions {
+            package_root: Some(&pkg_66),
+            home: &home2,
+            claude_config_dir: None,
+            codex_home: None,
+            state_root: Some(&state2),
+            env: &env,
+            force: false,
+        });
+        assert!(up_out.errors.is_empty());
+        assert!(up_out.updated.contains(&home2.join(".claude/skills")));
+        assert!(
+            fs::read_to_string(home2.join(".claude/skills/pdd/SKILL.md"))
+                .unwrap()
+                .contains("0.1.66 new")
+        );
+        assert_eq!(
+            read_sync_state_version(&state2.join("skills-sync.json")).as_deref(),
+            Some("0.1.66")
+        );
     }
 }
