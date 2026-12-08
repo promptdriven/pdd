@@ -818,7 +818,6 @@ fn dispatch_accounts_inner(
                     updated.active(),
                     &crate::wrappers::live_seats::live_session_seats(input.env, now_ms),
                     now_ms,
-                    opt_flag(input.options, "--wide"),
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
