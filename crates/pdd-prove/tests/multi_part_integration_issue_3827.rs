@@ -416,4 +416,45 @@ fn focused_multi_part_and_contract_diffs_still_require_cross_part_integration() 
             .any(|r| r.contains("[multi-part-integration-not-executed]")),
         "mapped part + unattributed surface in --focused must require cross-part integration: {rs_unattr:?}"
     );
+
+    // Case 5: --focused diff deletes a base-declared contract (`contracts/host-app.md`)
+    // while simultaneously replacing its `product/plan.md` boundary declaration with
+    // another existing contract (`contracts/new-app.md`). Checking base + head declarations
+    // must still detect the deleted base boundary and require cross-part integration.
+    let dir_del = tempfile::tempdir().unwrap();
+    let root_del = dir_del.path();
+    let base_del = init_three_part_repo(
+        root_del,
+        json!({
+            "test": "echo suite-ok",
+            "paths": [
+                { "id": "host-e2e", "name": "Host E2E", "when": ["host/**"], "run": "echo host-e2e-ok" },
+                {
+                    "id": "product-cross-part",
+                    "cross_part": true,
+                    "when": ["contracts/never-matches.md"],
+                    "run": "echo cross-part-ok"
+                }
+            ]
+        }),
+    );
+    write_file(root_del, "contracts/new-app.md", "# Replacement Contract\n");
+    fs::remove_file(root_del.join("contracts/host-app.md")).unwrap();
+    write_file(
+        root_del,
+        "product/plan.md",
+        "# Sample Plan\n\n## Boundaries\n| From | To | Contract |\n|---|---|---|\n| app | host | contracts/new-app.md |\n\n## Runs\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| host-1 | host | 1 | H1 | - |\n| app-1 | app | 1 | A1 | host-1 |\n| landing-1 | landing | 1 | L1 | - |\n",
+    );
+    commit_all(root_del, "delete old contract and swap plan boundary");
+
+    let out_del = prove(root_del, &base_del, true);
+    assert_eq!(out_del.exit_code, EXIT_NOT_PROVED, "{:#?}", out_del.receipt);
+    let rs_del = reasons(out_del.receipt.as_ref().expect("receipt"));
+    assert!(
+        rs_del
+            .iter()
+            .any(|r| r.contains("[multi-part-integration-not-executed]"))
+            && rs_del.iter().any(|r| r.contains("contracts/host-app.md")),
+        "deleting base-declared contract while swapping declaration must still trigger guard: {rs_del:?}"
+    );
 }

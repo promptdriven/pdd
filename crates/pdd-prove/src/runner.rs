@@ -1565,6 +1565,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             touched_files: Some(diff.touched_files()),
             matched_outcomes: Some(&recipe_outcomes),
             focused: opts.focused,
+            base_ref: Some(base_sha.as_str()),
         },
     );
     if multi_part.applicable() && !multi_part.covered() {

@@ -307,6 +307,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&host_only),
             matched_outcomes: None,
             focused: true,
+            ..Default::default()
         },
     );
     assert!(
@@ -325,6 +326,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&host_only),
             matched_outcomes: None,
             focused: false,
+            ..Default::default()
         },
     );
     assert!(!res_non_focused.covered());
@@ -351,6 +353,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&two_parts),
             matched_outcomes: None,
             focused: true,
+            ..Default::default()
         },
     );
     assert!(!res_multi.covered());
@@ -377,6 +380,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&product_contract),
             matched_outcomes: None,
             focused: true,
+            ..Default::default()
         },
     );
     assert!(!res_prod_contract.covered());
@@ -400,6 +404,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&boundary_contract),
             matched_outcomes: None,
             focused: true,
+            ..Default::default()
         },
     );
     assert!(!res_boundary_contract.covered());
@@ -429,6 +434,7 @@ fn focused_multi_part_guard_checks_part_crossing_and_contract_boundaries() {
             touched_files: Some(&two_parts),
             matched_outcomes: None,
             focused: true,
+            ..Default::default()
         },
     );
     assert!(

@@ -3,6 +3,7 @@
 use super::{VerifyConfig, VerifyPathRecipe};
 use crate::markdown::{clean, csv, parse_section_table_rows, SHARED_SURFACE_COLS};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::git_exec;
 use pdd_infra::glob_regex::compile_glob_matcher;
 use pdd_infra::redact::format_teaching_detail;
 use regex::Regex;
@@ -51,6 +52,7 @@ pub struct MultiPartGuardOptions<'a> {
     pub touched_files: Option<&'a [String]>,
     pub matched_outcomes: Option<&'a BTreeMap<String, String>>,
     pub focused: bool,
+    pub base_ref: Option<&'a str>,
 }
 
 pub fn recipe_covers_cross_part_integration(recipe: &VerifyPathRecipe) -> bool {
@@ -434,12 +436,13 @@ fn surface_matching_parts(
     let mut matched = Vec::new();
     for part in parts {
         let low_part = part.to_ascii_lowercase();
-        let seg_match = low_surf.split('/').any(|seg| seg == low_part);
-        let folder_match = folder_by_part.get(part).is_some_and(|folder| {
+        let is_match = if let Some(folder) = folder_by_part.get(part).filter(|f| !f.is_empty()) {
             let lf = folder.to_ascii_lowercase();
-            !lf.is_empty() && (low_surf == lf || low_surf.starts_with(&format!("{lf}/")))
-        });
-        if folder_match || seg_match {
+            low_surf == lf || low_surf.starts_with(&format!("{lf}/"))
+        } else {
+            low_surf.split('/').any(|seg| seg == low_part)
+        };
+        if is_match {
             matched.push(low_part);
         }
     }
@@ -508,6 +511,7 @@ pub fn inspect_multi_part_integration_guard(
             touched_files: None,
             matched_outcomes,
             focused: false,
+            base_ref: None,
         },
     )
 }
@@ -570,7 +574,28 @@ pub fn inspect_multi_part_integration_guard_with_options(
     }
 
     let surfaces = opts.changed_surfaces.unwrap_or(&[]);
-    let declared_contracts = extract_declared_contract_paths(&plan_text, &map_text);
+    let mut declared_contracts = extract_declared_contract_paths(&plan_text, &map_text);
+    if let Some(base_ref) = opts.base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let read_git_file = |rel: &str| -> String {
+            let spec = format!("{base_ref}:{rel}");
+            let show = git_exec(&real_root, &["show", &spec]);
+            if show.ok() {
+                show.stdout_utf8()
+            } else {
+                String::new()
+            }
+        };
+        let base_plan = read_git_file("product/plan.md");
+        let base_map = read_git_file("product/map.md");
+        if !base_plan.is_empty() || !base_map.is_empty() {
+            let mut seen: HashSet<String> = declared_contracts.iter().cloned().collect();
+            for cp in extract_declared_contract_paths(&base_plan, &base_map) {
+                if seen.insert(cp.clone()) {
+                    declared_contracts.push(cp);
+                }
+            }
+        }
+    }
     let mut touched_contract_set: BTreeSet<String> = BTreeSet::new();
     for file in opts
         .touched_files

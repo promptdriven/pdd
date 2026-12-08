@@ -14,20 +14,21 @@ use std::fs;
 #[test]
 fn formal_grid_recipe_cross_part_designation_is_strictly_explicit() {
     let cross_part_vals = [None, Some(true), Some(false)];
-    let scopes: &[Option<&str>] = &[
-        None,
-        Some("integration"),
-        Some("cross-part"),
-        Some("cross_part"),
-        Some("journey"),
-        Some("  INTEGRATION  "),
-        Some("Cross-Part"),
-        Some("Cross_Part"),
-        Some("JOURNEY"),
-        Some("e2e"),
-        Some("end-to-end"),
-        Some("unit"),
-        Some("simulated"),
+    // Explicit expected classifications per raw scope spelling (independent of production code).
+    let scopes: &[(Option<&str>, bool)] = &[
+        (None, false),
+        (Some("integration"), true),
+        (Some("cross-part"), true),
+        (Some("cross_part"), true),
+        (Some("journey"), true),
+        (Some("  INTEGRATION  "), true),
+        (Some("Cross-Part"), true),
+        (Some("Cross_Part"), true),
+        (Some("JOURNEY"), true),
+        (Some("e2e"), false),
+        (Some("end-to-end"), false),
+        (Some("unit"), false),
+        (Some("simulated"), false),
     ];
     let labels = [
         ("host-e2e", "Host E2E"),
@@ -37,7 +38,7 @@ fn formal_grid_recipe_cross_part_designation_is_strictly_explicit() {
     ];
 
     for cp in cross_part_vals {
-        for scope in scopes {
+        for &(scope, expected_from_scope) in scopes {
             for (id, name) in labels {
                 let mut entry = json!({
                     "id": id,
@@ -57,15 +58,7 @@ fn formal_grid_recipe_cross_part_designation_is_strictly_explicit() {
                 );
                 assert_eq!(cfg.load_status(), &VerifyLoadStatus::Ok);
                 let recipe = &cfg.paths()[0];
-                let expected = match cp {
-                    Some(b) => b,
-                    None => scope.is_some_and(|s| {
-                        matches!(
-                            s.trim().to_ascii_lowercase().as_str(),
-                            "integration" | "cross-part" | "cross_part" | "journey"
-                        )
-                    }),
-                };
+                let expected = cp.unwrap_or(expected_from_scope);
                 assert_eq!(
                     recipe_covers_cross_part_integration(recipe),
                     expected,
@@ -247,6 +240,23 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
             true,
             false,
         ),
+        // Declared folder precedence: `app/vendor/host/parser.rs` belongs ONLY to `app/`
+        // (does not falsely match `host` by interior segment name), while
+        // `shared/app/parser.rs` belongs to NO declared folder (unattributed -> fail closed).
+        (
+            "declared_folder_precedence_nested_other_part_name",
+            &["app/vendor/host/parser.rs"],
+            &["app/vendor/host/parser.rs"],
+            false,
+            false,
+        ),
+        (
+            "declared_folder_precedence_shared_subdir_is_unattributed",
+            &["shared/app/parser.rs"],
+            &["shared/app/parser.rs"],
+            true,
+            false,
+        ),
     ];
 
     for (label, surfaces_s, touched_s, req_focused, exempt_non_focused) in cases {
@@ -264,6 +274,7 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
                 touched_files: Some(&touched),
                 matched_outcomes: None,
                 focused: true,
+                base_ref: None,
             },
         );
         let f_unexec = inspect_multi_part_integration_guard_with_options(
@@ -275,6 +286,7 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
                 touched_files: Some(&touched),
                 matched_outcomes: None,
                 focused: true,
+                base_ref: None,
             },
         );
         assert_eq!(
@@ -302,6 +314,7 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
                     touched_files: Some(&touched),
                     matched_outcomes: None,
                     focused: false,
+                    base_ref: None,
                 },
             );
             let nf_unexec = inspect_multi_part_integration_guard_with_options(
@@ -313,6 +326,7 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
                     touched_files: Some(&touched),
                     matched_outcomes: None,
                     focused: false,
+                    base_ref: None,
                 },
             );
             assert_eq!(
@@ -328,5 +342,44 @@ fn formal_grid_focused_guard_and_uniform_exemption_invariants() {
                 nf_unexec.reasons()
             );
         }
+    }
+
+    // Empty `## Boundaries` table (no wired parts declared): non-focused single-part
+    // diffs must NOT be silently exempted either with or without an explicit recipe.
+    let dir_empty_b = tempfile::tempdir().unwrap();
+    let root_eb = dir_empty_b.path();
+    fs::create_dir_all(root_eb.join("product")).unwrap();
+    fs::write(
+        root_eb.join("product/map.md"),
+        "# Demo\n\n## Parts\n| Part | Folder | What it is |\n|---|---|---|\n| host | host | Host |\n| landing | landing | Static site |\n",
+    )
+    .unwrap();
+    fs::write(
+        root_eb.join("product/plan.md"),
+        "# Plan\n\n## Runs\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| host-1 | host | 1 | H1 | - |\n| landing-1 | landing | 1 | L1 | - |\n",
+    )
+    .unwrap();
+    let landing_surf = vec!["landing/a.html".to_string()];
+    for (cfg_label, cfg) in [
+        ("without_recipe", &cfg_without_cross),
+        ("with_recipe", &cfg_with_cross),
+    ] {
+        let res = inspect_multi_part_integration_guard_with_options(
+            root_eb,
+            cfg,
+            &MultiPartGuardOptions {
+                executed_proved_ids: Some(&empty_proved),
+                changed_surfaces: Some(&landing_surf),
+                touched_files: Some(&landing_surf),
+                matched_outcomes: None,
+                focused: false,
+                base_ref: None,
+            },
+        );
+        assert!(
+            res.applicable() && !res.covered(),
+            "empty-boundaries non-focused {cfg_label} must require integration: {:?}",
+            res.reasons()
+        );
     }
 }
