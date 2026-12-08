@@ -19,13 +19,22 @@ use tempfile::tempdir;
 
 const GRANT: &str = "pddg_fake_lease_grant";
 const LEASE: &str = "lse_abcdef1234";
+const LEASE_A: &str = "lse_a";
+const LEASE_B: &str = "lse_b";
 const TOKEN_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 
 #[derive(Default)]
 struct Captured {
     leases: Vec<Value>,
     requests: Vec<CapturedRequest>,
-    releases: usize,
+    releases: Vec<String>,
+    pool: Option<Vec<Value>>,
+    gateway_status: Option<u16>,
+    heartbeat_account_id: Option<String>,
+    heartbeat_status: Option<u16>,
+    heartbeats: Vec<String>,
+    list_status: Option<u16>,
+    accepts: usize,
     enrollments: Vec<Value>,
 }
 
@@ -116,12 +125,24 @@ fn handle_http(
     ];
     reader.read_exact(&mut body).unwrap();
     if path.contains("/v1/agy-gateway/") {
-        captured.lock().unwrap().requests.push(CapturedRequest {
-            path,
-            headers,
-            body: String::from_utf8(body).unwrap(),
-            authorization_count,
-        });
+        let status = {
+            let mut cloud = captured.lock().unwrap();
+            cloud.requests.push(CapturedRequest {
+                path,
+                headers,
+                body: String::from_utf8(body).unwrap(),
+                authorization_count,
+            });
+            cloud.gateway_status
+        };
+        if let Some(status) = status {
+            respond_status(
+                socket,
+                status,
+                json!({"error":"synthetic gateway rejection"}),
+            );
+            return;
+        }
         if let Some(ack) = ack {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nfirst\n\n\r\n").unwrap();
             socket.flush().unwrap();
@@ -136,23 +157,70 @@ fn handle_http(
         }
         respond_json(socket, json!({}));
     } else if path == "/v1/accounts/lease" {
-        captured
-            .lock()
-            .unwrap()
-            .leases
-            .push(serde_json::from_slice(&body).unwrap());
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let account = {
+            let mut cloud = captured.lock().unwrap();
+            let account = match &cloud.pool {
+                Some(pool) => pool
+                    .iter()
+                    .rev()
+                    .find(|account| {
+                        if let Some(label) = request["preferred_label"].as_str() {
+                            account["label"] == label
+                        } else {
+                            account["state"] == "ready" && account["limit_reached"] != true
+                        }
+                    })
+                    .cloned(),
+                None => Some(json!({"provider":"agy", "label":"pool"})),
+            };
+            cloud.leases.push(request);
+            account
+        };
+        let Some(account) = account else {
+            respond_json(socket, json!({"state":"all_cooling"}));
+            return;
+        };
+        let id = match account["account_id"].as_str() {
+            Some("acc_a") => LEASE_A,
+            Some("acc_b") => LEASE_B,
+            _ => LEASE,
+        };
         respond_json(
             socket,
             json!({
                 "state": "leased",
-                "account": {"provider":"agy", "label":"pool"},
-                "lease": {"lease_id":LEASE, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
-                    "agy_gateway_url":format!("{origin}/v1/agy-gateway/{LEASE}"), "expires_at":"2099-01-01T00:00:00Z"},
+                "account": account,
+                "lease": {"lease_id":id, "gateway_bearer_token":GRANT, "delivery_mode":"gateway_grant",
+                    "agy_gateway_url":format!("{origin}/v1/agy-gateway/{id}"), "expires_at":"2099-01-01T00:00:00Z"},
             }),
         );
-    } else if path.ends_with("/release") {
-        captured.lock().unwrap().releases += 1;
+    } else if let Some(id) = lease_operation(&path, "/release") {
+        captured.lock().unwrap().releases.push(id.to_owned());
         respond_json(socket, json!({"revoked":true}));
+    } else if let Some(id) = lease_operation(&path, "/heartbeat") {
+        let mut cloud = captured.lock().unwrap();
+        cloud.heartbeats.push(id.to_owned());
+        if let Some(status) = cloud.heartbeat_status {
+            respond_status(
+                socket,
+                status,
+                json!({"error":"synthetic heartbeat rejection"}),
+            );
+        } else {
+            let mut beat =
+                json!({"lease_id":id,"expires_at":"2098-01-01T00:00:00Z","group_verified":false});
+            if let Some(account_id) = &cloud.heartbeat_account_id {
+                beat["account_id"] = json!(account_id);
+            }
+            respond_json(socket, beat);
+        }
+    } else if path == "/v1/accounts/invites/inv_pool_b/accept" {
+        let mut cloud = captured.lock().unwrap();
+        cloud.accepts += 1;
+        let account = pool_account("acc_b", "pool-b");
+        cloud.pool.as_mut().unwrap().push(account.clone());
+        respond_json(socket, json!({"account":account}));
     } else if path == "/v1/accounts" && !body.is_empty() {
         captured
             .lock()
@@ -164,19 +232,38 @@ fn handle_http(
             json!({"account":{"account_id":"test-agy","provider":"agy","label":"fake@example.invalid"}}),
         );
     } else {
-        respond_json(
-            socket,
-            json!({"accounts":[{"account_id":"test-agy","provider":"agy","label":"fake@example.invalid","is_owner":true,"state":"ready"}]}),
-        );
+        let cloud = captured.lock().unwrap();
+        if let Some(status) = cloud.list_status {
+            respond_status(socket, status, json!({"error":"synthetic list rejection"}));
+        } else {
+            let default_accounts = [
+                json!({"account_id":"test-agy","provider":"agy","label":"fake@example.invalid","is_owner":true,"state":"ready"}),
+            ];
+            let accounts = cloud.pool.as_deref().unwrap_or(&default_accounts);
+            respond_json(socket, json!({"accounts": accounts}));
+        }
     }
 }
 
-fn respond_json(mut socket: TcpStream, value: Value) {
-    let data = value.to_string();
-    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data);
+fn lease_operation<'a>(path: &'a str, operation: &str) -> Option<&'a str> {
+    path.strip_prefix("/v1/accounts/leases/")?
+        .strip_suffix(operation)
 }
 
-fn wait_for(predicate: impl Fn() -> bool) {
+fn pool_account(id: &str, label: &str) -> Value {
+    json!({"account_id":id,"provider":"agy","label":label,"state":"ready"})
+}
+
+fn respond_json(socket: TcpStream, value: Value) {
+    respond_status(socket, 200, value);
+}
+
+fn respond_status(mut socket: TcpStream, status: u16, value: Value) {
+    let data = value.to_string();
+    let _ = write!(socket, "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data);
+}
+
+fn wait_for(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !predicate() {
         assert!(Instant::now() < deadline, "timed out waiting for fake agy");
@@ -286,7 +373,7 @@ exec "$AGY_TEST_EXE" --exact proxy_child --nocapture"#,
     assert_eq!(calls.leases[0]["provider"], "agy");
     assert_eq!(calls.leases[0]["preferred_label"], "pool");
     assert_eq!(calls.leases[0]["auto_rotate"], false);
-    assert_eq!(calls.releases, 1);
+    assert_eq!(calls.releases, [LEASE]);
     let [request] = calls.requests.as_slice() else {
         panic!("expected only the Google chat call")
     };
@@ -732,12 +819,7 @@ fn proxy_child() {
     assert_eq!(&reply, b"echo");
     echo_thread.join().unwrap();
 
-    let client = reqwest::blocking::Client::builder()
-        .proxy(reqwest::Proxy::https(proxy).unwrap())
-        .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(ca).unwrap()).unwrap())
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap();
+    let client = proxy_client();
     let refresh: Value = client
         .post("https://oauth2.googleapis.com/token")
         .send()
@@ -780,6 +862,34 @@ fn proxy_child() {
     .unwrap();
 }
 
+fn proxy_client() -> reqwest::blocking::Client {
+    let proxy = std::env::var("HTTPS_PROXY").unwrap();
+    let ca = fs::read(std::env::var_os("AGY_CA_CERT").unwrap()).unwrap();
+    reqwest::blocking::Client::builder()
+        .proxy(reqwest::Proxy::https(proxy).unwrap())
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn gateway_rejection_child() {
+    let Ok(expected) = std::env::var("AGY_TEST_GATEWAY_STATUS") else {
+        return;
+    };
+    let response = proxy_client()
+        .get("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16().to_string(), expected);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(
+        response.json::<Value>().unwrap(),
+        json!({"error":"synthetic gateway rejection"})
+    );
+}
+
 fn session_paths(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     fs::read_dir(Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime"))
         .into_iter()
@@ -814,11 +924,11 @@ fn shared_sessions_release_after_last_signal_and_clean_up_wrapper_crash() {
     assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
     signal(&mut first, libc::SIGINT);
     assert_eq!(first.wait().unwrap().code(), Some(130));
-    assert_eq!(cloud.captured.lock().unwrap().releases, 0);
+    assert_eq!(cloud.captured.lock().unwrap().releases.len(), 0);
     assert_eq!(session_paths(&env).len(), 1);
     signal(&mut second, libc::SIGTERM);
     assert_eq!(second.wait().unwrap().code(), Some(143));
-    assert_eq!(cloud.captured.lock().unwrap().releases, 1);
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE]);
     assert!(session_paths(&env).is_empty());
 
     let ready3 = tmp.path().join("three");
@@ -826,7 +936,303 @@ fn shared_sessions_release_after_last_signal_and_clean_up_wrapper_crash() {
     wait_for(|| ready3.exists());
     third.kill().unwrap();
     third.wait().unwrap();
-    wait_for(|| session_paths(&env).is_empty() && cloud.captured.lock().unwrap().releases == 2);
+    wait_for(|| {
+        session_paths(&env).is_empty() && cloud.captured.lock().unwrap().releases.len() == 2
+    });
+}
+
+struct RunningAgy {
+    child: Option<Child>,
+    lease_path: PathBuf,
+}
+
+impl RunningAgy {
+    fn start(
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+        name: &str,
+        preferred: Option<&str>,
+        gateway_status: Option<u16>,
+    ) -> Self {
+        let ready = dir.join(name);
+        let fixture_dir = dir.join(format!("{name}-fixture"));
+        fs::create_dir(&fixture_dir).unwrap();
+        let fixture = fake_script(
+            &fixture_dir,
+            r#"if [ -n "${AGY_TEST_GATEWAY_STATUS:-}" ]; then
+    "$AGY_TEST_EXE" --exact gateway_rejection_child --nocapture
+fi
+printf '%s' "$HOME" > "$1.tmp"
+mv "$1.tmp" "$1"
+exec sleep 30"#,
+        );
+        let mut command = run_wrapper(env, &fixture);
+        command.env("AGY_TEST_EXE", std::env::current_exe().unwrap());
+        if let Some(label) = preferred {
+            command.args(["--account", label]);
+        }
+        if let Some(status) = gateway_status {
+            command.env("AGY_TEST_GATEWAY_STATUS", status.to_string());
+        }
+        let mut session = Self {
+            child: Some(command.arg(&ready).spawn().unwrap()),
+            lease_path: PathBuf::new(),
+        };
+        wait_for(|| {
+            let child = session.child.as_mut().unwrap();
+            if child.try_wait().unwrap().is_some() {
+                panic!(
+                    "pdd-agy exited before readiness: {:?}",
+                    session.child.take().unwrap().wait_with_output().unwrap()
+                );
+            }
+            ready.exists()
+        });
+        let home = PathBuf::from(fs::read_to_string(ready).unwrap());
+        let session_path = home.parent().unwrap();
+        let group = read_record(&session_path.join("membership.json"))["group"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        session.lease_path = session_path
+            .with_file_name(format!("lease-{group}"))
+            .join("lease.json");
+        session
+    }
+
+    fn lease(&self) -> Value {
+        read_record(&self.lease_path)
+    }
+
+    fn stop(mut self) {
+        let mut child = self.child.take().unwrap();
+        signal(&mut child, libc::SIGTERM);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(143), "{output:?}");
+    }
+}
+
+impl Drop for RunningAgy {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_record(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn shared_path(env: &BTreeMap<String, String>) -> PathBuf {
+    Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime/shared.json")
+}
+
+fn assert_split_and_released(cloud: &FakeCloud, first: RunningAgy, second: RunningAgy) {
+    assert_eq!(first.lease()["lease_id"], LEASE_A);
+    assert_eq!(first.lease()["account_id"], "acc_a");
+    assert_eq!(second.lease()["lease_id"], LEASE_B);
+    assert_eq!(second.lease()["account_id"], "acc_b");
+    let shared = second
+        .lease_path
+        .parent()
+        .unwrap()
+        .with_file_name("shared.json");
+    let pointer = read_record(&shared);
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 2);
+    assert!(cloud.captured.lock().unwrap().releases.is_empty());
+    first.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
+    assert_eq!(second.lease()["lease_id"], LEASE_B);
+    assert_eq!(read_record(&shared), pointer);
+    second.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A, LEASE_B]);
+    assert!(!shared.exists());
+}
+
+#[test]
+fn shared_launch_leaves_a_cooling_seat_even_when_its_heartbeat_succeeds() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let mut seat_a = pool_account("acc_a", "pool-a");
+    cloud.captured.lock().unwrap().pool = Some(vec![seat_a.clone()]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    seat_a["state"] = json!("cooling");
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![seat_a, pool_account("acc_b", "pool-b")]);
+        state.heartbeat_account_id = Some("acc_a".into());
+    }
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_eq!(cloud.captured.lock().unwrap().heartbeats, [LEASE_A]);
+    assert_eq!(first.lease()["invalidated"], true);
+    assert_split_and_released(&cloud, first, second);
+}
+
+#[test]
+fn shared_launch_fails_open_for_a_transient_list_error_only_with_a_good_heartbeat() {
+    for (heartbeat_status, list_status, reuse) in [
+        (None, 503, true),
+        (Some(503), 503, false),
+        (None, 401, false),
+        (None, 403, false),
+        (None, 404, false),
+    ] {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.heartbeat_status = heartbeat_status;
+            state.list_status = Some(list_status);
+            state
+                .pool
+                .as_mut()
+                .unwrap()
+                .push(pool_account("acc_b", "pool-b"));
+        }
+        let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+        if reuse {
+            assert_eq!(first.lease_path, second.lease_path);
+            assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+            first.stop();
+            second.stop();
+            assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
+        } else {
+            assert_eq!(first.lease()["invalidated"], true);
+            assert_split_and_released(&cloud, first, second);
+        }
+    }
+}
+
+#[test]
+fn terminal_heartbeat_errors_override_a_healthy_account_list() {
+    for status in [401, 403, 404, 409, 429] {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.heartbeat_status = Some(status);
+            state
+                .pool
+                .as_mut()
+                .unwrap()
+                .push(pool_account("acc_b", "pool-b"));
+        }
+        let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+        assert_eq!(
+            first.lease()["invalidated"],
+            true,
+            "heartbeat HTTP {status}"
+        );
+        assert_split_and_released(&cloud, first, second);
+    }
+}
+
+#[test]
+fn gateway_rejection_invalidates_unpinned_group_before_forwarding_response() {
+    for status in [429, 401, 403] {
+        let tmp = tempdir().unwrap();
+        let cloud = FakeCloud::start(None);
+        let env = cloud.env(tmp.path());
+        {
+            let mut state = cloud.captured.lock().unwrap();
+            state.pool = Some(vec![pool_account("acc_a", "pool-a")]);
+            state.gateway_status = Some(status);
+        }
+        let first = RunningAgy::start(tmp.path(), &env, "first", None, Some(status));
+        assert!(!shared_path(&env).exists(), "gateway HTTP {status}");
+        assert_eq!(first.lease()["invalidated"], true);
+        cloud
+            .captured
+            .lock()
+            .unwrap()
+            .pool
+            .as_mut()
+            .unwrap()
+            .push(pool_account("acc_b", "pool-b"));
+        let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+        assert_split_and_released(&cloud, first, second);
+    }
+}
+
+#[test]
+fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    assert!(shared_path(&env).is_file());
+    let outcome = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.accept",
+        operands: &["inv_pool_b".into()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(outcome.exit_code(), 0, "{}", outcome.message());
+    assert_eq!(cloud.captured.lock().unwrap().accepts, 1);
+    assert!(!shared_path(&env).exists());
+    assert_eq!(first.lease()["invalidated"], false);
+    assert_eq!(session_paths(&env).len(), 1);
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_split_and_released(&cloud, first, second);
+}
+
+#[test]
+fn pinned_gateway_rejection_preserves_unrelated_shared_group() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![
+            pool_account("acc_a", "pool-a"),
+            pool_account("acc_b", "pool-b"),
+        ]);
+        state.gateway_status = Some(429);
+    }
+    let shared = RunningAgy::start(tmp.path(), &env, "shared", None, None);
+    let pointer = read_record(&shared_path(&env));
+    let pinned = RunningAgy::start(tmp.path(), &env, "pinned", Some("pool-a"), Some(429));
+    assert_eq!(read_record(&shared_path(&env)), pointer);
+    assert_eq!(pinned.lease()["invalidated"], false);
+    assert_split_and_released(&cloud, pinned, shared);
+}
+
+#[test]
+fn join_uses_the_rebound_account_id_and_persists_the_heartbeat() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
+    let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![pool_account("acc_b", "pool-b")]);
+        state.heartbeat_account_id = Some("acc_b".into());
+    }
+    let second = RunningAgy::start(tmp.path(), &env, "second", None, None);
+    assert_eq!(first.lease_path, second.lease_path);
+    assert_eq!(second.lease()["lease_id"], LEASE_A);
+    assert_eq!(second.lease()["account_id"], "acc_b");
+    assert_eq!(second.lease()["expires_at"], "2098-01-01T00:00:00Z");
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+    first.stop();
+    assert!(cloud.captured.lock().unwrap().releases.is_empty());
+    second.stop();
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE_A]);
 }
 
 #[test]
@@ -978,5 +1384,5 @@ fn parent_cleans_up_if_the_cleanup_process_dies_first() {
     signal(&mut wrapper, libc::SIGTERM);
     assert_eq!(wrapper.wait().unwrap().code(), Some(143));
     assert!(session_paths(&env).is_empty());
-    assert_eq!(cloud.captured.lock().unwrap().releases, 1);
+    assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE]);
 }
