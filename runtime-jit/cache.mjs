@@ -177,6 +177,18 @@ export function openArtifactCache({ stateDir = defaultStateDir(), filename } = {
       if (removed.length) cache.count(workspace, 'invalidated', removed.length);
       return { removed };
     },
+    // The newest stored artifact bytes for one exact target (path, operation, semantic digest), or null.
+    artifactFor(workspace, target) {
+      return cache.transact(workspace, state => {
+        const entries = [...Object.values(state.records ?? {}), ...Object.values(state.pins ?? {})]
+          .filter(entry => entry?.record?.target?.path === target.path &&
+            entry.record.target.operation === target.operation &&
+            entry.record.target.semantic_digest === target.semantic_digest &&
+            typeof state.blobs?.[entry.record.artifact_digest] === 'string')
+          .sort((a, b) => String(b.record.validated_at).localeCompare(String(a.record.validated_at)));
+        return entries.length ? Buffer.from(state.blobs[entries[0].record.artifact_digest], 'base64') : null;
+      });
+    },
     // Drop artifacts whose prompt operation still exists but whose semantic digest changed.
     invalidateStale(workspace, currentTargets) {
       const current = new Map(currentTargets.map(target => [target.path + '#' + target.operation, target.semantic_digest]));

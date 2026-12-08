@@ -17,7 +17,7 @@ import { promisify } from 'node:util';
 import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
 import { parseJson, stringifyJson } from '../runtime-jit/module-host.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
-import { makeRepo, PROMPT, RULE, scenario, SCENARIO, write } from '../test/helpers/client-jit-repo.mjs';
+import { makeRepo, PROMPT, RULE, scenario, SCENARIO, VECTORS, write } from '../test/helpers/client-jit-repo.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, '..', 'runtime-jit', 'bridge.mjs');
@@ -36,7 +36,7 @@ async function node(args, options) {
 // ---------------------------------------------------------------------------
 // Loopback Runtime server with the Client JIT v1 routes that a Check uses.
 // ---------------------------------------------------------------------------
-export async function startRuntimeServer(runtime, { projectId }) {
+export async function startRuntimeServer(runtime, { projectId, interpretReady = true }) {
   const protocol = runtime.protocol;
   const state = {
     sources: new Map(), sessions: new Map(), checks: [], hostedInterpretations: 0, coldScopes: [], hints: [],
@@ -56,7 +56,8 @@ export async function startRuntimeServer(runtime, { projectId }) {
   }
   const routes = async (method, path, headers, body) => {
     if (method === 'GET' && path === '/v1/version') {
-      return [200, { interpreter_only_host: headers['x-pdd-features'] === 'client-jit-v1' }];
+      const jit = headers['x-pdd-features'] === 'client-jit-v1';
+      return [200, { interpreter_only_host: jit, client_root_interpret_ready: jit && interpretReady }];
     }
     if (method === 'POST' && path === '/v1/sources') {
       const sources = body.sources.map(file => ({ path: file.path, bytes: Buffer.from(file.base64, 'base64') }));
@@ -125,11 +126,11 @@ export async function runCheck(runtime, host, origin, root) {
   const capture = captureRepository(root);
   const ports = clientPorts(origin);
   const signal = AbortSignal.timeout(60_000);
+  // prepareClientJit and open() return null when the server is not ready for Client JIT: use the hosted path.
   const jit = await runtime.entrypoints.prepareClientJit({ config: host.config, capture, origin, signal }, ports);
-  if (!jit) throw new Error('prepareClientJit refused to start');
   try {
-    if (await jit.localCheck(SCENARIO)) {
-      const session = await jit.open('client', signal);
+    const session = jit && await jit.localCheck(SCENARIO) ? await jit.open('client', signal) : null;
+    if (session) {
       const { root: pointer, scenario: story } = await jit.root(session, SCENARIO);
       const outcome = await pointer.check(story);
       const receipt = runtime.entrypoints.localCheckReceipt(outcome);
@@ -140,16 +141,16 @@ export async function runCheck(runtime, host, origin, root) {
       method: 'POST', path: '/v1/sources', headers: { 'x-source-sha256': capture.sha256 },
       body: { sources: capture.sources.map(file => ({ path: file.path, base64: Buffer.from(file.bytes).toString('base64') })) },
     });
-    const scope = await jit.open('server', signal, { admitCheckSource: async () => upload.status === 200 });
+    const scope = jit ? await jit.open('server', signal, { admitCheckSource: async () => upload.status === 200 }) : null;
     const answer = await ports.request({
       method: 'POST', path: '/v1/check',
       body: { source_sha256: capture.sha256, client_jit_session_id: scope?.capabilities?.session_id,
         scenario: parseJson(readFileSync(join(root, SCENARIO), 'utf8')) },
     });
-    jit.observe(answer.json, SCENARIO);
+    jit?.observe(answer.json, SCENARIO);
     return { route: 'hosted', state: answer.json.state, capture, scope: scope?.capabilities?.session_id ?? null, kinds: ['hosted-interpreter'] };
   } finally {
-    await jit.close();
+    await jit?.close();
   }
 }
 
@@ -163,6 +164,8 @@ async function prove({ runtimeClientPath }) {
   if (!runtime) return { proved: false, reason: 'runtime-client-unavailable', steps: [] };
   const work = mkdtempSync(join(tmpdir(), 'pdd-prove-jit-'));
   const root = makeRepo(join(work, 'repo'));
+  // Vectors come from the Story scenario only, as in a plain PDD repo: each new input changes them.
+  rmSync(join(root, VECTORS));
   const stateDir = join(work, 'state');
   const workspace = 'prove-workspace';
   const projectId = 'prove-project';
@@ -173,6 +176,7 @@ async function prove({ runtimeClientPath }) {
   try {
     host = await createClientJitHost({ root, stateDir, workspace, projectId, runtime });
     const generations = () => host.cache.counters(workspace).generations ?? 0;
+    const revalidations = () => host.cache.counters(workspace).revalidations ?? 0;
 
     // 1. Cold Check: hosted interpreter, empty observation scope, compile hint.
     const cold = await runCheck(runtime, host, server.origin, root);
@@ -189,14 +193,14 @@ async function prove({ runtimeClientPath }) {
       artifacts: afterCold.artifacts, generations: generations(), inventory_mode: mode,
     });
 
-    // 3. A fresh input runs on this machine: no hosted Check and no hosted AI call.
+    // 3. A fresh Story input runs on this machine: the stored artifact is validated again locally (0 AI calls).
     write(root, SCENARIO, scenario(4, 5));
     const checksBefore = server.state.checks.length;
     const local = await runCheck(runtime, host, server.origin, root);
     record('changed-input-runs-locally', local.route === 'client' && local.state === 'passed' &&
       local.kinds.every(kind => kind === 'local-jit') && server.state.checks.length === checksBefore &&
-      server.state.hostedInterpretations === 1 && generations() === 1, {
-      route: local.route, state: local.state, execution_kinds: local.kinds,
+      server.state.hostedInterpretations === 1 && generations() === 1 && revalidations() === 1, {
+      route: local.route, state: local.state, execution_kinds: local.kinds, generations: generations(), revalidations: revalidations(),
       hosted_checks_added: server.state.checks.length - checksBefore, hosted_ai_calls: server.state.hostedInterpretations,
     });
 

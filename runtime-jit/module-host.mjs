@@ -359,9 +359,10 @@ export function createPddModuleHost(options = {}) {
     }, { capabilities, timeMs: bounds.timeMs, outputBytes: bounds.outputBytes, signal });
   }
 
+  // Returns {output} or {code, reason}; the reason never holds the prompt or any expected value.
   async function runProvider(name, blind, signal) {
     const command = findExecutable(generator.command ?? name, env);
-    if (!command) return null;
+    if (!command) return { code: 'provider-failed', reason: name + ' is not on PATH.' };
     const args = generator.args ?? (name.endsWith('codex')
       ? ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-']
       : ['-p', '--output-format', 'text']);
@@ -372,6 +373,7 @@ export function createPddModuleHost(options = {}) {
         let child;
         let size = 0;
         const chunks = [];
+        let errors = '';
         const done = value => {
           clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
@@ -383,22 +385,62 @@ export function createPddModuleHost(options = {}) {
           killGroup(child);
           reject(signal.reason);
         };
-        const timer = setTimeout(() => done(null), local.providerMs);
+        const timer = setTimeout(() => done({ code: 'provider-timeout',
+          reason: name + ' did not answer within ' + Math.round(local.providerMs / 1000) + ' s.' }), local.providerMs);
         signal?.addEventListener('abort', onAbort, { once: true });
-        child = spawn(command, args, { cwd, env: { ...env }, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
-        child.on('error', () => done(null));
+        child = spawn(command, args, { cwd, env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+        child.on('error', () => done({ code: 'provider-failed', reason: name + ' could not start.' }));
+        child.stderr.on('data', chunk => { errors = (errors + chunk.toString('utf8')).slice(-4096); });
         child.stdin.on('error', () => {});
         child.stdout.on('data', chunk => {
           size += chunk.byteLength;
-          if (size > local.providerBytes) done(null);
-          else chunks.push(chunk);
+          if (size > local.providerBytes) {
+            done({ code: 'provider-output-limit', reason: name + ' wrote more than ' + local.providerBytes + ' bytes.' });
+          } else chunks.push(chunk);
         });
-        child.on('close', code => done(code === 0 ? Buffer.concat(chunks).toString('utf8') : null));
+        child.on('close', code => {
+          if (code === 0) return done({ output: Buffer.concat(chunks).toString('utf8') });
+          const last = errors.split('\n').map(line => line.trim()).filter(Boolean).at(-1);
+          done({ code: 'provider-failed',
+            reason: name + ' exited with code ' + code + (last ? ': ' + last.slice(0, 200) : '.') });
+        });
         child.stdin.end(providerPrompt(blind));
       });
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
+  }
+
+  async function validateBytes(bytes, vectors, { signal, target, profile } = {}) {
+    const reject = code => ({ approved: false, evidence: { code } });
+    const artifact = decodeArtifact(bytes, local.artifactBytes);
+    if (!artifact || !Object.hasOwn(artifact.operations, target?.operation)) return reject('artifact-invalid');
+    if (!Array.isArray(vectors) || !vectors.length) return reject('vectors-missing');
+    if (!Array.isArray(profile) || !profile.length) return reject('profile-missing');
+    const verdict = await runVm('--validate', { artifact, operation: target.operation }, {
+      timeMs: local.validateMs, signal,
+    });
+    if (verdict.ok !== true || !Array.isArray(verdict.uses)) return reject(verdict.code ?? 'ast-rejected');
+    const granted = new Set(profile);
+    const covered = {
+      world_get: granted.has('world-read') || granted.has('world-write'),
+      world_set: granted.has('world-write'), world_delete: granted.has('world-write'),
+      port: RESOURCE_PROFILES.some(item => granted.has(item)), call_prompt: granted.has('nested-call'),
+    };
+    if (verdict.uses.some(use => covered[use] === false)) return reject('profile-not-covered');
+    for (const [index, vector] of vectors.entries()) {
+      signal?.throwIfAborted();
+      if (!plainObject(vector)) return reject('vector-invalid');
+      const outcome = await runArtifact(artifact, target.operation, vector.input, vectorCapabilities(vector),
+        { timeMs: local.timeMs }, signal);
+      if (!vectorMatches(vector, outcome)) {
+        return { approved: false, evidence: { code: 'vector-mismatch', vector: index, vectors: vectors.length } };
+      }
+    }
+    return {
+      approved: true, profile: [...profile].sort(),
+      evidence: { abi: SIM_AST_ABI, vm_version: VM_VERSION, vectors: vectors.length, uses: verdict.uses },
+    };
   }
 
   const host = {
@@ -408,52 +450,39 @@ export function createPddModuleHost(options = {}) {
       let used = generator.kind;
       // auto: an authored block needs no AI; otherwise the first local agent on PATH.
       if (used === 'auto') used = lowerFenced(blind) ? 'builtin' : detectProvider(env);
-      if (!used) {
-        onEvent({ event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent' });
+      const ai = PROVIDERS.includes(used);
+      const fail = (code, reason) => {
+        onEvent({ event: 'generate', generator: used ?? 'auto', ai, ok: false, code, reason });
         return new Uint8Array(0);
-      }
+      };
+      if (!used) return fail('no-local-agent', NO_AGENT_MESSAGE);
       let output;
       if (used === 'function') output = await generator.generate(blind, { signal });
       else if (used === 'builtin') output = lowerFenced(blind);
-      else output = await runProvider(used, blind, signal);
+      else {
+        const run = await runProvider(used, blind, signal);
+        signal?.throwIfAborted();
+        if (run.code) return fail(run.code, run.reason);
+        output = run.output;
+      }
       signal?.throwIfAborted();
       if (output instanceof Uint8Array) output = decodeArtifact(output, local.artifactBytes);
       else if (typeof output === 'string') output = extractJson(output);
-      const bytes = encodeArtifact(output, blind.target.operation, local.artifactBytes);
-      onEvent({ event: 'generate', generator: used, ai: PROVIDERS.includes(used), ok: bytes.byteLength > 0 });
+      const operation = blind.target.operation;
+      if (used === 'builtin' && !output) return fail('no-sim-ast-block', 'The prompt has no sim-ast block for ' + operation + '.');
+      if (plainObject(output) && output.classification === 'interpreted-only') {
+        return fail('interpreted-only', 'The agent says ' + operation + ' cannot run as a local program (interpreted-only).');
+      }
+      const bytes = encodeArtifact(output, operation, local.artifactBytes);
+      if (!bytes.byteLength) return fail('artifact-invalid', 'The generated reply is not a valid sim-ast artifact for ' + operation + '.');
+      onEvent({ event: 'generate', generator: used, ai, ok: true });
       return bytes;
     },
 
-    async validate(bytes, vectors, { signal, target, profile } = {}) {
-      const reject = code => ({ approved: false, evidence: { code } });
-      const artifact = decodeArtifact(bytes, local.artifactBytes);
-      if (!artifact || !Object.hasOwn(artifact.operations, target?.operation)) return reject('artifact-invalid');
-      if (!Array.isArray(vectors) || !vectors.length) return reject('vectors-missing');
-      if (!Array.isArray(profile) || !profile.length) return reject('profile-missing');
-      const verdict = await runVm('--validate', { artifact, operation: target.operation }, {
-        timeMs: local.validateMs, signal,
-      });
-      if (verdict.ok !== true || !Array.isArray(verdict.uses)) return reject(verdict.code ?? 'ast-rejected');
-      const granted = new Set(profile);
-      const covered = {
-        world_get: granted.has('world-read') || granted.has('world-write'),
-        world_set: granted.has('world-write'), world_delete: granted.has('world-write'),
-        port: RESOURCE_PROFILES.some(item => granted.has(item)), call_prompt: granted.has('nested-call'),
-      };
-      if (verdict.uses.some(use => covered[use] === false)) return reject('profile-not-covered');
-      for (const [index, vector] of vectors.entries()) {
-        signal?.throwIfAborted();
-        if (!plainObject(vector)) return reject('vector-invalid');
-        const outcome = await runArtifact(artifact, target.operation, vector.input, vectorCapabilities(vector),
-          { timeMs: local.timeMs }, signal);
-        if (!vectorMatches(vector, outcome)) {
-          return { approved: false, evidence: { code: 'vector-mismatch', vector: index, vectors: vectors.length } };
-        }
-      }
-      return {
-        approved: true, profile: [...profile].sort(),
-        evidence: { abi: SIM_AST_ABI, vm_version: VM_VERSION, vectors: vectors.length, uses: verdict.uses },
-      };
+    async validate(bytes, vectors, options = {}) {
+      const verdict = await validateBytes(bytes, vectors, options);
+      onEvent({ event: 'validate', approved: verdict.approved, ...(verdict.approved ? {} : verdict.evidence) });
+      return verdict;
     },
 
     async execute({ bytes, target, input, capabilities = {}, limits = {}, signal } = {}) {

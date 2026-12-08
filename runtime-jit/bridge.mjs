@@ -6,7 +6,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
-import { createPddModuleHost, findExecutable, NO_AGENT_MESSAGE, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
+import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
 
 export { expandScenario };
@@ -66,6 +66,28 @@ export function workspaceFor(root) {
   return 'repo-' + hash(actual).slice(0, 16);
 }
 
+export const projectFor = workspace => 'local-' + hash(workspace).slice(0, 16);
+const validId = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value);
+
+// The repository root: the nearest folder at or above start that holds .git or prompts/, else start.
+export function findRoot(start) {
+  const from = resolve(start);
+  for (let dir = from; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git')) || existsSync(join(dir, 'prompts'))) return dir;
+    if (dirname(dir) === dir) return from;
+  }
+}
+
+// Root and workspace from --root, --workspace and PDD_JIT_WORKSPACE, which pdd sets to the repository path.
+export function locate({ root, workspace } = {}, env = process.env, cwd = process.cwd()) {
+  const value = env.PDD_JIT_WORKSPACE || undefined;
+  const path = value && /[\\/]/.test(value) ? resolve(value) : undefined;
+  const repo = resolve(root ?? path ?? findRoot(cwd));
+  return { root: repo, workspace: workspace ?? (path ? workspaceFor(path) : value ?? workspaceFor(repo)) };
+}
+
+const targetKey = target => JSON.stringify([target?.path, target?.operation, target?.semantic_digest]);
+
 function localWorld(scratch, key, initialWorld) {
   scratch.transact(key, row => Object.assign(row, { revision: '0', world: initialWorld ?? {} }));
   return {
@@ -105,10 +127,11 @@ export async function createClientJitHost(options = {}) {
   const runtime = options.runtime ?? await loadRuntimeClient({ env });
   if (!runtime) throw Object.assign(new Error('The Runtime Client is not available'), { code: 'runtime-client-unavailable' });
   const workspace = options.workspace ?? workspaceFor(root);
-  const project_id = options.projectId ?? 'local-' + workspace.slice(5, 17);
+  const project_id = options.projectId ?? projectFor(workspace);
+  if (!validId(workspace) || !validId(project_id)) throw new TypeError('Invalid Client JIT workspace or project ID');
   const cache = options.cache ?? openArtifactCache({ stateDir });
   const ai = (provider === 'auto' || PROVIDERS.includes(provider)) && typeof generate !== 'function';
-  const moduleHost = createPddModuleHost({
+  const base = createPddModuleHost({
     provider: typeof generate === 'function' ? undefined : provider, generate, env, limits: hostLimits,
     onEvent(event) {
       if (event.event === 'generate') {
@@ -120,6 +143,21 @@ export async function createClientJitHost(options = {}) {
       options.onEvent?.(event);
     },
   });
+  // Bytes queued for re-validation stand in for a generation: the inventory validates and stores them, 0 AI calls.
+  const reuse = new Map();
+  const moduleHost = {
+    ...base,
+    async generate(inputs, context) {
+      const key = targetKey(inputs?.target);
+      if (!reuse.has(key)) return base.generate(inputs, context);
+      const bytes = reuse.get(key);
+      reuse.delete(key);
+      cache.count(workspace, 'revalidations');
+      options.onEvent?.({ event: 'revalidate', target: inputs.target });
+      return bytes;
+    },
+  };
+  for (const name of ['generator', 'python']) Object.defineProperty(moduleHost, name, { value: base[name], enumerable: false });
   const inventory = runtime.inventory.createArtifactInventory({
     enabled: true, workspace,
     limits: { retentionMs: 7 * DAY_MS, compileMs: ai ? 600_000 : 30_000, ...inventoryLimits },
@@ -146,23 +184,51 @@ export async function createClientJitHost(options = {}) {
     };
   }
 
+  async function pinned(spec) {
+    const probe = newId();
+    try { return !!await inventory.pin(probe, spec); } finally { await inventory.release(probe); }
+  }
+
+  // The one readiness rule: the inventory pins the current spec. When only the vectors moved, the stored
+  // artifact for the same exact target is validated again on this machine and, if it passes, stored again.
+  async function ready(spec) {
+    if (await pinned(spec)) return true;
+    const bytes = base.python ? cache.artifactFor(workspace, spec.target) : null;
+    if (!bytes || !(await base.validate(bytes, spec.vectors, { target: spec.target, profile: spec.profile })).approved) return false;
+    const key = targetKey(spec.target);
+    reuse.set(key, bytes);
+    try { await inventory.compile(spec); } finally { reuse.delete(key); }
+    return pinned(spec);
+  }
+
+  // Rows for config.operations plus readiness per operation, shared by the hosted Check, status, compile and test.
+  async function refresh(input) {
+    const rows = await discover(input);
+    const capture = { sha256: input.source_digest, sources: input.sources };
+    const targets = new Map();
+    for (const row of rows) {
+      try { targets.set(row, targetFor(row, input.sources)); } catch { /* the Runtime Client skips this row too */ }
+    }
+    // A changed prompt or contract gives a new semantic digest: drop the old artifact for that operation.
+    cache.invalidateStale(workspace, [...targets.values()]);
+    const readiness = new Map();
+    for (const [row, target] of targets) {
+      const spec = specFor(row, capture, target);
+      readiness.set(targetKey(target), !!spec && await ready(spec));
+    }
+    return { rows, targets, readiness };
+  }
+
   const config = {
     enabled: true, ...identity, inventory, moduleHost,
     async operations(input) {
-      const rows = await discover(input);
-      // A changed prompt or contract gives a new semantic digest: drop the old artifact for that operation.
-      const targets = [];
-      for (const row of rows) {
-        try { targets.push(targetFor(row, input.sources)); } catch { /* the Runtime Client skips this row too */ }
-      }
-      cache.invalidateStale(workspace, targets);
-      return rows;
+      return (await refresh(input)).rows;
     },
     journal: { transact: (key, update) => scratch.transact('journal:' + key, update) },
     openWorld: ({ run_id, initial_world }) => localWorld(scratch, 'world:' + run_id, initial_world),
   };
   return {
-    config, cache, moduleHost, inventory, runtime, workspace, identity, targetFor, specFor,
+    config, cache, moduleHost, inventory, runtime, workspace, identity, targetFor, specFor, refresh,
     close: () => { if (!options.cache) cache.close(); },
   };
 }
@@ -260,18 +326,28 @@ export async function localCheck(host, { root, stories = [] } = {}) {
 
 export async function operationReport(host, root) {
   const capture = captureRepository(root);
-  const rows = await host.config.operations({ source_digest: capture.sha256, sources: capture.sources });
+  const { rows, targets: identities, readiness } = await host.refresh({ source_digest: capture.sha256, sources: capture.sources });
   const status = host.cache.status(host.workspace).workspaces[0];
-  const ready = new Set(status.targets.map(target => JSON.stringify([target.path, target.operation, target.semantic_digest])));
   const targets = rows.map(row => {
-    let target = null;
-    try { target = host.targetFor(row, capture.sources); } catch { /* an incomplete closure is not eligible */ }
+    const target = identities.get(row);
     return {
       path: row.path, operation: row.operation, eligible: !!target && row.vectors.length > 0, vector_source: row.vector_source,
-      compiled: !!target && ready.has(JSON.stringify([target.path, target.operation, target.semantic_digest])),
+      compiled: !!target && readiness.get(targetKey(target)) === true,
     };
   });
   return { capture, rows, status, targets };
+}
+
+// A readable reason for a generate or validate event that ends without an artifact, or null.
+function rejection(event) {
+  if (event.event === 'generate' && !event.ok && event.code) return { code: event.code, message: event.reason ?? event.code };
+  if (event.event !== 'validate' || event.approved !== false) return null;
+  const message = event.code === 'vector-mismatch'
+    ? 'The artifact gave a different outcome for approved vector ' + (event.vector + 1) + ' of ' + event.vectors + '.'
+    : event.code === 'profile-not-covered' ? "The artifact uses a capability outside the operation's profile."
+      : String(event.code).startsWith('ast-') ? 'The artifact uses Python that the sandbox does not allow (' + event.code + ').'
+        : 'Validation rejected the artifact (' + event.code + ').';
+  return { code: event.code, message };
 }
 
 export function thermometer({ percent, compiled, eligible, artifacts, invalidated = 0, saved, generations }) {
@@ -365,9 +441,14 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
     stderr.write('Unknown command ' + command + '\n' + USAGE);
     return EXIT.usage;
   }
-  const root = resolve(options.root ?? process.cwd());
+  const { root, workspace } = locate(options, env);
   const stateDir = options['state-dir'] ?? defaultStateDir(env);
-  const workspace = options.workspace ?? (env.PDD_JIT_WORKSPACE || workspaceFor(root));
+  for (const [name, value] of [['workspace', workspace], ['project', options['project-id'] ?? 'local']]) {
+    if (validId(value)) continue;
+    stderr.write('Invalid ' + name + ' ID ' + JSON.stringify(value) + ': use 1 to 160 of A-Z a-z 0-9 _ . : -' +
+      (name === 'workspace' ? ', or a repository path' : '') + '\n');
+    return EXIT.usage;
+  }
   if ((command === 'status' && operands.length) || (command === 'compile' && operands.length > 1)) {
     stderr.write(command + ' takes ' + (command === 'status' ? 'no' : 'at most one') + ' positional argument\n' + USAGE);
     return EXIT.usage;
@@ -432,7 +513,7 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
   let notice = null;
   const host = await createClientJitHost({
     root, stateDir, workspace, projectId: options['project-id'], provider, runtime, env,
-    onEvent: event => { if (event.code === 'no-local-agent') notice = event.code; },
+    onEvent: event => { notice = rejection(event) ?? notice; },
   });
   try {
     if (command === 'status') {
@@ -481,7 +562,7 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
         const outcome = await host.inventory.compile(spec);
         results.push({
           path: row.path, operation: row.operation, status: outcome.status,
-          ...(notice && outcome.status !== 'ready' ? { error: { code: notice, message: NO_AGENT_MESSAGE } } : {}),
+          ...(notice && outcome.status !== 'ready' ? { reason: notice.message, error: notice } : {}),
         });
       }
       const counters = host.cache.counters(workspace);

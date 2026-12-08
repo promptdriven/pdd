@@ -14,10 +14,10 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 | Option | Meaning | Default |
 |---|---|---|
 | `--json` | Print exactly one JSON object and a newline on stdout. | Human text |
-| `--root DIR` | Repository root. | Current folder |
+| `--root DIR` | Repository root. | `PDD_JIT_WORKSPACE` when it is a path, else the nearest folder at or above the current folder with `.git` or `prompts/`, else the current folder |
 | `--state-dir DIR` | State folder. The inventory is `<DIR>/client-jit/inventory.sqlite`. | `PDD_STATE_DIR`, then `~/.local/state/pdd` |
-| `--workspace ID` | Inventory workspace. | `PDD_JIT_WORKSPACE`, then `repo-` + 16 hex characters of SHA-256 of the real root path |
-| `--project-id ID` | Project ID that hosted compile hints must match. | `local-` + 12 hex characters of the workspace |
+| `--workspace ID` | Inventory workspace: 1 to 160 of `A-Z a-z 0-9 _ . : -`. | `PDD_JIT_WORKSPACE` when it is an ID; when it is a path (it contains `/` or `\`), `repo-` + 16 hex characters of SHA-256 of that real path; else the same over the real root path |
+| `--project-id ID` | Project ID that hosted compile hints must match. Same character rule as the workspace. | `local-` + 16 hex characters of SHA-256 of the workspace ID |
 | `--provider NAME` | `auto`, `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. `auto` uses an authored ` ```sim-ast <operation> ` block (0 AI calls), else the first of `pdd-codex`, `codex`, `pdd-claude`, `claude` on `PATH`. | `auto` |
 | `PROMPT` (compile) | Limit `compile` to the operations of one prompt path. | All |
 | `--operation OP` | `compile`: one operation, as `OP` (with `PROMPT`, or matched in every prompt when the value has no `/` and does not end in `.md`), `PATH#OP` or `PATH`. `invalidate`: `PATH#OP` or `PATH`. | All |
@@ -26,7 +26,7 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 | `--all` | `invalidate` removes every artifact, journal and world row of the workspace. | Off |
 | `PROMPT` (invalidate) | Same as `--operation PROMPT`. | None |
 
-Options also accept the `--name=value` form. Unknown options and commands, positional operands on `status` or `compile`, and an `invalidate` without exactly one of `PROMPT`, `--operation` or `--all` exit with code 2 and print a message on stderr.
+Options also accept the `--name=value` form. Unknown options and commands, positional operands on `status` or `compile`, an invalid workspace or project ID, and an `invalidate` without exactly one of `PROMPT`, `--operation` or `--all` exit with code 2 and print a message on stderr.
 
 The bridge reads `PDD_STATE_DIR`, `PDD_JIT_WORKSPACE` and `PDD_RUNTIME_CLIENT_PATH`. It makes no network call, so `PDD_RUNTIME_URL` has no effect on it.
 
@@ -70,7 +70,7 @@ Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above
 
 - `eligible`: the operation has a Runtime interface entry, a complete source closure and approved vectors.
 - `vector_source`: `"vectors"` when explicit vector files `test/client-jit/*.json` or `tests/client-jit/*.json` name the operation (they win), `"stories"` when the vectors come from Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`), else `null`. A Story step gives a vector only when its checks fix the whole outcome with `equals`: the whole result, the error code or whole error, and for world writes the whole world. The generator never sees vectors.
-- `compiled`: a validated artifact matches the current semantic digest.
+- `compiled`: the inventory pins the current spec (semantic digest, profile and vectors). `test` uses the same check, so the two never disagree. When only the vectors changed (for example, a new Story input), the host first validates the stored artifact for the same semantic digest against the new vectors on this machine with 0 AI calls. If it passes, it is stored again and counts as compiled (counter `revalidations`). If it fails, the operation is not compiled until the next `compile`.
 - `percent_compiled`: `round(100 * compiled / eligible)`, or 0 when nothing is eligible.
 - `ai_calls_saved`: local executions that returned or gave a domain error. Each one replaces a hosted interpreter call.
 - `ai_generations`: provider runs (`codex`, `claude` and their `pdd-` forms). `auto` with an authored block adds 0.
@@ -95,7 +95,7 @@ Client JIT  [##########..........] 50% compiled
 
 `status` per operation: `ready`, `rejected`, `backoff`, `busy`, `budget`, `revoked`, `queue-full` (from the Runtime Client inventory), `no-vectors` or `ineligible` (closure incomplete). A `rejected` operation waits 60 seconds before the next attempt.
 
-When `auto` finds no authored block and no local agent, the result also has `"error": {"code": "no-local-agent", "message": "No local coding agent found. Install or log in to codex or claude, or pass --provider."}`, the human form prints the message after the status, and the exit code is 1.
+A result that is not `ready` has `"reason"` (one sentence) and `"error": {"code", "message"}` when the host saw why. Codes: `no-local-agent` ("No local coding agent found. Install or log in to codex or claude, or pass --provider."), `provider-failed` (with the exit code and the agent's last stderr line, for example "claude exited with code 1: Not logged in"), `provider-timeout`, `provider-output-limit`, `interpreted-only`, `artifact-invalid`, `no-sim-ast-block`, and validation codes such as `vector-mismatch` ("The artifact gave a different outcome for approved vector 2 of 5."). The human form prints the reason after the status, and the exit code is 1.
 
 ### `invalidate`
 

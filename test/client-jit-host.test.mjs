@@ -7,7 +7,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openArtifactCache } from '../runtime-jit/cache.mjs';
-import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
+import {
+  createClientJitHost, findRoot, loadRuntimeClient, locate, operationTarget, projectFor, workspaceFor,
+} from '../runtime-jit/bridge.mjs';
 import {
   createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
 } from '../runtime-jit/module-host.mjs';
@@ -302,16 +304,19 @@ test('the provider adapter runs blind in an empty folder, bounds its output and 
   assert(Date.now() - started < 5000);
 });
 
-// A fake local agent: it logs its name and arguments, then prints an artifact that returns 7.
-function fakeAgent(dir, name, log) {
+// A fake local agent: it logs its name and arguments, then prints `reply` (default: an artifact for `op` that returns 7).
+// With `exit`, it writes `stderr` and exits with that code instead.
+function fakeAgent(dir, name, log, { reply, exit, stderr = '' } = {}) {
+  const artifact = reply ?? { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+    operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\n    return 7\n' };
   const file = join(dir, name);
   writeFileSync(file, [
     '#!' + process.execPath,
     "const fs = require('node:fs');",
     "process.stdin.resume(); process.stdin.on('end', () => {",
     '  fs.appendFileSync(' + JSON.stringify(log) + ', JSON.stringify({ name: ' + JSON.stringify(name) + ', args: process.argv.slice(2) }) + "\\n");',
-    "  process.stdout.write(JSON.stringify({ schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',",
-    "    operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\\n    return 7\\n' }));",
+    exit === undefined ? '  process.stdout.write(' + JSON.stringify(JSON.stringify(artifact)) + ');'
+      : '  process.stderr.write(' + JSON.stringify(stderr) + '); process.exitCode = ' + exit + ';',
     '});',
   ].join('\n'));
   chmodSync(file, 0o755);
@@ -346,9 +351,51 @@ test('auto uses an authored block first, then the first local agent on PATH, els
   // No block and no agent: no artifact, and an actionable code.
   const none = createPddModuleHost({ provider: 'auto', env: { PATH: scratch(t) }, onEvent: event => events.push(event) });
   assert.equal((await none.generate(plain)).byteLength, 0);
-  assert.deepEqual(events.pop(), { event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent' });
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent',
+    reason: NO_AGENT_MESSAGE });
   assert.match(NO_AGENT_MESSAGE, /install or log in to codex or claude, or pass --provider/i);
   assert.throws(() => createPddModuleHost({ provider: 'gpt' }), /Unknown Client JIT generator/);
+});
+
+test('a failed provider compile says why: exit code and stderr, interpreted-only or an invalid reply', async t => {
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  const plain = { ...inputs, prompt: '# Op\n\nReturn seven.\n' };
+  const reasonFor = async (options) => {
+    rmSync(join(bin, 'codex'), { force: true });
+    fakeAgent(bin, 'codex', log, options);
+    const events = [];
+    const agent = createPddModuleHost({ provider: 'codex', env: { PATH: bin }, onEvent: event => events.push(event) });
+    assert.equal((await agent.generate(plain)).byteLength, 0);
+    const { code, reason, ai } = events.pop();
+    assert.equal(ai, true);
+    return [code, reason];
+  };
+  assert.deepEqual(await reasonFor({ exit: 1, stderr: 'warming up\nNot logged in. Run codex login.\n' }),
+    ['provider-failed', 'codex exited with code 1: Not logged in. Run codex login.']);
+  assert.deepEqual(await reasonFor({ reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+    classification: 'interpreted-only', operations: {}, python_source: '' } }),
+  ['interpreted-only', 'The agent says op cannot run as a local program (interpreted-only).']);
+  assert.deepEqual(await reasonFor({ reply: { hello: 'world' } }),
+    ['artifact-invalid', 'The generated reply is not a valid sim-ast artifact for op.']);
+  const events = [];
+  const rejected = createPddModuleHost({ onEvent: event => events.push(event) });
+  await rejected.validate(artifact('def op(inp):\n    return 2\n'), [{ input: { value: 1 }, expected: 2 }, { input: { value: 4 }, expected: 5 }],
+    { target, profile: ['value'] });
+  assert.deepEqual(events.pop(), { event: 'validate', approved: false, code: 'vector-mismatch', vector: 1, vectors: 2 });
+});
+
+test('the repository root and workspace come from --root, PDD_JIT_WORKSPACE as a path or ID, or the nearest repo folder', t => {
+  const repo = makeRepo(scratch(t));
+  const elsewhere = scratch(t);
+  assert.equal(findRoot(join(repo, 'prompts')), repo);
+  assert.equal(findRoot(elsewhere), elsewhere);
+  assert.deepEqual(locate({}, {}, join(repo, 'prompts')), { root: repo, workspace: workspaceFor(repo) });
+  // pdd passes the absolute repository path in PDD_JIT_WORKSPACE.
+  assert.deepEqual(locate({}, { PDD_JIT_WORKSPACE: repo }, elsewhere), { root: repo, workspace: workspaceFor(repo) });
+  assert.deepEqual(locate({ root: repo }, { PDD_JIT_WORKSPACE: 'team-ws' }, elsewhere), { root: repo, workspace: 'team-ws' });
+  assert.match(projectFor(workspaceFor(repo)), /^local-[0-9a-f]{16}$/);
+  assert.match(projectFor('prove-workspace'), /^local-[0-9a-f]{16}$/);
 });
 
 // ---------------------------------------------------------------------------
@@ -514,6 +561,80 @@ test('compile with no provider flag uses Story vectors and auto, and explains a 
   assert.equal(missing.code, 1);
   assert.deepEqual(missing.json.results[0].error, { code: 'no-local-agent', message: NO_AGENT_MESSAGE });
   assert.equal((await bridge(bare, 'compile', '--provider', 'gpt')).code, 2);
+});
+
+test('a server without client_root_interpret_ready gets a hosted Check, never a crash', { skip: needsRuntime }, async t => {
+  const root = makeRepo(scratch(t));
+  const jit = await createClientJitHost({ root, stateDir: scratch(t), workspace: 'w', projectId: 'p', runtime });
+  t.after(() => jit.close());
+  const capture = captureRepository(root);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.equal((await jit.inventory.compile(jit.specFor(row, capture))).status, 'ready');
+  const server = await startRuntimeServer(runtime, { projectId: 'p', interpretReady: false });
+  t.after(() => server.close());
+  const result = await runCheck(runtime, jit, server.origin, root);
+  assert.deepEqual([result.route, result.state, server.state.hostedInterpretations], ['hosted', 'passed', 1]);
+});
+
+// The combined pdd path: PDD_JIT_WORKSPACE is the repository path and the current folder is not the root.
+async function bridgeIn(cwd, env, ...args) {
+  try {
+    const { stdout } = await run(process.execPath, [BRIDGE, ...args, '--json'], { cwd, env });
+    return { code: 0, json: parseJson(stdout) };
+  } catch (error) {
+    return { code: error.code, json: error.stdout ? parseJson(error.stdout) : null, stderr: error.stderr };
+  }
+}
+
+test('PDD_JIT_WORKSPACE as a repository path and a run from prompts/ give IDs the Runtime Client accepts', { skip: needsRuntime }, async t => {
+  const repo = makeRepo(scratch(t));
+  const env = { ...process.env, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: repo };
+  const compiled = await bridgeIn(scratch(t), env, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.workspace, compiled.json.results.map(item => item.status)],
+    [0, workspaceFor(repo), ['ready']]);
+  const fromPrompts = { ...env };
+  delete fromPrompts.PDD_JIT_WORKSPACE;
+  const status = await bridgeIn(join(repo, 'prompts'), fromPrompts, 'status');
+  assert.deepEqual([status.code, status.json.workspace, status.json.operations, status.json.percent_compiled],
+    [0, workspaceFor(repo), { total: 1, eligible: 1, compiled: 1 }, 100]);
+  assert.equal((await bridgeIn(repo, { ...env, PDD_JIT_WORKSPACE: 'bad id' }, 'status')).code, 2);
+  assert.equal((await bridgeIn(repo, env, 'status', '--project-id', 'local-/Users/x')).code, 2);
+});
+
+test('a new Story input after one compile runs locally with 0 AI generations, and status agrees with test', { skip: needsRuntime }, async t => {
+  const repo = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  write(repo, PROMPT, readFileSync(join(repo, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  fakeAgent(bin, 'claude', log, { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+    operations: { increment: { mode: 'ast', entry_fn: 'increment' } }, python_source: 'def increment(inp):\n    return inp["value"] + 1\n' } });
+  const stateDir = scratch(t);
+  const env = { ...process.env, PATH: bin, PDD_STATE_DIR: stateDir, PDD_JIT_WORKSPACE: repo };
+  const agentCalls = () => readFileSync(log, 'utf8').trim().split('\n').length;
+  const story = (value, expected) => write(repo, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT,
+    steps: [{ op: 'increment', input: { value }, checks: { 1: [['result', '', '=', expected]] } }] });
+
+  const compiled = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([compiled.json.results[0].status, compiled.json.ai_generations, agentCalls()], ['ready', 1, 1]);
+  story(41, 42);
+  const status = await bridgeIn(repo, env, 'status');
+  const checked = await bridgeIn(repo, env, 'test');
+  assert.deepEqual([status.json.percent_compiled, checked.code, checked.json.rows[0].state, checked.json.rows[0].steps[0].execution_kind],
+    [100, 0, 'passed', 'local-jit']);
+  assert.deepEqual([checked.json.summary.local_steps, agentCalls(), (await bridgeIn(repo, env, 'status')).json.ai_generations], [1, 1, 1]);
+  // A Story expectation that the artifact does not meet: both commands say it is not ready, and no agent runs.
+  story(5, 99);
+  const stale = await bridgeIn(repo, env, 'status');
+  const notRun = await bridgeIn(repo, env, 'test');
+  assert.deepEqual([stale.json.percent_compiled, stale.json.targets[0].compiled, notRun.code, notRun.json.rows[0].reason, agentCalls()],
+    [0, false, 3, 'no-local-artifact', 1]);
+  // A provider that cannot log in: the compile result says why.
+  rmSync(join(bin, 'claude'));
+  fakeAgent(bin, 'claude', log, { exit: 1, stderr: 'Not logged in\n' });
+  const failed = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([failed.code, failed.json.results[0].status, failed.json.results[0].reason],
+    [1, 'rejected', 'claude exited with code 1: Not logged in']);
 });
 
 // The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
