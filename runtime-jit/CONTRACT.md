@@ -6,7 +6,7 @@
 node runtime-jit/bridge.mjs status [--json] [options]
 node runtime-jit/bridge.mjs compile [--json] [PROMPT] [--operation OP] [--force] [--provider NAME] [options]
 node runtime-jit/bridge.mjs invalidate [--json] (PROMPT | --operation PATH[#OP] | --all) [options]
-node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
+node runtime-jit/bridge.mjs test [--json] [--offline] [STORY...] [options]
 ```
 
 ## Options
@@ -17,7 +17,8 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 | `--root DIR` | Repository root. | `PDD_JIT_WORKSPACE` when it is a path, else the nearest folder at or above the current folder with `.git` or `prompts/`, else the current folder |
 | `--state-dir DIR` | State folder. The inventory is `<DIR>/client-jit/inventory.sqlite`. | `PDD_STATE_DIR`, then `~/.local/state/pdd` |
 | `--workspace ID` | Inventory workspace: 1 to 160 of `A-Z a-z 0-9 _ . : -`. | `PDD_JIT_WORKSPACE` when it is an ID; when it is a path (it contains `/` or `\`), `repo-` + 16 hex characters of SHA-256 of that real path; else the same over the real root path |
-| `--project-id ID` | Project ID that hosted compile hints must match. Same character rule as the workspace. | `local-` + 16 hex characters of SHA-256 of the workspace ID |
+| `--project-id ID` | Project ID that hosted compile hints must match. Same character rule as the workspace. Every command uses it. | `PDD_JIT_PROJECT_ID`, then `local-` + 16 hex characters of SHA-256 of the workspace ID |
+| `--offline` | `test` runs only on this machine and makes no network call, also when `PDD_RUNTIME_URL` is set. | Off |
 | `--provider NAME` | `auto`, `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. `auto` uses an authored ` ```sim-ast <operation> ` block (0 AI calls), else the first of `pdd-codex`, `codex`, `pdd-claude`, `claude` on `PATH`. | `auto` |
 | `PROMPT` (compile) | Limit `compile` to the operations of one prompt path. | All |
 | `--operation OP` | `compile`: one operation, as `OP` (with `PROMPT`, or matched in every prompt when the value has no `/` and does not end in `.md`), `PATH#OP` or `PATH`. `invalidate`: `PATH#OP` or `PATH`. | All |
@@ -28,7 +29,18 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 
 Options also accept the `--name=value` form. Unknown options and commands, positional operands on `status` or `compile`, an invalid workspace or project ID, and an `invalidate` without exactly one of `PROMPT`, `--operation` or `--all` exit with code 2 and print a message on stderr.
 
-The bridge reads `PDD_STATE_DIR`, `PDD_JIT_WORKSPACE` and `PDD_RUNTIME_CLIENT_PATH`. It makes no network call, so `PDD_RUNTIME_URL` has no effect on it.
+The bridge reads these variables:
+
+| Variable | Use |
+|---|---|
+| `PDD_STATE_DIR` | State folder. |
+| `PDD_JIT_WORKSPACE` | Repository path (as `pdd` sets it) or workspace ID. |
+| `PDD_JIT_PROJECT_ID` | Project ID, when `--project-id` is not given. |
+| `PDD_RUNTIME_CLIENT_PATH` | Runtime Client folder. |
+| `PDD_RUNTIME_URL` | Hosted server. When set, `test` runs hosted Checks (see below) unless `--offline` is given. Only `test` makes network calls. |
+| `PDD_RUNTIME_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN` | The sign-in token for hosted `test`. |
+
+The token goes only into request headers to `PDD_RUNTIME_URL` and the `gh` port of the Runtime Client. The bridge never prints it and removes it from relayed stderr. Local agents get the caller's environment without `PDD_RUNTIME_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `PDD_AUTH_TOKEN`, `PDD_RUNTIME_URL` and `PDD_JIT_MODE`; the sandbox gets only `LANG` and `LC_ALL`.
 
 ## Runtime Client resolution
 
@@ -47,7 +59,7 @@ The bridge loads `client-jit-entrypoints.mjs`, `artifact-inventory.mjs`, `local-
 | 2 | Usage error. |
 | 3 | `test` did not prove a scenario: no local artifact, unsupported scenario, or a step that needs the hosted interpreter. |
 | 4 | The bridge stopped on an unexpected error. With `--json` it prints `{"ok": false, "error": {"code": "bridge-failed", "message"}}`. |
-| 5 | The Runtime Client (all commands except `status` and `invalidate`) or Python 3 (`compile`, `test`) is not available. |
+| 5 | The Runtime Client (all commands except `status` and `invalidate`) or Python 3 (`compile`, `test`) is not available. For hosted `test`: no token (`runtime-auth-missing`), no hosted Check entry in the Runtime Client (`hosted-check-unavailable`), or no report (`hosted-check-failed`). |
 
 ## JSON output
 
@@ -108,18 +120,38 @@ A result that is not `ready` has `"reason"` (one sentence) and `"error": {"code"
 
 ### `test`
 
+`test` has two modes, given in `"mode"`.
+
+**`"hosted"`** (`PDD_RUNTIME_URL` is set and `--offline` is not given). The bridge runs the Runtime Client's own Check path (`runCheck` in `src/runtime-seam.mjs`, which a Runtime Client checkout has) with this host's `createClientJitHost(...).config` as its `clientJit` config, the same SQLite inventory, workspace and project ID as `status`:
+
+- A Story whose steps have no validated artifact goes to the hosted interpreter. The server records demand and, after enough runs, answers with a compile hint.
+- A hint compiles on this machine with the `auto` provider, is validated in `sim-ast-vm.py` and is stored before `test` returns, so `status` shows it at once.
+- A Story whose steps all have validated artifacts runs on a client root on this machine: `local-jit` steps, 0 hosted interpreter calls. This includes new Story inputs (see `compiled` under `status`).
+- A stale artifact (changed prompt or contract) is dropped, and the Story goes back to the hosted interpreter.
+
 ```json
-{"schema": "pdd.client-jit.v1", "command": "test", "ok": true, "workspace": "repo-…",
+{"schema": "pdd.client-jit.v1", "command": "test", "ok": true, "mode": "hosted", "workspace": "repo-…", "runtime_exit_code": 0,
+ "rows": [{"test_path": "test/runtime/increment.json", "story": "increment", "state": "passed", "route": "client",
+   "steps": [{"step_id": "add", "status": "returned", "execution_kind": "local-jit"}]}],
+ "summary": {"passed": 1, "failed": 0, "not_run": 0, "other": 0, "local_steps": 1, "ai_calls_saved": 1, "hosted_rows": 0}}
+```
+
+`route` is `client` (the Story ran on this machine) or `hosted` (the hosted interpreter judged it; `steps` is empty). `state` is the Runtime Client's state with `_` for spaces. Human progress from the Runtime Client goes to stderr.
+
+**`"offline"`** (no `PDD_RUNTIME_URL`, or `--offline`). No network call:
+
+```json
+{"schema": "pdd.client-jit.v1", "command": "test", "ok": true, "mode": "offline", "workspace": "repo-…",
  "rows": [{"test_path": "test/runtime/increment.json", "story_path": "user_stories/increment.md", "state": "passed",
    "root_owner": "client", "steps": [{"step_id": "add", "status": "returned", "execution_kind": "local-jit"}]}],
  "summary": {"passed": 1, "failed": 0, "not_run": 0, "other": 0, "local_steps": 1, "ai_calls_saved": 1}}
 ```
 
-`test` runs each scenario on a local client root. A step with a validated artifact runs `local-jit`. A step without one records `hosted-interpreter` with `fallback_reason` and the row is `not_run`, because the bridge makes no hosted call. A row that cannot run has `reason`: `no-local-artifact` or `unsupported-scenario`. Scenarios may use the expanded `prompt-runtime.program-scenario.v1` form or the compact form with `entry_path`, `id`, `op` and numbered `checks`.
+Offline `test` runs each scenario on a local client root. A step with a validated artifact runs `local-jit`. A step without one records `hosted-interpreter` with `fallback_reason` and the row is `not_run`, because offline mode makes no hosted call. A row that cannot run has `reason`: `no-local-artifact` or `unsupported-scenario`. Scenarios may use the expanded `prompt-runtime.program-scenario.v1` form or the compact form with `entry_path`, `id`, `op` and numbered `checks`.
 
 ## Hosted Check with Client JIT
 
-A host that runs hosted Checks passes `(await createClientJitHost(options)).config` as the Runtime Client's `clientJit` config. `config.operations` drops artifacts whose semantic digest changed before it returns rows. `scripts/prove-client-jit.mjs` shows the full flow against a loopback server.
+Hosted `test` is this flow. Another host that runs hosted Checks passes `(await createClientJitHost(options)).config` as the Runtime Client's `clientJit` config. `config.operations` drops artifacts whose semantic digest changed and validates stored artifacts again for new vectors before it returns rows. `scripts/prove-client-jit.mjs` proves the full flow, through `bridge.mjs test`, against a loopback server (`test/helpers/client-jit-server.mjs`).
 
 ## Package files
 

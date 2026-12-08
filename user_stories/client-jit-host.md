@@ -10,6 +10,8 @@ As a developer who checks the same prompt many times a day, I want pdd to turn a
 4. After I edit `contracts/increment.md`, the old artifact is refused with `artifact-mismatch`, and the next Check goes back to the hosted interpreter and stores 1 new artifact.
 5. An artifact that loops forever stops at its 500 ms deadline with status `unknown`, never `returned`.
 6. After pdd restarts, the next Check with the input `{"value": 7}` runs locally with 0 new generations.
+7. With a hosted server set, `pdd test --jit` runs the first 2 Checks on the hosted interpreter, compiles 1 local artifact after the third Check's hint, and runs the fourth Check and a new Story input on my machine (`local-jit`, 0 hosted calls, 0 new AI generations). After I edit `contracts/increment.md`, it goes back to the hosted server and passes.
+8. `pdd test --jit --offline` makes 0 network calls, and the sign-in token never appears in output or in the environment of the local agent.
 
 ## What must not change
 

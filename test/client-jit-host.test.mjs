@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,13 +14,16 @@ import {
   createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
 } from '../runtime-jit/module-host.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
-import { runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
+import { proveOptionA, runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
 import { makeRepo, PROMPT, RULE, scenario, SCENARIO, STORY, VECTORS, write } from './helpers/client-jit-repo.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const BRIDGE = join(ROOT, 'runtime-jit', 'bridge.mjs');
 const runtime = await loadRuntimeClient();
 const needsRuntime = runtime ? false : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout';
+// The hosted Check entry (src/runtime-seam.mjs) ships in a Runtime Client checkout, not in the npm package.
+const needsHostedCheck = needsRuntime || (existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs')) ? false
+  : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout with src/runtime-seam.mjs');
 const run = promisify(execFile);
 
 function scratch(t) {
@@ -563,7 +566,11 @@ test('compile with no provider flag uses Story vectors and auto, and explains a 
   assert.equal((await bridge(bare, 'compile', '--provider', 'gpt')).code, 2);
 });
 
-test('a server without client_root_interpret_ready gets a hosted Check, never a crash', { skip: needsRuntime }, async t => {
+// Runtime Clients that predate the readiness field open a client root without it.
+const needsReadiness = needsRuntime || (readFileSync(join(runtime.dir, 'src', 'runtime', 'client-jit-entrypoints.mjs'), 'utf8')
+  .includes('client_root_interpret_ready') ? false : 'this Runtime Client does not read client_root_interpret_ready');
+
+test('a server without client_root_interpret_ready gets a hosted Check, never a crash', { skip: needsReadiness }, async t => {
   const root = makeRepo(scratch(t));
   const jit = await createClientJitHost({ root, stateDir: scratch(t), workspace: 'w', projectId: 'p', runtime });
   t.after(() => jit.close());
@@ -638,7 +645,7 @@ test('a new Story input after one compile runs locally with 0 AI generations, an
 });
 
 // The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
-test('Story scenario test/runtime/client-jit-host.json', { skip: needsRuntime }, async t => {
+test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedCheck }, async t => {
   const story = JSON.parse(readFileSync(join(ROOT, 'test/runtime/client-jit-host.json'), 'utf8'));
   const root = makeRepo(scratch(t));
   const stateDir = scratch(t);
@@ -686,6 +693,11 @@ test('Story scenario test/runtime/client-jit-host.json', { skip: needsRuntime },
       jit.close();
       jit = await createClientJitHost({ root, stateDir, workspace: 'story', projectId: 'story', runtime });
       return operations.check(input);
+    },
+    // AC7 and AC8: `node runtime-jit/bridge.mjs test` through the Runtime Client's own Check path.
+    async hosted_loop() {
+      const steps = await proveOptionA(runtime, scratch(t));
+      return Object.fromEntries(steps.map(({ step, ok, ...details }) => [step, ok || JSON.stringify(details)]));
     },
   };
   const at = (value, path) => path.split('/').slice(1).reduce((item, key) => item?.[key], value);

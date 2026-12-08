@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Prompt: prompts/cli/client-jit-host.prompt.md
 
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -21,6 +22,9 @@ const MODULES = {
   protocol: 'client-jit.mjs', root: 'client-jit-root.mjs',
 };
 const DAY_MS = 86_400_000;
+// Sign-in and server settings never reach a local agent or the sandbox.
+const PRIVATE_ENV = ['PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE'];
+export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;
@@ -51,7 +55,7 @@ export async function loadRuntimeClient({ env = process.env } = {}) {
     }
     let version = null;
     try { version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null; } catch { /* unknown */ }
-    return { source, version, ...modules };
+    return { source, version, dir: root, ...modules };
   }
   return null;
 }
@@ -132,7 +136,7 @@ export async function createClientJitHost(options = {}) {
   const cache = options.cache ?? openArtifactCache({ stateDir });
   const ai = (provider === 'auto' || PROVIDERS.includes(provider)) && typeof generate !== 'function';
   const base = createPddModuleHost({
-    provider: typeof generate === 'function' ? undefined : provider, generate, env, limits: hostLimits,
+    provider: typeof generate === 'function' ? undefined : provider, generate, env: agentEnv(env), limits: hostLimits,
     onEvent(event) {
       if (event.event === 'generate') {
         cache.count(workspace, 'generations');
@@ -338,6 +342,48 @@ export async function operationReport(host, root) {
   return { capture, rows, status, targets };
 }
 
+// A hosted Check through the Runtime Client's own Check path, with this host as its Client JIT config. Cold steps go
+// to the hosted interpreter; compile hints compile here; validated artifacts run on this machine. The token stays in
+// the gh port and request headers: it never reaches stdout, the agent or the sandbox.
+export async function hostedCheck(host, { root, stories = [], env, stateDir, origin, token, stderr }) {
+  const seamPath = join(host.runtime.dir ?? '', 'src', 'runtime-seam.mjs');
+  if (!host.runtime.dir || !existsSync(seamPath)) {
+    return { error: { code: 'hosted-check-unavailable', message: 'This Runtime Client has no hosted Check entry. ' +
+      'Pass --offline, or set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout.' } };
+  }
+  const seam = await import(pathToFileURL(seamPath).href);
+  const redact = text => String(text).split(token).join('[redacted]');
+  const gh = findExecutable('gh', env);
+  let output = '';
+  const exitCode = await seam.runCheck({ words: stories, cwd: root, options: { '--json': true } }, {
+    env: { ...agentEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
+    clientJit: host.config,
+    stdout: { write: chunk => { output += chunk; return true; } },
+    stderr: { write: chunk => stderr.write(redact(chunk)) },
+    gh: args => args[0] === 'auth' && args[1] === 'token' ? { status: 0, stdout: token + '\n', stderr: '' }
+      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...agentEnv(env), GH_TOKEN: token } })
+        : { status: 1, stdout: '', stderr: 'gh is not on PATH' },
+  });
+  // runCheck returns after the compile that a hint from this Check started, so status shows it at once.
+  let report = null;
+  try { report = parseJson(output); } catch { /* reported below */ }
+  if (!report || !Array.isArray(report.rows)) {
+    return { error: { code: 'hosted-check-failed', message: 'The hosted Check gave no report (exit ' + exitCode + ').' } };
+  }
+  const rows = report.rows.map(row => {
+    const receipt = row.client_jit_receipt;
+    const steps = (receipt?.steps ?? []).map(step => ({
+      step_id: step.step_id, status: step.status,
+      execution_kind: step.call_tree?.[0]?.attempts?.at(-1)?.execution_kind ?? null,
+    }));
+    return {
+      test_path: row.test, story: row.story, state: String(row.state).replace(' ', '_'), route: receipt ? 'client' : 'hosted',
+      ...(row.reason?.message ? { reason: redact(row.reason.message) } : {}), steps,
+    };
+  });
+  return { rows, exitCode };
+}
+
 // A readable reason for a generate or validate event that ends without an artifact, or null.
 function rejection(event) {
   if (event.event === 'generate' && !event.ok && event.code) return { code: event.code, message: event.reason ?? event.code };
@@ -374,7 +420,7 @@ function parseArgs(argv) {
       options[arg.slice(2)] = argv[++index];
     } else if (arg.includes('=') && valued.has(arg.split('=')[0])) {
       options[arg.split('=')[0].slice(2)] = arg.slice(arg.indexOf('=') + 1);
-    } else if (['--json', '--all', '--force', '--help', '-h'].includes(arg)) {
+    } else if (['--json', '--all', '--force', '--offline', '--help', '-h'].includes(arg)) {
       options[arg.replace(/^-+/, '')] = true;
     } else if (arg.startsWith('-')) {
       throw new Error('Unknown option ' + arg);
@@ -423,6 +469,11 @@ Options:
   --force                compile: drop the selected artifacts first and compile again.
   --all                  invalidate: remove every artifact of the workspace.
   --story NAME           Limit test to Stories or scenario files whose path contains NAME.
+  --offline              test: run only on this machine (no network), even when PDD_RUNTIME_URL is set.
+
+With PDD_RUNTIME_URL set, test runs hosted Checks through the Runtime Client: cold steps use the hosted
+interpreter, compile hints compile here, and validated artifacts run on this machine. The sign-in token
+comes from PDD_RUNTIME_TOKEN, GH_TOKEN or GITHUB_TOKEN.
 `;
 
 export async function runBridge(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
@@ -443,7 +494,8 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
   }
   const { root, workspace } = locate(options, env);
   const stateDir = options['state-dir'] ?? defaultStateDir(env);
-  for (const [name, value] of [['workspace', workspace], ['project', options['project-id'] ?? 'local']]) {
+  const projectId = options['project-id'] ?? (env.PDD_JIT_PROJECT_ID || undefined);
+  for (const [name, value] of [['workspace', workspace], ['project', projectId ?? 'local']]) {
     if (validId(value)) continue;
     stderr.write('Invalid ' + name + ' ID ' + JSON.stringify(value) + ': use 1 to 160 of A-Z a-z 0-9 _ . : -' +
       (name === 'workspace' ? ', or a repository path' : '') + '\n');
@@ -510,9 +562,18 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
   if (!runtime) return unavailable('runtime-client-unavailable', 'The Runtime Client is not available. Set PDD_RUNTIME_CLIENT_PATH or install @promptdriven/runtime-client.');
   if (!python && command !== 'status') return unavailable('python-unavailable', 'Python 3 is not on PATH.');
 
+  // test: hosted with local Client JIT when PDD_RUNTIME_URL is set, else (or with --offline) local only.
+  const origin = env.PDD_RUNTIME_URL?.trim() || null;
+  const mode = command === 'test' && origin && !options.offline ? 'hosted' : 'offline';
+  const token = env.PDD_RUNTIME_TOKEN || env.GH_TOKEN || env.GITHUB_TOKEN || '';
+  if (mode === 'hosted' && !token) {
+    return emit(EXIT.unavailable, { ok: false, mode, error: { code: 'runtime-auth-missing',
+      message: 'Hosted Client JIT needs a sign-in: run gh auth login (pdd passes it as PDD_RUNTIME_TOKEN), or pass --offline.' } },
+    'Hosted Client JIT needs a sign-in: run gh auth login (pdd passes it as PDD_RUNTIME_TOKEN), or pass --offline.');
+  }
   let notice = null;
   const host = await createClientJitHost({
-    root, stateDir, workspace, projectId: options['project-id'], provider, runtime, env,
+    root, stateDir, workspace, projectId, provider, runtime, env,
     onEvent: event => { notice = rejection(event) ?? notice; },
   });
   try {
@@ -574,13 +635,28 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
     }
 
     const stories = [...operands, ...(options.story ? [options.story] : [])];
+    if (mode === 'hosted') {
+      const report = await hostedCheck(host, { root, stories, env, stateDir, origin, token, stderr });
+      if (report.error) return emit(EXIT.unavailable, { ok: false, mode, error: report.error }, report.error.message);
+      const { rows } = report;
+      const counts = { passed: 0, failed: 0, not_run: 0, other: 0 };
+      for (const row of rows) counts[row.state in counts ? row.state : 'other']++;
+      const localSteps = rows.flatMap(row => row.steps).filter(step => step.execution_kind === 'local-jit').length;
+      const code = counts.failed ? EXIT.failed : rows.length && counts.passed === rows.length ? EXIT.ok : EXIT.notProved;
+      return emit(code, {
+        ok: code === EXIT.ok, mode, workspace, rows, runtime_exit_code: report.exitCode,
+        summary: { ...counts, local_steps: localSteps, ai_calls_saved: localSteps,
+          hosted_rows: rows.filter(row => row.route === 'hosted').length },
+      }, rows.map(row => row.test_path + ': ' + row.state + ' (' + row.route + ')' + (row.reason ? ' ' + row.reason : '')).join('\n') +
+        '\n' + localSteps + ' step' + (localSteps === 1 ? '' : 's') + ' ran locally with Client JIT.');
+    }
     const rows = await localCheck(host, { root, stories });
     const counts = { passed: 0, failed: 0, not_run: 0, other: 0 };
     for (const row of rows) counts[row.state in counts ? row.state : 'other']++;
     const localSteps = rows.flatMap(row => row.steps).filter(step => step.execution_kind === 'local-jit').length;
     const code = counts.failed ? EXIT.failed : rows.length && counts.passed === rows.length ? EXIT.ok : EXIT.notProved;
     return emit(code, {
-      ok: code === EXIT.ok, workspace, rows, summary: { ...counts, local_steps: localSteps, ai_calls_saved: localSteps },
+      ok: code === EXIT.ok, mode, workspace, rows, summary: { ...counts, local_steps: localSteps, ai_calls_saved: localSteps },
     }, rows.map(row => row.test_path + ': ' + row.state + (row.reason ? ' (' + row.reason + ')' : '')).join('\n') +
       '\n' + localSteps + ' step' + (localSteps === 1 ? '' : 's') + ' ran locally with Client JIT.');
   } finally {

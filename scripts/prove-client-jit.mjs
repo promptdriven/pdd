@@ -7,17 +7,18 @@
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
-import { parseJson, stringifyJson } from '../runtime-jit/module-host.mjs';
+import { findExecutable, parseJson, stringifyJson } from '../runtime-jit/module-host.mjs';
+import { startHostedServer } from '../test/helpers/client-jit-server.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
-import { makeRepo, PROMPT, RULE, scenario, SCENARIO, VECTORS, write } from '../test/helpers/client-jit-repo.mjs';
+import { makeRepo, PROMPT, RULE, scenario, SCENARIO, SOURCE, VECTORS, write } from '../test/helpers/client-jit-repo.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, '..', 'runtime-jit', 'bridge.mjs');
@@ -154,6 +155,143 @@ export async function runCheck(runtime, host, origin, root) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Option A: `bridge.mjs test` runs the hosted + local loop through the Runtime Client's own Check path.
+// ---------------------------------------------------------------------------
+const TOKEN = 'loopback-token-never-print-4f2c';
+const PRIVATE = ['PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE'];
+
+function script(file, lines) {
+  writeFileSync(file, ['#!' + process.execPath, ...lines].join('\n'));
+  chmodSync(file, 0o755);
+}
+
+// A plain PDD repo for the real Check path: Story vectors only, an approved interface, no sim-ast block (the
+// local agent compiles it), committed to Git. PATH holds only a fake gh, a fake claude, python3, git and tar.
+async function hostedRepo(runtime, work) {
+  const root = makeRepo(join(work, 'hosted'));
+  rmSync(join(root, 'test', 'client-jit'), { recursive: true, force: true });
+  const { format } = await import(pathToFileURL(join(runtime.dir, 'src', 'index.mjs')).href);
+  let text = readFileSync(join(root, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, '')
+    .replace('{"entries"', '{"status":"draft","prose_sha256":"' + '0'.repeat(64) + '","entries"');
+  write(root, PROMPT, text.replace('0'.repeat(64), format.proseSha256(text)));
+  const git = findExecutable('git');
+  for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.email=prove@example.com', '-c', 'user.name=prove', 'commit', '-qm', 'init']]) {
+    await run(git, args, { cwd: root });
+  }
+  const bin = join(work, 'bin');
+  mkdirSync(bin);
+  for (const name of ['python3', 'git', 'tar']) symlinkSync(findExecutable(name), join(bin, name));
+  const agentLog = join(work, 'agent.log');
+  script(join(bin, 'gh'), ["process.stdout.write(process.argv[2] === 'api' ? 'prove 4242\\n' : '');"]);
+  script(join(bin, 'claude'), [
+    "const fs = require('node:fs');",
+    'const leaked = ' + JSON.stringify(PRIVATE) + '.filter(name => process.env[name] !== undefined);',
+    "process.stdin.resume(); process.stdin.on('end', () => {",
+    '  fs.appendFileSync(' + JSON.stringify(agentLog) + ', JSON.stringify({ leaked, cwd: process.cwd() }) + "\\n");',
+    '  process.stdout.write(' + JSON.stringify(JSON.stringify({ schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+      classification: 'compilable', operations: { increment: { mode: 'ast', entry_fn: 'increment' } }, python_source: SOURCE })) + ');',
+    '});',
+  ]);
+  const agentCalls = () => { try { return readFileSync(agentLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
+  return { root, bin, agentCalls };
+}
+
+export async function proveOptionA(runtime, work) {
+  const projectId = 'loopback-project';
+  const { root, bin, agentCalls } = await hostedRepo(runtime, work);
+  const server = await startHostedServer(runtime, { projectId });
+  const stateDir = join(work, 'option-a-state');
+  const env = {
+    HOME: join(work, 'home'), PATH: bin, PDD_STATE_DIR: stateDir, PDD_JIT_WORKSPACE: root, PDD_JIT_PROJECT_ID: projectId,
+    PDD_RUNTIME_CLIENT_PATH: runtime.dir, PDD_RUNTIME_URL: server.origin, PDD_RUNTIME_TOKEN: TOKEN,
+  };
+  const outputs = [];
+  const bridge = async (...args) => {
+    const result = await node([BRIDGE, ...args, '--json'], { cwd: root, env, timeout: 120_000 });
+    outputs.push(result.stdout, result.stderr);
+    let json = null;
+    try { json = parseJson(result.stdout); } catch { /* reported below */ }
+    return { status: result.status, json, stderr: result.stderr };
+  };
+  const steps = [];
+  const record = (name, ok, details) => { steps.push({ step: name, ok: !!ok, ...details }); return ok; };
+  const routes = result => result.json?.rows?.map(row => row.route + ':' + row.state) ?? [result.json?.error?.code ?? result.stderr.slice(-300)];
+  const kinds = result => result.json?.rows?.flatMap(row => row.steps.map(step => step.execution_kind)) ?? [];
+  try {
+    // 1. Two cold runs: the hosted interpreter answers and the server records demand.
+    const first = await bridge('test');
+    const second = await bridge('test');
+    const cold = await bridge('status');
+    record('cold-runs-hosted', first.status === 0 && second.status === 0 &&
+      [...routes(first), ...routes(second)].every(item => item === 'hosted:passed') && server.state.checks === 2 &&
+      server.state.hints === 0 && cold.json?.percent_compiled === 0, {
+      routes: [...routes(first), ...routes(second)], hosted_checks: server.state.checks, percent_compiled: cold.json?.percent_compiled,
+    });
+
+    // 2. The third run gets a compile hint: the local agent compiles, the VM validates, SQLite stores it.
+    const third = await bridge('test');
+    const warmStatus = await bridge('status');
+    const mode = (statSync(join(stateDir, 'client-jit', 'inventory.sqlite')).mode & 0o777).toString(8);
+    record('hint-compiles-locally', third.status === 0 && server.state.hints === 1 && agentCalls().length === 1 &&
+      warmStatus.json?.percent_compiled === 100 && warmStatus.json?.ai_generations === 1 && mode === '600', {
+      route: routes(third), hints: server.state.hints, agent_calls: agentCalls().length,
+      percent_compiled: warmStatus.json?.percent_compiled, ai_generations: warmStatus.json?.ai_generations, inventory_mode: mode,
+    });
+
+    // 3. Same input: the step runs on this machine; the hosted interpreter gets nothing.
+    let checks = server.state.checks;
+    let interpreted = server.state.hostedInterpretations;
+    const same = await bridge('test');
+    record('warm-same-input-local', same.status === 0 && routes(same).every(item => item === 'client:passed') &&
+      kinds(same).every(kind => kind === 'local-jit') && server.state.checks === checks &&
+      server.state.hostedInterpretations === interpreted, {
+      route: routes(same), execution_kinds: kinds(same), hosted_checks_added: server.state.checks - checks,
+      hosted_ai_calls_added: server.state.hostedInterpretations - interpreted,
+    });
+
+    // 4. A new Story input still runs locally: the artifact is validated again on this machine, 0 AI calls.
+    write(root, SCENARIO, scenario(41, 42));
+    checks = server.state.checks;
+    interpreted = server.state.hostedInterpretations;
+    const fresh = await bridge('test');
+    record('new-story-input-local', fresh.status === 0 && routes(fresh).every(item => item === 'client:passed') &&
+      kinds(fresh).every(kind => kind === 'local-jit') && server.state.checks === checks &&
+      server.state.hostedInterpretations === interpreted && agentCalls().length === 1, {
+      route: routes(fresh), execution_kinds: kinds(fresh), hosted_ai_calls_added: server.state.hostedInterpretations - interpreted,
+      agent_calls: agentCalls().length,
+    });
+
+    // 5. A one-word contract edit: the stale artifact is cleared and the run falls back to the hosted server.
+    write(root, RULE, '# Increment rule\n\nAdd one to the input, a whole number.\n');
+    checks = server.state.checks;
+    const edited = await bridge('test');
+    const after = await bridge('status');
+    record('edit-falls-back-hosted', edited.status === 0 && routes(edited).every(item => item === 'hosted:passed') &&
+      server.state.checks === checks + 1 && after.json?.percent_compiled === 0 && after.json?.invalidated >= 1, {
+      route: routes(edited), hosted_checks_added: server.state.checks - checks, percent_compiled: after.json?.percent_compiled,
+      invalidated: after.json?.invalidated,
+    });
+
+    // 6. --offline makes no network call.
+    const requests = server.state.requests;
+    const offline = await bridge('test', '--offline');
+    record('offline-no-network', offline.json?.mode === 'offline' && server.state.requests === requests, {
+      mode: offline.json?.mode, exit: offline.status, requests_added: server.state.requests - requests,
+    });
+
+    // 7. The token reaches only the server, never output, the agent or the sandbox.
+    const leaks = outputs.filter(text => text.includes(TOKEN)).length;
+    record('token-stays-private', leaks === 0 && agentCalls().every(call => !call.leaked.length) &&
+      server.state.authorization.has('Bearer ' + TOKEN), {
+      outputs_with_token: leaks, agent_env_leaks: agentCalls().flatMap(call => call.leaked), server_saw_token: server.state.authorization.has('Bearer ' + TOKEN),
+    });
+    return steps;
+  } finally {
+    await server.close();
+  }
+}
+
 function inventoryRecords(cache, workspace) {
   return cache.transact(workspace, state => Object.values(state.records ?? {}).filter(entry => entry.record)
     .map(entry => ({ record: entry.record, bytes: state.blobs?.[entry.record.artifact_digest] })));
@@ -246,6 +384,12 @@ async function prove({ runtimeClientPath }) {
       generations: restarted?.generations, percent_compiled: thermometer?.percent_compiled,
       ai_calls_saved: thermometer?.ai_calls_saved, ...(child.status === 0 ? {} : { stderr: child.stderr.slice(-400) }),
     });
+    // 6. Option A through `bridge.mjs test`. It needs the Runtime Client's Check entry (a source checkout).
+    if (existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs'))) {
+      for (const item of await proveOptionA(runtime, work)) steps.push({ ...item, step: 'option-a:' + item.step });
+    } else {
+      record('option-a', false, { reason: 'This Runtime Client has no hosted Check entry (src/runtime-seam.mjs).' });
+    }
     return {
       proved: steps.every(step => step.ok), runtime_client: { source: runtime.source, version: runtime.version },
       hosted_ai_calls: server.state.hostedInterpretations, hosted_checks: server.state.checks.length, steps,
