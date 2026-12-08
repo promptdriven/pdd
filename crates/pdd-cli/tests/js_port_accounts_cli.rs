@@ -374,36 +374,27 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
         row(&lines, "fast-cx"),
         r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
     );
-    // A seat that needs sign-in hides stale quota and points at a numbered fix.
+    // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—$",
     );
-    assert_match(
-        &output,
-        r"(?m)^\(1\) .*\bpdd accounts add --provider codex --label sign-in-cx --replace$",
+    assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
+    assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
+        .unwrap()
+        .is_match(&output));
+    let hint = lines
+        .iter()
+        .find(|l| l.starts_with("Re-sign in your "))
+        .expect("owned re-sign-in hint");
+    assert_eq!(
+        *hint,
+        "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): pdd accounts add --provider <provider> --label <label> --replace"
     );
-    assert_match(
-        &output,
-        r"(?m)^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$",
-    );
+    assert!(!hint.contains("agy-sign-in"));
     assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
         .unwrap()
         .is_match(&output));
-    let numbered = Regex::new(r"^\([34]\) ").unwrap();
-    assert_eq!(lines.iter().filter(|l| numbered.is_match(l)).count(), 2);
-
-    // Codex summary: counts, then the next cooling seat to come back and when.
-    let summary = lines.iter().find(|l| l.starts_with("Codex:")).unwrap();
-    let (counts, next) = summary.split_once('.').unwrap();
-    let nums: Vec<u32> = Regex::new(r"\b\d+\b")
-        .unwrap()
-        .find_iter(counts)
-        .map(|m| m.as_str().parse().unwrap())
-        .collect();
-    assert_eq!(nums, [3, 3, 1, 1]);
-    assert_match(next, r"\bcool-soon\b");
-    assert_match(next, r"Wed 12/09 12:00");
 
     assert_match(&output, r"\* default-cx\s+you\s+20%\s+19%");
     assert_match(row(&lines, "claude-cx"), r"ready$");
@@ -485,7 +476,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     assert!(lines[..index + 3]
         .iter()
         .all(|line| line.chars().count() <= 100));
-    assert!(lines.contains(&"Antigravity: 1 ready."));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
 
     let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
     let lines: Vec<_> = wide.lines().collect();
@@ -555,10 +546,13 @@ fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
     }
     assert_match(
         row(&lines, "seat-f"),
-        r"you\s+—\s+—\s+—\s+sign in \(1\)\s+—\s+—\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+—\s+—$",
     );
     assert!(!lines.iter().any(|line| line.starts_with("    ")));
-    assert!(lines.contains(&"Antigravity: 5 ready, 1 needs sign-in."));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
+    assert!(lines.contains(
+        &"Re-sign in your seat (seat-f): pdd accounts add --provider agy --label seat-f --replace"
+    ));
     fx.assert_only_refresh_gets(1);
 }
 
@@ -617,10 +611,10 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     assert_eq!(
         you_order(&compact)[..5],
         [
-            "untimed",
             "reset-only",
-            "refreshed",
             "other-window",
+            "untimed",
+            "refreshed",
             "observed"
         ]
     );
