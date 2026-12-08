@@ -56,8 +56,8 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
    - `rg -l "<file name>|<module name>|<command name>" prompts/` finds a prompt that describes it.
 
    Never treat a file as unowned only because `pdd owner` prints `no owner`. Check `prompts/` by name too.
-3. **Build** inside the limits of the [Code Space policy](#code-space-policy). PDD and prompt repos: change the owning prompt or Story first. When the `pdd` skill is installed, follow its method. Plain repos: write a failing test first, fix, then see it pass.
-4. **Real-surface proof.** Run the real thing: the CLI as a subprocess, the server with a real request, the page in a browser, or, for a library, a fresh process that imports it (`python3 -c 'import pkg; print(pkg.fn(...))'`, `node -e '...'`). Mocks alone are not proof.
+3. **Build** inside the limits of the [Code Space policy](#code-space-policy). A regression unit starts with its postmortem ([Regression units](#regression-units)). PDD and prompt repos: change the owning prompt or Story first. When the `pdd` skill is installed, follow its method. Plain repos: write a failing test first, fix, then see it pass.
+4. **Live Proof.** Run the real surface BEFORE (a detached worktree at `origin/<base>`) and AFTER (this branch), with the recipe that fits the diff in Lane 2 of [review-swarm](review-swarm.md). Keep the commands and outputs for the PR body. Mocks and unit tests alone are not live proof.
 5. **Break-It (owner self-check).** The review swarm repeats it independently.
    1. **Deliberate-Break Probe:** undo the fix (keep the new test) and run the new test. It must fail for the reason the issue describes.
    2. Restore the fix and run the test again. It must pass.
@@ -82,6 +82,14 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
 12. **Notify** the Lead with one line: `ready #<PR> at <head_sha>`.
 
 An owner never merges, never approves its own PR, and never edits another unit's files.
+
+## Regression units
+
+A unit is a regression unit when its triage verdict has `regression: true` (see [triage](triage.md)).
+
+1. **Postmortem first.** Before any code, read each PR in `prior_prs` (`gh pr view <P> --json title,body,files` and `gh pr diff <P>`). Write why that fix failed or regressed into the PR body. A fix that repeats the earlier approach needs a reason.
+2. **Permanent regression test.** Add a test that runs the exact reopened reproducer, and run the Deliberate-Break Probe (step 5) on it, even for a small change.
+3. **Two strikes.** When the owner finds that the same bug or subsystem already has two or more earlier fixes, stop patching. Park the unit and add it to `gates.md` for an architecture review of the root cause.
 
 ## Code Space policy
 
@@ -120,12 +128,15 @@ Closes #<N>
 
 - **Prompt Space:** <prompts / Stories / PRD changed, or "none (pure code bug)", "none (no owning prompt)", or "plain repo">
 - **Break-It:** <probe run and result>
+- **Live Proof:** <surface: command or URL, BEFORE → AFTER; or "none (<why there is no live surface>)">
 - **Blind Review:** pending at <short_sha>
 - **PRD Impact:** <none, or the PRD.md section that changed>
 - **Not proved:** <what no check covered, or "nothing known">
 
 Lines: +<added> / -<removed>
 ```
+
+A regression unit adds `- **Regression:** prior #<P>: <why that fix failed>` after `Live Proof:`. When a live proof needs production credentials or an interactive human sign-in, do not run it: name it under `Not proved:` and add a line to `gates.md`. Unit tests never stand in for a live proof.
 
 Write one closing line (`Closes #N` or `Fixes #N`) for each issue in the unit, including a duplicate whose expected result the fix covers in full. The Lead replaces `pending` with the verdict after [review-swarm](review-swarm.md): `- **Blind Review:** <VERDICT> (<family>) at <short_sha>`, for example `- **Blind Review:** SHIP (anthropic) at 1a2b3c4`. `<family>` is the reviewer's model family, or `same-family`. Publish it with:
 

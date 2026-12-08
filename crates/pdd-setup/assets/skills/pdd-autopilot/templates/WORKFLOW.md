@@ -13,6 +13,8 @@ timeout_minutes: 30
 max_cost_usd: 15
 max_repair_rounds: 2     # owner repairs between reviews: 2 means at most 3 review rounds
 verify_command: ""
+# live_proof_cmd: ""     # skill only: the command that proves a change live, run on the BEFORE and AFTER trees. Empty means detect the surface from the diff.
+# live_proof_repos: []   # skill only: public OWNER/REPO sample repositories that a live proof, such as a skill trial, runs in
 merge_strategy: squash   # merge-queue only when the repository has a merge queue enabled
 trusted_users: []
 protected_paths:         # always held for a person, even in auto mode
