@@ -273,18 +273,15 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
             Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
             None => raw_line,
         };
-        match line {
-            line if line == START.as_bytes() => {
-                if start.replace(offset).is_some() {
-                    return Err(marker_error(file));
-                }
-            }
-            line if line == END.as_bytes() => {
-                if end.replace(offset + line.len()).is_some() {
-                    return Err(marker_error(file));
-                }
-            }
-            _ => {}
+        let duplicate = if line == START.as_bytes() {
+            start.replace(offset).is_some()
+        } else if line == END.as_bytes() {
+            end.replace(offset + line.len()).is_some()
+        } else {
+            false
+        };
+        if duplicate {
+            return Err(marker_error(file));
         }
         offset += raw_line.len();
     }
