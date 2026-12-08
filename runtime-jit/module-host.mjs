@@ -177,6 +177,9 @@ export function lowerFenced(blind) {
   return null;
 }
 
+// The names that sim-ast-vm.py refuses (BANNED_NAMES there), for the provider prompt.
+const REFUSED_NAMES = 'exec eval open compile getattr setattr delattr hasattr globals locals vars type object input print help dir breakpoint memoryview bytearray bytes super classmethod staticmethod property exit quit id hash iter next format repr chr ord isinstance issubclass callable set frozenset map filter lambda self cls os sys subprocess';
+
 export function providerPrompt(blind) {
   const sections = [
     'You compile one prompt operation into a prompt-runtime.sim-ast.v1 artifact.',
@@ -184,12 +187,26 @@ export function providerPrompt(blind) {
     '{"schema_version":"prompt-runtime.sim-ast.v1","vm_version":"1","classification":"compilable",' +
       '"operations":{"<operation>":{"mode":"ast","entry_fn":"<function>"}},"python_source":"<python>"}',
     'If the prompt cannot be expressed in the subset, set "classification" to "interpreted-only".',
-    'python_source is a small Python 3 subset: top-level def functions with plain positional parameters and',
-    'literal module constants only. No import, class, lambda, try, with, global, decorators or names with __.',
+    'python_source is a small Python 3 subset. The sandbox refuses anything else:',
+    '- Top level: only def functions with plain positional parameters (literal defaults allowed) and NAME = literal',
+    '  constants. No nested def, decorators, annotations, *args, **kwargs or keyword-only parameters.',
+    '- Statements: assignment (names, tuple unpacking, items), augmented assignment, if/elif/else, for, while,',
+    '  break, continue, pass, return, del of items, expression calls. No for-else, while-else, import, class, lambda,',
+    '  try, raise, assert, with, global, nonlocal, async, yield or match.',
+    '- Expressions: + - * / // % ** and unary - + not; and or; comparisons; x if c else y; indexing and slicing;',
+    '  list, tuple and dict literals; list and dict comprehensions and generator expressions; f-strings without',
+    '  format specs or !r/!s. No set literals or set comprehensions, bitwise operators, walrus, * or ** unpacking.',
+    '- is and is not only with None, True or False on one side (x is None, flag is True). Otherwise use == and !=.',
+    '- Constants: None, True, False, finite numbers and strings. No bytes.',
+    '- Names never start with __ and are never: ' + REFUSED_NAMES + '.',
+    '  isinstance and type do not exist: rely on the input shape that the prompt describes.',
+    '- Never reuse a builtin, capability or function name as a variable or parameter.',
     'Allowed builtins: len range min max sum abs int float str bool list dict sorted reversed enumerate zip any all round.',
     'Allowed methods: str lower upper strip lstrip rstrip split join startswith endswith replace find count index',
     'isdigit isalpha isalnum title capitalize; list append extend pop insert index count copy reverse sort;',
-    'dict get keys values items copy pop setdefault update. Call functions only by name.',
+    'dict get keys values items copy pop setdefault update. Attributes are only these method calls.',
+    'Call builtins, your functions and capabilities only by name (never store them in a variable). No keyword',
+    'arguments, except sorted(x, reverse=True).',
     'Capabilities: world_get(field[, default]), world_set(field, value), world_delete(field),',
     'port(binding_id, args), call_prompt(path, operation, args), clock(), randomness(),',
     'fail(code[, reason[, details]]) for a domain error. The entry function takes one argument: the input object.',
@@ -412,7 +429,7 @@ export function createPddModuleHost(options = {}) {
   }
 
   async function validateBytes(bytes, vectors, { signal, target, profile } = {}) {
-    const reject = code => ({ approved: false, evidence: { code } });
+    const reject = (code, reason) => ({ approved: false, evidence: { code, ...(reason ? { reason } : {}) } });
     const artifact = decodeArtifact(bytes, local.artifactBytes);
     if (!artifact || !Object.hasOwn(artifact.operations, target?.operation)) return reject('artifact-invalid');
     if (!Array.isArray(vectors) || !vectors.length) return reject('vectors-missing');
@@ -420,7 +437,10 @@ export function createPddModuleHost(options = {}) {
     const verdict = await runVm('--validate', { artifact, operation: target.operation }, {
       timeMs: local.validateMs, signal,
     });
-    if (verdict.ok !== true || !Array.isArray(verdict.uses)) return reject(verdict.code ?? 'ast-rejected');
+    if (verdict.ok !== true || !Array.isArray(verdict.uses)) {
+      // The checker sentence names the refused construct; it holds no input or expected value.
+      return reject(verdict.code ?? 'ast-rejected', typeof verdict.reason === 'string' ? verdict.reason.slice(0, 200) : undefined);
+    }
     const granted = new Set(profile);
     const covered = {
       world_get: granted.has('world-read') || granted.has('world-write'),

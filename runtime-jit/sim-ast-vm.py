@@ -330,8 +330,9 @@ class Checker:
         left = node.left
         for op, right in zip(node.ops, node.comparators):
             if isinstance(op, (ast.Is, ast.IsNot)) and \
-                    not any(isinstance(side, ast.Constant) and side.value is None for side in (left, right)):
-                self.fail("is and is not may only compare with None.")
+                    not any(isinstance(side, ast.Constant) and (side.value is None or isinstance(side.value, bool))
+                            for side in (left, right)):
+                self.fail("is and is not may only compare with None, True or False.")
             left = right
 
     def check_target(self, target, items=True):
