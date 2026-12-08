@@ -938,6 +938,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         });
     let mut reverse_dep_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut reverse_svg_prompts: HashMap<String, HashSet<String>> = HashMap::new();
+    // Prompts that link a contract section (`contracts/x.md#heading`).
+    let mut reverse_anchor_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut live_dir_set: HashSet<String> = HashSet::new();
 
     if needs_reverse_deps {
@@ -959,6 +961,12 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     continue;
                 }
                 let target = link.target().trim_end_matches('/');
+                if !link.anchors().is_empty() {
+                    reverse_anchor_prompts
+                        .entry(target.to_string())
+                        .or_default()
+                        .insert(p.clone());
+                }
                 reverse_dep_prompts
                     .entry(target.to_string())
                     .or_default()
@@ -1190,6 +1198,10 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             continue;
         }
         if is_contract_doc_path(seed) {
+            // A renamed or removed heading breaks the section links to it.
+            for caller in reverse_anchor_prompts.get(seed).into_iter().flatten() {
+                add_prompt(caller, &mut prompts);
+            }
             if let Some(callers) = reverse_dep_prompts.get(seed) {
                 for caller in callers {
                     if let Some(text) = caches.get_prompt(&real_root, caller) {

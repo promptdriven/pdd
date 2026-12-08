@@ -1,5 +1,7 @@
 use crate::rules::diff_spotlight::find_conflict_markers;
+use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
+use pdd_core::discovery::contract_sections::MarkdownSections;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_markdown_table_separator, is_native_only_prompt,
     scan_markdown_lines_and_fences, split_markdown_table_row, strip_frontmatter_preserving_lines,
@@ -15,6 +17,33 @@ use std::sync::OnceLock;
 fn github_shorthand_link_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^(?:\.\./)+(?:pull|issues)(?:/|$)").expect("re"))
+}
+
+fn contract_anchor_finding(
+    prompt_path: &str,
+    line: usize,
+    raw_target: &str,
+    contract: &str,
+    anchor: &str,
+) -> RawFinding {
+    RawFinding::new(
+        prompt_path,
+        line,
+        2,
+        "contract-anchor-missing",
+        "prompt dependency",
+        "error",
+        format_teaching_detail(
+            &format!(
+                "Dependency link \"{raw_target}#{anchor}\" names section \"#{anchor}\", but {contract} has no H1-H6 heading with that anchor"
+            ),
+            &format!(
+                "Link an existing heading of {contract} in {prompt_path}:{line}, or add the missing heading to {contract}"
+            ),
+            "pdd lint",
+        ),
+        None,
+    )
 }
 
 fn find_exact_case_on_disk(
@@ -317,6 +346,7 @@ where
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     let mut edge_line: HashMap<(String, String), usize> = HashMap::new();
     let mut native_only_cache: HashMap<String, bool> = HashMap::new();
+    let mut anchor_cache: HashMap<(String, String), bool> = HashMap::new();
 
     let mut is_prompt_native_only = |p: &str, getter: &mut F| -> bool {
         if let Some(&cached) = native_only_cache.get(p) {
@@ -421,6 +451,28 @@ where
                     detail,
                     None,
                 ));
+            } else if link.in_dependencies() && is_contract_doc_path(target_clean) {
+                for anchor in link.anchors() {
+                    let key = (target_clean.to_string(), anchor.clone());
+                    let found = *anchor_cache.entry(key).or_insert_with(|| {
+                        // An unreadable contract is not an anchor fact.
+                        get_prompt_text(target_clean).is_none_or(|text| {
+                            MarkdownSections::new(&text)
+                                .extract(std::slice::from_ref(anchor), false)
+                                .unmatched
+                                .is_empty()
+                        })
+                    });
+                    if !found {
+                        findings.push(contract_anchor_finding(
+                            prompt_path,
+                            link.line(),
+                            link.raw_target(),
+                            target_clean,
+                            anchor,
+                        ));
+                    }
+                }
             } else if link.in_dependencies()
                 && target_clean.ends_with(".prompt.md")
                 && target_clean != prompt_path.as_str()

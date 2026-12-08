@@ -137,7 +137,8 @@ test('SKILLS6: review checklists match the built-in pdd lint --ai copies byte fo
   );
   const review = join(skills, 'pdd/references/review');
   const names = readdirSync(review).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).sort();
-  assert.deepEqual([...builtins.keys()].sort(), names, 'one CHECKLIST_<NAME>_MD constant per review checklist');
+  // Every review checklist file has a built-in copy; built-in-only checklists have no file to drift from.
+  for (const name of names) assert.ok(builtins.has(name), `checklists.rs has CHECKLIST_${name.toUpperCase()}_MD for review/${name}.md`);
   for (const name of names) {
     // The built-in copy is the file without its final newline, matching the trimmed on-disk read.
     assert.equal(

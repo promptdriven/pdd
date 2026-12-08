@@ -25,6 +25,8 @@ Parse Markdown tables by heading and column name, trimming cells, handling escap
 - `parseProductWorldWriters({ worldText })` selects the single non-fenced table containing `Key` and `Writer`, rejects duplicate tables or conflicting writers (`world-writer-conflict`), and returns ordered `{ key, writer }` records.
 - `auditProductPlan({ mapText, planText, promptFiles })` deterministically checks `## Prompts` inventory drift (`product-prompt-inventory-drift`) under tracked part folders (skipping `examples/` unless tracked) and checks `## Boundaries` dotted operations (`product-boundary-unwired`) using strictly linear scans.
 
+`product/architecture.md` (and `<part folder>/architecture.md`) is an optional, free-form product document for people. Product commands never parse it or write it. `pdd lint --ai` reviews it against the architecture graph as advice. Offline `pdd lint` reuses the 4-column `## Boundaries` table as it is (`product-boundary-violation`, `boundary-contract-one-sided`); the table schema does not change.
+
 Reject missing maps, missing required columns, duplicate part/Story/journey/run/rule IDs, or unknown part/Story/need references with `invalid-product` naming the file and offending token. When `product/map.md` does not exist (`ENOENT`), fail with `invalid-product` and the friendly two-line guidance:
 
 ```text

@@ -428,9 +428,30 @@ pub fn verify_candidate_findings(
         }
         let matched_line = primary.matched_line.unwrap_or(line);
 
-        let needs_cross =
-            checklist == "interfaces" || cross_file.is_some() || cross_quote.is_some();
+        // `architecture` findings may name a missing link or an unmodeled prompt, so the second
+        // quote is optional: kept when it verifies, left out when it does not.
+        let cross_optional = checklist == "architecture";
+        let needs_cross = checklist == "interfaces"
+            || (!cross_optional && (cross_file.is_some() || cross_quote.is_some()));
         let mut verified_cross_line = None;
+        let mut optional_cross_ok = false;
+        if cross_optional {
+            if let (Some(cf), Some(cq)) = (cross_file.as_deref(), cross_quote.as_deref()) {
+                if cf != file {
+                    let res = verify_quote_on_disk(
+                        real_root,
+                        cf,
+                        cq,
+                        cross_line,
+                        policy,
+                        &mut file_cache,
+                    );
+                    optional_cross_ok = res.verified;
+                    verified_cross_line = res.matched_line.filter(|_| res.verified);
+                }
+            }
+        }
+        let keep_cross = needs_cross || optional_cross_ok;
         if needs_cross {
             let (Some(cf), Some(cq)) = (cross_file.as_deref(), cross_quote.as_deref()) else {
                 dropped.push(DroppedCandidate {
@@ -503,9 +524,9 @@ pub fn verify_candidate_findings(
             file,
             line: matched_line,
             quote,
-            cross_file: cross_file.filter(|_| needs_cross),
+            cross_file: cross_file.filter(|_| keep_cross),
             cross_file_line: verified_cross_line,
-            cross_file_quote: cross_quote.filter(|_| needs_cross),
+            cross_file_quote: cross_quote.filter(|_| keep_cross),
             message,
             suggestion: if suggestion.is_empty() {
                 "Update the prompt or Story to resolve the quoted issue.".to_string()
@@ -610,7 +631,8 @@ fn checklist_rank(cl: &str) -> u8 {
         "contract" => 1,
         "interfaces" => 2,
         "trace" => 3,
-        "design" => 4,
+        "architecture" => 4,
+        "design" => 5,
         _ => 9,
     }
 }
