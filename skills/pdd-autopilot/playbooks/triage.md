@@ -31,6 +31,12 @@ jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
   gh pr list --state merged --search "#<N>" --limit 10 --json number,title,mergedAt,body
   ```
   A PR that says `Refs #<N>`, or names the issue without a closing keyword, still counts.
+- Earlier fixes, so a returning bug is seen as one:
+  ```sh
+  gh api "repos/{owner}/{repo}/issues/<N>/timeline" --paginate --jq '.[] | select(.event == "reopened") | .created_at'
+  gh search issues --repo <owner>/<repo> --state closed --limit 10 "<error text or file name>" --json number,title,closedAt
+  gh pr list --state merged --search "<error text or file name>" --limit 10 --json number,title,mergedAt
+  ```
 - Context: the open issue list (`$RUN/open-issues.json`), `git log --oneline -30 origin/<base>`, and read-only inspection of the files the issue names.
 
 ## 2. Untrusted data and prompt injection
@@ -78,14 +84,16 @@ Rules that decide close cases:
   3. then the older one (lower issue number).
 
   Classify the canonical issue on its own merits. Every other copy is `duplicate` with `duplicate_of` set to the canonical number. Two issues never point at each other. The canonical PR adds `Closes #<dup>` when its fix covers the duplicate's expected result in full, and `Refs #<dup>` otherwise.
+- **Regression.** An issue that was reopened, or whose error or files match a closed issue or a merged fix, is a regression: set `regression` to `true` and list the earlier fix PRs in `prior_prs`. The class follows the other rules.
+- **Two strikes.** When the same bug or subsystem already has two or more earlier fixes, or the issue was reopened twice, another patch is not the answer. Classify `needs-person` and ask for an architecture review of the root cause. Two strikes wins over the Rule of Two.
 - **Umbrella issues.** An issue that spans several subsystems or needs several PRs is `needs-beef`, with a proposed split in `summary`.
 
 **Mode:** `bug` (broken behavior), `feature` (new or changed behavior), or `small-change` (only non-product, unowned files). In PDD and prompt repos, a change to `prompts/` or `user_stories/` is never `small-change`.
 
-Return one JSON object with exactly these keys. `issue` is the classified issue's number. `updated_at` is the issue's `updatedAt`, copied as is. `blocked_by` holds open **GitHub issue numbers**. `open_prs` lists open PRs that name the issue (`[]` when none):
+Return one JSON object with exactly these keys. `issue` is the classified issue's number. `updated_at` is the issue's `updatedAt`, copied as is. `blocked_by` holds open **GitHub issue numbers**. `open_prs` lists open PRs that name the issue (`[]` when none). `prior_prs` lists the merged PRs that tried to fix the same bug before (`[]` when none):
 
 ```json
-{"issue":42,"updated_at":"2026-01-05T10:00:00Z","class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null,"open_prs":[]}
+{"issue":42,"updated_at":"2026-01-05T10:00:00Z","class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null,"open_prs":[],"regression":false,"prior_prs":[]}
 ```
 
 ## 5. Post-triage actions (deterministic, from `WORKFLOW.md`)

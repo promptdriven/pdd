@@ -40,8 +40,8 @@ Nothing here requires the `pdd` CLI, a wrapper, or a multiplexer. Use them when 
    RUN="$STATE/run-$(date -u +%Y%m%dT%H%MZ)"          # the start time, never today's date
    mkdir -p "$RUN" && printf '%s\n' "$RUN" > "$STATE/current-run"
    ```
-   On a resume, or in a new helper, read `RUN=$(cat "$STATE/current-run")`. Never compute `$RUN` again from the clock, so a run that crosses midnight keeps one store. `$RUN` holds `preferences.md`, `triage.jsonl`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, and `gates.md`. `$STATE` also holds `triage-cache.jsonl`, which lasts across runs. Both stay outside every repository, and outside temporary and agent-session folders (`/tmp`, `$TMPDIR`, a scratchpad), which the system can clear during a run.
-6. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it.
+   On a resume, or in a new helper, read `RUN=$(cat "$STATE/current-run")`. Never compute `$RUN` again from the clock, so a run that crosses midnight keeps one store. `$RUN` holds `preferences.md`, `triage.jsonl`, `units.tsv`, `ledger.tsv`, `decisions.tsv`, and `gates.md`. `$STATE` also holds `triage-cache.jsonl`, `retro-log.jsonl`, and `known-pitfalls.md`, which last across runs. Both stay outside every repository, and outside temporary and agent-session folders (`/tmp`, `$TMPDIR`, a scratchpad), which the system can clear during a run.
+6. **Standing orders.** If the run store has `preferences.md`, paste it **verbatim** into every spawn and every resume. Never paraphrase it. Paste `$STATE/known-pitfalls.md` after it, also verbatim, when it exists.
 
 ## Step 1 — Route by gear
 
@@ -58,8 +58,9 @@ Nothing here requires the `pdd` CLI, a wrapper, or a multiplexer. Use them when 
 | Land a verified PR | `shipping` | [playbooks/shipping.md](playbooks/shipping.md) |
 | Daily or weekly numbers | `metrics` | [playbooks/metrics.md](playbooks/metrics.md) |
 | Reclaim disk, prune stale worktrees and branches | `worktree-cleanup` | [playbooks/worktree-cleanup.md](playbooks/worktree-cleanup.md) |
+| Record friction and repository traps, propose playbook fixes | `retro` | [playbooks/retro.md](playbooks/retro.md) |
 
-A request like "run autopilot on this repo" means `triage` → `pick` → `autopilot-full`. Load only the playbook for the current gear.
+A request like "run autopilot on this repo" means `triage` → `pick` → `autopilot-full`, and `retro` when the run ends. Load only the playbook for the current gear.
 
 ## Roles
 
@@ -73,10 +74,10 @@ A request like "run autopilot on this repo" means `triage` → `pick` → `autop
 1. **Prompt Space before Code Space (PDD and prompt repos).** Change `PRD.md` (when it exists), `prompts/`, and `user_stories/` first, prove them with `pdd lint` and `pdd test` when `pdd` is installed, then change code. `code_space` in `WORKFLOW.md` decides when to stop; see [autopilot-full](playbooks/autopilot-full.md#code-space-policy).
 2. **Root owns verdicts, never code.** Root and Leads read receipts, run the review swarm, and decide. Owners write code. A Lead that starts coding has lost the overview.
 3. **Standing orders go in verbatim.** `preferences.md` is pasted unchanged into every spawn and resume.
-4. **Encode every lesson into structure.** When a mistake happens, change a playbook, a `.pdd/autopilot/triage.md` rule, a test, or a check. A note in chat is not a fix.
+4. **Encode every lesson into structure.** When a mistake happens, change a playbook, a `.pdd/autopilot/triage.md` rule, a test, or a check. A note in chat is not a fix. [retro](playbooks/retro.md) records the friction and proposes the change in a PR that a person reviews.
 5. **Probe before you ask.** Never block on a person when a read, a test, a dry run, or `gh` can answer. Ask a person only for product forks, money, access, and irreversible actions.
 6. **Ceremony scales with size.** A one-line docs fix gets one owner and a light review. A contract change gets Prompt Space, a demo, and the full swarm.
-7. **Only claim what happened.** Keep implemented, tested, reviewed, merged, and deployed apart. Every PR body ends with `Not proved:`.
+7. **Only claim what happened.** Keep implemented, tested, reviewed, merged, and deployed apart. Every PR body has a `Live Proof:` line and ends with `Not proved:`.
 
 ## Hard rules
 

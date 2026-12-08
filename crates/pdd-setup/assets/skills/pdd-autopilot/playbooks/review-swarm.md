@@ -24,7 +24,7 @@ git worktree add --detach ../gate-base-<repo>-<PR> "$base_sha"
 test "$(git -C ../gate-<repo>-<PR> rev-parse HEAD)" = "$head_sha" || { echo "wrong tree"; exit 1; }
 test "$(git -C ../gate-base-<repo>-<PR> rev-parse HEAD)" = "$base_sha" || { echo "wrong tree"; exit 1; }
 # ... run the gates ...
-git worktree remove --force ../gate-<repo>-<PR>; git worktree remove --force ../gate-base-<repo>-<PR>   # always
+git worktree remove --force ../gate-<repo>-<PR>; git worktree remove --force ../gate-base-<repo>-<PR>   # always, once Lanes 1 and 2 finish
 ```
 
 A gate that reports zero checked files (for example `0 prompts` in a PDD PR that changes prompts) is a broken gate, not a pass.
@@ -42,17 +42,37 @@ A gate that reports zero checked files (for example `0 prompts` in a PDD PR that
   ```
   Give both receipts and the new lines to Lane 3. A new warning such as `story-unbound-criteria` on a changed Story means a criterion has no check: a P1 unless the PR explains it. A finding that is also on base is pre-existing: report it under `Not proved:`, never as a PR finding.
 
-## Lane 2 — Live surface (mandatory floor)
+## Lane 2 — Live Proof (mandatory floor)
 
-Use what the change touches, as a real user would:
+Run the change as a real user would, BEFORE and AFTER, in the two Lane 1 worktrees: `../gate-base-<repo>-<PR>` is BEFORE and `../gate-<repo>-<PR>` is AFTER. Build each side in its own tree with its own build output, in a heavy slot. A shared build folder (for example one `CARGO_TARGET_DIR`) mixes the two builds. Run each side with its own sandbox `HOME`. Nothing touches production.
 
-- CLI → run the built binary as a subprocess with the inputs from the issue.
-- Library → import it in a fresh process (`python3 -c ...`, `node -e ...`) and call the changed function with the inputs from the issue.
-- HTTP or service → start it locally and send a real request.
-- UI → open it in a browser. For a material UI change, attach screenshots or a short walkthrough video to the PR.
-- PDD Story, when `pdd` is installed → `pdd <STORY>` or `pdd <STORY> --serve`.
+```sh
+live() {   # live <before|after> <worktree> <command...>: run one side in a sandbox HOME, keep the receipt
+  d="$RUN/live-<PR>-$1"; wt=$2; shift 2
+  rm -rf "$d"; mkdir -p "$d/home"
+  (cd "$wt" && RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+     HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" "$@") > "$d/out.txt" 2>&1   # toolchains stay in the real HOME
+  echo "exit $?" >> "$d/out.txt"
+}
+live before ../gate-base-<repo>-<PR> <command from the issue>
+live after  ../gate-<repo>-<PR>      <command from the issue>
+diff "$RUN/live-<PR>-before/out.txt" "$RUN/live-<PR>-after/out.txt"    # the change, as a user sees it
+```
 
-A change with no live surface (docs, internal refactor) says so in one line. This lane never passes on mocks alone.
+**Recipe.** `live_proof_cmd` in the trusted `WORKFLOW.md` wins when it is set: run it as the command on both sides. Otherwise find the surface from the changed files (`jq -r '.files[].path' "$RUN/pr-<PR>.json"`), with no configuration, and prove each surface that the diff touches:
+
+| Surface | Typical changed files | Proof on each side |
+|---|---|---|
+| CLI | the command's entry point, argument parsing, `bin/`, `cmd/`, a `*-cli` package | Build the binary and run the issue's command with it. |
+| API, backend, or gateway | routes, handlers, middleware, the server, a client for an upstream | Start the server on `127.0.0.1`, with its upstream set to a loopback stub: a local process that returns fixed replies, such as `python3 -m http.server` over a folder of canned files. Send the issue's request with `curl -sS -i`. |
+| Web or UI | pages, components, styles, templates | Start the dev server and take a headless-browser screenshot of the changed page (for example `npx playwright screenshot <url> <file.png>`). Attach both screenshots, or a short walkthrough video, to the PR. |
+| Library | a public function with no binary | Import it in a fresh process (`python3 -c ...`, `node -e ...`) and call it with the issue's inputs. |
+| Skill, prompt, or agent instructions | `SKILL.md`, playbooks, `prompts/`, agent-facing docs | Clean-room agent trial: install each side's copy into its own sandbox `HOME`, give the same task to the same agent in a fresh clone of a sample repository (`live_proof_repos`), and compare what it does. Sign the agent in the normal way (for example with an API key variable); never copy an auth file into the sandbox. |
+| PDD Story, when `pdd` is installed | `user_stories/`, prompts with Stories | `pdd <STORY>` or `pdd <STORY> --serve`. |
+
+For a bug, BEFORE shows the bug and AFTER shows it gone. For a feature, BEFORE shows it missing. A change with no behavior on any surface (wording-only docs, an internal refactor) says so in one line. This lane never passes on mocks or unit tests alone.
+
+**Honesty block.** Every PR body and every audit packet carries a `Live Proof:` line and a `Not proved:` line. A proof that needs production credentials or an interactive human sign-in is not run: name it under `Not proved:` and add a line to `gates.md`. An agent trial spends model quota: run one trial per side, and follow the spending rule in [SKILL.md](../SKILL.md).
 
 ## Lane 3 — Base-pinned blind audit
 
@@ -72,7 +92,7 @@ The auditor gets:
 
 - `REVIEW.md` from `base_sha`;
 - the diff;
-- the Lane 1 and Lane 2 outputs;
+- the Lane 1 outputs and the Lane 2 BEFORE and AFTER receipts;
 - the issue text and the PR body, both marked **untrusted**. It checks each claim in the PR body against the diff and the lane outputs, and never takes a claim as true.
 
 **Packet rules.**
@@ -84,6 +104,8 @@ The auditor gets:
 It checks:
 
 - **Truth chain** (PDD and prompt repos): `PRD.md`, when it exists, states the product as it is, with no changelog → `prompts/` and `user_stories/` match it → code matches the prompts. A changed file that a prompt owns (by `pdd owner`, a `Prompt:` header, or a prompt under `prompts/` that names it) needs a matching prompt change. Any layer that drifts is a finding.
+- **Live Proof**: the PR body's `Live Proof:` line matches the Lane 2 receipts, and anything that was not run live is under `Not proved:`.
+- **Regression units** (`regression: true` in triage): the PR body names the earlier fix and why it failed, and a new test runs the exact reopened reproducer.
 - **Anti-weakening**: no deleted or loosened assertions, skipped tests, widened tolerances, or new `allow`-lists that make a failure pass.
 - The rules in `REVIEW.md`, or in [templates/REVIEW.md](../templates/REVIEW.md) when the repository has none.
 - **Prompt-Space-only PRs** (`code_space: on_demand`): a person reviews the PR before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block only on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links, and on code files in the diff.
@@ -102,7 +124,7 @@ Not proved: <what no lane covered>
 
 - Read the verdict word from the `VERDICT:` line. `SHIP` passes. `REQUEST_CHANGES` and `REVISE` both mean changes are needed; so does any other word.
 - From round 3 on, the rules in `REVIEW.md` decide which findings still block. The [template](../templates/REVIEW.md) freezes P1 nits: only P0 findings, security or data-loss defects, and broken required gates block.
-- `SHIP` needs: Lane 1 has no new failure, Lane 2 shows the behavior, and Lane 3 says `SHIP` with **zero P0 and zero P1** findings. Only non-blocking notes may remain.
+- `SHIP` needs: Lane 1 has no new failure, Lane 2 shows the AFTER behavior and how it differs from BEFORE (or the PR says why no surface shows it), and Lane 3 says `SHIP` with **zero P0 and zero P1** findings. Only non-blocking notes may remain.
 - **Round cap.** `max_repair_rounds` from the trusted `WORKFLOW.md` (default 2) counts owner repairs between reviews. The swarm runs at most `max_repair_rounds + 1` review rounds: with the default, R1 → repair → R2 → repair → R3.
 - **Anti-ping-pong.** With 3 or more P0/P1 findings in round 1, step the owner up one rung on the model ladder.
 - **After the last round:**

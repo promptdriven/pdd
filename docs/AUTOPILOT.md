@@ -16,13 +16,13 @@ Autopilot works on your GitHub issues without a chat. For each issue, it builds 
 
 `pdd setup` installs the `pdd-autopilot` skill next to the `pdd` skill. The skill needs only `git`, `gh`, and a coding agent. It uses `pdd`, `jq`, and a terminal multiplexer when they are present.
 
-The skill routes each request to a playbook: `setup` → `triage` / `triage-eval` → `pick` → `autopilot-full` → `orchestrate` → `review-swarm`, `babysit`, `shipping`, `metrics`, and `worktree-cleanup`. Each pull request gets one owner, one worktree off `origin/<base>`, and one branch named `pdd/issue-<N>-<slug>`. The Lead verifies it at the exact head commit with three independent lanes: deterministic gates, the real user surface, and a blind audit that loads `REVIEW.md` from the base commit.
+The skill routes each request to a playbook: `setup` → `triage` / `triage-eval` → `pick` → `autopilot-full` → `orchestrate` → `review-swarm`, `babysit`, `shipping`, `metrics`, `worktree-cleanup`, and `retro`. Each pull request gets one owner, one worktree off `origin/<base>`, and one branch named `pdd/issue-<N>-<slug>`. The Lead verifies it at the exact head commit with three independent lanes: deterministic gates, a BEFORE and AFTER live proof on the real user surface, and a blind audit that loads `REVIEW.md` from the base commit.
 
 Both ways read their trusted files from `origin/<base>` only, never from a pull request or the working tree:
 
 | File | Read by | Holds |
 |---|---|---|
-| `WORKFLOW.md` | Skill and command | `mode`, `protected_paths`, and `metrics:` defaults, plus `code_space` for the skill only |
+| `WORKFLOW.md` | Skill and command | `mode`, `protected_paths`, and `metrics:` defaults, plus `code_space`, `live_proof_cmd`, and `live_proof_repos` for the skill only |
 | `REVIEW.md` | Skill | The blind review contract for this repository |
 | `.pdd/autopilot/triage.md` | Skill | Repository rules for the issue classifier |
 | `.pdd/autopilot/<PLAYBOOK>.md` | Command | Ejected stage playbooks such as `REVIEW.md` and `ISSUE-CLASSIFIER.md` |
@@ -35,7 +35,7 @@ Both ways read their trusted files from `origin/<base>` only, never from a pull 
 | `on_demand` | Stops after the prompt change with a live preview, until a person approves the code change. |
 | `always` | Goes from prompts to code in one PR every time, and stops only for a real product or security blocker. |
 
-Every Autopilot PR body carries `- **Prompt Space:**`, `- **Break-It:**`, `- **Blind Review:**`, `- **PRD Impact:**`, and `- **Not proved:**` lines, so `pdd metrics` counts it even without a local ledger. The skill's `templates/` folder has starter `WORKFLOW.md`, `REVIEW.md`, and `triage.md` files.
+Every Autopilot PR body carries `- **Prompt Space:**`, `- **Break-It:**`, `- **Live Proof:**`, `- **Blind Review:**`, `- **PRD Impact:**`, and `- **Not proved:**` lines, so `pdd metrics` counts it even without a local ledger. The skill's `templates/` folder has starter `WORKFLOW.md`, `REVIEW.md`, and `triage.md` files.
 
 ## Before you start
 
@@ -128,6 +128,7 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
 | `code_space` | How far the `pdd-autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always`. Only the skill reads it; the headless loader rejects the key, so set it only in repositories that the headless command does not run | `auto` |
+| `live_proof_cmd`, `live_proof_repos` | The command that proves a change live on the BEFORE and AFTER trees, and public sample repositories it runs in. Skill only, like `code_space`. Empty means the skill finds the surface from the diff | Empty |
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |

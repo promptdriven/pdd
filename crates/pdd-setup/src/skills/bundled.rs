@@ -115,6 +115,10 @@ const EMBEDDED_PDD_AUTOPILOT_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/skills/pdd-autopilot/playbooks/pick.md"),
     ),
     (
+        "playbooks/retro.md",
+        include_bytes!("../../assets/skills/pdd-autopilot/playbooks/retro.md"),
+    ),
+    (
         "playbooks/review-swarm.md",
         include_bytes!("../../assets/skills/pdd-autopilot/playbooks/review-swarm.md"),
     ),

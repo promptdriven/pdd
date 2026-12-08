@@ -16,6 +16,8 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 - The diff is small: no drive-by refactors, dead code, or workaround comments.
 - Public docs describe the product as it is now.
 - `Not proved:` in the PR body is honest and complete.
+- The `Live Proof:` line matches the BEFORE and AFTER receipts from Lane 2. A proof that needs production credentials or a person's sign-in is under `Not proved:`, not replaced by unit tests.
+- A regression fix names the earlier fix, says why it failed, and adds a permanent test of the reopened reproducer.
 
 ## Prompt-Space-only PRs (`code_space: on_demand`)
 
