@@ -11,7 +11,10 @@ use crate::client::state::{
     list_repo_batches, load_batch, load_batch_summary, load_run_receipt, BatchRecord, BatchRow,
 };
 use crate::client::RuntimeClient;
-use pdd_core::discovery::{DiscoveredProject, MatchedTest};
+use pdd_core::discovery::preflight::{has_authored_coverage, PreflightCache, StoryCoverage};
+use pdd_core::discovery::{
+    preflight_test_with_cache, DiscoveredProject, MatchedTest, PreflightProblem,
+};
 use pdd_infra::subprocess::write_stderr_safe;
 use serde::Serialize;
 use serde_json::Value;
@@ -448,6 +451,58 @@ pub fn scenario_checked_criterion_ids(doc: &Value) -> HashSet<String> {
         .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct AuthoredSuitePreflight {
+    pub files: HashMap<String, Vec<PreflightProblem>>,
+    pub stories: BTreeMap<String, PreflightProblem>,
+}
+
+pub(crate) fn preflight_authored_suites(
+    found: &DiscoveredProject,
+    selected: &[MatchedTest],
+    explicitly_selected: impl Fn(&str) -> bool,
+    check_union: bool,
+    cache: &mut PreflightCache,
+) -> AuthoredSuitePreflight {
+    let mut by_story: BTreeMap<&str, Vec<&MatchedTest>> = BTreeMap::new();
+    for test in selected {
+        if let Some(story) = test.story_path() {
+            by_story.entry(story).or_default().push(test);
+        }
+    }
+    let mut result = AuthoredSuitePreflight::default();
+    for (story, tests) in by_story {
+        if !tests
+            .iter()
+            .any(|test| test.doc().is_some_and(has_authored_coverage))
+        {
+            continue;
+        }
+        let explicit_companion =
+            matches!(tests.as_slice(), [test] if explicitly_selected(test.path()));
+        let mut coverage: Option<StoryCoverage> = None;
+        for test in tests {
+            let outcome = preflight_test_with_cache(found, test, true, false, cache);
+            result
+                .files
+                .insert(test.path().to_string(), outcome.refusals);
+            if let Some(covered) = outcome.coverage {
+                if let Some(union) = &mut coverage {
+                    union.include(&covered);
+                } else {
+                    coverage = Some(covered);
+                }
+            }
+        }
+        if check_union && !explicit_companion {
+            if let Some(problem) = coverage.and_then(|union| union.unchecked(story)) {
+                result.stories.insert(story.to_string(), problem);
+            }
+        }
+    }
+    result
+}
+
 /// Compute eligible targeted single-scenario slices for explicit `.json` scenario operands.
 pub fn compute_eligible_targeted_slices(
     found: &DiscoveredProject,
@@ -479,7 +534,7 @@ pub fn compute_eligible_targeted_slices(
         if all_for_story.len() < 2 {
             continue;
         }
-        let Some(doc) = test.doc() else {
+        let Some(doc) = test.doc().filter(|doc| !has_authored_coverage(doc)) else {
             continue;
         };
         let Some(crits) = doc.get("criteria").and_then(Value::as_array) else {

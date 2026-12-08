@@ -10,7 +10,7 @@ pub use schema::{
 };
 pub use test_check::{
     criterion_plan_valid, detect_story_criterion_mismatch, document_refusal, first_difference,
-    partial_test_refusal, preflight_test_doc, TestPreflightOutcome,
+    has_authored_coverage, preflight_test_doc, StoryCoverage, TestPreflightOutcome,
 };
 
 use crate::discovery::contract_cap::ContractCapCache;

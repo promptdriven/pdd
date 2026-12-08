@@ -1,6 +1,7 @@
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
+mod prompt_health;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
@@ -13,6 +14,7 @@ use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
 };
+use crate::rules::prompt_health::PromptHealth;
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
     collect_prompt_dependency_findings_with_root, collect_prompt_structure_findings,
@@ -615,6 +617,9 @@ pub fn lint_repo_project_with_svg(
     let base_trusted = (req.config.is_none() && req.enforce_base_trust)
         .then(|| load_base_trusted_lint_overrides(&real_root, req.trust_base_ref));
     let lint_policy = lint_config.effective_policy(base_trusted.as_ref());
+    let prompt_health_limits = base_trusted
+        .as_ref()
+        .map_or_else(|| lint_config.prompt_health(), |base| base.prompt_health());
 
     let has_custom_files = req.files.is_some() && req.scope.is_none();
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
@@ -1099,6 +1104,18 @@ pub fn lint_repo_project_with_svg(
         ));
     }
 
+    let mut prompt_health = PromptHealth::new(
+        &target_prompts,
+        &all_prompts,
+        prompt_health_limits,
+        |rule| {
+            !lint_policy.disabled.contains(rule)
+                && lint_policy
+                    .severities
+                    .get(rule)
+                    .is_none_or(|sev| sev != "off")
+        },
+    );
     let mut prompt_metrics = Vec::new();
     for prompt_path in &target_prompts {
         match read_safe_utf8_detailed(&real_root, prompt_path) {
@@ -1121,11 +1138,13 @@ pub fn lint_repo_project_with_svg(
             }
             DetailedUtf8::Unreadable => continue,
             DetailedUtf8::Ok(content) => {
+                let lines = count_file_lines(&content);
                 prompt_metrics.push(PromptMetrics {
                     path: prompt_path.clone(),
                     bytes: content.len(),
-                    lines: count_file_lines(&content),
+                    lines,
                 });
+                prompt_health.check_prompt(prompt_path, &content, lines, &mut raw_findings);
                 raw_findings.extend(collect_conflict_marker_findings(&content, prompt_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, prompt_path));
                 raw_findings.extend(collect_prompt_structure_findings(
@@ -1136,6 +1155,12 @@ pub fn lint_repo_project_with_svg(
             }
         }
     }
+    raw_findings.extend(prompt_health.duplicate_findings(|path| {
+        match read_safe_utf8_detailed(&real_root, path) {
+            DetailedUtf8::Ok(content) => Some(content),
+            _ => None,
+        }
+    }));
 
     let stories_with_scenarios =
         build_paired_story_set(&scoped_files, |p| caches.get_full(&real_root, p));

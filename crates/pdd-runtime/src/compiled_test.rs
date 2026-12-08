@@ -12,7 +12,7 @@ pub mod target_both;
 pub mod transports;
 
 use crate::check::ergonomics::{
-    classify_targeted_scenario_criteria, scenario_checked_criterion_ids,
+    classify_targeted_scenario_criteria, preflight_authored_suites, scenario_checked_criterion_ids,
 };
 use binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeBinding};
 use checks::{
@@ -840,6 +840,13 @@ pub fn execute_code_test_report(
         }
     }
 
+    let authored = preflight_authored_suites(
+        &found,
+        selection.selected(),
+        |path| explicit_scenario_paths.contains(path),
+        true,
+        &mut pdd_core::discovery::preflight::PreflightCache::default(),
+    );
     let mut groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
     for item in &missing {
         groups
@@ -928,20 +935,25 @@ pub fn execute_code_test_report(
             continue;
         }
 
-        // Admission preflight: reject partial coverage, wrong story_path, stale/invalid Runtime interfaces, or mismatched criteria.
+        let authored_file = authored.files.get(test.path());
+        if let Some(problem) = authored_file.and_then(|refusals| {
+            refusals
+                .first()
+                .or_else(|| authored.stories.get(story_path))
+        }) {
+            steps_out.push((
+                Some(test.path().to_string()),
+                unrun_step(test.path(), problem.message()),
+            ));
+            continue;
+        }
+
+        // Apply ordinary admission and sibling reconciliation to unscoped scenarios.
         let mut preflight_refused = false;
         if let Some(raw_doc_sp) = doc.get("story_path").and_then(ExactValue::as_str) {
             if raw_doc_sp != story_path {
                 preflight_refused = true;
             }
-        }
-        if doc.get("criteria_scope").is_some()
-            || doc
-                .get("check_exemptions")
-                .and_then(ExactValue::as_array)
-                .is_some_and(|a| !a.is_empty())
-        {
-            preflight_refused = true;
         }
         let mut doc_crit_texts: Vec<String> = doc
             .get("criteria")
@@ -958,7 +970,7 @@ pub fn execute_code_test_report(
         if story_crit_sorted.is_empty() || doc_crit_texts != story_crit_sorted {
             preflight_refused = true;
         }
-        if !preflight_refused {
+        if authored_file.is_none() && !preflight_refused {
             let (refusals, _warns) = pdd_core::discovery::preflight_test_problems_with_options(
                 &found, test, true, false,
             );
@@ -966,7 +978,7 @@ pub fn execute_code_test_report(
                 preflight_refused = true;
             }
         }
-        if preflight_refused {
+        if authored_file.is_none() && preflight_refused {
             steps_out.push((
                 Some(test.path().to_string()),
                 unrun_step(test.path(), "Scenario is invalid or unavailable."),
@@ -975,7 +987,8 @@ pub fn execute_code_test_report(
         }
 
         // Check criterion coverage (including targeted sibling slice support).
-        let is_targeted_slice = explicit_scenario_paths.contains(test.path())
+        let is_targeted_slice = authored_file.is_none()
+            && explicit_scenario_paths.contains(test.path())
             && selected_by_story
                 .get(story_path)
                 .is_some_and(|list| list.len() == 1);
@@ -1051,7 +1064,7 @@ pub fn execute_code_test_report(
                     .and_then(ExactValue::as_str)
                     .is_some_and(|id| !covered.contains(id))
             });
-        if !sibling_coverage_valid && has_missing_crit {
+        if authored_file.is_none() && !sibling_coverage_valid && has_missing_crit {
             steps_out.push((
                 Some(test.path().to_string()),
                 unrun_step(test.path(), "A Story criterion has no check."),

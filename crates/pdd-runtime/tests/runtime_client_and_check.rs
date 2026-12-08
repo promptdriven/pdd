@@ -1308,3 +1308,49 @@ fn relational_check_formatting_and_hint_normalization() {
         "{\"cmd\":\"pdd simulate\"}"
     );
 }
+
+#[test]
+fn capture_preserves_authored_companion_coverage_and_the_full_story_bindings() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_git_repo(root);
+    write_sample_short_project(root);
+
+    let story = root.join("user_stories/calc.md");
+    fs::write(
+        &story,
+        format!(
+            "{}2. The receipt shows the sum.\n",
+            fs::read_to_string(&story).unwrap(),
+        ),
+    )
+    .unwrap();
+    let test_path = "tests/calc.part1.json";
+    let original = root.join("tests/calc.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&original).unwrap()).unwrap();
+    fs::remove_file(original).unwrap();
+    scenario["criteria_scope"] = json!(["AC1"]);
+    scenario["check_exemptions"] = json!([{"criterion_id": "AC2", "reason": "Verified on paper."}]);
+    fs::write(root.join(test_path), scenario.to_string()).unwrap();
+
+    let captured = capture_source(root, &CaptureSourceOptions::default()).unwrap();
+    let source = captured
+        .sources()
+        .iter()
+        .find(|source| source.path() == test_path)
+        .unwrap();
+    let doc: Value = serde_json::from_slice(source.bytes()).unwrap();
+    assert_eq!(doc["criteria"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["criteria_scope"], json!([doc["criteria"][0]["id"]]));
+    assert_eq!(
+        doc["steps"][0]["checks"][0]["criterion_id"],
+        doc["criteria"][0]["id"]
+    );
+    assert_eq!(
+        doc["check_exemptions"],
+        json!([{
+            "criterion_id": doc["criteria"][1]["id"],
+            "reason": "Verified on paper."
+        }])
+    );
+}
