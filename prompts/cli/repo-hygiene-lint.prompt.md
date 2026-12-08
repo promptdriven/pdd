@@ -2,6 +2,8 @@
 
 Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including `scenario-compile-lint.mjs`), and `src/shared/glob-match.mjs`. Run 100% offline, deterministic, structural PDD lint in `<1s` with zero AI calls, zero network calls, zero repository writes, zero `autopilot/` imports, and zero `runtime-seam` imports. Semantic prose, clarity, and port-parity review belong in AI lint (`pdd lint --ai`), not offline regexes.
 
+Own the Rust prompt-health rules in `crates/pdd-lint/src/rules/prompt_health.rs` and their integration with native lint configuration and scope.
+
 ## Domain decisions
 
 - **Native CLI lint:** The Rust plain lint route runs its structural rules, then uses the existing workspace file list for the Rust test client's local preflight, with interfaces optional. Select tests by the lint scope and skip fixtures. Report runtime refusal codes as errors and runtime warnings as `runtime-warning`. Apply the existing rule configuration. Group repeated causes and suppress a refusal located on a test that already has a structural error. Interface staleness and Story discovery use preflight. The buffered structural route used for AI lint and proof skips preflight.
@@ -42,7 +44,7 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `interface-stale` | `error` | `.prompt.md` in scope carrying an embedded `<details><summary>Runtime interface</summary>` JSON block | Embedded `Runtime interface` `prose_sha256` matches the SHA-256 of the prompt prose (with `Runtime interface` blocks stripped). |
 | `invalid-json` | `error` | `pdd.json`, `pdd-bindings.json`, candidate scenario JSONs, and `app-map.json` / `app/maps/*.json` when present | Every PDD JSON file lint reads parses as valid JSON. |
 | `file-not-utf8` | `error` | `.prompt.md` and lintable Stories in scope | File contains valid UTF-8 text without NUL bytes / UTF-16 encoding. |
-| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid shapes for supported lint configuration keys. |
+| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid shapes for supported lint configuration keys, including the native `lint.prompt_health` thresholds. |
 | `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed inert XML (allowing inert entity-free `<!DOCTYPE svg>`). |
 | `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | No `<script>`, `on*`, `<iframe>`, `<object>`, `<embed>`, `<foreignObject>`, or external URLs (allowing `data:image/*;base64,` URIs). |
 | `diff-focus-only` | `error` | `--diff` touched test files | No executable focus-only test markers: JS/TS `.only(` and statement-start `fit`/`fdescribe` with a string/template first argument (`const m = fit(x, y)` passes), Python `@pytest.mark.only`, and Ruby RSpec `focus: true` or statement-start string-arg `fit`/`fdescribe`/`fcontext`. |
@@ -61,6 +63,19 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `boundary-contract-one-sided` (Rust) | `warn` | `product/plan.md` when present | A `## Boundaries` row whose `From` and `To` both name known parts and whose `Contract` names a contract file other than `contracts/world.md` has at least one prompt on each side that links that contract under `## Dependencies`. Report the row when exactly one side links it. |
 | `world-key-undeclared` (Rust) | `warn` | Scenario JSON in scope when `contracts/world.md` has a `Key`/`Writer` table | Each `simulation` binding that saves data (`key-value.put`, `collection.merge`, `blob.write`) with a non-empty `world_pointer` writes a root key (the first pointer segment) that the writer table lists or that the scenario's `initial_world` starts (its keys, its `set` pointer roots, or the keys of its `$seed` file). A binding with an empty `world_pointer` writes a key chosen at run time and is not checked. `port.write` records calls to a faked part or outside service and is not checked. Owner-local keys that a scenario starts on purpose are allowed. |
 | `prompt-missing-title` | `warn` | `.prompt.md` in scope | Prompt starts with a top-level `# <Title>` heading. |
+
+## Offline prompt health
+
+Apply these advisory rules to readable UTF-8 `.prompt.md` files in lint scope, including `prompts/modules/`, using the existing safe read limits. Thresholds are strict upper limits except for the minimum number of sibling files. Report at most one finding per rule per prompt. A finding uses the usual `warn` severity and leaves the exit code unchanged unless configured as `error`.
+
+| Rule ID | Trigger and guidance | `lint.prompt_health` keys |
+| --- | --- | --- |
+| `prompt-oversized` | More than 32,768 UTF-8 bytes or 500 lines. Call out prompts at or above 64 KiB. Suggest decomposing the module into a pure decision core or linking shared records from `contracts/<topic>.md#section`. | `max_bytes`, `max_lines` |
+| `prompt-dense-prose` | A prose paragraph or list item exceeds 1,500 Unicode characters, or a prompt over 16,384 bytes averages over 220 UTF-8 bytes per nonblank prose line. Exclude ATX headings, explicitly delimited Markdown tables, and fenced code from prose. Count wrapped prose within each paragraph or list item, joining trimmed lines with a space. Suggest shorter prose, Markdown tables, or Mermaid diagrams. | `max_prose_chars`, `dense_min_bytes`, `max_mean_prose_bytes` |
+| `prompt-minified-json` | A line in a `json` fence exceeds 500 Unicode characters after trimming indentation and trailing whitespace. Suggest a concise Markdown table or a linked contract section. | `max_json_line_chars` |
+| `prompt-duplicated-block` | At least three distinct prompts in the same directory share three consecutive nonblank prose or field-list lines after whitespace normalization, or the same set of two or more fields in fenced top-level closed JSON Schema records (`additionalProperties: false`). Ignore prose in dependency sections, headings, and `$contract` references. Compare visible sibling prompts even for targeted lint and report only in-scope prompts. Suggest extracting a `### record_name` section in `contracts/<domain>.md`, linking to its heading under `## Dependencies`, and declaring cross-part boundaries under `## Boundaries` in `product/plan.md` for multi-part repos. | `min_duplicate_files` |
+
+Use `lint.disable` to suppress rules and `lint.rules` to set `off`, `warn`, or `error`. Threshold overrides in `lint.prompt_health` are positive integers, with `min_duplicate_files` at least two. Missing values use the rule defaults. Unknown keys and invalid values produce `lint-config-invalid`. When lint enforces base trust, apply thresholds from the merge base and report differing working-tree thresholds as untrusted overrides.
 
 ## Project lint config (`src/core/lint/project-config.mjs`)
 

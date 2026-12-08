@@ -278,7 +278,28 @@ fn r09_and_r10_partial_local_lint_schema_and_three_oversized_rules() {
         .unwrap()
         .starts_with("Lint OK:"));
 
-    assert!(doc["warnings"].as_array().unwrap().is_empty());
+    let warnings = doc["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 4);
+    let findings = doc["findings"].as_array().unwrap();
+    let actual: Vec<_> = findings
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding["severity"], "warn");
+            (
+                finding["path"].as_str().unwrap(),
+                finding["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("prompts/elev.prompt.md", "prompt-oversized"),
+            ("prompts/elev.prompt.md", "prompt-dense-prose"),
+            ("prompts/mid.prompt.md", "prompt-oversized"),
+            ("prompts/mid.prompt.md", "prompt-dense-prose"),
+        ]
+    );
 }
 
 #[test]
