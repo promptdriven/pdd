@@ -1,5 +1,26 @@
 {
-  "schema": "pdd.arch-graph.v1",
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [
+    {
+      "id": "phone",
+      "folder": "prompts/phone",
+      "what": "The app that a customer uses.",
+      "line": 8
+    },
+    {
+      "id": "server",
+      "folder": "prompts/server",
+      "what": "The shop server between the phone and the barista.",
+      "line": 9
+    },
+    {
+      "id": "barista",
+      "folder": "prompts/barista",
+      "what": "The screen behind the counter.",
+      "line": 10
+    }
+  ],
+  "architecture_docs": [],
   "nodes": [
     {
       "id": "app/maps/barista.json",
@@ -71,156 +92,165 @@
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/phone-server.md",
       "kind": "uses_contract",
-      "line": 15
+      "source_line": 15
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/server-barista.md",
       "kind": "uses_contract",
-      "line": 16
+      "source_line": 16
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/world.md",
       "kind": "uses_contract",
-      "line": 14
+      "source_line": 14
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 8,
+      "source_line": 8,
       "anchor": "tickets"
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "views/barista-board__stacked.ui.svg",
       "kind": "uses_drawing",
-      "line": 8
+      "source_line": 8
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "views/barista-empty__stacked.ui.svg",
       "kind": "uses_drawing",
-      "line": 10
+      "source_line": 10
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "contracts/phone-server.md",
       "kind": "uses_contract",
-      "line": 15
+      "source_line": 15
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "contracts/server-barista.md",
       "kind": "uses_contract",
-      "line": 16
+      "source_line": 16
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "contracts/world.md",
       "kind": "uses_contract",
-      "line": 14
+      "source_line": 14
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 9,
+      "source_line": 9,
       "anchor": "order_requests"
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "views/phone-menu__stacked.ui.svg",
       "kind": "uses_drawing",
-      "line": 8
+      "source_line": 8
     },
     {
       "from": "prompts/phone/phone.prompt.md",
       "to": "views/phone-refused__stacked.ui.svg",
       "kind": "uses_drawing",
-      "line": 10
+      "source_line": 10
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "contracts/phone-server.md",
       "kind": "uses_contract",
-      "line": 13
+      "source_line": 13
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "contracts/server-barista.md",
       "kind": "uses_contract",
-      "line": 14
+      "source_line": 14
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "contracts/world.md",
       "kind": "uses_contract",
-      "line": 12
+      "source_line": 12
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 6,
+      "source_line": 6,
       "anchor": "menu"
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 7,
+      "source_line": 7,
       "anchor": "orders"
     },
     {
       "from": "prompts/server/server.prompt.md",
       "to": "views/server-status__stacked.ui.svg",
       "kind": "uses_drawing",
-      "line": 8
-    }
-  ],
-  "parts": [
-    {
-      "id": "phone",
-      "folder": "prompts/phone",
-      "what": "The app that a customer uses.",
-      "line": 8
-    },
-    {
-      "id": "server",
-      "folder": "prompts/server",
-      "what": "The shop server between the phone and the barista.",
-      "line": 9
-    },
-    {
-      "id": "barista",
-      "folder": "prompts/barista",
-      "what": "The screen behind the counter.",
-      "line": 10
+      "source_line": 8
     }
   ],
   "boundaries": [
     {
-      "from": "phone",
-      "to": "server",
-      "what_crosses": [
-        "order_in",
-        "order_view"
+      "from": [
+        "phone"
       ],
+      "to": [
+        "server"
+      ],
+      "what_crosses": "order_in, order_view",
       "contract": "contracts/phone-server.md",
+      "source": "product/plan.md",
       "line": 6
     },
     {
-      "from": "server",
-      "to": "barista",
-      "what_crosses": [
-        "ticket",
-        "ticket_done"
+      "from": [
+        "server"
       ],
+      "to": [
+        "barista"
+      ],
+      "what_crosses": "ticket, ticket_done",
       "contract": "contracts/server-barista.md",
+      "source": "product/plan.md",
       "line": 7
     }
   ],
-  "architecture_docs": []
+  "world_writers": [
+    {
+      "key": "menu",
+      "writer": "server",
+      "source": "contracts/world.md",
+      "line": 6
+    },
+    {
+      "key": "orders",
+      "writer": "server",
+      "source": "contracts/world.md",
+      "line": 7
+    },
+    {
+      "key": "tickets",
+      "writer": "barista",
+      "source": "contracts/world.md",
+      "line": 8
+    },
+    {
+      "key": "order_requests",
+      "writer": "phone",
+      "source": "contracts/world.md",
+      "line": 9
+    }
+  ]
 }

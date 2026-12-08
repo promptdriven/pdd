@@ -24,8 +24,8 @@ use pdd_infra::path::{
 };
 use pdd_infra::test_paths::is_test_scenario_json_path;
 use product::{
-    parse_boundaries, parse_parts, parse_world_writers, ArchBoundary, ArchPart, ARCHITECTURE_PATH,
-    MAP_PATH, PLAN_PATH, WORLD_PATH,
+    parse_boundaries, parse_parts, parse_world_writers, ArchBoundary, ArchPart, ArchWorldWriter,
+    ARCHITECTURE_PATH, MAP_PATH, PLAN_PATH, WORLD_PATH,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -53,18 +53,11 @@ pub struct ArchNode {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ArchDoc {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArchEdge {
     pub from: String,
     pub to: String,
     pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "source_line", skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
@@ -74,12 +67,13 @@ pub struct ArchEdge {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArchGraph {
-    pub schema: &'static str,
+    pub schema_version: &'static str,
+    pub parts: Vec<ArchPart>,
+    pub architecture_docs: Vec<String>,
     pub nodes: Vec<ArchNode>,
     pub edges: Vec<ArchEdge>,
-    pub parts: Vec<ArchPart>,
     pub boundaries: Vec<ArchBoundary>,
-    pub architecture_docs: Vec<ArchDoc>,
+    pub world_writers: Vec<ArchWorldWriter>,
 }
 
 /// Compare by UTF-16 code units, the same order as JavaScript's default string sort.
@@ -406,10 +400,7 @@ pub fn derive_arch_graph(
         Vec::new()
     };
     let architecture_docs = if file_set.contains(ARCHITECTURE_PATH) {
-        vec![ArchDoc {
-            id: ARCHITECTURE_PATH.to_string(),
-            title: text(ARCHITECTURE_PATH).as_deref().and_then(first_title),
-        }]
+        vec![ARCHITECTURE_PATH.to_string()]
     } else {
         Vec::new()
     };
@@ -572,11 +563,18 @@ pub fn derive_arch_graph(
 
     // contracts/world.md: one world_writer edge from each prompt of the writing part (or from the
     // prompt the Writer cell names) to the world contract, with the key as the anchor.
+    let mut world_writers = Vec::new();
     if kinds.get(WORLD_PATH) == Some(&"contract") {
         let rows = text(WORLD_PATH)
             .map(|t| parse_world_writers(&t))
             .unwrap_or_default();
         for row in rows {
+            world_writers.push(ArchWorldWriter {
+                key: row.key.clone(),
+                writer: row.writer.clone(),
+                source: WORLD_PATH,
+                line: row.line,
+            });
             let writer_path = normalize_posix_path(strip_dot_slash(&row.writer));
             let writers: Vec<&ArchNode> = nodes
                 .iter()
@@ -611,12 +609,13 @@ pub fn derive_arch_graph(
             })
     });
     ArchGraph {
-        schema: ARCH_GRAPH_SCHEMA,
+        schema_version: ARCH_GRAPH_SCHEMA,
+        parts,
+        architecture_docs,
         nodes,
         edges,
-        parts,
         boundaries,
-        architecture_docs,
+        world_writers,
     }
 }
 

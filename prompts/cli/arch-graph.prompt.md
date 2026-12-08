@@ -1,6 +1,6 @@
 # Architecture graph
 
-Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `crates/pdd-core/src/graph/product.rs` and `crates/pdd-core/src/graph/run.rs`. Build one graph of a repository's prompts, contracts, drawings, Stories, scenarios, app maps and owned code from files the repository already has, so every consumer reads the same facts (#3895). The format is `pdd.arch-graph.v1`. The graph is Rust only: the JS fallback in `src/` is frozen and does not build it. Checked-in fixtures in `test/fixtures/arch-graph/` pin the exact JSON.
+Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `crates/pdd-core/src/graph/product.rs` and `crates/pdd-core/src/graph/run.rs`. Build one graph of a repository's prompts, contracts, drawings, Stories, scenarios, app maps and owned code from files the repository already has, so every consumer reads the same facts (#3895). The format is `pdd.arch-graph.v1`, named in the top-level `schema_version` field. The field names follow the cross-repo spec, because the Prompt Debugger and other repositories read the same JSON. The graph is Rust only: the JS fallback in `src/` is frozen and does not build it. Checked-in fixtures in `test/fixtures/arch-graph/` pin the exact JSON.
 
 ## Domain decisions
 
@@ -21,24 +21,25 @@ Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `c
   - `code`: any other file that a prompt owns. A file nobody owns is not a node.
 - **Node fields.** Each node has `id` and `kind`. Prompts, contracts and Stories add `title`, the first `# Heading` outside frontmatter and code fences, when there is one. Prompts add `native_only` (`true` or `false`). Multi-part repos add `part`, and code nodes add `build_module` (see below).
 - **Edges.** Each edge has `from`, `to` and `kind`. An edge is kept only when both ends are nodes. A link to a missing file is dropped here; finding broken links is lint's job.
-  - `depends_prompt`: a prompt links to another prompt under `## Dependencies`. Adds `line`.
-  - `uses_contract`: a prompt links to a contract under `## Dependencies`. Adds `line`, and `anchor` when the link has one (`contracts/world.md#ledger` gives `anchor: "ledger"`).
-  - `uses_drawing`: a prompt links to a drawing anywhere in its text. Adds `line`.
+  - `depends_prompt`: a prompt links to another prompt under `## Dependencies`. Adds `source_line`, the line of the link.
+  - `uses_contract`: a prompt links to a contract under `## Dependencies`. Adds `source_line`, and `anchor` when the link has one (`contracts/world.md#ledger` gives `anchor: "ledger"`).
+  - `uses_drawing`: a prompt links to a drawing anywhere in its text. Adds `source_line`.
   - `owns_code`: a prompt owns a code file. Adds `via`: `bindings` (from `pdd-bindings.json`), `header` (from the file's first 4 KiB), or both, sorted.
   - `tests_scenario`: a scenario names a prompt in `entry_path`, `entry_paths`, `steps[].entry_path` or `context`.
   - `verifies_story`: a scenario belongs to a Story: its `story_path`, or else the one Story whose file name matches the scenario's name (`tempconv.json` or `tempconv.edge.json` for `tempconv.md`). No edge when the match is not unique.
   - `maps`: an app map names a prompt, drawing or Story. A string counts when it resolves to a known file, as written or relative to the app map.
-  - `world_writer`: a prompt writes a key of the shared world. For each row of the `Key | Writer` table in `contracts/world.md`, there is one edge from each prompt of the writing part (or from the prompt the Writer cell names) to `contracts/world.md`. Adds `line` (the row) and `anchor` (the key).
-- **Duplicates.** Two edges with the same `from`, `to`, `kind` and `anchor` are one edge, which keeps the lowest `line`.
+  - `world_writer`: a prompt writes a key of the shared world. For each row of the `Key | Writer` table in `contracts/world.md`, there is one edge from each prompt of the writing part (or from the prompt the Writer cell names) to `contracts/world.md`. Adds `source_line` (the row) and `anchor` (the key).
+- **Duplicates.** Two edges with the same `from`, `to`, `kind` and `anchor` are one edge, which keeps the lowest `source_line`.
 - **Multi-part repos.** These files are read only at the repo root, and only their tables. Lint and `pdd product` check them; the graph does not report problems in them.
   - `parts`: the `## Parts` table in `product/map.md`. Each row gives `{id, folder?, what?, line}` from the `Part`, `Folder` and `What it is` columns, in table order. A repeated part keeps its first row.
-  - `boundaries`: the `## Boundaries` table in `product/plan.md` (`From | To | What crosses | Contract`). Each row gives `{from, to, what_crosses, contract?, line}`, in table order. `what_crosses` is the comma-separated list. `contract` is the repo path, written plain, in backticks or as a Markdown link.
-  - `architecture_docs`: `product/architecture.md` when it exists, as `{id, title?}`. It is free-form text for people and is never parsed.
+  - `boundaries`: the `## Boundaries` table in `product/plan.md` (`From | To | What crosses | Contract`). Each row gives `{from, to, what_crosses, contract?, source, line}`, in table order. `from` and `to` are lists: the comma-separated names of the cell, as written (`all`, `*` and outside actors stay as written; lint expands them). `what_crosses` is the cell text as written. `source` is `product/plan.md`. `contract` is the repo path, written plain, in backticks or as a Markdown link.
+  - `architecture_docs`: the repo paths of the architecture docs: `["product/architecture.md"]` when it exists. It is free-form text for people and is never parsed.
+  - `world_writers`: one `{key, writer, source, line}` for each row of the world writer table, in table order. `writer` is the Writer cell as written, and `source` is `contracts/world.md`.
   - The world writer table is the one table in `contracts/world.md` with `Key` and `Writer` columns, outside code fences. With none, or more than one, there are no `world_writer` edges.
 - **Part of a node.** A non-code node is in the part whose `Folder` holds it (the longest folder wins). A code node takes the part of the prompts that own it, never one guessed from its own folder. When its owners are in different parts, it has no `part`.
 - **Build module.** A code node's `build_module` is the folder of the nearest `build.gradle`, `build.gradle.kts`, `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` above it (`.` for the repo root), so two build modules that share one prompt stay apart. With no manifest above it, there is no `build_module`.
-- **Single-app repos.** `parts`, `boundaries` and `architecture_docs` are always present, as `[]` when the repo has none of the files above.
-- **Stable order.** Nodes are sorted by `id`. Edges are sorted by `from`, `to`, `kind`, then `anchor` (no anchor first). Strings compare by UTF-16 code units. Optional fields are left out when empty, never written as `null`.
+- **Single-app repos.** `parts`, `architecture_docs`, `boundaries` and `world_writers` are always present, as `[]` when the repo has none of the files above.
+- **Stable order.** The top-level fields come in this order: `schema_version`, `parts`, `architecture_docs`, `nodes`, `edges`, `boundaries`, `world_writers`. Nodes are sorted by `id`. Edges are sorted by `from`, `to`, `kind`, then `anchor` (no anchor first). Strings compare by UTF-16 code units. Optional fields are left out when empty, never written as `null`.
 - **Saved copy.** A command that saves the graph for reuse writes it to `.pdd/arch-graph.json`, a derived cache that is never checked in. `pdd lint --graph` only prints it.
 
 ## Interface

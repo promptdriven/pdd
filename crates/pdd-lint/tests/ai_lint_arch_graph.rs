@@ -78,8 +78,8 @@ fn multi_part_facts_keep_the_boundaries_of_the_target_part() {
         ["home-ui/src/main/kotlin/Home.kt", "shared/Money.kt"]
     );
     assert_eq!(facts.boundaries.len(), 1);
-    assert_eq!(facts.boundaries[0].from, "home");
-    assert_eq!(facts.boundaries[0].to, "core");
+    assert_eq!(facts.boundaries[0].from, ["home"]);
+    assert_eq!(facts.boundaries[0].to, ["core"]);
     assert_eq!(
         facts.boundaries[0].contract.as_deref(),
         Some("contracts/cart.md")

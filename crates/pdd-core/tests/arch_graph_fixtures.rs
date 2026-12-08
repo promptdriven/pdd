@@ -90,7 +90,7 @@ fn pure_skips_pdd_and_fixture_folders_and_reads_code_only_through_read_head() {
         body(p)
     };
     let graph = derive_arch_graph(&files, &body, &read_head);
-    assert_eq!(graph.schema, ARCH_GRAPH_SCHEMA);
+    assert_eq!(graph.schema_version, ARCH_GRAPH_SCHEMA);
     let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -108,7 +108,7 @@ fn empty_repo_gives_an_empty_valid_graph() {
     let graph = derive_arch_graph(&[], &|_| None, &|_| None);
     assert_eq!(
         format_arch_graph(&graph),
-        "{\n  \"schema\": \"pdd.arch-graph.v1\",\n  \"nodes\": [],\n  \"edges\": [],\n  \"parts\": [],\n  \"boundaries\": [],\n  \"architecture_docs\": []\n}\n"
+        "{\n  \"schema_version\": \"pdd.arch-graph.v1\",\n  \"parts\": [],\n  \"architecture_docs\": [],\n  \"nodes\": [],\n  \"edges\": [],\n  \"boundaries\": [],\n  \"world_writers\": []\n}\n"
     );
 }
 
@@ -224,8 +224,28 @@ fn two_writer_tables_or_none_give_no_world_writer_edges() {
             .filter(|e| e.kind == "world_writer")
             .count();
         assert_eq!(writers, want, "{world}");
+        assert_eq!(graph.world_writers.len(), want, "{world}");
         assert_eq!(graph.parts.len(), 1);
         assert_eq!(graph.nodes[1].id, "prompts/a/a.prompt.md");
         assert_eq!(graph.nodes[1].part.as_deref(), Some("a"));
     }
+}
+
+/// A boundary cell may list several parts. `from` and `to` keep each name; `what_crosses` keeps
+/// the cell text, so prose with commas is not cut apart.
+#[test]
+fn boundary_rows_list_their_parts_and_keep_what_crosses_as_written() {
+    let plan = "# P\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| phone, board | server | menu, orders, and the status of each order | `contracts/a.md` |\n";
+    let files = vec!["product/plan.md".to_string()];
+    let read = |p: &str| (p == "product/plan.md").then(|| plan.to_string());
+    let graph = derive_arch_graph(&files, &read, &read);
+    let row = &graph.boundaries[0];
+    assert_eq!(row.from, ["phone", "board"]);
+    assert_eq!(row.to, ["server"]);
+    assert_eq!(
+        row.what_crosses,
+        "menu, orders, and the status of each order"
+    );
+    assert_eq!(row.contract.as_deref(), Some("contracts/a.md"));
+    assert_eq!(row.source, "product/plan.md");
 }

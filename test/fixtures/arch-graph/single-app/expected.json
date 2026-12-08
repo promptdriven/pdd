@@ -1,5 +1,7 @@
 {
-  "schema": "pdd.arch-graph.v1",
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [],
+  "architecture_docs": [],
   "nodes": [
     {
       "id": "app-map.json",
@@ -83,33 +85,33 @@
       "from": "prompts/host.prompt.md",
       "to": "prompts/tempconv.prompt.md",
       "kind": "depends_prompt",
-      "line": 10
+      "source_line": 10
     },
     {
       "from": "prompts/tempconv.prompt.md",
       "to": "contracts/units.md",
       "kind": "uses_contract",
-      "line": 13,
+      "source_line": 13,
       "anchor": "celsius"
     },
     {
       "from": "prompts/tempconv.prompt.md",
       "to": "contracts/units.md",
       "kind": "uses_contract",
-      "line": 12,
+      "source_line": 12,
       "anchor": "kelvin"
     },
     {
       "from": "prompts/tempconv.prompt.md",
       "to": "drawings/main.ui.svg",
       "kind": "uses_drawing",
-      "line": 3
+      "source_line": 3
     },
     {
       "from": "prompts/tempconv.prompt.md",
       "to": "prompts/format.prompt.md",
       "kind": "depends_prompt",
-      "line": 11
+      "source_line": 11
     },
     {
       "from": "prompts/tempconv.prompt.md",
@@ -140,7 +142,6 @@
       "kind": "verifies_story"
     }
   ],
-  "parts": [],
   "boundaries": [],
-  "architecture_docs": []
+  "world_writers": []
 }

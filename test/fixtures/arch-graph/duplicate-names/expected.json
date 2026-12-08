@@ -1,5 +1,7 @@
 {
-  "schema": "pdd.arch-graph.v1",
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [],
+  "architecture_docs": [],
   "nodes": [
     {
       "id": "contracts/world.md",
@@ -36,7 +38,7 @@
       "from": "prompts/billing/checkout.prompt.md",
       "to": "contracts/world.md",
       "kind": "uses_contract",
-      "line": 7
+      "source_line": 7
     },
     {
       "from": "prompts/billing/checkout.prompt.md",
@@ -58,14 +60,14 @@
       "from": "prompts/orders/checkout.prompt.md",
       "to": "contracts/world.md",
       "kind": "uses_contract",
-      "line": 8,
+      "source_line": 8,
       "anchor": "ledger"
     },
     {
       "from": "prompts/orders/checkout.prompt.md",
       "to": "prompts/billing/checkout.prompt.md",
       "kind": "depends_prompt",
-      "line": 7
+      "source_line": 7
     },
     {
       "from": "prompts/orders/checkout.prompt.md",
@@ -84,7 +86,6 @@
       ]
     }
   ],
-  "parts": [],
   "boundaries": [],
-  "architecture_docs": []
+  "world_writers": []
 }

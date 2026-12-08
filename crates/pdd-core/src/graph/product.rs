@@ -26,11 +26,21 @@ pub struct ArchPart {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchBoundary {
-    pub from: String,
-    pub to: String,
-    pub what_crosses: Vec<String>,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub what_crosses: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
+    pub source: String,
+    pub line: usize,
+}
+
+/// One row of the `contracts/world.md` writer table, as the graph prints it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArchWorldWriter {
+    pub key: String,
+    pub writer: String,
+    pub source: &'static str,
     pub line: usize,
 }
 
@@ -135,10 +145,11 @@ pub fn parse_boundaries(plan_text: &str) -> Vec<ArchBoundary> {
         .skip(1)
         .filter_map(|(line, row)| {
             Some(ArchBoundary {
-                from: cell(row, Some(from_col))?,
-                to: cell(row, Some(to_col))?,
-                what_crosses: cell(row, what_col).map(|w| csv(&w)).unwrap_or_default(),
+                from: csv(&cell(row, Some(from_col))?),
+                to: csv(&cell(row, Some(to_col))?),
+                what_crosses: cell(row, what_col).unwrap_or_default(),
                 contract: cell(row, contract_col).and_then(|c| cell_path(&c)),
+                source: PLAN_PATH.to_string(),
                 line: *line,
             })
         })

@@ -1,5 +1,22 @@
 {
-  "schema": "pdd.arch-graph.v1",
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [
+    {
+      "id": "core",
+      "folder": "prompts/core",
+      "what": "The cart and its prices.",
+      "line": 8
+    },
+    {
+      "id": "home",
+      "folder": "prompts/home",
+      "what": "The home screen.",
+      "line": 9
+    }
+  ],
+  "architecture_docs": [
+    "product/architecture.md"
+  ],
   "nodes": [
     {
       "id": "contracts/cart.md",
@@ -53,14 +70,14 @@
       "from": "prompts/core/cart.prompt.md",
       "to": "contracts/cart.md",
       "kind": "uses_contract",
-      "line": 7,
+      "source_line": 7,
       "anchor": "totals"
     },
     {
       "from": "prompts/core/cart.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 5,
+      "source_line": 5,
       "anchor": "cart"
     },
     {
@@ -91,14 +108,14 @@
       "from": "prompts/home/home.prompt.md",
       "to": "contracts/cart.md",
       "kind": "uses_contract",
-      "line": 7,
+      "source_line": 7,
       "anchor": "totals"
     },
     {
       "from": "prompts/home/home.prompt.md",
       "to": "contracts/world.md",
       "kind": "world_writer",
-      "line": 6,
+      "source_line": 6,
       "anchor": "prefs"
     },
     {
@@ -118,36 +135,32 @@
       ]
     }
   ],
-  "parts": [
-    {
-      "id": "core",
-      "folder": "prompts/core",
-      "what": "The cart and its prices.",
-      "line": 8
-    },
-    {
-      "id": "home",
-      "folder": "prompts/home",
-      "what": "The home screen.",
-      "line": 9
-    }
-  ],
   "boundaries": [
     {
-      "from": "home",
-      "to": "core",
-      "what_crosses": [
-        "cart_view",
-        "add_item"
+      "from": [
+        "home"
       ],
+      "to": [
+        "core"
+      ],
+      "what_crosses": "cart_view, add_item",
       "contract": "contracts/cart.md",
+      "source": "product/plan.md",
       "line": 6
     }
   ],
-  "architecture_docs": [
+  "world_writers": [
     {
-      "id": "product/architecture.md",
-      "title": "Shop architecture notes"
+      "key": "cart",
+      "writer": "core",
+      "source": "contracts/world.md",
+      "line": 5
+    },
+    {
+      "key": "prefs",
+      "writer": "home",
+      "source": "contracts/world.md",
+      "line": 6
     }
   ]
 }

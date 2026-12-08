@@ -323,7 +323,12 @@ pub fn linked_manifest_from_graph(
     let boundaries = graph
         .boundaries
         .iter()
-        .filter(|b| target_parts.contains(b.from.as_str()) || target_parts.contains(b.to.as_str()))
+        .filter(|b| {
+            b.from
+                .iter()
+                .chain(&b.to)
+                .any(|p| target_parts.contains(p.as_str()))
+        })
         .cloned()
         .collect();
     let declared_links = declared
