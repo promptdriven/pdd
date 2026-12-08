@@ -11,7 +11,8 @@ use pdd_setup::{run_setup, RunSetupOptions};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::{symlink, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
@@ -21,9 +22,60 @@ fn make_exec(path: &Path, body: &str) {
         fs::create_dir_all(p).unwrap();
     }
     fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    // Windows has no executable bit; the fixtures are only read, never executed.
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+/// Create a symlink for a fixture. Returns `false` when the platform refuses
+/// because the process lacks the privilege (Windows without Developer Mode or
+/// administrator rights), so the caller skips only the fixture that needs it.
+/// Any other error is a fixture bug and panics.
+fn symlink_fixture(case: &str, target: &Path, link: &Path) -> bool {
+    match platform_symlink(target, link) {
+        Ok(()) => true,
+        Err(err) if symlink_privilege_refused(&err) => {
+            // One pre-formatted write keeps the reason readable when test threads run in parallel.
+            let message = format!(
+                "SKIP [{case}]: no symlink privilege, fixture case not exercised: {} -> {} ({err}). \
+                 Enable Windows Developer Mode or run as administrator to run it.",
+                link.display(),
+                target.display()
+            );
+            eprintln!("{message}");
+            false
+        }
+        Err(err) => panic!(
+            "failed to create symlink {} -> {}: {err}",
+            link.display(),
+            target.display()
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn platform_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn platform_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(unix)]
+fn symlink_privilege_refused(_err: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn symlink_privilege_refused(err: &std::io::Error) -> bool {
+    // ERROR_PRIVILEGE_NOT_HELD: Developer Mode is off and the process is not elevated.
+    err.raw_os_error() == Some(1314)
 }
 
 #[test]
@@ -50,7 +102,13 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
     let current_bin = bin_dir.join("pdd");
     make_exec(&pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n");
     fs::create_dir_all(&bin_dir).unwrap();
-    symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
+    if !symlink_fixture(
+        "pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly",
+        &pkg_root.join("bin/pdd.mjs"),
+        &current_bin,
+    ) {
+        return;
+    }
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
@@ -185,7 +243,11 @@ fn pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning
     .unwrap();
     make_exec(&pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n");
     fs::create_dir_all(current_bin.parent().unwrap()).unwrap();
-    symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
+    symlink_fixture(
+        "pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning current_bin",
+        &pkg_root.join("bin/pdd.mjs"),
+        &current_bin,
+    );
 
     // Create internal uv & pipx venvs (NOT exposed as ~/.local/bin/pdd)
     let uv_venv = home.join(".local/share/uv/tools/pdd-cli");
@@ -249,37 +311,42 @@ fn pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
 
     // 1. Exposed via ~/.local/bin/pdd symlink -> reads 0.0.246 from METADATA with 0 spawns
-    symlink(uv_bin.join("pdd"), local_bin.join("pdd")).unwrap();
-    let exposed_sym = diagnose_host_installs(&DiagnoseHostOptions {
-        package_root: Some(&pkg_root),
-        current_bin: Some(&current_bin),
-        cwd: root,
-        env: &env,
-        home: Some(&home),
-        check_login_shells: false,
-        probe_timeout_ms: Some(1_000),
-        max_version_dirs: None,
-        max_probes: None,
-        system_roots: Some(&[]),
-        login_shells: Some(&[]),
-        uid_override: Some(None),
-        spawn_override: Some(&spawn_fn),
-    });
-    assert!(exposed_sym.has_conflict);
-    assert_eq!(exposed_sym.duplicates.len(), 1);
-    assert_eq!(exposed_sym.duplicates[0].kind, "pypi");
-    assert_eq!(
-        exposed_sym.duplicates[0].version.as_deref(),
-        Some("0.0.246")
-    );
-    assert_eq!(
-        exposed_sym.duplicates[0].remediation.as_deref(),
-        Some("uv tool uninstall pdd-cli")
-    );
-    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    if symlink_fixture(
+        "pr_3745_ignores_unexposed_uv_pipx_and_reads_exposed_metadata_without_spawning local_bin/pdd",
+        &uv_bin.join("pdd"),
+        &local_bin.join("pdd"),
+    ) {
+        let exposed_sym = diagnose_host_installs(&DiagnoseHostOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&current_bin),
+            cwd: root,
+            env: &env,
+            home: Some(&home),
+            check_login_shells: false,
+            probe_timeout_ms: Some(1_000),
+            max_version_dirs: None,
+            max_probes: None,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: Some(None),
+            spawn_override: Some(&spawn_fn),
+        });
+        assert!(exposed_sym.has_conflict);
+        assert_eq!(exposed_sym.duplicates.len(), 1);
+        assert_eq!(exposed_sym.duplicates[0].kind, "pypi");
+        assert_eq!(
+            exposed_sym.duplicates[0].version.as_deref(),
+            Some("0.0.246")
+        );
+        assert_eq!(
+            exposed_sym.duplicates[0].remediation.as_deref(),
+            Some("uv tool uninstall pdd-cli")
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        fs::remove_file(local_bin.join("pdd")).unwrap();
+    }
 
     // 2. Exposed via '''exec' long-path trampoline script in ~/.local/bin/pdd
-    fs::remove_file(local_bin.join("pdd")).unwrap();
     make_exec(
         &local_bin.join("pdd"),
         &format!(
@@ -433,11 +500,15 @@ fn npm_launcher_install_is_not_reported_as_competing_with_itself() {
         make_exec(&native, "\x7fELF fake native pdd\n");
         let bin_dir = root.join("prefix/bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        symlink(
-            "../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs",
-            bin_dir.join("pdd"),
-        )
-        .unwrap();
+        if !symlink_fixture(
+            &format!(
+                "npm_launcher_install_is_not_reported_as_competing_with_itself hoisted={hoisted}"
+            ),
+            Path::new("../lib/node_modules/@promptdriven/pdd/bin/pdd.mjs"),
+            &bin_dir.join("pdd"),
+        ) {
+            continue;
+        }
 
         let mut env = BTreeMap::new();
         env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
@@ -571,7 +642,15 @@ fn pypi_console_script_is_the_same_install_as_the_wheel_native_binary() {
             Some(dir) => {
                 let dir = home.join(dir);
                 fs::create_dir_all(&dir).unwrap();
-                symlink(prefix.join("bin/pdd"), dir.join("pdd")).unwrap();
+                if !symlink_fixture(
+                    &format!(
+                        "pypi_console_script_is_the_same_install_as_the_wheel_native_binary {venv}"
+                    ),
+                    &prefix.join("bin/pdd"),
+                    &dir.join("pdd"),
+                ) {
+                    continue;
+                }
                 dir
             }
             None => prefix.join("bin"),
