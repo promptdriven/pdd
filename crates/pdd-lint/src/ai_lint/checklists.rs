@@ -34,7 +34,7 @@ Check every target prompt and Story for internal soundness and clear, testable r
 2. **Prose vs. table or schema mismatch:** A table, JSON schema, or example uses a different field name, type, unit, required flag, or value range than the surrounding rules.
 3. **Rollback vs. durable side effects:** An operation rolls back a transaction while also claiming an audit entry, counter, or event survives (or vice versa) without stating a separate durability boundary.
 4. **Missing boundary, null, or error outcomes:** An external port call, authorization check, write failure, or boundary input (`null`, missing, empty, `0`, negative, oversized) has no stated refusal code, output shape, or surviving state.
-5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
+5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"` / `dict` / `any`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
 6. **Leaked code or private internals:** A prompt pastes imperative implementation code or mandates private helper names or internal-only flags. A Story leaks internal file paths, SQL tables, private struct fields, or vague criteria ("works cleanly", "handles errors properly").
 
 ## Reporting rules
@@ -65,11 +65,11 @@ pub const CHECKLIST_TRACE_MD: &str = r####"# Traceability review checklist (`tra
 
 Check alignment across Stories, paired prompts, product maps or plans, and paired scenarios or tests.
 
-Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests on disk before reporting a gap.
+Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests on disk before reporting a gap. Note that tests may also live inline inside owned source files (for example Rust `#[cfg(test)]`, Zig `test` blocks, or doctests) — read the owned code file before reporting a missing test.
 
 ## What to flag
 
-1. **Story contradicting prompt:** A Story acceptance criterion or `## Rules to check` invariant conflicts with the paired prompt rules, defaults, error codes, or `## Domain decisions`.
+1. **Story contradicting prompt:** A Story acceptance criterion or invariant (for example under `## Rules to check`) conflicts with the paired prompt rules, defaults, error codes, or domain decisions (for example under `## Domain decisions`).
 2. **Dropped requirements:** A Story acceptance criterion, `product/map.md` or `product/plan.md` obligation, or explicit contract promise has no supporting rule in the owning prompt.
 3. **Prompt rules with no test:** A material prompt rule, failure branch, or negative invariant has no check in paired scenarios or tests — especially refusal paths that lack an unchanged-state check.
 4. **Silent scope drift:** A Story or scenario depends on outputs, flags, or error codes that the owning prompt never defines, or silently weakens a required check.
@@ -89,6 +89,8 @@ Check prompts that touch ports, auth/trust, money/pricing, security, or `kind: n
 2. **Caller-trusted auth, identity, or clocks:** Accepting caller-supplied roles, tenant IDs, timestamps, signatures, or override flags without trusted port verification, or failing open when credentials expire or are missing.
 3. **Injection, coercion, and path or encoding tricks:** Symlink traversal, `.git` or case-sensitivity bypasses, command, SQL, header, or template injection, control characters, or type coercion (`"0"`, `null`, `NaN`, arrays) defeating a guard.
 4. **Cross-tenant or secret leaks:** Exposing another tenant data, leaking tokens or credentials in errors or logs, or mutating shared state before rejecting an unauthorized call.
+5. **Caller-chosen randomness:** Draws, shuffles, tokens, or generated IDs come from a caller-supplied seed or nonce instead of an injected `rng.*` port, or a caller nonce changes the outcome instead of only deduplicating a retry.
+6. **Unbounded binary, stream, or variant payloads:** A binary or streamed field has no declared media type, encoding, and byte or chunk cap, or a discriminated `oneOf` lets a caller pick a variant by its tag without that variant's own checks.
 
 ## Reporting rules
 

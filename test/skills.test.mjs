@@ -114,3 +114,38 @@ test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in c
   assert.equal(existsSync(join(root, 'docs/prompting-guide.md')), false, 'docs/prompting-guide.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/story-guide.md')), false, 'docs/story-guide.md mirror removed');
 });
+
+const relFiles = dir => filesUnder(dir).map(f => f.slice(dir.length + 1)).sort();
+
+test('SKILLS5: skills/pdd and the bundled pdd-setup assets match byte for byte', () => {
+  const assets = join(root, 'crates/pdd-setup/assets/skills/pdd');
+  const files = relFiles(join(skills, 'pdd'));
+  assert.deepEqual(relFiles(assets), files, 'same file list in skills/pdd and crates/pdd-setup/assets/skills/pdd');
+  for (const rel of files) {
+    assert.ok(
+      readFileSync(join(skills, 'pdd', rel)).equals(readFileSync(join(assets, rel))),
+      `crates/pdd-setup/assets/skills/pdd/${rel} differs from skills/pdd/${rel}; copy the skills/pdd file over it`,
+    );
+  }
+});
+
+test('SKILLS6: review checklists match the built-in pdd lint --ai copies byte for byte', () => {
+  const source = readFileSync(join(root, 'crates/pdd-lint/src/ai_lint/checklists.rs'), 'utf8');
+  const builtins = new Map(
+    [...source.matchAll(/pub const CHECKLIST_(\w+)_MD: &str = r####"([\s\S]*?)"####;/g)]
+      .map(([, name, text]) => [name.toLowerCase(), text]),
+  );
+  const review = join(skills, 'pdd/references/review');
+  const names = readdirSync(review).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).sort();
+  // Every review checklist file has a built-in copy; built-in-only checklists have no file to drift from.
+  for (const name of names) assert.ok(builtins.has(name), `checklists.rs has CHECKLIST_${name.toUpperCase()}_MD for review/${name}.md`);
+  for (const name of names) {
+    // The built-in copy is the file without its final newline, matching the trimmed on-disk read.
+    assert.equal(
+      `${builtins.get(name)}\n`,
+      readFileSync(join(review, `${name}.md`), 'utf8'),
+      `CHECKLIST_${name.toUpperCase()}_MD differs from skills/pdd/references/review/${name}.md`,
+    );
+    assert.match(source, new RegExp(`"${name}" => Some\\(CHECKLIST_${name.toUpperCase()}_MD\\)`), `builtin_checklist_text serves ${name}`);
+  }
+});
