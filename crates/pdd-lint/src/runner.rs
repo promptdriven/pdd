@@ -435,7 +435,8 @@ fn run_lint(
             if is_conflict && conflict_locs.contains(&(err.path().to_string(), err.line())) {
                 continue;
             }
-            if disabled.contains(err.code())
+            if project.ignores_path(err.path())
+                || disabled.contains(err.code())
                 || (is_conflict && disabled.contains("conflict-marker"))
             {
                 continue;
@@ -631,7 +632,11 @@ fn runtime_findings(
                 .split(|c: char| c.is_whitespace() || "(),;:".contains(c))
                 .find(|path| found.visible_set().contains(*path));
             let path = named.unwrap_or(test.path());
-            if default_severity == "error" && path == test.path() && offline_errors.contains(path) {
+            if project.ignores_path(path)
+                || (default_severity == "error"
+                    && path == test.path()
+                    && offline_errors.contains(path))
+            {
                 return;
             }
             let mut cause = message.replace(test.path(), "<subject>");

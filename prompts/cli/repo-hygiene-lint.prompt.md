@@ -6,6 +6,7 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 
 - **Native CLI lint:** The Rust plain lint route runs its structural rules, then uses the existing workspace file list for the Rust test client's local preflight, with interfaces optional. Select tests by the lint scope and skip fixtures. Report runtime refusal codes as errors and runtime warnings as `runtime-warning`. Apply the existing rule configuration. Group repeated causes and suppress a refusal located on a test that already has a structural error. Interface staleness and Story discovery use preflight. The buffered structural route used for AI lint and proof skips preflight.
 - **Native structural rules:** Reuse the scenario compiler's integer-expression validator for compiled scenarios as well as compact scenarios. Rust lints direct inverted native-only links and reports one warning per dependency cycle group. Rust uses runtime size warnings and ignores the legacy `lint.scenario` setting with a note.
+- **Native misplaced test ownership:** Report explicit test ownership per offending test, at the [declaration location](file-owner.prompt.md), with both test and prompt paths in the message. Scoped lint reports claims for selected prompts or directly selected tests or bindings. Keep findings for misplaced prompt paths themselves and prose-only claims on the prompt. Preserve the existing lint JSON fields and default warning severity.
 - **Native command failures:** If discovery fails, exit 2. Print the diagnostic on stderr in text mode. For `--json`, emit the normal failure payload with the diagnostic in `problems` and `summary_line`, zero counts, and empty findings and warnings.
 - **Native prompt sizes:** With hidden `--metrics` and `--json`, include `metrics.prompts` with each scoped prompt's path, UTF-8 byte size, and line count. This is informational and does not affect the exit code.
 
@@ -37,7 +38,7 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 | `interface-stale` | `error` | `.prompt.md` in scope carrying an embedded `<details><summary>Runtime interface</summary>` JSON block | Embedded `Runtime interface` `prose_sha256` matches the SHA-256 of the prompt prose (with `Runtime interface` blocks stripped). |
 | `invalid-json` | `error` | `pdd.json`, `pdd-bindings.json`, candidate scenario JSONs, and `app-map.json` / `app/maps/*.json` when present | Every PDD JSON file lint reads parses as valid JSON. |
 | `file-not-utf8` | `error` | `.prompt.md` and lintable Stories in scope | File contains valid UTF-8 text without NUL bytes / UTF-16 encoding. |
-| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid JSON object shape for `lint.rules`, `lint.scenario`, and `lint.disable`. |
+| `lint-config-invalid` | `error` | `pdd.json` `"lint"` | Valid shapes for supported lint configuration keys. |
 | `svg-invalid-xml` | `error` | Linked `.ui.svg` drawings in scope | Well-formed inert XML (allowing inert entity-free `<!DOCTYPE svg>`). |
 | `svg-unsafe-content` | `error` | Linked `.ui.svg` drawings in scope | No `<script>`, `on*`, `<iframe>`, `<object>`, `<embed>`, `<foreignObject>`, or external URLs (allowing `data:image/*;base64,` URIs). |
 | `diff-focus-only` | `error` | `--diff` touched test files | No executable focus-only test markers: JS/TS `.only(` and statement-start `fit`/`fdescribe` with a string/template first argument (`const m = fit(x, y)` passes), Python `@pytest.mark.only`, and Ruby RSpec `focus: true` or statement-start string-arg `fit`/`fdescribe`/`fcontext`. |
@@ -58,8 +59,12 @@ Own `src/repo-hygiene-lint.mjs` (thin facade), `src/core/lint/*.mjs` (including 
 
 `loadProjectLintConfig` reads `pdd.json` `"lint"` only:
 - Keep `lint.rules` (`{ "<code": "off" | "warn" | "error" }`), `lint.scenario` (`{ max_steps?, max_world_bytes? }`), and 7-line `lint.disable` read-compat.
+- Native lint accepts optional `lint.ignore_paths` (array of repository-relative glob strings) and `lint.deny` (array of rule IDs using the same syntax as `lint.disable`). The shared glob matcher supports `*`, `?`, and recursive `**` segments with case-sensitive matching. Suppress structural, diff, and runtime preflight findings on matching report paths before severity is applied. Also suppress binding findings whose offending test paths match. Keep lint configuration diagnostics and malformed `pdd.json` visible. Ignored paths remain available for dependency and ownership resolution. The optional `diff` JSON field retains the underlying diff inventory and diagnostics before lint policy is applied.
+- Promote enabled warnings listed in `lint.deny` to errors after applying rule severities. Existing `lint.disable` and `lint.rules` set to `off` still suppress their rules. Denied findings follow normal error reporting and exit 1.
+- Missing keys default to empty arrays. A malformed array or member produces a `lint-config-invalid` error and the whole invalid key is ignored. Unknown keys within `lint` are tolerated.
 - Gracefully ignore removed legacy keys (`commands`, `mutation_command`, `custom_rules`) with a 1-line note instead of breaking existing repositories.
 - `loadBaseTrustedLintOverrides` reads merge-base `pdd.json` `"lint"` ONLY when `enforceBaseTrust: true` is explicitly requested (used by `pdd prove`; disabled in everyday `pdd lint --diff` so developers' local `pdd.json` edits work as expected).
+- In native proof lint, use merge-base ignore patterns and report newly proposed patterns as untrusted overrides. Denials may strengthen the policy from the working tree. Retain merge-base denials in the proof policy.
 
 ## Everyday `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
 
