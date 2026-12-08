@@ -728,6 +728,8 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     );
 }
 
+// Unix-only: the fake `gh` shim is a `#!/bin/sh` script needing the exec bit, colon PATH, and HOME.
+#[cfg(unix)]
 #[test]
 fn cli_product_status_json_consumes_saved_checks_without_runtime_url_or_state_mutation() {
     use pdd_runtime::client::archive::{capture_source, CaptureSourceOptions};
