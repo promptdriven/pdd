@@ -1,0 +1,772 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { openArtifactCache } from '../runtime-jit/cache.mjs';
+import {
+  createClientJitHost, findRoot, loadRuntimeClient, locate, operationTarget, projectFor, workspaceFor,
+} from '../runtime-jit/bridge.mjs';
+import {
+  createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
+} from '../runtime-jit/module-host.mjs';
+import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
+import { proveOptionA, runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
+import { makeRepo, PROMPT, RULE, scenario, SCENARIO, STORY, VECTORS, write } from './helpers/client-jit-repo.mjs';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const BRIDGE = join(ROOT, 'runtime-jit', 'bridge.mjs');
+const runtime = await loadRuntimeClient();
+const needsRuntime = runtime ? false : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout';
+// The hosted Check entry (src/runtime-seam.mjs) ships in a Runtime Client checkout, not in the npm package.
+const needsHostedCheck = needsRuntime || (existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs')) ? false
+  : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout with src/runtime-seam.mjs');
+const run = promisify(execFile);
+
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-jit-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function artifact(source, operation = 'op', entry = 'op') {
+  return Buffer.from(JSON.stringify({
+    schema_version: SIM_AST_ABI, vm_version: '1', classification: 'compilable',
+    operations: { [operation]: { mode: 'ast', entry_fn: entry } }, python_source: source,
+  }));
+}
+
+const target = { path: 'prompts/op.prompt.md', operation: 'op', semantic_digest: 'a'.repeat(64) };
+const host = createPddModuleHost();
+const execute = (source, input = {}, capabilities = {}, limits = { timeMs: 5000 }) =>
+  host.execute({ bytes: artifact(source), target, input, capabilities, limits });
+
+// ---------------------------------------------------------------------------
+// Durable SQLite inventory store
+// ---------------------------------------------------------------------------
+
+test('the inventory survives a restart, keeps workspaces apart and is private', t => {
+  const stateDir = scratch(t);
+  const first = openArtifactCache({ stateDir });
+  first.transact('alpha', state => { state.records = { k: { record: { target: { path: 'p', operation: 'o', semantic_digest: 'd' } } } }; });
+  first.transact('beta', state => { state.value = 9007199254740993n; });
+  first.count('alpha', 'local_executions', 3);
+  first.close();
+  const second = openArtifactCache({ stateDir });
+  t.after(() => second.close());
+  assert.equal(second.transact('alpha', state => Object.keys(state.records).length), 1);
+  assert.equal(second.transact('beta', state => state.value), 9007199254740993n);
+  assert.equal(second.transact('beta', state => state.records), undefined);
+  assert.deepEqual(second.counters('alpha'), { local_executions: 3 });
+  assert.equal(statSync(second.path).mode & 0o777, 0o600);
+  assert.equal(statSync(join(stateDir, 'client-jit')).mode & 0o777, 0o700);
+});
+
+test('a failed update rolls back and an async update is refused', t => {
+  const cache = openArtifactCache({ stateDir: scratch(t) });
+  t.after(() => cache.close());
+  cache.transact('w', state => { state.n = 1; });
+  assert.throws(() => cache.transact('w', state => { state.n = 2; throw new Error('boom'); }), /boom/);
+  assert.throws(() => cache.transact('w', () => Promise.resolve(1)), /synchronous/);
+  assert.equal(cache.transact('w', state => state.n), 1);
+  assert.throws(() => cache.transact('', () => {}), /workspace/);
+});
+
+test('invalidate removes one operation, stale digests or the whole workspace', t => {
+  const cache = openArtifactCache({ stateDir: scratch(t) });
+  t.after(() => cache.close());
+  const entry = (path, digest) => ({ record: { target: { path, operation: 'op', semantic_digest: digest }, artifact_digest: digest } });
+  cache.transact('w', state => Object.assign(state, {
+    records: { a: entry('a.prompt.md', '1'), b: entry('b.prompt.md', '2') }, pins: {}, blobs: { 1: 'AA==', 2: 'AA==' },
+  }));
+  assert.equal(cache.invalidateStale('w', [{ path: 'a.prompt.md', operation: 'op', semantic_digest: '1' }]).removed.length, 0);
+  assert.equal(cache.invalidateStale('w', [{ path: 'b.prompt.md', operation: 'op', semantic_digest: '3' }]).removed.length, 1);
+  assert.deepEqual(cache.transact('w', state => Object.keys(state.blobs)), ['1']);
+  assert.equal(cache.invalidate('w', { path: 'a.prompt.md' }).removed.length, 1);
+  cache.transact('w', state => { state.records = { a: entry('a.prompt.md', '1') }; });
+  cache.scratch('w').transact('journal:x', row => { row.ok = true; });
+  assert.equal(cache.invalidate('w').removed.length, 1);
+  assert.equal(cache.status('w').workspaces[0].artifacts, 0);
+  assert.deepEqual(cache.scratch('w').transact('journal:x', row => row), {});
+});
+
+// ---------------------------------------------------------------------------
+// The sim-ast sandbox
+// ---------------------------------------------------------------------------
+
+test('the AST validator rejects imports, dunder access, eval, open and getattr', async () => {
+  const bad = {
+    'import os\ndef op(inp):\n    return 1\n': 'ast-import',
+    'def op(inp):\n    import os\n    return 1\n': 'ast-import',
+    'def op(inp):\n    return inp.__class__\n': 'ast-rejected',
+    'def op(inp):\n    return eval("1")\n': 'ast-rejected',
+    'def op(inp):\n    return open("/etc/passwd")\n': 'ast-rejected',
+    'def op(inp):\n    return getattr(inp, "x")\n': 'ast-rejected',
+    'def op(inp):\n    return __builtins__\n': 'ast-rejected',
+    'def op(inp):\n    return (lambda: 1)()\n': 'ast-rejected',
+    'def op(inp):\n    f = port\n    return f("x", inp)\n': 'ast-rejected',
+  };
+  for (const [source, code] of Object.entries(bad)) {
+    const verdict = await host.validate(artifact(source), [{ input: {}, expected: 1 }], { target, profile: ['value'] });
+    assert.equal(verdict.approved, false, source);
+    assert.equal(verdict.evidence.code, code, source);
+  }
+});
+
+test('is and is not work with None, True and False, and other identity checks are refused with the reason', async () => {
+  const source = 'def op(inp):\n    v = inp["v"]\n    return [v is True, v is False, v is not None, None is v]\n';
+  for (const [v, expected] of [[true, [true, false, true, false]], [false, [false, true, true, false]],
+    [1, [false, false, true, false]], [null, [false, false, false, true]]]) {
+    assert.deepEqual(await execute(source, { v }), { status: 'returned', result: expected }, String(v));
+  }
+  const events = [];
+  const checked = createPddModuleHost({ onEvent: event => events.push(event) });
+  const vectors = [{ input: { v: true }, expected: [true, false, true, false] }];
+  assert.equal((await checked.validate(artifact(source), vectors, { target, profile: ['value'] })).approved, true);
+  for (const [bad, code, reason] of [
+    ['def op(inp):\n    a = inp\n    return a is inp\n', 'ast-rejected', /is and is not may only compare with None, True or False/],
+    ['import os\ndef op(inp):\n    return 1\n', 'ast-import', /Imports are not allowed/],
+  ]) {
+    const verdict = await checked.validate(artifact(bad), vectors, { target, profile: ['value'] });
+    assert.deepEqual([verdict.approved, verdict.evidence.code], [false, code]);
+    assert.match(verdict.evidence.reason, reason);
+    assert.match(events.pop().reason, reason);
+  }
+});
+
+test('an infinite loop, a memory bomb, deep recursion and a slow loop end as unknown', async () => {
+  const loop = await execute('def op(inp):\n    while True:\n        pass\n');
+  assert.equal(loop.status, 'unknown');
+  assert.equal(loop.error.code, 'step-budget');
+  const bomb = await execute('def op(inp):\n    x = "a" * 1000\n    while True:\n        x = x + x\n');
+  assert.deepEqual([bomb.status, bomb.error.code], ['unknown', 'value-too-large']);
+  const power = await execute('def op(inp):\n    return 10 ** 100000000\n');
+  assert.deepEqual([power.status, power.error.code], ['unknown', 'value-too-large']);
+  const deep = await execute('def f(n):\n    return f(n + 1)\ndef op(inp):\n    return f(0)\n');
+  assert.deepEqual([deep.status, deep.error.code], ['unknown', 'recursion-limit']);
+  const started = Date.now();
+  const slow = await execute('def op(inp):\n    n = 0\n    while True:\n        n = n + 1\n', {}, {}, { timeMs: 300 });
+  assert.equal(slow.status, 'unknown');
+  assert(Date.now() - started < 3000);
+});
+
+test('allocation bombs stop on the step meter before they grow large', async () => {
+  const bombs = [
+    'def op(inp):\n    s = "a" * 1000000\n    return f"' + '{s}'.repeat(1000) + '"\n',
+    'def op(inp):\n    s = "a" * 1000000\n    return str([s] * 1000)\n',
+    'def op(inp):\n    return sorted(range(50000000))\n',
+    'def op(inp):\n    return [i for i in range(100000000)]\n',
+    'def op(inp):\n    s = " a" * 500000\n    out = []\n    for i in range(100):\n        out.append(s.split(" "))\n    return len(out)\n',
+    'def op(inp):\n    return all(range(1, 1000000000000))\n',
+    'def op(inp):\n    a = [0] * 1000000\n    return [a] * 1000000\n',
+  ];
+  for (const source of bombs) {
+    const started = Date.now();
+    const outcome = await execute(source);
+    assert.equal(outcome.status, 'unknown', source);
+    assert(Date.now() - started < 4000, source);
+  }
+  const digits = await execute('def op(inp):\n    return round(5, -1000000000)\n');
+  assert.deepEqual([digits.status, digits.error.code], ['unavailable', 'artifact-fault']);
+});
+
+test('after an effect may have run, a later refusal or cancellation is unknown', async () => {
+  const charged = [];
+  const refusedLater = await execute('def op(inp):\n    port("pay.charge", 1)\n    return clock()\n', {}, {
+    invokeEffect: (name, amount) => { charged.push(amount); return { status: 'returned', result: true }; },
+  });
+  assert.deepEqual([refusedLater.status, charged], ['unknown', [1]]);
+  const cancelledLater = await execute('def op(inp):\n    port("a.b", 1)\n    return port("a.b", 2)\n', {}, {
+    invokeEffect: (name, n) => n === 1 ? { status: 'returned', result: 1 } : { status: 'cancelled', error: { code: 'c', reason: 'c' } },
+  });
+  assert.equal(cancelledLater.status, 'unknown');
+  const refusedFirst = await execute('def op(inp):\n    return port("a.b", 1)\n', {}, {
+    invokeEffect: () => ({ status: 'refused', error: { code: 'deny', reason: 'deny' } }),
+  });
+  assert.equal(refusedFirst.status, 'refused');
+});
+
+test('artifact faults before any dispatch are unavailable; after a dispatch they are unknown', async () => {
+  const before = await execute('def op(inp):\n    return inp["missing"]\n');
+  assert.deepEqual([before.status, before.error.code], ['unavailable', 'artifact-fault']);
+  const after = await execute('def op(inp):\n    port("a.b", {})\n    return inp["missing"]\n', {}, {
+    invokeEffect: () => ({ status: 'returned', result: 1 }),
+  });
+  assert.equal(after.status, 'unknown');
+});
+
+test('execute mediates world, port, nested calls, clock and randomness', async () => {
+  const calls = [];
+  const outcome = await execute([
+    'def op(inp):',
+    '    stock = world_get("stock")',
+    '    world_set("stock", stock - inp["n"])',
+    '    world_delete("hold")',
+    '    receipt = port("warehouse.reserve", {"n": inp["n"]})',
+    '    total = call_prompt("prompts/price.prompt.md", "price", {"n": inp["n"]})',
+    '    return {"receipt": receipt, "total": total, "at": clock(), "r": randomness(), "big": 2 ** 64}',
+  ].join('\n') + '\n', { n: 2 }, {
+    world: () => ({ transaction_id: 'tx', base_revision: '0', view_revision: '3',
+      fields: { stock: 5, hold: true }, field_versions: { stock: '1', hold: '2' } }),
+    invokeEffect: (name, args) => { calls.push(['port', name, args]); return { status: 'returned', result: 'r-1' }; },
+    invokePrompt: (path, operation, args) => { calls.push(['prompt', path, operation, args]); return { status: 'returned', result: 20 }; },
+    clock: () => '2026-12-07T00:00:00Z',
+    randomness: () => 7,
+  });
+  assert.equal(outcome.status, 'returned', stringifyJson(outcome));
+  assert.deepEqual(outcome.result, { receipt: 'r-1', total: 20, at: '2026-12-07T00:00:00Z', r: 7, big: 18446744073709551616n });
+  assert.deepEqual(outcome.world_delta, {
+    transaction_id: 'tx', view_revision: '3', reads: { stock: '1' },
+    writes: [{ kind: 'set', field: 'stock', value: 3 }, { kind: 'delete', field: 'hold' }],
+  });
+  assert.deepEqual(calls, [['port', 'warehouse.reserve', { n: 2 }], ['prompt', 'prompts/price.prompt.md', 'price', { n: 2 }]]);
+});
+
+test('missing capabilities refuse, malformed or failing hosts give unknown, and domain errors pass through', async () => {
+  const denied = await execute('def op(inp):\n    return port("a.b", {})\n');
+  assert.deepEqual([denied.status, denied.error.code], ['refused', 'capability-denied']);
+  const malformed = await execute('def op(inp):\n    return port("a.b", {})\n', {}, { invokeEffect: () => 42 });
+  assert.equal(malformed.status, 'unknown');
+  const thrown = await execute('def op(inp):\n    return world_get("x")\n', {}, { world: () => { throw new Error('x'); } });
+  assert.equal(thrown.status, 'unknown');
+  const nested = await execute('def op(inp):\n    return call_prompt("p", "o", {})\n', {}, {
+    invokePrompt: () => ({ status: 'domain-error', error: { code: 'sold-out' } }),
+  });
+  assert.deepEqual(nested, { status: 'domain-error', error: { code: 'sold-out' } });
+  const undeclared = await execute('def op(inp):\n    return world_get("secret")\n', {}, {
+    world: () => ({ transaction_id: 't', base_revision: '0', view_revision: '0', fields: {}, field_versions: {} }),
+  });
+  assert.deepEqual([undeclared.status, undeclared.error.code], ['refused', 'world-field-undeclared']);
+  const failed = await execute('def op(inp):\n    fail("out-of-stock", "No stock.", {"left": 0})\n');
+  assert.deepEqual(failed, { status: 'domain-error', error: { code: 'out-of-stock', reason: 'No stock.', details: { left: 0 } } });
+});
+
+test('the output ceiling and caller cancellation are enforced', async () => {
+  const large = await execute('def op(inp):\n    return "x" * 5000\n', {}, {}, { timeMs: 5000, outputBytes: 1024 });
+  assert.deepEqual([large.status, large.error.code], ['unknown', 'output-limit']);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  const cancelled = await host.execute({ bytes: artifact('def op(inp):\n    while True:\n        pass\n'), target, input: {},
+    capabilities: {}, limits: { timeMs: 5000 }, signal: controller.signal });
+  assert.equal(cancelled.status, 'cancelled');
+  const corrupt = await host.execute({ bytes: Buffer.from('{"schema_version":"other"}'), target, input: {}, limits: {} });
+  assert.deepEqual([corrupt.status, corrupt.error.code], ['refused', 'artifact-invalid']);
+});
+
+// ---------------------------------------------------------------------------
+// generate and validate
+// ---------------------------------------------------------------------------
+
+const inputs = {
+  project_id: 'p', target, compiler_id: 'c', toolchain_id: 't', execution_abi: SIM_AST_ABI, platform: 'x',
+  prompt: '# Op\n\n```sim-ast op\ndef op(inp):\n    return inp["value"] + 1\n```\n', sources: [], interfaces: [], declared_ports: [],
+};
+
+test('generate is blind to validation data and lowers an authored sim-ast block', async () => {
+  await assert.rejects(host.generate({ ...inputs, vectors: [{ input: {}, expected: 1 }] }), /allowlisted/);
+  const bytes = await host.generate(inputs);
+  assert.equal(JSON.parse(Buffer.from(bytes)).operations.op.entry_fn, 'op');
+  assert.equal((await host.generate({ ...inputs, prompt: '# Op\n\nNo program here.\n' })).byteLength, 0);
+});
+
+test('validate approves only artifacts that match every approved vector and its profile', async () => {
+  const good = artifact('def op(inp):\n    return inp["value"] + 1\n');
+  const vectors = [{ input: { value: 1 }, expected: 2 }, { input: { value: 41 }, expected: 42 }];
+  const approved = await host.validate(good, vectors, { target, profile: ['value'] });
+  assert.equal(approved.approved, true);
+  assert.deepEqual(approved.profile, ['value']);
+  // Deliberate break: an artifact that is right for one vector and wrong for the other is rejected.
+  const wrong = await host.validate(artifact('def op(inp):\n    return 2\n'), vectors, { target, profile: ['value'] });
+  assert.deepEqual([wrong.approved, wrong.evidence.code, wrong.evidence.vector], [false, 'vector-mismatch', 1]);
+  const uncovered = await host.validate(artifact('def op(inp):\n    return port("a.b", inp)\n'),
+    [{ input: {}, expected: 1, effects: { 'a.b': 1 } }], { target, profile: ['value'] });
+  assert.deepEqual([uncovered.approved, uncovered.evidence.code], [false, 'profile-not-covered']);
+  const world = artifact('def op(inp):\n    world_set("n", world_get("n") + 1)\n    return None\n');
+  assert.equal((await host.validate(world, [{ input: {}, expected: null, world: { n: 1 }, expected_world: { n: 2 } }],
+    { target, profile: ['value', 'world-write'] })).approved, true);
+  assert.equal((await host.validate(world, [{ input: {}, expected: null, world: { n: 1 } }],
+    { target, profile: ['value', 'world-write'] })).approved, false, 'unexpected world writes break parity');
+  const error = artifact('def op(inp):\n    fail("empty")\n');
+  assert.equal((await host.validate(error, [{ input: {}, expected_error: 'empty' }], { target, profile: ['value'] })).approved, true);
+  assert.equal((await host.validate(error, [{ input: {}, expected: 1 }], { target, profile: ['value'] })).approved, false);
+});
+
+test('the provider adapter runs blind in an empty folder, bounds its output and is abortable', async t => {
+  const dir = scratch(t);
+  const log = join(dir, 'log.json');
+  const fake = join(dir, 'fake-claude');
+  writeFileSync(fake, [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs');",
+    "let prompt = '';",
+    "process.stdin.on('data', d => { prompt += d; });",
+    "process.stdin.on('end', () => {",
+    '  fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify({ cwd: process.cwd(), files: fs.readdirSync(process.cwd()), args: process.argv.slice(2), prompt }));',
+    "  if (process.env.FAKE_SLEEP) { setTimeout(() => {}, 10000); return; }",
+    "  process.stdout.write('Here it is:\\n```json\\n' + JSON.stringify({ schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',",
+    "    classification: 'compilable', operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\\n    return 1\\n' }) + '\\n```\\n');",
+    '});',
+  ].join('\n'));
+  chmodSync(fake, 0o755);
+  const provider = createPddModuleHost({ provider: 'claude', providerCommand: fake });
+  const bytes = await provider.generate({ ...inputs, prompt: '# Op\n\nReturn one.\n' });
+  assert.equal(JSON.parse(Buffer.from(bytes)).python_source, 'def op(inp):\n    return 1\n');
+  const seen = JSON.parse(readFileSync(log, 'utf8'));
+  assert.deepEqual(seen.files, []);
+  assert.deepEqual(seen.args, ['-p', '--output-format', 'text']);
+  assert.match(seen.prompt, /Return one\./);
+  assert.doesNotMatch(seen.prompt, /expected/);
+  process.env.FAKE_SLEEP = '1';
+  t.after(() => { delete process.env.FAKE_SLEEP; });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new Error('stop')), 200);
+  const started = Date.now();
+  await assert.rejects(provider.generate(inputs, { signal: controller.signal }), /stop/);
+  assert(Date.now() - started < 5000);
+});
+
+// A fake local agent: it logs its name and arguments, then prints `reply` (default: an artifact for `op` that returns 7).
+// With `exit`, it writes `stderr` and exits with that code instead.
+function fakeAgent(dir, name, log, { reply, exit, stderr = '' } = {}) {
+  const artifact = reply ?? { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+    operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\n    return 7\n' };
+  const file = join(dir, name);
+  writeFileSync(file, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    "process.stdin.resume(); process.stdin.on('end', () => {",
+    '  fs.appendFileSync(' + JSON.stringify(log) + ', JSON.stringify({ name: ' + JSON.stringify(name) + ', args: process.argv.slice(2) }) + "\\n");',
+    exit === undefined ? '  process.stdout.write(' + JSON.stringify(JSON.stringify(artifact)) + ');'
+      : '  process.stderr.write(' + JSON.stringify(stderr) + '); process.exitCode = ' + exit + ';',
+    '});',
+  ].join('\n'));
+  chmodSync(file, 0o755);
+}
+
+test('auto uses an authored block first, then the first local agent on PATH, else says how to fix it', async t => {
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  const env = { PATH: bin };
+  const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
+  assert.equal(detectProvider(env), null);
+  fakeAgent(bin, 'claude', log);
+  assert.equal(detectProvider(env), 'claude');
+  fakeAgent(bin, 'pdd-claude', log);
+  assert.equal(detectProvider(env), 'pdd-claude');
+  fakeAgent(bin, 'codex', log);
+  assert.equal(detectProvider(env), 'codex');
+  fakeAgent(bin, 'pdd-codex', log);
+  assert.equal(detectProvider(env), 'pdd-codex');
+
+  const events = [];
+  const auto = createPddModuleHost({ provider: 'auto', env, onEvent: event => events.push(event) });
+  // An authored block lowers with 0 AI calls even when agents are installed.
+  assert.equal(JSON.parse(Buffer.from(await auto.generate(inputs))).python_source, 'def op(inp):\n    return inp["value"] + 1\n');
+  assert.deepEqual(calls(), []);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'builtin', ai: false, ok: true });
+  // No block: the first agent in order runs once, blind, and counts as an AI generation.
+  const plain = { ...inputs, prompt: '# Op\n\nReturn seven.\n' };
+  assert.equal(JSON.parse(Buffer.from(await auto.generate(plain))).python_source, 'def op(inp):\n    return 7\n');
+  assert.deepEqual(calls(), [{ name: 'pdd-codex', args: ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-'] }]);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'pdd-codex', ai: true, ok: true });
+  // No block and no agent: no artifact, and an actionable code.
+  const none = createPddModuleHost({ provider: 'auto', env: { PATH: scratch(t) }, onEvent: event => events.push(event) });
+  assert.equal((await none.generate(plain)).byteLength, 0);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent',
+    reason: NO_AGENT_MESSAGE });
+  assert.match(NO_AGENT_MESSAGE, /install or log in to codex or claude, or pass --provider/i);
+  assert.throws(() => createPddModuleHost({ provider: 'gpt' }), /Unknown Client JIT generator/);
+});
+
+test('a failed provider compile says why: exit code and stderr, interpreted-only or an invalid reply', async t => {
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  const plain = { ...inputs, prompt: '# Op\n\nReturn seven.\n' };
+  const reasonFor = async (options) => {
+    rmSync(join(bin, 'codex'), { force: true });
+    fakeAgent(bin, 'codex', log, options);
+    const events = [];
+    const agent = createPddModuleHost({ provider: 'codex', env: { PATH: bin }, onEvent: event => events.push(event) });
+    assert.equal((await agent.generate(plain)).byteLength, 0);
+    const { code, reason, ai } = events.pop();
+    assert.equal(ai, true);
+    return [code, reason];
+  };
+  assert.deepEqual(await reasonFor({ exit: 1, stderr: 'warming up\nNot logged in. Run codex login.\n' }),
+    ['provider-failed', 'codex exited with code 1: Not logged in. Run codex login.']);
+  assert.deepEqual(await reasonFor({ reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+    classification: 'interpreted-only', operations: {}, python_source: '' } }),
+  ['interpreted-only', 'The agent says op cannot run as a local program (interpreted-only).']);
+  assert.deepEqual(await reasonFor({ reply: { hello: 'world' } }),
+    ['artifact-invalid', 'The generated reply is not a valid sim-ast artifact for op.']);
+  const events = [];
+  const rejected = createPddModuleHost({ onEvent: event => events.push(event) });
+  await rejected.validate(artifact('def op(inp):\n    return 2\n'), [{ input: { value: 1 }, expected: 2 }, { input: { value: 4 }, expected: 5 }],
+    { target, profile: ['value'] });
+  assert.deepEqual(events.pop(), { event: 'validate', approved: false, code: 'vector-mismatch', vector: 1, vectors: 2 });
+});
+
+test('the repository root and workspace come from --root, PDD_JIT_WORKSPACE as a path or ID, or the nearest repo folder', t => {
+  const repo = makeRepo(scratch(t));
+  const elsewhere = scratch(t);
+  assert.equal(findRoot(join(repo, 'prompts')), repo);
+  assert.equal(findRoot(elsewhere), elsewhere);
+  assert.deepEqual(locate({}, {}, join(repo, 'prompts')), { root: repo, workspace: workspaceFor(repo) });
+  // pdd passes the absolute repository path in PDD_JIT_WORKSPACE.
+  assert.deepEqual(locate({}, { PDD_JIT_WORKSPACE: repo }, elsewhere), { root: repo, workspace: workspaceFor(repo) });
+  assert.deepEqual(locate({ root: repo }, { PDD_JIT_WORKSPACE: 'team-ws' }, elsewhere), { root: repo, workspace: 'team-ws' });
+  assert.match(projectFor(workspaceFor(repo)), /^local-[0-9a-f]{16}$/);
+  assert.match(projectFor('prove-workspace'), /^local-[0-9a-f]{16}$/);
+});
+
+// ---------------------------------------------------------------------------
+// Operation discovery
+// ---------------------------------------------------------------------------
+
+test('discovery finds operations from plain-prose prompts and Story steps, with the dependency closure', t => {
+  const root = makeRepo(scratch(t));
+  const capture = captureRepository(root);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.equal(row.path, PROMPT);
+  assert.equal(row.operation, 'increment');
+  assert.deepEqual(row.files.map(file => [file.path, file.kind]), [[PROMPT, 'source'], [RULE, 'contract']]);
+  assert.equal(row.vectors.length, 2);
+  assert.deepEqual(row.profile, ['value']);
+  assert.deepEqual([row.called_interfaces, row.declared_resources, row.declaration.bindings], [{}, {}, {}]);
+  assert.equal(row.declaration.validateInput({ value: 1 }), true);
+  assert.equal(row.declaration.validateInput(1), false, 'Story inputs are objects');
+  assert.equal(row.declaration.validateResult(Number.NaN), false);
+  assert.equal(row.declaration.validateError({ code: 'negative' }), true);
+  assert.equal(row.declaration.validateError({ code: '' }), false);
+  assert(capture.sources.every(file => !file.path.startsWith('test/client-jit/') || !row.files.some(f => f.path === file.path)));
+  assert.deepEqual(capture.stories, [{ story_path: 'user_stories/increment.md', tests: [SCENARIO] }]);
+  write(root, RULE, '# Increment rule\n\n## Dependencies\n\n- [bad](100%25off%zz.md)\n');
+  assert.equal(discoverOperations({ sources: captureRepository(root).sources }).length, 1);
+  // A step whose prompt is missing or outside prompts/ names no operation.
+  write(root, 'test/runtime/other.json', { story_path: STORY, steps: [
+    { entry_path: 'prompts/missing.prompt.md', op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2]] } },
+    { entry_path: 'docs/increment.prompt.md', op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2]] } },
+  ] });
+  assert.deepEqual(discoverOperations({ sources: captureRepository(root).sources }).map(item => item.path), [PROMPT]);
+});
+
+test('Story world checks give the world fields and the profile', t => {
+  const root = makeRepo(scratch(t));
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  write(root, 'tests/tally.json', { story_path: STORY, entry_path: PROMPT, initial_world: { count: 1, old: true }, steps: [
+    { op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2], ['world', '', '=', { count: 2, seen: 1 }]] } },
+  ] });
+  const [row] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual(row.declaration.readFields, ['count', 'old', 'seen']);
+  assert.deepEqual(Object.keys(row.declaration.writeFields), ['count', 'seen']);
+  assert.deepEqual(row.declaration.deleteFields, ['old']);
+  assert.deepEqual(row.profile, ['value', 'world-read', 'world-write']);
+  assert.deepEqual(row.vectors, [{ input: { value: 1 }, expected: 2, expected_world: { count: 2, seen: 1 },
+    world: { count: 1, old: true }, world_fields: ['count', 'old', 'seen'] }]);
+});
+
+// A repo with only a normal Story scenario in tests/*.json (compact form) and no test/client-jit/ folder.
+function storyOnlyRepo(root, steps) {
+  makeRepo(root);
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  write(root, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT, steps });
+  return root;
+}
+
+test('vectors come from plain Story scenarios when there is no test/client-jit folder', t => {
+  const root = storyOnlyRepo(scratch(t), [
+    { op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } },
+    { op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } },
+    { op: 'increment', input: { value: 9 }, checks: { 1: [['result', '/x', '=', 10]] } },
+    { op: 'increment', input: { value: 5 }, checks: { 1: [['result', '', '>=', 6]] } },
+    { op: 'increment', input: { value: { $step: 'first' } }, checks: { 1: [['result', '', '=', 4]] } },
+    { op: 'increment', input: { value: -1 }, checks: { 1: [['error', '=', 'negative']] } },
+    { op: 'increment', input: { value: 0 }, checks: { 1: [['result', '', '=', 1], ['error', '=', 'x']] } },
+  ]);
+  const capture = captureRepository(root);
+  assert(!capture.sources.some(file => file.path.startsWith('test/client-jit/')));
+  const [row] = discoverOperations({ sources: capture.sources });
+  // Only whole-outcome equals checks become vectors; partial, non-equals, referenced and contradictory steps do not.
+  assert.deepEqual(row.vectors, [{ input: { value: 2 }, expected: 3 }, { input: { value: -1 }, expected_error: { code: 'negative' } }]);
+  assert.equal(row.vector_source, 'stories');
+  assert(!row.files.some(file => file.path.startsWith('tests/')), 'scenarios never join the generator closure');
+  // An explicit vector file wins over the Story steps.
+  write(root, VECTORS, { entry_path: PROMPT, operation: 'increment', vectors: [{ input: { value: 41 }, expected: 42 }] });
+  const [explicit] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual([explicit.vectors, explicit.vector_source], [[{ input: { value: 41 }, expected: 42 }], 'vectors']);
+});
+
+// ---------------------------------------------------------------------------
+// With the real Runtime Client
+// ---------------------------------------------------------------------------
+
+test('a stale semantic digest is refused before dispatch', { skip: needsRuntime }, async t => {
+  const root = makeRepo(scratch(t));
+  const jit = await createClientJitHost({ root, stateDir: scratch(t), workspace: 'w', projectId: 'p', runtime });
+  t.after(() => jit.close());
+  const capture = captureRepository(root);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.equal((await jit.inventory.compile(jit.specFor(row, capture))).status, 'ready');
+  const [record] = jit.cache.transact('w', state => Object.values(state.records).map(entry =>
+    ({ ...entry.record, bytes: Buffer.from(state.blobs[entry.record.artifact_digest], 'base64') })));
+  const limits = { now: Date.now, timeMs: 5000, outputBytes: 65536, memoryBytes: 1 << 26 };
+  const call = targetDigest => ({ target: { ...record.target, semantic_digest: targetDigest }, input: { value: 4 },
+    deadline_at: new Date(Date.now() + 5000).toISOString() });
+  assert.deepEqual(await runtime.localHost.executeArtifact(record, call(record.target.semantic_digest), {}, jit.moduleHost, limits),
+    { status: 'returned', result: 5 });
+  const stale = await runtime.localHost.executeArtifact(record, call('b'.repeat(64)), {}, jit.moduleHost, limits);
+  assert.deepEqual([stale.status, stale.error.code], ['refused', 'artifact-mismatch']);
+  const timeout = await runtime.localHost.executeArtifact(record, call(record.target.semantic_digest), {}, {
+    ...jit.moduleHost, execute: () => new Promise(() => {}),
+  }, { ...limits, timeMs: 200 });
+  assert.equal(timeout.status, 'unknown');
+});
+
+test('a wrong generated artifact is rejected and never stored', { skip: needsRuntime }, async t => {
+  const root = makeRepo(scratch(t), { source: 'def increment(inp):\n    return 2\n' });
+  const jit = await createClientJitHost({ root, stateDir: scratch(t), workspace: 'w', projectId: 'p', runtime });
+  t.after(() => jit.close());
+  const capture = captureRepository(root);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.equal((await jit.inventory.compile(jit.specFor(row, capture))).status, 'rejected');
+  assert.equal(jit.cache.status('w').workspaces[0].artifacts, 0);
+});
+
+test('the bridge CLI keeps its JSON contract for status, compile, test and invalidate', { skip: needsRuntime }, async t => {
+  const root = makeRepo(scratch(t));
+  const stateDir = scratch(t);
+  const bridge = async (...args) => {
+    try {
+      const { stdout } = await run(process.execPath, [BRIDGE, ...args, '--json', '--root', root, '--state-dir', stateDir]);
+      return { code: 0, json: parseJson(stdout) };
+    } catch (error) {
+      return { code: error.code, json: error.stdout ? parseJson(error.stdout) : null, stderr: error.stderr };
+    }
+  };
+  const cold = await bridge('status');
+  assert.deepEqual([cold.code, cold.json.schema, cold.json.percent_compiled, cold.json.operations], [0, 'pdd.client-jit.v1', 0,
+    { total: 1, eligible: 1, compiled: 0 }]);
+  const notYet = await bridge('test');
+  assert.deepEqual([notYet.code, notYet.json.rows[0].reason], [3, 'no-local-artifact']);
+  const compiled = await bridge('compile');
+  assert.deepEqual([compiled.code, compiled.json.results[0].status], [0, 'ready']);
+  const checked = await bridge('test');
+  assert.deepEqual([checked.code, checked.json.rows[0].state, checked.json.rows[0].steps[0].execution_kind], [0, 'passed', 'local-jit']);
+  const warm = await bridge('status');
+  assert.deepEqual([warm.json.percent_compiled, warm.json.artifacts, warm.json.ai_calls_saved], [100, 1, 1]);
+  write(root, SCENARIO, scenario(4, 99));
+  const failing = await bridge('test');
+  assert.deepEqual([failing.code, failing.json.rows[0].state], [1, 'failed']);
+  const forced = await bridge('compile', PROMPT, '--force', '--operation', 'increment');
+  assert.deepEqual([forced.code, forced.json.results[0].status], [0, 'ready']);
+  const named = await bridge('test', 'user_stories/increment.md');
+  assert.equal(named.json.rows.length, 1);
+  const other = await bridge('test', 'user_stories/other.md');
+  assert.deepEqual([other.code, other.json.rows.length], [3, 0]);
+  const removed = await bridge('invalidate', PROMPT);
+  assert.deepEqual([removed.code, removed.json.removed.length], [0, 1]);
+  assert.equal((await bridge('status')).json.invalidated, 2);
+  const byName = await bridge('compile', '--operation', 'increment');
+  assert.deepEqual(byName.json.results.map(item => item.status), ['ready']);
+  assert.equal((await bridge('compile', '--operation', 'missing')).json.results.length, 0);
+  const empty = scratch(t);
+  const none = await run(process.execPath, [BRIDGE, 'compile', '--json', '--root', empty, '--state-dir', stateDir]);
+  assert.deepEqual(parseJson(none.stdout).results, []);
+  for (const args of [['invalidate'], ['invalidate', PROMPT, '--all'], ['status', 'extra'], ['compile', '--operation', '#x'],
+    ['compile', 'a.prompt.md', 'b.prompt.md'], ['invalidate', '--operation', 'increment']]) {
+    assert.equal((await bridge(...args)).code, 2, args.join(' '));
+  }
+});
+
+test('compile with no provider flag uses Story vectors and auto, and explains a missing agent', { skip: needsRuntime }, async t => {
+  const root = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  const stateDir = scratch(t);
+  const bin = scratch(t);
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  const bridge = async (cwd, ...args) => {
+    try {
+      const { stdout } = await run(process.execPath, [BRIDGE, ...args, '--json', '--root', cwd, '--state-dir', stateDir],
+        { env: { ...process.env, PATH: bin } });
+      return { code: 0, json: parseJson(stdout) };
+    } catch (error) {
+      return { code: error.code, json: error.stdout ? parseJson(error.stdout) : null };
+    }
+  };
+  // The authored block lowers with 0 AI calls, validated against the Story-derived vector.
+  const compiled = await bridge(root, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.provider, compiled.json.results[0].status, compiled.json.ai_generations],
+    [0, 'auto', 'ready', 0]);
+  const status = await bridge(root, 'status');
+  assert.deepEqual([status.json.percent_compiled, status.json.targets[0].vector_source], [100, 'stories']);
+  assert.equal((await bridge(root, 'test')).json.rows[0].state, 'passed');
+  // No block and no agent on PATH: an actionable message instead of a silent rejection.
+  const bare = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  write(bare, PROMPT, readFileSync(join(bare, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const missing = await bridge(bare, 'compile');
+  assert.equal(missing.code, 1);
+  assert.deepEqual(missing.json.results[0].error, { code: 'no-local-agent', message: NO_AGENT_MESSAGE });
+  assert.equal((await bridge(bare, 'compile', '--provider', 'gpt')).code, 2);
+});
+
+// Runtime Clients that predate the readiness field open a client root without it.
+const needsReadiness = needsRuntime || (readFileSync(join(runtime.dir, 'src', 'runtime', 'client-jit-entrypoints.mjs'), 'utf8')
+  .includes('client_root_interpret_ready') ? false : 'this Runtime Client does not read client_root_interpret_ready');
+
+test('a server without client_root_interpret_ready gets a hosted Check, never a crash', { skip: needsReadiness }, async t => {
+  const root = makeRepo(scratch(t));
+  const jit = await createClientJitHost({ root, stateDir: scratch(t), workspace: 'w', projectId: 'p', runtime });
+  t.after(() => jit.close());
+  const capture = captureRepository(root);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.equal((await jit.inventory.compile(jit.specFor(row, capture))).status, 'ready');
+  const server = await startRuntimeServer(runtime, { projectId: 'p', interpretReady: false });
+  t.after(() => server.close());
+  const result = await runCheck(runtime, jit, server.origin, root);
+  assert.deepEqual([result.route, result.state, server.state.hostedInterpretations], ['hosted', 'passed', 1]);
+});
+
+// The combined pdd path: PDD_JIT_WORKSPACE is the repository path and the current folder is not the root.
+async function bridgeIn(cwd, env, ...args) {
+  try {
+    const { stdout } = await run(process.execPath, [BRIDGE, ...args, '--json'], { cwd, env });
+    return { code: 0, json: parseJson(stdout) };
+  } catch (error) {
+    return { code: error.code, json: error.stdout ? parseJson(error.stdout) : null, stderr: error.stderr };
+  }
+}
+
+test('PDD_JIT_WORKSPACE as a repository path and a run from prompts/ give IDs the Runtime Client accepts', { skip: needsRuntime }, async t => {
+  const repo = makeRepo(scratch(t));
+  const env = { ...process.env, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: repo };
+  const compiled = await bridgeIn(scratch(t), env, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.workspace, compiled.json.results.map(item => item.status)],
+    [0, workspaceFor(repo), ['ready']]);
+  const fromPrompts = { ...env };
+  delete fromPrompts.PDD_JIT_WORKSPACE;
+  const status = await bridgeIn(join(repo, 'prompts'), fromPrompts, 'status');
+  assert.deepEqual([status.code, status.json.workspace, status.json.operations, status.json.percent_compiled],
+    [0, workspaceFor(repo), { total: 1, eligible: 1, compiled: 1 }, 100]);
+  assert.equal((await bridgeIn(repo, { ...env, PDD_JIT_WORKSPACE: 'bad id' }, 'status')).code, 2);
+  assert.equal((await bridgeIn(repo, env, 'status', '--project-id', 'local/x')).code, 2);
+});
+
+test('a new Story input after one compile runs locally with 0 AI generations, and status agrees with test', { skip: needsRuntime }, async t => {
+  const repo = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  write(repo, PROMPT, readFileSync(join(repo, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  fakeAgent(bin, 'claude', log, { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+    operations: { increment: { mode: 'ast', entry_fn: 'increment' } }, python_source: 'def increment(inp):\n    return inp["value"] + 1\n' } });
+  const stateDir = scratch(t);
+  const env = { ...process.env, PATH: bin, PDD_STATE_DIR: stateDir, PDD_JIT_WORKSPACE: repo };
+  const agentCalls = () => readFileSync(log, 'utf8').trim().split('\n').length;
+  const story = (value, expected) => write(repo, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT,
+    steps: [{ op: 'increment', input: { value }, checks: { 1: [['result', '', '=', expected]] } }] });
+
+  const compiled = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([compiled.json.results[0].status, compiled.json.ai_generations, agentCalls()], ['ready', 1, 1]);
+  story(41, 42);
+  const status = await bridgeIn(repo, env, 'status');
+  const checked = await bridgeIn(repo, env, 'test');
+  assert.deepEqual([status.json.percent_compiled, checked.code, checked.json.rows[0].state, checked.json.rows[0].steps[0].execution_kind],
+    [100, 0, 'passed', 'local-jit']);
+  assert.deepEqual([checked.json.summary.local_steps, agentCalls(), (await bridgeIn(repo, env, 'status')).json.ai_generations], [1, 1, 1]);
+  // A Story expectation that the artifact does not meet: both commands say it is not ready, and no agent runs.
+  story(5, 99);
+  const stale = await bridgeIn(repo, env, 'status');
+  const notRun = await bridgeIn(repo, env, 'test');
+  assert.deepEqual([stale.json.percent_compiled, stale.json.targets[0].compiled, notRun.code, notRun.json.rows[0].reason, agentCalls()],
+    [0, false, 3, 'no-local-artifact', 1]);
+  // A provider that cannot log in: the compile result says why.
+  rmSync(join(bin, 'claude'));
+  fakeAgent(bin, 'claude', log, { exit: 1, stderr: 'Not logged in\n' });
+  const failed = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([failed.code, failed.json.results[0].status, failed.json.results[0].reason],
+    [1, 'rejected', 'claude exited with code 1: Not logged in']);
+});
+
+test('a compile that the sandbox refuses names the refused construct', { skip: needsRuntime }, async t => {
+  const repo = makeRepo(scratch(t));
+  write(repo, PROMPT, readFileSync(join(repo, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const bin = scratch(t);
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  fakeAgent(bin, 'claude', join(bin, 'calls.log'), { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+    classification: 'compilable', operations: { increment: { mode: 'ast', entry_fn: 'increment' } },
+    python_source: 'def increment(inp):\n    v = inp["value"]\n    if v is inp:\n        return 0\n    return v + 1\n' } });
+  const env = { ...process.env, PATH: bin, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: repo };
+  const failed = await bridgeIn(repo, env, 'compile');
+  assert.deepEqual([failed.code, failed.json.results[0].status, failed.json.results[0].error.code], [1, 'rejected', 'ast-rejected']);
+  assert.match(failed.json.results[0].reason, /\(ast-rejected\): is and is not may only compare with None, True or False/);
+});
+
+// The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
+test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedCheck }, async t => {
+  const story = JSON.parse(readFileSync(join(ROOT, 'test/runtime/client-jit-host.json'), 'utf8'));
+  const root = makeRepo(scratch(t));
+  const stateDir = scratch(t);
+  const server = await startRuntimeServer(runtime, { projectId: 'story' });
+  t.after(() => server.close());
+  let jit = await createClientJitHost({ root, stateDir, workspace: 'story', projectId: 'story', runtime });
+  t.after(() => jit.close());
+  const generations = () => jit.cache.counters('story').generations ?? 0;
+  const status = () => jit.cache.status('story').workspaces[0];
+  const operations = {
+    async check({ value, expected }) {
+      write(root, SCENARIO, scenario(value, expected));
+      const hosted = server.state.hostedInterpretations;
+      const before = generations();
+      const result = await runCheck(runtime, jit, server.origin, root);
+      return { route: result.route, state: result.state, execution_kinds: result.kinds,
+        hosted_ai_calls_added: server.state.hostedInterpretations - hosted, generations_added: generations() - before,
+        artifacts: status().artifacts };
+    },
+    async compile_wrong({ source }) {
+      const other = makeRepo(scratch(t), { source });
+      const wrong = await createClientJitHost({ root: other, stateDir, workspace: 'wrong', projectId: 'story', runtime, cache: jit.cache });
+      const capture = captureRepository(other);
+      const [row] = discoverOperations({ sources: capture.sources });
+      const outcome = await wrong.inventory.compile(wrong.specFor(row, capture));
+      return { status: outcome.status, artifacts: jit.cache.status('wrong').workspaces[0].artifacts };
+    },
+    async edit_contract({ text, value, expected }) {
+      write(root, RULE, text);
+      const capture = captureRepository(root);
+      const [row] = discoverOperations({ sources: capture.sources });
+      const fresh = operationTarget(runtime.protocol, row, capture.sources);
+      const [old] = jit.cache.transact('story', state => Object.values(state.records).map(entry =>
+        ({ ...entry.record, bytes: Buffer.from(state.blobs[entry.record.artifact_digest], 'base64') })));
+      const refusal = await runtime.localHost.executeArtifact(old, { target: fresh, input: { value },
+        deadline_at: new Date(Date.now() + 5000).toISOString() }, {}, jit.moduleHost,
+      { now: Date.now, timeMs: 5000, outputBytes: 65536, memoryBytes: 1 << 26 });
+      const after = await operations.check({ value, expected });
+      return { stale_refusal: refusal.error?.code ?? refusal.status, ...after };
+    },
+    async execute({ source, value, time_ms }) {
+      return execute(source.replace('def increment', 'def op'), { value }, {}, { timeMs: time_ms });
+    },
+    async restart_check(input) {
+      jit.close();
+      jit = await createClientJitHost({ root, stateDir, workspace: 'story', projectId: 'story', runtime });
+      return operations.check(input);
+    },
+    // AC7 and AC8: `node runtime-jit/bridge.mjs test` through the Runtime Client's own Check path.
+    async hosted_loop() {
+      const steps = await proveOptionA(runtime, scratch(t));
+      return Object.fromEntries(steps.map(({ step, ok, ...details }) => [step, ok || JSON.stringify(details)]));
+    },
+  };
+  const at = (value, path) => path.split('/').slice(1).reduce((item, key) => item?.[key], value);
+  for (const step of story.steps) {
+    const result = await operations[step.operation](step.input);
+    for (const check of step.checks) {
+      assert.equal(check.op, 'equals');
+      assert.deepEqual(at(result, check.path), check.value, step.step_id + ' ' + check.path + ' ' + JSON.stringify(result));
+    }
+  }
+  assert.deepEqual(new Set(story.steps.flatMap(step => step.checks.map(check => check.criterion_id))),
+    new Set(story.criteria.map(item => item.id)));
+});

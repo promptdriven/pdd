@@ -41,8 +41,8 @@ const slugify = heading => heading
   .trim()
   .replace(/\s+/g, '-');
 
-test('SKILLS1: literally one visible /pdd skill, with legacy split skill folders retired', () => {
-  assert.deepEqual(readdirSync(skills).sort(), ['pdd']);
+test('SKILLS1: bundled skills are /pdd and /pdd-autopilot, with legacy split skill folders retired', () => {
+  assert.deepEqual(readdirSync(skills).sort(), ['pdd', 'pdd-autopilot']);
   for (const name of RETIRED_SKILLS) {
     assert.equal(existsSync(join(skills, name)), false, `${name} is retired`);
   }
@@ -113,4 +113,41 @@ test('SKILLS4: root guide mirrors stay removed and autopilot workflow lives in c
   assert.equal(existsSync(join(root, 'RUNBOOK.md')), false, 'root RUNBOOK.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/prompting-guide.md')), false, 'docs/prompting-guide.md mirror removed');
   assert.equal(existsSync(join(root, 'docs/story-guide.md')), false, 'docs/story-guide.md mirror removed');
+});
+
+const relFiles = dir => filesUnder(dir).map(f => f.slice(dir.length + 1)).sort();
+
+test('SKILLS5: every bundled skill and its pdd-setup assets match byte for byte', () => {
+  for (const name of ['pdd', 'pdd-autopilot']) {
+    const assets = join(root, 'crates/pdd-setup/assets/skills', name);
+    const files = relFiles(join(skills, name));
+    assert.deepEqual(relFiles(assets), files, `same file list in skills/${name} and crates/pdd-setup/assets/skills/${name}`);
+    for (const rel of files) {
+      assert.ok(
+        readFileSync(join(skills, name, rel)).equals(readFileSync(join(assets, rel))),
+        `crates/pdd-setup/assets/skills/${name}/${rel} differs from skills/${name}/${rel}; copy the skills/${name} file over it`,
+      );
+    }
+  }
+});
+
+test('SKILLS6: review checklists match the built-in pdd lint --ai copies byte for byte', () => {
+  const source = readFileSync(join(root, 'crates/pdd-lint/src/ai_lint/checklists.rs'), 'utf8');
+  const builtins = new Map(
+    [...source.matchAll(/pub const CHECKLIST_(\w+)_MD: &str = r####"([\s\S]*?)"####;/g)]
+      .map(([, name, text]) => [name.toLowerCase(), text]),
+  );
+  const review = join(skills, 'pdd/references/review');
+  const names = readdirSync(review).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).sort();
+  // Every review checklist file has a built-in copy; built-in-only checklists have no file to drift from.
+  for (const name of names) assert.ok(builtins.has(name), `checklists.rs has CHECKLIST_${name.toUpperCase()}_MD for review/${name}.md`);
+  for (const name of names) {
+    // The built-in copy is the file without its final newline, matching the trimmed on-disk read.
+    assert.equal(
+      `${builtins.get(name)}\n`,
+      readFileSync(join(review, `${name}.md`), 'utf8'),
+      `CHECKLIST_${name.toUpperCase()}_MD differs from skills/pdd/references/review/${name}.md`,
+    );
+    assert.match(source, new RegExp(`"${name}" => Some\\(CHECKLIST_${name.toUpperCase()}_MD\\)`), `builtin_checklist_text serves ${name}`);
+  }
 });

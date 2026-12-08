@@ -374,36 +374,27 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
         row(&lines, "fast-cx"),
         r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
     );
-    // A seat that needs sign-in hides stale quota and points at a numbered fix.
+    // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+\S+\s+\S+\s+\(1\)\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—$",
     );
-    assert_match(
-        &output,
-        r"(?m)^\(1\) .*\bpdd accounts add --provider codex --label sign-in-cx --replace$",
+    assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
+    assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
+        .unwrap()
+        .is_match(&output));
+    let hint = lines
+        .iter()
+        .find(|l| l.starts_with("Re-sign in your "))
+        .expect("owned re-sign-in hint");
+    assert_eq!(
+        *hint,
+        "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): pdd accounts add --provider <provider> --label <label> --replace"
     );
-    assert_match(
-        &output,
-        r"(?m)^\(2\) .*teammate.*native pdd.*\bpdd accounts add --provider agy --label agy-sign-in --replace$",
-    );
+    assert!(!hint.contains("agy-sign-in"));
     assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
         .unwrap()
         .is_match(&output));
-    let numbered = Regex::new(r"^\([34]\) ").unwrap();
-    assert_eq!(lines.iter().filter(|l| numbered.is_match(l)).count(), 2);
-
-    // Codex summary: counts, then the next cooling seat to come back and when.
-    let summary = lines.iter().find(|l| l.starts_with("Codex:")).unwrap();
-    let (counts, next) = summary.split_once('.').unwrap();
-    let nums: Vec<u32> = Regex::new(r"\b\d+\b")
-        .unwrap()
-        .find_iter(counts)
-        .map(|m| m.as_str().parse().unwrap())
-        .collect();
-    assert_eq!(nums, [3, 3, 1, 1]);
-    assert_match(next, r"\bcool-soon\b");
-    assert_match(next, r"Wed 12/09 12:00");
 
     assert_match(&output, r"\* default-cx\s+you\s+20%\s+19%");
     assert_match(row(&lines, "claude-cx"), r"ready$");
@@ -442,6 +433,132 @@ fn you_order(output: &str) -> Vec<String> {
 }
 
 #[test]
+fn accounts_list_shows_antigravity_model_group_quotas() {
+    let record = seat(
+        "seat-a",
+        json!({
+            "provider": "agy",
+            "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+            "five_hour_reset_at": "2026-12-08T05:49:56Z",
+            "weekly_reset_at": "2026-12-15T00:49:56Z",
+            "last_refresh_at": "2026-12-08T01:00:00Z",
+            "access_token_expires_at": "2099-01-01T02:00:00Z",
+            "quota_as_of": "2026-12-08T03:00:00Z",
+            "agy_quota_groups": [
+                { "name": "Gemini Models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:50:47Z", "remaining_percent": 92.38916 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:50:47Z", "remaining_percent": 69.859576 }
+                ] },
+                { "name": "Claude and GPT models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:49:56Z", "remaining_percent": 63.57311 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:49:56Z", "remaining_percent": 27.146223 }
+                ] }
+            ]
+        }),
+    );
+    let fx = TableFixture::new(vec![record.clone()]);
+    let compact = fx.invoke(&["accounts", "list"], &[]);
+    let lines: Vec<_> = compact.lines().collect();
+    let gemini = row(&lines, "Gemini");
+    let claude = row(&lines, "Claude/GPT");
+    assert_match(gemini, r"^ {4}Gemini\s+70%\s+92%\s+Mon 12/14 16:50$");
+    assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
+    let main = row(&lines, "seat-a");
+    assert_match(main, r"^  seat-a\s+you\s+ready$");
+    let index = lines.iter().position(|line| *line == main).unwrap();
+    assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
+    let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
+    for line in [gemini, claude] {
+        assert_eq!(line.find('%'), lines[0].find("5H").map(|i| i + 1));
+        assert_eq!(line.rfind('%'), Some(columns[0] + 3));
+        assert_eq!(line.find("Mon"), Some(columns[1]));
+    }
+    assert!(lines[..index + 3]
+        .iter()
+        .all(|line| line.chars().count() <= 100));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
+
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    for (value, color) in [("70%", 32), ("92%", 32), ("27%", 33), ("64%", 32)] {
+        assert!(colored.contains(&format!("\x1b[{color}m{value}\x1b[0m")));
+    }
+    assert_eq!(ansi_re().replace_all(&colored, ""), compact);
+
+    let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
+    let payload: Value = serde_json::from_str(&json_text).unwrap();
+    let mut expected = record;
+    expected["access_token_expires_at"] = json!("[redacted]");
+    expected["five_hour_left_percent"] = json!(27);
+    expected["weekly_left_percent"] = json!(64);
+    assert_eq!(payload["accounts"], json!([expected]));
+    fx.assert_only_refresh_gets(3);
+}
+
+#[test]
+fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
+    let fallback = json!({
+        "provider": "agy", "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+        "weekly_reset_at": "2026-12-15T00:49:56Z", "five_hour_reset_at": "2026-12-08T05:49:56Z"
+    });
+    let mut records = vec![seat("seat-a", fallback.clone())];
+    for (label, groups) in [
+        ("seat-b", Value::Null),
+        ("seat-c", json!([])),
+        ("seat-d", json!({ "name": "Gemini Models" })),
+        (
+            "seat-e",
+            json!([false, { "name": 42 }, { "name": " \n\t\x1b[31m" }]),
+        ),
+    ] {
+        let mut fields = fallback.clone();
+        fields["agy_quota_groups"] = groups;
+        records.push(seat(label, fields));
+    }
+    let mut masked = fallback.clone();
+    masked["state"] = json!("reauth_required");
+    masked["agy_quota_groups"] = json!([{ "name": "Gemini Models", "buckets": [
+        { "window": "5h", "remaining_percent": 99, "reset_time": "2026-12-08T07:00:00Z" }
+    ] }]);
+    records.push(seat("seat-f", masked));
+    let fx = TableFixture::new(records);
+    let table = fx.invoke(&["accounts", "list"], &[]);
+    let lines: Vec<_> = table.lines().collect();
+    for label in ["seat-a", "seat-b", "seat-c", "seat-d", "seat-e"] {
+        assert_match(
+            row(&lines, label),
+            r"you\s+27%\s+64%\s+Mon 12/14 16:49\s+ready$",
+        );
+    }
+    assert_match(row(&lines, "seat-f"), r"you\s+—\s+—\s+—\s+sign in$");
+    assert!(!lines.iter().any(|line| line.starts_with("    ")));
+    assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
+    assert!(lines.contains(
+        &"Re-sign in your seat (seat-f): pdd accounts add --provider agy --label seat-f --replace"
+    ));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
+fn accounts_list_sanitizes_future_group_names_before_coloring() {
+    let fx = TableFixture::new(vec![seat(
+        "seat-a",
+        json!({ "provider": "agy", "agy_quota_groups": [
+            { "name": "\x1b[31mPreview\x1b[0m\r\n\tModels Authorization: Bearer ghp_SYNTHETIC_FIXTURE",
+              "buckets": [{ "window": "5_HOUR", "remaining_percent": 12 }] }
+        ] }),
+    )]);
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    let lines: Vec<_> = colored.lines().collect();
+    let group = row(&lines, "Preview Models Authorization=[redacted]");
+    assert_match(
+        group,
+        r"^ {4}Preview Models Authorization=\[redacted\]\s+\x1b\[31m12%\x1b\[0m\s+—\s+—$",
+    );
+    assert!(!colored.contains("SYNTHETIC_FIXTURE"));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
 fn accounts_table_distinguishes_unknown_and_observed_quota() {
     let observed = "2026-12-08T20:12:34Z";
     let fx = TableFixture::new(vec![
@@ -476,10 +593,10 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     assert_eq!(
         you_order(&compact)[..5],
         [
-            "untimed",
             "reset-only",
-            "refreshed",
             "other-window",
+            "untimed",
+            "refreshed",
             "observed"
         ]
     );
@@ -495,37 +612,28 @@ fn accounts_table_distinguishes_unknown_and_observed_quota() {
     }
     assert!(!iso_re().is_match(&compact));
 
-    let wide = fx.invoke(&["accounts", "--wide"], &[]);
-    assert!(wide.contains("QUOTA AS OF"));
-    let w = you_rows(&wide);
-    assert_eq!(w["observed"].last().unwrap(), "2026-12-08T20:12:34.000Z");
-    assert_eq!(
-        w["refreshed"][w["refreshed"].len() - 3],
-        "2017-01-01T00:00:00.000Z"
-    );
-    for label in ["untimed", "refreshed", "other-window", "masked"] {
-        assert_eq!(w[label].last().unwrap(), "—", "{label}");
-    }
-
     let json: Value = serde_json::from_str(&fx.invoke(&["accounts", "--json"], &[])).unwrap();
     assert_eq!(json["accounts"][0]["weekly_left_percent"], 100);
     assert_eq!(json["accounts"][2]["quota_as_of"], observed);
-    fx.assert_only_refresh_gets(3);
+    fx.assert_only_refresh_gets(2);
 }
 
 #[test]
-fn accounts_wide_timing_json_contract_and_terminal_color() {
+fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     let records = default_seats();
     let fx = TableFixture::new(records.clone());
-    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
-    let wide_lines: Vec<&str> = wide.lines().collect();
-    assert_match(
-        row(&wide_lines, "fast-cx"),
-        r"2026-12-10T20:19:00.*2026-12-09T16:15:48.*2026-12-08T20:12:34.*2026-12-15T20:11:22",
-    );
-    assert!(!Regex::new(r"2001-01-0[12]T12:34:56")
-        .unwrap()
-        .is_match(&wide));
+
+    for args in [
+        &["accounts", "--wide"][..],
+        &["accounts", "list", "--wide"][..],
+    ] {
+        let out = run(args, &fx.cwd, &fx.env);
+        assert_eq!(out.code, 2, "expected exit 2 when --wide is passed");
+        assert!(
+            out.stderr.contains("--wide"),
+            "expected --wide in error stderr"
+        );
+    }
 
     let json_text = fx.invoke(&["accounts", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
@@ -567,7 +675,6 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
     assert_eq!(payload["pending_invites"], pending_invites());
     assert_eq!(payload["active"]["codex"]["account_id"], "default-cx");
     assert_eq!(json_text, fx.invoke(&["accounts", "list", "--json"], &[]));
-    assert_eq!(json_text, fx.invoke(&["accounts", "--wide", "--json"], &[]));
 
     let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
     for (value, color) in [
@@ -589,7 +696,7 @@ fn accounts_wide_timing_json_contract_and_terminal_color() {
     let plain = run_on_pty(&["accounts"], &fx.cwd, &no_color_env);
     assert!(!ansi_re().is_match(&plain));
     assert_eq!(ansi_re().replace_all(&colored, ""), plain);
-    fx.assert_only_refresh_gets(6);
+    fx.assert_only_refresh_gets(4);
 }
 
 // ---------------------------------------------------------------------------

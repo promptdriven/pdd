@@ -8,10 +8,11 @@ Own `src/shared/install-kind.mjs`. Export `quoteShellArg(text)`, `resolveVoltaNp
 - **Install safety guards and precedence (`classifyInstallKind`):**
   1. Reject non-string, missing, or non-directory `packageRoot` (`kind: 'invalid'`).
   2. Git checkout (`packageRoot/.git` exists) → `kind: 'git-checkout'`.
-  3. PyPI `pdd-cli` wheel (`site-packages` or `dist-packages` containing `pdd`, `pdd_cli`, or `pdd-cli`) → `kind: 'pypi'`. The `hint` names the tool that manages that Python environment, so the advice works:
-     - `uv tool upgrade pdd-cli` when the environment root (the folder that holds `lib/<python>/site-packages` or `Lib/site-packages`) contains uv's `uv-receipt.toml`. This works for any `UV_TOOL_DIR`.
+  3. PyPI `pdd-cli` wheel (`site-packages` or `dist-packages` containing `pdd`, `pdd_cli`, or `pdd-cli`) → `kind: 'pypi'`. Preserve this class for diagnostics and release notices. The `hint` names the tool that manages the Python environment:
+     - `uv tool upgrade pdd-cli` when the environment root (the folder that holds `lib/<python>/site-packages` or `Lib/site-packages`) contains uv's `uv-receipt.toml` for the `pdd-cli` tool. This works for any `UV_TOOL_DIR`.
      - `pipx upgrade pdd-cli` when the path contains `pipx/venvs/pdd-cli/`.
      - `pip install -U pdd-cli` otherwise.
+     - In Rust, identify the executable and arguments for a managed upgrade only when the wheel directory, environment root, and tool store are user-owned. On Unix, root ownership refuses a managed upgrade. The ownership check does not change the Python diagnostic class or the manual hint. Plain pip has no managed update command.
   4. `pnpm` global store (`/.pnpm/` or `/pnpm/global/`) → `kind: 'pnpm'`.
   5. Ephemeral `npx` cache (`/_npx/`) → `kind: 'npx'`.
   6. **Volta-managed global install (checked BEFORE generic `node_modules`!):** match `<voltaHome>/tools/image/packages/(@promptdriven/pdd|pdd)(?:/.*)?` (case-sensitive package path, preserving native path separators in `voltaHome`). Verify user ownership (`uid`) of both `realPackageRoot` and `voltaHome` (else `kind: 'unowned-prefix'`). Resolve `npmBin` to `<voltaHome>/bin/npm` on POSIX or `<voltaHome>/bin/npm.cmd` (falling back to `npm.exe` if present) on Windows (`platform === 'win32'`). Return `{kind: 'volta', prefix: voltaHome, voltaHome, npmBin, packageName, isLegacyUnscoped: packageName === 'pdd', realPackageRoot}`.

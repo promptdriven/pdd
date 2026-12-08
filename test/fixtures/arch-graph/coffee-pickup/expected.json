@@ -1,0 +1,283 @@
+{
+  "schema_version": "pdd.arch-graph.v1",
+  "parts": [
+    {
+      "id": "phone",
+      "folder": "prompts/phone",
+      "what": "The app that a customer uses.",
+      "line": 8
+    },
+    {
+      "id": "server",
+      "folder": "prompts/server",
+      "what": "The shop server between the phone and the barista.",
+      "line": 9
+    },
+    {
+      "id": "barista",
+      "folder": "prompts/barista",
+      "what": "The screen behind the counter.",
+      "line": 10
+    }
+  ],
+  "architecture_docs": [],
+  "nodes": [
+    {
+      "id": "app/maps/barista.json",
+      "kind": "app_map"
+    },
+    {
+      "id": "app/maps/phone.json",
+      "kind": "app_map"
+    },
+    {
+      "id": "contracts/phone-server.md",
+      "kind": "contract",
+      "title": "Phone and server"
+    },
+    {
+      "id": "contracts/server-barista.md",
+      "kind": "contract",
+      "title": "Server and barista"
+    },
+    {
+      "id": "contracts/world.md",
+      "kind": "contract",
+      "title": "Shared world"
+    },
+    {
+      "id": "prompts/barista/board.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: barista",
+      "native_only": false,
+      "part": "barista"
+    },
+    {
+      "id": "prompts/phone/phone.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: phone",
+      "native_only": false,
+      "part": "phone"
+    },
+    {
+      "id": "prompts/server/server.prompt.md",
+      "kind": "prompt",
+      "title": "Coffee pickup: server",
+      "native_only": false,
+      "part": "server"
+    },
+    {
+      "id": "tests/J1-coffee-pickup.json",
+      "kind": "scenario"
+    },
+    {
+      "id": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "story",
+      "title": "Order my coffee and see when it is ready"
+    },
+    {
+      "id": "views/barista-board__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/barista-empty__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/phone-menu__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/phone-refused__stacked.ui.svg",
+      "kind": "drawing"
+    },
+    {
+      "id": "views/server-status__stacked.ui.svg",
+      "kind": "drawing"
+    }
+  ],
+  "edges": [
+    {
+      "from": "app/maps/barista.json",
+      "to": "prompts/barista/board.prompt.md",
+      "kind": "maps"
+    },
+    {
+      "from": "app/maps/phone.json",
+      "to": "prompts/phone/phone.prompt.md",
+      "kind": "maps"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/server-barista.md",
+      "kind": "uses_contract",
+      "source_line": 15
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "source_line": 14
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 8,
+      "anchor": "tickets"
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-board__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "source_line": 8
+    },
+    {
+      "from": "prompts/barista/board.prompt.md",
+      "to": "views/barista-empty__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "source_line": 10
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/phone-server.md",
+      "kind": "uses_contract",
+      "source_line": 15
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "source_line": 14
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 9,
+      "anchor": "order_requests"
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-menu__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "source_line": 8
+    },
+    {
+      "from": "prompts/phone/phone.prompt.md",
+      "to": "views/phone-refused__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "source_line": 10
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/phone-server.md",
+      "kind": "uses_contract",
+      "source_line": 13
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/server-barista.md",
+      "kind": "uses_contract",
+      "source_line": 14
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "uses_contract",
+      "source_line": 12
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 6,
+      "anchor": "menu"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "contracts/world.md",
+      "kind": "world_writer",
+      "source_line": 7,
+      "anchor": "orders"
+    },
+    {
+      "from": "prompts/server/server.prompt.md",
+      "to": "views/server-status__stacked.ui.svg",
+      "kind": "uses_drawing",
+      "source_line": 8
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/barista/board.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/phone/phone.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/server/server.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "verifies_story"
+    }
+  ],
+  "boundaries": [
+    {
+      "from": [
+        "phone"
+      ],
+      "to": [
+        "server"
+      ],
+      "what_crosses": "order_in, order_view",
+      "contract": "contracts/phone-server.md",
+      "source": "product/plan.md",
+      "line": 6
+    },
+    {
+      "from": [
+        "server"
+      ],
+      "to": [
+        "barista"
+      ],
+      "what_crosses": "ticket, ticket_done",
+      "contract": "contracts/server-barista.md",
+      "source": "product/plan.md",
+      "line": 7
+    }
+  ],
+  "world_writers": [
+    {
+      "key": "menu",
+      "writer": "server",
+      "source": "contracts/world.md",
+      "line": 6
+    },
+    {
+      "key": "orders",
+      "writer": "server",
+      "source": "contracts/world.md",
+      "line": 7
+    },
+    {
+      "key": "tickets",
+      "writer": "barista",
+      "source": "contracts/world.md",
+      "line": 8
+    },
+    {
+      "key": "order_requests",
+      "writer": "phone",
+      "source": "contracts/world.md",
+      "line": 9
+    }
+  ]
+}

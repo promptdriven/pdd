@@ -192,6 +192,42 @@ test('#3677 rc -> @next parity and 1-commit release/X.Y.Z promotion touch only v
   assert.throws(() => setReleaseVersion({ root: sandbox, version: 'not-a-version' }), /Invalid release version/);
 });
 
+test('version set and check cover every bundled skill in skills/ and the Rust setup assets', t => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'pdd-skill-versions-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  mkdirSync(join(sandbox, 'python', 'pdd_cli'), { recursive: true });
+  writeFileSync(join(sandbox, 'package.json'), `${JSON.stringify({ name: '@promptdriven/pdd', version: '0.1.52' }, null, 2)}\n`);
+  cpSync(join(root, 'python', 'pyproject.toml'), join(sandbox, 'python', 'pyproject.toml'));
+  cpSync(join(root, 'python', 'pdd_cli', '__init__.py'), join(sandbox, 'python', 'pdd_cli', '__init__.py'));
+  const skillFiles = ['pdd', 'pdd-autopilot'].flatMap(name => [
+    join('skills', name, 'SKILL.md'),
+    join('crates', 'pdd-setup', 'assets', 'skills', name, 'SKILL.md'),
+  ]);
+  for (const rel of skillFiles) {
+    mkdirSync(dirname(join(sandbox, rel)), { recursive: true });
+    writeFileSync(join(sandbox, rel), `---\nname: x\nmetadata:\n  pdd-skills: 0.1.52\n---\nbody\n`);
+  }
+
+  const result = setReleaseVersion({ root: sandbox, version: '0.1.53' });
+  for (const rel of skillFiles) {
+    assert.ok(result.updatedFiles.includes(rel), `${rel} listed as updated`);
+    assert.match(readFileSync(join(sandbox, rel), 'utf8'), /^  pdd-skills: 0\.1\.53$/m, rel);
+  }
+  assert.equal(checkVersionParity({ root: sandbox }).ok, true);
+
+  for (const stale of [skillFiles[2], skillFiles[3]]) {
+    writeFileSync(join(sandbox, stale), '---\nname: x\nmetadata:\n  pdd-skills: 0.1.52\n---\nbody\n');
+  }
+  const parity = checkVersionParity({ root: sandbox });
+  assert.equal(parity.ok, false);
+  for (const stale of [skillFiles[2], skillFiles[3]]) {
+    assert.ok(parity.problems.some(p => p.startsWith(stale) && p.includes('0.1.52')), parity.problems.join('\n'));
+  }
+
+  syncPypiVersion({ root: sandbox });
+  assert.equal(checkVersionParity({ root: sandbox }).ok, true, 'plain sync repairs source and Rust asset copies');
+});
+
 function launcherSandbox(t, binaries) {
   const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-pypi-launcher-')));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));

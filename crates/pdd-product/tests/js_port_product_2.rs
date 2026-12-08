@@ -48,11 +48,11 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// A fresh copy of `examples/coffee-pickup` (3 parts, 12 CORE Stories, 4 runs).
+/// A fresh copy of `test/fixtures/coffee-pickup` (3 parts, 12 CORE Stories, 4 runs).
 fn coffee() -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = fs::canonicalize(tmp.path()).unwrap().join("repo");
-    copy_dir(&repo_root().join("examples/coffee-pickup"), &cwd);
+    copy_dir(&repo_root().join("test/fixtures/coffee-pickup"), &cwd);
     (tmp, cwd)
 }
 

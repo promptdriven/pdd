@@ -2,6 +2,8 @@
 
 Own `src/runtime-seam.mjs` and the stable launcher entry `src/try-doors.mjs`. `src/runtime-seam.mjs` is the sole module in pdd permitted to import `@promptdriven/runtime-client`, and it is the compatible entry for pdd code and tests: while direct `@promptdriven/runtime-client` functions require their ports, `src/runtime-seam.mjs` fills every host port with pdd's behavior. Every pdd module in `src/`, `bin/`, and `scripts/` accesses Runtime commands, local format and workspace readers, check-plan and outcome helpers, and constants exclusively through `./runtime-seam.mjs`.
 
+Native check and remote lint validate authored companion scenarios against the [Story coverage contract](story-lint.prompt.md#scenario-coverage) before upload. An ordinary Story-wide selection validates suite coverage. Capture preserves the compiled scenario's full criterion bindings, checks, `criteria_scope`, and `check_exemptions` in the selected sources. Hosted lint and check still decide their results.
+
 | Seam Layer | Exports | Responsibility |
 | :--- | :--- | :--- |
 | Discovery & source capture | `findTests`, `preflight`, `captureSource`, `createStrictSourceAccess`, `selectTests`, `whyNoTests`, `extractPromptClauses`, `buildClauseTable`, `indexClauseTable`, `validateStepClauses` | Bind host selection ports, compile Short JSON and omitted-`criteria` scenarios on pass 1 without injecting unselected sibling tests into `captured.files`, expose deterministic prompt-clause helpers, and reconcile `dirty_files` |

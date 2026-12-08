@@ -1,8 +1,13 @@
-use crate::story::is_lintable_story_path;
+use pdd_core::graph::facts::is_lintable_story_path;
+pub use pdd_core::graph::facts::{
+    extract_bound_modules, is_contract_doc_path, is_fixture_dir, scenario_prompt_refs,
+    BoundModuleEntry,
+};
 use pdd_core::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use pdd_core::prompt_meta::{extract_dependency_links, is_native_only_prompt};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::git_show;
 use pdd_infra::path::{
     is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_basename,
     posix_dirname, rel_posix,
@@ -14,12 +19,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-
-pub fn is_fixture_dir(p: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|/)fixtures(?:/|$)").expect("re"))
-        .is_match(p)
-}
 
 pub fn is_example_dir(p: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -37,13 +36,6 @@ pub fn is_app_map_path(p: &str) -> bool {
         Regex::new(r"(?i)(?:^|/)(?:app-map\.json|app/maps/[^/]+\.json)$").expect("re")
     })
     .is_match(p)
-}
-
-pub fn is_contract_doc_path(p: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|/)contracts/.+\.md$").expect("re"))
-        .is_match(p)
-        && !p.ends_with(".prompt.md")
 }
 
 fn binary_or_non_code_ext() -> &'static Regex {
@@ -75,110 +67,6 @@ pub fn is_custom_rule_test_file(p: &str) -> bool {
         && is_test_owned_path(p)
         && !binary_or_non_code_ext().is_match(p)
         && !skip.is_match(p)
-}
-
-pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {
-    let Some(obj) = doc.as_object() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    let mut push = |raw: &str| {
-        let clean = raw.strip_prefix("./").unwrap_or(raw);
-        if !clean.is_empty() && seen.insert(clean.to_string()) {
-            refs.push(clean.to_string());
-        }
-    };
-    if let Some(ep) = obj.get("entry_path").and_then(Value::as_str) {
-        push(ep);
-    }
-    if let Some(arr) = obj.get("entry_paths").and_then(Value::as_array) {
-        for p in arr.iter().filter_map(Value::as_str) {
-            push(p);
-        }
-    }
-    if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
-        for s in steps {
-            if let Some(ep) = s.get("entry_path").and_then(Value::as_str) {
-                push(ep);
-            }
-        }
-    }
-    if let Some(ctx) = obj.get("context").and_then(Value::as_array) {
-        for c in ctx {
-            if let Some(s) = c.as_str() {
-                push(s);
-            } else if let Some(co) = c.as_object() {
-                if let Some(pp) = co.get("prompt_path").and_then(Value::as_str) {
-                    push(pp);
-                }
-                if let Some(paths) = co.get("paths").and_then(Value::as_array) {
-                    for cp in paths.iter().filter_map(Value::as_str) {
-                        push(cp);
-                    }
-                }
-            }
-        }
-    }
-    refs
-}
-
-#[derive(Debug, Clone)]
-pub struct BoundModuleEntry {
-    module: String,
-    prompt: String,
-}
-
-impl BoundModuleEntry {
-    pub fn module(&self) -> &str {
-        &self.module
-    }
-
-    pub fn prompt(&self) -> &str {
-        &self.prompt
-    }
-}
-
-pub fn extract_bound_modules(raw_bindings: Option<&str>) -> Vec<BoundModuleEntry> {
-    let Some(raw) = raw_bindings.filter(|s| !s.trim().is_empty()) else {
-        return Vec::new();
-    };
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    if doc.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
-        return Vec::new();
-    }
-    let Some(modules) = doc.get("modules").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in modules {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let mod_path = obj
-            .get("module")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("./").unwrap_or(s))
-            .unwrap_or("");
-        let prompt = obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("./").unwrap_or(s))
-            .unwrap_or("");
-        if !mod_path.is_empty() && is_canonical_repo_path(mod_path) {
-            out.push(BoundModuleEntry {
-                module: mod_path.to_string(),
-                prompt: if !prompt.is_empty() && is_canonical_repo_path(prompt) {
-                    prompt.to_string()
-                } else {
-                    String::new()
-                },
-            });
-        }
-    }
-    out
 }
 
 fn app_map_prompt_refs(doc: &Value) -> Vec<String> {
@@ -603,6 +491,7 @@ pub struct LintScopeRequest<'a> {
     pub cwd: &'a Path,
     pub files: &'a [String],
     pub words: &'a [String],
+    pub diff_base_sha: Option<&'a str>,
     pub diff_entries: Option<&'a [DiffEntryLite]>,
     pub touched_files: Option<&'a [String]>,
     pub extra_deleted_paths: Option<&'a [String]>,
@@ -911,16 +800,18 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
     let mut bindings_by_module: HashMap<String, HashSet<String>> = HashMap::new();
     let mut modules_by_bound_prompt: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in &bound_entries {
-        bindings_by_module.entry(entry.module.clone()).or_default();
-        if !entry.prompt.is_empty() {
+        bindings_by_module
+            .entry(entry.module().to_string())
+            .or_default();
+        if !entry.prompt().is_empty() {
             bindings_by_module
-                .entry(entry.module.clone())
+                .entry(entry.module().to_string())
                 .or_default()
-                .insert(entry.prompt.clone());
+                .insert(entry.prompt().to_string());
             modules_by_bound_prompt
-                .entry(entry.prompt.clone())
+                .entry(entry.prompt().to_string())
                 .or_default()
-                .insert(entry.module.clone());
+                .insert(entry.module().to_string());
         }
     }
 
@@ -1049,6 +940,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         });
     let mut reverse_dep_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut reverse_svg_prompts: HashMap<String, HashSet<String>> = HashMap::new();
+    // Prompts that link a contract section (`contracts/x.md#heading`).
+    let mut reverse_anchor_prompts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut live_dir_set: HashSet<String> = HashSet::new();
 
     if needs_reverse_deps {
@@ -1070,6 +963,12 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     continue;
                 }
                 let target = link.target().trim_end_matches('/');
+                if !link.anchors().is_empty() {
+                    reverse_anchor_prompts
+                        .entry(target.to_string())
+                        .or_default()
+                        .insert(p.clone());
+                }
                 reverse_dep_prompts
                     .entry(target.to_string())
                     .or_default()
@@ -1181,9 +1080,9 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         }
         if seed == "pdd-bindings.json" {
             for entry in &bound_entries {
-                add_code(&entry.module, &mut code_files);
-                if !entry.prompt.is_empty() {
-                    add_prompt(&entry.prompt, &mut prompts);
+                add_code(entry.module(), &mut code_files);
+                if !entry.prompt().is_empty() {
+                    add_prompt(entry.prompt(), &mut prompts);
                 }
             }
             continue;
@@ -1301,6 +1200,10 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             continue;
         }
         if is_contract_doc_path(seed) {
+            // A renamed or removed heading breaks the section links to it.
+            for caller in reverse_anchor_prompts.get(seed).into_iter().flatten() {
+                add_prompt(caller, &mut prompts);
+            }
             if let Some(callers) = reverse_dep_prompts.get(seed) {
                 for caller in callers {
                     if let Some(text) = caches.get_prompt(&real_root, caller) {
@@ -1375,6 +1278,17 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         } else {
             None
         };
+        if is_scenario_json_path(old_path) {
+            let old_doc = req
+                .diff_base_sha
+                .and_then(|base| git_show(&real_root, &format!("{base}:{old_path}")).ok())
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(story) =
+                infer_story_for_scenario(&story_by_stem, old_doc.as_ref(), old_path)
+            {
+                add_story(&story, &mut stories);
+            }
+        }
         for rec in &scenario_index {
             let stem_match = old_story_slug.as_deref().is_some_and(|slug| {
                 rec.base_stem == slug || rec.base_stem.starts_with(&format!("{slug}."))
