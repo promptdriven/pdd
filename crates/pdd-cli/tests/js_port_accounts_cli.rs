@@ -627,12 +627,11 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
         &["accounts", "--wide"][..],
         &["accounts", "list", "--wide"][..],
     ] {
-        let out = run_pdd(args, &fx.cwd, &fx.env);
-        assert_eq!(out.code, 2, "expected exit 2 for {args:?}: {out:?}");
+        let out = run(args, &fx.cwd, &fx.env);
+        assert_eq!(out.code, 2, "expected exit 2 when --wide is passed");
         assert!(
             out.stderr.contains("--wide"),
-            "expected --wide in error for {args:?}: {}",
-            out.stderr
+            "expected --wide in error stderr"
         );
     }
 
