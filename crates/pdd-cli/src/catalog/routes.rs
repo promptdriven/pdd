@@ -180,6 +180,21 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         forms: &[HelpForm { form: "pdd mcp", description: "Serve the current repository’s Try tools over stdio MCP." }],
         hidden_forms: &[],
     },
+    // Use the updater's read-only dispatch path for this preview.
+    RouteSpec {
+        id: "update.dry-run",
+        prefix: &["update", "--dry-run"],
+        local: "update",
+        quiet: &["upgrade", "--dry-run"],
+        removed: &[],
+        implies: &["--check"],
+        passthrough: false,
+        topics: &[],
+        operands: &[],
+        options: &[OptionSpec::hidden_flag("--main")],
+        forms: &[],
+        hidden_forms: &[],
+    },
     RouteSpec {
         id: "jit.status",
         prefix: &["jit", "status"],
@@ -233,7 +248,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::hidden_flag("--main")],
-        forms: &[HelpForm { form: "pdd update", description: "Update a user-owned global npm @promptdriven/pdd installation and refresh skills." }],
+        forms: &[HelpForm { form: "pdd update [--dry-run]", description: "Update pdd through npm, Volta, uv tool, or pipx and refresh skills." }],
         hidden_forms: &[],
     },
     RouteSpec {
