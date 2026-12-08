@@ -67,6 +67,15 @@
       "part": "server"
     },
     {
+      "id": "tests/J1-coffee-pickup.json",
+      "kind": "scenario"
+    },
+    {
+      "id": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "story",
+      "title": "Order my coffee and see when it is ready"
+    },
+    {
       "id": "views/barista-board__stacked.ui.svg",
       "kind": "drawing"
     },
@@ -89,16 +98,20 @@
   ],
   "edges": [
     {
-      "from": "prompts/barista/board.prompt.md",
-      "to": "contracts/phone-server.md",
-      "kind": "uses_contract",
-      "source_line": 15
+      "from": "app/maps/barista.json",
+      "to": "prompts/barista/board.prompt.md",
+      "kind": "maps"
+    },
+    {
+      "from": "app/maps/phone.json",
+      "to": "prompts/phone/phone.prompt.md",
+      "kind": "maps"
     },
     {
       "from": "prompts/barista/board.prompt.md",
       "to": "contracts/server-barista.md",
       "kind": "uses_contract",
-      "source_line": 16
+      "source_line": 15
     },
     {
       "from": "prompts/barista/board.prompt.md",
@@ -130,12 +143,6 @@
       "to": "contracts/phone-server.md",
       "kind": "uses_contract",
       "source_line": 15
-    },
-    {
-      "from": "prompts/phone/phone.prompt.md",
-      "to": "contracts/server-barista.md",
-      "kind": "uses_contract",
-      "source_line": 16
     },
     {
       "from": "prompts/phone/phone.prompt.md",
@@ -199,6 +206,26 @@
       "to": "views/server-status__stacked.ui.svg",
       "kind": "uses_drawing",
       "source_line": 8
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/barista/board.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/phone/phone.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "prompts/server/server.prompt.md",
+      "kind": "tests_scenario"
+    },
+    {
+      "from": "tests/J1-coffee-pickup.json",
+      "to": "user_stories/journeys/J1-coffee-pickup.md",
+      "kind": "verifies_story"
     }
   ],
   "boundaries": [
