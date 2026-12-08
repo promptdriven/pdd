@@ -15,10 +15,10 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
     load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg | awk '{print $2}')
     ram=$(awk '/^MemTotal/ {t=$2} /^MemAvailable/ {a=$2} END {if (t) print int(100*a/t)}' /proc/meminfo 2>/dev/null)
     [ -n "$ram" ] || ram=$(memory_pressure 2>/dev/null | awk -F': *' '/free percentage/ {print int($2)}')
-    df -Pk .. | awk -v load="$load" -v cores="$cores" -v ram="${ram:-0}" 'NR == 2 {
+    df -Pk .. | awk -v cpu_load="$load" -v cores="$cores" -v ram="${ram:-0}" 'NR == 2 {
       gb = $4 / 1048576; pct = 100 - $5
-      printf "disk %.0f GB (%d%%) free, RAM %d%% free, load %.2f on %d cores\n", gb, pct, ram, load, cores
-      exit !(gb >= 10 && pct >= 15 && ram >= 20 && load <= cores) }'
+      printf "disk %.0f GB (%d%%) free, RAM %d%% free, load %.2f on %d cores\n", gb, pct, ram, cpu_load, cores
+      exit !(gb >= 10 && pct >= 15 && ram >= 20 && cpu_load <= cores) }'   # load is a reserved word in gawk
   }
   ```
   The limits are: free disk at least 10 GB and at least 15%, free RAM at least 20%, and a 1-minute load average no higher than the core count. When `WORKFLOW.md` has a `resources:` block, its `max_parallel`, `min_free_ram_gb`, `min_free_disk_gb`, and `max_cpu_load` apply too.
@@ -85,7 +85,13 @@ An owner never merges, never approves its own PR, and never edits another unit's
 
 ## Code Space policy
 
-`code_space` comes from the trusted `WORKFLOW.md`. The default is `auto`.
+`code_space` is decided in this order, first match wins:
+
+1. The person's instruction for this run (the brief, or a CLI flag).
+2. `code_space` in the trusted `WORKFLOW.md`.
+3. The default, `auto`.
+
+`pdd.json` never sets `code_space`. An `autopilot` block in `pdd.json` without it changes nothing.
 
 | Value | Behavior |
 |---|---|
@@ -97,6 +103,8 @@ When a `pdd` step cannot run, do the rest and say why under `Not proved:`:
 
 - `pdd` not installed → edit prompts and Stories by hand, run the repository's tests, and write `Not proved: pdd CLI not installed`.
 - Read the `pdd lint` warnings, not only its exit code. Fix a warning such as `story-unbound-criteria` (a criterion with no check), or explain it in the PR.
+- Repeated Prompt Space Checks: use `pdd test --jit` when this `pdd` has it. Steps with a validated local artifact run on this machine with no AI call. When it exits 2 or 5 (no Node.js 22+, no Client JIT runtime, or an older `pdd`), run plain `pdd test`.
+- Large monorepos may use a sparse worktree for Prompt Space work (`git worktree add --no-checkout`, then `git sparse-checkout set prompts user_stories tests PRD.md` and `git checkout`). It is fast, small, and cannot edit code. When prompts link to files outside those folders, use a full checkout: `pdd lint` reports links to files that are not checked out as broken.
 - `pdd test` or a live preview needs an interpreter sign-in that this machine lacks → run `pdd lint` and the repository's tests, and write `Not proved: hosted pdd test (no interpreter sign-in)`.
 
 Plain repos have no Prompt Space. They skip this table and use test-first fixes plus real-surface proof.

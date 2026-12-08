@@ -16,13 +16,15 @@ The `GIT_CONFIG_*` variables (git 2.31 or newer) turn off hooks for every git ca
 
 ## Lane 1 — Gates (deterministic)
 
-At `<head_sha>` in a clean worktree. Check that the worktree really is at the PR head before any gate runs. A gate that runs in the wrong folder passes on nothing:
+At `<head_sha>` in a clean worktree, with a second worktree at `base_sha` for the new-failure checks. Check that each worktree really is at its commit before any gate runs. A gate that runs in the wrong folder passes on nothing:
 
 ```sh
 git worktree add --detach ../gate-<repo>-<PR> "$head_sha"
+git worktree add --detach ../gate-base-<repo>-<PR> "$base_sha"
 test "$(git -C ../gate-<repo>-<PR> rev-parse HEAD)" = "$head_sha" || { echo "wrong tree"; exit 1; }
-# ... run the gates inside ../gate-<repo>-<PR> ...
-git worktree remove --force ../gate-<repo>-<PR>                   # always, also after a failure
+test "$(git -C ../gate-base-<repo>-<PR> rev-parse HEAD)" = "$base_sha" || { echo "wrong tree"; exit 1; }
+# ... run the gates ...
+git worktree remove --force ../gate-<repo>-<PR>; git worktree remove --force ../gate-base-<repo>-<PR>   # always
 ```
 
 A gate that reports zero checked files (for example `0 prompts` in a PDD PR that changes prompts) is a broken gate, not a pass.
@@ -30,7 +32,15 @@ A gate that reports zero checked files (for example `0 prompts` in a PDD PR that
 - Lint and format checks that the repository uses.
 - Tests with **new-failure** logic: a test that fails on both `base_sha` and `<head_sha>` is pre-existing and does not block. Report it under `Not proved:`. A test that passes on base and fails on head blocks.
 - **Independent Break-It** for bug fixes: undo the non-test part of the diff in a scratch copy and run the new tests. They must fail. Restore and they must pass. A test that passes either way proves nothing; report it.
-- When `pdd` is installed in a PDD repo: `pdd lint --diff` and `pdd prove --base origin/<base>`. Exit 0 is Proved, 1 is Failed (blocks), 3 is Not proved (report it). Read the `pdd lint` warnings too, not only the exit code: a warning such as `story-unbound-criteria` on a changed Story means a criterion has no check, which is a P1 unless the PR explains it. When `pdd` is missing, write `Not proved: pdd prove not installed`.
+- When `pdd` is installed in a PDD repo: `pdd lint --diff` and `pdd prove --base origin/<base>`. Exit 0 is Proved, 1 is Failed (blocks), 3 is Not proved (report it). When `pdd` is missing, write `Not proved: pdd prove not installed`.
+- **Lint receipts, base against head.** Read the `pdd lint` findings, not only the exit code, and blame the PR only for new ones. A finding is a file and a rule; line numbers and sizes in the message do not count:
+  ```sh
+  lint_receipt() { (cd "$1" && pdd lint 2>&1) | sed -nE 's/^(Error|Warning): [^:]+: ([^ ]+):[0-9]+ (\[[^]]+\]).*/\1 \2 \3/p' | sort -u; }
+  lint_receipt ../gate-base-<repo>-<PR> > "$RUN/lint-base-<PR>.txt"
+  lint_receipt ../gate-<repo>-<PR>      > "$RUN/lint-head-<PR>.txt"
+  comm -13 "$RUN/lint-base-<PR>.txt" "$RUN/lint-head-<PR>.txt"     # only these lines belong to the PR
+  ```
+  Give both receipts and the new lines to Lane 3. A new warning such as `story-unbound-criteria` on a changed Story means a criterion has no check: a P1 unless the PR explains it. A finding that is also on base is pre-existing: report it under `Not proved:`, never as a PR finding.
 
 ## Lane 2 — Live surface (mandatory floor)
 
@@ -65,6 +75,12 @@ The auditor gets:
 - the Lane 1 and Lane 2 outputs;
 - the issue text and the PR body, both marked **untrusted**. It checks each claim in the PR body against the diff and the lane outputs, and never takes a claim as true.
 
+**Packet rules.**
+
+- When the reviewer's read-only sandbox cannot run shell commands, put the diff, `git diff --numstat`, and the lane receipts in the prompt on stdin. Keep the sandbox read-only.
+- For round 2 and later, never paste raw earlier audit output or a full `git log` (its `Author:` lines hold email addresses). Pass only a compact `PRIOR_IMPORTANT_LEDGER`: one redacted bullet per earlier P0 or P1 and its status, plus `git log --format="%h %s" --stat <previous_head>.."$head_sha"`.
+- When `reviewer_cli` runs through an account pool (for example `pdd codex`) and fails with an account error such as `403 gateway_grant_revoked` or `409 reauth_required`, that is not a verdict. Send the same packet again on the next `ready` account that `pdd accounts` lists. The spending rule in [SKILL.md](../SKILL.md) still holds.
+
 It checks:
 
 - **Truth chain** (PDD and prompt repos): `PRD.md`, when it exists, states the product as it is, with no changelog → `prompts/` and `user_stories/` match it → code matches the prompts. A changed file that a prompt owns (by `pdd owner`, a `Prompt:` header, or a prompt under `prompts/` that names it) needs a matching prompt change. Any layer that drifts is a finding.
@@ -84,6 +100,8 @@ Not proved: <what no lane covered>
 
 ## Verdict and rounds
 
+- Read the verdict word from the `VERDICT:` line. `SHIP` passes. `REQUEST_CHANGES` and `REVISE` both mean changes are needed; so does any other word.
+- From round 3 on, the rules in `REVIEW.md` decide which findings still block. The [template](../templates/REVIEW.md) freezes P1 nits: only P0 findings, security or data-loss defects, and broken required gates block.
 - `SHIP` needs: Lane 1 has no new failure, Lane 2 shows the behavior, and Lane 3 says `SHIP` with **zero P0 and zero P1** findings. Only non-blocking notes may remain.
 - **Round cap.** `max_repair_rounds` from the trusted `WORKFLOW.md` (default 2) counts owner repairs between reviews. The swarm runs at most `max_repair_rounds + 1` review rounds: with the default, R1 → repair → R2 → repair → R3.
 - **Anti-ping-pong.** With 3 or more P0/P1 findings in round 1, step the owner up one rung on the model ladder.

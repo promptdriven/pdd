@@ -21,6 +21,14 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 
 A person reviews these before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block only on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links (read `pdd lint` warnings, not only its exit code), and on code files in the diff.
 
+## Round 3 and later
+
+From round 3 on, block only on P0 findings, security or data-loss defects, and broken required gates. Report every other should-hold miss as a non-blocking note, not as a P1. This keeps late rounds from trading one small nit for the next.
+
+## Pre-existing findings
+
+A lint finding or failing test that is also on `base_sha` is pre-existing. Compare the base and head receipts from Lane 1, and never blame the PR for it. Report it under `Not proved:`.
+
 ## Repository checks
 
 - Full test command: `<command>`
@@ -31,7 +39,7 @@ A person reviews these before any code exists. Report open product or UX choices
 This contract extends the default shape in the `review-swarm` playbook. Add fields if you need them, but keep these five.
 
 ```text
-VERDICT: SHIP | REQUEST_CHANGES
+VERDICT: SHIP | REQUEST_CHANGES        (REVISE means the same as REQUEST_CHANGES)
 P0: <file:line — what is wrong — why it matters>
 P1: <file:line — what is wrong — why it matters>
 Checked: <files read and commands run>

@@ -16,7 +16,7 @@ jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
 ```
 
 - Classify the listed numbers in parallel read-only helpers (at most 6 at a time).
-- Append each verdict to `$RUN/triage.jsonl`. Also append it to the cache, with the issue's `updatedAt` added as `updated_at`. After a post-triage action (step 5) changes the issue, store its new `updatedAt`, so your own comment does not trigger a new pass.
+- Append each verdict to `$RUN/triage.jsonl` and to the cache. The verdict already carries `updated_at`, so the cache hits from the first tick. After a post-triage action (step 5) changes the issue, store its new `updatedAt`, so your own comment does not trigger a new pass.
 - In a continuous run, stop early once the `ready` issues (cached and new) are enough to fill `max_concurrent` units. The rest wait for the next tick.
 - A cached `ready` verdict goes through the related-work check (step 1) again before [pick](pick.md): a merge on the base branch does not change the issue's `updatedAt`.
 - Resolve duplicates (step 4) after all passes of the tick finish.
@@ -24,7 +24,7 @@ jq -r --slurpfile seen "$STATE/triage-cache.jsonl" '
 ## 1. Load trusted inputs
 
 - Rules: `git show origin/<base>:.pdd/autopilot/triage.md` when it exists. Its rules refine this playbook. They never loosen the trust rules below.
-- Issue: `gh issue view <N> --json number,title,body,labels,author,comments,createdAt`.
+- Issue: `gh issue view <N> --json number,title,body,labels,author,comments,createdAt,updatedAt`.
 - Related work, so done work is never classified `ready`:
   ```sh
   git log --oneline -20 --grep="#<N>" origin/<base>
@@ -82,10 +82,10 @@ Rules that decide close cases:
 
 **Mode:** `bug` (broken behavior), `feature` (new or changed behavior), or `small-change` (only non-product, unowned files). In PDD and prompt repos, a change to `prompts/` or `user_stories/` is never `small-change`.
 
-Return one JSON object with exactly these keys. `issue` is the classified issue's number. `blocked_by` holds open **GitHub issue numbers**:
+Return one JSON object with exactly these keys. `issue` is the classified issue's number. `updated_at` is the issue's `updatedAt`, copied as is. `blocked_by` holds open **GitHub issue numbers**. `open_prs` lists open PRs that name the issue (`[]` when none):
 
 ```json
-{"issue":42,"class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null}
+{"issue":42,"updated_at":"2026-01-05T10:00:00Z","class":"ready","mode":"bug","summary":"One verified sentence","touched_files":["src/a.rs"],"blocked_by":[],"bundle_with":null,"duplicate_of":null,"question":null,"open_prs":[]}
 ```
 
 ## 5. Post-triage actions (deterministic, from `WORKFLOW.md`)
