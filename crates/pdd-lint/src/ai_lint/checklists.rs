@@ -13,7 +13,14 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub const AI_LINT_MODES: &[&str] = &["adaptive", "single", "single-verify"];
-pub const REVIEW_CHECKLISTS: &[&str] = &["contract", "interfaces", "trace", "abuse", "design"];
+pub const REVIEW_CHECKLISTS: &[&str] = &[
+    "contract",
+    "interfaces",
+    "trace",
+    "abuse",
+    "design",
+    "architecture",
+];
 pub const MAX_AI_LINT_FINDINGS: usize = 7;
 pub const DESIGN_HUGE_LINES: usize = 350;
 
@@ -104,6 +111,28 @@ Run only on brand-new prompts or oversized prompts (`> 350` lines). Flag only ma
 - Quote the exact offending heading or duplicated text with its 1-based line number.
 - Report only high-impact structural issues. Never nag normal edits, formatting style, or minor wording choices."####;
 
+pub const CHECKLIST_ARCHITECTURE_MD: &str = r####"# Architecture review checklist (`architecture`)
+
+Active when `product/plan.md ## Boundaries` has rows or an architecture doc (`product/architecture.md`, `<part>/architecture.md`) exists. Compare `graph_facts.architecture` (derived by PDD from the files) with the `## Boundaries` table and the human design rules in the architecture docs. Read those files and the linked contracts on disk before you report; never guess.
+
+## What to flag
+
+1. **Cross-part link with no boundary:** a `cross_part_links` entry or a contract in `part_contracts` that no `boundaries` row between the two parts allows, or that a written design rule forbids.
+2. **One-sided contract:** a boundary row names a contract, but `part_contracts` shows that only one side links it, so the other side builds against a shape it never reads.
+3. **Transport that cannot connect:** one side is a client that dials out (a phone, an XR headset, a browser, a device behind NAT or reached only over `adb reverse`), yet the other side expects to dial it, or neither side listens. Name who listens, who dials, and the address or port each side states.
+4. **Producer and consumer disagree:** the two sides of a boundary describe a different socket, HTTP method or path, SSE stream, message name, field or flag for the same crossing (for example `--control-secret-file` on one side and `--companion-control-secret-file` on the other).
+5. **World key with no writer:** prompts or contracts save a key that no `world_writers` row owns, or two parts claim to write one key.
+6. **Change history inside contracts:** a contract keeps old versions, "changed on" notes, migration logs or removed fields. History belongs in Git and release notes.
+7. **Design rule contradicted:** a written design rule that the graph facts clearly break.
+
+## Reporting rules
+
+- Use `"checklist": "architecture"`. Quote exact verbatim text from the primary file (`file`, `line`, `quote`): the prompt, contract, plan row or design rule where the gap shows. A missing link or an unmodeled prompt is still a finding: quote the side that exists.
+- `cross_file`, `cross_file_line` and `cross_file_quote` are optional. Add them when another file shows the other side of the gap.
+- Name the graph fact you used (for example the `from` and `to` of a cross-part link).
+- Report real gaps a person must decide, not style. Use severity `high` only for a transport or shape mismatch that breaks the running product.
+- Return an empty `findings` array when the architecture is sound."####;
+
 pub fn pass1_json_schema() -> Value {
     json!({
         "type": "object",
@@ -115,7 +144,7 @@ pub fn pass1_json_schema() -> Value {
                     "type": "object",
                     "required": ["checklist", "severity", "file", "line", "quote", "message", "suggestion"],
                     "properties": {
-                        "checklist": { "enum": ["contract", "interfaces", "trace", "abuse", "design"] },
+                        "checklist": { "enum": ["contract", "interfaces", "trace", "abuse", "design", "architecture"] },
                         "severity": { "enum": ["high", "medium", "low"] },
                         "file": { "type": "string", "minLength": 1 },
                         "line": { "type": "integer", "minimum": 1 },
@@ -186,6 +215,7 @@ pub fn builtin_checklist_text(name: &str) -> Option<&'static str> {
         "trace" => Some(CHECKLIST_TRACE_MD),
         "abuse" => Some(CHECKLIST_ABUSE_MD),
         "design" => Some(CHECKLIST_DESIGN_MD),
+        "architecture" => Some(CHECKLIST_ARCHITECTURE_MD),
         _ => None,
     }
 }
@@ -267,6 +297,13 @@ pub struct GraphFacts {
     pub native_only_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundaries: Vec<ArchBoundary>,
+    /// `product/architecture.md` and each `<part folder>/architecture.md` that exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architecture_docs: Vec<String>,
+    /// Short summary of `pdd.arch-graph.v1`, present when `## Boundaries` has rows or an
+    /// architecture doc exists. It turns on the `architecture` checklist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +324,7 @@ impl SelectedChecklists {
 
 fn product_doc_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^product/(?:map|plan)\.md$").expect("re"))
+    RE.get_or_init(|| Regex::new(r"(?i)^product/(?:map|plan|architecture)\.md$").expect("re"))
 }
 
 fn auth_trust_re() -> &'static Regex {
@@ -458,6 +495,21 @@ pub fn select_review_checklists(
         }
         if t.lines > DESIGN_HUGE_LINES {
             add("design", format!("huge_prompt({}:{})", t.path, t.lines));
+        }
+    }
+
+    if graph_facts.architecture.is_some() {
+        if !graph_facts.architecture_docs.is_empty() {
+            add("architecture", "architecture_doc".to_string());
+        }
+        if graph_facts
+            .architecture
+            .as_ref()
+            .and_then(|a| a.get("boundaries"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            add("architecture", "boundaries".to_string());
         }
     }
 

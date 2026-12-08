@@ -12,7 +12,7 @@
     }
   ],
   "initial_world": {
-    "$seed": "examples/coffee-pickup/contracts/seed-world.json",
+    "$seed": "contracts/seed-world.json",
     "set": {
       "/orders": [],
       "/tickets": [],
@@ -121,7 +121,7 @@
   "steps": [
     {
       "step_id": "1",
-      "entry_path": "examples/coffee-pickup/prompts/phone/phone.prompt.md",
+      "entry_path": "prompts/phone/phone.prompt.md",
       "operation": "order",
       "input": {
         "drink": "latte",
@@ -132,7 +132,7 @@
     },
     {
       "step_id": "2",
-      "entry_path": "examples/coffee-pickup/prompts/server/server.prompt.md",
+      "entry_path": "prompts/server/server.prompt.md",
       "operation": "forward_tickets",
       "input": {},
       "model": "gpt-6.1-sol",
@@ -140,7 +140,7 @@
     },
     {
       "step_id": "3",
-      "entry_path": "examples/coffee-pickup/prompts/barista/board.prompt.md",
+      "entry_path": "prompts/barista/board.prompt.md",
       "operation": "refresh",
       "input": {},
       "model": "gpt-6.1-sol",
@@ -163,7 +163,7 @@
     },
     {
       "step_id": "4",
-      "entry_path": "examples/coffee-pickup/prompts/barista/board.prompt.md",
+      "entry_path": "prompts/barista/board.prompt.md",
       "operation": "mark_done",
       "input": {
         "id": "order-1"
@@ -173,7 +173,7 @@
     },
     {
       "step_id": "5",
-      "entry_path": "examples/coffee-pickup/prompts/server/server.prompt.md",
+      "entry_path": "prompts/server/server.prompt.md",
       "operation": "forward_tickets",
       "input": {},
       "model": "gpt-6.1-sol",
@@ -181,7 +181,7 @@
     },
     {
       "step_id": "6",
-      "entry_path": "examples/coffee-pickup/prompts/phone/phone.prompt.md",
+      "entry_path": "prompts/phone/phone.prompt.md",
       "operation": "render",
       "input": {},
       "model": "gpt-6.1-sol",
