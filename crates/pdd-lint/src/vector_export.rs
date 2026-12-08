@@ -1,6 +1,3 @@
-use crate::rules::scenario_hygiene::{
-    evaluate_scenario_hygiene, ScenarioHygieneConfig, DEFAULT_SCENARIO_MAX_STEPS,
-};
 use pdd_core::scenario::compile_scenario;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_root;
@@ -14,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const FORMAL_VECTORS_SCHEMA: &str = "pdd.formal-vectors.v1";
 pub const FORMAL_EXPORT_RESULT_SCHEMA: &str = "pdd.formal-vectors-export.v1";
-pub const DEFAULT_EXPORT_MAX_STEPS: usize = DEFAULT_SCENARIO_MAX_STEPS;
+pub const DEFAULT_EXPORT_MAX_STEPS: usize = 15;
 
 const EXACT_BIGINT_SENTINEL: &str = "\u{0000}__PDD_EXACT_BIGINT__:";
 
@@ -225,8 +222,37 @@ fn parse_exact_bigint_value(raw: &str) -> Option<Value> {
     Some(Value::String(format!("{EXACT_BIGINT_SENTINEL}{s}")))
 }
 
+/// JS key order: array-index keys ("2", "10") first in numeric order, then
+/// the other keys in insertion order. Matches `JSON.parse`/`JSON.stringify`.
+fn js_key_order(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(js_key_order).collect()),
+        Value::Object(map) => {
+            let mut index_keys: Vec<(u32, &String)> = map
+                .keys()
+                .filter_map(|k| js_array_index(k).map(|i| (i, k)))
+                .collect();
+            index_keys.sort_unstable();
+            let other_keys = map.keys().filter(|k| js_array_index(k).is_none());
+            index_keys
+                .into_iter()
+                .map(|(_, k)| k)
+                .chain(other_keys)
+                .map(|k| (k.clone(), js_key_order(&map[k])))
+                .collect::<Map<_, _>>()
+                .into()
+        }
+        other => other.clone(),
+    }
+}
+
+fn js_array_index(key: &str) -> Option<u32> {
+    let n: u32 = key.parse().ok()?;
+    (n != u32::MAX && n.to_string() == key).then_some(n)
+}
+
 fn stringify_exact_json_pretty(value: &Value) -> String {
-    let raw = serde_json::to_string_pretty(value).unwrap_or_default();
+    let raw = serde_json::to_string_pretty(&js_key_order(value)).unwrap_or_default();
     if !raw.contains("__PDD_EXACT_BIGINT__:") {
         return raw;
     }
@@ -905,22 +931,6 @@ fn step_referenced_ids(step: &Value) -> HashSet<String> {
     refs
 }
 
-fn step_has_world_check(step: &Value) -> bool {
-    let Some(checks) = step.get("checks").and_then(Value::as_object) else {
-        return false;
-    };
-    checks.values().any(|val| {
-        val.as_array().is_some_and(|tuples| {
-            tuples.iter().any(|t| {
-                t.as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    == Some("world")
-            })
-        })
-    })
-}
-
 fn partition_into_chain_aware_chunks(
     built_steps: Vec<BuiltStep>,
     max_steps: usize,
@@ -1315,10 +1325,10 @@ pub fn export_formal_vectors(
             doc_map.insert("simulation".into(), Value::Object(sim.clone()));
         }
         let step_values: Vec<Value> = chunk.iter().map(|b| b.step.clone()).collect();
-        let is_stateful = doc_map.contains_key("initial_world")
-            || spec.get("kind").and_then(Value::as_str) == Some("stateful")
-            || spec.get("stateful").and_then(Value::as_bool) == Some(true)
-            || step_values.iter().any(step_has_world_check);
+        // Only an explicit chain declaration asks for $step edges. A shared
+        // initial_world or world checks alone do not: independent cases are valid.
+        let is_stateful = spec.get("kind").and_then(Value::as_str) == Some("stateful")
+            || spec.get("stateful").and_then(Value::as_bool) == Some(true);
         let has_step_edges = step_values
             .iter()
             .any(|s| !step_referenced_ids(s).is_empty());
@@ -1353,15 +1363,6 @@ pub fn export_formal_vectors(
                         .to_string(),
                 ),
             ));
-        }
-
-        let hygiene = evaluate_scenario_hygiene(
-            &doc,
-            chunk_path,
-            ScenarioHygieneConfig::new(Some(opts.max_steps), None),
-        );
-        if let Some(finding) = hygiene.finding() {
-            all_warnings.push(finding.detail().to_string());
         }
 
         let text = format!("{}\n", stringify_exact_json_pretty(&doc));

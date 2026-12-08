@@ -16,7 +16,10 @@ use pdd_runtime::client::archive::{
     capture_source, executable_interface_text, CaptureSourceOptions,
 };
 use pdd_runtime::client::auth::RuntimeIdentity;
-use pdd_runtime::client::state::{acquire_slot, list_all_slots, SlotRecord};
+use pdd_runtime::client::state::{
+    acquire_slot, list_all_slots, load_batch, load_batch_summary, load_repo_state,
+    load_run_receipt, save_batch, save_batch_summary, BatchRecord, SlotRecord,
+};
 use pdd_runtime::client::{parse_sse_stream, MultipartJobRequest, RuntimeClient, WaitRunOptions};
 use pdd_runtime::compiled_test::run_compiled_test;
 use pdd_runtime::jobs::{format_jobs_output, run_jobs};
@@ -36,6 +39,7 @@ struct RecordedReq {
     method: String,
     path: String,
     body_text: String,
+    accept: String,
 }
 
 struct MockRuntimeServer {
@@ -48,6 +52,19 @@ impl MockRuntimeServer {
     fn start<F>(max_requests: usize, handler: F) -> Self
     where
         F: Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
+    {
+        Self::start_raw(max_requests, move |method, path, body| {
+            let (status, content_type, response) = handler(method, path, body);
+            format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+        })
+    }
+
+    fn start_raw<F>(max_requests: usize, handler: F) -> Self
+    where
+        F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().unwrap().port();
@@ -71,6 +88,7 @@ impl MockRuntimeServer {
                 let path = parts.get(1).copied().unwrap_or("/").to_string();
 
                 let mut content_len = 0usize;
+                let mut accept = String::new();
                 let mut hdr = String::new();
                 while reader.read_line(&mut hdr).unwrap_or(0) > 0 {
                     let t = hdr.trim();
@@ -80,6 +98,8 @@ impl MockRuntimeServer {
                     if let Some((k, v)) = t.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("accept") {
+                            accept = v.trim().to_owned();
                         }
                     }
                     hdr.clear();
@@ -94,13 +114,10 @@ impl MockRuntimeServer {
                     method: method.clone(),
                     path: path.clone(),
                     body_text: body_text.clone(),
+                    accept,
                 });
 
-                let (status, content_type, resp_body) = handler(&method, &path, &body_text);
-                let resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
+                let resp = handler(&method, &path, &body_text);
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
             }
@@ -593,6 +610,376 @@ fn run_check_sse_cache_fresh_and_read_work_end_to_end() {
         ..CheckOptions::default()
     };
     assert_eq!(run_check(tmp.path(), &[], &read_opts, &env), 0);
+}
+
+fn hosted_check_env(server: &MockRuntimeServer, state_dir: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("PDD_RUNTIME_URL".into(), server.origin.clone()),
+        ("GH_TOKEN".into(), "ghp_mocktoken123456".into()),
+        (
+            "PDD_STATE_DIR".into(),
+            state_dir.to_string_lossy().into_owned(),
+        ),
+    ])
+}
+
+#[test]
+fn check_recovers_interrupted_post_without_resubmitting() {
+    for (post_status, stream, get_status, expected_code) in [
+        (200, true, 200, 0),
+        (200, false, 200, 0),
+        (200, true, 404, 3),
+        (503, false, 200, 3),
+    ] {
+        let repo = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        init_git_repo(repo.path());
+        write_sample_short_project(repo.path());
+        commit_all(repo.path());
+
+        let server = MockRuntimeServer::start_raw(5, move |method, path, _| {
+            let (status, content_type, body, incomplete) = match (method, path) {
+                ("GET", "/v1/capacity") => (200, "application/json", r#"{"ok":true}"#, false),
+                ("POST", "/v1/lint") => (
+                    200,
+                    "application/json",
+                    r#"{"state":"passed","result":{"problems_complete":true}}"#,
+                    false,
+                ),
+                ("POST", "/v1/check") if stream => (
+                    200,
+                    "text/event-stream",
+                    "event: progress\ndata: {\"state\":\"running\"}\n\n",
+                    true,
+                ),
+                ("POST", "/v1/check") => (post_status, "application/json", "", true),
+                ("GET", _) if get_status == 200 => (
+                    200,
+                    "application/json",
+                    r#"{"state":"passed","usage":{"calls":2,"accounting_complete":true}}"#,
+                    false,
+                ),
+                _ => (get_status, "application/json", "{}", false),
+            };
+            format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + usize::from(incomplete) * 128,
+            )
+        });
+        let opts = CheckOptions {
+            fresh: true,
+            poll_ms: Some(10),
+            ..CheckOptions::default()
+        };
+        assert_eq!(
+            run_check(
+                repo.path(),
+                &[],
+                &opts,
+                &hosted_check_env(&server, state.path())
+            ),
+            expected_code
+        );
+        let batch = load_repo_state(state.path(), repo.path())
+            .last_batch
+            .unwrap();
+        let record = load_batch(state.path(), &batch).unwrap();
+        let row = &record.rows[0];
+        let req_id = &row.request_ids[0];
+        let requests = server.requests();
+        assert_eq!(requests.iter().filter(|r| r.path == "/v1/check").count(), 1);
+        assert!(requests
+            .iter()
+            .any(|r| r.path == "/v1/check" && r.body_text.contains(req_id)));
+        let reads: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path.starts_with("/v1/runs/"))
+            .collect();
+        if post_status == 200 {
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].path, format!("/v1/runs/{req_id}"));
+            assert_eq!(reads[0].accept, "application/json");
+        } else {
+            assert!(reads.is_empty());
+        }
+        match (post_status, get_status) {
+            (200, 200) => assert_eq!(row.state, "passed"),
+            (200, _) => {
+                assert_eq!(row.reason_code.as_deref(), Some("sse-error"));
+                assert!(row.reason.as_deref().unwrap().contains("HTTP 404"));
+            }
+            _ => assert_eq!(row.reason_code.as_deref(), Some("transport-read")),
+        }
+    }
+}
+
+#[test]
+fn check_maintenance_and_restart_each_allow_a_fresh_attempt() {
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    write_sample_short_project(repo.path());
+    commit_all(repo.path());
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let server = MockRuntimeServer::start(6, move |method, path, _| {
+        let (status, body) = match (method, path) {
+            ("GET", "/v1/capacity") => (200, r#"{"ok":true}"#),
+            ("POST", "/v1/lint") => (
+                200,
+                r#"{"state":"passed","result":{"problems_complete":true}}"#,
+            ),
+            ("POST", "/v1/check") => {
+                match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => (503, r#"{"maintenance":true,"job_created":false}"#),
+                    1 => (
+                        200,
+                        r#"{"state":"unknown","reason_code":"service-restarted"}"#,
+                    ),
+                    2 => (202, r#"{"state":"queued"}"#),
+                    _ => panic!("Unexpected Check retry"),
+                }
+            }
+            ("GET", path) if path.starts_with("/v1/runs/") => {
+                (200, r#"{"state":"passed","usage":{"calls":2}}"#)
+            }
+            _ => panic!("Unexpected request: {method} {path}"),
+        };
+        (status, "application/json".into(), body.into())
+    });
+    let opts = CheckOptions {
+        fresh: true,
+        timeout_secs: Some(1),
+        maintenance_timeout_secs: Some(5),
+        poll_ms: Some(1200),
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        run_check(
+            repo.path(),
+            &[],
+            &opts,
+            &hosted_check_env(&server, state.path())
+        ),
+        0
+    );
+    let requests = server.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == "/v1/check").count(), 3);
+    let replacement_id = requests
+        .last()
+        .unwrap()
+        .path
+        .strip_prefix("/v1/runs/")
+        .unwrap();
+    assert!(requests[4].body_text.contains(replacement_id));
+}
+
+const READ_BATCH: &str = "20261205-204344-d982";
+
+fn saved_unknown_batch(root: &Path, state: &Path, diagnosis: Option<(&str, &str)>) -> String {
+    let batch = READ_BATCH;
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let record: BatchRecord = serde_json::from_value(json!({
+        "batch": batch, "root": root, "rows": [{
+            "test": "tests/calc.json", "state": "unknown", "request_ids": [req_id],
+            "reason": diagnosis.map(|(_, message)| message),
+            "reason_code": diagnosis.map(|(code, _)| code),
+            "calls": "unknown", "accounting_complete": false,
+        }]
+    }))
+    .unwrap();
+    save_batch(state, &record).unwrap();
+    save_batch_summary(
+        state,
+        batch,
+        &json!({"exit_code": 3, "rows": [{"state": "unknown"}]}),
+    )
+    .unwrap();
+    req_id
+}
+
+#[test]
+fn lint_recovers_interrupted_post_and_repairs_missing_dependency() {
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    init_git_repo(repo.path());
+    write_sample_short_project(repo.path());
+    fs::write(repo.path().join("extra.css"), "/* dependency fixture */").unwrap();
+    commit_all(repo.path());
+
+    let server = MockRuntimeServer::start_raw(5, |method, path, upload| {
+        let (content_type, body, incomplete) = match (method, path) {
+            ("GET", "/v1/capacity") => ("application/json", r#"{"ok":true}"#, false),
+            ("POST", "/v1/lint") if !upload.contains("dependency fixture") => (
+                "text/event-stream",
+                "event: progress\ndata: {\"state\":\"running\"}\n\n",
+                true,
+            ),
+            ("GET", path) if path.starts_with("/v1/runs/") => (
+                "application/json",
+                r#"{"state":"refused","result":{"refusals":[{"code":"dependency-file-unreadable","details":{"path":"extra.css"}}]}}"#,
+                false,
+            ),
+            ("POST", "/v1/lint") | ("POST", "/v1/check") => (
+                "application/json",
+                r#"{"state":"passed","usage":{"calls":0},"result":{"problems_complete":true}}"#,
+                false,
+            ),
+            _ => panic!("Unexpected request: {method} {path}"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + usize::from(incomplete) * 128
+        )
+    });
+    let opts = CheckOptions {
+        fresh: true,
+        ..CheckOptions::default()
+    };
+    assert_eq!(
+        run_check(
+            repo.path(),
+            &[],
+            &opts,
+            &hosted_check_env(&server, state.path())
+        ),
+        0
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let id = requests[2].path.strip_prefix("/v1/runs/").unwrap();
+    assert!(requests[1].body_text.contains(id));
+    assert_eq!(requests[2].accept, "application/json");
+    assert_eq!(requests[3].path, "/v1/lint");
+    assert!(requests[3].body_text.contains("dependency fixture"));
+    assert!(!requests[3].body_text.contains(id));
+    assert_eq!(requests[4].path, "/v1/check");
+}
+
+#[test]
+fn read_surfaces_poll_errors_and_refreshes_saved_reasons() {
+    let original_failure = ("transport-error", "Connection failed while sending check");
+    for (status, body, reason, detail, code) in [
+        (200, r#"{"state":"passed"}"#, "timeout-flag", "Timed out", 3),
+        (404, "{}", "run-not-found", "HTTP 404", 3),
+        (404, "{}", original_failure.0, original_failure.1, 3),
+        (410, "{}", "result-expired", "HTTP 410", 3),
+        (
+            200,
+            r#"{"state":"passed","requestId":"other-run"}"#,
+            "job-identity-mismatch",
+            "another request ID",
+            3,
+        ),
+        (401, "{}", "unauthorized", "sign-in was rejected", 5),
+    ] {
+        let repo = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        init_git_repo(repo.path());
+        let diagnosis = match (status, reason) {
+            (404, "run-not-found") => None,
+            (404, _) => Some(original_failure),
+            _ => Some(("timeout-flag", "Timed out waiting for run")),
+        };
+        let req_id = saved_unknown_batch(repo.path(), state.path(), diagnosis);
+        let server = MockRuntimeServer::start(1, move |_, _, _| {
+            if status == 200 && reason == "timeout-flag" {
+                // Delay the response headers past --timeout. A late terminal response
+                // must never replace the saved row after the deadline.
+                thread::sleep(std::time::Duration::from_secs(2));
+            }
+            (status, "application/json".into(), body.into())
+        });
+        let opts = CheckOptions {
+            read: Some(Some(READ_BATCH.into())),
+            timeout_secs: Some(1),
+            poll_ms: Some(10),
+            ..CheckOptions::default()
+        };
+        assert_eq!(
+            run_check(
+                repo.path(),
+                &[],
+                &opts,
+                &hosted_check_env(&server, state.path())
+            ),
+            code
+        );
+        let saved = load_batch(state.path(), READ_BATCH).unwrap();
+        assert_eq!(saved.rows[0].state, "unknown");
+        assert_eq!(saved.rows[0].reason_code.as_deref(), Some(reason));
+        assert!(saved.rows[0].reason.as_deref().unwrap().contains(detail));
+        assert!(load_run_receipt(state.path(), READ_BATCH, &req_id).is_none());
+        let summary = load_batch_summary(state.path(), READ_BATCH).unwrap();
+        assert_eq!(summary["rows"][0]["reason_code"], reason);
+        assert!(summary["rows"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(detail));
+        assert_eq!(summary["exit_code"], code);
+    }
+}
+
+#[test]
+fn read_reconciles_timed_out_rows_and_rewrites_the_summary() {
+    for json in [false, true] {
+        let repo = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        init_git_repo(repo.path());
+        let batch = READ_BATCH;
+        let req_id = saved_unknown_batch(
+            repo.path(),
+            state.path(),
+            Some(("timeout-flag", "Timed out waiting for run")),
+        );
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let server = MockRuntimeServer::start(2, move |method, _, _| {
+            assert_eq!(method, "GET");
+            let body = if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"state":"running"})
+            } else {
+                json!({
+                    "state":"passed", "report_url":"https://example.com/report",
+                    "usage":{"calls":2,"accounting_complete":true},
+                    "result":{"checks":[],"failed_checks":[]},
+                })
+            };
+            (200, "application/json".into(), body.to_string())
+        });
+        let opts = CheckOptions {
+            read: Some(Some(batch.into())),
+            json,
+            timeout_secs: Some(2),
+            batch_timeout_secs: Some(3),
+            poll_ms: Some(10),
+            ..CheckOptions::default()
+        };
+        assert_eq!(
+            run_check(
+                repo.path(),
+                &[],
+                &opts,
+                &hosted_check_env(&server, state.path())
+            ),
+            0
+        );
+        let saved = load_batch(state.path(), batch).unwrap();
+        assert_eq!(saved.rows[0].state, "passed");
+        assert!(saved.rows[0].reason.is_none());
+        assert!(saved.rows[0].reason_code.is_none());
+        assert!(saved.rows[0].report_url.is_none());
+        assert!(saved.report_url.is_none());
+        assert_eq!(saved.rows[0].accounting_complete, Some(true));
+        let receipt = load_run_receipt(state.path(), batch, &req_id).unwrap();
+        assert_eq!(receipt["usage"]["calls"], 2);
+        let summary = load_batch_summary(state.path(), batch).unwrap();
+        assert_eq!(summary["exit_code"], 0);
+        assert_eq!(summary["rows"][0]["state"], "passed");
+        assert!(summary["rows"][0]["reason"].is_null());
+        assert!(summary["rows"][0]["report_url"].is_null());
+        assert!(summary["report_url"].is_null());
+        assert_eq!(server.requests().len(), 2);
+    }
 }
 
 #[test]

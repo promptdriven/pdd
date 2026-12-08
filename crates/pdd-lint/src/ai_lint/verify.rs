@@ -66,6 +66,7 @@ pub struct CandidateVerificationSummary {
 pub struct VerifierDecision {
     pub id: String,
     pub verdict: String,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -526,6 +527,29 @@ pub fn verify_candidate_findings(
     }
 }
 
+/// Step 5 Adaptive Gate (`src/cli/ai-lint-engine.mjs::shouldRunSecondEyesVerifier` parity):
+/// - `single` mode or 0 verified findings -> false
+/// - explicit `verify_min_override >= 1` -> `verified.len() >= n`
+/// - `>= 2` verified findings -> true
+/// - 1 verified finding -> skip ONLY when `severity == "high"` and `checklist != "design"`
+pub fn should_run_second_eyes_verifier(
+    verified: &[VerifiedAiFinding],
+    mode: &str,
+    verify_min_override: Option<usize>,
+) -> bool {
+    if mode == "single" || verified.is_empty() {
+        return false;
+    }
+    if let Some(n) = verify_min_override.filter(|&n| n >= 1) {
+        return verified.len() >= n;
+    }
+    if verified.len() >= 2 {
+        return true;
+    }
+    let only = &verified[0];
+    !(only.severity == "high" && only.checklist != "design")
+}
+
 pub fn apply_verifier_decisions(
     candidates: &[VerifiedAiFinding],
     decisions: &[VerifierDecision],
@@ -628,13 +652,16 @@ pub fn rank_and_cap_findings(
     }
 }
 
+// Earlier cache entries may have been written after applying a caller's cap.
+pub const AI_LINT_CACHE_SCHEMA: &str = "pdd.ai-lint-cache.v3";
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_ai_lint_cache_key(
     real_root: &Path,
     mode: &str,
     provider: &str,
     model: Option<&str>,
-    verify_min: usize,
+    verify_min: Option<usize>,
     review_scope: Option<&Value>,
     checklist_docs: &[ChecklistDoc],
     targets: &[AiLintTarget],
@@ -673,7 +700,7 @@ pub fn compute_ai_lint_cache_key(
     cl_hashes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let payload = json!({
-        "cache_schema": "pdd.ai-lint-cache.v2",
+        "cache_schema": AI_LINT_CACHE_SCHEMA,
         "mode": mode,
         "provider": provider,
         "model": model.unwrap_or(""),
@@ -743,7 +770,7 @@ pub fn read_ai_lint_cache(cache_dir: &Path, cache_key: &str) -> Option<Value> {
     let path = safe_cache_path(cache_dir, cache_key)?;
     let raw = fs::read_to_string(path).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
-    if parsed.get("cache_schema").and_then(Value::as_str) == Some("pdd.ai-lint-cache.v2")
+    if parsed.get("cache_schema").and_then(Value::as_str) == Some(AI_LINT_CACHE_SCHEMA)
         && parsed.get("cache_key").and_then(Value::as_str) == Some(cache_key)
     {
         Some(parsed)

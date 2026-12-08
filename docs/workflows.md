@@ -57,7 +57,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 
 ## Headless Autopilot workflow (`pdd autopilot`)
 
-Autopilot executes bounded, playbook-driven stages against GitHub issues using declarative provider commands in `WORKFLOW.md` (loaded strictly from trusted `origin/<base>`, falling back to the bundled playbooks in [`src/autopilot/playbooks/`](../src/autopilot/playbooks/WORKFLOW.md)).
+Autopilot executes bounded, playbook-driven stages against GitHub issues using declarative provider commands in `WORKFLOW.md` (loaded strictly from trusted `origin/<base>`, falling back to the bundled playbooks in [`crates/pdd-autopilot/assets/playbooks/`](../crates/pdd-autopilot/assets/playbooks/WORKFLOW.md)).
 
 1. **Customize playbooks (optional):** Run `pdd autopilot eject WORKFLOW.md` (or any playbook name such as `SOLVE.md` or `REVIEW.md`) to copy the bundled file into the repository (`WORKFLOW.md` or `.pdd/autopilot/<NAME>.md`), then commit and push it to your base branch.
 2. **Plan the backlog:** `pdd autopilot cluster` runs the read-only `BACKLOG-PLANNER.md` playbook to identify independent work, small same-file bundles, and native `blocked-by` links.

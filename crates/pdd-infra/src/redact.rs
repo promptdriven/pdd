@@ -1,4 +1,5 @@
 use regex::Regex;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 use url::Url;
@@ -22,20 +23,48 @@ pub fn remember_secrets(values: &[String]) {
     }
 }
 
-pub fn known_secret_values(
-    env: &BTreeMap<String, String>,
-    extra_secrets: &[String],
-) -> Vec<String> {
-    static ENV_SECRET_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    let name_re = ENV_SECRET_NAME_RE.get_or_init(|| {
+fn secret_name_regex() -> &'static Regex {
+    static SECRET_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    SECRET_NAME_RE.get_or_init(|| {
         Regex::new(
             r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$",
         )
         .expect("valid regex")
-    });
+    })
+}
+
+fn is_non_secret_flag_value(v: &str) -> bool {
+    let value = v.trim();
+    ["true", "false", "0", "1", "yes", "no", "on", "off"]
+        .iter()
+        .any(|flag| value.eq_ignore_ascii_case(flag))
+}
+
+fn is_json_metadata_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("is_")
+        || lower.starts_with("has_")
+        || lower.ends_with("_count")
+        || lower.ends_with("_seconds")
+        || lower.ends_with("_secs")
+        || lower.ends_with("_ms")
+        || lower.ends_with("_type")
+        || lower.ends_with("_email")
+}
+
+fn is_json_secret_key(key: &str) -> bool {
+    (key.eq_ignore_ascii_case("key") || secret_name_regex().is_match(key))
+        && !is_json_metadata_key(key)
+}
+
+pub fn known_secret_values(
+    env: &BTreeMap<String, String>,
+    extra_secrets: &[String],
+) -> Vec<String> {
+    let name_re = secret_name_regex();
     let mut known = collect_known_secrets(extra_secrets);
     for (k, v) in env {
-        if !v.is_empty() && name_re.is_match(k) {
+        if !v.is_empty() && !is_non_secret_flag_value(v) && name_re.is_match(k) {
             known.push(v.clone());
         }
     }
@@ -46,41 +75,32 @@ pub fn known_secret_values(
 
 const MAX_JSON_SECRET_DEPTH: usize = 16;
 
-fn remember_secrets_from_json_inner(value: &serde_json::Value, name_re: &Regex, depth: usize) {
+fn remember_secrets_from_json_inner(value: &Value, depth: usize) {
     if depth >= MAX_JSON_SECRET_DEPTH {
         return;
     }
     match value {
-        serde_json::Value::Object(obj) => {
+        Value::Object(obj) => {
             for (k, v) in obj {
-                if name_re.is_match(k) {
+                if is_json_secret_key(k) {
                     if let Some(s) = v.as_str() {
-                        if !s.is_empty() {
-                            remember_secret(s);
-                        }
+                        remember_secret(s);
                     }
                 }
-                remember_secrets_from_json_inner(v, name_re, depth + 1);
+                remember_secrets_from_json_inner(v, depth + 1);
             }
         }
-        serde_json::Value::Array(items) => {
+        Value::Array(items) => {
             for item in items {
-                remember_secrets_from_json_inner(item, name_re, depth + 1);
+                remember_secrets_from_json_inner(item, depth + 1);
             }
         }
         _ => {}
     }
 }
 
-pub fn remember_secrets_from_json(value: &serde_json::Value) {
-    static SECRET_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    let name_re = SECRET_NAME_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$",
-        )
-        .expect("valid regex")
-    });
-    remember_secrets_from_json_inner(value, name_re, 0);
+pub fn remember_secrets_from_json(value: &Value) {
+    remember_secrets_from_json_inner(value, 0);
 }
 
 pub fn strip_ansi(text: &str) -> String {
@@ -165,20 +185,14 @@ pub fn scrub_child_env(env: &BTreeMap<String, String>) -> BTreeMap<String, Strin
 }
 
 fn collect_known_secrets(extra_secrets: &[String]) -> Vec<String> {
-    static ENV_SECRET_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    let name_re = ENV_SECRET_NAME_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)token|secret|password|passwd|credential|authorization|cookie|api[_-]?key|_key$",
-        )
-        .expect("valid regex")
-    });
+    let name_re = secret_name_regex();
     let mut known: Vec<String> = Vec::new();
     if let Ok(guard) = remembered_store().lock() {
         known.extend(guard.iter().cloned());
     }
     known.extend(extra_secrets.iter().filter(|s| !s.is_empty()).cloned());
     for (k, v) in std::env::vars() {
-        if !v.is_empty() && name_re.is_match(&k) {
+        if !v.is_empty() && !is_non_secret_flag_value(&v) && name_re.is_match(&k) {
             known.push(v);
         }
     }
@@ -315,8 +329,12 @@ fn strip_disallowed_control_chars(input: &str) -> String {
 
 pub fn redact_secrets(value: &str, extra_secrets: &[String]) -> String {
     let known = collect_known_secrets(extra_secrets);
+    redact_with_known_secrets(value, &known)
+}
+
+fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
     let mut out = value.to_string();
-    for secret in &known {
+    for secret in known {
         if !secret.is_empty() {
             out = out.replace(secret, "[redacted]");
         }
@@ -324,6 +342,39 @@ pub fn redact_secrets(value: &str, extra_secrets: &[String]) -> String {
     let out = redact_url_secrets(&out);
     let out = redact_token_patterns(&out);
     strip_disallowed_control_chars(&out)
+}
+
+/// Redact string values before serialization while preserving the JSON structure.
+pub fn redact_json_value(value: &Value, extra_secrets: &[String]) -> Value {
+    let known = collect_known_secrets(extra_secrets);
+    redact_json_with_known_secrets(value, &known)
+}
+
+fn redact_json_with_known_secrets(value: &Value, known: &[String]) -> Value {
+    match value {
+        Value::Object(obj) => Value::Object(
+            obj.iter()
+                .map(|(key, value)| {
+                    let redacted_key = redact_with_known_secrets(key, known);
+                    let redacted =
+                        if (value.is_string() || value.is_number()) && is_json_secret_key(key) {
+                            Value::String("[redacted]".to_string())
+                        } else {
+                            redact_json_with_known_secrets(value, known)
+                        };
+                    (redacted_key, redacted)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_with_known_secrets(item, known))
+                .collect(),
+        ),
+        Value::String(s) => Value::String(redact_with_known_secrets(s, known)),
+        _ => value.clone(),
+    }
 }
 
 pub fn build_line_starts(text: &str) -> Vec<usize> {

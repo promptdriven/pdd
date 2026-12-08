@@ -5,11 +5,16 @@ pub mod auth;
 pub mod clauses;
 pub mod contract_refs;
 pub mod js_json;
+pub mod links;
 pub mod maintenance;
 mod recovery;
 pub mod refusal;
 pub mod saved_evidence;
 pub mod state;
+
+pub use links::{
+    is_safe_http_browser_url, refused_browser_link_message, valid_browser_link, BrowserLinkKind,
+};
 
 pub use maintenance::{
     extract_post_maintenance, is_future_iso_timestamp, parse_capacity_reply,
@@ -42,6 +47,7 @@ const VERSION_TOTAL_DEADLINE_SECS: u64 = 10;
 pub const HEADER_PDD_FEATURES: &str = "X-PDD-Features";
 pub const PRODUCT_PARTS_FEATURE: &str = "product-parts-v1";
 const MIN_RETRY_BACKOFF_MS: u64 = 1_000;
+// This caps one retry sleep (including Retry-After). The run deadline is separate.
 const MAX_RETRY_BACKOFF_MS: u64 = 300_000;
 
 /// Adaptive poll interval ramp (`runtime-stream.mjs:10-16`):
@@ -105,6 +111,8 @@ pub struct RuntimeHttpError {
     message: String,
     retryable: bool,
     retry_after_ms: Option<u64>,
+    interrupted_job_id: Option<String>,
+    dependency_retry: Option<Box<recovery::DependencyRetry>>,
 }
 
 impl RuntimeHttpError {
@@ -115,6 +123,8 @@ impl RuntimeHttpError {
             message: message.into(),
             retryable: false,
             retry_after_ms: None,
+            interrupted_job_id: None,
+            dependency_retry: None,
         }
     }
 
@@ -130,6 +140,8 @@ impl RuntimeHttpError {
             message: message.into(),
             retryable: true,
             retry_after_ms,
+            interrupted_job_id: None,
+            dependency_retry: None,
         }
     }
 
@@ -147,6 +159,10 @@ impl RuntimeHttpError {
 
     pub fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    pub(crate) fn interrupted_job_id(&self) -> Option<&str> {
+        self.interrupted_job_id.as_deref()
     }
 
     pub fn retry_after_ms(&self) -> Option<u64> {
@@ -399,6 +415,7 @@ pub struct RuntimeClient {
     identity: RuntimeIdentity,
     client: Client,
     stream_client: Client,
+    http_timeout: Duration,
     uploaded_sources: Mutex<HashSet<String>>,
     source_upload_disabled: Mutex<bool>,
     synced_trees: Mutex<HashMap<String, String>>,
@@ -457,6 +474,7 @@ impl RuntimeClient {
             identity,
             client,
             stream_client,
+            http_timeout: timeout,
             uploaded_sources: Mutex::new(HashSet::new()),
             source_upload_disabled: Mutex::new(false),
             synced_trees: Mutex::new(HashMap::new()),
@@ -591,6 +609,29 @@ impl RuntimeClient {
             retry_after_secs,
             body_text,
             json,
+        })
+    }
+
+    fn read_job_response<F>(
+        resp: Response,
+        req: &MultipartJobRequest<'_>,
+        on_sse: F,
+    ) -> Result<HttpReply, RuntimeHttpError>
+    where
+        F: FnMut(&SseEvent),
+    {
+        // Job POSTs carry the client-generated requestId used by GET /v1/runs.
+        // Only a successful HTTP response gives us a candidate run to recover.
+        let accepted = resp.status().is_success()
+            && req.request_json.get("requestId").and_then(Value::as_str) == Some(req.request_id);
+        Self::read_response(resp, on_sse).map_err(|mut err| {
+            if accepted
+                && err.is_retryable()
+                && matches!(err.code(), "sse-error" | "transport-read")
+            {
+                err.interrupted_job_id = Some(req.request_id.to_owned());
+            }
+            err
         })
     }
 
@@ -1046,7 +1087,7 @@ impl RuntimeClient {
                                         Some(MIN_RETRY_BACKOFF_MS),
                                     )
                                 })?;
-                            let reply = Self::read_response(resp, cb)?;
+                            let reply = Self::read_job_response(resp, req, cb)?;
                             if let Some(err) = classify_http_access_error(
                                 reply.status,
                                 reply.json(),
@@ -1182,7 +1223,7 @@ impl RuntimeClient {
                         Some(MIN_RETRY_BACKOFF_MS),
                     )
                 })?;
-            let reply = Self::read_response(resp, &mut on_sse)?;
+            let reply = Self::read_job_response(resp, req, &mut on_sse)?;
             if let Some(err) =
                 classify_http_access_error(reply.status, reply.json(), self.identity.login())
             {
@@ -1249,7 +1290,7 @@ impl RuntimeClient {
                     Some(MIN_RETRY_BACKOFF_MS),
                 )
             })?;
-        let reply = Self::read_response(resp, on_sse)?;
+        let reply = Self::read_job_response(resp, req, on_sse)?;
         if let Some(err) =
             classify_http_access_error(reply.status, reply.json(), self.identity.login())
         {
@@ -1323,7 +1364,17 @@ impl RuntimeClient {
         } else {
             &self.client
         };
-        let resp = http_client.get(&url).headers(headers).send().map_err(|e| {
+        let mut request = http_client.get(&url).headers(headers);
+        // Apply the run deadline before reading headers, including for SSE.
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            request = request.timeout(if use_events_path {
+                remaining
+            } else {
+                remaining.min(self.http_timeout)
+            });
+        }
+        let resp = request.send().map_err(|e| {
             RuntimeHttpError::retryable(
                 3,
                 "transport-error",
@@ -1532,7 +1583,9 @@ impl RuntimeClient {
                 request_id,
                 use_sse_events,
                 wait_secs,
-                true,
+                // Once we fall back to polling, ask for a JSON snapshot. The run
+                // endpoint can also stream when the client advertises SSE.
+                use_sse_events,
                 deadline,
                 |ev| {
                     on_progress(
@@ -1564,7 +1617,11 @@ impl RuntimeClient {
                             } else {
                                 "run-not-found"
                             },
-                            format!("Run {request_id} returned HTTP {status}."),
+                            if status == 410 {
+                                format!("The result for run {request_id} expired (HTTP 410).")
+                            } else {
+                                format!("Run {request_id} was not found (HTTP 404).")
+                            },
                         ));
                     }
                     if status == 429 || status >= 500 {

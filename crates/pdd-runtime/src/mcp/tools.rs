@@ -746,8 +746,14 @@ impl McpToolContext {
                 .get("url")
                 .or_else(|| doc.get("url"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .and_then(|u| {
+                    crate::client::valid_browser_link(
+                        u,
+                        client.origin(),
+                        crate::client::BrowserLinkKind::Try,
+                    )
+                })
+                .unwrap_or_default();
             let engine_sha = doc
                 .get("engine_sha")
                 .or_else(|| res.get("engine_sha"))

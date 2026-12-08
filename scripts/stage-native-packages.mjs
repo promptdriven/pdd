@@ -23,7 +23,10 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const NATIVE_BINARIES = Object.freeze(['pdd', 'pdd-codex', 'pdd-claude', 'pdd-agy']);
 
-// Keep aligned 1-to-1 with src/shared/native-launcher.mjs (PLATFORM_MAP) and .github/workflows/rust-matrix.yml.
+// Keep aligned 1-to-1 with bin/launcher.mjs (TARGETS) and .github/workflows/rust-matrix.yml.
+// `pypiTag` is the platform tag of the matching pdd-cli wheel (scripts/sync-pypi-version.mjs --build-wheels);
+// the static musl Linux binaries get one wheel tagged for both glibc (manylinux) and Alpine (musllinux).
+// Tags are listed in the sorted order `wheel tags` writes into the file name.
 // Linux packages ship static musl binaries that run on both glibc and musl distros, so we intentionally
 // omit npm's `libc` restriction (adding `"libc": ["musl"]` would skip installation on Ubuntu/Debian).
 export const NATIVE_PLATFORMS = Object.freeze([
@@ -36,6 +39,7 @@ export const NATIVE_PLATFORMS = Object.freeze([
     target: 'aarch64-apple-darwin',
     ext: '',
     releaseAsset: 'pdd-darwin-arm64',
+    pypiTag: 'macosx_11_0_arm64',
     label: 'macOS arm64',
   }),
   Object.freeze({
@@ -47,6 +51,7 @@ export const NATIVE_PLATFORMS = Object.freeze([
     target: 'x86_64-apple-darwin',
     ext: '',
     releaseAsset: 'pdd-darwin-x64',
+    pypiTag: 'macosx_10_12_x86_64',
     label: 'macOS x64',
   }),
   Object.freeze({
@@ -58,6 +63,7 @@ export const NATIVE_PLATFORMS = Object.freeze([
     target: 'x86_64-unknown-linux-musl',
     ext: '',
     releaseAsset: 'pdd-linux-x64-musl',
+    pypiTag: 'manylinux2014_x86_64.manylinux_2_17_x86_64.musllinux_1_1_x86_64',
     label: 'Linux x64 (static musl)',
   }),
   Object.freeze({
@@ -69,6 +75,7 @@ export const NATIVE_PLATFORMS = Object.freeze([
     target: 'aarch64-unknown-linux-musl',
     ext: '',
     releaseAsset: 'pdd-linux-arm64-musl',
+    pypiTag: 'manylinux2014_aarch64.manylinux_2_17_aarch64.musllinux_1_1_aarch64',
     label: 'Linux arm64 (static musl)',
   }),
   Object.freeze({
@@ -80,6 +87,7 @@ export const NATIVE_PLATFORMS = Object.freeze([
     target: 'x86_64-pc-windows-msvc',
     ext: '.exe',
     releaseAsset: 'pdd-win32-x64.exe',
+    pypiTag: 'win_amd64',
     label: 'Windows x64',
   }),
 ]);

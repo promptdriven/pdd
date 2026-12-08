@@ -5,7 +5,7 @@
 use crate::check::reconcile::is_valid_uuid;
 use crate::check::render::{outcome_exit_code, render_json, render_text};
 use crate::client::state::BatchRow;
-use crate::client::RuntimeClient;
+use crate::client::{valid_browser_link, BrowserLinkKind, RuntimeClient};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -198,8 +198,9 @@ pub fn run_request_mode(
         .cloned();
     let report_url = doc
         .get("report_url")
+        .or_else(|| res.and_then(|r| r.get("report_url")))
         .and_then(Value::as_str)
-        .map(String::from);
+        .and_then(|u| valid_browser_link(u, client.origin(), BrowserLinkKind::Report));
     let reason = doc
         .get("error")
         .and_then(|e| e.get("message"))

@@ -1,11 +1,11 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
-use super::agy_profile::{isolated_agy_env, Profile, TOKEN_PATH};
+use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{SessionProxy, PLACEHOLDER};
 use super::session::{
     assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
-    HeartbeatConfig, HeartbeatHandle, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::release_cloud_lease;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
@@ -26,6 +26,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
@@ -388,8 +390,12 @@ impl<'a> CleanupProcess<'a> {
         session: &'a Path,
         cwd: &'a Path,
         env: &'a BTreeMap<String, String>,
+        invocation: WrapperInvocation,
     ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
+        if invocation == WrapperInvocation::Subcommand {
+            command.arg("agy");
+        }
         command
             .args([CLEANUP_FLAG, &id.to_string()])
             .current_dir(cwd)
@@ -477,6 +483,7 @@ fn run_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     signals: &WrapperSignalGuard,
+    invocation: WrapperInvocation,
 ) -> Result<i32, CloudAccountsError> {
     #[cfg(unix)]
     let _launcher = LauncherWatch::start(env).map_err(io_error)?;
@@ -485,10 +492,11 @@ fn run_session(
     let id = Uuid::new_v4();
     let session = root.join(format!("session-{id}"));
     create_private_dir_atomic(&session, false).map_err(io_error)?;
-    let _cleanup = CleanupProcess::start(id, &root, &session, cwd, env).map_err(|error| {
-        let _ = fs::remove_dir_all(&session);
-        io_error(error)
-    })?;
+    let _cleanup =
+        CleanupProcess::start(id, &root, &session, cwd, env, invocation).map_err(|error| {
+            let _ = fs::remove_dir_all(&session);
+            io_error(error)
+        })?;
 
     let personal = env
         .get("HOME")
@@ -496,7 +504,7 @@ fn run_session(
         .or_else(dirs::home_dir)
         .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
     let home = session.join("home");
-    let profile = Profile::stage(&personal, &home).map_err(io_error)?;
+    let profile = Profile::stage(&cwd.join(personal), &home).map_err(io_error)?;
     let (member, lease) = join(&root, &session, parsed.preferred_account(), cwd, env)?;
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
@@ -519,7 +527,7 @@ fn run_session(
     )?;
 
     let proxy = SessionProxy::start(&session, lease.route, lease.grant).map_err(io_error)?;
-    let mut child_env = isolated_agy_env(env, &home);
+    let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")
@@ -530,13 +538,54 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
+    let previous = profile
+        .resume_index()
+        .map_err(io_error)?
+        .unwrap_or_default();
+    let (result, resume_result) = std::thread::scope(|scope| {
+        let (stop, wake) = mpsc::channel();
+        let profile = &profile;
+        let root = &root;
+        let resume = scope.spawn(move || {
+            let mut previous = previous;
+            loop {
+                let done = !matches!(
+                    wake.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                if let Some(latest) = profile.resume_index().map_err(io_error)? {
+                    if latest != previous {
+                        locked(root, || {
+                            profile
+                                .merge_resume_index(&previous, &latest)
+                                .map_err(io_error)
+                        })?;
+                        previous = latest;
+                    }
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+        });
+        let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
+        let _ = stop.send(());
+        (
+            result,
+            resume.join().unwrap_or_else(|_| {
+                Err(io_error(
+                    "Antigravity resume index worker stopped unexpectedly.",
+                ))
+            }),
+        )
+    });
     drop(proxy);
     beat.stop();
     if let Some(error) = result.spawn_error() {
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }
     locked(&root, || profile.write_back().map_err(io_error))?;
+    resume_result?;
     Ok(signals
         .received_signal_name()
         .map_or(result.exit_code(), signal_to_exit_code))
@@ -548,6 +597,41 @@ pub fn run_pdd_agy_cli(
     env: &BTreeMap<String, String>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+) -> i32 {
+    run_agy(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Standalone,
+    )
+}
+
+pub fn run_pdd_agy_subcommand(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    run_agy(
+        argv,
+        cwd,
+        env,
+        stdout,
+        stderr,
+        WrapperInvocation::Subcommand,
+    )
+}
+
+fn run_agy(
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    invocation: WrapperInvocation,
 ) -> i32 {
     if let [flag, id] = argv {
         if flag == CLEANUP_FLAG
@@ -570,13 +654,14 @@ pub fn run_pdd_agy_cli(
         "Missing label in --account=.",
         "missing_account_label",
         2,
+        invocation,
     )
     .and_then(|parsed| {
         if parsed.show_pdd_help() {
             let _ = stdout.write_all(HELP.as_bytes());
             return Ok(0);
         }
-        run_session(parsed, cwd, env, &WrapperSignalGuard::install())
+        run_session(parsed, cwd, env, &WrapperSignalGuard::install(), invocation)
     });
     match result {
         Ok(code) => code,

@@ -14,7 +14,9 @@ use crate::client::auth::{
 use crate::client::state::{acquire_slot, load_repo_state, save_repo_state};
 use crate::client::{
     append_source_provenance, capacity_has_feature, extract_post_maintenance,
-    extract_try_session_id, CapacityInfo, MultipartJobRequest, RuntimeClient, WaitRunOptions,
+    extract_try_session_id, is_safe_http_browser_url, refused_browser_link_message,
+    valid_browser_link, BrowserLinkKind, CapacityInfo, MultipartJobRequest, RuntimeClient,
+    WaitRunOptions,
 };
 use crate::direct::doors::{
     open_cli_door, open_serve_door_with_options, save_door_case_to_repo, CliDoorSpec,
@@ -220,7 +222,51 @@ pub fn is_interface_html_screen_prompt(source: &str) -> bool {
     })
 }
 
-fn open_url_in_browser(url: &str, env: &BTreeMap<String, String>) -> bool {
+fn resolve_launcher_on_env_path(
+    bin: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    let Some(path_val) = env.get("PATH") else {
+        return Some(std::path::PathBuf::from(bin));
+    };
+    if path_val.trim().is_empty() {
+        return None;
+    }
+    for dir in std::env::split_paths(path_val) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(&cand)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(cand);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(cand);
+            }
+        }
+        #[cfg(windows)]
+        {
+            for ext in [".exe", ".cmd", ".bat"] {
+                let c = dir.join(format!("{bin}{ext}"));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn open_url_in_browser(url: &str, env: &BTreeMap<String, String>) -> bool {
+    if !is_safe_http_browser_url(url) {
+        return false;
+    }
     if env
         .get("PDD_NO_BROWSER")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -238,28 +284,50 @@ fn open_url_in_browser(url: &str, env: &BTreeMap<String, String>) -> bool {
         }
     }
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
-    };
+    let launcher_name = "open";
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", url]);
-        c
-    };
+    let launcher_name = "rundll32";
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(url);
-        c
+    let launcher_name = "xdg-open";
+
+    let Some(launcher) = resolve_launcher_on_env_path(launcher_name, env) else {
+        return false;
     };
-    cmd.stdin(Stdio::null())
+
+    let mut cmd = Command::new(launcher);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.arg(url);
+    }
+    let Ok(mut child) = cmd
+        .envs(env)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_ok()
+    else {
+        return false;
+    };
+
+    // Match JS runtime-client `openUrl`: wait briefly for quick launcher exit status;
+    // a launcher still running after the grace window counts as opened.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 fn detect_auto_screen_tab(
@@ -1215,10 +1283,32 @@ pub fn run_try_ext(
     };
     let OpenedTry {
         session_id,
-        url: try_url,
+        url: raw_try_url,
         cap: budget_cap,
         remaining,
     } = opened;
+
+    let validated_try_url = if raw_try_url.is_empty() {
+        None
+    } else {
+        match valid_browser_link(&raw_try_url, client.origin(), BrowserLinkKind::Try) {
+            Some(valid) => Some(valid),
+            None => {
+                if !opts.cli && !opts.shell && opts.serve.is_none() {
+                    if let Some(ref b) = live_bridge {
+                        b.close(&client, Some(&session_id));
+                    }
+                    write_stderr_safe(&format!(
+                        "{}\n",
+                        refused_browser_link_message(&raw_try_url, client.origin())
+                    ));
+                    return 3;
+                }
+                None
+            }
+        }
+    };
+    let try_url = validated_try_url.unwrap_or_default();
 
     // Persist Try session record in repo state.
     let mut rec = Map::new();

@@ -1,4 +1,6 @@
-//! Quota/table formatting, account display state, JWT decoding, and label helpers
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
+//! Quota and status formatting, account display state, JWT decoding, and label helpers
 //! matching `src/accounts/cli-format.mjs`.
 
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
@@ -73,10 +75,40 @@ pub fn with_left_percent_fields(entry: &Value) -> Value {
     Value::Object(out)
 }
 
-pub fn with_left_percent_active_map(active_map: &Map<String, Value>) -> Map<String, Value> {
+pub fn with_left_percent_active_map(
+    active_map: &Map<String, Value>,
+    accounts: &[Value],
+) -> Map<String, Value> {
     let mut out = Map::new();
     for (prov, entry) in active_map {
-        out.insert(prov.clone(), with_left_percent_fields(entry));
+        let mut row = entry.clone();
+        if let Some(id) = entry
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(live) = accounts.iter().find(|acc| {
+                acc.get("account_id").and_then(Value::as_str) == Some(id)
+                    && acc.get("quota_as_of").is_some()
+            }) {
+                if let Some(row) = row.as_object_mut() {
+                    for key in [
+                        "five_hour_used_percent",
+                        "five_hour_reset_at",
+                        "weekly_used_percent",
+                        "weekly_reset_at",
+                        "quota_as_of",
+                        "quota_unknown_reasons",
+                        "agy_quota_groups",
+                    ] {
+                        if let Some(value) = live.get(key) {
+                            row.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out.insert(prov.clone(), with_left_percent_fields(&row));
     }
     out
 }
@@ -142,217 +174,6 @@ pub fn account_display_state(
     } else {
         raw_state.to_string()
     }
-}
-
-pub fn format_refresh_column(
-    acc: &Value,
-    active_entry: Option<&Map<String, Value>>,
-    now_ms: i64,
-) -> String {
-    let state = account_display_state(acc, active_entry, None);
-    if state == "reauth_required" {
-        return "reauth required".to_string();
-    }
-    let acc_id = acc.get("account_id").and_then(Value::as_str);
-    let is_same_active = active_entry
-        .and_then(|a| a.get("account_id").and_then(Value::as_str))
-        .is_some_and(|aid| Some(aid) == acc_id);
-
-    let last_refresh = acc
-        .get("last_refresh_at")
-        .or_else(|| acc.get("refreshed_at"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            is_same_active
-                .then(|| {
-                    active_entry.and_then(|a| a.get("last_refresh_at").and_then(Value::as_str))
-                })
-                .flatten()
-        });
-    let expires_at = acc
-        .get("access_token_expires_at")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            is_same_active
-                .then(|| {
-                    active_entry.and_then(|a| {
-                        a.get("access_token_expires_at")
-                            .or_else(|| a.get("expires_at"))
-                            .and_then(Value::as_str)
-                    })
-                })
-                .flatten()
-        });
-
-    let ref_short = format_short_reset(last_refresh);
-    let exp_short = format_short_reset(expires_at);
-    let exp_ms = expires_at.and_then(parse_iso_to_epoch_ms);
-    let exp_part = if exp_short.is_empty() {
-        String::new()
-    } else if exp_ms.is_some_and(|ms| ms <= now_ms) {
-        format!("expired {exp_short}")
-    } else {
-        format!("exp {exp_short}")
-    };
-
-    if !ref_short.is_empty() && !exp_part.is_empty() {
-        format!("refreshed {ref_short} ({exp_part})")
-    } else if !ref_short.is_empty() {
-        format!("refreshed {ref_short}")
-    } else if !exp_part.is_empty() {
-        exp_part
-    } else {
-        "-".to_string()
-    }
-}
-
-pub fn render_accounts_table(
-    accounts: &[Value],
-    pending_invites: &[Value],
-    active_by_provider: &Map<String, Value>,
-    now_ms: i64,
-) -> String {
-    let mut lines = Vec::new();
-    let mut reauth_accounts: Vec<&Value> = Vec::new();
-
-    if accounts.is_empty() {
-        lines.push(
-            "No Cloud accounts enrolled. Run pdd accounts add or pdd accounts import.".to_string(),
-        );
-    } else {
-        let mut rows: Vec<[String; 8]> = Vec::with_capacity(accounts.len());
-        for acc in accounts {
-            let provider = acc.get("provider").and_then(Value::as_str).unwrap_or("-");
-            let active_entry = active_by_provider.get(provider).and_then(Value::as_object);
-            let acc_id = acc.get("account_id").and_then(Value::as_str);
-            let is_active = acc_id.is_some()
-                && active_entry.and_then(|a| a.get("account_id").and_then(Value::as_str)) == acc_id;
-            let is_shared_borrower = match acc.get("is_owner").and_then(Value::as_bool) {
-                Some(owner) => !owner,
-                None => acc.get("shared").and_then(Value::as_bool) == Some(true),
-            };
-            let owner_suffix = acc
-                .get("owner_login")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|o| format!(" ({o})"))
-                .unwrap_or_default();
-            let access = if is_shared_borrower {
-                format!("shared{owner_suffix}")
-            } else {
-                format!("owner{owner_suffix}")
-            };
-            let disp_state = account_display_state(acc, active_entry, None);
-            if disp_state == "reauth_required" {
-                reauth_accounts.push(acc);
-            }
-            let label = acc
-                .get("label")
-                .and_then(Value::as_str)
-                .or(acc_id)
-                .unwrap_or("-");
-            rows.push([
-                if is_active { "*" } else { " " }.to_string(),
-                label.to_string(),
-                provider.to_string(),
-                access,
-                format_window(
-                    acc.get("five_hour_used_percent").and_then(Value::as_f64),
-                    acc.get("five_hour_reset_at").and_then(Value::as_str),
-                ),
-                format_window(
-                    acc.get("weekly_used_percent").and_then(Value::as_f64),
-                    acc.get("weekly_reset_at").and_then(Value::as_str),
-                ),
-                disp_state,
-                format_refresh_column(acc, active_entry, now_ms),
-            ]);
-        }
-
-        let headers = [
-            " ", "LABEL", "PROVIDER", "ACCESS", "5H", "7D", "STATE", "REFRESH",
-        ];
-        let mut widths = [0usize; 8];
-        for col in 0..8 {
-            widths[col] = headers[col].len();
-            for row in &rows {
-                widths[col] = widths[col].max(row[col].len());
-            }
-        }
-        let format_row = |cols: &[&str; 8]| -> String {
-            let mut parts = Vec::with_capacity(8);
-            for (col, val) in cols.iter().enumerate() {
-                if col == 7 {
-                    parts.push((*val).to_string());
-                } else {
-                    parts.push(format!("{val:<width$}", width = widths[col]));
-                }
-            }
-            parts.join("  ").trim_end().to_string()
-        };
-        lines.push(format_row(&headers));
-        for row in &rows {
-            let refs = [
-                row[0].as_str(),
-                row[1].as_str(),
-                row[2].as_str(),
-                row[3].as_str(),
-                row[4].as_str(),
-                row[5].as_str(),
-                row[6].as_str(),
-                row[7].as_str(),
-            ];
-            lines.push(format_row(&refs));
-        }
-
-        if !reauth_accounts.is_empty() {
-            lines.push(String::new());
-            for acc in reauth_accounts {
-                let lbl = acc
-                    .get("label")
-                    .or_else(|| acc.get("account_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("account");
-                let prov = acc
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("codex");
-                lines.push(format!(
-                    "Re-authentication required for \"{lbl}\": run pdd accounts add --provider {prov} --label {lbl}"
-                ));
-            }
-        }
-    }
-
-    let listed_ids: BTreeSet<&str> = accounts
-        .iter()
-        .filter_map(|a| a.get("account_id").and_then(Value::as_str))
-        .collect();
-    let visible_invites: Vec<&Value> = pending_invites
-        .iter()
-        .filter(|inv| {
-            inv.get("account_id")
-                .and_then(Value::as_str)
-                .is_none_or(|id| !listed_ids.contains(id))
-        })
-        .collect();
-    if !visible_invites.is_empty() {
-        lines.push(String::new());
-        lines.push("Pending share invites:".to_string());
-        for inv in visible_invites {
-            let inv_id = inv.get("invite_id").and_then(Value::as_str).unwrap_or("-");
-            let lbl = inv.get("label").and_then(Value::as_str).unwrap_or("-");
-            let prov = inv.get("provider").and_then(Value::as_str).unwrap_or("-");
-            let owner = inv
-                .get("owner_login")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            lines.push(format!(
-                "  {inv_id}  {lbl}  {prov}  from {owner}  (accept: pdd accounts accept {inv_id})"
-            ));
-        }
-    }
-    lines.join("\n")
 }
 
 pub fn sanitize_status_text(value: Option<&str>) -> String {

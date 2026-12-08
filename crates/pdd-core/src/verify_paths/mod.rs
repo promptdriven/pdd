@@ -111,7 +111,6 @@ pub struct VerifyConfig {
     formal_command: Option<String>,
     mutation_command: Option<String>,
     integration_exclude_parts: Vec<String>,
-    formal_targets: Vec<String>,
     paths: Vec<VerifyPathRecipe>,
     external: Vec<VerifyExternalCheck>,
     perf: Vec<VerifyPerfCheck>,
@@ -129,7 +128,6 @@ impl VerifyConfig {
             formal_command: None,
             mutation_command: None,
             integration_exclude_parts: Vec::new(),
-            formal_targets: Vec::new(),
             paths: Vec::new(),
             external: Vec::new(),
             perf: Vec::new(),
@@ -164,10 +162,6 @@ impl VerifyConfig {
 
     pub fn integration_exclude_parts(&self) -> &[String] {
         &self.integration_exclude_parts
-    }
-
-    pub fn formal_targets(&self) -> &[String] {
-        &self.formal_targets
     }
 
     pub fn paths(&self) -> &[VerifyPathRecipe] {
@@ -241,7 +235,9 @@ pub struct MultiPartGuardResult {
     applicable: bool,
     parts: Vec<String>,
     covered: bool,
-    reason: Option<String>,
+    /// Not-proved findings, most important first. More than one when, for
+    /// example, one integration recipe failed and another was withheld.
+    reasons: Vec<String>,
 }
 
 impl MultiPartGuardResult {
@@ -258,7 +254,11 @@ impl MultiPartGuardResult {
     }
 
     pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
+        self.reasons.first().map(String::as_str)
+    }
+
+    pub fn reasons(&self) -> &[String] {
+        &self.reasons
     }
 }
 
@@ -316,6 +316,30 @@ fn extract_verify_harness_scripts(paths: &[VerifyPathRecipe]) -> HashSet<String>
     scripts
 }
 
+/// `verify.formal_targets` and `formal.target_files` once marked a formal test as code-bound
+/// without any import or subprocess call to production code. That let a spec-only model pass
+/// as code verification (#3861), so the keys are rejected with an explicit error, not ignored.
+fn retired_formal_target_errors(root: &Value, section: &Value, source_path: &str) -> Vec<String> {
+    let message = |label: &str| {
+        format!(
+            "{source_path}: \"{label}\" is no longer supported. A formal test is code-bound only \
+             when it imports or runs production code itself; remove \"{label}\"."
+        )
+    };
+    let mut errors = Vec::new();
+    if section.get("formal_targets").is_some() {
+        errors.push(message("verify.formal_targets"));
+    }
+    if root
+        .get("formal")
+        .and_then(|formal| formal.get("target_files"))
+        .is_some()
+    {
+        errors.push(message("formal.target_files"));
+    }
+    errors
+}
+
 pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConfig {
     static ID_RE: OnceLock<Regex> = OnceLock::new();
     let id_re =
@@ -336,18 +360,26 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
     } else {
         val
     };
+    let retired_errors = retired_formal_target_errors(val, section, source_path);
     if section.is_null() {
-        return VerifyConfig::empty(Some(source_path.to_string()), VerifyLoadStatus::Absent);
+        if retired_errors.is_empty() {
+            return VerifyConfig::empty(Some(source_path.to_string()), VerifyLoadStatus::Absent);
+        }
+        let mut cfg = VerifyConfig::empty(Some(source_path.to_string()), VerifyLoadStatus::Invalid);
+        cfg.configured = true;
+        cfg.errors = retired_errors;
+        return cfg;
     }
     let Some(sec_obj) = section.as_object() else {
         let mut cfg = VerifyConfig::empty(Some(source_path.to_string()), VerifyLoadStatus::Invalid);
         cfg.configured = true;
+        cfg.errors = retired_errors;
         cfg.errors
             .push(format!("{source_path}: \"verify\" must be a JSON object."));
         return cfg;
     };
 
-    let mut errors = Vec::new();
+    let mut errors = retired_errors;
     let mut test = None;
     if let Some(v) = sec_obj.get("test") {
         match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -835,54 +867,11 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         }
     }
 
-    let mut formal_targets = Vec::new();
-    let mut collect_targets = |raw_val: &Value, label: &str| {
-        let Some(arr) = raw_val.as_array() else {
-            errors.push(format!(
-                "{source_path}: \"{label}\" must be an array of repository-relative file paths."
-            ));
-            return;
-        };
-        let mut parsed_list = Vec::new();
-        for item in arr {
-            match item
-                .as_str()
-                .map(|s| s.trim().strip_prefix("./").unwrap_or(s.trim()))
-                .filter(|s| is_canonical_repo_path(s))
-            {
-                Some(s) => parsed_list.push(s.to_string()),
-                None => {
-                    errors.push(format!(
-                        "{source_path}: \"{label}\" must be an array of repository-relative file paths."
-                    ));
-                    return;
-                }
-            }
-        }
-        for t in parsed_list {
-            if !formal_targets.contains(&t) {
-                formal_targets.push(t);
-            }
-        }
-    };
-    if let Some(raw_ft) = sec_obj.get("formal_targets") {
-        collect_targets(raw_ft, "verify.formal_targets");
-    }
-    if let Some(top_ft) = val
-        .as_object()
-        .and_then(|o| o.get("formal"))
-        .and_then(Value::as_object)
-        .and_then(|f| f.get("target_files"))
-    {
-        collect_targets(top_ft, "formal.target_files");
-    }
-
     let configured = test.is_some()
         || report.is_some()
         || formal_command.is_some()
         || mutation_command.is_some()
         || !integration_exclude_parts.is_empty()
-        || !formal_targets.is_empty()
         || !paths.is_empty()
         || !external.is_empty()
         || !perf.is_empty()
@@ -903,7 +892,6 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         formal_command,
         mutation_command,
         integration_exclude_parts,
-        formal_targets,
         paths,
         external,
         perf,
@@ -1582,17 +1570,23 @@ fn surfaces_exempt_from_integration(
     false
 }
 
+/// `matched_outcomes` maps each matched `verify.paths` recipe that did not prove to
+/// its outcome: `withheld` (the caller chose not to run it, for example because of
+/// untrusted script edits), `missing-capabilities`, `failed`, `interrupted` or
+/// `not-proved`. A matched integration recipe is never reported as a `when`-glob
+/// gap (`[multi-part-integration-not-executed]`), because its globs did match (#3971).
 pub fn inspect_multi_part_integration_guard(
     root: &Path,
     verify_config: &VerifyConfig,
     executed_proved_ids: Option<&HashSet<String>>,
     changed_surfaces: Option<&[String]>,
+    matched_outcomes: Option<&BTreeMap<String, String>>,
 ) -> MultiPartGuardResult {
     let clean_res = MultiPartGuardResult {
         applicable: false,
         parts: Vec::new(),
         covered: true,
-        reason: None,
+        reasons: Vec::new(),
     };
     let Ok(real_root) = fs::canonicalize(root) else {
         return clean_res;
@@ -1627,16 +1621,16 @@ pub fn inspect_multi_part_integration_guard(
                 applicable: true,
                 parts,
                 covered: false,
-                reason: Some(format!(
+                reasons: vec![format!(
                     "product/plan.md:1 [multi-part-plan-unparseable] {detail}"
-                )),
+                )],
             };
         }
         return MultiPartGuardResult {
             applicable: false,
             parts,
             covered: true,
-            reason: None,
+            reasons: Vec::new(),
         };
     }
 
@@ -1661,7 +1655,7 @@ pub fn inspect_multi_part_integration_guard(
                         applicable: true,
                         parts,
                         covered: true,
-                        reason: None,
+                        reasons: Vec::new(),
                     };
                 }
             }
@@ -1682,9 +1676,9 @@ pub fn inspect_multi_part_integration_guard(
             applicable: true,
             parts,
             covered: false,
-            reason: Some(format!(
+            reasons: vec![format!(
                 "pdd.json:1 [multi-part-integration-missing] {detail}"
-            )),
+            )],
         };
     }
 
@@ -1706,7 +1700,60 @@ pub fn inspect_multi_part_integration_guard(
                         applicable: true,
                         parts,
                         covered: true,
-                        reason: None,
+                        reasons: Vec::new(),
+                    };
+                }
+                let outcome_of =
+                    |id: &str| matched_outcomes.and_then(|m| m.get(id)).map(String::as_str);
+                let withheld: Vec<&str> = integration_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| outcome_of(id) == Some("withheld"))
+                    .collect();
+                // Recipes that ran (or could not run) and did not pass. A withheld
+                // recipe never hides one of these.
+                let not_passed: Vec<String> = integration_ids
+                    .iter()
+                    .filter_map(|id| match outcome_of(id) {
+                        Some("withheld") | None => None,
+                        Some(o) => Some(format!("{id}: {o}")),
+                    })
+                    .collect();
+                let mut reasons = Vec::new();
+                if !not_passed.is_empty() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}) but did not pass",
+                            not_passed.join(", "),
+                            parts.join(", ")
+                        ),
+                        "Fix the result reported for that recipe above; the pdd.json `when` globs need no change",
+                        "pdd prove",
+                    );
+                    reasons.push(format!(
+                        "pdd.json:1 [multi-part-integration-not-passed] {detail}"
+                    ));
+                }
+                if !withheld.is_empty() {
+                    let detail = format_teaching_detail(
+                        &format!(
+                            "cross-part integration recipe ({}) matched the changed production surfaces of multi-part product ({}), but pdd prove withheld it because of untrusted working-tree/branch edits it depends on",
+                            withheld.join(", "),
+                            parts.join(", ")
+                        ),
+                        "Get human review of the untrusted edits named above and land them on the base branch; the pdd.json `when` globs need no change",
+                        "pdd prove",
+                    );
+                    reasons.push(format!(
+                        "pdd.json:1 [multi-part-integration-withheld] {detail}"
+                    ));
+                }
+                if !reasons.is_empty() {
+                    return MultiPartGuardResult {
+                        applicable: true,
+                        parts,
+                        covered: false,
+                        reasons,
                     };
                 }
                 let detail = format_teaching_detail(
@@ -1723,9 +1770,9 @@ pub fn inspect_multi_part_integration_guard(
                     applicable: true,
                     parts,
                     covered: false,
-                    reason: Some(format!(
+                    reasons: vec![format!(
                         "pdd.json:1 [multi-part-integration-not-executed] {detail}"
-                    )),
+                    )],
                 };
             }
         }
@@ -1735,7 +1782,7 @@ pub fn inspect_multi_part_integration_guard(
         applicable: true,
         parts,
         covered: true,
-        reason: None,
+        reasons: Vec::new(),
     }
 }
 

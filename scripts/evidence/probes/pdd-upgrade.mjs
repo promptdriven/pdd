@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Runs the installed PDD updater inside the shared sandbox, redirecting GitHub release
 // metadata + npm install spec to the exact local candidate tarball. When candidate version <= old
-// version (normal PR before version bump), bumps only `package/package.json` patch+1 in a temp
-// copy to exercise the real update and post-update skill sync path (#3645).
+// version (normal PR before version bump), a temp copy of the candidate and its local native
+// tarballs gets version patch+1, to exercise the real update and post-update skill sync (#3645).
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { installedUpdateCommand, stageRelease } from './stage-release.mjs';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { installedUpdateCommand, prepareUpgradeCandidate, stageRelease } from './stage-release.mjs';
 
 const [oldCmd, candSpec, sbx] = process.argv.slice(2);
 if (!oldCmd || !candSpec || !sbx) { console.error('Usage: pdd-upgrade.mjs <old-cmd> <cand-art> <sandbox>'); process.exit(2); }
@@ -16,35 +16,17 @@ if (!/\.(?:tgz|tar\.gz)$/i.test(candSpec) || !existsSync(candSpec)) {
   process.exit(3);
 }
 
-const parseTriple = v => String(v || '').trim().match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [0, 0, 0];
-const isNewer = (cand, old) => {
-  const a = parseTriple(cand), b = parseTriple(old);
-  return a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])));
-};
-
 const oldVerRes = spawnSync(oldCmd, ['--version'], { encoding: 'utf8', timeout: 30_000 });
 const oldVersion = (oldVerRes.stdout || '').trim().split(/\r?\n/)[0] || '0.0.0';
-const pkgJson = JSON.parse(execFileSync('tar', ['-xOf', candSpec, 'package/package.json'], { encoding: 'utf8' }));
 const shimDir = join(sbx, 'upgrade-shim');
 mkdirSync(shimDir, { recursive: true });
 
-let targetVersion = pkgJson.version;
-let targetTarball = resolve(candSpec);
-if (!isNewer(targetVersion, oldVersion)) {
-  const [maj, min, pat] = parseTriple(oldVersion);
-  targetVersion = `${maj}.${min}.${pat + 1}`;
-  const workDir = join(shimDir, 'repack');
-  mkdirSync(workDir, { recursive: true });
-  execFileSync('tar', ['-xzf', candSpec, '-C', workDir]);
-  pkgJson.version = targetVersion;
-  writeFileSync(join(workDir, 'package', 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n');
-  const skillMd = join(workDir, 'package', 'skills', 'pdd', 'SKILL.md');
-  if (existsSync(skillMd)) {
-    const rawSkill = readFileSync(skillMd, 'utf8');
-    writeFileSync(skillMd, rawSkill.replace(/^(  pdd-skills:\s*).+$/m, `$1${targetVersion}`));
-  }
-  targetTarball = join(shimDir, `cand-bumped-${targetVersion}.tgz`);
-  execFileSync('tar', ['-czf', targetTarball, '-C', workDir, 'package']);
+let targetVersion, targetTarball;
+try {
+  ({ targetVersion, tarball: targetTarball } = prepareUpgradeCandidate(candSpec, oldVersion, join(shimDir, 'repack')));
+} catch (err) {
+  console.error(err.message);
+  process.exit(err.message.startsWith('not-proved:') ? 3 : 1);
 }
 writeFileSync(join(shimDir, 'target-version.txt'), `${targetVersion}\n`);
 
@@ -52,6 +34,10 @@ const realNpm = execFileSync('which', ['npm'], { encoding: 'utf8' }).trim();
 const npmShim = join(shimDir, 'npm');
 writeFileSync(npmShim, `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+if (process.argv[2] === 'view') {
+  console.log(JSON.stringify(${JSON.stringify(targetVersion)}));
+  process.exit(0);
+}
 const args = process.argv.slice(2).map(a =>
   /^(?:github:promptdriven\\/pdd|@promptdriven\\/pdd(?:@|$))/.test(a) ? ${JSON.stringify(targetTarball)} : a
 );

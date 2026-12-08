@@ -1,6 +1,6 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.1.62",
+  "version": "0.1.65",
   "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
   "type": "module",
   "repository": {
@@ -23,7 +23,6 @@
     "CONTRIBUTING.md",
     "AGENTS.md",
     "bin/",
-    "src/",
     "docs/index.md",
     "docs/USAGE.md",
     "docs/PROMPTING.md",
@@ -45,24 +44,16 @@
     "user_stories/fake-*.md"
   ],
   "scripts": {
-    "test": "unit=$(node scripts/list-tests.mjs --unit) && serial=$(node scripts/list-tests.mjs --serial) && [ -n \"$unit$serial\" ] && { [ -z \"$unit\" ] || node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test $unit; } && for f in $serial; do node --import ./test/helpers/test-home.mjs --import ./test/helpers/test-net-guard.mjs --test \"$f\" || exit $?; done",
-    "lint:js": "oxlint -c .oxlintrc.json src bin",
-    "check:arch": "oxlint -c .oxlintrc.json src bin && depcruise src bin --config .dependency-cruiser.cjs --ignore-known .dependency-cruiser-known-violations.json --output-type err-long",
+    "test": "cargo test --locked --workspace && npm run test:tooling",
+    "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/publish-release.test.mjs test/pypi-release-sync.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs",
     "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock crates/pdd-setup/assets/skills/pdd/SKILL.md",
     "release:publish": "node scripts/publish-release.mjs"
   },
-  "dependencies": {
-    "@promptdriven/runtime-client": "^2.0.1"
-  },
   "engines": {
-    "node": ">=22.16.0"
+    "node": ">=16"
   },
   "license": "MIT",
   "publishConfig": {
     "access": "public"
-  },
-  "devDependencies": {
-    "dependency-cruiser": "18.9.0",
-    "oxlint": "1.95.0"
   }
 }

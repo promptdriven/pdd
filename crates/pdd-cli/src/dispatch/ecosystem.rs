@@ -11,6 +11,7 @@ use pdd_product::cli::{run_product, ProductCommandInput};
 use pdd_product::tracker::github_state::NativeProductPorts;
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
+use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::init_project_with_env;
 use pdd_setup::release::{
@@ -117,6 +118,7 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         }
     }
 
+    let update_command = python_update_command(opts.package_root, opts.env);
     let notice_opts = ReleaseNoticeOptions {
         current_version: &version,
         is_version_command: true,
@@ -125,6 +127,7 @@ pub(crate) fn dispatch_version(detailed: bool, plan: &ParsedPlan, opts: &RunCliO
         state_home: None,
         now_ms: None,
         fetch_override: None,
+        update_command: update_command.as_deref(),
     };
     if let Some(notice) = check_release_notice(&notice_opts) {
         let trimmed = notice.trim();
@@ -257,7 +260,14 @@ pub(crate) fn dispatch_doctor(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     run_doctor(&doc_opts, &mut stdout).exit_code
 }
 
+/// The one-line answer for `pdd update --main`: main has no prebuilt package, so build it.
+const UPDATE_MAIN_HINT: &str = "pdd update --main is no longer available. To run the latest main, build it with Rust: cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts";
+
 pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if has_flag(&plan.options, "--main") {
+        write_stderr_safe(&format!("{UPDATE_MAIN_HINT}\n"));
+        return 2;
+    }
     let home = resolve_home(opts.env);
     let exe_fallback = std::env::current_exe().ok();
     let effective_bin = opts.current_bin.or(exe_fallback.as_deref());
@@ -265,7 +275,6 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     let pkg_root = opts.package_root.unwrap_or(fallback_root);
     let up_opts = CliUpdateOptions {
         env: opts.env,
-        main: has_flag(&plan.options, "--main"),
         package_root: pkg_root,
         current_bin: effective_bin,
         home: (!home.as_os_str().is_empty()).then_some(home.as_path()),

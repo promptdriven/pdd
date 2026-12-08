@@ -108,6 +108,52 @@ fn p0_02_classify_native_binary_standalone_and_in_npm_prefix_while_preserving_no
 }
 
 #[test]
+fn issue_3931_python_installs_name_the_tool_that_updates_them() {
+    use pdd_setup::install::kind::python_update_command;
+    use pdd_setup::release::{check_release_notice, ReleaseNoticeOptions};
+    let tmp = tempdir().unwrap();
+    let env = BTreeMap::new();
+    let hint = |root: &Path| classify_install_kind(root, &env, None).hint.unwrap();
+
+    let pip = tmp
+        .path()
+        .join("venv/lib/python3.12/site-packages/pdd_cli/_bundled");
+    fs::create_dir_all(&pip).unwrap();
+    assert_eq!(hint(&pip), "pip install -U pdd-cli");
+
+    // A custom UV_TOOL_DIR: uv's receipt in the tool folder identifies the install.
+    let uv_tool = tmp.path().join("my-uv-tools/pdd-cli");
+    let uv = uv_tool.join("lib/python3.12/site-packages/pdd_cli/_bundled");
+    fs::create_dir_all(&uv).unwrap();
+    fs::write(uv_tool.join("uv-receipt.toml"), "[tool]\n").unwrap();
+    assert_eq!(hint(&uv), "uv tool upgrade pdd-cli");
+
+    let pipx = tmp
+        .path()
+        .join(".local/pipx/venvs/pdd-cli/lib/python3.12/site-packages/pdd_cli");
+    fs::create_dir_all(&pipx).unwrap();
+    assert_eq!(hint(&pipx), "pipx upgrade pdd-cli");
+
+    let fetch = || Ok(json!([{ "tag_name": "v0.1.99", "draft": false }]));
+    let notice = |package_root: Option<&Path>| {
+        let update_command = python_update_command(package_root, &env);
+        check_release_notice(&ReleaseNoticeOptions {
+            current_version: "0.1.62",
+            is_version_command: true,
+            interactive: false,
+            env: &env,
+            state_home: Some(tmp.path()),
+            now_ms: Some(1_700_000_000_000),
+            fetch_override: Some(Some(&fetch)),
+            update_command: update_command.as_deref(),
+        })
+        .unwrap()
+    };
+    assert!(notice(Some(&uv)).ends_with("To update, run: uv tool upgrade pdd-cli"));
+    assert!(notice(None).ends_with("To update, run: pdd update"));
+}
+
+#[test]
 fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -144,7 +190,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -187,7 +232,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let chk = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &bin_dir,
             current_bin: None,
             home: Some(&home),
@@ -227,7 +271,6 @@ fn p0_02_native_binary_update_and_check_never_run_npm_and_exit_0_when_current() 
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &npm_native_pkg,
             current_bin: None,
             home: Some(&home),
@@ -413,7 +456,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     );
     assert_eq!(report_old_node.checks.runtime.status, "ok");
 
-    // 4. Explicit incompatible node_version override (DI compatibility with doctor.test.mjs Test D)
+    // 4. An explicit old node_version is reported, never an error: pdd needs no Node version.
     let report_explicit_old = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -429,13 +472,71 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         uid_override: None,
         spawn_override: None,
     });
-    assert_eq!(report_explicit_old.exit_code, 1);
-    assert_eq!(report_explicit_old.checks.runtime.status, "error");
-    assert!(!report_explicit_old.checks.runtime.node_compatible);
-    assert!(report_explicit_old
+    assert_eq!(report_explicit_old.exit_code, 0);
+    assert_eq!(report_explicit_old.checks.runtime.status, "ok");
+    assert!(!report_explicit_old
         .findings
         .iter()
-        .any(|f| f.code == "node-incompatible"));
+        .any(|f| f.check == "runtime"));
+}
+
+// An npm install starts pdd with the Node it already runs. Doctor must not ask for Node 22.16.
+#[test]
+fn doctor_on_npm_install_accepts_any_node_version() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    let bin_dir = tmp.path().join("npm-global/bin");
+    let pkg_root = tmp
+        .path()
+        .join("npm-global/lib/node_modules/@promptdriven/pdd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(pkg_root.join("bin")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(
+        pkg_root.join("package.json"),
+        r#"{"name":"@promptdriven/pdd","version":"0.1.64","bin":{"pdd":"bin/pdd.mjs"}}"#,
+    )
+    .unwrap();
+    fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(
+        pkg_root.join("bin/pdd.mjs"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let current_bin = bin_dir.join("pdd");
+    std::os::unix::fs::symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+
+    for node in [Some("v18.19.0"), Some("20.11.1"), Some("v24.1.0"), None] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg_root),
+            current_bin: Some(&current_bin),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        let runtime = &report.checks.runtime;
+        assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
+        assert_eq!(runtime.status, "ok", "{node:?}: {:?}", report.findings);
+        assert!(
+            !report.findings.iter().any(|f| f.check == "runtime"),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
 }
 
 #[test]
@@ -494,7 +595,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let up_res = run_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -523,7 +623,6 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
     let chk_res = check_cli_update(
         &CliUpdateOptions {
             env: &env,
-            main: false,
             package_root: &fake_npm_pkg,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -619,7 +718,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let standalone_res = run_cli_update(
         &CliUpdateOptions {
             env: &standalone_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -650,7 +748,6 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     let launcher_res = run_cli_update(
         &CliUpdateOptions {
             env: &launcher_env,
-            main: false,
             package_root: &repo,
             current_bin: Some(&native_bin),
             home: Some(&home),
@@ -671,4 +768,549 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
         err2_str.contains("skips a Git checkout"),
         "expected git-checkout skip message, got: {err2_str}"
     );
+}
+
+#[test]
+fn pypi_native_launcher_update_names_the_python_tool_and_never_self_replaces() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fetch_same = |_url: &str| {
+        Ok(json!({
+            "tag_name": format!("v{BUNDLED_VERSION}"),
+            "assets": []
+        }))
+    };
+    let pip = tmp.path().join("venv");
+    let uv = tmp.path().join("uv-tools/pdd-cli");
+    fs::create_dir_all(&uv).unwrap();
+    fs::write(uv.join("uv-receipt.toml"), "[tool]\n").unwrap();
+    let pipx = tmp.path().join(".local/pipx/venvs/pdd-cli");
+    for (venv, hint) in [
+        (&pip, "pip install -U pdd-cli"),
+        (&uv, "uv tool upgrade pdd-cli"),
+        (&pipx, "pipx upgrade pdd-cli"),
+    ] {
+        let pkg = venv.join("lib/python3.12/site-packages/pdd_cli");
+        let native_bin = pkg.join("_bin/pdd");
+        write_fake_native_binary(&native_bin, b"\x7fELF");
+        fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let update = |launcher: Option<&str>| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "PDD_PACKAGE_ROOT".to_string(),
+                pkg.to_string_lossy().into_owned(),
+            );
+            if let Some(value) = launcher {
+                env.insert("PDD_LAUNCHER".to_string(), value.to_string());
+            }
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let res = run_cli_update(
+                &CliUpdateOptions {
+                    env: &env,
+                    package_root: &pkg,
+                    current_bin: Some(&native_bin),
+                    home: Some(&home),
+                    cwd: tmp.path(),
+                    state_home: Some(&tmp.path().join("state")),
+                    uid_override: None,
+                    fetch_override: Some(&fetch_same),
+                    spawn_override: None,
+                    skip_host_warnings: true,
+                    skip_delegated_setup: true,
+                },
+                &mut out,
+                &mut err,
+            );
+            (res.exit_code, String::from_utf8_lossy(&err).into_owned())
+        };
+
+        let (code, err) = update(Some("pypi-native"));
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains("a Python (PyPI) installation"), "{err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
+
+        // Run directly without the launcher, the wheel binary is still a PyPI install.
+        let (code, err) = update(None);
+        assert_eq!(code, 1, "stderr={err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "{err}");
+
+        // The same through a symlink outside the wheel (for example ~/.local/bin/pdd).
+        let link = venv.join("link-bin/pdd");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&native_bin, &link).unwrap();
+        let env = BTreeMap::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: tmp.path(),
+                current_bin: Some(&link),
+                home: Some(&home),
+                cwd: tmp.path(),
+                state_home: Some(&tmp.path().join("state")),
+                uid_override: None,
+                fetch_override: Some(&fetch_same),
+                spawn_override: None,
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8_lossy(&err);
+        assert_eq!(res.exit_code, 1, "symlink: {err}");
+        assert!(err.contains(&format!("Run `{hint}`")), "symlink: {err}");
+    }
+}
+
+#[test]
+fn npm_release_update_waits_for_publication_without_installing_source() {
+    use std::cell::RefCell;
+
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        _ => return,
+    };
+    for (current, registry, expected_spec, repair) in [
+        ("0.1.61", Some("0.1.61"), None, false),
+        (
+            "0.1.60",
+            Some("0.1.61"),
+            Some("@promptdriven/pdd@0.1.61"),
+            false,
+        ),
+        ("0.1.61", None, None, false),
+        ("0.1.62", Some("0.1.61"), None, false),
+        (
+            "0.1.63",
+            Some("0.1.63"),
+            Some("@promptdriven/pdd@0.1.63"),
+            true,
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version(current);
+        let native_bin = package
+            .join("node_modules/@promptdriven")
+            .join(format!("pdd-{platform}"))
+            .join("bin")
+            .join(binary);
+        let native_manifest = native_bin
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("package.json");
+        fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
+        let write_native_version = |version: &str| {
+            fs::write(&native_manifest, json!({"version": version}).to_string()).unwrap();
+        };
+        write_native_version(current);
+        let write_bin = |file: &[u8]| {
+            fs::write(&native_bin, file).unwrap();
+            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        if repair {
+            write_bin(b"\x7fELF");
+        } else {
+            write_bin(b"#!/bin/sh\nexit 0\n");
+        }
+
+        let calls = RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.63"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            calls.borrow_mut().push(args.to_vec());
+            let script = match args[0].as_str() {
+                "view" => {
+                    assert!(args.iter().any(|arg| arg == "@promptdriven/pdd@latest"));
+                    match registry {
+                        Some(version) => format!("printf '%s\\n' '\"{version}\"'"),
+                        None => "echo 'npm error code ETARGET' >&2; exit 1".into(),
+                    }
+                }
+                "install" => {
+                    assert_eq!(args.last().map(String::as_str), expected_spec);
+                    assert!(!args
+                        .iter()
+                        .any(|arg| arg.starts_with("--allow-git") || arg == "--force"));
+                    assert!(
+                        args.iter().any(|arg| arg == "--include=optional"),
+                        "{args:?}"
+                    );
+                    if repair {
+                        write_bin(b"#!/bin/sh\nexit 0\n");
+                    }
+                    write_version(registry.unwrap());
+                    write_native_version(registry.unwrap());
+                    "exit 0".into()
+                }
+                other => panic!("unexpected npm action {other}"),
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let warning = String::from_utf8(err).unwrap().to_ascii_lowercase();
+        assert_eq!(result.exit_code, 0, "{warning}");
+        if repair {
+            assert!(warning.is_empty(), "{warning}");
+            assert!(native_bin.is_file());
+            assert!(String::from_utf8(out).unwrap().contains("native engine"));
+        } else {
+            assert!(warning.contains("0.1.63") && warning.contains("publishing"));
+            assert!(warning.contains("try again") && warning.contains("few minutes"));
+        }
+        assert_eq!(result.cli_updated, expected_spec.is_some());
+        assert_eq!(
+            result.to_version.as_deref(),
+            if expected_spec.is_some() {
+                registry
+            } else {
+                Some(current)
+            }
+        );
+        assert_eq!(
+            calls.borrow().len(),
+            if expected_spec.is_some() { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn npm_release_update_reads_real_npm_view_replies_and_continues_past_unreadable_ones() {
+    // Saved stdout of `npm view -g --prefix P @promptdriven/pdd@latest version --json --prefer-online`
+    // from npm 10.9, 11.21 and 12.2.
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/npm-view-version");
+    let mut cases: Vec<(String, &str, &str)> = ["npm-10.json", "npm-11.json", "npm-12.json"]
+        .iter()
+        .map(|name| {
+            (
+                format!("cat '{}'", fixtures.join(name).display()),
+                "0.1.64",
+                "0.1.63",
+            )
+        })
+        .collect();
+    // Unreadable replies install the GitHub release and let npm report a real error.
+    for reply in [
+        "[]",
+        r#"["0.1.64","0.1.63"]"#,
+        "[64]",
+        r#"{"version":"0.1.64"}"#,
+    ] {
+        cases.push((format!("printf '%s\\n' '{reply}'"), "0.1.65", "0.1.63"));
+    }
+    cases.push((
+        "echo 'npm error code ECONNRESET' >&2; exit 1".into(),
+        "0.1.65",
+        "0.1.63",
+    ));
+    // Without a native engine, an unreadable reply repairs the installed version when it is current or newer.
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        _ => None,
+    };
+    if platform.is_some() {
+        cases.push(("printf '[]\\n'".into(), "0.1.65", "0.1.65"));
+        cases.push(("printf '[]\\n'".into(), "0.1.66", "0.1.66"));
+    }
+
+    for (view_script, installed, current) in cases {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version(current);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            calls.borrow_mut().push(args.to_vec());
+            let script = if args[0] == "view" {
+                view_script.clone()
+            } else {
+                if let Some(platform) =
+                    platform.filter(|_| args.iter().any(|a| a == "--include=optional"))
+                {
+                    let native = package.parent().unwrap().join(format!("pdd-{platform}"));
+                    write_fake_native_binary(&native.join("bin/pdd"), b"#!/bin/sh\n");
+                    fs::write(
+                        native.join("package.json"),
+                        json!({"version": installed}).to_string(),
+                    )
+                    .unwrap();
+                }
+                write_version(installed);
+                "exit 0".to_string()
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(result.exit_code, 0, "{view_script}\n{stderr}");
+        let calls = calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            ["view", "install"],
+            "{view_script}"
+        );
+        assert_eq!(
+            calls[1].last().map(String::as_str),
+            Some(format!("@promptdriven/pdd@{installed}").as_str()),
+            "{view_script}"
+        );
+        assert!(
+            calls[1].iter().any(|arg| arg == "--include=optional"),
+            "{view_script} from {current}"
+        );
+        assert_eq!(
+            result.to_version.as_deref(),
+            Some(installed),
+            "{view_script}"
+        );
+    }
+}
+
+// A PyPI wheel runs the native binary with no Node at all. Doctor must not ask for Node.
+#[test]
+fn doctor_on_pypi_native_install_never_requires_node() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let pkg = tmp.path().join("venv/lib/python3.12/site-packages/pdd_cli");
+    let native = pkg.join("_bin/pdd");
+    write_fake_native_binary(&native, b"\x7fELF");
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".to_string(),
+        tmp.path().join("venv/bin").to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        pkg.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+    for node in [None, Some("v18.19.0")] {
+        let report = collect_doctor_report(&DoctorOptions {
+            package_root: Some(&pkg),
+            current_bin: Some(&native),
+            cwd: &cwd,
+            env: &env,
+            home: Some(&home),
+            json: true,
+            check_login_shells: false,
+            probe_timeout_ms: Some(1000),
+            node_version: node,
+            system_roots: Some(&[]),
+            login_shells: Some(&[]),
+            uid_override: None,
+            spawn_override: None,
+        });
+        assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
+        let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
+        assert!(text.contains("native binary"), "{text}");
+        assert!(!text.contains("Node not found"), "{text}");
+        assert!(
+            !report.findings.iter().any(|f| f.message.contains("Node")
+                || f.remediation.as_deref().is_some_and(|r| r.contains("Node"))),
+            "{node:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+// An `omit=optional` npm config can leave the updated pdd without its platform package.
+// pdd update asks for it, and if it is still missing it stops with the exact fix.
+#[test]
+fn npm_update_requires_the_platform_package_after_install() {
+    use std::cell::RefCell;
+
+    let (platform, binary) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "pdd"),
+        ("linux", "aarch64") => ("linux-arm64", "pdd"),
+        ("macos", "x86_64") => ("darwin-x64", "pdd"),
+        ("macos", "aarch64") => ("darwin-arm64", "pdd"),
+        _ => return,
+    };
+    for native_version in [Some("0.1.65"), Some("0.1.64"), None] {
+        let tmp = tempdir().unwrap();
+        let package = tmp.path().join("lib/node_modules/@promptdriven/pdd");
+        fs::create_dir_all(&package).unwrap();
+        let metadata = package.join("package.json");
+        let write_version = |version: &str| {
+            fs::write(
+                &metadata,
+                json!({"name": "@promptdriven/pdd", "version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        write_version("0.1.64");
+        let native_dir = package
+            .join("node_modules/@promptdriven")
+            .join(format!("pdd-{platform}"));
+        let native_bin = native_dir.join("bin").join(binary);
+        let write_native = |version: &str| {
+            fs::create_dir_all(native_bin.parent().unwrap()).unwrap();
+            fs::write(
+                native_dir.join("package.json"),
+                json!({"version": version}).to_string(),
+            )
+            .unwrap();
+            fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_native("0.1.64");
+
+        let installs = RefCell::new(Vec::new());
+        let fetch = |_: &str| Ok(json!([{"tag_name": "v0.1.65"}]));
+        let spawn = |command: &str,
+                     args: &[String],
+                     cwd: &Path,
+                     env: &BTreeMap<String, String>,
+                     timeout| {
+            assert_eq!(command, "npm");
+            let script = match args[0].as_str() {
+                "view" => "printf '%s\\n' '\"0.1.65\"'".to_string(),
+                "install" => {
+                    installs.borrow_mut().push(args.to_vec());
+                    // npm replaces the package; with optional packages off it drops the native one.
+                    fs::remove_dir_all(&native_dir).unwrap();
+                    if let Some(version) = native_version {
+                        write_native(version);
+                    }
+                    write_version("0.1.65");
+                    "exit 0".into()
+                }
+                other => panic!("unexpected npm action {other}"),
+            };
+            run_direct_command("/bin/sh", &["-c".into(), script], cwd, env, timeout)
+        };
+        let state = tmp.path().join("state");
+        let env = BTreeMap::from([
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            ("PDD_STATE_DIR".into(), state.to_string_lossy().into_owned()),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = run_cli_update(
+            &CliUpdateOptions {
+                env: &env,
+                package_root: &package,
+                current_bin: None,
+                home: Some(tmp.path()),
+                cwd: tmp.path(),
+                state_home: Some(&state),
+                uid_override: None,
+                fetch_override: Some(&fetch),
+                spawn_override: Some(&spawn),
+                skip_host_warnings: true,
+                skip_delegated_setup: true,
+            },
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        let installs = installs.borrow();
+        assert_eq!(installs.len(), 1, "{installs:?}");
+        assert!(
+            installs[0].iter().any(|a| a == "--include=optional"),
+            "{installs:?}"
+        );
+        assert!(result.cli_updated);
+        if native_version == Some("0.1.65") {
+            assert_eq!(result.exit_code, 0, "{err}");
+        } else {
+            assert_eq!(result.exit_code, 1, "{err}");
+            assert!(err.contains("native package is missing"), "{err}");
+            assert!(
+                err.contains("@promptdriven/pdd@0.1.65 --include=optional"),
+                "{err}"
+            );
+        }
+    }
 }

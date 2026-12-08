@@ -227,7 +227,7 @@ pub fn classify_global_suite_trigger(
             };
         }
         if file.starts_with("bin/")
-            || file == "src/runtime-seam.mjs"
+            || file == "crates/pdd-runtime/src/client/mod.rs"
             || file == "prompts/cli/runtime-seam.prompt.md"
             || custom_core.contains(file)
         {

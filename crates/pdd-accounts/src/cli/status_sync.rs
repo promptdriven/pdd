@@ -30,7 +30,7 @@ use crate::wrappers::seat_visibility::summarize_codex_runtime_status;
 use crate::wrappers::session::{
     read_live_codex_runtime_leases_with_options, ReadLiveCodexLeasesOptions,
 };
-use pdd_infra::redact::redact_secrets;
+use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1215,7 +1215,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "profiles": active_auto_profiles,
             },
             "codex_runtime": runtime_summary.codex_runtime(),
-            "active": with_left_percent_active_map(current.active()),
+            "active": with_left_percent_active_map(current.active(), &[]),
             "cooling": current.cooling(),
             "reauth_required": reauth_required,
             "billing_issues": reset_summary.billing_issues(),
@@ -1225,8 +1225,9 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
             "accounts": normalized_accounts,
             "pending_invites": pending_invites,
         });
-        let raw = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-        return (0, redact_secrets(&raw, &[]));
+        let body = serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
+            .unwrap_or_else(|_| "{}".to_string());
+        return (0, body);
     }
 
     let message = render_status_sections(&StatusRenderContext {

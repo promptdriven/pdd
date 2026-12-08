@@ -2,9 +2,6 @@
 export default {
   env: {
     PDD_STATE_DIR: '{sandbox}/state',
-    PDD_CLI_CACHE_DIR: '{sandbox}/cache',
-    PDD_CLI_OFFLINE: '1',
-    PDD_CLI_IGNORE_CHECKOUT: '1',
     PDD_NO_UPDATE_CHECK: '1',
     PDD_RUNTIME_URL: 'http://127.0.0.1:1',
     PYTHONDONTWRITEBYTECODE: '1',

@@ -1,4 +1,4 @@
-// Import before production modules in focused tests. npm test preloads it too.
+// Import before production modules in focused tests. This keeps user state separate.
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import os, { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';

@@ -1,0 +1,704 @@
+//! Ports of the JS help and command-catalog tests to the real Rust `pdd` binary:
+//! `help-teaches-pdd` vectors, grouped root and family help, `-help` routing, unknown
+//! command names, the `pdd test` call budget, version flag misuse, removed-command pointers,
+//! "needs a Git repository" errors, the `pdd prove` base hint and grouped `--target code`
+//! skip reasons.
+
+use pdd_cli::catalog::{public_command_routes, OptionKind};
+use pdd_cli::{parse_argv, run_cli, OptionValue, RunCliOptions};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::{tempdir, TempDir};
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// An isolated HOME and a non-Git working folder for each run.
+struct Sandbox {
+    home: TempDir,
+    cwd: TempDir,
+}
+
+fn sandbox() -> Sandbox {
+    Sandbox {
+        home: tempdir().unwrap(),
+        cwd: tempdir().unwrap(),
+    }
+}
+
+fn pdd_in(cwd: &Path, home: &Path, args: &[&str]) -> Out {
+    let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("PDD_STATE_DIR", home.join("state"))
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn pdd(sb: &Sandbox, args: &[&str]) -> Out {
+    pdd_in(sb.cwd.path(), sb.home.path(), args)
+}
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_string()).collect()
+}
+
+fn js_fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test")
+        .join(rel)
+}
+
+fn assert_lines_fit(label: &str, text: &str, max: usize) {
+    for line in text.lines() {
+        assert!(
+            line.chars().count() <= max,
+            "{label}: line over {max} columns: {line:?}"
+        );
+    }
+}
+
+/// `test/help-teaches-pdd.vectors.test.mjs`: replay the approved Story vectors
+/// (`test/runtime/help-teaches-pdd.json`) on the real binary. The JS CLI always knew its
+/// package skill folder; the Rust CLI names the guide only when the /pdd skill is
+/// installed, so each run gets a HOME with the installed skill.
+#[test]
+fn help_teaches_pdd_vectors_replay_on_the_binary() {
+    let raw = fs::read_to_string(js_fixture("runtime/help-teaches-pdd.json")).unwrap();
+    let scenario: Value = serde_json::from_str(&raw).unwrap();
+    let steps = scenario["steps"].as_array().unwrap();
+    assert!(steps.len() >= 6);
+    let mut checked = 0;
+    for step in steps {
+        let id = step["step_id"].as_str().unwrap();
+        assert_eq!(step["operation"], "runPdd", "{id}");
+        let words: Vec<&str> = step["input"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        let sb = sandbox();
+        let skill = sb.home.path().join(".agents/skills/pdd");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        fs::write(skill.join("SKILL.md"), "# pdd\n").unwrap();
+        fs::write(skill.join("references/prompting.md"), "# guide\n").unwrap();
+        let out = pdd(&sb, &words);
+        let result = serde_json::json!({
+            "exit_code": out.code,
+            "stdout": out.stdout,
+            "stderr": out.stderr,
+        });
+        for check in step["checks"].as_array().unwrap() {
+            assert_eq!(check["target"], "result", "{id}");
+            let path = check["path"].as_str().unwrap();
+            let actual = result.pointer(path).unwrap();
+            let want = &check["value"];
+            let label = format!("{id} {path} {} {want}: {actual}", check["op"]);
+            match check["op"].as_str().unwrap() {
+                "equals" => assert_eq!(actual, want, "{label}"),
+                "contains" => assert!(
+                    actual.as_str().unwrap().contains(want.as_str().unwrap()),
+                    "{label}"
+                ),
+                "not_contains" => assert!(
+                    !actual.as_str().unwrap().contains(want.as_str().unwrap()),
+                    "{label}"
+                ),
+                other => panic!("unmapped op {other} in {id}"),
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 40, "only {checked} checks replayed");
+}
+
+/// `test/grouped-help.test.mjs` (3496): root help is the same for every alias, grouped in
+/// human-first order, short, and 80-column wrapped; `pdd help all` adds the plumbing tools.
+#[test]
+fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
+    let sb = sandbox();
+    let base = pdd(&sb, &[]);
+    assert_eq!(base.code, 0);
+    for alias in [
+        &["--help"][..],
+        &["-h"],
+        &["-help"],
+        &["help"],
+        &["help", "--help"],
+        &["help", "-h"],
+    ] {
+        let out = pdd(&sb, alias);
+        assert_eq!(out.code, 0, "{alias:?}");
+        assert_eq!(out.stderr, "", "{alias:?}");
+        assert_eq!(out.stdout, base.stdout, "{alias:?} differs from bare pdd");
+    }
+    let help = &base.stdout;
+    assert!(!help.contains('\x1b'));
+    assert!(help.len() < 4500, "root help is {} bytes", help.len());
+    assert!(help.lines().count() <= 55, "root help is too long");
+    assert_lines_fit("root help", help, 80);
+    assert!(help.starts_with("PDD: prompt-driven development"));
+    assert!(help.contains("Usage: pdd <PROMPT.md|STORY|.>"));
+
+    // Groups and the Quick start steps keep their order.
+    let order = |text: &str, needles: &[&str]| {
+        let mut prev = 0;
+        for needle in needles {
+            let pos = text[prev..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing or out of order"));
+            prev += pos + needle.len();
+        }
+    };
+    order(
+        help,
+        &[
+            "Quick start:",
+            "1. pdd setup",
+            "2. pdd doctor",
+            "3. pdd init",
+            "4. /pdd <task>",
+            "Core PDD workflow:",
+            "  pdd status [--files|--changed]",
+            "  pdd owner <file...>",
+            "  pdd lint [TARGET...] [--diff]",
+            "  pdd lint --ai [--diff]",
+            "  pdd test [STORY...]",
+            "  pdd <PROMPT.md|STORY|.>",
+            "  pdd prove [--base REF]",
+            "  pdd vector export [INPUT]",
+            "  pdd update",
+            "Product (pdd product --help):",
+            "Autopilot (pdd autopilot --help):",
+            "  pdd autopilot status",
+            "Cloud accounts (pdd accounts --help):",
+            "Help:",
+            "  pdd --version",
+            "  pdd help all",
+            "Run pdd <command> --help",
+        ],
+    );
+    let lower = help.to_lowercase();
+    for word in [
+        "simulat",
+        "pdd sim ",
+        "approve",
+        "pdd graph",
+        "pdd mcp",
+        "pdd jobs",
+    ] {
+        assert!(!lower.contains(word), "root help mentions {word:?}");
+    }
+    assert!(!help.contains("skills/pdd/SKILL.md"));
+
+    let all = pdd(&sb, &["help", "all"]);
+    assert_eq!((all.code, all.stderr.as_str()), (0, ""));
+    assert_eq!(all.stdout, pdd(&sb, &["--help", "--all"]).stdout);
+    assert_lines_fit("pdd help all", &all.stdout, 80);
+    for hidden in [
+        "pdd vector export",
+        "pdd mcp",
+        "pdd jobs",
+        "pdd completion bash|zsh",
+        "pdd -VV",
+    ] {
+        assert!(all.stdout.contains(hidden), "pdd help all lacks {hidden}");
+    }
+    for route in public_command_routes() {
+        let Some(word) = route.prefix.first() else {
+            continue;
+        };
+        if *word == "help" {
+            continue;
+        }
+        let needle = if word.starts_with('-') {
+            (*word).to_string()
+        } else {
+            format!("pdd {word}")
+        };
+        assert!(all.stdout.contains(&needle), "pdd help all lacks {needle}");
+    }
+}
+
+/// `test/grouped-help.test.mjs` (3496): every family help fits 80 columns, `--help --all`
+/// lists every catalog form, and the everyday pages stay short.
+#[test]
+fn family_help_fits_80_columns_and_lists_every_catalog_form() {
+    let sb = sandbox();
+    let unwrap = |text: &str| text.replace("|\n      ", "|").replace("\n      ", " ");
+    for family in [
+        "status",
+        "owner",
+        "test",
+        "lint",
+        "prove",
+        ".",
+        "setup",
+        "init",
+        "doctor",
+        "update",
+        "accounts",
+        "product",
+        "autopilot",
+        "metrics",
+    ] {
+        for tail in [&["--help"][..], &["--help", "--all"]] {
+            let mut words = vec![family];
+            words.extend_from_slice(tail);
+            let out = pdd(&sb, &words);
+            assert_eq!(out.code, 0, "{words:?}");
+            assert_eq!(out.stderr, "", "{words:?}");
+            assert_lines_fit(&format!("{words:?}"), &out.stdout, 80);
+            assert!(!out.stdout.to_lowercase().contains("simulat"), "{words:?}");
+        }
+        let full = unwrap(&pdd(&sb, &[family, "--help", "--all"]).stdout);
+        let forms: Vec<&str> = public_command_routes()
+            .iter()
+            .filter(|r| {
+                if family == "." {
+                    r.id == "try"
+                } else {
+                    r.prefix.first() == Some(&family)
+                }
+            })
+            .flat_map(|r| r.forms.iter().map(|f| f.form))
+            .collect();
+        assert!(!forms.is_empty(), "no catalog forms for {family}");
+        for form in forms {
+            assert!(
+                full.contains(&format!("  {form}\n")),
+                "{family} --help --all lacks {form}"
+            );
+        }
+    }
+
+    let test_help = pdd(&sb, &["test", "--help"]).stdout;
+    assert!(test_help.lines().count() <= 30);
+    assert_lines_fit("pdd test --help", &test_help, 79);
+    assert!(test_help.contains("pdd test --help --all"));
+    for (code, state) in [("3", "unknown"), ("4", "refused"), ("5", "not run")] {
+        let row = test_help
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{code} ")))
+            .unwrap_or_else(|| panic!("no exit {code} row"));
+        assert!(row.to_lowercase().contains(state), "{row}");
+    }
+    assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
+    let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
+    assert!(setup_help.contains("--skills-dir PATH"));
+    assert!(!setup_help.contains("--update"));
+    let start_help = pdd(&sb, &["autopilot", "start", "--help"]).stdout;
+    for flag in ["--mode observe|auto", "--provider NAME", "--once"] {
+        assert!(
+            start_help.contains(flag),
+            "autopilot start help lacks {flag}"
+        );
+    }
+    assert!(!start_help.contains("--engine"));
+
+    let bare = pdd(&sb, &["product"]);
+    assert_eq!((bare.code, bare.stderr.as_str()), (0, ""));
+    assert_eq!(bare.stdout, pdd(&sb, &["product", "--help"]).stdout);
+}
+
+/// `test/grouped-help.test.mjs`: `pdd mcp` refuses an interactive terminal with exit 2.
+#[test]
+fn mcp_refuses_an_interactive_terminal() {
+    let tmp = tempdir().unwrap();
+    let env = BTreeMap::from([("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string())]);
+    let opts = RunCliOptions {
+        cwd: tmp.path(),
+        env: &env,
+        package_root: None,
+        current_bin: None,
+        stdin_is_tty: true,
+        stdout_is_tty: true,
+        stderr_is_tty: false,
+    };
+    assert_eq!(run_cli(&argv(&["mcp"]), &opts), 2);
+}
+
+/// `test/cli-help-words.test.mjs`: `-help` works like `--help` after a command word, and an
+/// unknown command is named (without terminal control bytes) in the error.
+#[test]
+fn single_dash_help_routes_and_unknown_command_names_are_clean() {
+    let sb = sandbox();
+    for family in ["autopilot", "product"] {
+        let short = pdd(&sb, &[family, "-help"]);
+        assert_eq!(short.code, 0, "{family} -help");
+        assert_eq!(short.stdout, pdd(&sb, &[family, "--help"]).stdout);
+        assert!(short.stdout.contains(&format!("pdd {family}")));
+    }
+    for (word, shown) in [("install", "\"install\""), ("se\x1btup", "\"se tup\"")] {
+        let out = pdd(&sb, &[word]);
+        assert_eq!(out.code, 2, "{word:?}");
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.contains("Unknown command"), "{}", out.stderr);
+        assert!(out.stderr.contains(shown), "{}", out.stderr);
+        assert!(out.stderr.contains("pdd --help"), "{}", out.stderr);
+        assert!(!out.stderr.contains('\x1b'));
+    }
+}
+
+/// `test/command-catalog.test.mjs`: `pdd test --max-total-calls` (1..999999) and
+/// `--no-restart-replacement` parse and show in help; `setup --skills-dir --update`,
+/// `status --changed`, direct prompt runs and `--stop` parse; `sim`/`simulate` point to
+/// `pdd <PROMPT.md|STORY>`.
+#[test]
+fn test_call_budget_setup_status_and_direct_run_parse() {
+    let route = public_command_routes()
+        .iter()
+        .find(|r| r.id == "check")
+        .unwrap();
+    let budget = route
+        .options
+        .iter()
+        .find(|o| o.name == "--max-total-calls")
+        .unwrap();
+    assert_eq!(
+        budget.kind,
+        OptionKind::Integer {
+            min: 1,
+            max: 999999
+        }
+    );
+    assert!(route
+        .options
+        .iter()
+        .any(|o| o.name == "--no-restart-replacement" && o.kind == OptionKind::Flag));
+
+    let plan = parse_argv(
+        &argv(&[
+            "test",
+            "--journeys",
+            "checkout",
+            "--max-total-calls",
+            "40",
+            "--no-restart-replacement",
+        ]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(plan.local, "runtime-check");
+    assert_eq!(plan.operands, ["checkout"]);
+    assert_eq!(
+        plan.options
+            .get("--max-total-calls")
+            .and_then(|v| v.as_str()),
+        Some("40")
+    );
+    assert_eq!(
+        plan.options.get("--no-restart-replacement"),
+        Some(&OptionValue::Flag)
+    );
+    for ok in ["1", "999999"] {
+        assert!(parse_argv(&argv(&["test", "--max-total-calls", ok]), |_| None).is_ok());
+    }
+    let sb = sandbox();
+    for bad in ["0", "1000000", "abc"] {
+        let out = pdd(&sb, &["test", "--max-total-calls", bad]);
+        assert_eq!(out.code, 2, "--max-total-calls {bad}");
+        assert_eq!(out.stdout, "");
+    }
+    let all = pdd(&sb, &["test", "--help", "--all"]).stdout;
+    for needle in [
+        "--max-total-calls N",
+        "--no-restart-replacement",
+        "1..999999",
+    ] {
+        assert!(all.contains(needle), "test --help --all lacks {needle}");
+    }
+
+    let setup = parse_argv(
+        &argv(&["setup", "--yes", "--skills-dir", "/tmp/skills", "--update"]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(setup.local, "setup");
+    assert_eq!(
+        setup.options.get("--skills-dir").and_then(|v| v.as_str()),
+        Some("/tmp/skills")
+    );
+    assert!(setup.options.contains_key("--update") && setup.options.contains_key("--yes"));
+    let status = parse_argv(
+        &argv(&["status", "src/a.mjs", "--changed", "--json"]),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(
+        (status.local.as_str(), status.operands.clone()),
+        ("status", vec!["src/a.mjs".to_string()])
+    );
+    assert!(status.options.contains_key("--changed") && status.options.contains_key("--json"));
+    let init = parse_argv(&argv(&["init"]), |_| None).unwrap();
+    assert_eq!(init.local, "init");
+    for (words, operands, stop) in [
+        (
+            &["prompts/app.prompt.md"][..],
+            &["prompts/app.prompt.md"][..],
+            false,
+        ),
+        (&["--stop", "my-story"], &["my-story"], true),
+    ] {
+        let plan = parse_argv(&argv(words), |_| None).unwrap();
+        assert_eq!(plan.local, "runtime-try", "{words:?}");
+        assert_eq!(plan.operands, operands, "{words:?}");
+        assert_eq!(plan.options.contains_key("--stop"), stop, "{words:?}");
+    }
+    for removed in ["sim", "simulate"] {
+        let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert!(err.message.contains(&format!("pdd {removed} was removed")));
+        assert!(err.message.contains("pdd <PROMPT.md|STORY>"));
+    }
+}
+
+/// `test/interpreter-build.vectors.test.mjs`: misused version flags exit 2 with one usage
+/// line and print no version.
+#[test]
+fn version_flag_misuse_exits_2_without_output() {
+    let sb = sandbox();
+    for bad in [
+        &["-VVV"][..],
+        &["-VV", "extra"],
+        &["-V", "-V"],
+        &["--version", "--verbose"],
+        &["--version", "-VV"],
+    ] {
+        let out = pdd(&sb, bad);
+        assert_eq!(out.code, 2, "{bad:?}");
+        assert_eq!(out.stdout, "", "{bad:?}");
+        assert!(out.stderr.contains("pdd --help"), "{bad:?}: {}", out.stderr);
+        assert_eq!(out.stderr.lines().count(), 1, "{bad:?}");
+    }
+}
+
+/// `test/migration-0.2.0.test.mjs`: `pdd workflow ...` names /pdd, `pdd prove` and
+/// `pdd autopilot` instead of "Unknown command".
+#[test]
+fn removed_workflow_command_points_to_pdd_prove_and_autopilot() {
+    let sb = sandbox();
+    for words in [&["workflow", "status"][..], &["workflow"]] {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}");
+        assert_eq!(out.stdout, "");
+        for needle in [
+            "pdd workflow was removed",
+            "/pdd",
+            "pdd prove",
+            "pdd autopilot",
+        ] {
+            assert!(out.stderr.contains(needle), "{words:?}: {}", out.stderr);
+        }
+        assert!(!out.stderr.contains("Unknown command"));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// `test/cli-ux-polish.test.mjs`: `pdd prove`, `pdd test --target code` and
+/// `pdd test --blind-build` exit 2 outside Git with the same Fix line; `pdd prove` with no
+/// base branch prints the `--base` Fix hint.
+#[test]
+fn git_required_errors_and_prove_base_hint() {
+    let sb = sandbox();
+    for (words, name) in [
+        (&["prove"][..], "pdd prove"),
+        (&["test", "--target", "code"], "pdd test --target code"),
+        (&["test", "--blind-build"], "pdd test --blind-build"),
+    ] {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}");
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .starts_with(&format!("{name} needs a Git repository.")),
+            "{words:?}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("git init"), "{}", out.stderr);
+    }
+
+    let repo = tempdir().unwrap();
+    git(repo.path(), &["init", "-q", "-b", "feature-only"]);
+    fs::write(repo.path().join("README.md"), "# Demo\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+    let out = pdd_in(repo.path(), sb.home.path(), &["prove"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout
+            .contains("Fix: pdd prove --base <branch> (for example: pdd prove --base HEAD~1)"),
+        "{}",
+        out.stdout
+    );
+}
+
+/// `test/cli-ux-polish.test.mjs`: `pdd test --target code` passes in a repo with no commits
+/// (with a calm note), and repeated identical skip reasons collapse into one line with a
+/// hint and exit 5.
+#[test]
+fn target_code_notes_no_commits_and_groups_repeated_skip_reasons() {
+    let sb = sandbox();
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    for dir in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("prompts/app.prompt.md"), "# App\n\nPrints ok.\n").unwrap();
+    fs::write(
+        root.join("user_stories/demo.md"),
+        "# Demo\n\n## Acceptance criteria\n\n1. Prints ok.\n",
+    )
+    .unwrap();
+    let scenario = |steps: usize| {
+        let steps: Vec<Value> = (1..=steps)
+            .map(|n| {
+                serde_json::json!({
+                    "step_id": format!("s{n}"),
+                    "entry_path": "prompts/app.prompt.md",
+                    "operation": "main",
+                    "input": { "argv": [] },
+                    "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "ok\n" }]
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": "user_stories/demo.md",
+            "criteria": [{ "id": "AC1", "text": "Prints ok." }],
+            "initial_world": {}, "simulation": {}, "context": [],
+            "steps": steps,
+        })
+        .to_string()
+    };
+
+    fs::write(
+        root.join("pdd.json"),
+        r#"{"code":{"commands":{"prompts/app.prompt.md":"echo ok"}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("tests/demo.json"), scenario(1)).unwrap();
+    let pass = pdd_in(root, sb.home.path(), &["test", "--target", "code", "demo"]);
+    assert_eq!(pass.code, 0, "{}{}", pass.stdout, pass.stderr);
+    assert!(pass.stdout.starts_with("PASSED"), "{}", pass.stdout);
+    assert!(pass.stdout.contains("no commits"), "{}", pass.stdout);
+    assert!(pass.stderr.to_lowercase().contains("no commits yet"));
+
+    fs::write(root.join("pdd.json"), r#"{"code":{"commands":{}}}"#).unwrap();
+    fs::write(root.join("tests/demo.json"), scenario(3)).unwrap();
+    let skip = pdd_in(root, sb.home.path(), &["test", "--target", "code", "demo"]);
+    assert_eq!(skip.code, 5, "{}{}", skip.stdout, skip.stderr);
+    assert_eq!(
+        skip.stdout.matches("not run:").count(),
+        1,
+        "{}",
+        skip.stdout
+    );
+    assert!(skip.stdout.contains("3 steps not run:"), "{}", skip.stdout);
+    assert!(skip
+        .stdout
+        .contains("Hint: --target code is for stateless CLI prompts"));
+}
+
+/// `test/metrics.test.mjs`: the trusted `origin/main:WORKFLOW.md` `metrics:` block sets the
+/// `pdd metrics` window over machine.json, and an unknown key in it stops Autopilot with
+/// exit 2 naming the key.
+#[test]
+fn workflow_metrics_block_sets_metrics_window_and_bad_keys_stop_autopilot() {
+    let sb = sandbox();
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/my-service.git",
+        ],
+    );
+    let block = "metrics:\n  timezone: America/New_York\n  day_start: \"08:30\"\n  window: 48h\n  by: day\n  scope: autopilot\n";
+    let wf = pdd_autopilot::workflow::read_bundled_playbook("WORKFLOW.md")
+        .unwrap()
+        .replace("hooks:\n", &format!("{block}hooks:\n"));
+    let publish = |text: &str| {
+        fs::write(root.join("WORKFLOW.md"), text).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "workflow"]);
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    };
+    publish(&wf);
+    let machine = sb.home.path().join("machine.json");
+    fs::write(
+        &machine,
+        r#"{"metrics":{"timezone":"America/Los_Angeles","day_start":"09:00","weeks":3,"by":"week","scope":"all"}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(args)
+            .current_dir(root)
+            .env("HOME", sb.home.path())
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_MACHINE_CONFIG", &machine)
+            .env("PDD_AUTOPILOT_STATE_DIR", sb.home.path().join("state"))
+            .env_remove("GH_TOKEN")
+            .output()
+            .unwrap();
+        // A failing Autopilot command prints its JSON error on stderr.
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .or_else(|_| serde_json::from_slice(&out.stderr))
+            .unwrap_or(Value::Null);
+        (out.status.code().unwrap_or(-1), json)
+    };
+    let (code, m) = run(&["metrics", "--offline", "--json"]);
+    assert_eq!(code, 0, "{m}");
+    assert_eq!(m["repos"], serde_json::json!(["acme/my-service"]));
+    assert_eq!(m["scope"], "autopilot");
+    for (key, want) in [
+        ("timezone", "America/New_York"),
+        ("dayStart", "08:30"),
+        ("label", "48h"),
+        ("groupBy", "day"),
+    ] {
+        assert_eq!(m["window"][key], want, "window.{key}");
+    }
+
+    publish(&wf.replace("  scope: autopilot\n", "  scope: autopilot\n  target: 90\n"));
+    let (code, s) = run(&["autopilot", "status", "--json"]);
+    assert_eq!(code, 2, "{s}");
+    assert_eq!(s["error"], "unknown_key");
+    assert!(s["message"].as_str().unwrap().contains("metrics.target"));
+}

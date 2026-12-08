@@ -121,31 +121,6 @@ where
         if !is_candidate_short {
             continue;
         }
-        let has_explicit_story_path = obj
-            .get("story_path")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if parent_tests_prefix.is_some() && !has_explicit_story_path {
-            if let Some(sp) = paired_story {
-                if !sp.starts_with("user_stories/") {
-                    findings.push(
-                        RawFinding::new(
-                            rel_path,
-                            1,
-                            10,
-                            "pdd-no-story",
-                            "scenario",
-                            "error",
-                            format!(
-                                "{rel_path} is in a nested test directory and omits \"story_path\", so runtime preflight cannot pair it with \"{sp}\""
-                            ),
-                            Some(format!("Add \"story_path\": \"{sp}\" to {rel_path}")),
-                        )
-                        .with_rerun("pdd lint"),
-                    );
-                }
-            }
-        }
         if !needs_scenario_compile(&doc) {
             if let Some(r) = validate_scenario_integer_relations(&doc) {
                 let loc = if r.section().is_empty() {
@@ -256,7 +231,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nested_short_json_without_story_path_emits_pdd_no_story() {
+    fn nested_short_json_compiles_with_inferred_story_path() {
         let short_json = r#"{
             "entry_path": "prompts/app.prompt.md",
             "steps": [
@@ -277,8 +252,8 @@ mod tests {
             },
         );
         assert!(
-            findings.iter().any(|f| f.code == "pdd-no-story"),
-            "expected pdd-no-story for nested Short JSON, got: {findings:?}"
+            findings.is_empty(),
+            "nested Short JSON can infer its Story path: {findings:?}"
         );
     }
 

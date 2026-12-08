@@ -6,9 +6,11 @@
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::path::is_canonical_repo_path;
-use serde_json::{Map, Value};
+use regex::Regex;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::LazyLock;
 
 const MAX_EXPANDED_BYTES: usize = 10 * 1024 * 1024;
 
@@ -103,21 +105,13 @@ fn is_safe_contract_path(path: &str) -> bool {
 }
 
 fn slug_fragment(heading: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in heading.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    static PUNCTUATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\s_-]").unwrap());
+    static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    let heading = heading.to_lowercase();
+    SPACE
+        .replace_all(&PUNCTUATION.replace_all(&heading, ""), "-")
+        .into_owned()
 }
 
 struct MdSection {
@@ -126,61 +120,52 @@ struct MdSection {
 }
 
 fn parse_md_h3_sections(content: &str) -> Vec<MdSection> {
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
+    static HEADING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}(#{1,3})[ \t]+(.+?)[ \t]*$").unwrap());
+    static CLOSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+#+[ \t]*$").unwrap());
     let mut sections: Vec<MdSection> = Vec::new();
-    let mut cur_title: Option<String> = None;
-    let mut cur_blocks: Vec<String> = Vec::new();
-    let mut in_fence = false;
-    let mut fence_is_json = false;
-    let mut fence_buf = String::new();
+    let mut active_section: Option<usize> = None;
+    let mut fence: Option<(u8, usize, bool)> = None;
+    let mut lines = Vec::new();
 
-    for raw_line in content.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if !in_fence {
-                in_fence = true;
-                let lang = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
-                fence_is_json = lang == "json" || lang == "jsonc";
-                fence_buf.clear();
-            } else {
-                if fence_is_json && cur_title.is_some() {
-                    cur_blocks.push(fence_buf.clone());
+    for line in content.lines() {
+        let marker = FENCE.captures(line);
+        if let Some((ch, length, json)) = fence {
+            if marker.as_ref().is_some_and(|m| {
+                m[1].as_bytes()[0] == ch && m[1].len() >= length && m[2].trim().is_empty()
+            }) {
+                if let (true, Some(index)) = (json, active_section) {
+                    sections[index].blocks.push(lines.join("\n"));
                 }
-                in_fence = false;
-                fence_is_json = false;
-                fence_buf.clear();
+                fence = None;
+                lines.clear();
+            } else if json {
+                lines.push(line);
             }
             continue;
         }
-        if in_fence {
-            if fence_is_json {
-                fence_buf.push_str(line);
-                fence_buf.push('\n');
-            }
+        if let Some(marker) = marker {
+            fence = Some((
+                marker[1].as_bytes()[0],
+                marker[1].len(),
+                marker[2].trim() == "json",
+            ));
             continue;
         }
-        if let Some(rest) = line.strip_prefix("### ") {
-            if let Some(title) = cur_title.take() {
+        if let Some(heading) = HEADING.captures(line) {
+            active_section = if heading[1].len() == 3 {
+                let index = sections.len();
                 sections.push(MdSection {
-                    title,
-                    blocks: std::mem::take(&mut cur_blocks),
+                    title: CLOSING.replace(&heading[2], "").into_owned(),
+                    blocks: Vec::new(),
                 });
-            }
-            cur_title = Some(rest.trim().to_string());
-        } else if line.starts_with("# ") || line.starts_with("## ") {
-            if let Some(title) = cur_title.take() {
-                sections.push(MdSection {
-                    title,
-                    blocks: std::mem::take(&mut cur_blocks),
-                });
-            }
+                Some(index)
+            } else {
+                None
+            };
         }
-    }
-    if let Some(title) = cur_title {
-        sections.push(MdSection {
-            title,
-            blocks: cur_blocks,
-        });
     }
     sections
 }
@@ -510,9 +495,9 @@ impl<'a> Expander<'a> {
             };
             self.record_ref(origin, &canonical, "contract");
             let mut result_obj = expanded.as_object().cloned().unwrap_or_default();
-            for key in ["title", "description"] {
-                if let Some(v) = obj.remove(key) {
-                    result_obj.insert(key.to_string(), v);
+            for (key, v) in obj {
+                if matches!(key.as_str(), "title" | "description") {
+                    result_obj.insert(key, v);
                 }
             }
             let result = Value::Object(result_obj);
@@ -520,46 +505,34 @@ impl<'a> Expander<'a> {
             return Ok(result);
         }
 
-        // Recurse into JSON Schema child containers.
-        if let Some(Value::Object(props)) = obj.remove("properties") {
-            let mut out_props = Map::new();
-            for (k, v) in props {
-                let child_ptr = format!("{pointer}/properties/{}", escape_pointer_token(&k));
-                out_props.insert(k, self.expand_schema(v, &child_ptr, chain, originating)?);
+        // Recurse into JSON Schema child containers. Replace values in place, so every
+        // key keeps its position (like a JS assignment).
+        for container in ["properties", "$defs"] {
+            if let Some(Value::Object(children)) = obj.get_mut(container) {
+                for (k, v) in children.iter_mut() {
+                    let child_ptr = format!("{pointer}/{container}/{}", escape_pointer_token(k));
+                    *v = self.expand_schema(v.take(), &child_ptr, chain, originating)?;
+                }
             }
-            obj.insert("properties".to_string(), Value::Object(out_props));
         }
-        if let Some(items) = obj.remove("items") {
+        if let Some(items) = obj.get_mut("items") {
             let child_ptr = format!("{pointer}/items");
-            let expanded = self.expand_schema(items, &child_ptr, chain, originating)?;
-            obj.insert("items".to_string(), expanded);
+            *items = self.expand_schema(items.take(), &child_ptr, chain, originating)?;
         }
-        if let Some(addl) = obj.remove("additionalProperties") {
-            let expanded = if addl.is_object() {
-                let child_ptr = format!("{pointer}/additionalProperties");
-                self.expand_schema(addl, &child_ptr, chain, originating)?
-            } else {
-                addl
-            };
-            obj.insert("additionalProperties".to_string(), expanded);
+        if let Some(addl) = obj
+            .get_mut("additionalProperties")
+            .filter(|a| a.is_object())
+        {
+            let child_ptr = format!("{pointer}/additionalProperties");
+            *addl = self.expand_schema(addl.take(), &child_ptr, chain, originating)?;
         }
         for comb in ["anyOf", "oneOf", "allOf"] {
-            if let Some(Value::Array(arr)) = obj.remove(comb) {
-                let mut out_arr = Vec::with_capacity(arr.len());
-                for (idx, child) in arr.into_iter().enumerate() {
+            if let Some(Value::Array(arr)) = obj.get_mut(comb) {
+                for (idx, child) in arr.iter_mut().enumerate() {
                     let child_ptr = format!("{pointer}/{comb}/{idx}");
-                    out_arr.push(self.expand_schema(child, &child_ptr, chain, originating)?);
+                    *child = self.expand_schema(child.take(), &child_ptr, chain, originating)?;
                 }
-                obj.insert(comb.to_string(), Value::Array(out_arr));
             }
-        }
-        if let Some(Value::Object(defs)) = obj.remove("$defs") {
-            let mut out_defs = Map::new();
-            for (k, v) in defs {
-                let child_ptr = format!("{pointer}/$defs/{}", escape_pointer_token(&k));
-                out_defs.insert(k, self.expand_schema(v, &child_ptr, chain, originating)?);
-            }
-            obj.insert("$defs".to_string(), Value::Object(out_defs));
         }
 
         Ok(Value::Object(obj))
@@ -569,69 +542,45 @@ impl<'a> Expander<'a> {
         let Some(obj) = iface.as_object_mut() else {
             return Ok(());
         };
-        if let Some(ws) = obj.remove("world_schema") {
-            obj.insert(
-                "world_schema".to_string(),
-                self.expand_schema(ws, "/world_schema", &[], None)?,
-            );
+        // Replace values in place, so every key keeps its position (like JS).
+        if let Some(ws) = obj.get_mut("world_schema") {
+            *ws = self.expand_schema(ws.take(), "/world_schema", &[], None)?;
         }
-        if let Some(Value::Array(entries)) = obj.remove("entries") {
-            let mut out = Vec::with_capacity(entries.len());
-            for (i, mut entry) in entries.into_iter().enumerate() {
-                if let Some(eo) = entry.as_object_mut() {
+        if let Some(Value::Array(entries)) = obj.get_mut("entries") {
+            for (i, entry) in entries.iter_mut().enumerate() {
+                let Some(eo) = entry.as_object_mut() else {
+                    continue;
+                };
+                for slot in ["input_schema", "result_schema"] {
+                    if let Some(s) = eo.get_mut(slot) {
+                        let ptr = format!("/entries/{i}/{slot}");
+                        *s = self.expand_schema(s.take(), &ptr, &[], None)?;
+                    }
+                }
+                if let Some(Value::Array(errs)) = eo.get_mut("errors") {
+                    for (j, err_item) in errs.iter_mut().enumerate() {
+                        if let Some(s) = err_item.get_mut("schema") {
+                            let ptr = format!("/entries/{i}/errors/{j}/schema");
+                            *s = self.expand_schema(s.take(), &ptr, &[], None)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(resources)) = obj.get_mut("resources") {
+            for (i, res) in resources.iter_mut().enumerate() {
+                let Some(Value::Array(ops)) = res.get_mut("operations") else {
+                    continue;
+                };
+                for (j, op) in ops.iter_mut().enumerate() {
                     for slot in ["input_schema", "result_schema"] {
-                        if let Some(s) = eo.remove(slot) {
-                            let ptr = format!("/entries/{i}/{slot}");
-                            eo.insert(slot.to_string(), self.expand_schema(s, &ptr, &[], None)?);
+                        if let Some(s) = op.get_mut(slot) {
+                            let ptr = format!("/resources/{i}/operations/{j}/{slot}");
+                            *s = self.expand_schema(s.take(), &ptr, &[], None)?;
                         }
-                    }
-                    if let Some(Value::Array(errs)) = eo.remove("errors") {
-                        let mut out_errs = Vec::with_capacity(errs.len());
-                        for (j, mut err_item) in errs.into_iter().enumerate() {
-                            if let Some(erro) = err_item.as_object_mut() {
-                                if let Some(s) = erro.remove("schema") {
-                                    let ptr = format!("/entries/{i}/errors/{j}/schema");
-                                    erro.insert(
-                                        "schema".to_string(),
-                                        self.expand_schema(s, &ptr, &[], None)?,
-                                    );
-                                }
-                            }
-                            out_errs.push(err_item);
-                        }
-                        eo.insert("errors".to_string(), Value::Array(out_errs));
                     }
                 }
-                out.push(entry);
             }
-            obj.insert("entries".to_string(), Value::Array(out));
-        }
-        if let Some(Value::Array(resources)) = obj.remove("resources") {
-            let mut out = Vec::with_capacity(resources.len());
-            for (i, mut res) in resources.into_iter().enumerate() {
-                if let Some(ro) = res.as_object_mut() {
-                    if let Some(Value::Array(ops)) = ro.remove("operations") {
-                        let mut out_ops = Vec::with_capacity(ops.len());
-                        for (j, mut op) in ops.into_iter().enumerate() {
-                            if let Some(oo) = op.as_object_mut() {
-                                for slot in ["input_schema", "result_schema"] {
-                                    if let Some(s) = oo.remove(slot) {
-                                        let ptr = format!("/resources/{i}/operations/{j}/{slot}");
-                                        oo.insert(
-                                            slot.to_string(),
-                                            self.expand_schema(s, &ptr, &[], None)?,
-                                        );
-                                    }
-                                }
-                            }
-                            out_ops.push(op);
-                        }
-                        ro.insert("operations".to_string(), Value::Array(out_ops));
-                    }
-                }
-                out.push(res);
-            }
-            obj.insert("resources".to_string(), Value::Array(out));
         }
         Ok(())
     }
@@ -1213,7 +1162,7 @@ pub fn expand_source(
             let mut sim_rendered: Option<String> = None;
             let mut world_rendered: Option<String> = None;
             if let Some(obj) = doc.as_object_mut() {
-                if let Some(sim_ref) = obj.remove("$simulation") {
+                if let Some(sim_ref) = obj.get("$simulation").cloned() {
                     let Some(sim_str) = sim_ref.as_str() else {
                         return Err(exp.err(
                             "contract-invalid",
@@ -1234,9 +1183,9 @@ pub fn expand_source(
                     }
                     let (base, sim_layout) = exp.expand_simulation(sim_str, "/$simulation", &[])?;
                     let mut merged = base.as_object().cloned().unwrap_or_default();
-                    if let Some(Value::Object(local_sim)) = obj.remove("simulation") {
+                    if let Some(Value::Object(local_sim)) = obj.get("simulation") {
                         for (k, v) in local_sim {
-                            merged.insert(k, v);
+                            merged.insert(k.clone(), v.clone());
                         }
                     }
                     let merged_val = Value::Object(merged);
@@ -1247,10 +1196,18 @@ pub fn expand_source(
                         }
                         None => serde_json::to_string(&merged_val).unwrap_or_default(),
                     });
-                    obj.insert("simulation".to_string(), merged_val);
+                    // Like JS: `simulation` keeps its place, or takes the place of `$simulation`.
+                    let ref_index = obj.keys().position(|k| k == "$simulation").unwrap_or(0);
+                    obj.shift_remove("$simulation");
+                    if obj.contains_key("simulation") {
+                        obj.insert("simulation".to_string(), merged_val);
+                    } else {
+                        obj.shift_insert(ref_index, "simulation".to_string(), merged_val);
+                    }
                 }
-                if let Some(iw) = obj.remove("initial_world") {
-                    let (expanded_iw, seed_layout) = exp.expand_seed(iw, "/initial_world", &[])?;
+                if let Some(iw) = obj.get_mut("initial_world") {
+                    let (expanded_iw, seed_layout) =
+                        exp.expand_seed(iw.take(), "/initial_world", &[])?;
                     if seed_layout.is_some() {
                         world_rendered = Some(match seed_layout {
                             Some((ref raw_seed, ref base_val)) => {
@@ -1259,7 +1216,7 @@ pub fn expand_source(
                             None => serde_json::to_string(&expanded_iw).unwrap_or_default(),
                         });
                     }
-                    obj.insert("initial_world".to_string(), expanded_iw);
+                    *iw = expanded_iw;
                 }
             }
             if !exp.has_references() {

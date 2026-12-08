@@ -1,5 +1,6 @@
 //! Dispatch handlers for core authoring, lint, prove, test, and direct prompt execution commands.
 
+use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
@@ -12,32 +13,20 @@ use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
 use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
-use pdd_infra::redact::known_secret_values;
 use pdd_infra::redact::{cause_text, redact_secrets};
-use pdd_infra::subprocess::run_command_with_stdin;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_lint::ai_lint::{
-    build_adaptive_lint_prompt, build_ai_lint_target, collect_linked_manifest,
-    compute_ai_lint_cache_key, load_checklist_docs, pass1_json_schema, read_ai_lint_cache,
-    resolve_ai_lint_cache_dir, run_adaptive_ai_lint, select_review_checklists,
-    AdaptiveAiLintRequest, AiLintModelRunner,
-};
-use pdd_lint::runner::{run_local_lint_buffered, run_local_lint_with_no_git, LocalLintRequest};
+use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
-use pdd_runtime::ai_lint::{
-    build_readonly_agent_args, extract_json_object, normalize_readonly_provider,
-    prepare_readonly_sandbox, scrub_readonly_env,
-};
 use pdd_runtime::check::reconcile::is_valid_uuid;
 use pdd_runtime::check::render::{exit_for, render_text, summary_line};
 use pdd_runtime::client::state::BatchRow;
 use pdd_runtime::client::{is_terminal_job_state, RuntimeClient};
 use pdd_runtime::{
     run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose, run_target_both,
-    run_try_ext, BlindBuildOptions, CheckOptions, CheckOptionsExt, LiveLocalOptions, ServeOptions,
-    TargetBothOptions, TryOptions, TryOptionsExt,
+    run_try_ext, valid_browser_link, BlindBuildOptions, BrowserLinkKind, CheckOptions,
+    CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -402,409 +391,6 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     run_prove_with_options(&req, &prove_opts).exit_code
 }
 
-struct CliAiLintRunner<'a> {
-    provider: &'static str,
-    model: Option<&'a str>,
-    timeout_ms: u64,
-    env: &'a BTreeMap<String, String>,
-}
-
-impl CliAiLintRunner<'_> {
-    fn invoke_json(&self, prompt: &str) -> Result<Value, String> {
-        let scratch =
-            tempfile::tempdir().map_err(|e| format!("Failed to create AI lint temp dir: {e}"))?;
-        let (work_dir, output_file, policy_file) =
-            prepare_readonly_sandbox(scratch.path(), self.provider)?;
-        let (bin, args) = build_readonly_agent_args(
-            self.provider,
-            self.model,
-            true,
-            output_file.as_deref(),
-            policy_file.as_deref(),
-        )?;
-        let clean_env = scrub_readonly_env(self.env, self.provider);
-        let res = run_command_with_stdin(
-            &bin,
-            &args,
-            &work_dir,
-            &clean_env,
-            Some(prompt.as_bytes()),
-            self.timeout_ms,
-        );
-        if !res.ok() {
-            let detail = if res.stderr().trim().is_empty() {
-                res.stdout().trim()
-            } else {
-                res.stderr().trim()
-            };
-            return Err(format!(
-                "AI lint provider {} failed (exit {:?}): {}",
-                self.provider,
-                res.exit_code(),
-                detail
-            ));
-        }
-        let raw_text = output_file
-            .as_deref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| res.stdout().to_string());
-        let map = extract_json_object(&raw_text, |_| true)
-            .ok_or_else(|| "AI lint provider returned non-JSON output.".to_string())?;
-        Ok(Value::Object(map))
-    }
-}
-
-impl AiLintModelRunner for CliAiLintRunner<'_> {
-    fn run_pass1(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
-    }
-
-    fn run_verifier(&mut self, prompt: &str, _schema: &Value) -> Result<Value, String> {
-        self.invoke_json(prompt)
-    }
-}
-
-fn command_on_path(bin: &str, env: &std::collections::BTreeMap<String, String>) -> bool {
-    let Some(path_val) = env.get("PATH").filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    for dir in std::env::split_paths(path_val) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            for ext in [".exe", ".cmd", ".bat"] {
-                if dir.join(format!("{bin}{ext}")).is_file() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn resolve_auto_ai_provider(
-    env: &std::collections::BTreeMap<String, String>,
-) -> Option<&'static str> {
-    let in_claude = env.get("CLAUDECODE").is_some_and(|v| !v.trim().is_empty())
-        || env.iter().any(|(k, v)| {
-            k.to_ascii_uppercase().starts_with("CLAUDE_CODE_") && !v.trim().is_empty()
-        });
-    if in_claude && command_on_path("claude", env) {
-        return Some("claude");
-    }
-    let in_codex = env
-        .get("CODEX_THREAD_ID")
-        .is_some_and(|v| !v.trim().is_empty())
-        || env.iter().any(|(k, v)| {
-            k.to_ascii_uppercase().starts_with("CODEX_SANDBOX") && !v.trim().is_empty()
-        });
-    if in_codex && command_on_path("codex", env) {
-        return Some("codex");
-    }
-    let in_gemini = env.iter().any(|(k, v)| {
-        k.to_ascii_uppercase().starts_with("GEMINI_CLI_SESSION") && !v.trim().is_empty()
-    });
-    if in_gemini && command_on_path("gemini", env) {
-        return Some("gemini");
-    }
-    ["codex", "claude", "gemini"]
-        .into_iter()
-        .find(|cand| command_on_path(cand, env))
-}
-
-fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let provider_raw = opt_str(&plan.options, "--provider")
-        .or_else(|| opt_str(&plan.options, "--agent"))
-        .or_else(|| {
-            opts.env
-                .get("PDD_AI_LINT_PROVIDER")
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("auto");
-    let provider_lower = provider_raw.trim().to_ascii_lowercase();
-    let as_json = has_flag(&plan.options, "--json");
-    let resolved_provider: Option<&'static str> = match provider_lower.as_str() {
-        "auto" => resolve_auto_ai_provider(opts.env),
-        "pdd-codex" => command_on_path("codex", opts.env).then_some("codex"),
-        "pdd-claude" => command_on_path("claude", opts.env).then_some("claude"),
-        other => match normalize_readonly_provider(other) {
-            Ok(p) => command_on_path(p, opts.env).then_some(p),
-            Err(_) => {
-                write_stderr_safe(&format!(
-                    "Unsupported --provider value \"{provider_raw}\". Choose one of: auto, codex, claude, gemini, pdd-codex, pdd-claude, or an entry from ~/.config/pdd/agents.json.\n"
-                ));
-                return 2;
-            }
-        },
-    };
-
-    // Always run offline Tier-0 structural lint first (errors exit 1; invalid args exit 2).
-    let diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
-        OptionValue::Text(s) => Some(s.as_str()),
-        _ => None,
-    });
-    let base_ref = opt_str(&plan.options, "--base");
-    let mut off_out = String::new();
-    let mut off_err = String::new();
-    let offline_rc = run_local_lint_buffered(
-        &LocalLintRequest {
-            cwd: opts.cwd,
-            words: &plan.operands,
-            json: as_json,
-            diff: diff_opt,
-            base_ref,
-            run_commands: false,
-            trust_working_tree: false,
-            include_svg: true,
-            include_upstream: false,
-        },
-        &mut off_out,
-        &mut off_err,
-    );
-    if offline_rc != 0 {
-        if !off_out.is_empty() {
-            let _ = write_stdout_epipe_safe(&off_out);
-        }
-        if !off_err.is_empty() {
-            write_stderr_safe(&off_err);
-        }
-        return offline_rc;
-    }
-
-    let emit_pack = has_flag(&plan.options, "--ai-emit-pack");
-    let model = opt_str(&plan.options, "--model");
-    let real_root = fs::canonicalize(opts.cwd).unwrap_or_else(|_| opts.cwd.to_path_buf());
-    let allowed_files = discover_project(&real_root, false)
-        .map(|proj| proj.visible().to_vec())
-        .unwrap_or_default();
-    let candidate_paths: Vec<String> = if !plan.operands.is_empty() {
-        plan.operands.clone()
-    } else {
-        allowed_files
-            .iter()
-            .filter(|rel| {
-                rel.ends_with(".prompt.md")
-                    || rel.starts_with("user_stories/")
-                    || rel.ends_with("app-map.json")
-            })
-            .cloned()
-            .collect()
-    };
-    let targets: Vec<_> = candidate_paths
-        .iter()
-        .filter_map(|rel| build_ai_lint_target(&real_root, rel, false))
-        .collect();
-    let mode = if plan.options.contains_key("--diff") {
-        "diff"
-    } else {
-        "adaptive"
-    };
-    let secrets = known_secret_values(opts.env, &[]);
-    let cache_dir = resolve_ai_lint_cache_dir(opts.env);
-
-    if emit_pack {
-        let (manifest, graph_facts) = collect_linked_manifest(&real_root, &allowed_files, &targets);
-        let selected = select_review_checklists(mode, &targets, &manifest, &graph_facts, &[]);
-        let checklist_docs = load_checklist_docs(selected.checklists(), opts.package_root);
-        let prov_label = resolved_provider.unwrap_or(provider_lower.as_str());
-        let cache_key = compute_ai_lint_cache_key(
-            &real_root,
-            mode,
-            prov_label,
-            model,
-            1,
-            None,
-            &checklist_docs,
-            &targets,
-            &manifest,
-            &graph_facts,
-        );
-        let cached = cache_dir
-            .as_deref()
-            .and_then(|d| read_ai_lint_cache(d, &cache_key));
-        let prompt = build_adaptive_lint_prompt(
-            &targets,
-            &checklist_docs,
-            &manifest,
-            &graph_facts,
-            &secrets,
-        );
-        let pack = serde_json::json!({
-            "schema_version": "pdd.ai-lint-pack.v1",
-            "mode": mode,
-            "provider": prov_label,
-            "model": model,
-            "verify_min": 1,
-            "cache_key": cache_key,
-            "cache_hit": cached.is_some(),
-            "repo_root": real_root.to_string_lossy(),
-            "targets": targets.iter().map(|t| serde_json::json!({
-                "path": t.path,
-                "kind": t.kind,
-                "lines": t.lines,
-                "is_new": t.is_new,
-                "native_only": t.native_only,
-            })).collect::<Vec<_>>(),
-            "checklists": selected.checklists(),
-            "checklist_reasons": selected.reasons(),
-            "manifest": manifest,
-            "graph_facts": graph_facts,
-            "tier0_errors": [],
-            "prompt": prompt,
-            "json_schema": pass1_json_schema(),
-        });
-        if let Ok(encoded) = serde_json::to_string_pretty(&pack) {
-            let _ = write_stdout_epipe_safe(&format!(
-                "{encoded}
-"
-            ));
-        }
-        return 0;
-    }
-
-    let Some(provider) = resolved_provider else {
-        if as_json {
-            let payload = serde_json::json!({
-                "schema_version": "pdd.ai-lint.v2",
-                "ok": true,
-                "exit_code": 0,
-                "ai_status": "unavailable",
-                "provider": provider_lower,
-                "findings": [],
-                "note": "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0).",
-            });
-            if let Ok(encoded) = serde_json::to_string_pretty(&payload) {
-                let _ = write_stdout_epipe_safe(&format!("{encoded}\n"));
-            }
-        } else {
-            if !off_out.is_empty() {
-                let _ = write_stdout_epipe_safe(&off_out);
-            }
-            write_stderr_safe(
-                "Note: No supported AI CLI provider (codex, claude, gemini) found on PATH; skipping advisory AI lint.\n",
-            );
-        }
-        return 0;
-    };
-
-    let timeout_min = opt_str(&plan.options, "--timeout")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(10);
-    let mut runner = CliAiLintRunner {
-        provider,
-        model,
-        timeout_ms: timeout_min.saturating_mul(60_000),
-        env: opts.env,
-    };
-    let res = run_adaptive_ai_lint(
-        &AdaptiveAiLintRequest {
-            real_root: &real_root,
-            package_root: opts.package_root,
-            allowed_files: &allowed_files,
-            targets: &targets,
-            changed_support_files: &[],
-            mode,
-            provider,
-            model,
-            verify_min: 1,
-            use_cache: cache_dir.is_some(),
-            cache_dir: cache_dir.as_deref(),
-            workspace_policy: None,
-            secrets: &secrets,
-        },
-        &mut runner,
-    );
-    if as_json {
-        let (manifest_val, graph_facts_val) =
-            collect_linked_manifest(&real_root, &allowed_files, &targets);
-        let selected_info =
-            select_review_checklists(mode, &targets, &manifest_val, &graph_facts_val, &[]);
-        let ai_status = if res.error.is_some() {
-            "unavailable"
-        } else {
-            "ok"
-        };
-        let summary_line = if res.findings.is_empty() {
-            format!(
-                "AI lint OK ({}, {} checklist(s), 0 findings).",
-                res.provider,
-                res.checklists.len()
-            )
-        } else {
-            format!(
-                "AI lint: {} finding(s) ({}, {} checklist(s)).",
-                res.findings.len(),
-                res.provider,
-                res.checklists.len()
-            )
-        };
-        let payload = serde_json::json!({
-            "schema_version": "pdd.ai-lint.v2",
-            "ok": res.ok,
-            "exit_code": res.exit_code,
-            "advisory_only": true,
-            "ai_status": ai_status,
-            "ai_warning": res.error,
-            "cached": res.cache_hit,
-            "cache_key": res.cache_key,
-            "mode": res.mode,
-            "provider": res.provider,
-            "provider_mode": "local",
-            "model": model,
-            "checklists": res.checklists,
-            "checklist_reasons": selected_info.reasons(),
-            "targets": targets.iter().map(|t| serde_json::json!({
-                "path": t.path,
-                "kind": t.kind,
-                "lines": t.lines,
-                "is_new": t.is_new,
-                "native_only": t.native_only,
-            })).collect::<Vec<_>>(),
-            "manifest": manifest_val,
-            "graph_facts": graph_facts_val,
-            "tier0_errors": [],
-            "findings": res.findings,
-            "funnel": {
-                "raw_candidates": res.raw_candidates,
-                "quote_verified": res.quote_verified,
-                "quote_dropped": res.quote_dropped,
-                "verifier_ran": res.verifier_ran,
-                "verifier_kept": res.verifier_kept,
-                "verifier_dropped": res.verifier_dropped,
-                "cap7_dropped": res.cap7_dropped,
-            },
-            "warnings": [],
-            "summary_line": summary_line,
-        });
-        if let Ok(encoded) = serde_json::to_string_pretty(&payload) {
-            let _ = write_stdout_epipe_safe(&format!("{encoded}\n"));
-        }
-    } else if let Some(ref err) = res.error {
-        write_stderr_safe(&format!("Note: AI lint unavailable/incomplete: {err}\n"));
-    } else if res.findings.is_empty() {
-        let _ = write_stdout_epipe_safe(&format!(
-            "AI lint OK ({}, {} checklist(s), 0 findings).\n",
-            res.provider,
-            res.checklists.len()
-        ));
-    } else {
-        for f in &res.findings {
-            let _ = write_stdout_epipe_safe(&format!(
-                "[{}] {}:{}: {} — {}\n",
-                f.severity, f.file, f.line, f.checklist, f.message
-            ));
-        }
-    }
-    // Advisory: exits 0 on AI warnings or unavailable provider (offline errors already returned 1).
-    0
-}
-
 pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     if LINT_FORBIDDEN_TEST_FLAGS
         .iter()
@@ -937,7 +523,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         include_svg: true,
         include_upstream: false,
     };
-    run_local_lint_with_no_git(&req, no_git)
+    run_local_lint_with_options(&req, no_git, has_flag(&plan.options, "--metrics"))
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1305,7 +891,9 @@ fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> 
                             .get("report_url")
                             .or_else(|| result.and_then(|r| r.get("report_url")))
                             .and_then(Value::as_str)
-                            .map(String::from);
+                            .and_then(|u| {
+                                valid_browser_link(u, client.origin(), BrowserLinkKind::Report)
+                            });
                         row.engine_sha = doc
                             .get("engine_sha")
                             .and_then(Value::as_str)

@@ -6,16 +6,25 @@ use crate::check::reconcile::{
     is_valid_batch_id, is_valid_uuid, reconcile_check_batch, reconcile_check_receipt,
     reconcile_stale_reservations,
 };
-use crate::check::render::{self, outcome_exit_code, render_json, render_text};
+use crate::check::render::{
+    self, outcome_exit_code, render_json, render_json_with_meta, render_text, CheckJsonMeta,
+    CheckRowMeta,
+};
 use crate::check::CheckOptions;
 use crate::client::archive::{
     capture_source, compute_story_dependency_closure, CaptureSourceOptions, CapturedSource,
 };
 use crate::client::auth::resolve_runtime_state_dir;
-use crate::client::state::{load_batch, load_batch_summary, load_repo_state, save_batch, BatchRow};
-use crate::client::{is_terminal_job_state, RuntimeClient};
+use crate::client::state::{
+    load_batch, load_batch_summary, load_repo_state, load_run_receipt, save_batch,
+    save_batch_summary, save_run_receipt, BatchRecord, BatchRow,
+};
+use crate::client::{is_terminal_job_state, valid_browser_link, BrowserLinkKind, RuntimeClient};
+use pdd_core::discovery::preflight::PreflightCache;
 use pdd_core::discovery::scenario_cmds::{lint_short_scenario_files, normalize_selection_words};
-use pdd_core::discovery::{discover_project, select_tests, DiscoveredProject, MatchedTest};
+use pdd_core::discovery::{
+    contract_cap_refusals, discover_project, select_tests, DiscoveredProject, MatchedTest,
+};
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -23,6 +32,7 @@ use pdd_lint::rules::{lint_repo_project, ProjectLintRequest};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
 fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
@@ -32,6 +42,37 @@ fn format_size(bytes: usize) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+pub(crate) fn contract_cap_exit(
+    found: &DiscoveredProject,
+    test: &MatchedTest,
+    preflight: &mut PreflightCache,
+    opts: &CheckOptions,
+) -> Option<i32> {
+    if opts.lint_only {
+        return None;
+    }
+    let cap = contract_cap_refusals(found, test, preflight);
+    let first = cap.first()?;
+    if opts.json {
+        let payload = serde_json::json!({
+            "schema_version": "pdd.check.v1",
+            "exit_code": 4,
+            "rows": [],
+            "reason": { "code": first.code(), "message": first.message() },
+            "problems": cap.iter().map(|problem| problem.message()).collect::<Vec<_>>(),
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+    } else {
+        write_stderr_safe(&format!(
+            "{}: {}: {}\n",
+            test.path(),
+            first.code(),
+            first.message()
+        ));
+    }
+    Some(4)
 }
 
 pub(crate) fn run_files_preview(
@@ -46,6 +87,7 @@ pub(crate) fn run_files_preview(
     let mut broken_count = 0usize;
     let mut preview_rows: Vec<Value> = Vec::with_capacity(selected.len());
     let mut sendable_paths: Vec<String> = Vec::new();
+    let mut preflight = PreflightCache::default();
     for t in selected {
         if let Some(err) = t.error() {
             broken_count += 1;
@@ -69,6 +111,21 @@ pub(crate) fn run_files_preview(
                 "reason": { "code": "broken-test", "message": msg },
             }));
         } else {
+            let cap = contract_cap_refusals(found, t, &mut preflight);
+            if let Some(first) = cap.first() {
+                broken_count += 1;
+                preview_rows.push(serde_json::json!({
+                    "test": t.path(),
+                    "story": t.story(),
+                    "state": "not run",
+                    "unsent": true,
+                    "refusals": cap.iter().map(|problem| serde_json::json!({
+                        "code": problem.code(), "message": problem.message(), "hint": problem.hint(),
+                    })).collect::<Vec<_>>(),
+                    "reason": { "code": first.code(), "message": first.message() },
+                }));
+                continue;
+            }
             sendable_paths.push(t.path().to_string());
             let plan = build_binding_plan(real_root, found, t);
             let steps: Vec<Value> = t
@@ -438,10 +495,15 @@ pub(crate) fn run_read_mode(
                                 calls: doc.get("usage").and_then(|u| u.get("calls")).cloned(),
                                 accounting_complete: Some(is_terminal_job_state(state)),
                                 seconds: None,
-                                report_url: doc
-                                    .get("report_url")
-                                    .and_then(Value::as_str)
-                                    .map(String::from),
+                                report_url: doc.get("report_url").and_then(Value::as_str).and_then(
+                                    |u| {
+                                        valid_browser_link(
+                                            u,
+                                            client.origin(),
+                                            BrowserLinkKind::Report,
+                                        )
+                                    },
+                                ),
                                 engine_sha: doc
                                     .get("engine_sha")
                                     .and_then(Value::as_str)
@@ -476,13 +538,9 @@ pub(crate) fn run_read_mode(
                                 recovery_state: None,
                                 binding_plan: None,
                             };
-                            let out = render_text(
-                                &[row],
-                                None,
-                                doc.get("report_url").and_then(Value::as_str),
-                                opts.details,
-                                &[],
-                            );
+                            let valid_rep = row.report_url.clone();
+                            let out =
+                                render_text(&[row], None, valid_rep.as_deref(), opts.details, &[]);
                             let _ = write_stdout_epipe_safe(&out);
                         }
                         let st = doc
@@ -539,90 +597,148 @@ pub(crate) fn run_read_mode(
         return code;
     }
 
-    let has_open = record
-        .rows
-        .iter()
-        .any(|r| !is_terminal_job_state(&r.state) && !r.request_ids.is_empty());
-    if has_open {
-        if let Ok(client) = RuntimeClient::from_env(env) {
-            let mut updated = false;
-            for row in &mut record.rows {
-                if is_terminal_job_state(&row.state) {
+    sanitize_batch_report_links(&mut record);
+
+    let batch_deadline = opts.batch_deadline(Instant::now());
+    let mut updated = false;
+    let mut access_exit = None;
+    if record.rows.iter().any(|row| open_request_id(row).is_some()) {
+        let client = match RuntimeClient::from_env(env) {
+            Ok(client) => client,
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message()));
+                return err.exit_code();
+            }
+        };
+        let origin = record
+            .origin
+            .get_or_insert_with(|| client.origin().to_owned());
+        for row in &mut record.rows {
+            let Some(req_id) = open_request_id(row).map(str::to_owned) else {
+                continue;
+            };
+            let mut doc = match client.wait_for_run_checked(
+                &req_id,
+                Some(if record.intent == "lint" {
+                    "lint"
+                } else {
+                    "check"
+                }),
+                None,
+                opts.run_deadline(Instant::now(), batch_deadline),
+                opts.poll_ms,
+                false,
+                false,
+                |_, _| {},
+            ) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    let has_saved_diagnosis = [&row.reason, &row.reason_code]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| !value.trim().is_empty());
+                    if err.code() != "run-not-found"
+                        || row.state != "unknown"
+                        || !has_saved_diagnosis
+                    {
+                        row.reason_code = Some(err.code().to_owned());
+                        row.reason = Some(err.message().to_owned());
+                    }
+                    updated = true;
+                    if err.exit_code() == 5 {
+                        // Access errors apply to the whole runtime connection.
+                        access_exit = Some(err.exit_code());
+                        break;
+                    }
                     continue;
                 }
-                if let Some(req_id) = row.request_ids.last().cloned() {
-                    if let Ok(reply) = client.poll_run(&req_id, None, false, |_| {}) {
-                        if let Some(doc) = reply.json() {
-                            if let Some(st) = doc.get("state").and_then(Value::as_str) {
-                                row.state = st.to_string();
-                                if let Some(calls) = doc.get("usage").and_then(|u| u.get("calls")) {
-                                    row.calls = Some(calls.clone());
-                                }
-                                if let Some(fc) = doc
-                                    .get("result")
-                                    .and_then(|r| r.get("failed_checks"))
-                                    .and_then(Value::as_array)
-                                {
-                                    row.failed_checks = Some(fc.clone());
-                                }
-                                if let Some(ch) = doc
-                                    .get("result")
-                                    .and_then(|r| r.get("checks"))
-                                    .and_then(Value::as_array)
-                                {
-                                    row.checks = Some(ch.clone());
-                                }
-                                updated = true;
-                            }
-                        }
-                    }
-                }
+            };
+            if let Some(job) = doc.as_object_mut() {
+                job.entry("requestId")
+                    .or_insert_with(|| Value::String(req_id.clone()));
             }
-            if updated {
-                let _ = save_batch(&state_dir, &record);
+            if let Err(err) = save_run_receipt(&state_dir, &record.batch, &req_id, &doc) {
+                write_stderr_safe(&format!("{err}\n"));
+                continue;
             }
+            row.state = doc["state"].as_str().unwrap_or("unknown").to_owned();
+            row.reason_code = doc
+                .pointer("/reason/code")
+                .and_then(Value::as_str)
+                .map(String::from);
+            row.reason = doc["reason"]
+                .as_str()
+                .or_else(|| doc.pointer("/reason/message").and_then(Value::as_str))
+                .map(String::from);
+            row.report_url = doc["report_url"]
+                .as_str()
+                .or_else(|| doc.pointer("/result/report_url").and_then(Value::as_str))
+                .and_then(|url| valid_browser_link(url, client.origin(), BrowserLinkKind::Report))
+                .and_then(|url| safe_report_url(Some(&url), Some(origin)));
+            row.calls = doc.pointer("/usage/calls").cloned();
+            row.accounting_complete = doc
+                .pointer("/usage/accounting_complete")
+                .and_then(Value::as_bool)
+                .or_else(|| Some(row.calls.as_ref().and_then(Value::as_u64).is_some()));
+            row.failed_checks = doc
+                .pointer("/result/failed_checks")
+                .and_then(Value::as_array)
+                .cloned();
+            row.checks = doc
+                .pointer("/result/checks")
+                .and_then(Value::as_array)
+                .cloned();
+            row.refusals = doc
+                .pointer("/result/refusals")
+                .and_then(Value::as_array)
+                .cloned();
+            updated = true;
+        }
+    }
+    if updated {
+        record.report_url = super::batch_report_url(&record.rows).map(str::to_owned);
+        if let Err(err) = save_batch(&state_dir, &record) {
+            write_stderr_safe(&format!("{err}\n"));
         }
     }
 
-    let exit_code = outcome_exit_code(&record.rows);
-    let out = if opts.json {
-        let mut read_warnings = Vec::new();
-        for row in &record.rows {
-            if let Some(ref cwarns) = row.clause_warnings {
-                for cw in cwarns {
-                    let entry = format!("{}: {cw}", row.test);
-                    if !read_warnings.contains(&entry) {
-                        read_warnings.push(entry);
-                    }
-                }
-            }
-        }
-        if let Some(mut saved) = load_batch_summary(&state_dir, &record.batch) {
-            if let Some(obj) = saved.as_object_mut() {
-                obj.insert("exit_code".to_string(), Value::Number(exit_code.into()));
-            }
-            let raw_saved = serde_json::to_string(&saved).unwrap_or_else(|_| {
-                render_json(
-                    &record.rows,
-                    Some(&record.batch),
-                    record.report_url.as_deref(),
-                    &read_warnings,
-                )
+    let exit_code = access_exit.unwrap_or_else(|| outcome_exit_code(&record.rows));
+    let read_json = (updated || opts.json).then(|| {
+        let saved = load_batch_summary(&state_dir, &record.batch);
+        let current = saved
+            .as_ref()
+            .and_then(|summary| summary["rows"].as_array())
+            .is_some_and(|rows| {
+                rows.len() == record.rows.len()
+                    && rows.iter().zip(&record.rows).all(|(summary, row)| {
+                        summary["test"].as_str() == Some(&row.test)
+                            && summary["state"].as_str() == Some(&row.state)
+                    })
             });
-            crate::check::uncited::attach_uncited_to_json(
-                &raw_saved, exit_code, &state_dir, real_root,
-            )
-        } else {
-            let raw_json = render_json(
-                &record.rows,
-                Some(&record.batch),
-                record.report_url.as_deref(),
-                &read_warnings,
-            );
-            crate::check::uncited::attach_uncited_to_json(
-                &raw_json, exit_code, &state_dir, real_root,
-            )
+        let refresh = updated || (saved.is_some() && !current);
+        let raw_json = match saved {
+            Some(mut summary) if !refresh => {
+                sanitize_saved_report_links(&mut summary, record.origin.as_deref());
+                summary.to_string()
+            }
+            saved => render_saved_batch(&record, saved.as_ref(), &state_dir, real_root),
+        };
+        let output = crate::check::uncited::attach_uncited_to_json(
+            &raw_json, exit_code, &state_dir, real_root,
+        );
+        let Ok(mut summary) = serde_json::from_str::<Value>(&output) else {
+            return output;
+        };
+        summary["exit_code"] = Value::from(exit_code);
+        if refresh {
+            if let Err(err) = save_batch_summary(&state_dir, &record.batch, &summary) {
+                write_stderr_safe(&format!("{err}\n"));
+            }
         }
+        summary.to_string()
+    });
+    let out = if opts.json {
+        format!("{}\n", read_json.unwrap_or_default().trim_end())
     } else {
         let base_text = render_text(
             &record.rows,
@@ -642,6 +758,131 @@ pub(crate) fn run_read_mode(
     };
     let _ = write_stdout_epipe_safe(&out);
     exit_code
+}
+
+pub(super) fn sanitize_batch_report_links(record: &mut BatchRecord) {
+    let origin = record.origin.as_deref();
+    record.report_url = safe_report_url(record.report_url.as_deref(), origin);
+    for row in &mut record.rows {
+        row.report_url = safe_report_url(row.report_url.as_deref(), origin);
+    }
+}
+
+fn safe_report_url(url: Option<&str>, origin: Option<&str>) -> Option<String> {
+    valid_browser_link(url?, origin?, BrowserLinkKind::Report)
+}
+
+pub(super) fn sanitize_saved_report_links(summary: &mut Value, origin: Option<&str>) {
+    if let Some(summary) = summary.as_object_mut() {
+        let url = safe_report_url(summary.get("report_url").and_then(Value::as_str), origin);
+        if let Some(url) = url {
+            summary.insert("report_url".to_owned(), Value::String(url));
+        } else {
+            summary.remove("report_url");
+        }
+        if let Some(rows) = summary.get_mut("rows").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(url) = row.get_mut("report_url") {
+                    *url = Value::from(safe_report_url(url.as_str(), origin));
+                }
+            }
+        }
+    }
+}
+
+fn open_request_id(row: &BatchRow) -> Option<&str> {
+    if row.state != "unknown" && is_terminal_job_state(&row.state) {
+        return None;
+    }
+    row.request_ids
+        .last()
+        .map(String::as_str)
+        .filter(|id| is_valid_uuid(id))
+}
+
+fn render_saved_batch(
+    record: &BatchRecord,
+    saved: Option<&Value>,
+    state_dir: &Path,
+    root: &Path,
+) -> String {
+    let mut warnings: Vec<String> = saved
+        .and_then(|summary| summary["warnings"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    for row in &record.rows {
+        for warning in row.clause_warnings.iter().flatten() {
+            let warning = format!("{}: {warning}", row.test);
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
+    let Some(saved) = saved.filter(|summary| summary["check_plan"].is_object()) else {
+        return render_json(
+            &record.rows,
+            Some(&record.batch),
+            record.report_url.as_deref(),
+            &warnings,
+        );
+    };
+
+    let row_meta = record
+        .rows
+        .iter()
+        .map(|row| {
+            let old_row = saved["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["test"].as_str() == Some(&row.test));
+            let field = |key| old_row.and_then(|item| item.get(key)).cloned();
+            (
+                row.test.clone(),
+                CheckRowMeta {
+                    binding_plan: field("binding_plan"),
+                    compatibility: field("compatibility"),
+                    client_advice: field("client_advice"),
+                    job_doc: row
+                        .request_ids
+                        .last()
+                        .filter(|id| is_valid_uuid(id))
+                        .and_then(|id| load_run_receipt(state_dir, &record.batch, id)),
+                    dependency_closure: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let full = saved["check_plan"]["full"].as_bool().unwrap_or(false);
+    let rendered = render_json_with_meta(
+        &record.rows,
+        Some(&record.batch),
+        &warnings,
+        &CheckJsonMeta {
+            repo: root,
+            source_sha256: record.source_sha256.as_deref(),
+            coverage: saved["coverage"].clone(),
+            max_calls_override: record.max_calls,
+            max_total_calls: record.max_total_calls,
+            full,
+            explicit_selection: !full,
+            row_meta: &row_meta,
+        },
+    );
+    let Ok(mut summary) = serde_json::from_str::<Value>(&rendered) else {
+        return rendered;
+    };
+    summary["check_plan"] = saved["check_plan"].clone();
+    if let Some(selection) = saved.get("check_selection") {
+        summary["check_selection"] = selection.clone();
+    }
+    if let Some(url) = &record.report_url {
+        summary["report_url"] = Value::String(url.clone());
+    }
+    summary.to_string()
 }
 
 pub(crate) fn run_reconcile_mode(

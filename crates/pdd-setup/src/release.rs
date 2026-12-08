@@ -145,6 +145,8 @@ pub struct ReleaseNoticeOptions<'a> {
     pub state_home: Option<&'a Path>,
     pub now_ms: Option<i64>,
     pub fetch_override: Option<Option<ReleaseFetchFn<'a>>>,
+    /// Command shown in the notice; `None` means `pdd update`.
+    pub update_command: Option<&'a str>,
 }
 
 pub fn check_release_notice(opts: &ReleaseNoticeOptions<'_>) -> Option<String> {
@@ -247,8 +249,9 @@ pub fn check_release_notice(opts: &ReleaseNoticeOptions<'_>) -> Option<String> {
         return None;
     }
 
+    let command = opts.update_command.unwrap_or("pdd update");
     let message = format!(
-        "A newer PDD release is available ({base_version} -> {latest_version}). To update, run: pdd update"
+        "A newer PDD release is available ({base_version} -> {latest_version}). To update, run: {command}"
     );
     if opts.is_version_command {
         return Some(message);
