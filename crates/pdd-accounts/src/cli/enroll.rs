@@ -33,7 +33,7 @@ use crate::config::claude_gateway::materialize_local_claude_auth;
 use crate::config::codex_gateway::{materialize_local_codex_auth, stop_codex_app_server_daemon};
 use crate::core::types::{iso_from_epoch_ms, now_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use crate::wrappers::agy::invalidate_shared_agy_lease;
+use crate::wrappers::agy::invalidate_shared_agy_lease_if_agy;
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, resolve_absolute, resolve_pdd_state_base, write_atomic_private,
 };
@@ -908,9 +908,7 @@ fn upload_account_with_conflict_and_retry(
                         }
                     }
                 }
-                if p.provider == "agy" {
-                    invalidate_shared_agy_lease(p.env);
-                }
+                invalidate_shared_agy_lease_if_agy(p.provider, p.env);
                 return Ok(UploadOutcome::Created {
                     created,
                     candidate_label,
@@ -998,9 +996,7 @@ fn upload_account_with_conflict_and_retry(
                                 deadline_ms: None,
                             },
                         )?;
-                        if p.provider == "agy" {
-                            invalidate_shared_agy_lease(p.env);
-                        }
+                        invalidate_shared_agy_lease_if_agy(p.provider, p.env);
                         *del_id = Some(aid.to_string());
                         *backup = Some(DeletedBackup {
                             account_id: aid.to_string(),

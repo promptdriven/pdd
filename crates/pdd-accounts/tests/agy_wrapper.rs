@@ -1181,7 +1181,7 @@ fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
         stdout_is_tty: false,
         stdin_text: None,
     });
-    assert_eq!(outcome.exit_code(), 0, "{}", outcome.message());
+    assert_eq!(outcome.exit_code(), 0);
     assert_eq!(cloud.captured.lock().unwrap().accepts, 1);
     assert!(!shared_path(&env).exists());
     assert_eq!(first.lease()["invalidated"], false);

@@ -63,6 +63,12 @@ pub(crate) fn invalidate_shared_agy_lease(env: &BTreeMap<String, String>) {
     }
 }
 
+pub(crate) fn invalidate_shared_agy_lease_if_agy(provider: &str, env: &BTreeMap<String, String>) {
+    if provider == "agy" {
+        invalidate_shared_agy_lease(env);
+    }
+}
+
 fn locked<T>(
     root: &Path,
     operation: impl FnOnce() -> Result<T, CloudAccountsError>,
@@ -168,6 +174,22 @@ impl Lease {
         !self.invalidated
             && parse_iso_to_epoch_ms(&self.expires_at)
                 .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
+    }
+
+    fn placeholder_email(&self) -> &str {
+        if self.email.trim().is_empty() {
+            "agy@pdd.invalid"
+        } else {
+            &self.email
+        }
+    }
+
+    fn mark_invalidated(&mut self) -> bool {
+        if self.invalidated {
+            return false;
+        }
+        self.invalidated = true;
+        true
     }
 
     fn refresh(&mut self, beat: &Value) {
@@ -311,7 +333,7 @@ fn find_shared_lease(
     remember_secret(&lease.grant);
     if !lease.validate_for_reuse(cwd, env) || !lease.reusable() {
         clear_shared_group(root, current.group);
-        lease.invalidated = true;
+        lease.mark_invalidated();
         let _ = write_json(&lease_path, &lease);
         return Ok(None);
     }
@@ -327,11 +349,10 @@ fn lease_invalidator(root: PathBuf, group: Uuid) -> LeaseInvalidator {
     Arc::new(move || {
         let _ = locked(&root, || {
             clear_shared_group(&root, group);
-            if let Some(mut lease) =
-                read_json::<Lease>(&lease_path).filter(|lease| !lease.invalidated)
-            {
-                lease.invalidated = true;
-                write_json(&lease_path, &lease)?;
+            if let Some(mut lease) = read_json::<Lease>(&lease_path) {
+                if lease.mark_invalidated() {
+                    write_json(&lease_path, &lease)?;
+                }
             }
             Ok(())
         });
@@ -632,11 +653,7 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let email = if lease.email.trim().is_empty() {
-        "agy@pdd.invalid"
-    } else {
-        &lease.email
-    };
+    let email = lease.placeholder_email();
     write_json(
         &home.join(TOKEN_PATH),
         &json!({
