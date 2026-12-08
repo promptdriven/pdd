@@ -4,9 +4,11 @@
 //! matching `src/accounts/cli-format.mjs`.
 
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+pub(crate) use crate::cloud::state::{
+    account_email_metadata, account_provider_email, normalize_provider_email,
+};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
 use crate::wrappers::seat_visibility::sanitize_inline_text;
-use pdd_infra::redact::redact_secrets;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -347,32 +349,6 @@ pub fn sanitize_label(raw: &str, fallback: &str) -> String {
     } else {
         truncated
     }
-}
-
-pub(crate) fn normalize_provider_email(raw: &str) -> Option<String> {
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
-    let email = sanitize_status_text(Some(raw)).to_lowercase();
-    let shape =
-        EMAIL.get_or_init(|| Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").expect("email shape"));
-    (email.chars().count() <= 254
-        && !email.chars().any(char::is_control)
-        && shape.is_match(&email)
-        && redact_secrets(&email, &[]) == email)
-        .then_some(email)
-}
-
-pub(crate) fn account_provider_email(account: &Value) -> Option<String> {
-    if account.get("is_owner").and_then(Value::as_bool) == Some(false)
-        || account.get("revoked").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    normalize_provider_email(account.get("provider_email")?.as_str()?)
-}
-
-pub(crate) fn account_email_metadata(account: &Value) -> Option<Value> {
-    account.get("provider_email")?;
-    Some(account_provider_email(account).map_or(Value::Null, Value::String))
 }
 
 pub fn extract_codex_email(auth_json: &Value) -> String {
