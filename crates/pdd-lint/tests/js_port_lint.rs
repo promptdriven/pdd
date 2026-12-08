@@ -898,3 +898,305 @@ fn ai_lint_cache_precedence_review_scope_and_candidate_verification() {
     assert_eq!(kept.verified.len(), 1);
     assert_eq!(kept.verified[0].id, "C2");
 }
+
+#[test]
+fn misplaced_test_prompt_reports_the_declaration_location() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(
+        root,
+        &[
+            ("prompts/billing.prompt.md", "# Billing\n"),
+            (
+                "tests/test_billing.py",
+                "# See prompts/billing.prompt.md for details.\n\n# Prompt: prompts/billing.prompt.md\n",
+            ),
+            (
+                "tests/test_receipts.py",
+                "# Receipts\r\n# Generated from prompts/billing.prompt.md\r\n",
+            ),
+            ("tests/test_totals.py", "# Totals\n"),
+            (
+                "pdd-bindings.json",
+                r#"{"schema_version":"pdd.bindings.v1","modules":[{"module":"tests/test_totals.py","prompt":"prompts/billing.prompt.md"},{"module":"tests/test_billing.py","prompt":"prompts/billing.prompt.md"}]}"#,
+            ),
+        ],
+    );
+    let result = project(root, None, false);
+    assert!(result.ok(), "{:?}", result.errors());
+    let findings: Vec<_> = result
+        .findings()
+        .iter()
+        .filter(|f| f.code() == "misplaced-test-prompt")
+        .map(|f| (f.path(), f.line(), f.severity(), f.message()))
+        .collect();
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    for (path, line, test) in [
+        ("tests/test_billing.py", 3, "tests/test_billing.py"),
+        ("tests/test_receipts.py", 2, "tests/test_receipts.py"),
+        ("pdd-bindings.json", 1, "tests/test_totals.py"),
+    ] {
+        let &(_, _, severity, message) = findings
+            .iter()
+            .find(|&&(p, l, _, _)| (p, l) == (path, line))
+            .unwrap_or_else(|| panic!("missing {path}:{line} in {findings:?}"));
+        assert_eq!(severity, "warn");
+        assert!(message.contains(test), "{message}");
+        assert!(message.contains("prompts/billing.prompt.md"), "{message}");
+    }
+
+    for (scope, expected, line) in [
+        ("prompts/billing.prompt.md", "tests/test_billing.py", 3),
+        ("tests/test_billing.py", "tests/test_billing.py", 3),
+        ("tests/test_totals.py", "pdd-bindings.json", 1),
+        ("pdd-bindings.json", "pdd-bindings.json", 1),
+    ] {
+        let receipt = lint_json(root, &[scope.to_string()], 0);
+        assert!(
+            receipt["findings"].as_array().unwrap().iter().any(|f| {
+                f["code"] == "misplaced-test-prompt" && f["path"] == expected && f["line"] == line
+            }),
+            "{scope}: {receipt}"
+        );
+    }
+}
+
+fn lint_json(root: &Path, paths: &[String], expected_exit: i32) -> Value {
+    let mut request = pdd_lint::runner::LocalLintRequest::new(root, paths);
+    request.json = true;
+    let mut out = String::new();
+    let mut err = String::new();
+    let exit = pdd_lint::runner::run_local_lint_buffered(&request, &mut out, &mut err);
+    assert_eq!(exit, expected_exit, "{out} {err}");
+    let receipt: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(receipt["exit_code"], expected_exit);
+    receipt
+}
+
+#[test]
+fn lint_ignore_paths_and_deny_policy_grid() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    const CURRENT: &str = "tests/test_billing.py";
+    const LEGACY: &str = "legacy/tests/test_old.py";
+    const BOUND: &str = "v1/tests/test_totals.py";
+    let header = "# Billing\n\n# Prompt: prompts/billing.prompt.md\n";
+    init_repo(
+        root,
+        &[
+            ("prompts/billing.prompt.md", "# Billing\n"),
+            (CURRENT, header),
+            (LEGACY, header),
+            (BOUND, "# Totals\n"),
+            (
+                "pdd-bindings.json",
+                r#"{"schema_version":"pdd.bindings.v1","modules":[{"module":"v1/tests/test_totals.py","prompt":"prompts/billing.prompt.md"}]}"#,
+            ),
+        ],
+    );
+    for ignore in [false, true] {
+        for deny in [false, true] {
+            let mut lint = json!({"future_option": true});
+            if ignore {
+                lint["ignore_paths"] = json!(["legacy/**/test_ol?.py", "v1/tests/*.py"]);
+            }
+            if deny {
+                lint["deny"] = json!(["misplaced-test-prompt"]);
+            }
+            write(root, "pdd.json", &json!({"lint": lint}).to_string());
+
+            let receipt = lint_json(root, &[], i32::from(deny));
+            let findings = receipt["findings"].as_array().unwrap();
+            let mut paths: Vec<_> = findings
+                .iter()
+                .map(|f| {
+                    assert_eq!(f["code"], "misplaced-test-prompt", "{lint}: {f}");
+                    assert_eq!(f["severity"], if deny { "error" } else { "warn" });
+                    f["path"].as_str().unwrap()
+                })
+                .collect();
+            paths.sort_unstable();
+            let expected = if ignore {
+                vec![CURRENT]
+            } else {
+                vec![LEGACY, "pdd-bindings.json", CURRENT]
+            };
+            assert_eq!(paths, expected, "{lint}");
+            assert_eq!(
+                receipt["problems"].as_array().unwrap().len(),
+                if deny { expected.len() } else { 0 }
+            );
+            assert_eq!(
+                receipt["warnings"].as_array().unwrap().len(),
+                if deny { 0 } else { expected.len() }
+            );
+        }
+    }
+
+    for rule in [
+        json!({"rules": {"misplaced-test-prompt": "off"}}),
+        json!({"disable": ["misplaced-test-prompt"]}),
+    ] {
+        let mut lint = rule;
+        lint["deny"] = json!(["misplaced-test-prompt"]);
+        write(root, "pdd.json", &json!({"lint": lint}).to_string());
+        assert_eq!(lint_json(root, &[], 0)["findings"], json!([]));
+    }
+
+    write(
+        root,
+        "pdd.json",
+        &json!({"lint": {
+            "ignore_paths": ["legacy/**", "v1/tests/**"],
+            "deny": ["misplaced-test-prompt"]
+        }})
+        .to_string(),
+    );
+    assert_eq!(
+        lint_json(root, &[LEGACY.to_string(), BOUND.to_string()], 0)["findings"],
+        json!([])
+    );
+}
+
+#[test]
+fn ignored_prompt_remains_available_for_resolution_and_prose_uses_prompt_path() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(
+        root,
+        &[
+            (
+                "prompts/billing.prompt.md",
+                "# Billing\n\nOwns `tests/test_receipts.py`.\n",
+            ),
+            ("prompts/totals.test.prompt.md", "# Totals\n"),
+            ("tests/test_receipts.py", "# Receipts\n"),
+            (
+                "tests/test_totals.py",
+                "# Prompt: prompts/totals.test.prompt.md\n",
+            ),
+            (
+                "tests/test_billing.py",
+                "# Prompt: prompts/billing.prompt.md\n",
+            ),
+        ],
+    );
+    let baseline = lint_json(root, &[], 0);
+    let findings = baseline["findings"].as_array().unwrap();
+    for (path, mentioned) in [
+        ("prompts/billing.prompt.md", "tests/test_receipts.py"),
+        (
+            "prompts/totals.test.prompt.md",
+            "prompts/totals.test.prompt.md",
+        ),
+    ] {
+        assert!(
+            findings.iter().any(|f| f["path"] == path
+                && f["line"] == 1
+                && f["code"] == "misplaced-test-prompt"
+                && f["message"].as_str().unwrap().contains(mentioned)),
+            "{baseline}"
+        );
+    }
+
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"ignore_paths":["prompts/**"]}}"#,
+    );
+    let receipt = lint_json(root, &[], 0);
+    let findings = receipt["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{receipt}");
+    for path in ["tests/test_billing.py", "tests/test_totals.py"] {
+        assert!(
+            findings.iter().any(|f| f["path"] == path
+                && f["line"] == 1
+                && f["code"] == "misplaced-test-prompt"),
+            "{receipt}"
+        );
+    }
+    let scoped = lint_json(root, &["tests/test_totals.py".to_string()], 0);
+    assert_eq!(scoped["findings"][0]["path"], "tests/test_totals.py");
+    assert_eq!(scoped["findings"][0]["code"], "misplaced-test-prompt");
+}
+
+#[test]
+fn lint_path_policy_rejects_malformed_arrays_and_keeps_config_diagnostics() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root, &[("pdd.json", "{}")]);
+    for (key, value) in [
+        ("ignore_paths", json!("**")),
+        ("ignore_paths", json!(["**", null])),
+        ("ignore_paths", json!(["../tests/**"])),
+        ("deny", json!(null)),
+        ("deny", json!(["misplaced-test-prompt", 1])),
+        ("deny", json!(["invalid rule id"])),
+    ] {
+        let mut lint = json!({"ignore_paths": ["pdd.json"], "future_option": true});
+        lint[key] = value;
+        write(root, "pdd.json", &json!({"lint": lint}).to_string());
+        let receipt = lint_json(root, &[], 1);
+        let findings = receipt["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{receipt}");
+        assert_eq!(findings[0]["path"], "pdd.json");
+        assert_eq!(findings[0]["code"], "lint-config-invalid");
+        assert!(findings[0]["message"].as_str().unwrap().contains(key));
+    }
+    write(root, "pdd.json", r#"{"lint":{"ignore_paths":["**"]"#);
+    let receipt = lint_json(root, &[], 1);
+    assert!(
+        receipt["findings"].as_array().unwrap().iter().any(|f| {
+            f["path"] == "pdd.json" && f["code"] == "invalid-json" && f["severity"] == "error"
+        }),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let header = "# Prompt: prompts/billing.prompt.md\n";
+    init_repo(
+        root,
+        &[
+            (
+                "pdd.json",
+                r#"{"lint":{"ignore_paths":["legacy/**"],"deny":["misplaced-test-prompt"]}}"#,
+            ),
+            ("prompts/billing.prompt.md", "# Billing\n"),
+            ("prompts/empty.prompt.md", "Empty\n"),
+            ("legacy/tests/test_old.py", header),
+            ("tests/test_billing.py", header),
+        ],
+    );
+    git(root, &["checkout", "-q", "-b", "topic"]);
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"ignore_paths":["tests/**"],"deny":["prompt-missing-title"]}}"#,
+    );
+
+    let trusted = project(root, Some("main"), true);
+    assert_eq!(
+        trusted.untrusted_config_overrides(),
+        ["lint.ignore_paths:tests/**"]
+    );
+    assert!(trusted
+        .findings()
+        .iter()
+        .any(|f| f.code() == "lint-config-untrusted"));
+    let ownership: Vec<_> = trusted
+        .findings()
+        .iter()
+        .filter(|f| f.code() == "misplaced-test-prompt")
+        .map(|f| (f.path(), f.severity()))
+        .collect();
+    assert_eq!(ownership, [("tests/test_billing.py", "error")]);
+    assert!(trusted.findings().iter().any(|f| {
+        f.path() == "prompts/empty.prompt.md"
+            && f.code() == "prompt-missing-title"
+            && f.severity() == "error"
+    }));
+}
