@@ -36,7 +36,7 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
    - For `small-change` (non-product files only with zero owned/product code touched), skip prompts and Stories.
 4. **Lint, test, and run:**
    - Run offline `pdd lint` (0 AI, 0 network) to catch structural, SVG, scenario, and diff problems immediately.
-   - Run `pdd test --files STORY && pdd test STORY` on the PDD interpreter, or `pdd STORY` / `pdd prompts/<app>.prompt.md` to run the program interactively on the Prompt Interpreter before writing code.
+   - Run `pdd test --files STORY && pdd test STORY` on the PDD interpreter (with Node.js 22+, `pdd test --jit STORY` runs compiled operations locally and falls back to the interpreter for the rest), or `pdd STORY` / `pdd prompts/<app>.prompt.md` to run the program interactively on the Prompt Interpreter before writing code.
 5. **Review and approve prompts:**
    - Review prompt changes in chat or on a GitHub pull request and reply in your own words. Never let an agent invent a person's decision or auto-merge without explicit permission.
 6. **Build, prove, and review:**
@@ -73,16 +73,69 @@ For multi-part products with shared contracts, use `/pdd` in `product` mode to p
 - `pdd product next [--through prompt-pr|code]`
 - `pdd product start RUN [--no-run] [--agent codex|claude|gemini|agy|ENTRY] [--through prompt-pr|code] [--base BRANCH]` (creates or reuses the scoped run issue and prints a `/pdd` handoff prompt)
 
-See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
+Each shared topic contract shows its entities in a Mermaid `erDiagram` that GitHub draws, then gives one field table per entity. Prompts link the exact section they need, such as `../../contracts/orders.md#order`, so each prompt loads only those sections:
+
+````markdown
+# Orders contract
+
+Owner: server-1.
+
+## Entity map
+
+```mermaid
+erDiagram
+  OrderRequest ||..|| Order : "creates"
+  Order {
+    text id PK
+    text status "Ordered, Ready or Refused"
+  }
+```
+
+## Records
+
+### Order
+Writer: server. One customer's order and its status.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Same ID as its [OrderRequest](#orderrequest). |
+| status | text | yes | `Ordered`, `Ready` or `Refused`. |
+
+## Messages
+
+### OrderRequest
+The phone sends this to the server. It is never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Chosen by the phone. |
+````
+
+`product/architecture.md` is free-form Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
+
+```markdown
+# Coffee pickup: architecture
+
+## System overview
+The phone sends orders to the server. The barista board reads them from the server.
+
+## Journeys
+A customer orders on the phone, and the order appears on the board.
+
+## Design rules
+The phone dials the server; the server never dials the phone.
+```
+
+The [product guide](../skills/pdd/references/product.md#4-topic-contracts) has the full rules. See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
 
 ## Where skills live
 
-`pdd setup` installs the single `/pdd` skill globally into user skill folders without touching repository files:
+`pdd setup` installs the `/pdd` and `/pdd-autopilot` skills globally into user skill folders without touching repository files:
 
 | Agent | Global skills folder |
 |---|---|
 | Codex & Gemini CLI | `~/.agents/skills/` (also syncs existing marked `~/.codex/skills/` and `$CODEX_HOME/skills/`) |
-| Claude Code | `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/` (skips copying `/pdd` when the Claude Code plugin is installed, while cleaning marked retired skills) |
+| Claude Code | `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/` (skips copying the bundled skills when the Claude Code plugin is installed, while cleaning marked retired skills) |
 | Antigravity | `~/.gemini/config/skills/` (when Antigravity is detected or holds marked skills) |
 
-Each copy managed by `pdd` carries `.pdd-skill.json`. `pdd setup`, `pdd update`, and once-per-version automatic sync update older or changed marked copies and remove marked retired split skills (`pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) while preserving unmarked copies and symlinks untouched.
+Each copy managed by `pdd` carries `.pdd-skill.json`. `pdd setup`, `pdd update`, and once-per-version automatic sync update older or changed marked copies and remove marked retired split skills (`pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`) while preserving unmarked copies and symlinks untouched.

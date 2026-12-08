@@ -17,6 +17,20 @@
         "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness"
       },
       {
+        "id": "client-jit-host",
+        "name": "Client JIT host: SQLite inventory, sim-ast sandbox and bridge",
+        "when": [
+          "runtime-jit/**",
+          "test/client-jit-host.test.mjs",
+          "test/client-jit-host.formal.test.mjs",
+          "test/helpers/client-jit-repo.mjs",
+          "test/runtime/client-jit-host.json",
+          "scripts/prove-client-jit.mjs"
+        ],
+        "needs": ["node", "python3"],
+        "run": "node --test test/client-jit-host.test.mjs test/client-jit-host.formal.test.mjs"
+      },
+      {
         "id": "launchers-and-tooling",
         "name": "npm and PyPI launchers, release tooling, and skill checks",
         "when": [

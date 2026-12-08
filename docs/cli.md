@@ -8,7 +8,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 
 | Command | Use it to |
 |---|---|
-| `pdd setup` | Install the `/pdd` skill for your agents. Run it one time on each machine. |
+| `pdd setup` | Install the PDD skill for your agents and offer repository setup in an interactive Git worktree. |
 | `pdd doctor` | Check your install. It prints the fix for each problem. |
 | `pdd status` | See the prompts, Stories and tests of this repo. It works offline. |
 | `pdd .` | Open a live preview of the whole project. |
@@ -36,19 +36,23 @@ The command tables on this page come from the command catalog of pdd. To refresh
 <!-- BEGIN GENERATED: cli-commands:setup -->
 | Command | What it does |
 |---|---|
-| `pdd setup [--yes] [--skills-dir PATH]` | Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting. |
-| `pdd init` | Add or refresh the 4-line PDD block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore. |
+| `pdd setup [--yes] [--skills-dir PATH] [--skip-repo]` | Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration. |
+| `pdd init` | Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore. |
 | `pdd status [PATH...] [--json]` | Show a compact offline overview of prompts, Stories, tests, file ownership and pdd.json verify paths. No network or AI calls. |
 | `pdd status --files [--all] [--json]` | List discovered prompts, Stories, tests and orphans offline (groups folders with >20 items unless --all or --json is set; zero preflight or AI calls). |
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file // Prompt: headers or pdd-bindings.json (also reads legacy Generated from headers); local files only. |
-| `pdd update` | Update a user-owned global npm @promptdriven/pdd installation and refresh skills. |
+| `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills. |
 | `pdd doctor [--json]` | Run read-only health checks for Node, competing pdd installs, login-shell PATH splits, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 <!-- END GENERATED: cli-commands:setup -->
 
-`pdd update` uses npm for npm and Volta installations. While a newer release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. To run the latest `main`, build it with Rust: `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`.
+`pdd update` uses npm for npm and Volta installations. For user-owned Python tool installations, it runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` and then runs `pdd setup --update` from that installation. Pass `--dry-run` to print the Python upgrade command or check release availability without changing the installation. If the package manager is unavailable or the upgrade fails, PDD prints the command to run manually. For plain pip installations, run `pip install -U pdd-cli`.
 
-`pdd setup` changes only your user folders and your agent settings. It asks before it writes agent settings. `pdd init` is optional: it adds a 4-line note to a repository so that teammates and agents know that the repo uses PDD.
+While a newer npm release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. To run the latest `main`, build it with Rust: `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`.
+
+`pdd setup [--yes] [--skip-repo] [--skills-dir PATH]` asks before writing MCP settings unless you pass `--yes`. Use `--skills-dir PATH` to select a custom skill folder. The repository step has its own confirmation. When stdin and stdout are terminals, `CI` is unset or empty, and you are in a Git worktree, setup lists the files it would create or update and asks `Apply repository setup? [Y/n]`. Enter accepts. Type `n` or send EOF to skip the changes. Pass `--skip-repo` to omit the offer. Setup offers repository changes only when there are files to change.
+
+Run `pdd init` to set up repository instructions explicitly, including in scripts and CI. It works from any directory in the Git worktree and uses the current directory outside Git.
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
@@ -85,6 +89,7 @@ The forms that people use most:
 | `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh. |
 | `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
 | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
+| `pdd test --jit [STORY...] [--offline] [--json]` | Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the PDD interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary interpreter Check, which is also the default. |
 | `pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]` | Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN. |
 | `pdd test --affected --files [--app-map PATH] [--json]` | Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls. |
 | `pdd test --journeys [JOURNEY] [--max-calls N]` | Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN. |
@@ -100,6 +105,7 @@ The forms that people use most:
 | `pdd test --screen URL --drawing PATH [--look] [--full-page] [--json]` | Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance; --full-page includes visible below-the-fold scrollable page content); no AI or interpreter calls. |
 | `pdd lint [TARGET...] [--diff [BASE]] [--no-git] [--json]` | Run offline file checks and the runtime client’s local preflight (0 AI, 0 network, read-only). Falls back to a .gitignore-aware filesystem walk when .git is absent or --no-git is passed. Exits 0 when no errors are found, 1 on offline errors, 2 on invalid arguments or base ref. |
 | `pdd lint --ai [TARGET...] [--diff [BASE]] [--provider NAME] [--json] [--timeout MIN]` | Recommended read-only AI prompt and Story review after offline checks: runs adaptive checklists, verified file:line quotes, and a fresh second-eyes verifier. --provider accepts auto (default), codex, claude, gemini, pdd-codex, pdd-claude, or an entry in ~/.config/pdd/agents.json (alias: --agent). Advisory: exits 0 on AI warnings or when no AI provider is available, 1 only on offline errors, 2 on invalid arguments. |
+| `pdd lint --graph [--no-git]` | Print the repository's architecture graph (pdd.arch-graph.v1) as JSON: prompts, contracts, drawings, Stories, scenarios, app maps and owned code, and the links between them (0 AI, 0 network, read-only). Takes no targets. |
 | `pdd prove [--base REF] [--focused] [--timeout MIN] [--verbose] [--json]` | Run offline lint, diff checks, matched verify.paths recipes, formal checks, and repository tests against REF with progress-aware streaming watch (--focused always skips repo-wide verify.test; changed surfaces without a verify.paths recipe stay Not proved; pass --timeout MIN for a hard per-step limit; pass --verbose for formal and proof-tier details). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
 | `pdd prove --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]` | Run isolated base-vs-head bug-contrast proof in temporary worktrees: proves CMD fails on base with TEXT and passes on head (progress-aware watch by default or --timeout MIN; --overlay adds extra files alongside changed tests). Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
 | `pdd [OPTIONS] <PROMPT.md\|app-map.json> [ARGS...]` | Run a prompt program directly on the PDD interpreter (Python-style: options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, -q/--quiet, and --no-open. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --app-map PATH, --no-open, --no-wait, --agent NAME, and --stop. |
@@ -168,6 +174,9 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 |---|---|
 | `pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]` | Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files). |
 | `pdd jobs` | List active and waiting interpreter jobs on this machine without contacting the interpreter. |
+| `pdd jit status [--json]` | Show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
+| `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
+| `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
 | `pdd` | Show local commands. |
 | `pdd --help` | Show local commands. |
@@ -182,6 +191,18 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 To turn on tab completion, add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 
 More detail: [Version details](cli-internals.md#version-details), [Formal-to-vector export](cli-internals.md#formal-to-vector-export).
+
+### Client JIT (opt-in)
+
+Client JIT compiles prompt operations into small local artifacts. A Check can then run them on your machine instead of on the interpreter, so it uses fewer AI calls. Each artifact must pass your approved cases before pdd keeps it.
+
+- `pdd jit status`, `pdd jit compile`, `pdd jit invalidate` and `pdd test --jit` are the only commands that need Node.js 22 or later. Every other command runs without Node.
+- `pdd test --jit` runs steps that have a validated local artifact on your machine. Other steps run on the PDD interpreter with your gh login, and the interpreter's compile hints build new local artifacts.
+- `pdd test --jit --offline` runs only local artifacts and makes no network call. `--offline` works only with `--jit`.
+- `pdd test` and `pdd test --no-jit` run the ordinary interpreter Check.
+- Without Node.js 22+, these commands stop with exit code 2 and this line: `Client JIT requires Node.js 22+ (regular pdd commands do not need Node).`
+- The npm package ships the Client JIT host in `runtime-jit/`. To use another copy, set `PDD_JIT_BRIDGE_PATH` to its `bridge.mjs`. pdd never runs a `runtime-jit/` folder from the repository you are in.
+- The host gets `--root` (the Git root), `PDD_STATE_DIR`, `PDD_JIT_ROOT` and `PDD_JIT_WORKSPACE`. Every run except `pdd test --jit --offline` also gets `PDD_RUNTIME_URL`. Only `pdd test --jit` without `--offline` gets your token, as `PDD_RUNTIME_TOKEN`. The host's exit code becomes the exit code of pdd. pdd removes secrets from its output.
 
 ## Advanced
 
@@ -198,8 +219,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd codex [ARGS...]` | Launch codex through PDD Cloud. |
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
-| `pdd accounts [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
-| `pdd accounts list [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
+| `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
+| `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account. |
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy to use an enrolled agy account. |

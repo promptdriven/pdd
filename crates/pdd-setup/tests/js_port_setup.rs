@@ -876,13 +876,13 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     let claude = home.join(".claude/skills");
     let old = r#"{"package":"pdd","version":"0.1.28","digest":"old"}"#;
     let gone = [
-        retired(&agents, "pdd-autopilot", Some(old)),
         retired(&agents, "pdd-check", Some("not json")),
         retired(
             &agents,
             "pdd-feature",
             Some(r#"{"package":"pdd","version":"0.1.40"}"#),
         ),
+        retired(&agents, "pdd-graph", Some(old)),
         retired(
             &claude,
             "pdd-setup",
@@ -890,8 +890,8 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
         ),
     ];
     let unmarked = retired(&agents, "pdd-merge", None);
-    let linked = retired(&home, "linked-autopilot", Some(old));
-    symlink(&linked, claude.join("pdd-autopilot")).unwrap();
+    let linked = retired(&home, "linked-graph", Some(old));
+    symlink(&linked, claude.join("pdd-graph")).unwrap();
     let project_copy = retired(&project.join(".claude/skills"), "pdd-check", Some(old));
 
     let results = setup_skills(&opts).unwrap();
@@ -900,12 +900,15 @@ fn setup_skills_removes_only_pdd_owned_retired_copies() {
     assert!(gone.iter().all(|g| !g.exists()));
     assert!(unmarked.join("SKILL.md").is_file());
     assert_eq!(
-        read(&claude.join("pdd-autopilot/steps/handoff.md")),
+        read(&claude.join("pdd-graph/steps/handoff.md")),
         "Merge it.\n"
     );
     assert!(linked.join(".pdd-skill.json").is_file());
     assert!(project_copy.join(".pdd-skill.json").is_file());
-    assert!(agents.join("pdd/SKILL.md").is_file() && claude.join("pdd/SKILL.md").is_file());
+    for skill in ["pdd", "pdd-autopilot"] {
+        assert!(agents.join(skill).join("SKILL.md").is_file(), "{skill}");
+        assert!(claude.join(skill).join("SKILL.md").is_file(), "{skill}");
+    }
 
     // Discovery reports the project copy as a stranded retired skill.
     let rows = find_skills(None, &project, &home, None, None).unwrap();
@@ -956,7 +959,7 @@ fn setup_skills_follows_claude_config_dir_and_updates_marked_codex_folders_only(
     let marked_retired = [
         retired(
             &codex_skills,
-            "pdd-autopilot",
+            "pdd-graph",
             Some(r#"{"package":"pdd","version":"0.1.12"}"#),
         ),
         retired(
