@@ -78,6 +78,8 @@ Each shared topic contract shows its entities in a Mermaid `erDiagram` that GitH
 ````markdown
 # Orders contract
 
+Owner: server-1.
+
 ## Entity map
 
 ```mermaid
@@ -109,7 +111,7 @@ The phone sends this to the server. It is never saved.
 | id | text | yes | Chosen by the phone. |
 ````
 
-`product/architecture.md` is free-form Markdown that you write and PDD never overwrites. `pdd product start` lists it in the run issue when it exists:
+`product/architecture.md` is free-form Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
 
 ```markdown
 # Coffee pickup: architecture

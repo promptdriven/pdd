@@ -40,7 +40,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 
 - Name cross-part boundary operations in `What crosses` using dotted `<part>/<prompt>.<op>` or `<prompt>.<op>` tokens so `pdd lint` and `pdd product status` catch unwired operations.
 - Write each `## Boundaries` row in the direction the connection opens. A device behind NAT or USB forwarding (`adb reverse`) dials the server; the server cannot dial it. Put the message shapes for every cross-part socket, HTTP stream, or Server-Sent Events channel in one shared topic contract that both parts link.
-- Split code generation along part and build boundaries. One run builds one part inside its own build module; never split one feature vertically so that one run writes code into two parts that build separately.
+- Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Never divide one part's generated code between two runs or two separately built modules. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
 - **Completion target (`Through:`):** By default, each planned run delivers one implementation PR (`Through: code`). Set `Through: prompt-pr` (or pass `--through prompt-pr`) only when a multi-part product explicitly stages prompt-only PRs ahead of implementation PRs.
 - **Whole-product integration & wiring contracts (where applicable to the product's architecture):** Do not stop at siloed per-part modules or disconnected stubs. Specify in `product/plan.md` and `kind: native-only` integration prompts:
@@ -53,7 +53,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 
 Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Write a compact Mermaid `erDiagram` directly under `## Entity map` in a `mermaid` fence so GitHub renders it inline. Keep `|`, `{}`, `<>`, commas, and postfix `?` out of attribute types; put enums, nullability, and units in the quoted comment. Omit `subgraph` and hardcoded hex `classDef` styles. Keep `%%` comments outside `{ ... }` blocks. Use solid `--` for embedded structs and arrays and dashed `..` for references across records.
 
-If strict JSON Schema is needed, put it in a companion `contracts/<topic>.schema.json`. Reuse shared shapes under `$defs` and point to one with `{"$contract": "contracts/<topic>.schema.json#/$defs/Order"}`. Refer to the schema file's path in backticks only. Keep JSON Schema out of `<details>` blocks and omit Markdown links to `.schema.json` files.
+If strict JSON Schema is needed, put it in a companion `contracts/<topic>.schema.json`. Store each shape under `$defs` in that file and point to one with its full path, such as `{"$contract": "contracts/<topic>.schema.json#/$defs/Order"}`. One shape reuses another the same way; `$ref` and fragment-only pointers are refused. Refer to the schema file's path in backticks only. Keep JSON Schema out of `<details>` blocks and omit Markdown links to `.schema.json` files.
 
 Put saved records under `## Records` and messages under `## Messages`. Give each entity a PascalCase `###` heading. Start a saved record with `Writer:` naming its one writer and a short description. Start a message with one sentence describing who sends or receives it. Messages are never saved. Use the same four-column field table for both.
 

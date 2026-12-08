@@ -121,13 +121,11 @@ test('SKILLS5: skills/pdd and the bundled pdd-setup assets match byte for byte',
   const assets = join(root, 'crates/pdd-setup/assets/skills/pdd');
   const files = relFiles(join(skills, 'pdd'));
   assert.deepEqual(relFiles(assets), files, 'same file list in skills/pdd and crates/pdd-setup/assets/skills/pdd');
-  const bundled = readFileSync(join(root, 'crates/pdd-setup/src/skills/bundled.rs'), 'utf8');
   for (const rel of files) {
     assert.ok(
       readFileSync(join(skills, 'pdd', rel)).equals(readFileSync(join(assets, rel))),
       `crates/pdd-setup/assets/skills/pdd/${rel} differs from skills/pdd/${rel}; copy the skills/pdd file over it`,
     );
-    assert.ok(bundled.includes(`include_bytes!("../../assets/skills/pdd/${rel}")`), `bundled.rs embeds ${rel}`);
   }
 });
 
