@@ -401,17 +401,20 @@ pub fn story_evidence(
     merged.into_values().collect()
 }
 
+/// Read one product document through the injected reader, or the in-root no-symlink reader.
+pub fn read_product_doc(cwd: &Path, rel: &str, ports: &dyn ProductPorts) -> Result<String, String> {
+    if ports.uses_custom_reader() {
+        ports.read_file(&cwd.join(rel))
+    } else {
+        read_safe_in_root(cwd, rel)
+    }
+}
+
 pub fn load_product_documents(
     cwd: &Path,
     ports: &dyn ProductPorts,
 ) -> Result<(ParsedProductDocuments, String, String), String> {
-    let read_doc = |rel: &str| -> Result<String, String> {
-        if ports.uses_custom_reader() {
-            ports.read_file(&cwd.join(rel))
-        } else {
-            read_safe_in_root(cwd, rel)
-        }
-    };
+    let read_doc = |rel: &str| read_product_doc(cwd, rel, ports);
     let map = match read_doc("product/map.md") {
         Ok(s) => s,
         Err(e) if e.contains("ELOOP") => {

@@ -1,13 +1,13 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
 use super::agy_profile::{Profile, TOKEN_PATH};
-use super::agy_proxy::{SessionProxy, PLACEHOLDER};
+use super::agy_proxy::{LeaseInvalidator, SessionProxy, PLACEHOLDER};
 use super::session::{
     assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
     HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
     DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
-use crate::cloud::client::release_cloud_lease;
+use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -26,13 +26,14 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
 const LOCK_LABEL: &str = "pdd-agy runtime";
+const REUSE_PROBE_TIMEOUT_MS: i64 = 2500;
 
 const HELP: &str = "\
 pdd-agy — Launch Antigravity CLI through your PDD Cloud account pool.
@@ -47,6 +48,25 @@ Enroll with pdd accounts add --provider agy or pdd accounts import --provider ag
 
 fn root(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
+}
+
+pub(crate) fn invalidate_shared_agy_lease(env: &BTreeMap<String, String>) {
+    let root = root(env);
+    // A launch holding the lock may still be waiting to publish the pointer.
+    if fs::symlink_metadata(&root).is_ok()
+        && assert_safe_runtime_dir(&root, true, None, LOCK_LABEL).is_ok()
+    {
+        let _ = locked(&root, || {
+            unlink_quiet(&root.join("shared.json"));
+            Ok(())
+        });
+    }
+}
+
+pub(crate) fn invalidate_shared_agy_lease_if_agy(provider: &str, env: &BTreeMap<String, String>) {
+    if provider == "agy" {
+        invalidate_shared_agy_lease(env);
+    }
 }
 
 fn locked<T>(
@@ -81,6 +101,12 @@ struct Lease {
     route: Url,
     grant: String,
     email: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    invalidated: bool,
     expires_at: String,
     last_heartbeat_at: String,
 }
@@ -136,15 +162,110 @@ impl Lease {
             route,
             grant: grant.into(),
             email: email.into(),
+            account_id: account["account_id"].as_str().unwrap_or_default().into(),
+            label: account["label"].as_str().unwrap_or_default().into(),
+            invalidated: false,
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
         })
     }
 
     fn reusable(&self) -> bool {
-        parse_iso_to_epoch_ms(&self.expires_at)
-            .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
+        !self.invalidated
+            && parse_iso_to_epoch_ms(&self.expires_at)
+                .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
     }
+
+    fn placeholder_email(&self) -> &str {
+        if self.email.trim().is_empty() {
+            "agy@pdd.invalid"
+        } else {
+            &self.email
+        }
+    }
+
+    fn invalidate_file(lease_path: &Path) -> Result<(), CloudAccountsError> {
+        if let Some(mut lease) = read_json::<Self>(lease_path) {
+            if !lease.invalidated {
+                lease.invalidated = true;
+                write_json(lease_path, &lease)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_or_invalidate(
+        &mut self,
+        lease_path: &Path,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> bool {
+        if self.validate_for_reuse(cwd, env) && self.reusable() {
+            return true;
+        }
+        self.invalidated = true;
+        let _ = write_json(lease_path, self);
+        false
+    }
+
+    fn refresh(&mut self, beat: &Value) {
+        if let Some(expiry) = beat["expires_at"].as_str() {
+            self.expires_at = expiry.into();
+        }
+        if let Some(id) = beat["account_id"].as_str().filter(|id| !id.is_empty()) {
+            self.account_id = id.into();
+        }
+        self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
+    }
+
+    fn bound_account_usable(&self, accounts: &[Value], heartbeat_ok: bool) -> bool {
+        let mut agy = accounts
+            .iter()
+            .filter(|account| account["provider"] == "agy");
+        let identity = [
+            ("account_id", self.account_id.as_str()),
+            ("label", self.label.as_str()),
+            ("email", self.email.as_str()),
+        ]
+        .into_iter()
+        .find(|(_, value)| !value.is_empty());
+        if let Some(account) =
+            identity.and_then(|(field, value)| agy.clone().find(|account| account[field] == value))
+        {
+            return !account_unusable(account);
+        }
+        self.account_id.is_empty() && heartbeat_ok && agy.any(|account| !account_unusable(account))
+    }
+
+    fn validate_for_reuse(&mut self, cwd: &Path, env: &BTreeMap<String, String>) -> bool {
+        let heartbeat_ok = match heartbeat_cloud_lease(&self.id, cwd, env, REUSE_PROBE_TIMEOUT_MS) {
+            Ok(Some(beat)) => {
+                self.refresh(&beat);
+                true
+            }
+            Err(err) if matches!(err.status(), 401 | 403 | 404 | 409 | 429) => return false,
+            _ => false,
+        };
+        match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
+            Ok(listed) => listed["accounts"]
+                .as_array()
+                .map_or(heartbeat_ok, |accounts| {
+                    self.bound_account_usable(accounts, heartbeat_ok)
+                }),
+            Err(err) => heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599),
+        }
+    }
+}
+
+fn account_unusable(account: &Value) -> bool {
+    matches!(
+        account["state"].as_str(),
+        Some("cooling" | "paused" | "reauth_required" | "removed" | "revoked")
+    ) || account["revoked"] == true
+        || account["limit_reached"] == true
+        || ["five_hour_used_percent", "weekly_used_percent"]
+            .iter()
+            .any(|field| account[*field].as_f64().is_some_and(|used| used >= 100.0))
 }
 
 fn valid_lease_id(id: &str) -> bool {
@@ -198,6 +319,55 @@ fn group_dir(root: &Path, group: Uuid) -> PathBuf {
     root.join(format!("lease-{group}"))
 }
 
+// Callers hold the runtime lock, including when a displaced group's event arrives late.
+fn clear_shared_group(root: &Path, group: Uuid) {
+    let shared_path = root.join("shared.json");
+    if read_json::<SharedGroup>(&shared_path).is_some_and(|current| current.group == group) {
+        unlink_quiet(&shared_path);
+    }
+}
+
+fn find_shared_lease(
+    root: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<(Uuid, Lease)>, CloudAccountsError> {
+    let Some(current) = read_json::<SharedGroup>(&root.join("shared.json")) else {
+        return Ok(None);
+    };
+    let dir = group_dir(root, current.group);
+    let lease_path = dir.join("lease.json");
+    let has_live_pids =
+        || !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty();
+    let Some(mut lease) = read_json::<Lease>(&lease_path).filter(|lease| lease.reusable()) else {
+        return Ok(None);
+    };
+    if !has_live_pids() {
+        return Ok(None);
+    }
+
+    remember_secret(&lease.grant);
+    if !lease.validate_or_invalidate(&lease_path, cwd, env) {
+        clear_shared_group(root, current.group);
+        return Ok(None);
+    }
+    if !has_live_pids() {
+        return Ok(None);
+    }
+    write_json(&lease_path, &lease)?;
+    Ok(Some((current.group, lease)))
+}
+
+fn lease_invalidator(root: PathBuf, group: Uuid) -> LeaseInvalidator {
+    let lease_path = group_dir(&root, group).join("lease.json");
+    Arc::new(move || {
+        let _ = locked(&root, || {
+            clear_shared_group(&root, group);
+            Lease::invalidate_file(&lease_path)
+        });
+    })
+}
+
 fn join(
     root: &Path,
     session: &Path,
@@ -208,18 +378,7 @@ fn join(
     locked(root, || {
         let shared_path = root.join("shared.json");
         let existing = if preferred.is_none() {
-            read_json::<SharedGroup>(&shared_path).and_then(|current| {
-                let dir = group_dir(root, current.group);
-                let lease = read_json::<Lease>(&dir.join("lease.json"))?;
-                if !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty()
-                    && lease.reusable()
-                {
-                    remember_secret(&lease.grant);
-                    Some((current.group, lease))
-                } else {
-                    None
-                }
-            })
+            find_shared_lease(root, cwd, env)?
         } else {
             None
         };
@@ -310,12 +469,7 @@ fn clean(
         if !sweep_live_pids(&pids, false, &default_is_pid_alive).is_empty() {
             return Ok(false);
         }
-        let shared_path = root.join("shared.json");
-        if read_json::<SharedGroup>(&shared_path)
-            .is_some_and(|current| current.group == member.group)
-        {
-            unlink_quiet(&shared_path);
-        }
+        clear_shared_group(root, member.group);
         // A different cleanup process might already have removed the group.
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(true),
@@ -335,15 +489,16 @@ fn heartbeat(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> HeartbeatHandle {
-    let runtime_dir = group_dir(root, member.group);
-    let lease_path = runtime_dir.join("lease.json");
+    let group = member.group;
+    let lease_path = group_dir(root, group).join("lease.json");
     let refresh_path = lease_path.clone();
     let invalid_path = lease_path.clone();
+    let invalid_root = root.to_path_buf();
     HeartbeatHandle::start(
         HeartbeatConfig {
             initial_lease_id: member.lease_id.clone(),
             lease_path,
-            runtime_dir,
+            runtime_dir: root.to_path_buf(),
             shared: true,
             lock_name: ".lock".into(),
             lock_label: LOCK_LABEL.into(),
@@ -360,16 +515,14 @@ fn heartbeat(
             if let Some(mut lease) =
                 read_json::<Lease>(&refresh_path).filter(|lease| lease.id == id)
             {
-                if let Some(expiry) = beat["expires_at"].as_str() {
-                    lease.expires_at = expiry.into();
-                }
-                lease.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
+                lease.refresh(beat);
                 let _ = write_json(&refresh_path, &lease);
             }
         },
         move |id| {
             if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
                 unlink_quiet(&invalid_path);
+                clear_shared_group(&invalid_root, group);
             }
         },
     )
@@ -509,11 +662,7 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let email = if lease.email.trim().is_empty() {
-        "agy@pdd.invalid"
-    } else {
-        &lease.email
-    };
+    let email = lease.placeholder_email();
     write_json(
         &home.join(TOKEN_PATH),
         &json!({
@@ -526,7 +675,12 @@ fn run_session(
         }),
     )?;
 
-    let proxy = SessionProxy::start(&session, lease.route, lease.grant).map_err(io_error)?;
+    let invalidate = parsed
+        .preferred_account()
+        .is_none()
+        .then(|| lease_invalidator(root.clone(), member.group));
+    let proxy =
+        SessionProxy::start(&session, lease.route, lease.grant, invalidate).map_err(io_error)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     let command = env

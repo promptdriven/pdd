@@ -5,8 +5,8 @@ use crate::tracker::pr_matching::{
 };
 use crate::tracker::{
     bind_run_issue, collect_safe_prompt_files, compute_counts, compute_progress,
-    load_product_documents, product_warnings, read_product, rules_for_run, trim_folder_slashes,
-    StoryCounts, MISSING_PRODUCT_MAP_MESSAGE,
+    load_product_documents, product_warnings, read_product, read_product_doc, rules_for_run,
+    trim_folder_slashes, StoryCounts, MISSING_PRODUCT_MAP_MESSAGE,
 };
 use pdd_infra::redact::cause_text;
 use pdd_lint::plan_audit::audit_product_plan;
@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+const ARCHITECTURE_DOC: &str = "product/architecture.md";
 const BUILTIN_AGENTS: &[&str] = &["codex", "claude", "gemini", "agy"];
 const AGENT_CHOICES: &str = "--agent codex, --agent claude, --agent gemini or --agent agy";
 const SHELL_RESERVED_NAMES: &[&str] = &[
@@ -674,6 +675,9 @@ pub fn product_start(
                     "Shared surfaces to update: {}.",
                     shared_surface_desc.join(", ")
                 ));
+            }
+            if read_product_doc(input.cwd, ARCHITECTURE_DOC, ports).is_ok() {
+                body_lines.push(format!("Architecture: {ARCHITECTURE_DOC}."));
             }
             if !integration_guidance.is_empty() {
                 body_lines.push(integration_guidance);

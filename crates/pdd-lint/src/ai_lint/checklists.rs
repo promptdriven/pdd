@@ -13,7 +13,14 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub const AI_LINT_MODES: &[&str] = &["adaptive", "single", "single-verify"];
-pub const REVIEW_CHECKLISTS: &[&str] = &["contract", "interfaces", "trace", "abuse", "design"];
+pub const REVIEW_CHECKLISTS: &[&str] = &[
+    "contract",
+    "interfaces",
+    "trace",
+    "abuse",
+    "design",
+    "architecture",
+];
 pub const MAX_AI_LINT_FINDINGS: usize = 7;
 pub const DESIGN_HUGE_LINES: usize = 350;
 
@@ -27,7 +34,7 @@ Check every target prompt and Story for internal soundness and clear, testable r
 2. **Prose vs. table or schema mismatch:** A table, JSON schema, or example uses a different field name, type, unit, required flag, or value range than the surrounding rules.
 3. **Rollback vs. durable side effects:** An operation rolls back a transaction while also claiming an audit entry, counter, or event survives (or vice versa) without stating a separate durability boundary.
 4. **Missing boundary, null, or error outcomes:** An external port call, authorization check, write failure, or boundary input (`null`, missing, empty, `0`, negative, oversized) has no stated refusal code, output shape, or surviving state.
-5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
+5. **Underspecified I/O:** An operation accepts or returns bare untyped `"object"` / `dict` / `any`, omits units, timezones, or rounding rules, or leaves error codes unnamed.
 6. **Leaked code or private internals:** A prompt pastes imperative implementation code or mandates private helper names or internal-only flags. A Story leaks internal file paths, SQL tables, private struct fields, or vague criteria ("works cleanly", "handles errors properly").
 
 ## Reporting rules
@@ -58,11 +65,11 @@ pub const CHECKLIST_TRACE_MD: &str = r####"# Traceability review checklist (`tra
 
 Check alignment across Stories, paired prompts, product maps or plans, and paired scenarios or tests.
 
-Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests on disk before reporting a gap.
+Read paired Stories, scenarios (`tests/*.json`), product docs, and native tests on disk before reporting a gap. Note that tests may also live inline inside owned source files (for example Rust `#[cfg(test)]`, Zig `test` blocks, or doctests) — read the owned code file before reporting a missing test.
 
 ## What to flag
 
-1. **Story contradicting prompt:** A Story acceptance criterion or `## Rules to check` invariant conflicts with the paired prompt rules, defaults, error codes, or `## Domain decisions`.
+1. **Story contradicting prompt:** A Story acceptance criterion or invariant (for example under `## Rules to check`) conflicts with the paired prompt rules, defaults, error codes, or domain decisions (for example under `## Domain decisions`).
 2. **Dropped requirements:** A Story acceptance criterion, `product/map.md` or `product/plan.md` obligation, or explicit contract promise has no supporting rule in the owning prompt.
 3. **Prompt rules with no test:** A material prompt rule, failure branch, or negative invariant has no check in paired scenarios or tests — especially refusal paths that lack an unchanged-state check.
 4. **Silent scope drift:** A Story or scenario depends on outputs, flags, or error codes that the owning prompt never defines, or silently weakens a required check.
@@ -82,6 +89,8 @@ Check prompts that touch ports, auth/trust, money/pricing, security, or `kind: n
 2. **Caller-trusted auth, identity, or clocks:** Accepting caller-supplied roles, tenant IDs, timestamps, signatures, or override flags without trusted port verification, or failing open when credentials expire or are missing.
 3. **Injection, coercion, and path or encoding tricks:** Symlink traversal, `.git` or case-sensitivity bypasses, command, SQL, header, or template injection, control characters, or type coercion (`"0"`, `null`, `NaN`, arrays) defeating a guard.
 4. **Cross-tenant or secret leaks:** Exposing another tenant data, leaking tokens or credentials in errors or logs, or mutating shared state before rejecting an unauthorized call.
+5. **Caller-chosen randomness:** Draws, shuffles, tokens, or generated IDs come from a caller-supplied seed or nonce instead of an injected `rng.*` port, or a caller nonce changes the outcome instead of only deduplicating a retry.
+6. **Unbounded binary, stream, or variant payloads:** A binary or streamed field has no declared media type, encoding, and byte or chunk cap, or a discriminated `oneOf` lets a caller pick a variant by its tag without that variant's own checks.
 
 ## Reporting rules
 
@@ -104,6 +113,28 @@ Run only on brand-new prompts or oversized prompts (`> 350` lines). Flag only ma
 - Quote the exact offending heading or duplicated text with its 1-based line number.
 - Report only high-impact structural issues. Never nag normal edits, formatting style, or minor wording choices."####;
 
+pub const CHECKLIST_ARCHITECTURE_MD: &str = r####"# Architecture review checklist (`architecture`)
+
+Active when `product/plan.md ## Boundaries` has rows or an architecture doc (`product/architecture.md`, `<part>/architecture.md`) exists. Compare `graph_facts.architecture` (derived by PDD from the files) with the `## Boundaries` table and the human design rules in the architecture docs. Read those files and the linked contracts on disk before you report; never guess.
+
+## What to flag
+
+1. **Cross-part link with no boundary:** a `cross_part_links` entry or a contract in `part_contracts` that no `boundaries` row between the two parts allows, or that a written design rule forbids.
+2. **One-sided contract:** a boundary row names a contract, but `part_contracts` shows that only one side links it, so the other side builds against a shape it never reads.
+3. **Transport that cannot connect:** one side is a client that dials out (a phone, an XR headset, a browser, a device behind NAT or reached only over `adb reverse`), yet the other side expects to dial it, or neither side listens. Name who listens, who dials, and the address or port each side states.
+4. **Producer and consumer disagree:** the two sides of a boundary describe a different socket, HTTP method or path, SSE stream, message name, field or flag for the same crossing (for example `--control-secret-file` on one side and `--companion-control-secret-file` on the other).
+5. **World key with no writer:** prompts or contracts save a key that no `world_writers` row owns, or two parts claim to write one key.
+6. **Change history inside contracts:** a contract keeps old versions, "changed on" notes, migration logs or removed fields. History belongs in Git and release notes.
+7. **Design rule contradicted:** a written design rule that the graph facts clearly break.
+
+## Reporting rules
+
+- Use `"checklist": "architecture"`. Quote exact verbatim text from the primary file (`file`, `line`, `quote`): the prompt, contract, plan row or design rule where the gap shows. A missing link or an unmodeled prompt is still a finding: quote the side that exists.
+- `cross_file`, `cross_file_line` and `cross_file_quote` are optional. Add them when another file shows the other side of the gap.
+- Name the graph fact you used (for example the `from` and `to` of a cross-part link).
+- Report real gaps a person must decide, not style. Use severity `high` only for a transport or shape mismatch that breaks the running product.
+- Return an empty `findings` array when the architecture is sound."####;
+
 pub fn pass1_json_schema() -> Value {
     json!({
         "type": "object",
@@ -115,7 +146,7 @@ pub fn pass1_json_schema() -> Value {
                     "type": "object",
                     "required": ["checklist", "severity", "file", "line", "quote", "message", "suggestion"],
                     "properties": {
-                        "checklist": { "enum": ["contract", "interfaces", "trace", "abuse", "design"] },
+                        "checklist": { "enum": ["contract", "interfaces", "trace", "abuse", "design", "architecture"] },
                         "severity": { "enum": ["high", "medium", "low"] },
                         "file": { "type": "string", "minLength": 1 },
                         "line": { "type": "integer", "minimum": 1 },
@@ -186,6 +217,7 @@ pub fn builtin_checklist_text(name: &str) -> Option<&'static str> {
         "trace" => Some(CHECKLIST_TRACE_MD),
         "abuse" => Some(CHECKLIST_ABUSE_MD),
         "design" => Some(CHECKLIST_DESIGN_MD),
+        "architecture" => Some(CHECKLIST_ARCHITECTURE_MD),
         _ => None,
     }
 }
@@ -267,6 +299,13 @@ pub struct GraphFacts {
     pub native_only_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundaries: Vec<ArchBoundary>,
+    /// `product/architecture.md` and each `<part folder>/architecture.md` that exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architecture_docs: Vec<String>,
+    /// Short summary of `pdd.arch-graph.v1`, present when `## Boundaries` has rows or an
+    /// architecture doc exists. It turns on the `architecture` checklist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +326,7 @@ impl SelectedChecklists {
 
 fn product_doc_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^product/(?:map|plan)\.md$").expect("re"))
+    RE.get_or_init(|| Regex::new(r"(?i)^product/(?:map|plan|architecture)\.md$").expect("re"))
 }
 
 fn auth_trust_re() -> &'static Regex {
@@ -458,6 +497,21 @@ pub fn select_review_checklists(
         }
         if t.lines > DESIGN_HUGE_LINES {
             add("design", format!("huge_prompt({}:{})", t.path, t.lines));
+        }
+    }
+
+    if graph_facts.architecture.is_some() {
+        if !graph_facts.architecture_docs.is_empty() {
+            add("architecture", "architecture_doc".to_string());
+        }
+        if graph_facts
+            .architecture
+            .as_ref()
+            .and_then(|a| a.get("boundaries"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            add("architecture", "boundaries".to_string());
         }
     }
 

@@ -64,7 +64,7 @@ fn coffee_repo(branch: &str) -> Repo {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let cwd = root.join("repo");
-    copy_dir(&repo_root().join("examples/coffee-pickup"), &cwd);
+    copy_dir(&repo_root().join("test/fixtures/coffee-pickup"), &cwd);
     git(&cwd, &["init", "-q", "-b", branch]);
     git(
         &cwd,
