@@ -284,7 +284,14 @@ impl AiLintModelRunner for MockAiRunner {
 fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     assert_eq!(
         REVIEW_CHECKLISTS,
-        &["contract", "interfaces", "trace", "abuse", "design"]
+        &[
+            "contract",
+            "interfaces",
+            "trace",
+            "abuse",
+            "design",
+            "architecture"
+        ]
     );
 
     let dir = tempdir().expect("tempdir");
@@ -329,7 +336,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     assert_eq!(manifest.paired_scenarios, vec!["tests/auth.json"]);
 
     let selected = select_review_checklists("adaptive", &targets, &manifest, &graph_facts, &[]);
-    // All 5 checklists triggered: contract (always), interfaces (outgoing_links), trace (paired_stories/scenarios), abuse (auth_trust + money_pricing), design (is_new)
+    // 5 checklists triggered (no boundaries or architecture doc, so no `architecture`): contract (always), interfaces (outgoing_links), trace (paired_stories/scenarios), abuse (auth_trust + money_pricing), design (is_new)
     assert_eq!(
         selected.checklists(),
         &["contract", "interfaces", "trace", "abuse", "design"]
