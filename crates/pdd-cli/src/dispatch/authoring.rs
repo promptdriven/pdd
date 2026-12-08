@@ -402,6 +402,28 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    if has_flag(&plan.options, "--graph") {
+        let extra = plan
+            .options
+            .keys()
+            .any(|k| !matches!(k.as_str(), "--lint" | "--graph" | "--json" | "--no-git"));
+        if extra || !plan.operands.is_empty() {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json.\n"
+            ));
+            return 2;
+        }
+        let (code, out, err) =
+            pdd_core::graph::run_arch_graph(opts.cwd, has_flag(&plan.options, "--no-git"));
+        if !out.is_empty() {
+            write_stdout_epipe_safe(&out);
+        }
+        if !err.is_empty() {
+            write_stderr_safe(&err);
+        }
+        return code;
+    }
+
     let plumbing_count = usize::from(has_flag(&plan.options, "--ai-emit-pack"))
         + usize::from(plan.options.contains_key("--ai-emit-verify"))
         + usize::from(plan.options.contains_key("--ai-apply"));

@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod graph;
 pub mod markdown;
 pub mod ownership;
 pub mod prompt_meta;
