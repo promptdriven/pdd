@@ -902,6 +902,84 @@ fn cloud_tool_subcommands_pass_every_token_and_pin_leases() {
 }
 
 #[test]
+fn pdd_claude_subcommand_emits_effort_provenance_and_respects_preserve_json() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fake_claude = root.path().join("fake-claude");
+    write_exec(
+        &fake_claude,
+        r#"#!/bin/sh
+test "$1" = --settings && test -f "$2" || exit 20
+shift 2
+test "$*" = '--effort max --output-format json -p hi' || exit 21
+printf '{"result":"ok"}\n'
+"#,
+    );
+    let cloud = lease_cloud();
+    let env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", home.display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_CLAUDE_BIN", fake_claude.display().to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("PDD_TOKEN", "synthetic-fixture-auth".to_string()),
+    ]);
+
+    let out = run(
+        &[
+            "claude",
+            "--effort",
+            "max",
+            "--output-format",
+            "json",
+            "-p",
+            "hi",
+        ],
+        root.path(),
+        &env,
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "stderr: {}", out.stderr);
+    let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(parsed["result"], json!("ok"));
+    assert_eq!(
+        parsed["pdd_effort"],
+        json!({ "requested_effort": "max", "source": "flag" })
+    );
+
+    let mut preserve_env = env;
+    preserve_env.insert("PDD_CLAUDE_PRESERVE_JSON".into(), "1".into());
+    let preserved = run(
+        &[
+            "claude",
+            "--effort",
+            "max",
+            "--output-format",
+            "json",
+            "-p",
+            "hi",
+        ],
+        root.path(),
+        &preserve_env,
+    );
+    assert_eq!(preserved.code, 0, "stderr: {}", preserved.stderr);
+    assert!(preserved.stderr.is_empty(), "stderr: {}", preserved.stderr);
+    assert_eq!(preserved.stdout, "{\"result\":\"ok\"}\n");
+
+    let releases = cloud
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/release"))
+        .count();
+    assert_eq!(releases, 2);
+}
+
+#[test]
 fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
     let samples = [
         "--",
