@@ -4,6 +4,8 @@ Own `src/shared/skills-install.mjs` (re-exported via `src/skills-install.mjs`). 
 
 ## Domain decisions
 
+Machine skill installation stays independent of repository initialization. The [CLI setup flow](pdd-cli.prompt.md#setup-init-status-and-update) separately owns the repository offer and consent. Skill installation never calls project initialization.
+
 - **Shipped and retired skills:**
   - `PDD_SKILL_NAMES`: `['pdd']` (the single `/pdd` router skill).
   - `RETIRED_SKILL_NAMES`: `['pdd-autopilot', 'pdd-check', 'pdd-merge', 'pdd-setup', 'pdd-prompting', 'pdd-small-change', 'pdd-bug', 'pdd-feature', 'pdd-product', 'pdd-graph']`.
