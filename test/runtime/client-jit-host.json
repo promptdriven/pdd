@@ -1,0 +1,81 @@
+{
+  "schema_version": "prompt-runtime.program-scenario.v1",
+  "story_path": "user_stories/client-jit-host.md",
+  "criteria": [
+    {"id": "AC1", "text": "After a hosted Check of `prompts/increment.prompt.md` sends a compile hint, the Client JIT status shows 1 validated artifact and the Check took 1 hosted AI call."},
+    {"id": "AC2", "text": "A later Check with the new input `{\"value\": 4}` and the expected result 5 passes on my machine, its step reports `local-jit`, and the hosted interpreter gets 0 new calls."},
+    {"id": "AC3", "text": "An artifact that returns 2 for every input fails the approved input `{\"value\": 41}` (expected 42), is rejected, and nothing is stored."},
+    {"id": "AC4", "text": "After I edit `contracts/increment.md`, the old artifact is refused with `artifact-mismatch`, and the next Check goes back to the hosted interpreter and stores 1 new artifact."},
+    {"id": "AC5", "text": "An artifact that loops forever stops at its 500 ms deadline with status `unknown`, never `returned`."},
+    {"id": "AC6", "text": "After pdd restarts, the next Check with the input `{\"value\": 7}` runs locally with 0 new generations."}
+  ],
+  "initial_world": {},
+  "context": [],
+  "steps": [
+    {
+      "step_id": "cold-check",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "check",
+      "input": {"value": 1, "expected": 2},
+      "checks": [
+        {"criterion_id": "AC1", "target": "result", "path": "/route", "op": "equals", "value": "hosted"},
+        {"criterion_id": "AC1", "target": "result", "path": "/state", "op": "equals", "value": "passed"},
+        {"criterion_id": "AC1", "target": "result", "path": "/hosted_ai_calls_added", "op": "equals", "value": 1},
+        {"criterion_id": "AC1", "target": "result", "path": "/artifacts", "op": "equals", "value": 1}
+      ]
+    },
+    {
+      "step_id": "fresh-input",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "check",
+      "input": {"value": 4, "expected": 5},
+      "checks": [
+        {"criterion_id": "AC2", "target": "result", "path": "/route", "op": "equals", "value": "client"},
+        {"criterion_id": "AC2", "target": "result", "path": "/state", "op": "equals", "value": "passed"},
+        {"criterion_id": "AC2", "target": "result", "path": "/execution_kinds", "op": "equals", "value": ["local-jit"]},
+        {"criterion_id": "AC2", "target": "result", "path": "/hosted_ai_calls_added", "op": "equals", "value": 0}
+      ]
+    },
+    {
+      "step_id": "wrong-artifact",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "compile_wrong",
+      "input": {"source": "def increment(inp):\n    return 2\n"},
+      "checks": [
+        {"criterion_id": "AC3", "target": "result", "path": "/status", "op": "equals", "value": "rejected"},
+        {"criterion_id": "AC3", "target": "result", "path": "/artifacts", "op": "equals", "value": 0}
+      ]
+    },
+    {
+      "step_id": "contract-edit",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "edit_contract",
+      "input": {"text": "# Increment rule\n\nAdd one to the input, a whole number.\n", "value": 4, "expected": 5},
+      "checks": [
+        {"criterion_id": "AC4", "target": "result", "path": "/stale_refusal", "op": "equals", "value": "artifact-mismatch"},
+        {"criterion_id": "AC4", "target": "result", "path": "/route", "op": "equals", "value": "hosted"},
+        {"criterion_id": "AC4", "target": "result", "path": "/artifacts", "op": "equals", "value": 1}
+      ]
+    },
+    {
+      "step_id": "forever-loop",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "execute",
+      "input": {"source": "def increment(inp):\n    n = 0\n    while True:\n        n = n + 1\n", "value": 1, "time_ms": 500},
+      "checks": [
+        {"criterion_id": "AC5", "target": "result", "path": "/status", "op": "equals", "value": "unknown"}
+      ]
+    },
+    {
+      "step_id": "restart",
+      "entry_path": "prompts/cli/client-jit-host.prompt.md",
+      "operation": "restart_check",
+      "input": {"value": 7, "expected": 8},
+      "checks": [
+        {"criterion_id": "AC6", "target": "result", "path": "/route", "op": "equals", "value": "client"},
+        {"criterion_id": "AC6", "target": "result", "path": "/state", "op": "equals", "value": "passed"},
+        {"criterion_id": "AC6", "target": "result", "path": "/generations_added", "op": "equals", "value": 0}
+      ]
+    }
+  ]
+}

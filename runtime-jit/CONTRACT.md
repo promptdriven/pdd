@@ -1,0 +1,121 @@
+# Client JIT bridge contract
+
+`runtime-jit/bridge.mjs` is the JSON entry point that the `pdd` command calls for Client JIT. It needs Node.js 22.16 or later. `compile` and `test` also need `python3` on `PATH`.
+
+```text
+node runtime-jit/bridge.mjs status [--json] [options]
+node runtime-jit/bridge.mjs compile [--json] [--operation PATH[#OP]] [--force] [--provider NAME] [options]
+node runtime-jit/bridge.mjs invalidate [--json] (PROMPT | --operation PATH[#OP] | --all) [options]
+node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
+```
+
+## Options
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--json` | Print exactly one JSON object and a newline on stdout. | Human text |
+| `--root DIR` | Repository root. | Current folder |
+| `--state-dir DIR` | State folder. The inventory is `<DIR>/client-jit/inventory.sqlite`. | `PDD_STATE_DIR`, then `~/.local/state/pdd` |
+| `--workspace ID` | Inventory workspace. | `PDD_JIT_WORKSPACE`, then `repo-` + 16 hex characters of SHA-256 of the real root path |
+| `--project-id ID` | Project ID that hosted compile hints must match. | `local-` + 12 hex characters of the workspace |
+| `--provider NAME` | `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. | `builtin` |
+| `--operation PATH[#OP]` | Limit `compile` or `invalidate` to every operation of one prompt, or to one operation. | All |
+| `--force` | `compile` removes the selected artifacts first, then compiles again. | Off |
+| `--story NAME` | Limit `test` to Stories or scenario files whose path contains `NAME`. Positional `STORY` operands do the same. | All |
+| `--all` | `invalidate` removes every artifact, journal and world row of the workspace. | Off |
+| `PROMPT` (invalidate) | Same as `--operation PROMPT`. | None |
+
+Options also accept the `--name=value` form. Unknown options and commands, positional operands on `status` or `compile`, and an `invalidate` without exactly one of `PROMPT`, `--operation` or `--all` exit with code 2 and print a message on stderr.
+
+The bridge reads `PDD_STATE_DIR`, `PDD_JIT_WORKSPACE` and `PDD_RUNTIME_CLIENT_PATH`. It makes no network call, so `PDD_RUNTIME_URL` has no effect on it.
+
+## Runtime Client resolution
+
+The bridge loads `client-jit-entrypoints.mjs`, `artifact-inventory.mjs`, `local-module-host.mjs`, `client-jit.mjs` and `client-jit-root.mjs` from `src/runtime/` of the first folder that has them:
+
+1. `PDD_RUNTIME_CLIENT_PATH` (a package root). When it is set but does not hold the modules, the bridge stops looking.
+2. `runtime-jit/vendor/runtime-client` (a bundled copy).
+3. The installed `@promptdriven/runtime-client` package.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. For `test`, every scenario passed. For `compile`, every operation with vectors is ready (also when there are none). |
+| 1 | A `test` scenario failed, or a `compile` result is not `ready`. |
+| 2 | Usage error. |
+| 3 | `test` did not prove a scenario: no local artifact, unsupported scenario, or a step that needs the hosted interpreter. |
+| 4 | The bridge stopped on an unexpected error. With `--json` it prints `{"ok": false, "error": {"code": "bridge-failed", "message"}}`. |
+| 5 | The Runtime Client (all commands except `status` and `invalidate`) or Python 3 (`compile`, `test`) is not available. |
+
+## JSON output
+
+Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above 2^53 keep their exact digits.
+
+### `status`
+
+```json
+{
+  "schema": "pdd.client-jit.v1", "command": "status", "ok": true,
+  "workspace": "repo-0123456789abcdef", "state_path": "/home/me/.local/state/pdd/client-jit/inventory.sqlite",
+  "runtime_client": {"available": true, "source": "env", "version": "2.1.0"},
+  "python": {"available": true},
+  "operations": {"total": 3, "eligible": 2, "compiled": 1},
+  "percent_compiled": 50,
+  "artifacts": 1, "ai_calls_saved": 12, "ai_generations": 1,
+  "targets": [{"path": "prompts/increment.prompt.md", "operation": "increment", "eligible": true, "compiled": true}]
+}
+```
+
+- `eligible`: the operation has a Runtime interface entry, a complete source closure and approved vectors.
+- `compiled`: a validated artifact matches the current semantic digest.
+- `percent_compiled`: `round(100 * compiled / eligible)`, or 0 when nothing is eligible.
+- `ai_calls_saved`: local executions that returned or gave a domain error. Each one replaces a hosted interpreter call.
+- `ai_generations`: provider runs (`codex`, `claude` and their `pdd-` forms).
+
+Without the Runtime Client, `status` still exits 0 with `"runtime_client": {"available": false}`, `"operations": null`, `"percent_compiled": null`, and `targets` from the inventory (`path`, `operation`, `semantic_digest`, `artifact_digest`, `profile`, `compiler_id`, `validated_at`).
+
+Human form:
+
+```text
+Client JIT  [##########..........] 50% compiled
+  1 of 2 eligible operations have a validated local artifact.
+  1 cached artifact · 12 AI calls saved · 1 AI generation
+```
+
+### `compile`
+
+```json
+{"schema": "pdd.client-jit.v1", "command": "compile", "ok": true, "workspace": "repo-…", "provider": "builtin",
+ "results": [{"path": "prompts/increment.prompt.md", "operation": "increment", "status": "ready"}], "ai_generations": 0}
+```
+
+`status` per operation: `ready`, `rejected`, `backoff`, `busy`, `budget`, `revoked`, `queue-full` (from the Runtime Client inventory), `no-vectors` or `ineligible` (closure incomplete). A `rejected` operation waits 60 seconds before the next attempt.
+
+### `invalidate`
+
+```json
+{"schema": "pdd.client-jit.v1", "command": "invalidate", "ok": true, "workspace": "repo-…",
+ "removed": [{"path": "prompts/increment.prompt.md", "operation": "increment", "semantic_digest": "…"}]}
+```
+
+`invalidate` needs exactly one of `PROMPT`, `--operation` or `--all`. Otherwise it exits 2. It does not need the Runtime Client or Python.
+
+### `test`
+
+```json
+{"schema": "pdd.client-jit.v1", "command": "test", "ok": true, "workspace": "repo-…",
+ "rows": [{"test_path": "test/runtime/increment.json", "story_path": "user_stories/increment.md", "state": "passed",
+   "root_owner": "client", "steps": [{"step_id": "add", "status": "returned", "execution_kind": "local-jit"}]}],
+ "summary": {"passed": 1, "failed": 0, "not_run": 0, "other": 0, "local_steps": 1, "ai_calls_saved": 1}}
+```
+
+`test` runs each scenario on a local client root. A step with a validated artifact runs `local-jit`. A step without one records `hosted-interpreter` with `fallback_reason` and the row is `not_run`, because the bridge makes no hosted call. A row that cannot run has `reason`: `no-local-artifact` or `unsupported-scenario`. Scenarios may use the expanded `prompt-runtime.program-scenario.v1` form or the compact form with `entry_path`, `id`, `op` and numbered `checks`.
+
+## Hosted Check with Client JIT
+
+A host that runs hosted Checks passes `(await createClientJitHost(options)).config` as the Runtime Client's `clientJit` config. `config.operations` drops artifacts whose semantic digest changed before it returns rows. `scripts/prove-client-jit.mjs` shows the full flow against a loopback server.
+
+## Package files
+
+The npm package must list `runtime-jit/` in `package.json` `files` for installed `pdd` to find the bridge.
