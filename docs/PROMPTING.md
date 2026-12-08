@@ -122,7 +122,7 @@ Run `pdd finish-a-task` to try `todo done 4` in a real shell before writing code
 
 ## How prompts share contracts
 
-Under `## Dependencies`, use one relative Markdown link per required contract section. For example, `[Order](../contracts/orders.md#order)` selects `### Order` for a prompt in `prompts/`. A link without a heading anchor loads the whole file, even if another link selects a section of the same file. Navigation links outside `## Dependencies` do not load contract text.
+Under `## Dependencies`, use one relative Markdown link per required contract section. For example, `[Order](../contracts/orders.md#order)` selects `### Order` for a prompt in `prompts/`. A link without a heading anchor loads the whole file, even if another link selects a section of the same file. Every Markdown link to a contract file anywhere in the prompt counts toward the 64 KiB cap; use section anchors in those links too.
 
 Keep loaded contract text within **64 KiB per prompt**; oversized prompts are refused before execution (`referenced-contract-cap-exceeded`).
 

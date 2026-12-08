@@ -38,7 +38,7 @@ Make every observable input and output field, unit, and error shape explicit:
 
 ## 3. Dependency declarations and `kind: native-only`
 
-- List required peer prompts under `## Dependencies` using relative Markdown links. Link each required shared contract section by its heading anchor, for example `[Order](../../contracts/orders.md#order)` for `### Order`. Add one link per needed section. Navigation links outside `## Dependencies` are not loaded automatically.
+- List required peer prompts under `## Dependencies` using relative Markdown links. Link each required shared contract section by its heading anchor, for example `[Order](../../contracts/orders.md#order)` for `### Order`. Add one link per needed section. Every Markdown link to a contract file anywhere in the prompt counts toward the 64 KiB cap; use section anchors in those links too.
 - Keep loaded contract text within **64 KiB per prompt**; oversized prompts are refused before execution (`referenced-contract-cap-exceeded`). A link without an anchor loads the whole file, even when other links to that file name exact sections. Use section links to keep unused entities, pictures, and other text out of the prompt's contract budget. See the [topic contract layout](product.md#4-topic-contracts).
 - Inject outside effects (DB, filesystem, HTTP, clock, RNG, IDs, child processes) via explicit inputs or `<port>.<op>` operations ([ports-and-cli.md](ports-and-cli.md)).
 - **Dependency direction:** Checkable domain, CLI, and screen prompts depend only on shared contracts or checkable peers — **never** list a `kind: native-only` adapter under `## Dependencies` of a checkable prompt. Invert the dependency so the thin `kind: native-only` adapter depends on the checkable domain prompt.
