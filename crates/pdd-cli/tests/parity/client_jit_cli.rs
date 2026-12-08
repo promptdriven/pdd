@@ -1,0 +1,621 @@
+//! Client JIT CLI wiring (`prompts/cli/client-jit-cli.prompt.md`): parsing, argument guards,
+//! Node preflight, bridge delegation through real subprocesses, and proof that ordinary
+//! commands never start Node.
+
+use pdd_cli::dispatch::jit_request_for_plan;
+use pdd_cli::{parse_argv, OptionValue};
+use pdd_runtime::jit::{
+    check_node, workspace_id_for, JitCommand, NodeCheck, NODE_REQUIRED_MESSAGE,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::{tempdir, TempDir};
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn parse(words: &[&str]) -> pdd_cli::ParsedPlan {
+    parse_argv(&argv(words), |_| None).expect("parses")
+}
+
+#[test]
+fn parses_jit_routes_and_builds_bridge_argv() {
+    let plan = parse(&["jit", "status", "--json"]);
+    assert_eq!(plan.command_id, "jit.status");
+    assert_eq!(plan.local, "jit");
+    let req = jit_request_for_plan(&plan).unwrap();
+    assert_eq!(req.command, JitCommand::Status);
+    assert_eq!(req.args, argv(&["--json"]));
+    assert!(req.json);
+
+    let plan = parse(&[
+        "jit",
+        "compile",
+        "prompts/calc.prompt.md",
+        "--operation",
+        "add",
+        "--force",
+        "--provider",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(plan.command_id, "jit.compile");
+    let req = jit_request_for_plan(&plan).unwrap();
+    assert_eq!(req.command, JitCommand::Compile);
+    assert_eq!(
+        req.args,
+        argv(&[
+            "prompts/calc.prompt.md",
+            "--operation",
+            "add",
+            "--force",
+            "--provider",
+            "codex",
+            "--json"
+        ])
+    );
+
+    let req = jit_request_for_plan(&parse(&["jit", "compile"])).unwrap();
+    assert!(req.args.is_empty());
+    assert!(!req.json);
+
+    let req = jit_request_for_plan(&parse(&["jit", "invalidate", "--all"])).unwrap();
+    assert_eq!(req.command, JitCommand::Invalidate);
+    assert_eq!(req.args, argv(&["--all"]));
+    let req = jit_request_for_plan(&parse(&[
+        "jit",
+        "invalidate",
+        "prompts/a.prompt.md",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(req.args, argv(&["prompts/a.prompt.md", "--json"]));
+}
+
+#[test]
+fn parses_test_jit_flags() {
+    let plan = parse(&["test", "--jit", "user_stories/calc.md", "--json"]);
+    assert_eq!(plan.local, "runtime-check");
+    assert_eq!(plan.options.get("--jit"), Some(&OptionValue::Flag));
+    let req = jit_request_for_plan(&plan).unwrap();
+    assert_eq!(req.command, JitCommand::Test);
+    assert_eq!(req.args, argv(&["user_stories/calc.md", "--json"]));
+
+    let req = jit_request_for_plan(&parse(&["test", "--jit", "--offline", "--json"])).unwrap();
+    assert_eq!(req.args, argv(&["--offline", "--json"]));
+    assert!(req.offline);
+    assert!(
+        !jit_request_for_plan(&parse(&["test", "--jit"]))
+            .unwrap()
+            .offline
+    );
+
+    let plan = parse(&["test", "--no-jit", "--files"]);
+    assert_eq!(plan.options.get("--no-jit"), Some(&OptionValue::Flag));
+    assert!(!plan.options.contains_key("--jit"));
+}
+
+#[test]
+fn argument_guards_refuse_before_node() {
+    for words in [
+        &["jit", "invalidate"][..],
+        &["jit", "invalidate", "prompts/a.prompt.md", "--all"][..],
+        &["test", "--jit", "--no-jit"][..],
+        &["test", "--jit", "--fresh"][..],
+        &["test", "--jit", "--target", "code"][..],
+    ] {
+        assert!(jit_request_for_plan(&parse(words)).is_err(), "{words:?}");
+    }
+    // Unknown options and extra operands are refused by the parser.
+    assert!(parse_argv(&argv(&["jit", "status", "--all"]), |_| None).is_err());
+    assert!(parse_argv(&argv(&["jit", "compile", "a", "b"]), |_| None).is_err());
+    // `pdd jit` alone shows help.
+    assert_eq!(parse(&["jit"]).local, "help");
+}
+
+// ---- real subprocess tests ----
+
+struct Sandbox {
+    _dir: TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    fake_bin: PathBuf,
+    marker: PathBuf,
+}
+
+fn sandbox() -> Sandbox {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo = root.join("repo");
+    let home = root.join("home");
+    let state = root.join("state");
+    let fake_bin = root.join("fake-bin");
+    for d in [&repo, &home, &state, &fake_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("prompts/calc.prompt.md"),
+        "# Calculator\n\nAdds two integers.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/calc.md"),
+        "# Calc\n\nAs a developer, I want to add two integers so I get their sum.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let marker = root.join("node-calls.log");
+    Sandbox {
+        _dir: dir,
+        root,
+        repo,
+        home,
+        state,
+        fake_bin,
+        marker,
+    }
+}
+
+const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A shell `node` that logs every call. For a bridge run it prints a JSON echo of what it got.
+#[cfg(unix)]
+fn install_fake_node(sb: &Sandbox, version: &str) {
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> "{marker}"
+if [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi
+if [ -z "${{PDD_RUNTIME_TOKEN+x}}" ]; then tok=absent; elif [ "$PDD_RUNTIME_TOKEN" = "$EXPECT_RUNTIME_TOKEN" ]; then tok=expected; else tok=other; fi
+if [ -z "${{PDD_RUNTIME_URL+x}}" ]; then url=absent; else url="$PDD_RUNTIME_URL"; fi
+printf '{{"argv":"%s","state":"%s","workspace":"%s","root":"%s","runtime":"%s","tok_state":"%s","client":"%s","cwd":"%s"}}\n' "$*" "$PDD_STATE_DIR" "$PDD_JIT_WORKSPACE" "$PDD_JIT_ROOT" "$url" "$tok" "$PDD_RUNTIME_CLIENT_PATH" "$(pwd -P)"
+echo "progress {SECRET}" >&2
+exit "${{STUB_EXIT:-0}}"
+"#,
+        marker = sb.marker.display()
+    );
+    write_executable(&sb.fake_bin.join("node"), &script);
+}
+
+fn base_env(sb: &Sandbox, path: &str) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| {
+            !k.starts_with("PDD_") && !matches!(k.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
+        })
+        .collect();
+    env.insert("PATH".to_string(), path.to_string());
+    env.insert("HOME".to_string(), sb.home.display().to_string());
+    env.insert("PDD_STATE_DIR".to_string(), sb.state.display().to_string());
+    env
+}
+
+fn run_pdd(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .output()
+        .unwrap()
+}
+
+/// `first`, then only system folders for `git`, so no other `pdd` install is on PATH.
+fn path_with(first: &Path) -> String {
+    format!("{}:/usr/bin:/bin", first.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_commands_never_start_node() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let env = base_env(&sb, &path_with(&sb.fake_bin));
+    for args in [
+        &["--version"][..],
+        &["status", "--json"][..],
+        &["lint"][..],
+        &["owner", "prompts/calc.prompt.md"][..],
+        &["test", "--files", "user_stories/calc.md"][..],
+        &["test", "--no-jit", "--files", "user_stories/calc.md"][..],
+        &["test", "--help"][..],
+        &["jit", "--help"][..],
+    ] {
+        let _ = run_pdd(args, &sb.repo, &env);
+        assert!(
+            !sb.marker.exists(),
+            "pdd {args:?} started node: {:?}",
+            fs::read_to_string(&sb.marker)
+        );
+    }
+    // --no-jit gives the same answer as the default Check.
+    let plain = run_pdd(&["test", "--files", "user_stories/calc.md"], &sb.repo, &env);
+    let explicit = run_pdd(
+        &["test", "--no-jit", "--files", "user_stories/calc.md"],
+        &sb.repo,
+        &env,
+    );
+    assert_eq!(plain.status.code(), explicit.status.code());
+    assert_eq!(plain.stdout, explicit.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_errors_exit_2_without_node() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let env = base_env(&sb, &path_with(&sb.fake_bin));
+    for args in [
+        &["jit", "invalidate"][..],
+        &["test", "--jit", "--no-jit"][..],
+        &["test", "--jit", "--fresh"][..],
+        &["test", "--offline"][..],
+        &["test", "--no-jit", "--offline", "--files"][..],
+    ] {
+        let out = run_pdd(args, &sb.repo, &env);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(!sb.marker.exists(), "{args:?} started node");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn old_or_missing_node_exits_2_with_one_line() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v18.0.0");
+    let bridge = sb.root.join("bridge.mjs");
+    fs::write(&bridge, "").unwrap();
+    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        bridge.display().to_string(),
+    );
+    for args in [&["jit", "status"][..], &["test", "--jit"][..]] {
+        let out = run_pdd(args, &sb.repo, &env);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{NODE_REQUIRED_MESSAGE}\n")
+        );
+        assert!(out.stdout.is_empty());
+    }
+    // Only the version probe ran; the bridge never started.
+    let calls = fs::read_to_string(&sb.marker).unwrap();
+    assert!(calls.lines().all(|l| l == "--version"), "{calls}");
+
+    // No node anywhere on PATH.
+    let empty = sb.root.join("empty-bin");
+    fs::create_dir_all(&empty).unwrap();
+    env.insert("PATH".to_string(), empty.display().to_string());
+    let out = run_pdd(&["jit", "compile", "--json"], &sb.repo, &env);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{NODE_REQUIRED_MESSAGE}\n")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_bridge_override_exits_2() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        sb.root.join("nope/bridge.mjs").display().to_string(),
+    );
+    let out = run_pdd(&["jit", "status"], &sb.repo, &env);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "PDD_JIT_BRIDGE_PATH does not name a file.\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_node_bridge_receives_argv_env_and_returns_exit_code() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let bridge = sb.root.join("stub-bridge.mjs");
+    fs::write(&bridge, "").unwrap();
+    let mut env = base_env(&sb, &path_with(&sb.fake_bin));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        bridge.display().to_string(),
+    );
+    env.insert(
+        "PDD_RUNTIME_CLIENT_PATH".to_string(),
+        "/opt/runtime-client".to_string(),
+    );
+    env.insert("STUB_EXIT".to_string(), "7".to_string());
+    // An inherited path here must never reach the bridge as the workspace ID.
+    env.insert(
+        "PDD_JIT_WORKSPACE".to_string(),
+        sb.repo.display().to_string(),
+    );
+    let sub = sb.repo.join("src");
+    let out = run_pdd(&["jit", "invalidate", "--all", "--json"], &sub, &env);
+    assert_eq!(out.status.code(), Some(7));
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("JSON stdout");
+    assert_eq!(
+        doc["argv"],
+        format!(
+            "{} invalidate --root {} --all --json",
+            bridge.display(),
+            sb.repo.display()
+        )
+    );
+    assert_eq!(doc["state"], sb.state.display().to_string());
+    assert_eq!(doc["workspace"], workspace_id_for(&sb.repo));
+    assert!(doc["workspace"].as_str().unwrap().starts_with("repo-"));
+    assert_eq!(doc["root"], sb.repo.display().to_string());
+    assert_eq!(doc["runtime"], "https://runtime.promptdriven.ai");
+    assert_eq!(doc["tok_state"], "absent");
+    assert_eq!(doc["client"], "/opt/runtime-client");
+    assert_eq!(doc["cwd"], sub.display().to_string());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("progress"));
+    assert!(!stderr.contains(SECRET), "secret leaked: {stderr}");
+}
+
+fn real_node_dir() -> Option<PathBuf> {
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    match check_node(&env) {
+        NodeCheck::Supported { path, .. } => path.parent().map(Path::to_path_buf),
+        _ => None,
+    }
+}
+
+#[test]
+fn real_node_stub_bridge_round_trip() {
+    let Some(node_dir) = real_node_dir() else {
+        eprintln!("skipped: Node.js 22+ is not on PATH");
+        return;
+    };
+    let sb = sandbox();
+    let bridge = sb.root.join("stub-bridge.mjs");
+    fs::write(
+        &bridge,
+        format!(
+            r#"const [command, ...args] = process.argv.slice(2);
+const pick = (k) => process.env[k] ?? null;
+const doc = {{
+  command, args, cwd: process.cwd(),
+  env: {{
+    PDD_STATE_DIR: pick('PDD_STATE_DIR'),
+    PDD_RUNTIME_URL: pick('PDD_RUNTIME_URL'),
+    PDD_JIT_WORKSPACE: pick('PDD_JIT_WORKSPACE'),
+    PDD_JIT_ROOT: pick('PDD_JIT_ROOT'),
+    PDD_RUNTIME_CLIENT_PATH: pick('PDD_RUNTIME_CLIENT_PATH'),
+  }},
+}};
+if (args.includes('--json')) {{
+  process.stdout.write(JSON.stringify(doc, null, 2) + '\n');
+}} else {{
+  process.stdout.write('Client JIT: 50% compiled, token={SECRET}\n');
+}}
+process.stderr.write('note {SECRET}\n');
+process.exitCode = Number(process.env.STUB_EXIT ?? 0);
+"#
+        ),
+    )
+    .unwrap();
+    let mut env = base_env(&sb, &path_with(&node_dir));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        bridge.display().to_string(),
+    );
+    env.insert(
+        "PDD_RUNTIME_URL".to_string(),
+        "http://127.0.0.1:9".to_string(),
+    );
+
+    // JSON passthrough, byte for byte, with argv and env.
+    let out = run_pdd(
+        &[
+            "jit",
+            "compile",
+            "prompts/calc.prompt.md",
+            "--operation",
+            "add",
+            "--force",
+            "--provider",
+            "claude",
+            "--json",
+        ],
+        &sb.repo,
+        &env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["command"], "compile");
+    assert_eq!(
+        doc["args"],
+        serde_json::json!([
+            "--root",
+            sb.repo.display().to_string(),
+            "prompts/calc.prompt.md",
+            "--operation",
+            "add",
+            "--force",
+            "--provider",
+            "claude",
+            "--json"
+        ])
+    );
+    assert_eq!(doc["env"]["PDD_STATE_DIR"], sb.state.display().to_string());
+    assert_eq!(doc["env"]["PDD_RUNTIME_URL"], "http://127.0.0.1:9");
+    assert_eq!(doc["env"]["PDD_JIT_WORKSPACE"], workspace_id_for(&sb.repo));
+    assert_eq!(doc["env"]["PDD_JIT_ROOT"], sb.repo.display().to_string());
+    assert_eq!(doc["env"]["PDD_RUNTIME_CLIENT_PATH"], Value::Null);
+    let pretty = format!("{}\n", serde_json::to_string_pretty(&doc).unwrap());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), pretty);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+
+    // pdd test --jit delegates with Stories; exit code passes through.
+    env.insert("STUB_EXIT".to_string(), "3".to_string());
+    // From a subfolder: the root is still the Git root.
+    let out = run_pdd(
+        &["test", "--jit", "user_stories/calc.md", "--json"],
+        &sb.repo.join("src"),
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["command"], "test");
+    assert_eq!(
+        doc["args"],
+        serde_json::json!([
+            "--root",
+            sb.repo.display().to_string(),
+            "user_stories/calc.md",
+            "--json"
+        ])
+    );
+
+    // Human output is redacted line by line.
+    env.insert("STUB_EXIT".to_string(), "0".to_string());
+    let out = run_pdd(&["jit", "status"], &sb.repo, &env);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("Client JIT: 50% compiled"), "{stdout}");
+    assert!(!stdout.contains(SECRET), "{stdout}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+}
+
+const RUNTIME_TOKEN: &str = "pdd_test_runtime_token_value_42";
+
+#[cfg(unix)]
+fn jit_test_run(
+    sb: &Sandbox,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> (Option<i32>, Value, String) {
+    let bridge = sb.root.join("stub-bridge.mjs");
+    fs::write(&bridge, "").unwrap();
+    let mut env = base_env(sb, &path_with(&sb.fake_bin));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        bridge.display().to_string(),
+    );
+    env.insert(
+        "EXPECT_RUNTIME_TOKEN".to_string(),
+        RUNTIME_TOKEN.to_string(),
+    );
+    for (k, v) in extra {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
+    let out = run_pdd(args, &sb.repo, &env);
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("JSON stdout");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!all.contains(RUNTIME_TOKEN), "token leaked: {all}");
+    assert!(!doc["argv"].as_str().unwrap().contains(RUNTIME_TOKEN));
+    (out.status.code(), doc, all)
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_check_gets_runtime_url_and_token_offline_gets_neither() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let repo = sb.repo.display().to_string();
+
+    // Hosted: an explicit PDD_RUNTIME_TOKEN and the runtime URL reach the bridge.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "user_stories/calc.md", "--json"],
+        &[
+            ("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN),
+            ("PDD_RUNTIME_URL", "http://127.0.0.1:9"),
+        ],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["tok_state"], "expected");
+    assert_eq!(doc["runtime"], "http://127.0.0.1:9");
+    assert!(doc["argv"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("test --root {repo} user_stories/calc.md --json")));
+
+    // Hosted with only GH_TOKEN: pdd passes the GitHub token as PDD_RUNTIME_TOKEN.
+    let (_, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--json"],
+        &[("GH_TOKEN", RUNTIME_TOKEN)],
+    );
+    assert_eq!(doc["tok_state"], "expected");
+    assert_eq!(doc["runtime"], "https://runtime.promptdriven.ai");
+
+    // Offline: --offline is forwarded; no token and no runtime URL, even inherited ones.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--offline", "--json"],
+        &[
+            ("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN),
+            ("GH_TOKEN", RUNTIME_TOKEN),
+            ("PDD_RUNTIME_URL", "http://127.0.0.1:9"),
+        ],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["tok_state"], "absent");
+    assert_eq!(doc["runtime"], "absent");
+    assert!(doc["argv"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("test --root {repo} --offline --json")));
+
+    // Offline ignores an invalid runtime URL, because it never uses one.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--offline", "--json"],
+        &[("PDD_RUNTIME_URL", "ftp://bad")],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["runtime"], "absent");
+
+    // Local commands never get the token.
+    let (_, doc, _) = jit_test_run(
+        &sb,
+        &["jit", "status", "--json"],
+        &[("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN)],
+    );
+    assert_eq!(doc["tok_state"], "absent");
+}
