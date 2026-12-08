@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openArtifactCache } from '../runtime-jit/cache.mjs';
 import {
-  createClientJitHost, findRoot, loadRuntimeClient, locate, operationTarget, projectFor, workspaceFor,
+  createClientJitHost, findRoot, hasHostedCheckEntry, hostedCheck, loadRuntimeClient, locate, operationTarget, projectFor, workspaceFor,
 } from '../runtime-jit/bridge.mjs';
 import {
   createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
@@ -21,9 +21,8 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const BRIDGE = join(ROOT, 'runtime-jit', 'bridge.mjs');
 const runtime = await loadRuntimeClient();
 const needsRuntime = runtime ? false : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout';
-// The hosted Check entry (src/runtime-seam.mjs) ships in a Runtime Client checkout, not in the npm package.
-const needsHostedCheck = needsRuntime || (existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs')) ? false
-  : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout with src/runtime-seam.mjs');
+const needsHostedCheck = needsRuntime || (hasHostedCheckEntry(runtime) ? false
+  : 'set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout or package with runCheck');
 const run = promisify(execFile);
 
 function scratch(t) {
@@ -769,4 +768,46 @@ test('Story scenario test/runtime/client-jit-host.json', { skip: needsHostedChec
   }
   assert.deepEqual(new Set(story.steps.flatMap(step => step.checks.map(check => check.criterion_id))),
     new Set(story.criteria.map(item => item.id)));
+});
+
+test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT layouts, and fails closed on a bad override', { skip: needsRuntime }, async t => {
+  const loaded = await loadRuntimeClient({ env: {} });
+  assert.ok(loaded, 'expected @promptdriven/runtime-client to resolve without PDD_RUNTIME_CLIENT_PATH');
+  assert.equal(loaded.source, 'package');
+  assert.match(String(loaded.version), /^2\.\d+\.\d+/);
+  assert.equal(hasHostedCheckEntry(loaded), true);
+
+  // Explicit PDD_RUNTIME_CLIENT_PATH always wins and stops looking when invalid.
+  const emptyDir = scratch(t);
+  assert.equal(await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: emptyDir } }), null);
+  const explicit = await loadRuntimeClient({ env: { PDD_RUNTIME_CLIENT_PATH: loaded.dir } });
+  assert.equal(explicit?.source, 'env');
+  assert.equal(explicit?.dir, loaded.dir);
+
+  // Hoisted and nested PDD_PACKAGE_ROOT layouts both resolve cleanly.
+  const sandbox = scratch(t);
+  for (const [label, pkgRel, rcRel] of [
+    ['hoisted', 'hoisted/node_modules/@promptdriven/pdd', 'hoisted/node_modules/@promptdriven/runtime-client'],
+    ['nested', 'nested/@promptdriven/pdd', 'nested/@promptdriven/pdd/node_modules/@promptdriven/runtime-client'],
+  ]) {
+    const pkgDir = join(sandbox, pkgRel);
+    const rcDir = join(sandbox, rcRel);
+    mkdirSync(pkgDir, { recursive: true });
+    mkdirSync(join(rcDir, '..'), { recursive: true });
+    writeFileSync(join(pkgDir, 'package.json'), '{"name":"@promptdriven/pdd","version":"0.1.66"}\n');
+    cpSync(loaded.dir, rcDir, { recursive: true });
+    const viaPkgRoot = await loadRuntimeClient({ env: { PDD_PACKAGE_ROOT: pkgDir } });
+    assert.ok(viaPkgRoot, label);
+    assert.equal(viaPkgRoot.source, 'package', label);
+    assert.equal(realpathSync(viaPkgRoot.dir), realpathSync(rcDir), label);
+  }
+
+  // hostedCheck reports hosted-check-unavailable when neither src/runtime-seam.mjs nor src/runtime/index.mjs exists.
+  const noEntry = scratch(t);
+  assert.equal(hasHostedCheckEntry({ dir: noEntry }), false);
+  const unavailable = await hostedCheck(
+    { runtime: { dir: noEntry }, config: {} },
+    { root: noEntry, stories: [], env: {}, stateDir: noEntry, origin: 'http://127.0.0.1:1', token: 't', stderr: { write() {} } },
+  );
+  assert.equal(unavailable.error?.code, 'hosted-check-unavailable');
 });

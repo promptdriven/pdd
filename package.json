@@ -53,6 +53,9 @@
   "engines": {
     "node": ">=16"
   },
+  "dependencies": {
+    "@promptdriven/runtime-client": "^2.2.0"
+  },
   "license": "MIT",
   "publishConfig": {
     "access": "public"

@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
+import { createClientJitHost, hasHostedCheckEntry, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
 import { findExecutable, parseJson, stringifyJson } from '../runtime-jit/module-host.mjs';
 import { startHostedServer } from '../test/helpers/client-jit-server.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
@@ -381,11 +381,11 @@ async function prove({ runtimeClientPath }) {
       generations: restarted?.generations, percent_compiled: thermometer?.percent_compiled,
       ai_calls_saved: thermometer?.ai_calls_saved, ...(child.status === 0 ? {} : { stderr: child.stderr.slice(-400) }),
     });
-    // 6. Option A through `bridge.mjs test`. It needs the Runtime Client's Check entry (a source checkout).
-    if (existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs'))) {
+    // 6. Option A through `bridge.mjs test` (works with src/runtime-seam.mjs or the published npm package).
+    if (hasHostedCheckEntry(runtime)) {
       for (const item of await proveOptionA(runtime, work)) steps.push({ ...item, step: 'option-a:' + item.step });
     } else {
-      record('option-a', false, { reason: 'This Runtime Client has no hosted Check entry (src/runtime-seam.mjs).' });
+      record('option-a', false, { reason: 'This Runtime Client has no hosted Check entry.' });
     }
     return {
       proved: steps.every(step => step.ok), runtime_client: { source: runtime.source, version: runtime.version },

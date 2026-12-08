@@ -37,6 +37,7 @@ The bridge reads these variables:
 | `PDD_JIT_WORKSPACE` | Repository path (as `pdd` sets it) or workspace ID. |
 | `PDD_JIT_PROJECT_ID` | Project ID, when `--project-id` is not given. |
 | `PDD_RUNTIME_CLIENT_PATH` | Runtime Client folder. |
+| `PDD_PACKAGE_ROOT` | Installed `@promptdriven/pdd` package root (set by the npm launcher), used as a fallback root when resolving `@promptdriven/runtime-client`. |
 | `PDD_RUNTIME_URL` | Hosted server. When set, `test` runs hosted Checks (see below) unless `--offline` is given. Only `test` makes network calls. |
 | `PDD_RUNTIME_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN` | The sign-in token for hosted `test`. |
 
@@ -48,7 +49,7 @@ The bridge loads `client-jit-entrypoints.mjs`, `artifact-inventory.mjs`, `local-
 
 1. `PDD_RUNTIME_CLIENT_PATH` (a package root). When it is set but does not hold the modules, the bridge stops looking.
 2. `runtime-jit/vendor/runtime-client` (a bundled copy).
-3. The installed `@promptdriven/runtime-client` package.
+3. The installed `@promptdriven/runtime-client` package, resolved from `runtime-jit/bridge.mjs` and (when set) from `PDD_PACKAGE_ROOT` (covering hoisted, nested, pnpm, and Volta layouts).
 
 ## Exit codes
 
@@ -122,7 +123,7 @@ A result that is not `ready` has `"reason"` (one sentence) and `"error": {"code"
 
 `test` has two modes, given in `"mode"`.
 
-**`"hosted"`** (`PDD_RUNTIME_URL` is set and `--offline` is not given). The bridge runs the Runtime Client's own Check path (`runCheck` in `src/runtime-seam.mjs`, which a Runtime Client checkout has) with this host's `createClientJitHost(...).config` as its `clientJit` config, the same SQLite inventory, workspace and project ID as `status`:
+**`"hosted"`** (`PDD_RUNTIME_URL` is set and `--offline` is not given). The bridge runs the Runtime Client's own Check path (`runCheck` from `src/runtime-seam.mjs` when present, otherwise `runCheck` from `@promptdriven/runtime-client`'s `src/runtime/index.mjs` with PDD's test-selection and exit ports bound) with this host's `createClientJitHost(...).config` as its `clientJit` config, the same SQLite inventory, workspace and project ID as `status`:
 
 - A Story whose steps have no validated artifact goes to the hosted interpreter. The server records demand and, after enough runs, answers with a compile hint.
 - A hint compiles on this machine with the `auto` provider, is validated in `sim-ast-vm.py` and is stored before `test` returns, so `status` shows it at once.
@@ -155,4 +156,4 @@ Hosted `test` is this flow. Another host that runs hosted Checks passes `(await 
 
 ## Package files
 
-The npm package must list `runtime-jit/` in `package.json` `files` for installed `pdd` to find the bridge.
+The npm package must depend on `@promptdriven/runtime-client` and list `runtime-jit/` in `package.json` `files` for installed `pdd` to find both the bridge and the Runtime Client out of the box.
