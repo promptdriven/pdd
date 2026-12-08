@@ -169,17 +169,22 @@ export function openArtifactCache({ stateDir = defaultStateDir(), filename } = {
           db.exec('ROLLBACK');
           throw error;
         }
+        if (before.targets.length) cache.count(workspace, 'invalidated', before.targets.length);
         return { removed: before.targets };
       }
-      return { removed: cache.transact(workspace, state => removeRecords(state, target =>
-        target.path === promptPath && (operation === undefined || target.operation === operation))) };
+      const removed = cache.transact(workspace, state => removeRecords(state, target =>
+        target.path === promptPath && (operation === undefined || target.operation === operation)));
+      if (removed.length) cache.count(workspace, 'invalidated', removed.length);
+      return { removed };
     },
     // Drop artifacts whose prompt operation still exists but whose semantic digest changed.
     invalidateStale(workspace, currentTargets) {
       const current = new Map(currentTargets.map(target => [target.path + '#' + target.operation, target.semantic_digest]));
-      return { removed: cache.transact(workspace, state => removeRecords(state, target =>
+      const removed = cache.transact(workspace, state => removeRecords(state, target =>
         current.has(target.path + '#' + target.operation) &&
-        current.get(target.path + '#' + target.operation) !== target.semantic_digest)) };
+        current.get(target.path + '#' + target.operation) !== target.semantic_digest));
+      if (removed.length) cache.count(workspace, 'invalidated', removed.length);
+      return { removed };
     },
     close() {
       if (!open) return;

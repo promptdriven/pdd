@@ -307,7 +307,7 @@ export async function operationReport(host, root) {
   return { capture, rows, status, targets };
 }
 
-export function thermometer({ percent, compiled, eligible, artifacts, saved, generations }) {
+export function thermometer({ percent, compiled, eligible, artifacts, invalidated = 0, saved, generations }) {
   const width = 20;
   const filled = percent === null ? 0 : Math.round(percent / 100 * width);
   const bar = '#'.repeat(filled) + '.'.repeat(width - filled);
@@ -315,7 +315,8 @@ export function thermometer({ percent, compiled, eligible, artifacts, saved, gen
     'Client JIT  [' + bar + '] ' + (percent === null ? '--' : percent + '%') + ' compiled',
     '  ' + (eligible === null ? 'Operation identities need the Runtime Client.'
       : compiled + ' of ' + eligible + ' eligible operations have a validated local artifact.'),
-    '  ' + artifacts + ' cached artifact' + (artifacts === 1 ? '' : 's') + ' · ' + saved + ' AI call' + (saved === 1 ? '' : 's') +
+    '  ' + artifacts + ' cached artifact' + (artifacts === 1 ? '' : 's') + ' · ' + invalidated + ' invalidated · ' +
+      saved + ' AI call' + (saved === 1 ? '' : 's') +
       ' saved · ' + generations + ' AI generation' + (generations === 1 ? '' : 's'),
   ].join('\n');
 }
@@ -341,22 +342,27 @@ function parseArgs(argv) {
   return options;
 }
 
-// PATH#OPERATION names one operation; a bare PATH names every operation of that prompt.
-function splitOperation(value) {
-  if (typeof value !== 'string' || !value || value.startsWith('#')) throw new Error('--operation needs PATH or PATH#OPERATION');
+// PATH#OPERATION names one operation and a PATH every operation of that prompt. With a PROMPT operand,
+// or when the value has no "/" and no ".md", a bare value is an operation name.
+function splitOperation(value, prompt) {
+  if (typeof value !== 'string' || !value || value.startsWith('#') || value.endsWith('#')) {
+    throw new Error('--operation needs OP, PATH or PATH#OP');
+  }
   const index = value.lastIndexOf('#');
-  if (index < 0) return { path: value };
-  if (index === value.length - 1) throw new Error('--operation needs PATH or PATH#OPERATION');
-  return { path: value.slice(0, index), operation: value.slice(index + 1) };
+  if (index > 0) return { path: value.slice(0, index), operation: value.slice(index + 1) };
+  if (prompt) return { path: prompt, operation: value };
+  return value.includes('/') || value.endsWith('.md') ? { path: value } : { operation: value };
 }
 
-const selected = (only, row) => !only || (row.path === only.path && (only.operation === undefined || row.operation === only.operation));
+const selected = (only, row) => !only ||
+  ((only.path === undefined || row.path === only.path) && (only.operation === undefined || row.operation === only.operation));
 
 export const USAGE = `Usage: node runtime-jit/bridge.mjs <command> [options]
 
 Commands:
   status                 Show the Client JIT thermometer for this repository.
   compile                Generate and validate local artifacts for operations with approved vectors.
+  compile [PROMPT]       Limit compile to one prompt (with --operation OP, one operation).
   invalidate [PROMPT]    Remove cached artifacts (PROMPT, --operation or --all).
   test [STORY...]        Run Story scenarios locally with validated artifacts (Check with Client JIT).
 
@@ -367,7 +373,8 @@ Options:
   --workspace ID         Inventory workspace (default: PDD_JIT_WORKSPACE, else derived from the repository path).
   --project-id ID        Project ID for hosted compile hints.
   --provider NAME        builtin, codex, pdd-codex, claude or pdd-claude (compile only).
-  --operation PATH[#OP]  Limit compile or invalidate to one prompt or one operation.
+  --operation OP         Limit compile to one operation: OP (with PROMPT), PATH#OP or PATH.
+                         invalidate accepts PATH#OP or PATH.
   --force                compile: drop the selected artifacts first and compile again.
   --all                  invalidate: remove every artifact of the workspace.
   --story NAME           Limit test to Stories or scenario files whose path contains NAME.
@@ -392,8 +399,8 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
   const root = resolve(options.root ?? process.cwd());
   const stateDir = options['state-dir'] ?? defaultStateDir(env);
   const workspace = options.workspace ?? (env.PDD_JIT_WORKSPACE || workspaceFor(root));
-  if ((command === 'status' || command === 'compile') && operands.length) {
-    stderr.write(command + ' takes no positional arguments\n' + USAGE);
+  if ((command === 'status' && operands.length) || (command === 'compile' && operands.length > 1)) {
+    stderr.write(command + ' takes ' + (command === 'status' ? 'no' : 'at most one') + ' positional argument\n' + USAGE);
     return EXIT.usage;
   }
   const provider = options.provider ?? 'builtin';
@@ -412,8 +419,8 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
     let target;
     try {
       if (operands.length > 1 || (operands.length && options.operation)) throw new Error('invalidate takes one PROMPT or --operation');
-      const named = options.operation ?? operands[0];
-      target = named ? splitOperation(named) : undefined;
+      target = options.operation ? splitOperation(options.operation) : operands[0] ? { path: operands[0] } : undefined;
+      if (target && target.path === undefined) throw new Error('invalidate --operation needs PATH or PATH#OP');
     } catch (error) {
       stderr.write(error.message + '\n');
       return EXIT.usage;
@@ -440,11 +447,12 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
       const status = cache.status(workspace).workspaces[0];
       const saved = status.counters.local_executions ?? 0;
       const generations = status.counters.ai_generations ?? 0;
+      const invalidated = status.counters.invalidated ?? 0;
       return emit(EXIT.ok, {
         ok: true, workspace, state_path: cache.path, runtime_client: { available: false }, python: { available: !!python },
-        operations: null, percent_compiled: null, artifacts: status.artifacts, ai_calls_saved: saved,
+        operations: null, percent_compiled: null, artifacts: status.artifacts, invalidated, ai_calls_saved: saved,
         ai_generations: generations, targets: status.targets,
-      }, thermometer({ percent: null, compiled: 0, eligible: null, artifacts: status.artifacts, saved, generations }));
+      }, thermometer({ percent: null, compiled: 0, eligible: null, artifacts: status.artifacts, invalidated, saved, generations }));
     } finally {
       cache.close();
     }
@@ -463,17 +471,21 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
       const percent = eligible ? Math.round(compiled / eligible * 100) : 0;
       const saved = report.status.counters.local_executions ?? 0;
       const generations = report.status.counters.ai_generations ?? 0;
+      const invalidated = report.status.counters.invalidated ?? 0;
       return emit(EXIT.ok, {
         ok: true, workspace, state_path: host.cache.path,
         runtime_client: { available: true, source: runtime.source, version: runtime.version }, python: { available: !!python },
         operations: { total: report.targets.length, eligible, compiled }, percent_compiled: percent,
-        artifacts: report.status.artifacts, ai_calls_saved: saved, ai_generations: generations, targets: report.targets,
-      }, thermometer({ percent, compiled, eligible, artifacts: report.status.artifacts, saved, generations }));
+        artifacts: report.status.artifacts, invalidated, ai_calls_saved: saved, ai_generations: generations, targets: report.targets,
+      }, thermometer({ percent, compiled, eligible, artifacts: report.status.artifacts, invalidated, saved, generations }));
     }
 
     if (command === 'compile') {
       let only;
-      try { only = options.operation ? splitOperation(options.operation) : undefined; }
+      try {
+        only = options.operation ? splitOperation(options.operation, operands[0])
+          : operands[0] ? { path: operands[0] } : undefined;
+      }
       catch (error) {
         stderr.write(error.message + '\n');
         return EXIT.usage;

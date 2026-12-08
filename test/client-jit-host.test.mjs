@@ -383,7 +383,7 @@ test('the bridge CLI keeps its JSON contract for status, compile, test and inval
   write(root, SCENARIO, scenario(4, 99));
   const failing = await bridge('test');
   assert.deepEqual([failing.code, failing.json.rows[0].state], [1, 'failed']);
-  const forced = await bridge('compile', '--force', '--operation', PROMPT);
+  const forced = await bridge('compile', PROMPT, '--force', '--operation', 'increment');
   assert.deepEqual([forced.code, forced.json.results[0].status], [0, 'ready']);
   const named = await bridge('test', 'user_stories/increment.md');
   assert.equal(named.json.rows.length, 1);
@@ -391,10 +391,15 @@ test('the bridge CLI keeps its JSON contract for status, compile, test and inval
   assert.deepEqual([other.code, other.json.rows.length], [3, 0]);
   const removed = await bridge('invalidate', PROMPT);
   assert.deepEqual([removed.code, removed.json.removed.length], [0, 1]);
+  assert.equal((await bridge('status')).json.invalidated, 2);
+  const byName = await bridge('compile', '--operation', 'increment');
+  assert.deepEqual(byName.json.results.map(item => item.status), ['ready']);
+  assert.equal((await bridge('compile', '--operation', 'missing')).json.results.length, 0);
   const empty = scratch(t);
   const none = await run(process.execPath, [BRIDGE, 'compile', '--json', '--root', empty, '--state-dir', stateDir]);
   assert.deepEqual(parseJson(none.stdout).results, []);
-  for (const args of [['invalidate'], ['invalidate', PROMPT, '--all'], ['status', 'extra'], ['compile', '--operation', '#x']]) {
+  for (const args of [['invalidate'], ['invalidate', PROMPT, '--all'], ['status', 'extra'], ['compile', '--operation', '#x'],
+    ['compile', 'a.prompt.md', 'b.prompt.md'], ['invalidate', '--operation', 'increment']]) {
     assert.equal((await bridge(...args)).code, 2, args.join(' '));
   }
 });

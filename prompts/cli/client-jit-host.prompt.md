@@ -32,7 +32,7 @@ CREATE TABLE scratch (workspace TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT 
 CREATE TABLE counters (workspace TEXT NOT NULL, name TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY (workspace, name));
 ```
 
-Row data is JSON in which unsafe integers keep their exact digits. Counters are `generations`, `ai_generations` (provider runs) and `local_executions` (AI calls saved).
+Row data is JSON in which unsafe integers keep their exact digits. Counters are `generations`, `ai_generations` (provider runs), `local_executions` (AI calls saved) and `invalidated` (artifacts removed by `invalidate` or a stale digest).
 
 ### Sandbox protocol
 

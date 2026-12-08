@@ -4,7 +4,7 @@
 
 ```text
 node runtime-jit/bridge.mjs status [--json] [options]
-node runtime-jit/bridge.mjs compile [--json] [--operation PATH[#OP]] [--force] [--provider NAME] [options]
+node runtime-jit/bridge.mjs compile [--json] [PROMPT] [--operation OP] [--force] [--provider NAME] [options]
 node runtime-jit/bridge.mjs invalidate [--json] (PROMPT | --operation PATH[#OP] | --all) [options]
 node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 ```
@@ -19,7 +19,8 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 | `--workspace ID` | Inventory workspace. | `PDD_JIT_WORKSPACE`, then `repo-` + 16 hex characters of SHA-256 of the real root path |
 | `--project-id ID` | Project ID that hosted compile hints must match. | `local-` + 12 hex characters of the workspace |
 | `--provider NAME` | `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. | `builtin` |
-| `--operation PATH[#OP]` | Limit `compile` or `invalidate` to every operation of one prompt, or to one operation. | All |
+| `PROMPT` (compile) | Limit `compile` to the operations of one prompt path. | All |
+| `--operation OP` | `compile`: one operation, as `OP` (with `PROMPT`, or matched in every prompt when the value has no `/` and does not end in `.md`), `PATH#OP` or `PATH`. `invalidate`: `PATH#OP` or `PATH`. | All |
 | `--force` | `compile` removes the selected artifacts first, then compiles again. | Off |
 | `--story NAME` | Limit `test` to Stories or scenario files whose path contains `NAME`. Positional `STORY` operands do the same. | All |
 | `--all` | `invalidate` removes every artifact, journal and world row of the workspace. | Off |
@@ -62,7 +63,7 @@ Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above
   "python": {"available": true},
   "operations": {"total": 3, "eligible": 2, "compiled": 1},
   "percent_compiled": 50,
-  "artifacts": 1, "ai_calls_saved": 12, "ai_generations": 1,
+  "artifacts": 1, "invalidated": 0, "ai_calls_saved": 12, "ai_generations": 1,
   "targets": [{"path": "prompts/increment.prompt.md", "operation": "increment", "eligible": true, "compiled": true}]
 }
 ```
@@ -72,15 +73,16 @@ Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above
 - `percent_compiled`: `round(100 * compiled / eligible)`, or 0 when nothing is eligible.
 - `ai_calls_saved`: local executions that returned or gave a domain error. Each one replaces a hosted interpreter call.
 - `ai_generations`: provider runs (`codex`, `claude` and their `pdd-` forms).
+- `invalidated`: artifacts removed so far by `invalidate`, `compile --force` and stale semantic digests.
 
-Without the Runtime Client, `status` still exits 0 with `"runtime_client": {"available": false}`, `"operations": null`, `"percent_compiled": null`, and `targets` from the inventory (`path`, `operation`, `semantic_digest`, `artifact_digest`, `profile`, `compiler_id`, `validated_at`).
+Without the Runtime Client, `status` still exits 0 with `invalidated`, `"runtime_client": {"available": false}`, `"operations": null`, `"percent_compiled": null`, and `targets` from the inventory (`path`, `operation`, `semantic_digest`, `artifact_digest`, `profile`, `compiler_id`, `validated_at`).
 
 Human form:
 
 ```text
 Client JIT  [##########..........] 50% compiled
   1 of 2 eligible operations have a validated local artifact.
-  1 cached artifact · 12 AI calls saved · 1 AI generation
+  1 cached artifact · 0 invalidated · 12 AI calls saved · 1 AI generation
 ```
 
 ### `compile`
