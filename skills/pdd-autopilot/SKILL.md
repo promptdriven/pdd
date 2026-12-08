@@ -3,7 +3,7 @@ name: pdd-autopilot
 description: "Skills-first Autopilot for any GitHub repository, with or without PDD. Triage issues, pick a fenced backlog, build one verified PR per issue in its own worktree, run a base-pinned review swarm, babysit CI, land safely, and report metrics. Use when the person asks to run Autopilot, triage or work through issues, review or land Autopilot PRs, or report Autopilot metrics."
 disable-model-invocation: true
 metadata:
-  pdd-skills: 0.1.65
+  pdd-skills: 0.1.66
 ---
 
 # PDD Autopilot
