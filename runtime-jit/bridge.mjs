@@ -3,11 +3,13 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, posix, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
-import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
-import { captureRepository, createOperationsPort } from './operations.mjs';
+import { createPddModuleHost, findExecutable, NO_AGENT_MESSAGE, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
+import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
+
+export { expandScenario };
 
 export const BRIDGE_SCHEMA = 'pdd.client-jit.v1';
 export const EXIT = Object.freeze({ ok: 0, failed: 1, usage: 2, notProved: 3, internal: 4, unavailable: 5 });
@@ -97,7 +99,7 @@ export function operationTarget(protocol, row, sources) {
 // Build the host side of Client JIT: the Runtime Client's config for prepareClientJit plus the local stores.
 export async function createClientJitHost(options = {}) {
   const {
-    root = process.cwd(), stateDir = defaultStateDir(options.env ?? process.env), provider = 'builtin', generate,
+    root = process.cwd(), stateDir = defaultStateDir(options.env ?? process.env), provider = 'auto', generate,
     env = process.env, now = Date.now, newId = randomUUID, hostLimits, inventoryLimits,
   } = options;
   const runtime = options.runtime ?? await loadRuntimeClient({ env });
@@ -105,9 +107,9 @@ export async function createClientJitHost(options = {}) {
   const workspace = options.workspace ?? workspaceFor(root);
   const project_id = options.projectId ?? 'local-' + workspace.slice(5, 17);
   const cache = options.cache ?? openArtifactCache({ stateDir });
-  const ai = PROVIDERS.includes(provider) && typeof generate !== 'function';
+  const ai = (provider === 'auto' || PROVIDERS.includes(provider)) && typeof generate !== 'function';
   const moduleHost = createPddModuleHost({
-    provider: typeof generate === 'function' ? undefined : provider, generate, limits: hostLimits,
+    provider: typeof generate === 'function' ? undefined : provider, generate, env, limits: hostLimits,
     onEvent(event) {
       if (event.event === 'generate') {
         cache.count(workspace, 'generations');
@@ -125,7 +127,8 @@ export async function createClientJitHost(options = {}) {
   const discover = createOperationsPort();
   const scratch = cache.scratch(workspace);
   const identity = {
-    project_id, compiler_id: 'pdd-host-' + (typeof generate === 'function' ? 'injected' : provider),
+    // One compiler identity for every generator: a validated artifact serves compile, status and test alike.
+    project_id, compiler_id: 'pdd-host',
     toolchain_id: TOOLCHAIN_ID, platform: process.platform + '-' + process.arch, policy_version: POLICY_VERSION,
   };
 
@@ -167,42 +170,6 @@ export async function createClientJitHost(options = {}) {
 // ---------------------------------------------------------------------------
 // Local Check with Client JIT: run each Story step that has a validated artifact on this machine.
 // ---------------------------------------------------------------------------
-
-const OPERATORS = { '=': 'equals', '!=': 'not_equals', '>=': 'at_least', '<=': 'at_most', '<': 'lt', '>': 'gt' };
-
-function storyCriteria(text) {
-  const section = /^## Acceptance criteria[ \t]*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text ?? '');
-  return section ? [...section[1].matchAll(/^\d+\.\s+(.+)$/gm)].map((match, index) => ({ id: 'AC' + (index + 1), text: match[1].trim() })) : [];
-}
-
-export function expandScenario(json, path, files) {
-  if (!json || !Array.isArray(json.steps)) return null;
-  if (json.schema_version === 'prompt-runtime.program-scenario.v1' && Array.isArray(json.criteria)) return json;
-  const slug = posix.basename(path, '.json').split('.')[0];
-  const story_path = typeof json.story_path === 'string' ? json.story_path : 'user_stories/' + slug + '.md';
-  const criteria = Array.isArray(json.criteria) ? json.criteria : storyCriteria(files.get(story_path)?.toString('utf8'));
-  const steps = json.steps.map(step => {
-    let checks = step.checks ?? [];
-    if (!Array.isArray(checks)) {
-      checks = Object.entries(checks).flatMap(([number, list]) => (Array.isArray(list) ? list : []).map(check => {
-        const criterion_id = /^\d+$/.test(number) ? 'AC' + number : number;
-        if (!Array.isArray(check)) return { criterion_id, ...check };
-        if (check[0] === 'error' && check.length === 3) {
-          return { criterion_id, target: 'error', path: '/code', op: OPERATORS[check[1]] ?? check[1], value: check[2] };
-        }
-        return { criterion_id, target: check[0], path: check[1], op: OPERATORS[check[2]] ?? check[2], value: check[3] };
-      }));
-    }
-    return {
-      step_id: step.step_id ?? step.id, entry_path: step.entry_path ?? json.entry_path, operation: step.operation ?? step.op,
-      input: step.input ?? {}, checks,
-    };
-  });
-  return {
-    schema_version: 'prompt-runtime.program-scenario.v1', story_path, criteria,
-    initial_world: json.initial_world ?? {}, context: [], steps,
-  };
-}
 
 export async function localCheck(host, { root, stories = [] } = {}) {
   const { runtime, inventory, config, cache, workspace, moduleHost } = host;
@@ -300,7 +267,7 @@ export async function operationReport(host, root) {
     let target = null;
     try { target = host.targetFor(row, capture.sources); } catch { /* an incomplete closure is not eligible */ }
     return {
-      path: row.path, operation: row.operation, eligible: !!target && row.vectors.length > 0,
+      path: row.path, operation: row.operation, eligible: !!target && row.vectors.length > 0, vector_source: row.vector_source,
       compiled: !!target && ready.has(JSON.stringify([target.path, target.operation, target.semantic_digest])),
     };
   });
@@ -372,7 +339,9 @@ Options:
   --state-dir DIR        State folder (default: PDD_STATE_DIR or ~/.local/state/pdd).
   --workspace ID         Inventory workspace (default: PDD_JIT_WORKSPACE, else derived from the repository path).
   --project-id ID        Project ID for hosted compile hints.
-  --provider NAME        builtin, codex, pdd-codex, claude or pdd-claude (compile only).
+  --provider NAME        auto (default), builtin, codex, pdd-codex, claude or pdd-claude (compile only).
+                         auto uses an authored sim-ast block, else the first of pdd-codex, codex,
+                         pdd-claude or claude on PATH.
   --operation OP         Limit compile to one operation: OP (with PROMPT), PATH#OP or PATH.
                          invalidate accepts PATH#OP or PATH.
   --force                compile: drop the selected artifacts first and compile again.
@@ -403,8 +372,8 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
     stderr.write(command + ' takes ' + (command === 'status' ? 'no' : 'at most one') + ' positional argument\n' + USAGE);
     return EXIT.usage;
   }
-  const provider = options.provider ?? 'builtin';
-  if (provider !== 'builtin' && !PROVIDERS.includes(provider)) {
+  const provider = options.provider ?? 'auto';
+  if (!['auto', 'builtin', ...PROVIDERS].includes(provider)) {
     stderr.write('Unknown provider ' + provider + '\n');
     return EXIT.usage;
   }
@@ -460,8 +429,10 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
   if (!runtime) return unavailable('runtime-client-unavailable', 'The Runtime Client is not available. Set PDD_RUNTIME_CLIENT_PATH or install @promptdriven/runtime-client.');
   if (!python && command !== 'status') return unavailable('python-unavailable', 'Python 3 is not on PATH.');
 
+  let notice = null;
   const host = await createClientJitHost({
     root, stateDir, workspace, projectId: options['project-id'], provider, runtime, env,
+    onEvent: event => { if (event.code === 'no-local-agent') notice = event.code; },
   });
   try {
     if (command === 'status') {
@@ -506,14 +477,19 @@ export async function runBridge(argv, { env = process.env, stdout = process.stdo
           results.push({ path: row.path, operation: row.operation, status: row.vectors.length ? 'ineligible' : 'no-vectors' });
           continue;
         }
+        notice = null;
         const outcome = await host.inventory.compile(spec);
-        results.push({ path: row.path, operation: row.operation, status: outcome.status });
+        results.push({
+          path: row.path, operation: row.operation, status: outcome.status,
+          ...(notice && outcome.status !== 'ready' ? { error: { code: notice, message: NO_AGENT_MESSAGE } } : {}),
+        });
       }
       const counters = host.cache.counters(workspace);
       const compiledAll = results.every(item => item.status === 'ready' || item.status === 'no-vectors');
       return emit(compiledAll ? EXIT.ok : EXIT.failed, {
         ok: compiledAll, workspace, provider, results, ai_generations: counters.ai_generations ?? 0,
-      }, results.map(item => item.path + '#' + item.operation + ': ' + item.status).join('\n') || 'No prompt operations found.');
+      }, results.map(item => item.path + '#' + item.operation + ': ' + item.status +
+        (item.error ? ' (' + item.error.message + ')' : '')).join('\n') || 'No prompt operations found.');
     }
 
     const stories = [...operands, ...(options.story ? [options.story] : [])];

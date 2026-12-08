@@ -11,6 +11,8 @@ export const SIM_AST_ABI = 'prompt-runtime.sim-ast.v1';
 export const VM_VERSION = '1';
 export const VM_PATH = fileURLToPath(new URL('./sim-ast-vm.py', import.meta.url));
 export const PROVIDERS = Object.freeze(['codex', 'pdd-codex', 'claude', 'pdd-claude']);
+export const AUTO_ORDER = Object.freeze(['pdd-codex', 'codex', 'pdd-claude', 'claude']);
+export const NO_AGENT_MESSAGE = 'No local coding agent found. Install or log in to codex or claude, or pass --provider.';
 
 const GENERATOR_FIELDS = Object.freeze([
   'project_id', 'target', 'compiler_id', 'toolchain_id', 'execution_abi', 'platform',
@@ -46,6 +48,11 @@ export function findExecutable(name, env = process.env) {
     } catch { /* keep looking */ }
   }
   return null;
+}
+
+// The first local coding agent on PATH, in AUTO_ORDER, or null.
+export function detectProvider(env = process.env) {
+  return AUTO_ORDER.find(name => findExecutable(name, env)) ?? null;
 }
 
 export function fault(status, code, reason) {
@@ -214,10 +221,11 @@ export function createPddModuleHost(options = {}) {
   const local = { ...DEFAULTS, ...options.limits };
   const python = options.python === undefined ? findExecutable('python3') : findExecutable(options.python);
   const vmPath = options.vmPath ?? VM_PATH;
+  const env = options.env ?? process.env;
   const generator = typeof options.generate === 'function'
     ? { kind: 'function', generate: options.generate }
     : { kind: options.provider ?? 'builtin', command: options.providerCommand, args: options.providerArgs };
-  if (generator.kind !== 'function' && generator.kind !== 'builtin' && !PROVIDERS.includes(generator.kind)) {
+  if (!['function', 'builtin', 'auto'].includes(generator.kind) && !PROVIDERS.includes(generator.kind)) {
     throw new TypeError('Unknown Client JIT generator: ' + generator.kind);
   }
   const onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
@@ -351,10 +359,10 @@ export function createPddModuleHost(options = {}) {
     }, { capabilities, timeMs: bounds.timeMs, outputBytes: bounds.outputBytes, signal });
   }
 
-  async function runProvider(blind, signal) {
-    const command = generator.command ? findExecutable(generator.command) : findExecutable(generator.kind);
+  async function runProvider(name, blind, signal) {
+    const command = findExecutable(generator.command ?? name, env);
     if (!command) return null;
-    const args = generator.args ?? (generator.kind.endsWith('codex')
+    const args = generator.args ?? (name.endsWith('codex')
       ? ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-']
       : ['-p', '--output-format', 'text']);
     // An empty folder keeps the provider blind to the repository, its Stories and its tests.
@@ -377,7 +385,7 @@ export function createPddModuleHost(options = {}) {
         };
         const timer = setTimeout(() => done(null), local.providerMs);
         signal?.addEventListener('abort', onAbort, { once: true });
-        child = spawn(command, args, { cwd, env: { ...process.env }, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
+        child = spawn(command, args, { cwd, env: { ...env }, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
         child.on('error', () => done(null));
         child.stdin.on('error', () => {});
         child.stdout.on('data', chunk => {
@@ -397,15 +405,22 @@ export function createPddModuleHost(options = {}) {
     async generate(inputs, { signal } = {}) {
       const blind = blindInputs(inputs);
       signal?.throwIfAborted();
-      let output = null;
-      if (generator.kind === 'function') output = await generator.generate(blind, { signal });
-      else if (generator.kind === 'builtin') output = lowerFenced(blind);
-      else output = await runProvider(blind, signal);
+      let used = generator.kind;
+      // auto: an authored block needs no AI; otherwise the first local agent on PATH.
+      if (used === 'auto') used = lowerFenced(blind) ? 'builtin' : detectProvider(env);
+      if (!used) {
+        onEvent({ event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent' });
+        return new Uint8Array(0);
+      }
+      let output;
+      if (used === 'function') output = await generator.generate(blind, { signal });
+      else if (used === 'builtin') output = lowerFenced(blind);
+      else output = await runProvider(used, blind, signal);
       signal?.throwIfAborted();
       if (output instanceof Uint8Array) output = decodeArtifact(output, local.artifactBytes);
       else if (typeof output === 'string') output = extractJson(output);
       const bytes = encodeArtifact(output, blind.target.operation, local.artifactBytes);
-      onEvent({ event: 'generate', generator: generator.kind, ai: PROVIDERS.includes(generator.kind), ok: bytes.byteLength > 0 });
+      onEvent({ event: 'generate', generator: used, ai: PROVIDERS.includes(used), ok: bytes.byteLength > 0 });
       return bytes;
     },
 

@@ -18,7 +18,7 @@ node runtime-jit/bridge.mjs test [--json] [STORY...] [options]
 | `--state-dir DIR` | State folder. The inventory is `<DIR>/client-jit/inventory.sqlite`. | `PDD_STATE_DIR`, then `~/.local/state/pdd` |
 | `--workspace ID` | Inventory workspace. | `PDD_JIT_WORKSPACE`, then `repo-` + 16 hex characters of SHA-256 of the real root path |
 | `--project-id ID` | Project ID that hosted compile hints must match. | `local-` + 12 hex characters of the workspace |
-| `--provider NAME` | `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. | `builtin` |
+| `--provider NAME` | `auto`, `builtin`, `codex`, `pdd-codex`, `claude` or `pdd-claude`. Only `compile` generates. `auto` uses an authored ` ```sim-ast <operation> ` block (0 AI calls), else the first of `pdd-codex`, `codex`, `pdd-claude`, `claude` on `PATH`. | `auto` |
 | `PROMPT` (compile) | Limit `compile` to the operations of one prompt path. | All |
 | `--operation OP` | `compile`: one operation, as `OP` (with `PROMPT`, or matched in every prompt when the value has no `/` and does not end in `.md`), `PATH#OP` or `PATH`. `invalidate`: `PATH#OP` or `PATH`. | All |
 | `--force` | `compile` removes the selected artifacts first, then compiles again. | Off |
@@ -64,15 +64,16 @@ Every object has `"schema": "pdd.client-jit.v1"` and `"command"`. Integers above
   "operations": {"total": 3, "eligible": 2, "compiled": 1},
   "percent_compiled": 50,
   "artifacts": 1, "invalidated": 0, "ai_calls_saved": 12, "ai_generations": 1,
-  "targets": [{"path": "prompts/increment.prompt.md", "operation": "increment", "eligible": true, "compiled": true}]
+  "targets": [{"path": "prompts/increment.prompt.md", "operation": "increment", "eligible": true, "vector_source": "stories", "compiled": true}]
 }
 ```
 
 - `eligible`: the operation has a Runtime interface entry, a complete source closure and approved vectors.
+- `vector_source`: `"vectors"` when explicit vector files `test/client-jit/*.json` or `tests/client-jit/*.json` name the operation (they win), `"stories"` when the vectors come from Story scenarios (`test/runtime/*.json`, `tests/runtime/*.json`, `tests/*.json`), else `null`. A Story step gives a vector only when its checks fix the whole outcome with `equals`: the whole result, the error code or whole error, and for world writes the whole world. The generator never sees vectors.
 - `compiled`: a validated artifact matches the current semantic digest.
 - `percent_compiled`: `round(100 * compiled / eligible)`, or 0 when nothing is eligible.
 - `ai_calls_saved`: local executions that returned or gave a domain error. Each one replaces a hosted interpreter call.
-- `ai_generations`: provider runs (`codex`, `claude` and their `pdd-` forms).
+- `ai_generations`: provider runs (`codex`, `claude` and their `pdd-` forms). `auto` with an authored block adds 0.
 - `invalidated`: artifacts removed so far by `invalidate`, `compile --force` and stale semantic digests.
 
 Without the Runtime Client, `status` still exits 0 with `invalidated`, `"runtime_client": {"available": false}`, `"operations": null`, `"percent_compiled": null`, and `targets` from the inventory (`path`, `operation`, `semantic_digest`, `artifact_digest`, `profile`, `compiler_id`, `validated_at`).
@@ -88,11 +89,13 @@ Client JIT  [##########..........] 50% compiled
 ### `compile`
 
 ```json
-{"schema": "pdd.client-jit.v1", "command": "compile", "ok": true, "workspace": "repo-…", "provider": "builtin",
+{"schema": "pdd.client-jit.v1", "command": "compile", "ok": true, "workspace": "repo-…", "provider": "auto",
  "results": [{"path": "prompts/increment.prompt.md", "operation": "increment", "status": "ready"}], "ai_generations": 0}
 ```
 
 `status` per operation: `ready`, `rejected`, `backoff`, `busy`, `budget`, `revoked`, `queue-full` (from the Runtime Client inventory), `no-vectors` or `ineligible` (closure incomplete). A `rejected` operation waits 60 seconds before the next attempt.
+
+When `auto` finds no authored block and no local agent, the result also has `"error": {"code": "no-local-agent", "message": "No local coding agent found. Install or log in to codex or claude, or pass --provider."}`, the human form prints the message after the status, and the exit code is 1.
 
 ### `invalidate`
 

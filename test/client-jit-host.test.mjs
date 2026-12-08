@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,10 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openArtifactCache } from '../runtime-jit/cache.mjs';
 import { createClientJitHost, loadRuntimeClient, operationTarget } from '../runtime-jit/bridge.mjs';
-import { createPddModuleHost, parseJson, SIM_AST_ABI, stringifyJson } from '../runtime-jit/module-host.mjs';
+import {
+  createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
+} from '../runtime-jit/module-host.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
 import { runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
-import { makeRepo, PROMPT, RULE, scenario, SCENARIO, write } from './helpers/client-jit-repo.mjs';
+import { makeRepo, PROMPT, RULE, scenario, SCENARIO, STORY, VECTORS, write } from './helpers/client-jit-repo.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const BRIDGE = join(ROOT, 'runtime-jit', 'bridge.mjs');
@@ -300,6 +302,55 @@ test('the provider adapter runs blind in an empty folder, bounds its output and 
   assert(Date.now() - started < 5000);
 });
 
+// A fake local agent: it logs its name and arguments, then prints an artifact that returns 7.
+function fakeAgent(dir, name, log) {
+  const file = join(dir, name);
+  writeFileSync(file, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    "process.stdin.resume(); process.stdin.on('end', () => {",
+    '  fs.appendFileSync(' + JSON.stringify(log) + ', JSON.stringify({ name: ' + JSON.stringify(name) + ', args: process.argv.slice(2) }) + "\\n");',
+    "  process.stdout.write(JSON.stringify({ schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',",
+    "    operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\\n    return 7\\n' }));",
+    '});',
+  ].join('\n'));
+  chmodSync(file, 0o755);
+}
+
+test('auto uses an authored block first, then the first local agent on PATH, else says how to fix it', async t => {
+  const bin = scratch(t);
+  const log = join(bin, 'calls.log');
+  const env = { PATH: bin };
+  const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
+  assert.equal(detectProvider(env), null);
+  fakeAgent(bin, 'claude', log);
+  assert.equal(detectProvider(env), 'claude');
+  fakeAgent(bin, 'pdd-claude', log);
+  assert.equal(detectProvider(env), 'pdd-claude');
+  fakeAgent(bin, 'codex', log);
+  assert.equal(detectProvider(env), 'codex');
+  fakeAgent(bin, 'pdd-codex', log);
+  assert.equal(detectProvider(env), 'pdd-codex');
+
+  const events = [];
+  const auto = createPddModuleHost({ provider: 'auto', env, onEvent: event => events.push(event) });
+  // An authored block lowers with 0 AI calls even when agents are installed.
+  assert.equal(JSON.parse(Buffer.from(await auto.generate(inputs))).python_source, 'def op(inp):\n    return inp["value"] + 1\n');
+  assert.deepEqual(calls(), []);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'builtin', ai: false, ok: true });
+  // No block: the first agent in order runs once, blind, and counts as an AI generation.
+  const plain = { ...inputs, prompt: '# Op\n\nReturn seven.\n' };
+  assert.equal(JSON.parse(Buffer.from(await auto.generate(plain))).python_source, 'def op(inp):\n    return 7\n');
+  assert.deepEqual(calls(), [{ name: 'pdd-codex', args: ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-'] }]);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'pdd-codex', ai: true, ok: true });
+  // No block and no agent: no artifact, and an actionable code.
+  const none = createPddModuleHost({ provider: 'auto', env: { PATH: scratch(t) }, onEvent: event => events.push(event) });
+  assert.equal((await none.generate(plain)).byteLength, 0);
+  assert.deepEqual(events.pop(), { event: 'generate', generator: 'auto', ai: false, ok: false, code: 'no-local-agent' });
+  assert.match(NO_AGENT_MESSAGE, /install or log in to codex or claude, or pass --provider/i);
+  assert.throws(() => createPddModuleHost({ provider: 'gpt' }), /Unknown Client JIT generator/);
+});
+
 // ---------------------------------------------------------------------------
 // Operation discovery
 // ---------------------------------------------------------------------------
@@ -320,6 +371,37 @@ test('discovery reads the Runtime interface, dependency closure and approved vec
   assert.deepEqual(capture.stories, [{ story_path: 'user_stories/increment.md', tests: [SCENARIO] }]);
   write(root, RULE, '# Increment rule\n\n## Dependencies\n\n- [bad](100%25off%zz.md)\n');
   assert.equal(discoverOperations({ sources: captureRepository(root).sources }).length, 1);
+});
+
+// A repo with only a normal Story scenario in tests/*.json (compact form) and no test/client-jit/ folder.
+function storyOnlyRepo(root, steps) {
+  makeRepo(root);
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  write(root, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT, steps });
+  return root;
+}
+
+test('vectors come from plain Story scenarios when there is no test/client-jit folder', t => {
+  const root = storyOnlyRepo(scratch(t), [
+    { op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } },
+    { op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } },
+    { op: 'increment', input: { value: 9 }, checks: { 1: [['result', '/x', '=', 10]] } },
+    { op: 'increment', input: { value: 5 }, checks: { 1: [['result', '', '>=', 6]] } },
+    { op: 'increment', input: { value: { $step: 'first' } }, checks: { 1: [['result', '', '=', 4]] } },
+    { op: 'increment', input: { value: -1 }, checks: { 1: [['error', '=', 'negative']] } },
+    { op: 'increment', input: { value: 0 }, checks: { 1: [['result', '', '=', 1], ['error', '=', 'x']] } },
+  ]);
+  const capture = captureRepository(root);
+  assert(!capture.sources.some(file => file.path.startsWith('test/client-jit/')));
+  const [row] = discoverOperations({ sources: capture.sources });
+  // Only whole-outcome equals checks become vectors; partial, non-equals, referenced and contradictory steps do not.
+  assert.deepEqual(row.vectors, [{ input: { value: 2 }, expected: 3 }, { input: { value: -1 }, expected_error: { code: 'negative' } }]);
+  assert.equal(row.vector_source, 'stories');
+  assert(!row.files.some(file => file.path.startsWith('tests/')), 'scenarios never join the generator closure');
+  // An explicit vector file wins over the Story steps.
+  write(root, VECTORS, { entry_path: PROMPT, operation: 'increment', vectors: [{ input: { value: 41 }, expected: 42 }] });
+  const [explicit] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual([explicit.vectors, explicit.vector_source], [[{ input: { value: 41 }, expected: 42 }], 'vectors']);
 });
 
 // ---------------------------------------------------------------------------
@@ -402,6 +484,36 @@ test('the bridge CLI keeps its JSON contract for status, compile, test and inval
     ['compile', 'a.prompt.md', 'b.prompt.md'], ['invalidate', '--operation', 'increment']]) {
     assert.equal((await bridge(...args)).code, 2, args.join(' '));
   }
+});
+
+test('compile with no provider flag uses Story vectors and auto, and explains a missing agent', { skip: needsRuntime }, async t => {
+  const root = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  const stateDir = scratch(t);
+  const bin = scratch(t);
+  symlinkSync(findExecutable('python3'), join(bin, 'python3'));
+  const bridge = async (cwd, ...args) => {
+    try {
+      const { stdout } = await run(process.execPath, [BRIDGE, ...args, '--json', '--root', cwd, '--state-dir', stateDir],
+        { env: { ...process.env, PATH: bin } });
+      return { code: 0, json: parseJson(stdout) };
+    } catch (error) {
+      return { code: error.code, json: error.stdout ? parseJson(error.stdout) : null };
+    }
+  };
+  // The authored block lowers with 0 AI calls, validated against the Story-derived vector.
+  const compiled = await bridge(root, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.provider, compiled.json.results[0].status, compiled.json.ai_generations],
+    [0, 'auto', 'ready', 0]);
+  const status = await bridge(root, 'status');
+  assert.deepEqual([status.json.percent_compiled, status.json.targets[0].vector_source], [100, 'stories']);
+  assert.equal((await bridge(root, 'test')).json.rows[0].state, 'passed');
+  // No block and no agent on PATH: an actionable message instead of a silent rejection.
+  const bare = storyOnlyRepo(scratch(t), [{ op: 'increment', input: { value: 2 }, checks: { 1: [['result', '', '=', 3]] } }]);
+  write(bare, PROMPT, readFileSync(join(bare, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
+  const missing = await bridge(bare, 'compile');
+  assert.equal(missing.code, 1);
+  assert.deepEqual(missing.json.results[0].error, { code: 'no-local-agent', message: NO_AGENT_MESSAGE });
+  assert.equal((await bridge(bare, 'compile', '--provider', 'gpt')).code, 2);
 });
 
 // The Story's scenario cases, run against the real host, Runtime Client and a loopback server.
