@@ -7,9 +7,10 @@ use pdd_setup::skills::{setup_skills, SetupSkillsOptions};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -685,4 +686,202 @@ fn read_only_commands_write_nothing_and_version_names_a_shadowing_pdd() {
     assert_eq!(fs::read_dir(&sb.home).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&sb.project).unwrap().count(), 0);
     assert!(!config.exists());
+}
+
+fn setup_with_terminal(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    reply: &str,
+    changed_file: &str,
+    args: &[&str],
+) -> Output {
+    // Resolve the test driver using the test runner's PATH; the CLI itself sees
+    // only the sandbox PATH and home, just like the other subprocess tests.
+    let driver_path = std::env::var_os("PATH").unwrap();
+    let python = std::env::split_paths(&driver_path)
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 is required for the setup PTY tests");
+    Command::new(python)
+        .args([
+            "-c",
+            include_str!("parity/setup_pty.py"),
+            env!("CARGO_BIN_EXE_pdd"),
+            reply,
+            changed_file,
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .output()
+        .expect("python3 is required for the setup PTY tests")
+}
+
+#[test]
+fn setup_terminal_consent_covers_only_the_previewed_worktree_changes() {
+    for (reply, flags, should_write) in [
+        ("", &[][..], true),
+        ("y", &[][..], true),
+        ("  YeS  ", &["--yes"][..], true),
+        ("n", &["--yes"][..], false),
+        ("EOF", &["--yes"][..], false),
+        ("later", &[][..], false),
+    ] {
+        let sb = sandbox();
+        git_init(&sb.project, &sb);
+        let nested = sb.project.join("docs");
+        fs::create_dir(&nested).unwrap();
+        let agents = sb.project.join("AGENTS.md");
+        let claude = sb.project.join("CLAUDE.md");
+        write(&claude, "# Claude\r\n");
+        let args = [&["setup"][..], flags].concat();
+        let (code, out, err) = text(&setup_with_terminal(
+            &nested,
+            &sb.env(&[]),
+            reply,
+            "",
+            &args,
+        ));
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(
+            out.contains(&format!("Repository setup in {}:", s(&sb.project))),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  Create AGENTS.md\r\n  Update CLAUDE.md\r\nApply repository setup? [Y/n]"
+            ),
+            "{out}"
+        );
+        if should_write {
+            let instructions = read(&agents);
+            for text in [
+                "Prompt Space",
+                "Story cases",
+                "pdd lint",
+                "wait for the user's approval before writing implementation code",
+                "checks fail or are unavailable",
+                "unless the user explicitly opts out",
+                "Code Space",
+                "repository checks",
+                "$pdd",
+                "/pdd",
+            ] {
+                assert!(instructions.contains(text), "{instructions}");
+            }
+            assert_eq!(instructions.lines().count(), 4);
+            assert!(read(&claude).contains("\r\n"));
+            let (code, second, err) = text(&setup_with_terminal(
+                &nested,
+                &sb.env(&[]),
+                "EOF",
+                "",
+                &["setup", "--yes"],
+            ));
+            assert_eq!(code, Some(0), "{second}{err}");
+            assert!(!second.contains("Apply repository setup?"), "{second}");
+        } else {
+            assert!(!agents.exists(), "reply {reply:?} did not consent");
+            assert_eq!(read(&claude), "# Claude\r\n");
+        }
+        assert!(!nested.join("AGENTS.md").exists());
+    }
+}
+
+#[test]
+fn setup_skips_repository_offer_with_guards_even_when_yes_is_set() {
+    for (terminal, git, ci, flag) in [
+        (false, true, "", ""),
+        (true, true, "true", ""),
+        (true, true, "1", ""),
+        (true, true, "false", ""),
+        (true, true, "", "--update"),
+        (true, true, "", "--skip-repo"),
+        (true, false, "", ""),
+        (false, false, "", "--skip-repo"),
+    ] {
+        let sb = sandbox();
+        if git {
+            git_init(&sb.project, &sb);
+        }
+        let agents = sb.project.join("AGENTS.md");
+        write(&agents, "# Keep these instructions\r\n");
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&sb.project)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let env = sb.env(&[("CI", ci)]);
+        let mut args = vec!["setup", "--yes"];
+        if !flag.is_empty() {
+            args.push(flag);
+        }
+        let output = if terminal {
+            setup_with_terminal(&sb.project, &env, "", "", &args)
+        } else {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_pdd"))
+                .args(&args)
+                .current_dir(&sb.project)
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let (code, out, err) = text(&output);
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert_eq!(entries(), before);
+        assert_eq!(read(&agents), "# Keep these instructions\r\n", "{out}");
+        assert!(!out.contains("Apply repository setup?"), "{out}");
+        assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+    }
+}
+
+#[test]
+fn setup_refuses_invalid_or_changed_preview_and_keeps_machine_setup() {
+    let sb = sandbox();
+    git_init(&sb.project, &sb);
+    let env = sb.env(&[]);
+    let agents = sb.project.join("AGENTS.md");
+    let claude = sb.project.join("CLAUDE.md");
+    write(&agents, "# Agents\n");
+    write(&claude, "<!-- pdd:end -->\n");
+    let args = ["setup", "--yes"];
+    let (code, out, err) = text(&setup_with_terminal(&sb.project, &env, "", "", &args));
+    let transcript = format!("{out}{err}");
+    assert_eq!(code, Some(1), "{transcript}");
+    assert!(
+        !transcript.contains("Apply repository setup?"),
+        "{transcript}"
+    );
+    assert!(transcript.contains("CLAUDE.md"), "{transcript}");
+    assert!(transcript.contains("Rerun: pdd init"), "{transcript}");
+    assert_eq!(read(&agents), "# Agents\n");
+    assert!(sb.home.join(".agents/skills/pdd/SKILL.md").is_file());
+
+    fs::remove_file(&claude).unwrap();
+    let (code, out, err) = text(&setup_with_terminal(
+        &sb.project,
+        &env,
+        "",
+        &s(&agents),
+        &args,
+    ));
+    let transcript = format!("{out}{err}");
+    assert_eq!(code, Some(1), "{transcript}");
+    assert!(
+        transcript.contains("changed after the preview"),
+        "{transcript}"
+    );
+    assert_eq!(read(&agents), "Edited during preview\n");
+    assert!(!claude.exists());
 }

@@ -27,6 +27,8 @@ const WHOLE_LIMIT: usize = 10 * 1024 * 1024;
 pub struct HeaderEntry {
     prompt: String,
     sha256: Option<String>,
+    #[serde(skip)]
+    line: usize,
 }
 
 impl HeaderEntry {
@@ -150,6 +152,7 @@ pub struct TestPromptViolation {
     prompt: String,
     targets: Vec<String>,
     message: String,
+    claims: Vec<TestPromptClaim>,
 }
 
 impl TestPromptViolation {
@@ -167,6 +170,37 @@ impl TestPromptViolation {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    pub fn claims(&self) -> &[TestPromptClaim] {
+        &self.claims
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestPromptClaim {
+    test_path: String,
+    source: TestPromptClaimSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestPromptClaimSource {
+    Header(usize),
+    Binding,
+    Prose,
+}
+
+impl TestPromptClaim {
+    pub fn test_path(&self) -> &str {
+        &self.test_path
+    }
+
+    pub fn declaration(&self) -> Option<(&str, usize)> {
+        match self.source {
+            TestPromptClaimSource::Header(line) => Some((&self.test_path, line)),
+            TestPromptClaimSource::Binding => Some(("pdd-bindings.json", 1)),
+            TestPromptClaimSource::Prose => None,
+        }
     }
 }
 
@@ -270,7 +304,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     let mut seen: HashSet<String> = HashSet::new();
 
     if lines.first().copied() == Some("---") {
-        for &line in lines.iter().skip(1) {
+        for (index, &line) in lines.iter().enumerate().skip(1) {
             if line == "---" {
                 break;
             }
@@ -283,6 +317,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
                     rows.push(HeaderEntry {
                         prompt: p.to_string(),
                         sha256: None,
+                        line: index + 1,
                     });
                 }
             }
@@ -290,7 +325,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     }
 
     let mut fence: Option<(char, usize)> = None;
-    for &line in &lines {
+    for (index, &line) in lines.iter().enumerate() {
         if let Some(cap) = fence_re.captures(line) {
             let marker = &cap[1];
             let rest = &cap[2];
@@ -319,6 +354,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
                 rows.push(HeaderEntry {
                     prompt: p.to_string(),
                     sha256: hash,
+                    line: index + 1,
                 });
             }
         }
@@ -1226,6 +1262,13 @@ struct OwnerContext {
     prompt_map: HashMap<String, ReadContent>,
 }
 
+struct ExplicitOwners {
+    path: String,
+    prompts: Vec<String>,
+    source: Option<&'static str>,
+    headers: Vec<HeaderEntry>,
+}
+
 impl OwnerContext {
     fn read_head(&self, rel_path: &str, limit: usize) -> ReadContent {
         match read_regular_bytes(&self.root, rel_path, limit, true) {
@@ -1316,7 +1359,7 @@ impl OwnerContext {
         &self,
         paths: &[String],
         visible_only: bool,
-    ) -> Vec<(String, Vec<String>, Option<&'static str>)> {
+    ) -> Vec<ExplicitOwners> {
         let mut seen_paths = HashSet::new();
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
@@ -1345,9 +1388,9 @@ impl OwnerContext {
                     }
                 }
             }
-            for entry in head_entries {
+            for entry in &head_entries {
                 if seen_owners.insert(entry.prompt.clone()) {
-                    owners.push(entry.prompt);
+                    owners.push(entry.prompt.clone());
                 }
             }
             let source = if !owners.is_empty() {
@@ -1361,7 +1404,12 @@ impl OwnerContext {
             } else {
                 None
             };
-            out.push((path.clone(), owners, source));
+            out.push(ExplicitOwners {
+                path: path.clone(),
+                prompts: owners,
+                source,
+                headers: head_entries,
+            });
         }
         out
     }
@@ -1371,7 +1419,7 @@ impl OwnerContext {
         queried_prompts: &[String],
         skip_targets: &HashSet<String>,
         include_prose: bool,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> BTreeMap<String, Vec<TestPromptClaim>> {
         let mut claims_by_prompt = BTreeMap::new();
         if queried_prompts.is_empty() {
             return claims_by_prompt;
@@ -1417,15 +1465,28 @@ impl OwnerContext {
         let checked = self.resolve_explicit_owners_only(&candidates, true);
         for prompt_path in queried_prompts {
             let prose_set = prose_by_prompt.get(prompt_path);
-            let mut claimed: Vec<String> = checked
+            let claimed: Vec<TestPromptClaim> = checked
                 .iter()
-                .filter(|(path, owners, _)| {
-                    owners.contains(prompt_path)
-                        || (include_prose && prose_set.is_some_and(|s| s.contains(path)))
+                .filter_map(|row| {
+                    let source = if let Some(header) = row
+                        .headers
+                        .iter()
+                        .find(|header| &header.prompt == prompt_path)
+                    {
+                        TestPromptClaimSource::Header(header.line)
+                    } else if row.prompts.contains(prompt_path) {
+                        TestPromptClaimSource::Binding
+                    } else if prose_set.is_some_and(|paths| paths.contains(&row.path)) {
+                        TestPromptClaimSource::Prose
+                    } else {
+                        return None;
+                    };
+                    Some(TestPromptClaim {
+                        test_path: row.path.clone(),
+                        source,
+                    })
                 })
-                .map(|(path, _, _)| path.clone())
                 .collect();
-            claimed.sort();
             if !claimed.is_empty() {
                 claims_by_prompt.insert(prompt_path.clone(), claimed);
             }
@@ -1483,6 +1544,7 @@ pub fn find_test_prompt_violations_with_files(
                 kind: "test-prompt-path".to_string(),
                 prompt: prompt.clone(),
                 targets: Vec::new(),
+                claims: Vec::new(),
                 message: format!(
                     "Error: misplaced test prompt: {prompt}. Prompts own production modules, not test files; delete {prompt} and keep tests in test/."
                 ),
@@ -1495,7 +1557,7 @@ pub fn find_test_prompt_violations_with_files(
         .filter(|p| !is_test_prompt_path(p))
         .cloned()
         .collect();
-    if ordinary_prompts.is_empty() && checked_tests.is_empty() {
+    if checked_prompts.is_empty() && checked_tests.is_empty() {
         return TestPromptCheckResult {
             ok: violations.is_empty(),
             violations,
@@ -1510,7 +1572,13 @@ pub fn find_test_prompt_violations_with_files(
     let ctx = OwnerContext::load_with_prompt_filter(root, explicit_files, Some(&prompt_filter_set));
     if !checked_tests.is_empty() {
         let resolved = ctx.resolve_explicit_owners_only(&checked_tests, true);
-        for (row_path, row_owners, row_source) in resolved {
+        for ExplicitOwners {
+            path: row_path,
+            prompts: row_owners,
+            source: row_source,
+            ..
+        } in resolved
+        {
             let source = row_source.unwrap_or("");
             if row_owners.is_empty() || (source != "binding" && source != "header") {
                 continue;
@@ -1529,6 +1597,7 @@ pub fn find_test_prompt_violations_with_files(
                     kind: "test-file-owned".to_string(),
                     prompt: owner.clone(),
                     targets: vec![row_path.clone()],
+                    claims: Vec::new(),
                     message: format!(
                         "Error: misplaced test prompt: {} is claimed by {} ({}). Prompts own production modules, not test files; delete {} and keep tests in test/.",
                         row_path, owner, source, owner
@@ -1541,6 +1610,7 @@ pub fn find_test_prompt_violations_with_files(
                     kind: "test-file-owned".to_string(),
                     prompt: prod_owners[0].clone(),
                     targets: vec![row_path.clone()],
+                    claims: Vec::new(),
                     message: format!(
                         "Error: misplaced prompt owner: {} is claimed by {} ({}). Prompts own production modules, not test files; remove test ownership before continuing.",
                         row_path,
@@ -1552,18 +1622,28 @@ pub fn find_test_prompt_violations_with_files(
         }
     }
 
-    for (prompt_path, claimed) in
-        ctx.collect_prompt_test_claims(&ordinary_prompts, &reported_targets, include_prose)
-    {
+    let mut claims =
+        ctx.collect_prompt_test_claims(&checked_prompts, &reported_targets, include_prose);
+    for violation in &mut violations {
+        if violation.kind == "test-prompt-path" {
+            violation.claims = claims.remove(&violation.prompt).unwrap_or_default();
+        }
+    }
+    for (prompt_path, claimed) in claims {
+        let targets: Vec<String> = claimed
+            .iter()
+            .map(|claim| claim.test_path.clone())
+            .collect();
         violations.push(TestPromptViolation {
             kind: "test-file-claim".to_string(),
             prompt: prompt_path.clone(),
-            targets: claimed.clone(),
             message: format!(
                 "Error: misplaced prompt owner: {} claims {}. Prompts own production modules, not test files; remove test ownership before continuing.",
                 prompt_path,
-                claimed.join(", ")
+                targets.join(", ")
             ),
+            targets,
+            claims: claimed,
         });
     }
 
@@ -1723,7 +1803,7 @@ pub fn run_owner(cwd: &Path, paths: &[String], json: bool) -> i32 {
         warnings.push(format!(
             "Warning: misplaced prompt owner: {} claims {}. Prompts own production modules, not test files.",
             prompt_path,
-            claimed.join(", ")
+            claimed.iter().map(TestPromptClaim::test_path).collect::<Vec<_>>().join(", ")
         ));
     }
 

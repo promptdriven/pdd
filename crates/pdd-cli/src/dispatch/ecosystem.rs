@@ -13,7 +13,7 @@ use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
-use pdd_setup::project::init_project_with_env;
+use pdd_setup::project::{init_project_with_env, preview_repository_setup, InstructionChange};
 use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
     ReleaseNoticeOptions,
@@ -21,7 +21,7 @@ use pdd_setup::release::{
 use pdd_setup::skills::find_skills;
 use pdd_setup::{format_retired_line, format_stale_line, run_setup, RunSetupOptions};
 use std::collections::BTreeMap;
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 fn has_flag(options: &BTreeMap<String, OptionValue>, key: &str) -> bool {
@@ -150,15 +150,61 @@ pub(crate) fn dispatch_setup(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         skills_dir: opt_str(&plan.options, "--skills-dir"),
         skip_host_warnings: false,
     };
-    let stdin = io::stdin();
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_setup(
-        &setup_opts,
-        BufReader::new(stdin.lock()),
-        &mut stdout,
-        &mut stderr,
-    )
+    let mut code = run_setup(&setup_opts, &mut stdin, &mut stdout, &mut stderr);
+    if setup_opts.interactive
+        && !setup_opts.update
+        && !has_flag(&plan.options, "--skip-repo")
+        && !opts.env.get("CI").is_some_and(|value| !value.is_empty())
+    {
+        if let Err(err) = offer_repository_setup(opts, &mut stdin, &mut stdout) {
+            let _ = writeln!(stderr, "pdd setup: {err}");
+            code = 1;
+        }
+    }
+    code
+}
+
+fn offer_repository_setup(
+    opts: &RunCliOptions<'_>,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> Result<(), String> {
+    let Some(preview) = preview_repository_setup(opts.cwd, opts.env)? else {
+        return Ok(());
+    };
+    let mut changes = preview.changes().peekable();
+    if changes.peek().is_none() {
+        return Ok(());
+    }
+    let output_error = |err| format!("cannot show repository setup preview: {err}");
+    writeln!(stdout, "Repository setup in {}:", preview.root().display()).map_err(output_error)?;
+    for (change, path) in changes {
+        let label = match change {
+            InstructionChange::Create => "Create",
+            InstructionChange::Update => "Update",
+        };
+        writeln!(stdout, "  {label} {}", path.display()).map_err(output_error)?;
+    }
+    write!(stdout, "Apply repository setup? [Y/n] ").map_err(output_error)?;
+    stdout.flush().map_err(output_error)?;
+
+    let mut reply = String::new();
+    let read = stdin
+        .read_line(&mut reply)
+        .map_err(|err| format!("cannot read repository setup confirmation: {err}"))?;
+    if read != 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
+        let root = preview.root().to_path_buf();
+        let applied = preview.apply(opts.cwd, opts.env)?;
+        for path in applied.updated_files {
+            let shown = path.strip_prefix(&root).unwrap_or(&path).display();
+            writeln!(stdout, "Wrote the PDD block in {shown}.")
+                .map_err(|err| format!("cannot report repository setup result: {err}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn format_init_rel(file_path: &Path, base_dir: &Path, home: &Path) -> String {
