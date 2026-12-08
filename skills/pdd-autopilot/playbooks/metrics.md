@@ -9,7 +9,7 @@ A PR counts as an Autopilot PR when at least one of these holds:
 1. Its branch matches `pdd/issue-<N>-<slug>` (pattern `^pdd/(?:[^/]+/)?issue-\d+(?:[-/].*)?$`, any case).
 2. Its body has a line starting with `- **Break-It:**` **and** a line starting with `- **Blind Review:**`.
 3. It has the Autopilot label (default `pdd:autopilot`).
-4. Its number is in the local Autopilot ledger that `pdd autopilot` writes (and `pdd autopilot record`, where that command exists).
+4. Its number is in the local Autopilot ledger that `pdd autopilot` writes.
 
 [autopilot-full](autopilot-full.md#pr-body-contract) keeps signals 1 and 2 on every PR, so the numbers work with or without the ledger.
 

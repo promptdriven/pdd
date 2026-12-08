@@ -51,6 +51,7 @@ const MAX_ENV_SPLITS: usize = 16;
 const FORBIDDEN_KEYS: &[&str] = &["__proto__", "constructor", "prototype", "<<"];
 const TOP_KEYS: &[&str] = &[
     "mode",
+    "code_space",
     "allow_same_family_in_observe",
     "base",
     "label",
@@ -193,9 +194,15 @@ pub struct WorkflowResources {
     pub quota_backoff_ms: Option<i64>,
 }
 
+fn default_code_space() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowConfig {
     pub mode: String,
+    #[serde(default = "default_code_space")]
+    pub code_space: String,
     pub allow_same_family_in_observe: bool,
     pub base: String,
     pub label: String,
@@ -697,6 +704,19 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
             ));
         }
     };
+    let code_space = match raw.get("code_space") {
+        None => "auto".to_string(),
+        Some(Value::String(s)) if matches!(s.as_str(), "on_demand" | "auto" | "always") => {
+            s.clone()
+        }
+        _ => {
+            return Err(WorkflowError::new(
+                "code_space must be \"on_demand\", \"auto\", or \"always\"",
+                "invalid_field",
+                Some("code_space"),
+            ));
+        }
+    };
     let allow_same = match raw.get("allow_same_family_in_observe") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -1179,6 +1199,7 @@ pub fn validate_workflow_config(raw: &Map<String, Value>) -> Result<WorkflowConf
     }
     Ok(WorkflowConfig {
         mode,
+        code_space,
         allow_same_family_in_observe: allow_same,
         base: base.to_string(),
         label: label.to_string(),
