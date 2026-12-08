@@ -115,6 +115,37 @@ pub struct InstallClassification {
     pub hint: Option<String>,
 }
 
+pub(crate) struct PythonUpgrade {
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub hint: &'static str,
+    pub store_var: &'static str,
+}
+
+const UV_UPGRADE: PythonUpgrade = PythonUpgrade {
+    program: "uv",
+    args: &["tool", "upgrade", "pdd-cli"],
+    hint: "uv tool upgrade pdd-cli",
+    store_var: "UV_TOOL_DIR",
+};
+const PIPX_UPGRADE: PythonUpgrade = PythonUpgrade {
+    program: "pipx",
+    args: &["upgrade", "pdd-cli"],
+    hint: "pipx upgrade pdd-cli",
+    store_var: "PIPX_HOME",
+};
+
+impl PythonUpgrade {
+    pub fn store<'a>(&self, venv: &'a Path) -> Option<&'a Path> {
+        let parent = venv.parent()?;
+        if self.program == "pipx" {
+            parent.parent()
+        } else {
+            Some(parent)
+        }
+    }
+}
+
 impl InstallClassification {
     fn invalid(real: Option<PathBuf>) -> Self {
         Self {
@@ -127,6 +158,18 @@ impl InstallClassification {
             real_package_root: real,
             hint: None,
         }
+    }
+
+    pub(crate) fn python_upgrade(&self) -> Option<(&'static PythonUpgrade, &Path)> {
+        if self.kind != "pypi" {
+            return None;
+        }
+        let tool = match self.hint.as_deref()? {
+            hint if hint == UV_UPGRADE.hint => &UV_UPGRADE,
+            hint if hint == PIPX_UPGRADE.hint => &PIPX_UPGRADE,
+            _ => return None,
+        };
+        Some((tool, self.prefix.as_deref()?))
     }
 }
 
@@ -190,24 +233,45 @@ pub fn classify_install_kind(
     if pypi_re.is_match(&norm) {
         static VENV_RE: OnceLock<Regex> = OnceLock::new();
         let venv_re = VENV_RE.get_or_init(|| {
-            Regex::new(r"^(.*?)/(?:lib/[^/]+|Lib)/site-packages/").expect("valid regex")
+            Regex::new(r"^(.*?)/(?:lib/[^/]+|Lib)/(?:site|dist)-packages/").expect("valid regex")
         });
-        let hint = match venv_re.captures(&norm) {
-            Some(c) if Path::new(&c[1]).join("uv-receipt.toml").exists() => {
-                "uv tool upgrade pdd-cli"
-            }
-            _ if norm.contains("/pipx/venvs/pdd-cli/") => "pipx upgrade pdd-cli",
-            _ => "pip install -U pdd-cli",
+        let venv = venv_re
+            .captures(&norm)
+            .and_then(|caps| caps.get(1))
+            .map(|root| Path::new(&real_str[..root.end()]));
+        let tool = match venv {
+            Some(root) if root.join("uv-receipt.toml").is_file() => Some(&UV_UPGRADE),
+            _ if norm.contains("/pipx/venvs/pdd-cli/") => Some(&PIPX_UPGRADE),
+            _ => None,
         };
+        let prefix = venv.zip(tool).and_then(|(root, tool)| {
+            // Both managers address the environment by its package name within the store.
+            if root.file_name()? != "pdd-cli"
+                || (tool.program == "pipx" && !root.ends_with("pipx/venvs/pdd-cli"))
+            {
+                return None;
+            }
+            let store = tool.store(root)?;
+            let owned = |path: &Path| {
+                fs::metadata(path).is_ok_and(|meta| {
+                    meta.is_dir()
+                        && uid.is_none_or(|u| metadata_uid(&meta) == u && (!cfg!(unix) || u != 0))
+                })
+            };
+            (owned(&real) && owned(root) && owned(store)).then(|| root.to_path_buf())
+        });
         return InstallClassification {
             kind: "pypi".to_string(),
-            prefix: None,
+            prefix,
             volta_home: None,
             npm_bin: None,
             package_name: None,
             is_legacy_unscoped: false,
             real_package_root: Some(real),
-            hint: Some(hint.to_string()),
+            hint: Some(
+                tool.map_or("pip install -U pdd-cli", |tool| tool.hint)
+                    .to_string(),
+            ),
         };
     }
 

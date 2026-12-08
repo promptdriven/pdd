@@ -36,8 +36,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::hidden_flag("--update")],
-        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH]", description: "Install or refresh global PDD skills (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills; plugin-aware for Claude Code; or custom PATH with --skills-dir), remove retired PDD skills, and offer Prompt Interpreter MCP registration for detected Codex, Claude Code, Gemini and Antigravity configs. Never edits repositories or Autopilot settings. Pass --yes to register previewed MCP tools without prompting." }],
+        options: &[OptionSpec::flag("--yes"), OptionSpec::text("--skills-dir"), OptionSpec::flag("--skip-repo"), OptionSpec::hidden_flag("--update")],
+        forms: &[HelpForm { form: "pdd setup [--yes] [--skills-dir PATH] [--skip-repo]", description: "Install or refresh PDD skills and offer MCP registration. In an interactive Git worktree outside CI, preview repository instruction edits and offer to apply them with a default-yes prompt. --skip-repo skips the offer. --yes applies only to MCP registration." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -51,7 +51,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[],
-        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the 4-line PDD block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore." }],
+        forms: &[HelpForm { form: "pdd init", description: "Add or refresh the four-line Prompt Space first block in this repository's AGENTS.md (and CLAUDE.md when Claude Code is detected or CLAUDE.md exists) and report detected language and test command; never edits root .gitignore." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -180,6 +180,21 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         forms: &[HelpForm { form: "pdd mcp", description: "Serve the current repository’s Try tools over stdio MCP." }],
         hidden_forms: &[],
     },
+    // Use the updater's read-only dispatch path for this preview.
+    RouteSpec {
+        id: "update.dry-run",
+        prefix: &["update", "--dry-run"],
+        local: "update",
+        quiet: &["upgrade", "--dry-run"],
+        removed: &[],
+        implies: &["--check"],
+        passthrough: false,
+        topics: &[],
+        operands: &[],
+        options: &[OptionSpec::hidden_flag("--main")],
+        forms: &[],
+        hidden_forms: &[],
+    },
     RouteSpec {
         id: "jit.status",
         prefix: &["jit", "status"],
@@ -233,7 +248,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::hidden_flag("--main")],
-        forms: &[HelpForm { form: "pdd update", description: "Update a user-owned global npm @promptdriven/pdd installation and refresh skills." }],
+        forms: &[HelpForm { form: "pdd update [--dry-run]", description: "Update pdd through npm, Volta, uv tool, or pipx and refresh skills." }],
         hidden_forms: &[],
     },
     RouteSpec {

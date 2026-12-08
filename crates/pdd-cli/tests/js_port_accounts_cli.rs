@@ -442,6 +442,147 @@ fn you_order(output: &str) -> Vec<String> {
 }
 
 #[test]
+fn accounts_list_shows_antigravity_model_group_quotas() {
+    let record = seat(
+        "seat-a",
+        json!({
+            "provider": "agy",
+            "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+            "five_hour_reset_at": "2026-12-08T05:49:56Z",
+            "weekly_reset_at": "2026-12-15T00:49:56Z",
+            "last_refresh_at": "2026-12-08T01:00:00Z",
+            "access_token_expires_at": "2099-01-01T02:00:00Z",
+            "quota_as_of": "2026-12-08T03:00:00Z",
+            "agy_quota_groups": [
+                { "name": "Gemini Models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:50:47Z", "remaining_percent": 92.38916 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:50:47Z", "remaining_percent": 69.859576 }
+                ] },
+                { "name": "Claude and GPT models", "buckets": [
+                    { "window": "weekly", "reset_time": "2026-12-15T00:49:56Z", "remaining_percent": 63.57311 },
+                    { "window": "5h", "reset_time": "2026-12-08T05:49:56Z", "remaining_percent": 27.146223 }
+                ] }
+            ]
+        }),
+    );
+    let fx = TableFixture::new(vec![record.clone()]);
+    let compact = fx.invoke(&["accounts", "list"], &[]);
+    let lines: Vec<_> = compact.lines().collect();
+    let gemini = row(&lines, "Gemini");
+    let claude = row(&lines, "Claude/GPT");
+    assert_match(gemini, r"^ {4}Gemini\s+70%\s+92%\s+Mon 12/14 16:50$");
+    assert_match(claude, r"^ {4}Claude/GPT\s+27%\s+64%\s+Mon 12/14 16:49$");
+    let main = row(&lines, "seat-a");
+    assert_match(main, r"^  seat-a\s+you\s+ready$");
+    let index = lines.iter().position(|line| *line == main).unwrap();
+    assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
+    let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
+    for line in [gemini, claude] {
+        assert_eq!(line.find('%'), lines[0].find("5H").map(|i| i + 1));
+        assert_eq!(line.rfind('%'), Some(columns[0] + 3));
+        assert_eq!(line.find("Mon"), Some(columns[1]));
+    }
+    assert!(lines[..index + 3]
+        .iter()
+        .all(|line| line.chars().count() <= 100));
+    assert!(lines.contains(&"Antigravity: 1 ready."));
+
+    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
+    let lines: Vec<_> = wide.lines().collect();
+    assert_match(
+        row(&lines, "seat-a"),
+        r"you\s+ready\s+2026-12-08T01:00:00\.000Z\s+2099-01-01T02:00:00\.000Z\s+2026-12-08T03:00:00\.000Z$",
+    );
+    assert_match(
+        row(&lines, "Gemini"),
+        r"70%\s+92%\s+2026-12-15T00:50:47\.000Z\s+2026-12-08T05:50:47\.000Z$",
+    );
+    assert_match(
+        row(&lines, "Claude/GPT"),
+        r"27%\s+64%\s+2026-12-15T00:49:56\.000Z\s+2026-12-08T05:49:56\.000Z$",
+    );
+
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    for (value, color) in [("70%", 32), ("92%", 32), ("27%", 33), ("64%", 32)] {
+        assert!(colored.contains(&format!("\x1b[{color}m{value}\x1b[0m")));
+    }
+    assert_eq!(ansi_re().replace_all(&colored, ""), compact);
+
+    let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
+    let payload: Value = serde_json::from_str(&json_text).unwrap();
+    let mut expected = record;
+    expected["access_token_expires_at"] = json!("[redacted]");
+    expected["five_hour_left_percent"] = json!(27);
+    expected["weekly_left_percent"] = json!(64);
+    assert_eq!(payload["accounts"], json!([expected]));
+    fx.assert_only_refresh_gets(4);
+}
+
+#[test]
+fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
+    let fallback = json!({
+        "provider": "agy", "five_hour_used_percent": 72.85, "weekly_used_percent": 36.43,
+        "weekly_reset_at": "2026-12-15T00:49:56Z", "five_hour_reset_at": "2026-12-08T05:49:56Z"
+    });
+    let mut records = vec![seat("seat-a", fallback.clone())];
+    for (label, groups) in [
+        ("seat-b", Value::Null),
+        ("seat-c", json!([])),
+        ("seat-d", json!({ "name": "Gemini Models" })),
+        (
+            "seat-e",
+            json!([false, { "name": 42 }, { "name": " \n\t\x1b[31m" }]),
+        ),
+    ] {
+        let mut fields = fallback.clone();
+        fields["agy_quota_groups"] = groups;
+        records.push(seat(label, fields));
+    }
+    let mut masked = fallback.clone();
+    masked["state"] = json!("reauth_required");
+    masked["agy_quota_groups"] = json!([{ "name": "Gemini Models", "buckets": [
+        { "window": "5h", "remaining_percent": 99, "reset_time": "2026-12-08T07:00:00Z" }
+    ] }]);
+    records.push(seat("seat-f", masked));
+    let fx = TableFixture::new(records);
+    let wide = fx.invoke(&["accounts", "list", "--wide"], &[]);
+    let lines: Vec<_> = wide.lines().collect();
+    for label in ["seat-a", "seat-b", "seat-c", "seat-d", "seat-e"] {
+        assert_match(
+            row(&lines, label),
+            r"you\s+27%\s+64%\s+2026-12-15T00:49:56\.000Z\s+ready\s+2026-12-08T05:49:56\.000Z",
+        );
+    }
+    assert_match(
+        row(&lines, "seat-f"),
+        r"you\s+—\s+—\s+—\s+sign in \(1\)\s+—\s+—\s+—\s+—$",
+    );
+    assert!(!lines.iter().any(|line| line.starts_with("    ")));
+    assert!(lines.contains(&"Antigravity: 5 ready, 1 needs sign-in."));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
+fn accounts_list_sanitizes_future_group_names_before_coloring() {
+    let fx = TableFixture::new(vec![seat(
+        "seat-a",
+        json!({ "provider": "agy", "agy_quota_groups": [
+            { "name": "\x1b[31mPreview\x1b[0m\r\n\tModels Authorization: Bearer ghp_SYNTHETIC_FIXTURE",
+              "buckets": [{ "window": "5_HOUR", "remaining_percent": 12 }] }
+        ] }),
+    )]);
+    let colored = run_on_pty(&["accounts", "list"], &fx.cwd, &fx.env);
+    let lines: Vec<_> = colored.lines().collect();
+    let group = row(&lines, "Preview Models Authorization=[redacted]");
+    assert_match(
+        group,
+        r"^ {4}Preview Models Authorization=\[redacted\]\s+\x1b\[31m12%\x1b\[0m\s+—\s+—$",
+    );
+    assert!(!colored.contains("SYNTHETIC_FIXTURE"));
+    fx.assert_only_refresh_gets(1);
+}
+
+#[test]
 fn accounts_table_distinguishes_unknown_and_observed_quota() {
     let observed = "2026-12-08T20:12:34Z";
     let fx = TableFixture::new(vec![
