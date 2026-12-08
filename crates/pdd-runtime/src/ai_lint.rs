@@ -6,7 +6,6 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -26,8 +25,6 @@ pub const CODEX_DISABLED_FEATURES: &[&str] = &[
     "code_mode",
     "code_mode_host",
 ];
-pub const GEMINI_DENY_ALL_POLICY: &str =
-    "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 900\n";
 
 const MAX_ISSUE_CHARS: usize = 16_000;
 const MAX_PROMPT_CHARS: usize = 24_000;
@@ -624,42 +621,4 @@ pub fn build_ai_lint_prompt(
         lines.push(format!("=== END FILE: {} ===", item.path));
     }
     lines.join("\n")
-}
-
-pub fn prepare_readonly_sandbox(
-    base_dir: &Path,
-    provider: &str,
-) -> Result<
-    (
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-        Option<std::path::PathBuf>,
-    ),
-    String,
-> {
-    let work_dir = base_dir.join("work");
-    fs::create_dir_all(&work_dir).map_err(|err| {
-        format!(
-            "Could not create read-only sandbox work directory {}: {err}",
-            work_dir.display()
-        )
-    })?;
-    let output_file = if provider == "codex" {
-        Some(base_dir.join("last-message.json"))
-    } else {
-        None
-    };
-    let policy_file = if provider == "gemini" {
-        let p = base_dir.join("gemini-deny-all.toml");
-        fs::write(&p, GEMINI_DENY_ALL_POLICY).map_err(|err| {
-            format!(
-                "Could not write Gemini deny-all policy file {}: {err}",
-                p.display()
-            )
-        })?;
-        Some(p)
-    } else {
-        None
-    };
-    Ok((work_dir, output_file, policy_file))
 }

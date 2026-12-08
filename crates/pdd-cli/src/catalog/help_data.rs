@@ -83,6 +83,7 @@ pub const HELP_ADVANCED_GROUP: HelpGroup = HelpGroup {
     lines: &[
         "  pdd mcp                        Serve repository Prompt Interpreter MCP.",
         "  pdd jobs                       List active local interpreter jobs.",
+        "  pdd jit status|compile|invalidate  Opt-in Client JIT (needs Node 22+).",
         "  pdd completion bash|zsh        Print shell tab-completion script.",
         "  pdd -VV [--verbose] [--json]   Show CLI & interpreter build version.",
     ],

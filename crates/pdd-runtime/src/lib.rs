@@ -1,13 +1,15 @@
 //! Pure-Rust Prompt Runtime client, Short JSON execution overlay, `pdd test`,
 //! `pdd test --target code`, `pdd lint --remote`, `pdd lint --codex`, direct prompt/Story run,
 //! `--live-local` owner-local command bridge, `--serve` proxy controls, `pdd jobs`, and stdio
-//! `pdd mcp` server (zero Node!).
+//! `pdd mcp` server (zero Node!). The opt-in `pdd jit` and `pdd test --jit` commands alone
+//! delegate to the Node.js Client JIT host (`jit`).
 
 pub mod ai_lint;
 pub mod check;
 pub mod client;
 pub mod compiled_test;
 pub mod direct;
+pub mod jit;
 pub mod jobs;
 pub mod live_local;
 pub mod mcp;

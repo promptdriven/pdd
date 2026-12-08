@@ -1,7 +1,8 @@
+pub use pdd_core::graph::facts::is_lintable_story_path;
 use pdd_core::scenario::{
     criterion_content_id, extract_story_criteria, normalize_line_endings, V1_SCENARIO_SCHEMA,
 };
-use pdd_infra::path::{is_canonical_repo_path, posix_basename};
+use pdd_infra::path::posix_basename;
 use pdd_infra::redact::format_teaching_detail;
 use pdd_infra::test_paths::is_candidate_scenario_json_path;
 use regex::Regex;
@@ -70,27 +71,6 @@ impl StoryLintResult {
     pub fn problems(&self) -> &[StoryProblem] {
         &self.problems
     }
-}
-
-pub fn is_lintable_story_path(path: &str) -> bool {
-    if !is_canonical_repo_path(path) {
-        return false;
-    }
-    if path.len() < 3 || !path[path.len() - 3..].eq_ignore_ascii_case(".md") {
-        return false;
-    }
-    let parts: Vec<&str> = path.split('/').collect();
-    let Some(&base) = parts.last() else {
-        return false;
-    };
-    if base.eq_ignore_ascii_case("plan.md") || base.eq_ignore_ascii_case("readme.md") {
-        return false;
-    }
-    let dirs = &parts[..parts.len() - 1];
-    if dirs.contains(&"user_stories") {
-        return true;
-    }
-    dirs.windows(2).any(|w| w[0] == "pdd" && w[1] == "stories")
 }
 
 fn trim_excerpt(line: &str) -> String {
