@@ -79,23 +79,23 @@ fn http_401_with_gh_auth_token_reports_source_and_refresh_hint() {
     let msg = result.message();
     assert!(
         msg.contains("Invalid or expired bearer token."),
-        "401 server message must not be mangled: {msg}"
+        "401 server message must not be mangled"
     );
     assert!(
         !msg.contains("[redacted]"),
-        "401 message must not falsely redact prose: {msg}"
+        "401 message must not falsely redact prose"
     );
     assert!(
         !msg.contains(fake_token),
-        "401 message must never leak token value: {msg}"
+        "401 message must never leak token value"
     );
     assert!(
         msg.contains("gh auth token"),
-        "401 message must identify gh auth token source: {msg}"
+        "401 message must identify gh auth token source"
     );
     assert!(
         msg.contains("gh auth refresh -h github.com") && msg.contains("gh auth login"),
-        "401 message must include gh auth recovery hint: {msg}"
+        "401 message must include gh auth recovery hint"
     );
 }
 
@@ -126,23 +126,23 @@ fn http_401_with_env_var_reports_exact_var_and_never_leaks_value() {
         let msg = err.message();
         assert!(
             msg.contains("Invalid or expired bearer token."),
-            "{var_name}: server message mangled: {msg}"
+            "{var_name}: server message mangled"
         );
         assert!(
             !msg.contains("[redacted]"),
-            "{var_name}: unexpected [redacted] in 401 message: {msg}"
+            "{var_name}: unexpected [redacted] in 401 message"
         );
         assert!(
             msg.contains(var_name),
-            "{var_name}: exact env var name missing from 401 hint: {msg}"
+            "{var_name}: exact env var name missing from 401 hint"
         );
         assert!(
             !msg.contains(&secret_val),
-            "{var_name}: token value leaked in 401 message: {msg}"
+            "{var_name}: token value leaked in 401 message"
         );
         assert!(
             msg.contains("gh auth login"),
-            "{var_name}: recovery hint missing gh auth login: {msg}"
+            "{var_name}: recovery hint missing gh auth login"
         );
     }
 }
