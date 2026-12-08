@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 //! `pdd test`, `pdd lint --remote`, `--read`, `--retry`, `--retry-unresolved`, `--files`,
 //! `--affected --files`, `--explain-bindings`, `--reconcile`, `--reconcile-stale`, and
 //! `--live-local` orchestration over the pure-Rust Runtime HTTP/SSE client.

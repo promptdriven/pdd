@@ -9,8 +9,9 @@ pub use schema::{
     valid_local_implementation, SchemaProblem,
 };
 pub use test_check::{
-    criterion_plan_valid, detect_story_criterion_mismatch, document_refusal, first_difference,
-    partial_test_refusal, preflight_test_doc, TestPreflightOutcome,
+    compute_criterion_plan, criterion_plan_valid, detect_story_criterion_mismatch,
+    document_refusal, first_difference, is_exact_check_obj, partial_test_refusal,
+    preflight_test_doc, CapturedCriterionPlan, NotCheckedCriterion, TestPreflightOutcome,
 };
 
 use crate::discovery::contract_cap::ContractCapCache;

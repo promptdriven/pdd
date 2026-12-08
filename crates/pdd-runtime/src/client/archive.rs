@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 //! Pure-Rust POSIX ustar TAR builder, multipart/form-data encoder, interface projection,
 //! and strict source capture with Short JSON overlay compilation.
 
@@ -10,6 +12,9 @@ use pdd_core::discovery::markdown_refs::{
     contract_alias_references, markdown_context_references_with_skips, markdown_section_references,
 };
 use pdd_core::discovery::preflight::partial_test_refusal;
+pub use pdd_core::discovery::preflight::{
+    compute_criterion_plan, is_exact_check_obj, CapturedCriterionPlan, NotCheckedCriterion,
+};
 use pdd_core::discovery::{discover_project, read_prompt, select_tests};
 use pdd_core::prompt_meta::interface_blocks;
 use pdd_core::scenario::{
@@ -166,20 +171,6 @@ impl SourceRecovery {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NotCheckedCriterion {
-    pub criterion_id: String,
-    pub text: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapturedCriterionPlan {
-    pub criteria: Vec<(String, String)>,
-    pub not_checked: Vec<NotCheckedCriterion>,
-    pub checked: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -922,194 +913,6 @@ impl MarkdownCapture {
             text
         }
     }
-}
-
-const EXACT_CHECK_OPS: &[&str] = &[
-    "equals",
-    "not_equals",
-    "one_of",
-    "count",
-    "integer_relation",
-    "at_most",
-    "at_least",
-    "lt",
-    "lte",
-    "gt",
-    "gte",
-    "not_contains",
-    "all_in",
-    "equals_ignore_case",
-];
-
-const CHECK_TARGETS: &[&str] = &["result", "world", "calls", "error", "input"];
-
-pub fn is_exact_check_obj(check: &serde_json::Map<String, Value>) -> bool {
-    let op = check.get("op").and_then(Value::as_str).unwrap_or("");
-    EXACT_CHECK_OPS.contains(&op) || (check.contains_key("html") && op == "exists")
-}
-
-fn is_valid_json_pointer(path: &str) -> bool {
-    if path.is_empty() {
-        return true;
-    }
-    if !path.starts_with('/') {
-        return false;
-    }
-    let bytes = path.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'~' {
-            match bytes.get(i + 1) {
-                Some(b'0' | b'1') => i += 2,
-                _ => return false,
-            }
-        } else {
-            i += 1;
-        }
-    }
-    true
-}
-
-fn is_ordinary_inexact_check(check: &serde_json::Map<String, Value>) -> bool {
-    let op = check.get("op").and_then(Value::as_str).unwrap_or("");
-    let target = check.get("target").and_then(Value::as_str).unwrap_or("");
-    let Some(path) = check.get("path").and_then(Value::as_str) else {
-        return false;
-    };
-    matches!(op, "exists" | "contains")
-        && CHECK_TARGETS.contains(&target)
-        && is_valid_json_pointer(path)
-        && (op != "contains" || check.contains_key("value"))
-}
-
-/// Compute the capture-time criterion plan for a v1 scenario against its Story's criteria,
-/// matching `runtime-preflight.mjs::criterionPlan`.
-pub fn compute_criterion_plan(
-    doc: &serde_json::Map<String, Value>,
-    story: &[String],
-) -> Option<CapturedCriterionPlan> {
-    let criteria_arr = doc.get("criteria").and_then(Value::as_array)?;
-    let steps = doc.get("steps").and_then(Value::as_array)?;
-    if criteria_arr.is_empty() || doc.contains_key("criteria_scope") {
-        return None;
-    }
-    if let Some(ex) = doc.get("check_exemptions") {
-        if !ex.as_array().is_some_and(Vec::is_empty) {
-            return None;
-        }
-    }
-    let mut declared: HashSet<String> = HashSet::new();
-    let mut remaining: Vec<&str> = story.iter().map(String::as_str).collect();
-    let mut criteria: Vec<(String, String)> = Vec::with_capacity(criteria_arr.len());
-    for item in criteria_arr {
-        let obj = item.as_object()?;
-        if obj.len() != 2 {
-            return None;
-        }
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let text = obj.get("text").and_then(Value::as_str)?;
-        if !declared.insert(id.to_string()) {
-            return None;
-        }
-        let pos = remaining.iter().position(|t| *t == text)?;
-        remaining.remove(pos);
-        criteria.push((id.to_string(), text.to_string()));
-    }
-
-    let mut assigned: HashSet<String> = HashSet::new();
-    let mut exact: HashSet<String> = HashSet::new();
-    for step in steps {
-        if let Some(checks) = step.get("checks").and_then(Value::as_array) {
-            for chk_val in checks {
-                let chk = chk_val.as_object()?;
-                let cid = chk.get("criterion_id").and_then(Value::as_str)?;
-                if !declared.contains(cid) {
-                    return None;
-                }
-                assigned.insert(cid.to_string());
-                if is_exact_check_obj(chk) {
-                    exact.insert(cid.to_string());
-                }
-            }
-        }
-    }
-    for step in steps {
-        if let Some(checks) = step.get("checks").and_then(Value::as_array) {
-            for chk_val in checks {
-                let chk = chk_val.as_object()?;
-                let cid = chk
-                    .get("criterion_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !exact.contains(cid) && !is_ordinary_inexact_check(chk) {
-                    return None;
-                }
-            }
-        }
-    }
-
-    let mut not_checked: Vec<NotCheckedCriterion> = Vec::new();
-    for (id, text) in &criteria {
-        if !exact.contains(id) {
-            let reason = if assigned.contains(id) {
-                "no exact check is assigned"
-            } else {
-                "no check is assigned"
-            };
-            not_checked.push(NotCheckedCriterion {
-                criterion_id: id.clone(),
-                text: text.clone(),
-                reason: reason.to_string(),
-            });
-        }
-    }
-
-    let mut unmatched: Vec<String> = criteria.iter().map(|(_, t)| t.clone()).collect();
-    let mut used: HashSet<String> = criteria.iter().map(|(id, _)| id.clone()).collect();
-    let story_path = doc
-        .get("story_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let use_content_ids = story_path.is_some()
-        && !criteria.is_empty()
-        && criteria.iter().all(|(id, _)| id.starts_with("ac-sha256-"));
-
-    for (index, text) in story.iter().enumerate() {
-        if let Some(at) = unmatched.iter().position(|t| t == text) {
-            unmatched.remove(at);
-            continue;
-        }
-        let base = if use_content_ids {
-            let sp = story_path.expect("checked");
-            let digest = sha256_hex(format!("{sp}\0{text}").as_bytes());
-            format!("ac-sha256-{}", &digest[..48])
-        } else {
-            format!("ac-{}", index + 1)
-        };
-        let mut id = base.clone();
-        let mut n = 2usize;
-        while used.contains(&id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
-        used.insert(id.clone());
-        criteria.push((id.clone(), text.clone()));
-        not_checked.push(NotCheckedCriterion {
-            criterion_id: id,
-            text: text.clone(),
-            reason: "the test has no criterion for this Story item".to_string(),
-        });
-    }
-
-    let checked = criteria.len().saturating_sub(not_checked.len());
-    Some(CapturedCriterionPlan {
-        criteria,
-        not_checked,
-        checked,
-    })
 }
 
 pub fn capture_source(

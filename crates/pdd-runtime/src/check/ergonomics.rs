@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
 //! `0.1.54` test ergonomics (`#3720`):
 //! - `--retry-unresolved <BATCH>` selection from batch + local receipts + summary
 //! - Automatic stale reservation reconciliation planning & fail-open execution
@@ -514,7 +516,7 @@ pub fn compute_eligible_targeted_slices(
             .and_then(|o| compute_criterion_plan(o, &story_items));
 
         let mut story_ids = Vec::new();
-        let mut id_by_text: HashMap<String, String> = HashMap::new();
+        let mut story_criteria_pairs: Vec<(String, String)> = Vec::new();
         let own_checked_set: HashSet<String>;
         if let Some(ref plan) = own_plan {
             let not_checked_ids: HashSet<&str> = plan
@@ -524,7 +526,7 @@ pub fn compute_eligible_targeted_slices(
                 .collect();
             for (id, text) in &plan.criteria {
                 story_ids.push(id.clone());
-                id_by_text.insert(text.clone(), id.clone());
+                story_criteria_pairs.push((id.clone(), text.clone()));
             }
             own_checked_set = plan
                 .criteria
@@ -539,15 +541,34 @@ pub fn compute_eligible_targeted_slices(
             for c in crits {
                 if let Some(id) = c.get("id").and_then(Value::as_str) {
                     story_ids.push(id.to_string());
-                    if let Some(text) = c.get("text").and_then(Value::as_str) {
-                        id_by_text.insert(text.to_string(), id.to_string());
-                    }
+                    let text = c
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    story_criteria_pairs.push((id.to_string(), text));
                 }
             }
             own_checked_set = scenario_checked_criterion_ids(doc);
         }
         if story_ids.is_empty() {
             continue;
+        }
+        // Story-scoped criterion identity: match exact criterion IDs first, and fall back
+        // to criterion text ONLY when that text occurs uniquely in the Story (never
+        // collapsing distinct criteria that share identical text).
+        let story_id_set: HashSet<&str> = story_ids.iter().map(String::as_str).collect();
+        let mut text_counts: HashMap<&str, usize> = HashMap::new();
+        for (_, text) in &story_criteria_pairs {
+            if !text.is_empty() {
+                *text_counts.entry(text.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut unique_id_by_text: HashMap<&str, &str> = HashMap::new();
+        for (id, text) in &story_criteria_pairs {
+            if !text.is_empty() && text_counts.get(text.as_str()).copied().unwrap_or(0) == 1 {
+                unique_id_by_text.insert(text.as_str(), id.as_str());
+            }
         }
         let own_checked_ids: Vec<String> = story_ids
             .iter()
@@ -585,10 +606,10 @@ pub fn compute_eligible_targeted_slices(
                 if !sib_checked.contains(sid) {
                     continue;
                 }
-                let mapped = if let Some(stext) = sc.get("text").and_then(Value::as_str) {
-                    id_by_text.get(stext).cloned()
-                } else if story_ids.iter().any(|id| id == sid) {
+                let mapped = if story_id_set.contains(sid) {
                     Some(sid.to_string())
+                } else if let Some(stext) = sc.get("text").and_then(Value::as_str) {
+                    unique_id_by_text.get(stext).map(|id| (*id).to_string())
                 } else {
                     None
                 };
