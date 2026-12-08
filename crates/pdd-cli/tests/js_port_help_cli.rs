@@ -303,6 +303,8 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
     assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert!(setup_help.contains("--skills-dir PATH"));
+    assert!(setup_help.contains("--skip-repo"));
+    assert!(setup_help.contains("non-interactive"));
     assert!(!setup_help.contains("--update"));
     let start_help = pdd(&sb, &["autopilot", "start", "--help"]).stdout;
     for flag in ["--mode observe|auto", "--provider NAME", "--once"] {

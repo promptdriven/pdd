@@ -2,7 +2,7 @@ use super::kind::{
     canonical_dir, classify_install_kind, detect_native_pdd_binary, format_npm_install_command,
     format_npm_uninstall_command, has_legacy_unscoped_pdd, is_native_binary,
     is_native_binary_magic, npm_command_for_install, resolve_installed_bin_entry,
-    resolve_installed_root, scrub_volta_env, InstallClassification,
+    resolve_installed_root, scrub_volta_env, InstallClassification, PythonUpgrade,
 };
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
@@ -460,7 +460,7 @@ pub struct FailedSkillItem {
     pub recovery: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CliUpdateResult {
     pub exit_code: i32,
     pub cli_updated: bool,
@@ -614,7 +614,7 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             .and_then(|bin_dir| (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?));
         if let Some(root) = wheel_root {
             let install = classify_install_kind(root, opts.env, opts.uid_override);
-            if install.kind == "pypi" {
+            if matches!(install.kind.as_str(), "pypi" | "git-checkout") {
                 return (install, None);
             }
         }
@@ -833,6 +833,16 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> CliUpdateResult {
     let (install, _detected_bin) = resolve_update_install(opts);
+    if let Some((tool, _)) = install.python_upgrade() {
+        let _ = writeln!(stdout, "Would run: {}", tool.hint);
+        return CliUpdateResult::default();
+    }
+    if !matches!(
+        install.kind.as_str(),
+        "native-binary" | "npm-global" | "volta"
+    ) {
+        return refuse_update(&install, opts, stderr);
+    }
     let real_pkg_root = install
         .real_package_root
         .as_deref()
@@ -872,12 +882,12 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
             if is_native {
                 let _ = writeln!(
                     stderr,
-                    "pdd update --check could not check releases ({detail}). Inspect releases at https://github.com/promptdriven/pdd/releases."
+                    "pdd update --dry-run could not check releases ({detail}). Inspect releases at https://github.com/promptdriven/pdd/releases."
                 );
             } else {
                 let _ = writeln!(
                     stderr,
-                    "pdd update --check could not check releases ({detail})."
+                    "pdd update --dry-run could not check releases ({detail})."
                 );
             }
             return CliUpdateResult {
@@ -1136,6 +1146,147 @@ fn run_native_binary_update<WOut: Write, WErr: Write>(
     }
 }
 
+fn refuse_update(
+    install: &InstallClassification,
+    opts: &CliUpdateOptions<'_>,
+    stderr: &mut impl Write,
+) -> CliUpdateResult {
+    let hint = install
+        .hint
+        .as_deref()
+        .unwrap_or("npm install -g @promptdriven/pdd && pdd setup");
+    let root = install
+        .real_package_root
+        .as_deref()
+        .unwrap_or(opts.package_root);
+    let pkg_shown = crate::install::path_diag::shorten_home_path(
+        &root.to_string_lossy(),
+        opts.home.map(|h| h.to_string_lossy()).as_deref(),
+    );
+    let _ = writeln!(
+        stderr,
+        "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update requires a supported, user-owned installation.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
+        skip_label(&install.kind),
+    );
+    CliUpdateResult {
+        exit_code: 1,
+        ..CliUpdateResult::default()
+    }
+}
+
+fn run_python_update(
+    tool: &PythonUpgrade,
+    venv: &Path,
+    package_root: &Path,
+    opts: &CliUpdateOptions<'_>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> CliUpdateResult {
+    let mut result = CliUpdateResult {
+        exit_code: 1,
+        ..CliUpdateResult::default()
+    };
+    let Some(store) = tool.store(venv) else {
+        let _ = writeln!(
+            stderr,
+            "pdd update could not resolve the tool store. Run `{}`.",
+            tool.hint
+        );
+        return result;
+    };
+    let spawn = opts.spawn_override.unwrap_or(&default_spawn);
+    let mut env = opts.env.clone();
+    env.insert(
+        tool.store_var.to_string(),
+        store.to_string_lossy().into_owned(),
+    );
+    let args: Vec<String> = tool.args.iter().map(|arg| (*arg).to_string()).collect();
+    let upgrade = spawn(tool.program, &args, opts.cwd, &env, 300_000);
+    let _ = write!(stdout, "{}", upgrade.stdout());
+    let _ = write!(stderr, "{}", upgrade.stderr());
+    if !upgrade.ok() {
+        let reason = if upgrade.spawn_error_code() == Some("ENOENT") {
+            format!("{} is unavailable on PATH", tool.program)
+        } else {
+            command_failure(&upgrade)
+        };
+        let _ = writeln!(
+            stderr,
+            "pdd update could not run `{}` ({reason}). Run `{}` manually.",
+            tool.hint, tool.hint
+        );
+        return result;
+    }
+
+    let state_root = opts
+        .state_home
+        .map(|s| s.join("pdd"))
+        .unwrap_or_else(|| resolve_pdd_state_base(opts.env));
+    clear_release_check_cache(opts, &state_root);
+    if opts.skip_delegated_setup {
+        result.exit_code = 0;
+        return result;
+    }
+
+    let (entry_rel, native_rel) = if cfg!(windows) {
+        ("Scripts/pdd.exe", "_bin/pdd.exe")
+    } else {
+        ("bin/pdd", "_bin/pdd")
+    };
+    let entry = venv.join(entry_rel);
+    let entry = if entry.is_file() {
+        entry
+    } else {
+        package_root.join(native_rel)
+    };
+    env.insert("PDD_LAUNCHER".to_string(), "pypi-native".to_string());
+    env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        package_root.to_string_lossy().into_owned(),
+    );
+    env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
+    if let Some(home) = opts.home {
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    }
+    if opts.state_home.is_some() {
+        env.entry("PDD_STATE_DIR".to_string())
+            .or_insert_with(|| state_root.to_string_lossy().into_owned());
+    }
+    let args = ["setup".to_string(), "--update".to_string()];
+    let setup = spawn(&entry.to_string_lossy(), &args, opts.cwd, &env, 60_000);
+    let parsed = parse_setup_update_output(setup.stdout());
+    result.updated_skills = parsed.updated_skills;
+    result.skipped_skills = parsed.skipped_skills;
+    let _ = write!(stdout, "{}", setup.stdout());
+    let _ = write!(stderr, "{}", setup.stderr());
+    if !setup.ok() {
+        let reason = command_failure(&setup);
+        let recovery = "pdd setup --update";
+        let _ = writeln!(stderr, "pdd update finished the package upgrade but setup failed ({reason}). Run `{recovery}`.");
+        result.failed_skills.push(FailedSkillItem {
+            folder: package_root.to_string_lossy().into_owned(),
+            reason,
+            recovery: recovery.to_string(),
+        });
+        return result;
+    }
+
+    result.exit_code = 0;
+    result
+}
+
+fn command_failure(result: &ExecResult) -> String {
+    if result.timed_out() {
+        "timed out".to_string()
+    } else if let Some(error) = result.spawn_error() {
+        error.to_string()
+    } else if let Some(signal) = result.signal() {
+        format!("killed by {signal}")
+    } else {
+        format!("exit status {}", result.exit_code().unwrap_or(1))
+    }
+}
+
 pub fn run_cli_update<WOut: Write, WErr: Write>(
     opts: &CliUpdateOptions<'_>,
     stdout: &mut WOut,
@@ -1157,6 +1308,13 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         .unwrap_or_default();
 
     let (install, detected_bin) = resolve_update_install(opts);
+    if let Some((tool, venv)) = install.python_upgrade() {
+        let root = install
+            .real_package_root
+            .as_deref()
+            .unwrap_or(opts.package_root);
+        return run_python_update(tool, venv, root, opts, stdout, stderr);
+    }
     if install.kind == "native-binary" {
         return run_native_binary_update(
             &install,
@@ -1181,19 +1339,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     };
 
     if install.kind != "npm-global" && install.kind != "volta" {
-        let hint = install
-            .hint
-            .as_deref()
-            .unwrap_or("npm install -g @promptdriven/pdd && pdd setup");
-        let pkg_shown = crate::install::path_diag::shorten_home_path(
-            &opts.package_root.to_string_lossy(),
-            opts.home.map(|h| h.to_string_lossy()).as_deref(),
-        );
-        let msg = format!(
-            "pdd update skips {} ({pkg_shown}).\n  Invariant: pdd update modifies only a user-owned global npm installation (including Volta) of @promptdriven/pdd.\n  Fix: Run `{hint}`.\n  Rerun: pdd --version",
-            skip_label(&install.kind),
-        );
-        return fail(stderr, &msg, None, None);
+        return refuse_update(&install, opts, stderr);
     }
 
     let real_pkg_root = install

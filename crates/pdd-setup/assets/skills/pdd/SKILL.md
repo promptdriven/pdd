@@ -2,7 +2,7 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.1.65
+  pdd-skills: 0.1.66
 ---
 
 # PDD
@@ -15,7 +15,7 @@ To start your coding agent through a PDD Cloud team account, run `pdd codex [ARG
 
 1. Run `pdd status --json` to inspect prompts, Stories, ownership, and `pdd.json` `verify.paths`. If `pdd` is not installed yet, inspect `prompts/`, `user_stories/`, `pdd.json`, and `CLAUDE.md`/`AGENTS.md` directly. Suggest `pdd init` once *after* delivering the first prompt-backed win when `has_pdd_block` is `false`.
 2. Pick mode in strict fail-safe order (`product` → `bug` → `feature` → `small-change`):
-   - **`product`** — Multi-part roadmap, shared contracts, or `product/plan.md`. Load [references/product.md](references/product.md).
+   - **`product`** — Multi-part roadmap, shared `contracts/`, `product/plan.md`, or `product/architecture.md`. Load [references/product.md](references/product.md). Keep work inside the `## Boundaries` table and the architecture notes when they exist, and link contract sections, not whole files.
    - **`bug`** — Defect, stack trace, or broken existing product behavior/code.
    - **`feature`** — New or changed behavior, OR touching any product code (`src/`, `app/`, `lib/`, `packages/`), owned or unowned.
    - **`small-change`** *(strictly last)* — Allowed **only** when every touched path is non-product (docs, guides, specs, CI, config, lockfiles, test maintenance) **and** `0` prompt-owned or product-code files are touched (verify with `pdd status --changed` or `pdd owner`), including docs-only issues describing a defect.
@@ -35,6 +35,7 @@ To start your coding agent through a PDD Cloud team account, run `pdd codex [ARG
 - **Features and prompt bugs:** Load [references/prompting.md](references/prompting.md) and [references/stories.md](references/stories.md) on demand (plus [references/ports-and-cli.md](references/ports-and-cli.md) for external ports/CLIs, and [references/ui-and-screens.md](references/ui-and-screens.md) for UI screens).
 - Keep **100% Truth**: an owned file's `.prompt.md` covers 100% of that file with a top-of-file `// Prompt: <path>` header (first 4 KiB, followed by a blank line). Hybrid brownfield PRs may pair clean PDD modules with surgical unowned legacy wiring verified natively.
 - Run offline `pdd lint` first (blocking structural facts), optional advisory `pdd lint --ai` (exits `0` on AI warnings; inside `/pdd`, run `--ai-emit-pack` / `--ai-emit-verify` / `--ai-apply` with a native fresh read-only subagent instead of spawning nested CLIs), then `pdd test` (inspect receipts with `pdd test --read --details`). Expected values come from the Story and the person — never weaken a criterion or test to force a pass.
+- **Client JIT for repeated Checks:** With Node.js 22+, prefer `pdd test --jit [STORY...]`. Operations with a validated local artifact run on this machine with 0 AI calls. Uncompiled or edited operations fall back to the hosted interpreter, whose compile hints build local artifacts for hot operations. If `pdd test --jit` exits `2` or `5` (no Node.js 22+ or no Runtime Client), run plain `pdd test` instead. `pdd jit status` shows the percent compiled and AI calls saved; `pdd jit compile` compiles explicitly, and `pdd test --jit --offline` runs only local artifacts with no network call.
 - **Two-strike service stop rule:** If `pdd test` fails twice for a non-prompt/service reason (exit `5` unavailable/auth/quota, unfixable server exit `4`, or unresolved exit `3` after `--read`), stop retrying and report the command, exit code, and sanitized error (`Not proved`). Keep normal repair loops for behavior failures (exit `1`) and fixable local scenario/lint refusals.
 
 ## Step 3 — Pre-code check, prompt approval, and 1 PR
@@ -45,7 +46,7 @@ To start your coding agent through a PDD Cloud team account, run `pdd codex [ARG
 
 ## Step 4 — Build, prove the real user path, and verify
 
-Load [references/verification.md](references/verification.md) before finalizing implementation and review (and [references/formal.md](references/formal.md) whenever touching rules/state transitions, parsers/validators, auth/trust, math/metrics/money, locking/scheduling, `## Rules to check` / `## Domain decisions`, or formal-tested modules — zero-install seeded PRNG or finite grid by default; skip as `not-applicable` on docs/UI/glue/simple CRUD):
+Load [references/verification.md](references/verification.md) before finalizing implementation and review (and, **Code Space / Step 4 only** — skip during Prompt Space authoring and UI-only screens — [references/formal.md](references/formal.md) whenever touching rules/state transitions, parsers/validators, auth/trust, math/metrics/money, locking/scheduling, `## Rules to check` / `## Domain decisions`, or formal-tested modules — zero-install seeded PRNG or finite grid by default; skip as `not-applicable` on docs/UI/glue/simple CRUD):
 
 - **Prove the real user path:** Exercise the real user-facing surface (CLI subprocess, local server/browser, or real integration boundary — never mocked-only stubs) and keep `pdd.json` `verify.paths` current when adding or changing a surface.
 - **Native tests:** Cover every Story criterion 1-to-1 in the repo's native runner (with unchanged-state checks on negative rules). Require Red→Green TDD on bug fixes.
@@ -67,7 +68,7 @@ Load [references/verification.md](references/verification.md) before finalizing 
 | External fakes, DB/HTTP/CLI, `--live-local`, 3-Port Rule, telemetry & `pdd mcp` | [references/ports-and-cli.md](references/ports-and-cli.md) |
 | UI screens: prose, `.ui.svg` mockups, timers, keys & previews | [references/ui-and-screens.md](references/ui-and-screens.md) |
 | Native tests, Feature Map (`verify.paths`), `pdd prove` & Deliberate-Break Probe | [references/verification.md](references/verification.md) |
-| Code-bound formal verification (zero-install PRNG/grid default, 3-tier stack & mutation control) | [references/formal.md](references/formal.md) |
+| **Code Space / Step 4 only** (skip during Prompt Space authoring and UI-only screens): code-bound formal verification (zero-install PRNG/grid default, 3-tier stack & mutation control) | [references/formal.md](references/formal.md) |
 | Root-cause issue fixing, 10-line Fork Cards & real-artifact verification | [references/SOLVE.md](references/SOLVE.md) |
 | Clean-context independent break-testing & 4-item evidence standard | [references/BREAK-IT.md](references/BREAK-IT.md) |
 | **Review only** (skip during initial authoring): 12-rule prompt & Story review checklist | [references/PROMPT-REVIEW-RULES.md](references/PROMPT-REVIEW-RULES.md) |

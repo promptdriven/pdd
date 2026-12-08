@@ -140,12 +140,40 @@ pub fn resolve_machine_identity(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::cloud) enum CloudTokenSource {
+    EnvVar(&'static str),
+    Override,
+    GhAuth,
+}
+
+pub(in crate::cloud) struct ResolvedCloudToken {
+    pub token: String,
+    pub source: CloudTokenSource,
+}
+
+fn format_unauthorized_hint(source: CloudTokenSource) -> String {
+    match source {
+        CloudTokenSource::GhAuth => {
+            "Your gh auth token was rejected (401). Run: gh auth refresh -h github.com (or gh auth login)."
+                .to_string()
+        }
+        CloudTokenSource::EnvVar(var_name) => format!(
+            "Token from {var_name} was rejected (401). Update or unset {var_name}, or run: gh auth login."
+        ),
+        CloudTokenSource::Override => {
+            "The supplied token was rejected (401). Check your token or run: gh auth login."
+                .to_string()
+        }
+    }
+}
+
 pub(in crate::cloud) fn resolve_cloud_accounts_token(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout_ms: u64,
     token_override: Option<&str>,
-) -> Result<String, CloudAccountsError> {
+) -> Result<ResolvedCloudToken, CloudAccountsError> {
     for key in [
         "PDD_TOKEN",
         "PDD_ACCOUNTS_TOKEN",
@@ -154,12 +182,18 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
     ] {
         if let Some(val) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             remember_secret(val);
-            return Ok(val.to_string());
+            return Ok(ResolvedCloudToken {
+                token: val.to_string(),
+                source: CloudTokenSource::EnvVar(key),
+            });
         }
     }
     if let Some(tok) = token_override.map(str::trim).filter(|s| !s.is_empty()) {
         remember_secret(tok);
-        return Ok(tok.to_string());
+        return Ok(ResolvedCloudToken {
+            token: tok.to_string(),
+            source: CloudTokenSource::Override,
+        });
     }
     let args = vec!["auth".to_string(), "token".to_string()];
     let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
@@ -167,7 +201,10 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
         let tok = res.stdout().trim();
         if !tok.is_empty() {
             remember_secret(tok);
-            return Ok(tok.to_string());
+            return Ok(ResolvedCloudToken {
+                token: tok.to_string(),
+                source: CloudTokenSource::GhAuth,
+            });
         }
     }
     Err(CloudAccountsError::new(
@@ -413,7 +450,7 @@ pub fn cloud_accounts_request(
             "timeout",
         ));
     }
-    let token =
+    let resolved_token =
         resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
     let identity = resolve_machine_identity(opts.env, None);
 
@@ -466,7 +503,7 @@ pub fn cloud_accounts_request(
 
         let mut req = client
             .request(req_method.clone(), &full_url)
-            .header("Authorization", format!("Bearer {token}"))
+            .header("Authorization", format!("Bearer {}", resolved_token.token))
             .header("X-PDD-Machine-Id", identity.machine_id())
             .header("Accept", "application/json");
         if let Some(ref payload) = serialized_body {
@@ -497,12 +534,19 @@ pub fn cloud_accounts_request(
                     return Ok(parsed.unwrap_or_else(|| json!({})));
                 }
                 let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
-                let error = CloudAccountsError::new(
-                    format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}"),
-                    code,
-                )
-                .with_status(status)
-                .with_payload(payload);
+                let base_message =
+                    format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}");
+                let full_message = if status == 401 {
+                    format!(
+                        "{base_message}\n{}",
+                        format_unauthorized_hint(resolved_token.source)
+                    )
+                } else {
+                    base_message
+                };
+                let error = CloudAccountsError::new(full_message, code)
+                    .with_status(status)
+                    .with_payload(payload);
                 (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {

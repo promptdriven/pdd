@@ -1,6 +1,6 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.1.65",
+  "version": "0.1.66",
   "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
   "type": "module",
   "repository": {
@@ -40,13 +40,14 @@
     "docs/prompt-reentry-verification.md",
     "skills/",
     "examples/",
+    "runtime-jit/",
     "test/runtime/fake-*.json",
     "user_stories/fake-*.md"
   ],
   "scripts": {
     "test": "cargo test --locked --workspace && npm run test:tooling",
     "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/publish-release.test.mjs test/pypi-release-sync.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs",
-    "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock crates/pdd-setup/assets/skills/pdd/SKILL.md",
+    "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock skills/pdd/SKILL.md crates/pdd-setup/assets/skills/pdd/SKILL.md skills/pdd-autopilot/SKILL.md crates/pdd-setup/assets/skills/pdd-autopilot/SKILL.md",
     "release:publish": "node scripts/publish-release.mjs"
   },
   "engines": {

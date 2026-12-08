@@ -1813,3 +1813,79 @@ fn removed_interface_draft_fill_hash_compact_and_approve_exit_2() {
         assert_eq!(r.stdout, "", "{argv:?}");
     }
 }
+
+#[test]
+fn lint_checks_authored_companions_and_story_coverage() {
+    const PART1: &str = "tests/checkout.part1.json";
+    const PART2: &str = "tests/checkout.part2.json";
+    let s = Sandbox::new();
+    s.init("main");
+    s.write(
+        "user_stories/checkout.md",
+        "# Checkout\n\nAs a shopper, I want an order receipt.\n\n## Acceptance criteria\n\n1. Checkout accepts the order.\n2. Checkout returns the total.\n",
+    );
+    s.write(
+        "prompts/checkout.prompt.md",
+        "# Checkout\n\nReturn the receipt.\n",
+    );
+    s.commit("Add checkout Story");
+    s.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    let mut first = json!({
+        "entry_path": "prompts/checkout.prompt.md",
+        "criteria_scope": ["AC1"],
+        "steps": [{"id": "accept", "op": "run", "input": {},
+                   "checks": {"1": [["result", "/accepted", "=", true]]}}]
+    });
+    let second = json!({
+        "entry_path": "prompts/checkout.prompt.md",
+        "criteria_scope": ["AC2"],
+        "steps": [{"id": "total", "op": "run", "input": {},
+                   "checks": {"2": [["result", "/total", "=", 12]]}}]
+    });
+    s.write_json(PART1, &first);
+    s.write_json(PART2, &second);
+    for args in [
+        vec!["lint"],
+        vec!["lint", PART1],
+        vec!["lint", PART1, PART2],
+        vec!["lint", "--diff", "origin/main"],
+    ] {
+        let result = s.run(&args);
+        assert_eq!(result.code, 0, "{args:?}: {result:?}");
+    }
+
+    s.commit("Add checkout companion scenarios");
+    s.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    fs::remove_file(s.repo.join(PART2)).unwrap();
+    for args in [vec!["lint"], vec!["lint", "--diff", "origin/main"]] {
+        let result = s.run(&args);
+        assert_eq!(result.code, 1, "{args:?}: {result:?}");
+        assert!(result.all().contains("[unchecked-criteria]"), "{result:?}");
+        assert!(result.all().contains("AC2"), "{result:?}");
+    }
+    let result = s.run(&["lint", PART1]);
+    assert_eq!(result.code, 0, "{result:?}");
+
+    for (scope, diagnostic) in [
+        (json!([]), "criteria_scope"),
+        (json!(null), "criteria_scope"),
+        (json!([1]), "criteria_scope"),
+        (json!(["AC1", "1"]), "criteria_scope"),
+        (json!(["AC9"]), "AC9"),
+        (json!(["AC2"]), "exact check"),
+    ] {
+        first["criteria_scope"] = scope;
+        s.write_json(PART1, &first);
+        let result = s.run(&["lint", PART1]);
+        assert_eq!(result.code, 1, "{first}: {result:?}");
+        assert!(result.all().contains(diagnostic), "{first}: {result:?}");
+    }
+
+    first.as_object_mut().unwrap().remove("criteria_scope");
+    s.write_json(PART1, &first);
+    let result = s.run(&["lint", PART1]);
+    assert_eq!(result.code, 1, "{result:?}");
+    assert!(result.all().contains("[unchecked-criteria]"), "{result:?}");
+    assert!(result.all().contains("AC2"), "{result:?}");
+}

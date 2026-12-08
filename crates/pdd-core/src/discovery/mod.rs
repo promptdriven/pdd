@@ -285,6 +285,7 @@ pub struct StreamedTestInspection {
     entry_paths: Vec<String>,
     refusals: Vec<PreflightProblem>,
     warnings: Vec<String>,
+    coverage: Option<preflight::StoryCoverage>,
 }
 
 impl StreamedTestInspection {
@@ -298,6 +299,10 @@ impl StreamedTestInspection {
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub fn coverage(&self) -> Option<&preflight::StoryCoverage> {
+        self.coverage.as_ref()
     }
 }
 
@@ -425,6 +430,7 @@ impl DiscoveredProject {
                 entry_paths,
                 refusals,
                 warnings,
+                coverage: None,
             };
         }
         let state = load_test_state_from_disk_cached(
@@ -522,6 +528,7 @@ impl DiscoveredProject {
             entry_paths,
             refusals,
             warnings,
+            coverage: outcome.coverage,
         }
     }
 }
@@ -1571,13 +1578,14 @@ pub fn preflight_test_problems_with_options(
     allow_missing_interfaces: bool,
     local_lint: bool,
 ) -> (Vec<PreflightProblem>, Vec<String>) {
-    preflight_test_problems_with_cache(
+    let outcome = preflight_test_with_cache(
         found,
         test,
         allow_missing_interfaces,
         local_lint,
         &mut preflight::PreflightCache::default(),
-    )
+    );
+    (outcome.refusals, outcome.warnings)
 }
 
 pub fn contract_cap_refusals(
@@ -1585,27 +1593,27 @@ pub fn contract_cap_refusals(
     test: &MatchedTest,
     cache: &mut preflight::PreflightCache,
 ) -> Vec<PreflightProblem> {
-    preflight_test_problems_with_cache(found, test, true, false, cache)
-        .0
+    preflight_test_with_cache(found, test, true, false, cache)
+        .refusals
         .into_iter()
         .filter(|problem| problem.code() == contract_cap::CONTRACT_CAP_REFUSAL)
         .collect()
 }
 
-fn preflight_test_problems_with_cache(
+pub fn preflight_test_with_cache(
     found: &DiscoveredProject,
     test: &MatchedTest,
     allow_missing_interfaces: bool,
     local_lint: bool,
     cache: &mut preflight::PreflightCache,
-) -> (Vec<PreflightProblem>, Vec<String>) {
+) -> preflight::TestPreflightOutcome {
     let mut file_cache: HashMap<String, Option<Arc<str>>> = found
         .story_texts
         .iter()
         .map(|(k, v)| (k.clone(), Some(Arc::clone(v))))
         .collect();
     let state = test.loaded_state();
-    let outcome = preflight::preflight_test_doc(
+    preflight::preflight_test_doc(
         &found.root,
         &found.visible_set,
         &found.workspace,
@@ -1619,6 +1627,5 @@ fn preflight_test_problems_with_cache(
         local_lint,
         cache,
         &mut file_cache,
-    );
-    (outcome.refusals, outcome.warnings)
+    )
 }

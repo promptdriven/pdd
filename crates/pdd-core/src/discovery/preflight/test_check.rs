@@ -2,7 +2,8 @@ use crate::discovery::markdown_refs::story_complexity_warning_line;
 use crate::discovery::preflight::schema::{show_str, show_value};
 use crate::discovery::preflight::{prompt_refusal, prompt_schema_refusals, PreflightCache};
 use crate::discovery::{read_text_file, PreflightProblem};
-use crate::scenario::checks::{extract_story_criteria, numbered_story_criteria};
+use crate::scenario::checks::{extract_story_criteria, numbered_story_criteria, positional_index};
+use crate::scenario::exact_json::ExactJson;
 use crate::scenario::V1_SCENARIO_SCHEMA;
 use crate::workspace::WorkspacePolicy;
 use regex::Regex;
@@ -137,13 +138,8 @@ pub fn criterion_plan_valid(doc: &Map<String, Value>, story: &[String]) -> bool 
     let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
         return false;
     };
-    if criteria.is_empty() || doc.contains_key("criteria_scope") {
+    if criteria.is_empty() {
         return false;
-    }
-    if let Some(ex) = doc.get("check_exemptions") {
-        if !ex.as_array().is_some_and(Vec::is_empty) {
-            return false;
-        }
     }
     let mut declared = HashSet::new();
     let mut remaining: Vec<&str> = story.iter().map(String::as_str).collect();
@@ -210,26 +206,121 @@ pub fn criterion_plan_valid(doc: &Map<String, Value>, story: &[String]) -> bool 
     true
 }
 
-pub fn partial_test_refusal(doc: &Map<String, Value>, test_path: &str) -> Option<PreflightProblem> {
-    if doc.contains_key("criteria_scope") {
-        return Some(PreflightProblem::new(
-            test_path,
-            "pdd-partial-test",
-            "criteria_scope",
-            "In the beta a test checks the whole story. Remove criteria_scope and check_exemptions.",
-        ));
-    }
-    if let Some(ex) = doc.get("check_exemptions") {
-        if !ex.as_array().is_some_and(Vec::is_empty) {
-            return Some(PreflightProblem::new(
+pub fn has_authored_coverage(doc: &Value) -> bool {
+    doc.get("criteria_scope").is_some()
+        || doc
+            .get("check_exemptions")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+}
+
+fn coverage_references<'a>(
+    doc: &'a Map<String, Value>,
+    key: &str,
+    ids: &HashSet<&str>,
+    test_path: &str,
+    story_path: &str,
+) -> Result<Vec<&'a str>, PreflightProblem> {
+    let Some(value) = doc.get(key) else {
+        return Ok(Vec::new());
+    };
+    let is_scope = key == "criteria_scope";
+    let code = if is_scope {
+        "invalid-criteria-scope"
+    } else {
+        "invalid-check-exemptions"
+    };
+    let shape = if is_scope {
+        "criteria_scope must be a nonempty array of criterion ID strings."
+    } else {
+        "check_exemptions must be an array of objects with a criterion_id and a nonblank reason."
+    };
+    let items = value
+        .as_array()
+        .filter(|items| !is_scope || !items.is_empty())
+        .ok_or_else(|| PreflightProblem::new(test_path, code, key, shape))?;
+    let mut seen = HashSet::new();
+    let mut references = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let section = format!("{key}[{index}]");
+        let reference = if is_scope {
+            item.as_str()
+        } else {
+            item.as_object()
+                .filter(|exemption| {
+                    exemption.len() == 2
+                        && exemption
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|reason| !reason.trim().is_empty())
+                })
+                .and_then(|exemption| exemption.get("criterion_id"))
+                .and_then(Value::as_str)
+        };
+        let id = reference
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| PreflightProblem::new(test_path, code, &section, shape))?;
+        if !ids.contains(id) {
+            return Err(PreflightProblem::new(
                 test_path,
-                "pdd-partial-test",
-                "check_exemptions",
-                "In the beta a test checks the whole story. Remove criteria_scope and check_exemptions.",
+                "unknown-criterion",
+                section,
+                format!(
+                    "{key} names {}, which is not a criterion ID of {story_path}.",
+                    show_str(id)
+                ),
             ));
         }
+        if !seen.insert(id) {
+            return Err(PreflightProblem::new(
+                test_path,
+                code,
+                section,
+                format!("{key} names criterion {} more than once.", show_str(id)),
+            ));
+        }
+        references.push(id);
     }
-    None
+    Ok(references)
+}
+
+#[derive(Debug, Clone)]
+pub struct StoryCoverage {
+    covered: Vec<bool>,
+    pub authored: bool,
+}
+
+impl StoryCoverage {
+    pub fn include(&mut self, other: &Self) {
+        for (covered, sibling) in self.covered.iter_mut().zip(&other.covered) {
+            *covered |= sibling;
+        }
+        self.authored |= other.authored;
+    }
+
+    pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
+        let missing: Vec<_> = self
+            .covered
+            .iter()
+            .enumerate()
+            .filter(|(_, covered)| !**covered)
+            .map(|(index, _)| format!("AC{}", index + 1))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(
+            PreflightProblem::new(
+                story_path,
+                "unchecked-criteria",
+                "criteria",
+                format!(
+                    "Story {story_path} has uncovered criteria: {}.",
+                    missing.join(", ")
+                ),
+            )
+            .with_hint("Add exact checks for the uncovered criteria in the Story's test suite."),
+        )
+    }
 }
 
 fn app_maps_refusal(doc: &Map<String, Value>, test_path: &str) -> Option<PreflightProblem> {
@@ -611,9 +702,6 @@ pub fn detect_story_criterion_mismatch(
             return None;
         }
     }
-    if partial_test_refusal(doc, test_path).is_some() {
-        return None;
-    }
     let resolved = resolve_criteria_for_preflight(doc, story_source, test_path).ok()?;
     let story = extract_story_criteria(Some(story_source));
     if story.is_empty() {
@@ -641,6 +729,7 @@ pub fn detect_story_criterion_mismatch(
 pub struct TestPreflightOutcome {
     pub refusals: Vec<PreflightProblem>,
     pub warnings: Vec<String>,
+    pub coverage: Option<StoryCoverage>,
 }
 
 /// Full Node-equivalent `preflight` for one test using shared caches so `pdd files` stays fast.
@@ -724,6 +813,7 @@ pub fn preflight_test_doc(
         }
     }
 
+    let mut coverage = None;
     let mut refusals = if let Some(err_prob) = source_error {
         vec![err_prob]
     } else {
@@ -741,6 +831,7 @@ pub fn preflight_test_doc(
             local_lint,
             cache,
             file_cache,
+            &mut coverage,
         )
     };
 
@@ -775,7 +866,14 @@ pub fn preflight_test_doc(
         }
     }
 
-    TestPreflightOutcome { refusals, warnings }
+    if !refusals.is_empty() {
+        coverage = None;
+    }
+    TestPreflightOutcome {
+        refusals,
+        warnings,
+        coverage,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,6 +891,7 @@ fn check_test_inner(
     local_lint: bool,
     cache: &mut PreflightCache,
     file_cache: &mut HashMap<String, Option<Arc<str>>>,
+    coverage: &mut Option<StoryCoverage>,
 ) -> Vec<PreflightProblem> {
     if let Some(err) = test_error {
         if let Some(sr) = short_refusal {
@@ -852,9 +951,6 @@ fn check_test_inner(
             "story_path",
             format!("{story_path} is not a Git-visible file."),
         )];
-    }
-    if let Some(partial) = partial_test_refusal(doc, test_path) {
-        return vec![partial];
     }
 
     let story_source: Arc<str> = if let Some(cached) = file_cache.get(story_path) {
@@ -941,6 +1037,29 @@ fn check_test_inner(
         .iter()
         .filter_map(|c| c.get("id").and_then(Value::as_str))
         .collect();
+    if ids.len() != criteria_arr.len() {
+        return vec![PreflightProblem::new(
+            test_path,
+            "duplicate-criterion",
+            "criteria",
+            "Each criterion must have a unique ID.",
+        )];
+    }
+    let scope =
+        match coverage_references(&resolved_doc, "criteria_scope", &ids, test_path, story_path) {
+            Ok(scope) => scope,
+            Err(problem) => return vec![problem],
+        };
+    let exemptions = match coverage_references(
+        &resolved_doc,
+        "check_exemptions",
+        &ids,
+        test_path,
+        story_path,
+    ) {
+        Ok(exemptions) => exemptions,
+        Err(problem) => return vec![problem],
+    };
     let native = executable_paths
         .iter()
         .any(|p| cache.get_prompt_ok(p).is_some_and(|pr| pr.native_only()));
@@ -1313,6 +1432,22 @@ fn check_test_inner(
             }
         }
     }
+    if let Some(id) = scope.iter().find(|id| !exact.contains(*id)) {
+        let text = criteria_arr
+            .iter()
+            .find(|c| c["id"].as_str() == Some(id))
+            .and_then(|c| c["text"].as_str())
+            .unwrap_or(id);
+        return vec![PreflightProblem::new(
+            test_path,
+            "unchecked-criteria",
+            "criteria_scope",
+            format!(
+                "Scoped criterion {} ({text}) needs an exact check in this test.",
+                show_str(id)
+            ),
+        )];
+    }
     if exact.is_empty() {
         return vec![PreflightProblem::new(
             test_path,
@@ -1323,5 +1458,23 @@ fn check_test_inner(
         .with_hint("Add an exact result, world or call-count check for an observable criterion.")];
     }
 
+    let mut assigned = vec![false; story.len()];
+    let mut covered = vec![false; story.len()];
+    for criterion in criteria_arr {
+        let id = criterion["id"].as_str().expect("resolved criterion ID");
+        let text = criterion["text"].as_str().expect("resolved criterion text");
+        let matches = |index: usize| !assigned[index] && story[index] == text;
+        let index = positional_index(&ExactJson::Str(id.to_string()))
+            .checked_sub(1)
+            .filter(|&index| index < story.len() && matches(index))
+            .or_else(|| (0..story.len()).find(|&index| matches(index)))
+            .expect("resolved criteria match the Story");
+        assigned[index] = true;
+        covered[index] = exact.contains(id) || exemptions.contains(&id);
+    }
+    *coverage = Some(StoryCoverage {
+        covered,
+        authored: !scope.is_empty() || !exemptions.is_empty(),
+    });
     Vec::new()
 }

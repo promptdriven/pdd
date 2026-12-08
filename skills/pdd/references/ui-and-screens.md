@@ -7,6 +7,7 @@ A UI screen is a prompt in plain prose plus a realistic `.ui.svg` mockup. The pr
 - Say what the person sees at first open and in every other state, and what each control does. Use exact words and numbers.
 - Name each state field and HTML id that the Story checks. A check also matches the HTML tag, so name it: "the score is a span with id `score`".
 - Give every action a button. A key can repeat it. Name keys by browser name, such as `ArrowUp`, `Enter`, `Escape` or `p`.
+- When the screen spawns, picks or orders items that can vary (where a new item goes, generated ids, ties), state the exact deterministic rule in the prose, or accept a seed or fixed input in test mode. Otherwise, check the invariant in the scenario (for example, "one new item in an empty slot"), not a hard-coded random position. A check on a random position can fail even when the screen is right.
 - Give each separate screen its own prompt and mockup. List the other screen prompts under `## Dependencies` of the first screen.
 
 ## 2. Timers

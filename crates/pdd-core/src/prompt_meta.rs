@@ -2,7 +2,7 @@ use pdd_infra::glob_regex::sha256_hex;
 use pdd_infra::path::{is_canonical_repo_path, join_posix, posix_dirname};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,7 @@ pub struct RelativeMarkdownLink {
     line: usize,
     in_dependencies: bool,
     in_caller_navigation: bool,
-    anchor: Option<String>,
+    anchors: Vec<String>,
 }
 
 impl RelativeMarkdownLink {
@@ -135,9 +135,14 @@ impl RelativeMarkdownLink {
         self.in_caller_navigation
     }
 
-    /// The link's `#anchor` text without the `#`, or `None` when the link has none.
+    /// The link's first `#anchor` text without the `#`, or `None` when the link has none.
     pub fn anchor(&self) -> Option<&str> {
-        self.anchor.as_deref()
+        self.anchors.first().map(String::as_str)
+    }
+
+    /// Every distinct non-empty `#anchor` written for this target on this line, in order.
+    pub fn anchors(&self) -> &[String] {
+        &self.anchors
     }
 }
 
@@ -147,6 +152,7 @@ pub struct DependencyLink {
     target: String,
     canonical: bool,
     line: usize,
+    anchors: Vec<String>,
 }
 
 impl DependencyLink {
@@ -164,6 +170,11 @@ impl DependencyLink {
 
     pub fn line(&self) -> usize {
         self.line
+    }
+
+    /// Every distinct non-empty `#anchor` written for this target on this line, in order.
+    pub fn anchors(&self) -> &[String] {
+        &self.anchors
     }
 }
 
@@ -1101,8 +1112,8 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
 
     let mut in_deps = false;
     let mut in_caller_nav = false;
-    let mut seen: HashSet<(String, usize, bool)> = HashSet::new();
-    let mut links = Vec::new();
+    let mut seen: HashMap<(String, usize, bool), usize> = HashMap::new();
+    let mut links: Vec<RelativeMarkdownLink> = Vec::new();
     let base_dir = posix_dirname(prompt_path);
 
     let mut push_target =
@@ -1128,16 +1139,25 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                 .map(str::trim)
                 .filter(|f| !f.is_empty())
                 .map(str::to_string);
-            if seen.insert((resolved.clone(), line_no, in_d)) {
-                links.push(RelativeMarkdownLink {
-                    anchor,
-                    raw_target: trimmed.to_string(),
-                    canonical: is_canonical_repo_path(&resolved),
-                    target: resolved,
-                    line: line_no,
-                    in_dependencies: in_d,
-                    in_caller_navigation: in_cn,
+            let index = *seen
+                .entry((resolved.clone(), line_no, in_d))
+                .or_insert_with(|| {
+                    links.push(RelativeMarkdownLink {
+                        anchors: Vec::new(),
+                        raw_target: trimmed.to_string(),
+                        canonical: is_canonical_repo_path(&resolved),
+                        target: resolved,
+                        line: line_no,
+                        in_dependencies: in_d,
+                        in_caller_navigation: in_cn,
+                    });
+                    links.len() - 1
                 });
+            if let Some(anchor) = anchor {
+                let anchors = &mut links[index].anchors;
+                if !anchors.contains(&anchor) {
+                    anchors.push(anchor);
+                }
             }
         };
 
@@ -1186,6 +1206,7 @@ pub fn extract_dependency_links(text: &str, prompt_path: &str) -> Vec<Dependency
             target: l.target,
             canonical: l.canonical,
             line: l.line,
+            anchors: l.anchors,
         })
         .collect()
 }

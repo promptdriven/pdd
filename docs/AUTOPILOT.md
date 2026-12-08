@@ -7,6 +7,36 @@ Autopilot works on your GitHub issues without a chat. For each issue, it builds 
 
 **Have 2 minutes?** Start with the two read-only preview commands in step 1. They change no files and write nothing to GitHub.
 
+## Two ways to run Autopilot
+
+| Way | Start it with | Best for |
+|---|---|---|
+| **`pdd-autopilot` skill** | `/pdd-autopilot` in Claude Code, Gemini, or Antigravity, or `$pdd-autopilot` in Codex | Driving issues from the agent you already use, on PDD and plain repositories, with one or many repositories |
+| **`pdd autopilot` command** | `pdd autopilot tick` or `pdd autopilot start` | Unattended runs on one repository (the rest of this page) |
+
+`pdd setup` installs the `pdd-autopilot` skill next to the `pdd` skill. The skill needs only `git`, `gh`, and a coding agent. It uses `pdd`, `jq`, and a terminal multiplexer when they are present.
+
+The skill routes each request to a playbook: `setup` → `triage` / `triage-eval` → `pick` → `autopilot-full` → `orchestrate` → `review-swarm`, `babysit`, `shipping`, `metrics`, `worktree-cleanup`, and `retro`. Each pull request gets one owner, one worktree off `origin/<base>`, and one branch named `pdd/issue-<N>-<slug>`. The Lead verifies it at the exact head commit with three independent lanes: deterministic gates, a BEFORE and AFTER live proof on the real user surface, and a blind audit that loads `REVIEW.md` from the base commit.
+
+Both ways read their trusted files from `origin/<base>` only, never from a pull request or the working tree:
+
+| File | Read by | Holds |
+|---|---|---|
+| `WORKFLOW.md` | Skill and command | `mode`, `protected_paths`, and `metrics:` defaults, plus `code_space`, `live_proof_cmd`, and `live_proof_repos` for the skill only |
+| `REVIEW.md` | Skill | The blind review contract for this repository |
+| `.pdd/autopilot/triage.md` | Skill | Repository rules for the issue classifier |
+| `.pdd/autopilot/<PLAYBOOK>.md` | Command | Ejected stage playbooks such as `REVIEW.md` and `ISSUE-CLASSIFIER.md` |
+
+`code_space` decides how far a PDD repository goes past the prompts in one pull request:
+
+| Value | What happens |
+|---|---|
+| `auto` *(default)* | A pure code bug goes straight to code. A settled bug or feature changes prompts and Stories first, proves them with `pdd lint` and `pdd test`, then changes code in the same PR. A new product surface or a breaking contract stops after the prompt change for a person. |
+| `on_demand` | Stops after the prompt change with a live preview, until a person approves the code change. |
+| `always` | Goes from prompts to code in one PR every time, and stops only for a real product or security blocker. |
+
+Every Autopilot PR body carries `- **Prompt Space:**`, `- **Break-It:**`, `- **Live Proof:**`, `- **Blind Review:**`, `- **PRD Impact:**`, and `- **Not proved:**` lines, so `pdd metrics` counts it even without a local ledger. The skill's `templates/` folder has starter `WORKFLOW.md`, `REVIEW.md`, and `triage.md` files.
+
 ## Before you start
 
 - `pdd` is installed and set up ([Install](USAGE.md#1-install)). Autopilot requires **Node.js 22.20** or newer.
@@ -97,9 +127,12 @@ Autopilot reads `WORKFLOW.md` and `.pdd/autopilot/*.md` **only from your base br
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
+| `code_space` | How far the `pdd-autopilot` skill goes past prompts in one PR: `auto`, `on_demand`, or `always`. Only the skill reads it; the headless loader rejects the key, so set it only in repositories that the headless command does not run | `auto` |
+| `live_proof_cmd`, `live_proof_repos` | The command that proves a change live on the BEFORE and AFTER trees, and public sample repositories it runs in. Skill only, like `code_space`. Empty means the skill finds the surface from the diff | Empty |
+| `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
-| `max_concurrent` | Max issues running at once | `2` |
+| `max_concurrent` | Max issues running at once (1–16). The `pdd-autopilot` skill also accepts `auto` and runs `min(ceiling, lanes, machine budget)` workers | `2` |
 | `max_cost_usd` | Stage cost cap in US dollars | `15` |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `providers` | Builder and reviewer agents | `agy` builds |
@@ -112,7 +145,10 @@ Check PR merge rate, regressions, and run outcomes:
 
 ```sh
 pdd metrics --window 7d
+pdd metrics --tz America/Los_Angeles --day-start 09:00 --days 4 --markdown
 ```
+
+`pdd metrics` takes its defaults from the `metrics:` block in `WORKFLOW.md` (`timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope`). Flags win over the file.
 
 Eject and customize any stage playbook (`SOLVE.md`, `BREAK-IT.md`, `REVIEW.md`, and others) into `.pdd/autopilot/`:
 

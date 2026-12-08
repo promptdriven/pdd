@@ -28,7 +28,9 @@ use crate::check::binding_plan::{
 use crate::check::concurrency::{
     declaration_cache_eligibility, pass_identity_is_valid, DEFAULT_CHECK_CONCURRENCY,
 };
-use crate::check::ergonomics::{auto_reconcile_stale_if_needed, compute_eligible_targeted_slices};
+use crate::check::ergonomics::{
+    auto_reconcile_stale_if_needed, compute_eligible_targeted_slices, preflight_authored_suites,
+};
 use crate::check::modes::{
     collect_captured_simulated_resources, contract_cap_exit, run_files_preview,
     run_local_scenario_lint, run_read_mode, run_reconcile_mode, run_reconcile_stale_mode,
@@ -703,6 +705,37 @@ pub fn run_check_ext(
         if let Some(code) = contract_cap_exit(&found, test, &mut preflight, opts) {
             return code;
         }
+    }
+
+    let authored = preflight_authored_suites(
+        &found,
+        &selected_tests,
+        |path| {
+            explicit_scenario_paths
+                .iter()
+                .any(|selected| selected == path)
+        },
+        !opts.affected && opts.retry.is_none() && opts.journeys.is_none(),
+        &mut preflight,
+    );
+    let mut refused = false;
+    for test in &selected_tests {
+        for problem in authored.files.get(test.path()).into_iter().flatten() {
+            write_stderr_safe(&format!(
+                "{}: {}: {}\n",
+                test.path(),
+                problem.section(),
+                problem.message()
+            ));
+            refused = true;
+        }
+    }
+    for problem in authored.stories.values() {
+        write_stderr_safe(&format!("{}\n", problem.message()));
+        refused = true;
+    }
+    if refused {
+        return 4;
     }
 
     let eligible_targeted_slices = if !opts.lint_only && !opts.affected && opts.journeys.is_none() {

@@ -48,6 +48,92 @@ fn cooling_return(account: &Value, five: Option<i64>, week: Option<i64>) -> Opti
     }
 }
 
+#[derive(Default)]
+struct QuotaBucket {
+    left: Option<i64>,
+    reset: Option<i64>,
+}
+
+impl QuotaBucket {
+    fn from_json(bucket: &Value) -> Self {
+        let left = match bucket.get("remaining_percent") {
+            Some(value) => value
+                .as_f64()
+                .filter(|pct| pct.is_finite())
+                .map(|pct| pct.round().clamp(0.0, 100.0) as i64),
+            None => compute_left_percent(bucket.get("used_percent").and_then(Value::as_f64)),
+        };
+        Self {
+            left,
+            reset: account_timestamp(bucket, "reset_time"),
+        }
+    }
+}
+
+struct QuotaGroup {
+    name: String,
+    five: QuotaBucket,
+    week: QuotaBucket,
+}
+
+impl QuotaGroup {
+    fn from_json(group: &Value) -> Option<Self> {
+        let name = sanitize_status_text(account_text(group, "name"));
+        let name = if name.eq_ignore_ascii_case("Gemini Models") {
+            "Gemini"
+        } else if name.eq_ignore_ascii_case("Claude and GPT models") {
+            "Claude/GPT"
+        } else {
+            &name
+        };
+        let name = redact_secrets(name, &[]).trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let buckets = group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let bucket = |aliases: &[&str]| {
+            buckets
+                .iter()
+                .find(|bucket| {
+                    account_text(bucket, "window").is_some_and(|window| {
+                        aliases
+                            .iter()
+                            .any(|alias| window.eq_ignore_ascii_case(alias))
+                    })
+                })
+                .map(QuotaBucket::from_json)
+                .unwrap_or_default()
+        };
+        Some(Self {
+            name,
+            five: bucket(&["5h", "5_hour", "five_hour"]),
+            week: bucket(&["weekly", "week", "7d"]),
+        })
+    }
+
+    fn cells(&self, date: impl Fn(Option<i64>) -> String, wide: bool) -> Vec<Cell> {
+        let mut cells = vec![
+            Cell::text(format!("    {}", self.name)),
+            Cell::default(),
+            Cell::percent(self.five.left),
+            Cell::percent(self.week.left),
+            Cell::text(date(self.week.reset)),
+            Cell::default(),
+            Cell::default(),
+            Cell::default(),
+        ];
+        if wide {
+            cells.push(Cell::default());
+            cells.push(Cell::text(date(self.five.reset)));
+            cells.resize_with(13, Cell::default);
+        }
+        cells
+    }
+}
+
 struct TableAccount<'a> {
     source: &'a Value,
     active: Option<&'a Value>,
@@ -56,6 +142,7 @@ struct TableAccount<'a> {
     state: &'a str,
     five: Option<i64>,
     week: Option<i64>,
+    quota_groups: Vec<QuotaGroup>,
     as_of: Option<i64>,
     wake: Option<i64>,
 }
@@ -67,7 +154,10 @@ impl TableAccount<'_> {
             .position(|state| *state == self.state)
             .unwrap_or(2);
         let within = match self.state {
-            "ready" => -self.week.unwrap_or(-1),
+            "ready" => -self
+                .week
+                .or_else(|| self.quota_groups.iter().filter_map(|g| g.week.left).max())
+                .unwrap_or(-1),
             "cooling" => self.wake.unwrap_or(i64::MAX),
             _ => 0,
         };
@@ -112,33 +202,34 @@ impl Cell {
     }
 }
 
+fn align_row(cells: &[Cell], widths: &[usize], color: bool) -> String {
+    cells
+        .iter()
+        .zip(widths)
+        .enumerate()
+        .map(|(index, (cell, width))| {
+            let padding = " ".repeat(width - cell.width());
+            let word = match cell.color.filter(|_| color) {
+                Some(code) => format!("\x1b[{code}m{}\x1b[0m", cell.word),
+                None => cell.word.clone(),
+            };
+            if matches!(index, 2 | 3 | 6) {
+                format!("{padding}{word}{}", cell.suffix)
+            } else {
+                format!("{word}{}{padding}", cell.suffix)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+        .trim_end()
+        .to_string()
+}
+
 fn format_row(cells: &[Cell], widths: &[usize], color: bool) -> String {
-    let row = |use_color| {
-        cells
-            .iter()
-            .zip(widths)
-            .enumerate()
-            .map(|(index, (cell, width))| {
-                let padding = " ".repeat(width - cell.width());
-                let word = match cell.color.filter(|_| use_color) {
-                    Some(code) => format!("\x1b[{code}m{}\x1b[0m", cell.word),
-                    None => cell.word.clone(),
-                };
-                if matches!(index, 2 | 3 | 6) {
-                    format!("{padding}{word}{}", cell.suffix)
-                } else {
-                    format!("{word}{}{padding}", cell.suffix)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-            .trim_end()
-            .to_string()
-    };
-    let plain = row(false);
+    let plain = align_row(cells, widths, false);
     let safe = redact_secrets(&plain, &[]);
     if color && safe == plain {
-        row(true)
+        align_row(cells, widths, true)
     } else {
         safe
     }
@@ -215,6 +306,17 @@ pub fn render_accounts_table(
                     week: compute_left_percent(
                         account.get("weekly_used_percent").and_then(Value::as_f64),
                     ),
+                    quota_groups: if provider == "agy" && state != "reauth_required" {
+                        account
+                            .get("agy_quota_groups")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(QuotaGroup::from_json)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                     as_of,
                     wake: if state == "cooling" {
                         cooling_return(account, five, week)
@@ -258,6 +360,20 @@ pub fn render_accounts_table(
                 let credits = extract_account_reset_credits(account, now_ms);
                 let has_credits = provider == "codex" || credits.known();
                 let current = |value| (!sign_in).then_some(value).flatten();
+                let quota = |value| {
+                    if row.quota_groups.is_empty() {
+                        Cell::percent(current(value))
+                    } else {
+                        Cell::default()
+                    }
+                };
+                let quota_reset = |key| {
+                    if row.quota_groups.is_empty() {
+                        Cell::text(date(current(account_timestamp(account, key))))
+                    } else {
+                        Cell::default()
+                    }
+                };
                 let count = if has_credits {
                     credits
                         .available_count()
@@ -273,9 +389,9 @@ pub fn render_accounts_table(
                         row.label
                     )),
                     Cell::text(&owner),
-                    Cell::percent(row.five.filter(|_| !sign_in)),
-                    Cell::percent(row.week.filter(|_| !sign_in)),
-                    Cell::text(date(current(account_timestamp(account, "weekly_reset_at")))),
+                    quota(row.five),
+                    quota(row.week),
+                    quota_reset("weekly_reset_at"),
                     Cell {
                         word: status,
                         color: STATES
@@ -351,10 +467,7 @@ pub fn render_accounts_table(
                         } else {
                             MISSING
                         })),
-                        Cell::text(date(current(account_timestamp(
-                            account,
-                            "five_hour_reset_at",
-                        )))),
+                        quota_reset("five_hour_reset_at"),
                         Cell::text(date(current(refreshed.and_then(parse_iso_to_epoch_ms)))),
                         Cell::text(if expiry.is_some_and(|ms| ms <= now_ms) {
                             format!("expired {}", date(expiry))
@@ -364,7 +477,12 @@ pub fn render_accounts_table(
                         Cell::text(date(current(row.as_of))),
                     ]);
                 }
-                rows.push(cells);
+                let group_rows: Vec<_> = row
+                    .quota_groups
+                    .iter()
+                    .map(|group| group.cells(date, wide))
+                    .collect();
+                rows.push((cells, group_rows));
                 *counts.entry(row.state).or_default() += 1;
                 if !status_order.contains(&row.state) {
                     status_order.push(row.state);
@@ -394,7 +512,7 @@ pub fn render_accounts_table(
         }
         let show_credits = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|row| !row[6].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
         let mut header = vec![
             sections[0].0.as_str(),
             "",
@@ -417,7 +535,10 @@ pub fn render_accounts_table(
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
         let mut widths = header.iter().map(Cell::width).collect::<Vec<_>>();
         for (_, rows) in &sections {
-            for row in rows {
+            for row in rows
+                .iter()
+                .flat_map(|(seat, groups)| std::iter::once(seat).chain(groups))
+            {
                 for (width, cell) in widths.iter_mut().zip(row) {
                     *width = (*width).max(cell.width());
                 }
@@ -429,7 +550,11 @@ pub fn render_accounts_table(
             } else {
                 lines.extend([String::new(), redact_secrets(&title, &[])]);
             }
-            lines.extend(rows.iter().map(|row| format_row(row, &widths, color)));
+            for (seat, groups) in rows {
+                lines.push(format_row(&seat, &widths, color));
+                // Each remote group label is redacted before it shares a line with quota cells.
+                lines.extend(groups.iter().map(|row| align_row(row, &widths, color)));
+            }
         }
         let time_note = if wide {
             "times are UTC"
@@ -504,7 +629,7 @@ mod tests {
         let out = render_accounts_table(accounts, &[], &active, &seats, 0, false, false);
         let rows: Vec<&str> = out
             .lines()
-            .filter(|l| l.starts_with("* glt") || l.starts_with("  glt"))
+            .filter(|l| l.starts_with("* seat-") || l.starts_with("  seat-"))
             .collect();
         let label = |l: &str| l[2..].split_whitespace().next().unwrap().to_string();
         (
@@ -524,7 +649,7 @@ mod tests {
             ("paused", false),
             ("reauth_required", false),
         ] {
-            let (stars, _) = render(&[seat("glt-oai6", state)], "glt-oai6", &[]);
+            let (stars, _) = render(&[seat("seat-d", state)], "seat-d", &[]);
             assert_eq!(stars.len() == 1, marked, "{state}");
         }
     }
@@ -532,25 +657,112 @@ mod tests {
     #[test]
     fn live_session_seat_wins_over_last_leased_seat() {
         let accounts = [
-            seat("glt-oai6", "cooling"),
-            seat("glt-oai2", "ready"),
-            seat("glt-oai3", "ready"),
+            seat("seat-d", "cooling"),
+            seat("seat-b", "ready"),
+            seat("seat-c", "ready"),
         ];
-        let (stars, order) = render(&accounts, "glt-oai6", &["glt-oai2"]);
-        assert_eq!(stars, ["glt-oai2"]);
-        assert_eq!(order[0], "glt-oai2");
+        let (stars, order) = render(&accounts, "seat-d", &["seat-b"]);
+        assert_eq!(stars, ["seat-b"]);
+        assert_eq!(order[0], "seat-b");
         // The cooling last-leased seat sorts with the cooling seats, not first.
-        assert_eq!(order.last().unwrap(), "glt-oai6");
+        assert_eq!(order.last().unwrap(), "seat-d");
     }
 
     #[test]
     fn two_live_sessions_on_two_seats_show_two_stars() {
         let accounts = [
-            seat("glt-oai1", "ready"),
-            seat("glt-oai2", "ready"),
-            seat("glt-oai3", "ready"),
+            seat("seat-a", "ready"),
+            seat("seat-b", "ready"),
+            seat("seat-c", "ready"),
         ];
-        let (stars, _) = render(&accounts, "glt-oai3", &["glt-oai1", "glt-oai2"]);
-        assert_eq!(stars, ["glt-oai1", "glt-oai2"]);
+        let (stars, _) = render(&accounts, "seat-c", &["seat-a", "seat-b"]);
+        assert_eq!(stars, ["seat-a", "seat-b"]);
+    }
+
+    #[test]
+    fn group_quota_windows_use_rounded_remaining_and_only_fall_back_when_absent() {
+        let cases = [
+            (Some(json!(-5.0)), "0%"),
+            (Some(json!(19.49)), "19%"),
+            (Some(json!(19.5)), "20%"),
+            (Some(json!(49.5)), "50%"),
+            (Some(json!(105.0)), "100%"),
+            (Some(json!("NaN")), "—"),
+            (Some(json!("Infinity")), "—"),
+            (Some(Value::Null), "—"),
+            (None, "60%"),
+        ];
+        for five in ["5H", "5_HOUR", "Five_Hour"] {
+            for week in ["WEEKLY", "Week", "7D"] {
+                for (remaining, expected) in &cases {
+                    let mut bucket = json!({ "window": five, "used_percent": 40.0 });
+                    if let Some(remaining) = remaining {
+                        bucket["remaining_percent"] = remaining.clone();
+                    }
+                    let account = json!({
+                        "provider": "agy", "label": "seat-a", "agy_quota_groups": [
+                            { "name": "gEMINI mODELS", "buckets": [
+                                bucket,
+                                { "window": week, "remaining_percent": 92.4, "reset_time": "invalid" }
+                            ] }
+                        ]
+                    });
+                    let output = render_accounts_table(
+                        &[account],
+                        &[],
+                        &Map::new(),
+                        &BTreeMap::new(),
+                        0,
+                        true,
+                        false,
+                    );
+                    let group = output
+                        .lines()
+                        .find(|line| line.starts_with("    Gemini"))
+                        .unwrap();
+                    assert_eq!(
+                        group.split_whitespace().collect::<Vec<_>>(),
+                        ["Gemini", *expected, "92%", "—", "—"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ready_seats_use_account_week_then_highest_group_week_and_keep_ties_in_order() {
+        let grouped = |label: &str, top: Value, weeks: &[i64]| {
+            let groups: Vec<_> = weeks
+                .iter()
+                .enumerate()
+                .map(|(i, week)| {
+                    json!({ "name": format!("Group {i}"), "buckets": [
+                    { "window": "weekly", "remaining_percent": week }
+                ] })
+                })
+                .collect();
+            json!({
+                "account_id": label, "label": label, "provider": "agy", "is_owner": true,
+                "weekly_used_percent": top, "agy_quota_groups": groups
+            })
+        };
+        let accounts = [
+            grouped("seat-a", json!(90), &[100]),
+            grouped("seat-b", Value::Null, &[5, 80]),
+            grouped("seat-c", json!(20), &[]),
+            grouped("seat-d", Value::Null, &[]),
+            grouped("seat-e", json!(99), &[0]),
+        ];
+        let active = Map::from_iter([("agy".to_string(), json!({ "account_id": "seat-e" }))]);
+        let output =
+            render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false, false);
+        let seats: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.get(2..)?.strip_prefix("seat-"))
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(seats, ["e", "b", "c", "a", "d"]);
+        assert!(output.lines().any(|line| line.starts_with("* seat-e")));
+        assert!(output.lines().any(|line| line == "Antigravity: 5 ready."));
     }
 }

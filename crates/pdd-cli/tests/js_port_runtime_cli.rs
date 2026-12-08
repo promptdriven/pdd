@@ -896,16 +896,16 @@ fn target_code_never_passes_unsupported_steps() {
             false,
         ),
         (
-            "criteria scope",
+            "unknown scoped criterion",
             keep,
-            |d| d["criteria_scope"] = json!(["AC1"]),
-            false,
+            |d| d["criteria_scope"] = json!(["AC2"]),
+            true,
         ),
         (
-            "check exemptions",
+            "exemption without a reason",
             keep,
             |d| d["check_exemptions"] = json!([{"criterion_id": "AC1"}]),
-            false,
+            true,
         ),
         (
             "simulation override",
@@ -943,6 +943,7 @@ fn target_code_never_passes_unsupported_steps() {
         |_| {},
         |d| {
             d["steps"][0]["simulation_overrides"] = json!({});
+            d["criteria_scope"] = json!(["AC1"]);
         },
     );
     let (code, out, err) = pdd(
@@ -1742,4 +1743,69 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
             "result": {"passed": !failed, "checks": [pass, second], "report": {"samples": [{"sample": 1, "steps": steps}]}},
             "usage": {"calls": 1, "accounting_complete": true}}).to_string())
     })
+}
+
+#[test]
+fn target_code_grades_authored_companion_checks_and_requires_suite_coverage() {
+    let sb = sandbox();
+    let root = tempdir().unwrap();
+    iface_project(root.path(), |_| {}, |_| {});
+    let original = root.path().join("tests/demo.json");
+    let mut first: Value = serde_json::from_slice(&fs::read(&original).unwrap()).unwrap();
+    fs::remove_file(original).unwrap();
+    write_file(
+        root.path(),
+        "user_stories/checkout.md",
+        "# Checkout\n\n## Acceptance criteria\n\n1. Prints the receipt.\n2. Exits successfully.\n",
+    );
+    fs::remove_file(root.path().join("user_stories/demo.md")).unwrap();
+    first["story_path"] = json!("user_stories/checkout.md");
+    first["criteria"] = json!([
+        {"id": "receipt", "text": "Prints the receipt."},
+        {"id": "status", "text": "Exits successfully."}
+    ]);
+    first["criteria_scope"] = json!(["receipt"]);
+    first["steps"][0]["checks"] = json!([
+        {"criterion_id": "receipt", "target": "result", "path": "/stdout", "op": "equals", "value": "hello\n"}
+    ]);
+    let mut second = first.clone();
+    second["criteria_scope"] = json!(["status"]);
+    second["steps"][0]["checks"] = json!([
+        {"criterion_id": "status", "target": "result", "path": "/exit_code", "op": "equals", "value": 0}
+    ]);
+    let first_path = "tests/checkout.part1.json";
+    let second_path = "tests/checkout.part2.json";
+    write_file(root.path(), first_path, &first.to_string());
+    write_file(root.path(), second_path, &second.to_string());
+
+    for target in ["checkout", first_path] {
+        let (code, out, err) = pdd(
+            root.path(),
+            &sb,
+            CLOSED,
+            &["test", "--target", "code", target, "--json"],
+        );
+        assert_eq!(code, 0, "{target}: {out}\n{err}");
+    }
+
+    second["steps"][0]["checks"][0]["value"] = json!(1);
+    write_file(root.path(), second_path, &second.to_string());
+    let (code, out, err) = pdd(
+        root.path(),
+        &sb,
+        CLOSED,
+        &["test", "--target", "code", "checkout"],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("expected 1, actual 0"), "{out}");
+
+    fs::remove_file(root.path().join(second_path)).unwrap();
+    let (code, out, err) = pdd(
+        root.path(),
+        &sb,
+        CLOSED,
+        &["test", "--target", "code", "checkout"],
+    );
+    assert_eq!(code, 5, "{out}\n{err}");
+    assert!(out.contains("uncovered criteria: AC2"), "{out}");
 }
