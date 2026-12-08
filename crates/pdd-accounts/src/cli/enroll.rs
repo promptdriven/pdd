@@ -510,25 +510,7 @@ fn lease_and_sync_after_enroll(
     env: &BTreeMap<String, String>,
     now_ms: i64,
 ) -> bool {
-    if let Some(acc_id) = acc.get("account_id").and_then(Value::as_str) {
-        let pre = read_cloud_accounts_state(env);
-        if pre.reauth().contains_key(acc_id) {
-            let mut cleaned = pre.reauth().clone();
-            cleaned.remove(acc_id);
-            let _ = write_cloud_accounts_state(
-                &StateUpdate {
-                    enrolled: pre.enrolled(),
-                    providers: pre.providers().to_vec(),
-                    active: pre.active().clone(),
-                    cooling: pre.cooling().clone(),
-                    reauth: Some(cleaned),
-                    managed_claude_token_hashes: Some(pre.managed_claude_token_hashes().to_vec()),
-                },
-                env,
-                Some(now_ms),
-            );
-        }
-    }
+    crate::cloud::state::record_account_sign_in(acc, env, now_ms);
 
     let mut req = LeaseRequest::for_provider(provider);
     req.preferred_label = acc.get("label").and_then(Value::as_str);
@@ -537,7 +519,15 @@ fn lease_and_sync_after_enroll(
     req.now_ms = Some(now_ms);
 
     match lease_cloud_account(&req, cwd, env) {
-        Ok(leased) => {
+        Ok(mut leased) => {
+            if let Some(email) = acc.get("provider_email").filter(|email| email.is_string()) {
+                if acc["account_id"].is_string()
+                    && leased["account"]["account_id"] == acc["account_id"]
+                    && leased["account"].get("provider_email").is_none()
+                {
+                    leased["account"]["provider_email"] = email.clone();
+                }
+            }
             let st = leased.get("state").and_then(Value::as_str);
             let leased_acc = leased.get("account");
             if st == Some("leased")
@@ -594,6 +584,7 @@ fn lease_and_sync_after_enroll(
                     "account_id": acc.get("account_id").and_then(Value::as_str),
                     "label": acc.get("label").and_then(Value::as_str).unwrap_or(fallback_label),
                     "provider": provider,
+                    "provider_email": super::format::account_email_metadata(acc),
                     "state": account_display_state(acc, None, None),
                     "lease_id": Value::Null,
                     "leased_at": now_iso,
@@ -1436,6 +1427,9 @@ fn enroll_single_iteration(
                     "provider": "codex",
                 })
             });
+            if acc.get("provider_email").is_none() && !email.is_empty() {
+                acc["provider_email"] = Value::String(email.clone());
+            }
             let acc_id_str = acc
                 .get("account_id")
                 .and_then(Value::as_str)

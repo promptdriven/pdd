@@ -2,7 +2,9 @@
 
 //! Human-readable Cloud accounts listing, including compact and wide tables.
 
-use super::format::{compute_left_percent, sanitize_label, sanitize_status_text};
+use super::format::{
+    account_provider_email, compute_left_percent, sanitize_label, sanitize_status_text,
+};
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
 use crate::core::types::{iso_from_epoch_ms, parse_iso_to_epoch_ms};
@@ -235,7 +237,8 @@ pub fn render_accounts_table(
             let mut status_order = STATES.to_vec();
             for row in &group {
                 let account = row.source;
-                let owned = is_owned_account(account);
+                let email = account_provider_email(account);
+                let owned = email.is_some() || is_owned_account(account);
                 let owner = if owned {
                     "you".to_string()
                 } else {
@@ -319,7 +322,13 @@ pub fn render_accounts_table(
                     } else {
                         format!("Owner {owner}: ")
                     };
-                    notes.push(format!("({}) {prefix}{instruction}", notes.len() + 1));
+                    let email_note = email
+                        .as_deref()
+                        .map_or_else(String::new, |email| format!("  (sign-in email: {email})"));
+                    notes.push(format!(
+                        "({}) {prefix}{instruction}{email_note}",
+                        notes.len() + 1
+                    ));
                     cells[5].suffix = format!(" ({})", notes.len());
                 }
                 if wide {
@@ -337,6 +346,11 @@ pub fn render_accounts_table(
                     });
                     let expiry = current(expiry.and_then(parse_iso_to_epoch_ms));
                     cells.extend([
+                        Cell::text(email.as_deref().unwrap_or(if owned && provider == "codex" {
+                            "unavailable"
+                        } else {
+                            MISSING
+                        })),
                         Cell::text(date(current(account_timestamp(
                             account,
                             "five_hour_reset_at",
@@ -392,7 +406,13 @@ pub fn render_accounts_table(
             if show_credits { "RC EXPIRES" } else { "" },
         ];
         if wide {
-            header.extend(["5H RESETS", "TOKEN REFRESH", "TOKEN EXPIRES", "QUOTA AS OF"]);
+            header.extend([
+                "EMAIL",
+                "5H RESETS",
+                "TOKEN REFRESH",
+                "TOKEN EXPIRES",
+                "QUOTA AS OF",
+            ]);
         }
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
         let mut widths = header.iter().map(Cell::width).collect::<Vec<_>>();

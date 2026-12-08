@@ -580,6 +580,25 @@ pub fn list_cloud_accounts(
     )
 }
 
+pub fn get_cloud_account(
+    account_id: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Value, CloudAccountsError> {
+    cloud_accounts_request(
+        "GET",
+        &format!("/v1/accounts/{}", encode_path_segment(account_id)),
+        &CloudRequestOptions {
+            body: None,
+            cwd,
+            env,
+            timeout_ms: 20_000,
+            max_retries: None,
+            deadline_ms: None,
+        },
+    )
+}
+
 pub fn report_cloud_account_usage(
     account_id: &str,
     report: &Value,
