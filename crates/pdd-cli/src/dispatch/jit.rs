@@ -9,7 +9,8 @@ use pdd_infra::subprocess::write_stderr_safe;
 use pdd_runtime::jit::{run_jit, JitCommand, JitRequest, JitRunOptions};
 
 pub(crate) const JIT_TEST_ONLY_MESSAGE: &str =
-    "pdd test --jit accepts only STORY operands and --json.";
+    "pdd test --jit accepts only STORY operands, --offline and --json.";
+pub(crate) const OFFLINE_WITHOUT_JIT_MESSAGE: &str = "Use --offline only with pdd test --jit.";
 pub(crate) const JIT_BOTH_FLAGS_MESSAGE: &str = "Use either --jit or --no-jit, not both.";
 pub(crate) const JIT_INVALIDATE_MESSAGE: &str =
     "Name one PROMPT or pass --all: pdd jit invalidate [PROMPT] [--all] [--json].";
@@ -35,6 +36,7 @@ fn push_flag(args: &mut Vec<String>, plan: &ParsedPlan, name: &str) {
 /// `Err` carries a usage message (exit 2).
 pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static str> {
     let json = has_flag(plan, "--json");
+    let mut offline = false;
     let mut args: Vec<String> = Vec::new();
     let command = match plan.command_id.as_str() {
         "jit.status" => JitCommand::Status,
@@ -61,11 +63,13 @@ pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static st
             if plan
                 .options
                 .keys()
-                .any(|k| !matches!(k.as_str(), "--jit" | "--json"))
+                .any(|k| !matches!(k.as_str(), "--jit" | "--offline" | "--json"))
             {
                 return Err(JIT_TEST_ONLY_MESSAGE);
             }
             args.extend(plan.operands.iter().cloned());
+            offline = has_flag(plan, "--offline");
+            push_flag(&mut args, plan, "--offline");
             JitCommand::Test
         }
         _ => return Err("Unsupported Client JIT command. Run pdd jit --help."),
@@ -77,7 +81,17 @@ pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static st
         command,
         args,
         json,
+        offline,
     })
+}
+
+/// Plain `pdd test` (no `--jit`) refuses `--offline`; `None` lets the ordinary Check run.
+pub(crate) fn refuse_offline_without_jit(plan: &ParsedPlan) -> Option<i32> {
+    if plan.options.contains_key("--offline") {
+        write_stderr_safe(&format!("{OFFLINE_WITHOUT_JIT_MESSAGE}\n"));
+        return Some(2);
+    }
+    None
 }
 
 pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

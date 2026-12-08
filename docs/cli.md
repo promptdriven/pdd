@@ -85,7 +85,7 @@ The forms that people use most:
 | `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh. |
 | `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
 | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
-| `pdd test --jit [STORY...] [--json]` | Opt-in Client JIT Check: run the Check through the local Client JIT host, which runs compiled prompt operations on this machine and saves interpreter AI calls. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary interpreter Check, which is also the default. |
+| `pdd test --jit [STORY...] [--offline] [--json]` | Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the PDD interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js 22+ (no other pdd command needs Node). --no-jit forces the ordinary interpreter Check, which is also the default. |
 | `pdd test --affected [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]` | Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. Also accepts --fresh and --batch-timeout MIN. |
 | `pdd test --affected --files [--app-map PATH] [--json]` | Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; 0 AI calls, 0 network calls. |
 | `pdd test --journeys [JOURNEY] [--max-calls N]` | Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN. |
@@ -193,10 +193,12 @@ More detail: [Version details](cli-internals.md#version-details), [Formal-to-vec
 Client JIT compiles prompt operations into small local artifacts. A Check can then run them on your machine instead of on the interpreter, so it uses fewer AI calls. Each artifact must pass your approved cases before pdd keeps it.
 
 - `pdd jit status`, `pdd jit compile`, `pdd jit invalidate` and `pdd test --jit` are the only commands that need Node.js 22 or later. Every other command runs without Node.
+- `pdd test --jit` runs steps that have a validated local artifact on your machine. Other steps run on the PDD interpreter with your gh login, and the interpreter's compile hints build new local artifacts.
+- `pdd test --jit --offline` runs only local artifacts and makes no network call. `--offline` works only with `--jit`.
 - `pdd test` and `pdd test --no-jit` run the ordinary interpreter Check.
 - Without Node.js 22+, these commands stop with exit code 2 and this line: `Client JIT requires Node.js 22+ (regular pdd commands do not need Node).`
 - The npm package ships the Client JIT host in `runtime-jit/`. To use another copy, set `PDD_JIT_BRIDGE_PATH` to its `bridge.mjs`. pdd never runs a `runtime-jit/` folder from the repository you are in.
-- The host gets `PDD_STATE_DIR`, `PDD_RUNTIME_URL` and `PDD_JIT_WORKSPACE` (the Git root). Its exit code becomes the exit code of pdd. pdd removes secrets from its output.
+- The host gets `--root` (the Git root), `PDD_STATE_DIR`, `PDD_JIT_ROOT` and `PDD_JIT_WORKSPACE`. Every run except `pdd test --jit --offline` also gets `PDD_RUNTIME_URL`. Only `pdd test --jit` without `--offline` gets your token, as `PDD_RUNTIME_TOKEN`. The host's exit code becomes the exit code of pdd. pdd removes secrets from its output.
 
 ## Advanced
 

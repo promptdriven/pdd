@@ -85,6 +85,15 @@ fn parses_test_jit_flags() {
     assert_eq!(req.command, JitCommand::Test);
     assert_eq!(req.args, argv(&["user_stories/calc.md", "--json"]));
 
+    let req = jit_request_for_plan(&parse(&["test", "--jit", "--offline", "--json"])).unwrap();
+    assert_eq!(req.args, argv(&["--offline", "--json"]));
+    assert!(req.offline);
+    assert!(
+        !jit_request_for_plan(&parse(&["test", "--jit"]))
+            .unwrap()
+            .offline
+    );
+
     let plan = parse(&["test", "--no-jit", "--files"]);
     assert_eq!(plan.options.get("--no-jit"), Some(&OptionValue::Flag));
     assert!(!plan.options.contains_key("--jit"));
@@ -185,7 +194,9 @@ fn install_fake_node(sb: &Sandbox, version: &str) {
         r#"#!/bin/sh
 echo "$*" >> "{marker}"
 if [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi
-printf '{{"argv":"%s","state":"%s","workspace":"%s","root":"%s","runtime":"%s","client":"%s","cwd":"%s"}}\n' "$*" "$PDD_STATE_DIR" "$PDD_JIT_WORKSPACE" "$PDD_JIT_ROOT" "$PDD_RUNTIME_URL" "$PDD_RUNTIME_CLIENT_PATH" "$(pwd -P)"
+if [ -z "${{PDD_RUNTIME_TOKEN+x}}" ]; then tok=absent; elif [ "$PDD_RUNTIME_TOKEN" = "$EXPECT_RUNTIME_TOKEN" ]; then tok=expected; else tok=other; fi
+if [ -z "${{PDD_RUNTIME_URL+x}}" ]; then url=absent; else url="$PDD_RUNTIME_URL"; fi
+printf '{{"argv":"%s","state":"%s","workspace":"%s","root":"%s","runtime":"%s","tok_state":"%s","client":"%s","cwd":"%s"}}\n' "$*" "$PDD_STATE_DIR" "$PDD_JIT_WORKSPACE" "$PDD_JIT_ROOT" "$url" "$tok" "$PDD_RUNTIME_CLIENT_PATH" "$(pwd -P)"
 echo "progress {SECRET}" >&2
 exit "${{STUB_EXIT:-0}}"
 "#,
@@ -265,6 +276,8 @@ fn usage_errors_exit_2_without_node() {
         &["jit", "invalidate"][..],
         &["test", "--jit", "--no-jit"][..],
         &["test", "--jit", "--fresh"][..],
+        &["test", "--offline"][..],
+        &["test", "--no-jit", "--offline", "--files"][..],
     ] {
         let out = run_pdd(args, &sb.repo, &env);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -366,6 +379,7 @@ fn fake_node_bridge_receives_argv_env_and_returns_exit_code() {
     assert!(doc["workspace"].as_str().unwrap().starts_with("repo-"));
     assert_eq!(doc["root"], sb.repo.display().to_string());
     assert_eq!(doc["runtime"], "https://runtime.promptdriven.ai");
+    assert_eq!(doc["tok_state"], "absent");
     assert_eq!(doc["client"], "/opt/runtime-client");
     assert_eq!(doc["cwd"], sub.display().to_string());
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -501,4 +515,107 @@ process.exitCode = Number(process.env.STUB_EXIT ?? 0);
     assert!(stdout.starts_with("Client JIT: 50% compiled"), "{stdout}");
     assert!(!stdout.contains(SECRET), "{stdout}");
     assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+}
+
+const RUNTIME_TOKEN: &str = "pdd_test_runtime_token_value_42";
+
+#[cfg(unix)]
+fn jit_test_run(
+    sb: &Sandbox,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> (Option<i32>, Value, String) {
+    let bridge = sb.root.join("stub-bridge.mjs");
+    fs::write(&bridge, "").unwrap();
+    let mut env = base_env(sb, &path_with(&sb.fake_bin));
+    env.insert(
+        "PDD_JIT_BRIDGE_PATH".to_string(),
+        bridge.display().to_string(),
+    );
+    env.insert(
+        "EXPECT_RUNTIME_TOKEN".to_string(),
+        RUNTIME_TOKEN.to_string(),
+    );
+    for (k, v) in extra {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
+    let out = run_pdd(args, &sb.repo, &env);
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("JSON stdout");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!all.contains(RUNTIME_TOKEN), "token leaked: {all}");
+    assert!(!doc["argv"].as_str().unwrap().contains(RUNTIME_TOKEN));
+    (out.status.code(), doc, all)
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_check_gets_runtime_url_and_token_offline_gets_neither() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.14.0");
+    let repo = sb.repo.display().to_string();
+
+    // Hosted: an explicit PDD_RUNTIME_TOKEN and the runtime URL reach the bridge.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "user_stories/calc.md", "--json"],
+        &[
+            ("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN),
+            ("PDD_RUNTIME_URL", "http://127.0.0.1:9"),
+        ],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["tok_state"], "expected");
+    assert_eq!(doc["runtime"], "http://127.0.0.1:9");
+    assert!(doc["argv"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("test --root {repo} user_stories/calc.md --json")));
+
+    // Hosted with only GH_TOKEN: pdd passes the GitHub token as PDD_RUNTIME_TOKEN.
+    let (_, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--json"],
+        &[("GH_TOKEN", RUNTIME_TOKEN)],
+    );
+    assert_eq!(doc["tok_state"], "expected");
+    assert_eq!(doc["runtime"], "https://runtime.promptdriven.ai");
+
+    // Offline: --offline is forwarded; no token and no runtime URL, even inherited ones.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--offline", "--json"],
+        &[
+            ("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN),
+            ("GH_TOKEN", RUNTIME_TOKEN),
+            ("PDD_RUNTIME_URL", "http://127.0.0.1:9"),
+        ],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["tok_state"], "absent");
+    assert_eq!(doc["runtime"], "absent");
+    assert!(doc["argv"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("test --root {repo} --offline --json")));
+
+    // Offline ignores an invalid runtime URL, because it never uses one.
+    let (code, doc, _) = jit_test_run(
+        &sb,
+        &["test", "--jit", "--offline", "--json"],
+        &[("PDD_RUNTIME_URL", "ftp://bad")],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["runtime"], "absent");
+
+    // Local commands never get the token.
+    let (_, doc, _) = jit_test_run(
+        &sb,
+        &["jit", "status", "--json"],
+        &[("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN)],
+    );
+    assert_eq!(doc["tok_state"], "absent");
 }

@@ -8,7 +8,8 @@ Own `crates/pdd-runtime/src/jit.rs` and `crates/pdd-cli/src/dispatch/jit.rs`. Co
 2. **`--no-jit` is the default made explicit.** `pdd test --no-jit ...` runs exactly the ordinary hosted Check with the same options, as if `--no-jit` were absent. `--jit` together with `--no-jit` is a usage error (exit `2`).
 3. **Argument guards come first.** The dispatcher refuses bad arguments with exit `2` before it looks for Node or the bridge:
    - `pdd jit invalidate` needs exactly one of `PROMPT` or `--all`.
-   - `pdd test --jit` accepts Story operands and `--json` only. Any other `pdd test` option with `--jit` is refused with `pdd test --jit accepts only STORY operands and --json.`
+   - `pdd test --jit` accepts Story operands, `--offline` and `--json` only. Any other `pdd test` option with `--jit` is refused with `pdd test --jit accepts only STORY operands, --offline and --json.`
+   - `--offline` without `--jit` (plain `pdd test` or `pdd test --no-jit`) is refused with `Use --offline only with pdd test --jit.` The ordinary Check never reads it.
 4. **Node preflight.** Find `node` by walking the absolute entries of the caller's `PATH` in order (no shell). Run `node --version`. Accept only a `vN.N.N` answer with major `>= 22`. When `node` is missing, cannot run, answers something else, or is older than 22, print one line to stderr and exit `2`:
    `Client JIT requires Node.js 22+ (regular pdd commands do not need Node).`
    The line is always exactly this text. It never includes paths, versions or environment values.
@@ -22,9 +23,10 @@ Own `crates/pdd-runtime/src/jit.rs` and `crates/pdd-cli/src/dispatch/jit.rs`. Co
 
    - The current working repository is never searched. A cloned repository must not be able to make `pdd` run its own `runtime-jit/bridge.mjs`.
    - No match: exit `2` with `Client JIT host not found. Install @promptdriven/pdd from npm or set PDD_JIT_BRIDGE_PATH.`
-6. **Environment for the bridge.** The child gets the caller's environment plus four resolved values (an inherited `PDD_JIT_ROOT` or `PDD_JIT_WORKSPACE` is replaced):
+6. **Environment for the bridge.** The child gets the caller's environment these resolved values (an inherited `PDD_JIT_ROOT`, `PDD_JIT_WORKSPACE`, `PDD_RUNTIME_URL` or `PDD_RUNTIME_TOKEN` is replaced or removed as stated):
    - `PDD_STATE_DIR`: the same runtime state directory `pdd test` uses (explicit `PDD_STATE_DIR` wins). A state directory error exits with its own code and message.
-   - `PDD_RUNTIME_URL`: the validated runtime origin (`DEFAULT_RUNTIME_URL` when unset). An invalid value exits `2` with the origin validator's message.
+   - `PDD_RUNTIME_URL`: the validated runtime origin (`DEFAULT_RUNTIME_URL` when unset). An invalid value exits `2` with the origin validator's message. An offline `test` neither validates nor passes it: the child gets no `PDD_RUNTIME_URL`.
+   - `PDD_RUNTIME_TOKEN`: only for a hosted `test` (`pdd test --jit` without `--offline`). Use a non-blank inherited `PDD_RUNTIME_TOKEN`, else the GitHub token that `pdd test` uses (`gh auth token`, then `GH_TOKEN`, then `GITHUB_TOKEN`). No token is not an error here; the bridge reports the auth failure. Read it after the Node preflight and bridge location succeed. Every other run (`status`, `compile`, `invalidate`, offline `test`) removes `PDD_RUNTIME_TOKEN` from the child environment. The token never appears in argv, and output redaction knows it.
    - `PDD_JIT_ROOT`: the repository root: the canonical Git root of the working directory, or the canonical working directory outside Git. The same path goes to the bridge as `--root ROOT`.
    - `PDD_JIT_WORKSPACE`: the workspace ID of that root, never a path: `repo-` + the first 16 lowercase hex characters of SHA-256 of the UTF-8 root path. This is the bridge's own default for `--root ROOT`, so `pdd` and a direct bridge run share one inventory. On Windows, drop the `\\?\` prefix before hashing.
    - `PDD_RUNTIME_CLIENT_PATH` and every other variable pass through unchanged.
@@ -38,7 +40,7 @@ Bridge argv (one subprocess, `shell: false`, working directory unchanged):
 node <bridge.mjs> status     --root ROOT [--json]
 node <bridge.mjs> compile    --root ROOT [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]
 node <bridge.mjs> invalidate --root ROOT (PROMPT | --all) [--json]
-node <bridge.mjs> test       --root ROOT [STORY...] [--json]
+node <bridge.mjs> test       --root ROOT [STORY...] [--offline] [--json]
 ```
 
 Rust surface of `jit.rs`:
@@ -46,7 +48,9 @@ Rust surface of `jit.rs`:
 | Item | Contract |
 |---|---|
 | `JitCommand` | `Status`, `Compile`, `Invalidate`, `Test`; `as_str()` gives the bridge word. |
-| `JitRequest { command, args: Vec<String>, json: bool }` | `args` follow `--root ROOT` verbatim. |
+| `JitRequest { command, args: Vec<String>, json: bool, offline: bool }` | `args` follow `--root ROOT` verbatim; `offline` is set only for `test --offline`. |
+| `is_hosted(&JitRequest) -> bool` | `true` only for `Test` without `offline`. |
+| `child_env(req, base, root, state_dir, runtime_url, token) -> BTreeMap` | The full child environment of decision 6; pure. |
 | `workspace_root(cwd) -> PathBuf` | Root rule of decision 6. |
 | `workspace_id_for(root) -> String` | Workspace ID rule of decision 6; never contains `/` or `\\`. |
 | `parse_node_version(&str) -> Option<(u64, u64, u64)>` | Accepts trimmed `v22.14.0` or `22.14.0`; `None` for anything else. |

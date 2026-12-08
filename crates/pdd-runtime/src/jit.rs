@@ -3,9 +3,9 @@
 //! Opt-in Client JIT bridge: Node.js 22+ preflight, `runtime-jit/bridge.mjs` location, and a
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
-use crate::client::auth::{resolve_runtime_state_dir, runtime_origin, sha256_hex};
+use crate::client::auth::{read_gh_token, resolve_runtime_state_dir, runtime_origin, sha256_hex};
 use pdd_infra::git::git_root;
-use pdd_infra::redact::{redact_json_value, redact_secrets};
+use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -51,6 +51,47 @@ pub struct JitRequest {
     /// Arguments after the bridge word, passed verbatim.
     pub args: Vec<String>,
     pub json: bool,
+    /// `pdd test --jit --offline`: local only, no runtime URL and no token.
+    pub offline: bool,
+}
+
+/// A hosted Client JIT Check: `test` without `--offline`. Only it gets a runtime token.
+pub fn is_hosted(req: &JitRequest) -> bool {
+    req.command == JitCommand::Test && !req.offline
+}
+
+/// The full child environment: `base` plus the resolved values. `runtime_url: None` removes
+/// `PDD_RUNTIME_URL`; `PDD_RUNTIME_TOKEN` is kept only for a hosted Check that has a token.
+pub fn child_env(
+    req: &JitRequest,
+    base: &BTreeMap<String, String>,
+    root: &Path,
+    state_dir: &Path,
+    runtime_url: Option<&str>,
+    token: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = base.clone();
+    env.remove("PDD_RUNTIME_TOKEN");
+    env.remove("PDD_RUNTIME_URL");
+    let path_text = |p: &Path| p.to_string_lossy().into_owned();
+    env.insert("PDD_STATE_DIR".to_string(), path_text(state_dir));
+    env.insert("PDD_JIT_ROOT".to_string(), path_text(root));
+    env.insert("PDD_JIT_WORKSPACE".to_string(), workspace_id_for(root));
+    if let Some(url) = runtime_url {
+        env.insert("PDD_RUNTIME_URL".to_string(), url.to_string());
+    }
+    if let Some(token) = token.filter(|t| is_hosted(req) && !t.trim().is_empty()) {
+        env.insert("PDD_RUNTIME_TOKEN".to_string(), token.trim().to_string());
+    }
+    env
+}
+
+/// An inherited non-blank `PDD_RUNTIME_TOKEN`, else the GitHub token `pdd test` uses.
+fn hosted_token(env: &BTreeMap<String, String>) -> Option<String> {
+    env.get("PDD_RUNTIME_TOKEN")
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| read_gh_token(env))
 }
 
 pub struct JitRunOptions<'a> {
@@ -315,15 +356,37 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
             return code;
         }
     };
-    let runtime_url = match runtime_origin(opts.env) {
-        Ok(origin) => origin,
-        Err(msg) => {
-            write_err(&format!("{}\n", redact_secrets(&msg, &[])));
-            return 2;
+    let offline_test = req.command == JitCommand::Test && req.offline;
+    let runtime_url = if offline_test {
+        None
+    } else {
+        match runtime_origin(opts.env) {
+            Ok(origin) => Some(origin),
+            Err(msg) => {
+                write_err(&format!("{}\n", redact_secrets(&msg, &[])));
+                return 2;
+            }
         }
     };
+    let token = if is_hosted(req) {
+        hosted_token(opts.env)
+    } else {
+        None
+    };
+    if let Some(t) = token.as_deref() {
+        // Output redaction must know the token, whatever its source.
+        remember_secret(t);
+    }
 
     let root = workspace_root(opts.cwd);
+    let env = child_env(
+        req,
+        opts.env,
+        &root,
+        &state_dir,
+        runtime_url.as_deref(),
+        token.as_deref(),
+    );
     let spawned = Command::new(&node)
         .arg(&bridge)
         .arg(req.command.as_str())
@@ -331,11 +394,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         .arg(&root)
         .args(&req.args)
         .env_clear()
-        .envs(opts.env)
-        .env("PDD_STATE_DIR", &state_dir)
-        .env("PDD_RUNTIME_URL", &runtime_url)
-        .env("PDD_JIT_ROOT", &root)
-        .env("PDD_JIT_WORKSPACE", workspace_id_for(&root))
+        .envs(&env)
         .current_dir(opts.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -568,6 +627,90 @@ mod tests {
         let plain_real = fs::canonicalize(plain.path()).unwrap();
         if git_root(&plain_real).is_none() {
             assert_eq!(workspace_root(plain.path()), plain_real);
+        }
+    }
+
+    fn req(command: JitCommand, offline: bool) -> JitRequest {
+        JitRequest {
+            command,
+            args: Vec::new(),
+            json: false,
+            offline,
+        }
+    }
+
+    #[test]
+    fn only_a_hosted_check_gets_the_runtime_token() {
+        assert!(is_hosted(&req(JitCommand::Test, false)));
+        assert!(!is_hosted(&req(JitCommand::Test, true)));
+        for c in [
+            JitCommand::Status,
+            JitCommand::Compile,
+            JitCommand::Invalidate,
+        ] {
+            assert!(!is_hosted(&req(c, false)));
+        }
+        let mut base = BTreeMap::new();
+        base.insert("PDD_RUNTIME_TOKEN".to_string(), "inherited".to_string());
+        base.insert(
+            "PDD_RUNTIME_URL".to_string(),
+            "https://old.example".to_string(),
+        );
+        base.insert("PDD_JIT_WORKSPACE".to_string(), "/a/path".to_string());
+        base.insert("KEEP".to_string(), "1".to_string());
+        let root = Path::new("/repo");
+        let state = Path::new("/state");
+        let url = Some("https://runtime.promptdriven.ai");
+
+        let hosted = child_env(
+            &req(JitCommand::Test, false),
+            &base,
+            root,
+            state,
+            url,
+            Some("tok"),
+        );
+        assert_eq!(hosted["PDD_RUNTIME_TOKEN"], "tok");
+        assert_eq!(hosted["PDD_RUNTIME_URL"], "https://runtime.promptdriven.ai");
+        assert_eq!(hosted["PDD_JIT_ROOT"], "/repo");
+        assert_eq!(hosted["PDD_JIT_WORKSPACE"], workspace_id_for_text("/repo"));
+        assert_eq!(hosted["PDD_STATE_DIR"], "/state");
+        assert_eq!(hosted["KEEP"], "1");
+
+        // Hosted without a token: no token, no error; the bridge reports auth.
+        let none = child_env(&req(JitCommand::Test, false), &base, root, state, url, None);
+        assert!(!none.contains_key("PDD_RUNTIME_TOKEN"));
+        let blank = child_env(
+            &req(JitCommand::Test, false),
+            &base,
+            root,
+            state,
+            url,
+            Some("  "),
+        );
+        assert!(!blank.contains_key("PDD_RUNTIME_TOKEN"));
+
+        // Offline: neither the inherited token nor any runtime URL reaches the child.
+        let offline = child_env(
+            &req(JitCommand::Test, true),
+            &base,
+            root,
+            state,
+            None,
+            Some("tok"),
+        );
+        assert!(!offline.contains_key("PDD_RUNTIME_TOKEN"));
+        assert!(!offline.contains_key("PDD_RUNTIME_URL"));
+
+        // Local commands never get a token, even an inherited one.
+        for c in [
+            JitCommand::Status,
+            JitCommand::Compile,
+            JitCommand::Invalidate,
+        ] {
+            let env = child_env(&req(c, false), &base, root, state, url, Some("tok"));
+            assert!(!env.contains_key("PDD_RUNTIME_TOKEN"), "{c:?}");
+            assert_eq!(env["PDD_RUNTIME_URL"], "https://runtime.promptdriven.ai");
         }
     }
 
