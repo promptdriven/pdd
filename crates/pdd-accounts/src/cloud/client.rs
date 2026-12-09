@@ -643,6 +643,69 @@ pub fn get_cloud_account(
     )
 }
 
+pub fn set_cloud_account_interpreter(
+    account_id: &str,
+    enabled: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Value, CloudAccountsError> {
+    cloud_accounts_request(
+        "POST",
+        &format!(
+            "/v1/accounts/{}/interpreter",
+            encode_path_segment(account_id)
+        ),
+        &CloudRequestOptions {
+            body: Some(&json!({"enabled": enabled})),
+            cwd,
+            env,
+            timeout_ms: 20_000,
+            max_retries: None,
+            deadline_ms: None,
+        },
+    )
+}
+
+#[derive(Default)]
+pub struct InterpreterLeaseRequest<'a> {
+    pub account_id: Option<&'a str>,
+    pub label: Option<&'a str>,
+    pub machine_label: Option<&'a str>,
+    pub holder_id: Option<&'a str>,
+}
+
+/// Obtain an interpreter-only gateway grant through the shared Cloud client, which
+/// registers lease secrets before returning. The caller keeps the grant in memory.
+pub fn lease_interpreter_account(
+    request: &InterpreterLeaseRequest<'_>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Value, CloudAccountsError> {
+    let mut body = json!({"provider": "codex"});
+    for (field, value) in [
+        ("account_id", request.account_id),
+        ("label", request.label),
+        ("machine_label", request.machine_label),
+        ("holder_id", request.holder_id),
+    ] {
+        if let Some(value) = value {
+            body[field] = json!(value);
+        }
+    }
+    cloud_accounts_request(
+        "POST",
+        "/v1/accounts/interpreter/lease",
+        &CloudRequestOptions {
+            body: Some(&body),
+            cwd,
+            env,
+            timeout_ms: 20_000,
+            max_retries: None,
+            deadline_ms: None,
+        },
+    )
+}
+
 pub fn report_cloud_account_usage(
     account_id: &str,
     report: &Value,

@@ -3,6 +3,9 @@
 //! `test/pdd-agy.test.mjs`, and the `accounts codex` part of `test/cli-surface-e2e.test.mjs`).
 //! Every test uses a loopback fake PDD Cloud and fake tool scripts; never the real cloud.
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_accounts::core::pty::PtyHandle;
 use pdd_cli::parse_argv;
 use regex::Regex;
@@ -487,6 +490,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     let json_text = fx.invoke(&["accounts", "list", "--json"], &[]);
     let payload: Value = serde_json::from_str(&json_text).unwrap();
     let mut expected = record;
+    expected["interpreter_enabled"] = json!(false);
     expected["access_token_expires_at"] = json!("[redacted]");
     expected["five_hour_left_percent"] = json!(27);
     expected["weekly_left_percent"] = json!(64);
@@ -662,6 +666,7 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
         .zip(left)
         .map(|(record, (five, week))| {
             let mut r = record.clone();
+            r["interpreter_enabled"] = json!(false);
             // The native CLI never prints the token expiry; it stays a redacted marker.
             if r.get("access_token_expires_at").is_some() {
                 r["access_token_expires_at"] = json!("[redacted]");
@@ -1402,3 +1407,227 @@ fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
         .iter()
         .any(|r| r.path == "/v1/accounts/vanished"));
 }
+
+#[test]
+fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
+    let enabled = Mutex::new(false);
+    let cloud = FakeCloud::start(move |request, _| {
+        let mut enabled = enabled.lock().unwrap();
+        let account = || {
+            seat(
+                "work-codex",
+                json!({
+                    "account_id": "id/42", "runtime_shared": false, "interpreter_enabled": *enabled
+                }),
+            )
+        };
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/v1/accounts" | "/v1/accounts?refresh=true") => (
+                200,
+                json!({
+                    "accounts": [
+                        account(),
+                        seat("work-codex", json!({"provider": "claude"})),
+                        seat("other-codex", json!({})),
+                        seat("borrowed", json!({"is_owner": false, "owner_login": "alice"})),
+                        seat("missing", json!({})),
+                        seat("unsupported", json!({}))
+                    ]
+                }),
+            ),
+            ("GET", "/v1/accounts/id%2F42") => (200, json!({"account": account()})),
+            ("POST", "/v1/accounts/id%2F42/interpreter") => {
+                *enabled = request.body["enabled"].as_bool().unwrap();
+                (
+                    200,
+                    json!({"account": seat("work-codex", json!({
+                        "account_id": "id/42", "runtime_shared": false, "interpreter_enabled": *enabled
+                    }))}),
+                )
+            }
+            ("POST", "/v1/accounts/borrowed/interpreter") => (
+                403,
+                json!({
+                    "detail": {"code": "access_denied", "message": "server-only detail"}
+                }),
+            ),
+            ("POST", "/v1/accounts/missing/interpreter") => (404, json!({"code": "not_found"})),
+            ("POST", "/v1/accounts/unsupported/interpreter") => (400, json!({})),
+            _ => (500, json!({"code": "unexpected_request"})),
+        }
+    });
+    let root = tempdir().unwrap();
+    let env = env_map(&[
+        ("HOME", root.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("GH_TOKEN", "fixture-accounts-token".to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let run = |args: &[&str]| run(args, root.path(), &env);
+    for args in [
+        &["accounts", "interpreter"][..],
+        &["accounts", "interpreter", "on"],
+        &["accounts", "interpreter", "status", "work-codex"],
+        &["accounts", "interpreter", "on", " "],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "claude",
+        ],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "agy",
+        ],
+        &[
+            "accounts",
+            "interpreter",
+            "on",
+            "work-codex",
+            "--provider",
+            "unknown",
+        ],
+    ] {
+        let output = run(args);
+        assert_eq!(output.code, 2, "{args:?}: {}", output.stderr);
+    }
+    assert!(cloud.requests().is_empty());
+
+    let on = run(&[
+        "accounts",
+        "interpreter",
+        "on",
+        "work-codex",
+        "--provider",
+        "codex",
+    ]);
+    assert_eq!(on.code, 0, "{}", on.stderr);
+    assert!(on.stdout.contains("is on"));
+    assert!(on.stdout.contains("general runtime pool"));
+    assert!(on.stdout.contains("pdd test --account work-codex"));
+    let shown_on = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
+    assert_eq!(shown_on.code, 0, "{}", shown_on.stderr);
+    assert!(
+        shown_on.stdout.contains("Interpreter:   on"),
+        "{}",
+        shown_on.stdout
+    );
+    let shown_on_json = run(&[
+        "accounts",
+        "show",
+        "work-codex",
+        "--provider",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(shown_on_json.code, 0, "{}", shown_on_json.stderr);
+    let shown_payload: Value = serde_json::from_str(&shown_on_json.stdout).unwrap();
+    assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
+    let listing = run(&["accounts"]);
+    assert_eq!(listing.code, 0, "{}", listing.stderr);
+    assert!(listing
+        .stdout
+        .contains("Private Prompt Interpreter on: work-codex."));
+    assert!(listing.stdout.contains("Other Codex accounts are off."));
+    let listed = run(&["accounts", "list", "--json"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(listed["accounts"][0]["interpreter_enabled"], true);
+    assert_eq!(listed["accounts"][0]["runtime_shared"], false);
+    assert_eq!(listed["accounts"][2]["interpreter_enabled"], false);
+
+    let off = run(&["accounts", "interpreter", "off", "work-codex", "--json"]);
+    assert_eq!(off.code, 0, "{}", off.stderr);
+    let reply: Value = serde_json::from_str(&off.stdout).unwrap();
+    assert_eq!(reply["account"]["interpreter_enabled"], false);
+    assert_eq!(reply["account"]["runtime_shared"], false);
+    let shown_off = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
+    assert_eq!(shown_off.code, 0, "{}", shown_off.stderr);
+    assert!(
+        shown_off.stdout.contains("Interpreter:   off"),
+        "{}",
+        shown_off.stdout
+    );
+    let listed = run(&["accounts", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(listed["accounts"][0]["interpreter_enabled"], false);
+    let listed = run(&["accounts", "list"]);
+    assert!(listed
+        .stdout
+        .contains("Private Prompt Interpreter: off for all Codex accounts."));
+
+    for (label, message) in [
+        ("borrowed", "Only the account owner"),
+        ("missing", "Check the label"),
+        ("unsupported", "requires a Codex account"),
+    ] {
+        let output = run(&["accounts", "interpreter", "on", label]);
+        assert_eq!(output.code, 1, "{}", output.stderr);
+        assert!(output.stderr.contains(message), "{}", output.stderr);
+        assert!(!output.stderr.contains("server-only detail"));
+    }
+
+    let requests = cloud.requests();
+    let expected = [
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/id%2F42/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/id%2F42/interpreter",
+            json!({"enabled": false}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        ("GET", "/v1/accounts/id%2F42", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts?refresh=true", Value::Null),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/borrowed/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/missing/interpreter",
+            json!({"enabled": true}),
+        ),
+        ("GET", "/v1/accounts", Value::Null),
+        (
+            "POST",
+            "/v1/accounts/unsupported/interpreter",
+            json!({"enabled": true}),
+        ),
+    ];
+    assert_eq!(requests.len(), expected.len());
+    for (req, (method, path, body)) in requests.iter().zip(expected) {
+        assert_eq!(
+            (req.method.as_str(), req.path.as_str(), &req.body),
+            (method, path, &body)
+        );
+    }
+}
+
+#[path = "parity/interpreter_account_dispatch.rs"]
+mod interpreter_account_dispatch;

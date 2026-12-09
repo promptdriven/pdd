@@ -764,6 +764,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             !matches!(
                 k.as_str(),
                 "--target"
+                    | "--account"
                     | "--json"
                     | "--verbose"
                     | "--ports"

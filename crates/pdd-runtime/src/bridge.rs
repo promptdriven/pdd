@@ -8,6 +8,7 @@
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
 use crate::client::auth::CLIENT_VERSION;
+use crate::client::{resolve_interpreter_account_from_env, INTERPRETER_ACCOUNT_ENV};
 use crate::jit::{check_node, NodeCheck, NODE_REQUIRED_MESSAGE};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
@@ -472,6 +473,7 @@ fn build_try_options_json(
     ext: &TryOptionsExt,
     words: &[String],
     env: &BTreeMap<String, String>,
+    interpreter_account: Option<&str>,
 ) -> Map<String, Value> {
     let o = &ext.base;
     let mut map = Map::new();
@@ -603,6 +605,31 @@ fn build_try_options_json(
             map.insert("--allow-live-writes".to_string(), Value::Bool(true));
         }
     }
+    if interpreter_account.is_some() && !o.stop && !o.save_last {
+        let may_use_direct_program = words.first().is_some_and(|w| w.ends_with(".prompt.md"))
+            && (words.len() > 1
+                || o.show_data
+                || o.quiet
+                || (!o.no_open
+                    && !o.no_wait
+                    && !o.new_session
+                    && !o.page
+                    && !o.cli
+                    && !o.shell
+                    && o.serve.is_none()
+                    && !o.product
+                    && o.tab.is_none()
+                    && o.app_map.is_none()
+                    && o.max_calls.is_none()
+                    && o.agent.is_none()));
+        if may_use_direct_program {
+            if o.data_file.is_none() {
+                map.insert("--fresh".to_string(), Value::Bool(true));
+            }
+        } else {
+            map.insert("--new".to_string(), Value::Bool(true));
+        }
+    }
     map
 }
 
@@ -701,13 +728,36 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let offline_mode = ext.base.files
+        || ext.base.explain_bindings
+        || ext.base.local_only
+        || ext.base.bind_criteria
+        || ext.base.emit_v1;
+    let interpreter_account = if offline_mode {
+        None
+    } else {
+        match resolve_interpreter_account_from_env(env) {
+            Ok(label) => label,
+            Err(err) => {
+                write_err(&format!("{}\n", err.message()));
+                return err.exit_code();
+            }
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -715,13 +765,14 @@ pub fn run_check_ext(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.fresh;
+    let cache = !ext.base.fresh && interpreter_account.is_none();
     let compiled_scenarios = collect_compiled_scenarios(cwd);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
         "options": options_map,
         "cache": cache,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
@@ -742,17 +793,32 @@ pub fn run_request_mode(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = match resolve_interpreter_account_from_env(env) {
+        Ok(label) => label,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message()));
+            return err.exit_code();
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "request_id": req_id,
         "json": as_json,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
     });
     spawn_runner(&bridge, "request", cwd, &payload, as_json, false, false)
@@ -785,19 +851,38 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files or app-map.json.\n");
         return 2;
     }
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = if ext.base.save_last {
+        None
+    } else {
+        match resolve_interpreter_account_from_env(env) {
+            Ok(label) => label,
+            Err(err) => {
+                write_err(&format!("{}\n", err.message()));
+                return err.exit_code();
+            }
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
-    let options_map = build_try_options_json(ext, words, env);
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
+    let options_map = build_try_options_json(ext, words, env, interpreter_account.as_deref());
     let compiled_scenarios = collect_compiled_scenarios(cwd);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": words,
         "options": options_map,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
@@ -815,16 +900,31 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = match resolve_interpreter_account_from_env(env) {
+        Ok(label) => label,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message()));
+            return err.exit_code();
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": [],
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
