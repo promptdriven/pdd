@@ -1833,6 +1833,8 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         fs::set_permissions(&gh_spy, perms).unwrap();
     }
 
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let spy_path = format!("{}:{sys_path}", empty_bin.display());
     for (args, needle) in [
         (
             &["test", "--reconcile", batch_id, "--json"][..],
@@ -1859,7 +1861,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
             .env("PDD_STATE_DIR", &state)
             .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
             .env("PDD_NO_UPDATE_CHECK", "1")
-            .env("PATH", format!("{}:/usr/bin:/bin", empty_bin.display()))
+            .env("PATH", &spy_path)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

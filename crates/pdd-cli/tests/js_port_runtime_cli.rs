@@ -1615,6 +1615,7 @@ struct PdOut {
 }
 
 fn pd_run(cwd: &Path, args: &[&str], home: &Path, state: &Path, gh: &Path, origin: &str) -> PdOut {
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let o = Command::new(env!("CARGO_BIN_EXE_pdd"))
         .args(args)
         .current_dir(cwd)
@@ -1623,7 +1624,7 @@ fn pd_run(cwd: &Path, args: &[&str], home: &Path, state: &Path, gh: &Path, origi
         .env("PDD_RUNTIME_URL", origin)
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PDD_NO_OPEN", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", gh.display()))
+        .env("PATH", format!("{}:{sys_path}", gh.display()))
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .stdin(Stdio::null())
