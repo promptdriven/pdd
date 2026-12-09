@@ -13,8 +13,9 @@ You are running in a strictly read-only sandbox:
 
 ## 6-Point Blocking Review Checklist
 1. **Correctness & regressions:** Verify the diff satisfies the primary issue and any bundled child issues without breaking callers, boundary inputs, or fail-closed error paths, and confirm the `verify-gate` receipt SHA matches `HEAD`.
-2. **Test integrity & general regression coverage:**
+2. **Test integrity, live proof & general regression coverage:**
    - Flag weakened assertions, skipped or isolated tests (`test.skip`, `.only`, `@pytest.mark.skip`, `t.Skip`, `#[ignore]`), mocked-away stubs that could pass on broken code, or untested changed branches as blocking `must_fix`.
+   - **Live Proof audit (generic across any repo/stack):** Inspect `break_it_receipt` and `verify_receipt`. When the diff changes a runnable local user surface (CLI, HTTP API, Web/UI, library export, worker/script, or PDD Story), verify that a real `Live Proof` execution occurred against the built surface (not unit tests/mocks masquerading as live proof). Flag missing or faked live proof on a runnable local surface as blocking `must_fix`, while accepting honest `not_proved` entries when real execution requires production credentials, paid external APIs, or interactive human sign-in/hardware.
    - Flag **single-example-only tests** on structural or repeat bugs (tests asserting only the literal example string from the issue without testing the general bug class or 2–3 cousin/boundary inputs) as blocking `must_fix`.
 3. **Prompt & Story truth (ONLY for repositories using PDD):**
    - When the repository uses PDD (`prompts/` or `user_stories/`), every prompt-owned production module must have an owning `.prompt.md` and top-of-file ownership header (`// Prompt:`, `# Prompt:`, `<!-- Prompt: -->`), and prompt rules must match code 100% (flag prompt/code drift as `must_fix`).

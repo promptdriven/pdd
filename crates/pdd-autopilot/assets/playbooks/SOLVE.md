@@ -38,6 +38,14 @@ You are an autonomous builder working in an isolated git worktree on a fresh top
 - **Focused checks & Deliberate-Break Probe:**
   - Run the repository's **focused** native test command matching the changed module and its direct callers/neighbors (or matching `pdd.json` `verify.paths` recipe, plus `pdd lint --diff` when the repo uses PDD). In large repos with `pdd.json` `verify.paths`, do NOT run bare repo-wide `pdd prove` or full multi-minute suites inside `SOLVE` (use `pdd prove --focused` or targeted native commands; focused `verify-gate` runs after your commit, and repo-wide full suites are deferred to CI). Never weaken assertions, skip tests (`test.skip`, `.only`, `@pytest.mark.skip`, `t.Skip`, `#[ignore]`), or edit expected outputs to force a pass.
   - **Deliberate-Break Probe:** On non-trivial code changes, temporarily flip 1–3 changed logic conditions or return values in a scratch edit, run the focused test to confirm at least 1 assertion fails (not a syntax crash), revert the scratch edit, verify `git status` is clean, and re-run tests green.
+  - **Live Proof (Real User Surface, Generic Across Any Repo & Stack):** Before committing, exercise the changed behavior as a real user would — not via mocks or unit tests alone. Discover the runnable surface from trusted `WORKFLOW.md`, repo manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `README.md`), and the diff:
+    - *CLI / script:* run the built binary or entrypoint in a fresh process with isolated `HOME`/`TMPDIR`.
+    - *HTTP API / backend / webhook:* boot the server on an ephemeral `127.0.0.1` port with a temp DB or loopback upstream stub, register `trap 'kill "$PID" 2>/dev/null || true' EXIT`, and hit the real endpoint (`curl`).
+    - *Web / UI:* boot the local server on an ephemeral loopback port with `trap` cleanup and verify HTTP 200, rendered DOM/screenshot, and zero console/page/network errors in a headless browser when available.
+    - *Library / SDK:* import the built artifact in a fresh process and invoke the public API with the issue's inputs.
+    - *Worker / cron / migration:* run the job or CLI in dry-run or against an isolated temp DB/fixture.
+    - *PDD Prompt-Space (only when the repo uses PDD):* run scoped `pdd test <story>` (0 RC) and Simulator preview (`pdd <PROMPT.md|STORY>` / `--serve`).
+    Observe the BEFORE → AFTER delta with zero production mutations, clean up every background process and temp dir so `git status` stays clean, and record the concrete command and result in `commands_run`/`choices` (or record the exact blocker honestly in `not_proved` if real execution requires production credentials, paid APIs, or interactive OAuth/hardware).
   - Commit all intended changes cleanly on your topic branch with a clear commit message.
 
 ## Bundled Issues (`bundle_with`) & Escalation
