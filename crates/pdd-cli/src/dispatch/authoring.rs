@@ -4,7 +4,9 @@ use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+use pdd_core::discovery::scenario_cmds::{
+    normalize_selection_words, run_bind_criteria, run_emit_v1,
+};
 use pdd_core::discovery::{
     discover_project, is_story_path, is_test_folder_json, prompt_markdown_targets, read_prompt,
     select_tests, DiscoveredProject, MatchedTest, NO_TESTS,
@@ -13,22 +15,18 @@ use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
 use pdd_infra::path::{join_posix, posix_basename, posix_dirname};
-use pdd_infra::redact::{cause_text, redact_secrets};
+use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::runner::{run_local_lint_with_options, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
 use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EXPORT_MAX_STEPS};
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
-use pdd_runtime::check::reconcile::is_valid_uuid;
-use pdd_runtime::check::render::{exit_for, render_text, summary_line};
-use pdd_runtime::client::state::BatchRow;
-use pdd_runtime::client::{is_terminal_job_state, RuntimeClient};
 use pdd_runtime::{
-    run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose, run_target_both,
-    run_try_ext, valid_browser_link, BlindBuildOptions, BrowserLinkKind, CheckOptions,
+    is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
+    run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
     CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -165,7 +163,11 @@ fn is_standalone_program_target(word: &str) -> bool {
     lower.ends_with(".prompt.md") || posix_basename(&lower) == "app-map.json"
 }
 
-fn validate_live_local_plan(plan: &ParsedPlan, is_check: bool) -> Result<LiveLocalOptions, i32> {
+fn validate_live_local_plan(
+    plan: &ParsedPlan,
+    cwd: &Path,
+    is_check: bool,
+) -> Result<LiveLocalOptions, i32> {
     let enabled = has_flag(&plan.options, "--live-local");
     let manifest = opt_str(&plan.options, "--command-manifest").map(String::from);
     let allow_live_writes = has_flag(&plan.options, "--allow-live-writes");
@@ -201,16 +203,28 @@ fn validate_live_local_plan(plan: &ParsedPlan, is_check: bool) -> Result<LiveLoc
         }
         return Err(2);
     }
-    if !is_check
-        && plan
+    if !is_check {
+        let standalone_arg = plan
             .operands
             .iter()
-            .any(|w| is_standalone_program_target(w))
-    {
-        write_stderr_safe(
-            "--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.\n",
-        );
-        return Err(2);
+            .any(|w| is_standalone_program_target(w));
+        let solo_no_stories = plan.operands.is_empty()
+            && git_root(cwd).is_some_and(|r| {
+                discover_project(&r, false).is_ok_and(|proj| proj.tests().is_empty())
+            });
+        if standalone_arg || solo_no_stories {
+            write_stderr_safe(
+                "--live-local applies to Story runs, not standalone .prompt.md or app-map.json targets.\n",
+            );
+            return Err(2);
+        }
+    }
+    if let Some(ref mpath) = manifest {
+        let p = Path::new(mpath);
+        if p.is_absolute() && !p.is_file() {
+            write_stderr_safe("live-local-manifest-invalid\n");
+            return Err(2);
+        }
     }
     Ok(LiveLocalOptions {
         enabled: true,
@@ -549,7 +563,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let live_local = match validate_live_local_plan(plan, true) {
+    let live_local = match validate_live_local_plan(plan, opts.cwd, true) {
         Ok(ll) => ll,
         Err(code) => return code,
     };
@@ -780,6 +794,78 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    if has_flag(&plan.options, "--bind-criteria") {
+        return run_bind_criteria(opts.cwd, &plan.operands, has_flag(&plan.options, "--json"));
+    }
+
+    if has_flag(&plan.options, "--emit-v1") {
+        return run_emit_v1(
+            opts.cwd,
+            &plan.operands,
+            has_flag(&plan.options, "--write"),
+            has_flag(&plan.options, "--json"),
+        );
+    }
+
+    if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
+        let Some(root) = git_root(opts.cwd) else {
+            write_stderr_safe("No Git project root is available.\n");
+            return 2;
+        };
+        let real_root = fs::canonicalize(&root).unwrap_or(root);
+        let base_ref = resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
+        let changed = collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+        let found = match discover_project(&real_root, true) {
+            Ok(f) => f,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        };
+        let selected_paths =
+            select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+        let mut affected_stories: Vec<String> = Vec::new();
+        let mut seen_stories: BTreeSet<String> = BTreeSet::new();
+        let mut target_lines: Vec<String> = Vec::new();
+        for tp in &selected_paths {
+            if let Some(t) = found.tests().iter().find(|mt| mt.path() == tp) {
+                if let Some(sp) = t.story_path() {
+                    if seen_stories.insert(sp.to_string()) {
+                        affected_stories.push(sp.to_string());
+                    }
+                    target_lines.push(format!("  target: {sp} ({tp})"));
+                } else {
+                    target_lines.push(format!("  target: {tp}"));
+                }
+            }
+        }
+        if has_flag(&plan.options, "--json") {
+            let payload = serde_json::json!({
+                "repo": real_root.to_string_lossy(),
+                "exit_code": 0,
+                "summary_line": format!("{} affected Story test(s). 0 AI calls.", selected_paths.len()),
+                "affected_stories": affected_stories,
+                "affected_tests": selected_paths,
+                "rows": [],
+                "files": selected_paths,
+                "warnings": [],
+            });
+            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            return 0;
+        }
+        let mut out = String::from("Affected selection:\n");
+        if target_lines.is_empty() {
+            out.push_str("  No affected Story tests.\n");
+        } else {
+            for line in target_lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        let _ = write_stdout_epipe_safe(&out);
+        return 0;
+    }
+
     let effective_operands =
         if plan.options.contains_key("--diff") || plan.options.contains_key("--base") {
             match resolve_diff_scoped_tests(plan, opts) {
@@ -801,230 +887,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     run_check_ext(opts.cwd, &effective_operands, &ext, opts.env)
 }
 
-fn empty_request_row(req_id: &str) -> BatchRow {
-    BatchRow {
-        test: "-".to_string(),
-        story: "-".to_string(),
-        story_path: None,
-        title: Some("-".to_string()),
-        state: "unknown".to_string(),
-        reason_code: None,
-        reason: None,
-        request_ids: vec![req_id.to_string()],
-        calls: Some(Value::Number(0.into())),
-        accounting_complete: Some(false),
-        seconds: None,
-        report_url: None,
-        engine_sha: None,
-        requested_model: None,
-        failed_checks: None,
-        checks: None,
-        all_checks: None,
-        refusals: None,
-        cached_at: None,
-        draft: None,
-        restarted_once: None,
-        cap: None,
-        dropped_clause_citations: None,
-        clause_warnings: None,
-        targeted_scenario: None,
-        sibling_covered_criteria: None,
-        reservation_reconciled: None,
-        note: None,
-        recovery_state: None,
-        binding_plan: None,
-    }
-}
-
-fn request_identity_conflicts(doc: &Value, req_id: &str) -> bool {
-    if let Some(rid) = doc.get("requestId").and_then(Value::as_str) {
-        if !rid.is_empty() && rid != req_id {
-            return true;
-        }
-    }
-    if let Some(id) = doc.get("id").and_then(Value::as_str) {
-        if !id.is_empty() && id != req_id {
-            return true;
-        }
-    }
-    if let Some(cmd) = doc.get("command").and_then(Value::as_str) {
-        if !cmd.is_empty() && cmd != "check" {
-            return true;
-        }
-    }
-    false
-}
-
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
 fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> i32 {
-    let client = match RuntimeClient::from_env(opts.env) {
-        Ok(c) => c,
-        Err(e) => {
-            write_stderr_safe(&format!("{}\n", e.message()));
-            return e.exit_code();
-        }
-    };
-
-    let mut row = empty_request_row(req_id);
-    match client.poll_run(req_id, None, false, |_| {}) {
-        Ok(reply) => {
-            let status = reply.status();
-            if status == 200 {
-                if let Some(doc) = reply.json() {
-                    if request_identity_conflicts(doc, req_id) {
-                        row.reason_code = Some("job-identity-mismatch".to_string());
-                        row.reason = Some(
-                            "The interpreter answered with another request ID or command."
-                                .to_string(),
-                        );
-                    } else {
-                        let state = doc
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        let result = doc.get("result").and_then(Value::as_object);
-                        let usage = doc.get("usage").and_then(Value::as_object);
-                        row.state = state.to_string();
-                        if let Some(t) = doc
-                            .get("scenario")
-                            .or_else(|| doc.get("test"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            row.test = t.to_string();
-                        }
-                        if let Some(s) = doc
-                            .get("story")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            row.story = s.to_string();
-                        }
-                        row.calls = usage
-                            .and_then(|u| u.get("calls").or_else(|| u.get("ai_calls")))
-                            .or_else(|| result.and_then(|r| r.get("calls")))
-                            .cloned()
-                            .or_else(|| Some(Value::Number(0.into())));
-                        row.accounting_complete = usage
-                            .and_then(|u| u.get("accounting_complete"))
-                            .and_then(Value::as_bool)
-                            .or_else(|| Some(is_terminal_job_state(state)));
-                        row.report_url = doc
-                            .get("report_url")
-                            .or_else(|| result.and_then(|r| r.get("report_url")))
-                            .and_then(Value::as_str)
-                            .and_then(|u| {
-                                valid_browser_link(u, client.origin(), BrowserLinkKind::Report)
-                            });
-                        row.engine_sha = doc
-                            .get("engine_sha")
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                        row.requested_model = usage
-                            .and_then(|u| u.get("model").or_else(|| u.get("requested_model")))
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                        row.reason_code = doc
-                            .get("reason_code")
-                            .or_else(|| result.and_then(|r| r.get("reason_code")))
-                            .or_else(|| doc.get("error").and_then(|e| e.get("code")))
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                        row.reason = doc
-                            .get("reason")
-                            .or_else(|| result.and_then(|r| r.get("reason")))
-                            .or_else(|| doc.get("error").and_then(|e| e.get("message")))
-                            .and_then(Value::as_str)
-                            .map(|m| redact_secrets(m, &[]));
-                        row.checks = result
-                            .and_then(|r| r.get("checks"))
-                            .and_then(Value::as_array)
-                            .cloned();
-                        row.failed_checks = result
-                            .and_then(|r| r.get("failed_checks"))
-                            .and_then(Value::as_array)
-                            .cloned();
-                        row.refusals = result
-                            .and_then(|r| r.get("refusals").or_else(|| r.get("problems")))
-                            .and_then(Value::as_array)
-                            .cloned();
-                    }
-                } else {
-                    row.reason_code = Some("invalid-run-response".to_string());
-                    row.reason = Some("pdd could not read this run.".to_string());
-                }
-            } else if status == 404 {
-                row.reason_code = Some("run-not-found".to_string());
-                row.reason = Some("pdd could not read this run.".to_string());
-            } else if status == 410 {
-                row.reason_code = Some("result-expired".to_string());
-                row.reason = Some("The result expired.".to_string());
-            } else {
-                row.reason_code = Some(format!("http-{status}"));
-                row.reason = Some(format!("pdd could not read this run (HTTP {status})."));
-            }
-        }
-        Err(err) => {
-            let clean_msg = redact_secrets(err.message(), &[]);
-            if err.exit_code() == 5 {
-                write_stderr_safe(&format!("{clean_msg}\n"));
-            }
-            row.reason_code = Some(err.code().to_string());
-            row.reason = Some(clean_msg);
-        }
-    }
-
-    let exit_code = exit_for(&row.state);
-    if json {
-        let reported_calls = row.calls.as_ref().and_then(Value::as_u64).unwrap_or(0);
-        let calls_label = if reported_calls == 1 {
-            "1 AI call".to_string()
-        } else {
-            format!("{reported_calls} AI calls")
-        };
-        let summary = format!(
-            "{} ({calls_label})",
-            summary_line(std::slice::from_ref(&row), None)
-        );
-        let mut row_val = serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(obj) = row_val.as_object_mut() {
-            obj.insert("request_id".to_string(), Value::String(req_id.to_string()));
-        }
-        let repo_val = git_root(opts.cwd)
-            .map(|p| Value::String(p.to_string_lossy().into_owned()))
-            .unwrap_or(Value::Null);
-        let mut payload = Map::new();
-        payload.insert(
-            "schema_version".to_string(),
-            Value::String("pdd-runtime.check-result.v1".to_string()),
-        );
-        payload.insert("ok".to_string(), Value::Bool(exit_code == 0));
-        payload.insert("batch".to_string(), Value::Null);
-        payload.insert("repo".to_string(), repo_val);
-        payload.insert("exit_code".to_string(), Value::Number(exit_code.into()));
-        payload.insert("summary_line".to_string(), Value::String(summary));
-        if let Some(ref url) = row.report_url {
-            if !url.is_empty() {
-                payload.insert("report_url".to_string(), Value::String(url.clone()));
-            }
-        }
-        payload.insert("rows".to_string(), Value::Array(vec![row_val]));
-        payload.insert("warnings".to_string(), Value::Array(Vec::new()));
-        let _ = write_stdout_epipe_safe(&format!(
-            "{}\n",
-            serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
-        ));
-    } else {
-        let out = render_text(
-            std::slice::from_ref(&row),
-            None,
-            row.report_url.as_deref(),
-            false,
-            &[],
-        );
-        let _ = write_stdout_epipe_safe(&out);
-    }
-    exit_code
+    run_request_mode(req_id, json, opts.cwd, opts.env)
 }
 
 enum DiffScopeOutcome {
@@ -1315,7 +1180,7 @@ fn resolve_diff_scoped_tests(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> Dif
 }
 
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let live_local = match validate_live_local_plan(plan, false) {
+    let live_local = match validate_live_local_plan(plan, opts.cwd, false) {
         Ok(ll) => ll,
         Err(code) => return code,
     };
@@ -1328,6 +1193,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             trust_proxy: has_flag(&plan.options, "--trust-proxy"),
             serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
             serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
+            explicit_port: opt_str(&plan.options, "--serve").is_some(),
         },
         live_local,
     };

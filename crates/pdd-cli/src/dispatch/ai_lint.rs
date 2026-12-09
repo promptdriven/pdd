@@ -1,5 +1,6 @@
 //! Adaptive AI lint dispatch, provider selection, and host plumbing.
 
+use super::readonly_agent::{build_readonly_agent_args, extract_json_object, scrub_readonly_env};
 use super::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::discover_project;
@@ -21,7 +22,6 @@ use pdd_lint::ai_lint::{
 };
 use pdd_lint::rules::diff_spotlight::run_diff_spotlight_with_options;
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
-use pdd_runtime::ai_lint::{build_readonly_agent_args, extract_json_object, scrub_readonly_env};
 use pdd_setup::mcp::{load_agent_definitions, AgentDefinition};
 use serde_json::Value;
 use std::collections::BTreeMap;

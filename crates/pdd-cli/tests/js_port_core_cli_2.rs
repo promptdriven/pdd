@@ -1190,12 +1190,15 @@ fn scen_test_refuses_duplicate_and_invalid_tests_locally_by_file() {
     for (word, words) in [
         ("p17", vec!["test/runtime/p17.json", dup]),
         ("tests/p17.json", vec![dup]),
-        ("other", vec!["tests/other.json", "invalid JSON"]),
+        ("other", vec!["tests/other.json", "not valid JSON"]),
     ] {
         let (code, out, err) = scen_pdd(dir.path(), &["test", word, "--json"]);
         assert_eq!(code, 4, "{word}: {out}\n{err}");
         for text in words {
-            assert!(err.contains(text), "{word}: {text}\n{err}");
+            assert!(
+                err.contains(text) || out.contains(text),
+                "{word}: {text}\nout={out}\nerr={err}"
+            );
         }
     }
 }

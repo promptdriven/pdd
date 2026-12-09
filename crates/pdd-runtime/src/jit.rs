@@ -4,26 +4,35 @@
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
 use crate::client::auth::{read_gh_token, resolve_runtime_state_dir, runtime_origin, sha256_hex};
+use crate::manager::{
+    resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
+    RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
+};
+use crate::runners::{
+    collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_BRIDGE,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 pub const MIN_NODE_MAJOR: u64 = 22;
 pub const NODE_REQUIRED_MESSAGE: &str =
     "Client JIT requires Node.js 22+ (regular pdd commands do not need Node).";
 pub const BRIDGE_PATH_ENV: &str = "PDD_JIT_BRIDGE_PATH";
 pub const BRIDGE_RELATIVE_PATH: &str = "runtime-jit/bridge.mjs";
+pub const COMPILED_SCENARIOS_FILE_ENV: &str = "PDD_COMPILED_SCENARIOS_FILE";
 pub const BRIDGE_OVERRIDE_MISSING_MESSAGE: &str = "PDD_JIT_BRIDGE_PATH does not name a file.";
 pub const BRIDGE_NOT_FOUND_MESSAGE: &str =
     "Client JIT host not found. Install @promptdriven/pdd from npm or set PDD_JIT_BRIDGE_PATH.";
-const EXE_ANCESTOR_LEVELS: usize = 5;
+const EXE_ANCESTOR_LEVELS: usize = 8;
 const NODE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +261,16 @@ pub fn locate_bridge(
             return BridgeLocation::Found(candidate);
         }
     }
+    if let Some(env_root) = env
+        .get("PDD_PACKAGE_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = Path::new(env_root).join(BRIDGE_RELATIVE_PATH);
+        if candidate.is_file() {
+            return BridgeLocation::Found(candidate);
+        }
+    }
     if let Some(exe) = current_exe {
         let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         for dir in exe.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
@@ -262,6 +281,71 @@ pub fn locate_bridge(
         }
     }
     BridgeLocation::NotFound
+}
+
+/// Resolve `runtime-jit/bridge.mjs`, falling back to materializing the embedded copy when
+/// running from a standalone binary with no sibling `runtime-jit/` directory.
+/// An explicit `PDD_JIT_BRIDGE_PATH` override stays fail-closed, and the working repository is
+/// never searched.
+pub fn resolve_bridge(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> BridgeLocation {
+    match locate_bridge(env, cwd, package_root, current_exe) {
+        BridgeLocation::Found(path) => BridgeLocation::Found(path),
+        BridgeLocation::OverrideMissing => BridgeLocation::OverrideMissing,
+        BridgeLocation::NotFound => match materialize_embedded_runner(env, RUNNER_BRIDGE) {
+            Ok(path) => BridgeLocation::Found(path),
+            Err(_) => BridgeLocation::NotFound,
+        },
+    }
+}
+
+struct TempOverlayFile {
+    path: PathBuf,
+}
+
+impl TempOverlayFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempOverlayFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn write_compiled_scenarios_temp_file(
+    compiled: &Map<String, Value>,
+) -> io::Result<TempOverlayFile> {
+    let nonce: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(12)
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "pdd-jit-scenarios-{}-{nonce}.json",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec(compiled).unwrap_or_else(|_| b"{}".to_vec());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    if let Err(err) = file.write_all(&bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(TempOverlayFile { path })
 }
 
 /// The repository root: the canonical Git root of `cwd`, else the canonical `cwd`.
@@ -338,7 +422,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
             return 2;
         }
     };
-    let bridge = match locate_bridge(opts.env, opts.cwd, opts.package_root, opts.current_exe) {
+    let bridge = match resolve_bridge(opts.env, opts.cwd, opts.package_root, opts.current_exe) {
         BridgeLocation::Found(path) => path,
         BridgeLocation::OverrideMissing => {
             write_err(&format!("{BRIDGE_OVERRIDE_MISSING_MESSAGE}\n"));
@@ -379,7 +463,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
     }
 
     let root = workspace_root(opts.cwd);
-    let env = child_env(
+    let mut env = child_env(
         req,
         opts.env,
         &root,
@@ -387,6 +471,52 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         runtime_url.as_deref(),
         token.as_deref(),
     );
+    if !opts
+        .env
+        .get("PDD_RUNTIME_CLIENT_PATH")
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        let allow_first_run_install =
+            !req.offline && matches!(req.command, JitCommand::Test | JitCommand::Compile);
+        if let Ok(resolved) = resolve_runtime_client(&ResolveOptions {
+            env: opts.env,
+            cwd: opts.cwd,
+            package_root: opts.package_root,
+            current_exe: opts.current_exe,
+            allow_first_run_install,
+        }) {
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_DIR_ENV.to_string(),
+                resolved.dir.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_SOURCE_ENV.to_string(),
+                resolved.source.as_str().to_string(),
+            );
+        }
+    }
+    let _overlay_guard = if matches!(
+        req.command,
+        JitCommand::Test | JitCommand::Compile | JitCommand::Status
+    ) {
+        let compiled = collect_compiled_scenarios_for_root(&root);
+        if compiled.is_empty() {
+            None
+        } else {
+            match write_compiled_scenarios_temp_file(&compiled) {
+                Ok(guard) => {
+                    env.insert(
+                        COMPILED_SCENARIOS_FILE_ENV.to_string(),
+                        guard.path().to_string_lossy().into_owned(),
+                    );
+                    Some(guard)
+                }
+                Err(_) => None,
+            }
+        }
+    } else {
+        None
+    };
     let spawned = Command::new(&node)
         .arg(&bridge)
         .arg(req.command.as_str())

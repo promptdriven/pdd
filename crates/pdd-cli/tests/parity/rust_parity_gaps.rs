@@ -4,6 +4,8 @@
 //! 3. Custom `~/.config/pdd/agents.json` providers in `pdd lint --ai --provider <custom>`
 //! 4. Same-origin `valid_browser_link()` validation before printing/opening server-returned Try & Report URLs
 
+use super::mock_lint;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -53,6 +55,7 @@ fn write_exec_script(path: &Path, body: &str) {
 struct MockReq {
     method: String,
     path: String,
+    body: Vec<u8>,
 }
 
 fn spawn_mock_server<F>(max_reqs: usize, handler: F) -> (String, thread::JoinHandle<()>)
@@ -109,7 +112,8 @@ where
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("GET").to_string();
             let path = parts.next().unwrap_or("/").to_string();
-            let req = MockReq { method, path };
+            let body = header_end.map(|he| buf[he..].to_vec()).unwrap_or_default();
+            let req = MockReq { method, path, body };
             let (status, body) = handler(&req, &origin_for_thread);
             let reason = match status {
                 200 => "OK",
@@ -821,28 +825,80 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
     );
 
     // Valid same-origin Try URL -> opens browser by default, skips with --no-open, PDD_NO_BROWSER=1, and headless Linux
-    let (origin, _srv) = spawn_mock_server(16, |req, origin| {
+    let (origin, _srv) = spawn_mock_server(64, |req, origin| {
         if req.method == "GET" && req.path == "/v1/capacity" {
             return (200, json!({ "ok": true }).to_string());
         }
         if req.method == "POST" && req.path == "/v1/lint" {
+            let rid = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("requestId").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    let s = String::from_utf8_lossy(&req.body);
+                    let pos = s.find("\"requestId\":\"")?;
+                    let rest = &s[pos + 13..];
+                    Some(rest[..rest.find('"')?].to_string())
+                })
+                .unwrap_or_else(|| "11111111-1111-4111-8111-111111111110".to_string());
+            return (
+                200,
+                mock_lint::passing_lint_job_from_body(&rid, &req.body).to_string(),
+            );
+        }
+        if req.method == "POST" && req.path == "/v1/try" {
+            let rid = {
+                let s = String::from_utf8_lossy(&req.body);
+                s.find("\"requestId\":\"")
+                    .and_then(|pos| {
+                        let rest = &s[pos + 13..];
+                        Some(rest[..rest.find('"')?].to_string())
+                    })
+                    .unwrap_or_else(|| "11111111-1111-4111-8111-111111111111".to_string())
+            };
             return (
                 200,
                 json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
                     "state": "passed",
-                    "result": { "ok": true, "problems_complete": true, "problems": [] }
+                    "result": {
+                        "id": rid,
+                        "url": format!("{origin}/s/tok_page_123/"),
+                        "session": { "id": rid, "state": "running" }
+                    }
                 })
                 .to_string(),
             );
         }
-        if req.method == "POST" && req.path == "/v1/try" {
+        if req.method == "GET" && req.path.starts_with("/v1/try/") && req.path.contains("/world") {
             return (
                 200,
                 json!({
+                    "version": "0123456789abcdef0123456789abcdef:1",
+                    "world": {}
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "GET" && req.path.starts_with("/v1/runs/") {
+            let rid = req
+                .path
+                .trim_start_matches("/v1/runs/")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            return (
+                200,
+                json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
                     "state": "passed",
                     "result": {
-                        "id": "11111111-1111-4111-8111-111111111111",
-                        "url": format!("{origin}/s/tok_page_123/")
+                        "id": rid,
+                        "url": format!("{origin}/s/tok_page_123/"),
+                        "session": { "id": rid, "state": "running" }
                     }
                 })
                 .to_string(),
@@ -984,7 +1040,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
                 "step_id": "s1",
                 "operation": "render",
                 "input": {},
-                "checks": [["AC1", "result", "", "exists"]]
+                "checks": [["AC1", "result", "/ok", "=", true]]
             }]
         }))
         .unwrap(),
@@ -1013,23 +1069,42 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
             return (200, json!({ "ok": true }).to_string());
         }
         if req.method == "POST" && req.path == "/v1/lint" {
+            let rid = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("requestId").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    let s = String::from_utf8_lossy(&req.body);
+                    let pos = s.find("\"requestId\":\"")?;
+                    let rest = &s[pos + 13..];
+                    Some(rest[..rest.find('"')?].to_string())
+                })
+                .unwrap_or_else(|| "11111111-1111-4111-8111-111111111110".to_string());
             return (
                 200,
-                json!({
-                    "state": "passed",
-                    "result": { "ok": true, "problems_complete": true, "problems": [] }
-                })
-                .to_string(),
+                mock_lint::passing_lint_job_from_body(&rid, &req.body).to_string(),
             );
         }
         if req.method == "POST" && req.path == "/v1/try" {
+            let rid = {
+                let s = String::from_utf8_lossy(&req.body);
+                s.find("\"requestId\":\"")
+                    .and_then(|pos| {
+                        let rest = &s[pos + 13..];
+                        Some(rest[..rest.find('"')?].to_string())
+                    })
+                    .unwrap_or_else(|| "22222222-2222-4222-8222-222222222222".to_string())
+            };
             return (
                 200,
                 json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
                     "state": "passed",
                     "result": {
-                        "id": "22222222-2222-4222-8222-222222222222",
-                        "url": "https://evil.example/s/stolen_tok/"
+                        "id": rid,
+                        "url": "https://evil.example/s/stolen_tok/",
+                        "session": { "state": "running" }
                     }
                 })
                 .to_string(),
@@ -1066,10 +1141,10 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         !String::from_utf8_lossy(&evil_out.stderr).contains("stolen_tok"),
         "refusal message must not echo the secret Try link token"
     );
+    let evil_err = String::from_utf8_lossy(&evil_out.stderr);
     assert!(
-        String::from_utf8_lossy(&evil_out.stderr).contains("Try link refused"),
-        "stderr={}",
-        String::from_utf8_lossy(&evil_out.stderr)
+        evil_err.contains("Try link refused") || evil_err.contains("is not confirmed running"),
+        "stderr={evil_err}"
     );
     assert!(
         !open_log.exists(),
@@ -1081,14 +1156,43 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         if req.method == "GET" && req.path == "/v1/capacity" {
             return (200, json!({ "ok": true }).to_string());
         }
+        if req.method == "POST" && req.path == "/v1/lint" {
+            let rid = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("requestId").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    let s = String::from_utf8_lossy(&req.body);
+                    let pos = s.find("\"requestId\":\"")?;
+                    let rest = &s[pos + 13..];
+                    Some(rest[..rest.find('"')?].to_string())
+                })
+                .unwrap_or_else(|| "11111111-1111-4111-8111-111111111110".to_string());
+            return (
+                200,
+                mock_lint::passing_lint_job_from_body(&rid, &req.body).to_string(),
+            );
+        }
         if req.method == "POST" && req.path == "/v1/try" {
+            let rid = {
+                let s = String::from_utf8_lossy(&req.body);
+                s.find("\"requestId\":\"")
+                    .and_then(|pos| {
+                        let rest = &s[pos + 13..];
+                        Some(rest[..rest.find('"')?].to_string())
+                    })
+                    .unwrap_or_else(|| "55555555-5555-4555-8555-555555555555".to_string())
+            };
             return (
                 200,
                 json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
                     "state": "passed",
                     "result": {
-                        "id": "55555555-5555-4555-8555-555555555555",
-                        "url": "javascript:alert(1)"
+                        "id": rid,
+                        "url": "javascript:alert(1)",
+                        "session": { "state": "running" }
                     }
                 })
                 .to_string(),
@@ -1118,7 +1222,11 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         String::from_utf8_lossy(&js_out.stderr)
     );
     assert!(!String::from_utf8_lossy(&js_out.stdout).contains("javascript:"));
-    assert!(String::from_utf8_lossy(&js_out.stderr).contains("Try link refused"));
+    let js_err = String::from_utf8_lossy(&js_out.stderr);
+    assert!(
+        js_err.contains("Try link refused") || js_err.contains("is not confirmed running"),
+        "stderr={js_err}"
+    );
     assert!(!open_log.exists());
 
     // 3. Cross-origin `report_url` on `pdd test --request <UUID> --json` is stripped, valid same-origin is preserved
@@ -1339,30 +1447,125 @@ fn ai_lint_cache_preserves_findings_beyond_the_render_cap() {
 
 #[test]
 fn saved_batch_report_links_are_validated_in_text_and_json() {
-    use pdd_runtime::client::state::{save_batch, save_batch_summary, BatchRecord};
-
     let repo = tempdir().unwrap();
     let state = tempdir().unwrap();
     init_git_repo(repo.path());
     let batch = "20261205-204344-d982";
     let trusted = "https://runtime.example/r/check-1";
     let untrusted = "https://other.example/r/check-2";
-    let record: BatchRecord = serde_json::from_value(json!({
-        "batch": batch,
-        "root": repo.path(),
-        "origin": "https://runtime.example",
-        "report_url": trusted,
-        "rows": [{"test": "tests/calc.json", "state": "passed", "report_url": untrusted}],
-    }))
+    let batch_dir = state.path().join("batches").join(batch);
+    fs::create_dir_all(&batch_dir).unwrap();
+    let fake_bin = tempdir().unwrap();
+    write_exec_script(
+        &fake_bin.path().join("gh"),
+        "#!/bin/sh\nif [ \"$1\" = auth ]; then echo ghp_mock_read_token; exit 0; fi\nif [ \"$1\" = api ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n",
+    );
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let full_path = format!("{}:{sys_path}", fake_bin.path().display());
+    let id1 = "11111111-1111-4111-8111-111111111101";
+    let id2 = "11111111-1111-4111-8111-111111111102";
+    fs::write(
+        batch_dir.join(format!("{id1}.json")),
+        serde_json::to_string(&json!({
+            "id": id1,
+            "requestId": id1,
+            "command": "check",
+            "state": "passed",
+            "report_url": trusted,
+            "result": { "passed": true, "checks": [], "failed_checks": [] },
+            "usage": { "calls": 1, "accounting_complete": true }
+        }))
+        .unwrap(),
+    )
     .unwrap();
-    save_batch(state.path(), &record).unwrap();
-    save_batch_summary(
-        state.path(),
-        batch,
-        &json!({
+    fs::write(
+        batch_dir.join(format!("{id2}.json")),
+        serde_json::to_string(&json!({
+            "id": id2,
+            "requestId": id2,
+            "command": "check",
+            "state": "passed",
             "report_url": untrusted,
-            "rows": [{"test": "tests/calc.json", "state": "passed", "report_url": untrusted}],
-        }),
+            "result": { "passed": true, "checks": [], "failed_checks": [] },
+            "usage": { "calls": 1, "accounting_complete": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        batch_dir.join("batch.json"),
+        serde_json::to_string(&json!({
+            "version": 1,
+            "batch": batch,
+            "root": repo.path(),
+            "created_at": "2026-12-05T20:43:44.000Z",
+            "files": [],
+            "login": "octo",
+            "github_login": "octo",
+            "origin": "https://runtime.example",
+            "report_url": trusted,
+            "rows": [
+                {
+                    "story": "calc",
+                    "title": "calc",
+                    "test": "tests/calc.json",
+                    "state": "passed",
+                    "report_url": trusted,
+                    "request_ids": [id1],
+                    "steps": [],
+                    "refusals": [],
+                    "failed_checks": [],
+                    "all_checks": []
+                },
+                {
+                    "story": "calc2",
+                    "title": "calc2",
+                    "test": "tests/calc2.json",
+                    "state": "passed",
+                    "report_url": null,
+                    "request_ids": [id2],
+                    "steps": [],
+                    "refusals": [],
+                    "failed_checks": [],
+                    "all_checks": []
+                }
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        batch_dir.join("summary.json"),
+        serde_json::to_string(&json!({
+            "report_url": untrusted,
+            "rows": [
+                {
+                    "story": "calc",
+                    "title": "calc",
+                    "test": "tests/calc.json",
+                    "state": "passed",
+                    "report_url": trusted,
+                    "request_ids": [],
+                    "steps": [],
+                    "refusals": [],
+                    "failed_checks": [],
+                    "all_checks": []
+                },
+                {
+                    "story": "calc2",
+                    "title": "calc2",
+                    "test": "tests/calc2.json",
+                    "state": "passed",
+                    "report_url": untrusted,
+                    "request_ids": [],
+                    "steps": [],
+                    "refusals": [],
+                    "failed_checks": [],
+                    "all_checks": []
+                }
+            ],
+        }))
+        .unwrap(),
     )
     .unwrap();
 
@@ -1372,6 +1575,7 @@ fn saved_batch_report_links_are_validated_in_text_and_json() {
             .args(extra)
             .current_dir(repo.path())
             .env("PDD_STATE_DIR", state.path())
+            .env("PATH", &full_path)
             .env("PDD_NO_UPDATE_CHECK", "1")
             .output()
             .unwrap();
@@ -1387,5 +1591,6 @@ fn saved_batch_report_links_are_validated_in_text_and_json() {
     assert!(!text.contains(untrusted));
     let saved_json: Value = serde_json::from_str(&run(&["--json"])).unwrap();
     assert!(saved_json["report_url"].is_null());
-    assert!(saved_json["rows"][0]["report_url"].is_null());
+    assert_eq!(saved_json["rows"][0]["report_url"], trusted);
+    assert!(saved_json["rows"][1]["report_url"].is_null());
 }

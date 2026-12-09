@@ -716,6 +716,28 @@ pub fn stringify_exact_json_pretty(val: &ExactValue, indent: usize) -> String {
     out
 }
 
+fn format_js_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    if let Some(f) = n.as_f64() {
+        if !f.is_finite() {
+            return "null".to_string();
+        }
+        if f == 0.0 {
+            return "0".to_string();
+        }
+        if f.fract() == 0.0 && f.abs() < 1e21 && f.abs() < (i128::MAX as f64) {
+            return (f as i128).to_string();
+        }
+        return serde_json::to_string(&f).unwrap_or_else(|_| n.to_string());
+    }
+    n.to_string()
+}
+
 fn write_exact_json(val: &ExactValue, indent: Option<usize>, depth: usize, out: &mut String) {
     match val {
         ExactValue::Null => out.push_str("null"),
@@ -724,7 +746,7 @@ fn write_exact_json(val: &ExactValue, indent: Option<usize>, depth: usize, out: 
         ExactValue::Int(bi) => out.push_str(&bi.to_decimal_string()),
         ExactValue::Float(f) => {
             if let Some(num) = serde_json::Number::from_f64(*f) {
-                out.push_str(&crate::client::js_json::format_js_number(&num));
+                out.push_str(&format_js_number(&num));
             } else {
                 out.push_str("null");
             }

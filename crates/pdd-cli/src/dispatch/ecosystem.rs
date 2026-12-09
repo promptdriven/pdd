@@ -9,7 +9,8 @@ use pdd_infra::git::git_context;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_product::cli::{run_product, ProductCommandInput};
 use pdd_product::tracker::github_state::NativeProductPorts;
-use pdd_runtime::{run_jobs, run_mcp};
+use pdd_runtime::manager::{refresh_managed_runtime_client, RefreshOutcome};
+use pdd_runtime::{read_saved_story_evidence, run_jobs, run_mcp, SavedStoryEvidenceInput};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
@@ -337,7 +338,48 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     if has_flag(&plan.options, "--check") {
         check_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code
     } else {
-        run_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code
+        let code = run_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code;
+        if opts
+            .env
+            .get("PDD_RUNTIME_CLIENT_NO_INSTALL")
+            .map(String::as_str)
+            != Some("1")
+        {
+            match refresh_managed_runtime_client(opts.env, opts.package_root, effective_bin, None) {
+                RefreshOutcome::Updated { version, .. } => {
+                    let _ = writeln!(
+                        stdout,
+                        "Runtime client: @promptdriven/runtime-client@{version} (managed)"
+                    );
+                }
+                RefreshOutcome::SkippedLockBusy { active } => {
+                    if let Some(a) = active {
+                        let _ = writeln!(
+                            stderr,
+                            "Note: runtime client refresh already in progress; keeping @promptdriven/runtime-client@{} ({}).",
+                            a.version,
+                            a.source.as_str()
+                        );
+                    }
+                }
+                RefreshOutcome::Failed { reason, active } => {
+                    if let Some(a) = active {
+                        let _ = writeln!(
+                            stderr,
+                            "Note: could not refresh @promptdriven/runtime-client ({reason}); keeping @{} ({}).",
+                            a.version,
+                            a.source.as_str()
+                        );
+                    } else {
+                        let _ = writeln!(
+                            stderr,
+                            "Note: could not refresh @promptdriven/runtime-client ({reason})."
+                        );
+                    }
+                }
+            }
+        }
+        code
     }
 }
 
@@ -359,8 +401,8 @@ pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
     };
     let ports = NativeProductPorts::new(opts.env.clone()).with_saved_evidence_reader(Box::new(
         |root, comparison_root, env| {
-            let reply = pdd_runtime::client::saved_evidence::read_saved_story_evidence(
-                &pdd_runtime::client::saved_evidence::SavedStoryEvidenceInput {
+            let reply = read_saved_story_evidence(
+                &SavedStoryEvidenceInput {
                     root,
                     comparison_root,
                     any_root: false,

@@ -10,6 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
 import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
+import {
+  buildHostPorts, compareSemver, findManagedRuntimeClient, installCompiledScenarioOverlay,
+} from './runtime-runner.mjs';
 
 export { expandScenario };
 
@@ -24,14 +27,18 @@ const MODULES = {
 };
 const DAY_MS = 86_400_000;
 // Sign-in and server settings never reach a local agent or the sandbox.
-const PRIVATE_ENV = ['PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE'];
+const PRIVATE_ENV = [
+  'PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE',
+  'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
+];
 export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;
 }
 
-// Find the Runtime Client: PDD_RUNTIME_CLIENT_PATH, then the bundled vendor copy, then the installed package.
+// Find the Runtime Client: PDD_RUNTIME_CLIENT_PATH (fail-closed), else higher SemVer between
+// managed ~/.pdd/runtime-client/current and bundled vendor/package copies.
 function resolvePackageDir(pkgRoot) {
   try {
     const entry = pkgRoot
@@ -43,39 +50,64 @@ function resolvePackageDir(pkgRoot) {
   }
 }
 
+function readPackageVersion(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function importClientModules(source, root) {
+  const modules = {};
+  try {
+    for (const [name, file] of Object.entries(MODULES)) {
+      modules[name] = await import(pathToFileURL(join(root, 'src', 'runtime', file)).href);
+    }
+  } catch {
+    return null;
+  }
+  return { source, version: readPackageVersion(root), dir: root, ...modules };
+}
+
 export async function loadRuntimeClient({ env = process.env } = {}) {
-  const candidates = [];
+  if (env.PDD_RUNTIME_CLIENT_PATH) {
+    const root = clientRoot(resolve(env.PDD_RUNTIME_CLIENT_PATH));
+    return root ? importClientModules('env', root) : null;
+  }
+  if (env.PDD_RESOLVED_RUNTIME_CLIENT_DIR) {
+    const root = clientRoot(resolve(env.PDD_RESOLVED_RUNTIME_CLIENT_DIR));
+    if (root) {
+      return importClientModules(env.PDD_RESOLVED_RUNTIME_CLIENT_SOURCE || 'resolved', root);
+    }
+  }
+  const bundledCandidates = [];
   const seen = new Set();
   const add = (source, dir) => {
     if (!dir) return;
-    const key = source + ':' + dir;
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push([source, dir]);
+    const abs = resolve(dir);
+    if (seen.has(abs)) return;
+    seen.add(abs);
+    bundledCandidates.push([source, abs]);
   };
-  if (env.PDD_RUNTIME_CLIENT_PATH) add('env', resolve(env.PDD_RUNTIME_CLIENT_PATH));
   add('vendor', join(HERE, 'vendor', 'runtime-client'));
   if (env.PDD_PACKAGE_ROOT) add('package', resolvePackageDir(env.PDD_PACKAGE_ROOT));
   add('package', resolvePackageDir());
-  for (const [source, dir] of candidates) {
+  let bundled = null;
+  for (const [source, dir] of bundledCandidates) {
     const root = clientRoot(dir);
-    if (!root) {
-      if (source === 'env') return null;
-      continue;
+    if (root) {
+      bundled = { source, dir: root, version: readPackageVersion(root) };
+      break;
     }
-    const modules = {};
-    try {
-      for (const [name, file] of Object.entries(MODULES)) {
-        modules[name] = await import(pathToFileURL(join(root, 'src', 'runtime', file)).href);
-      }
-    } catch {
-      return null;
-    }
-    let version = null;
-    try { version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null; } catch { /* unknown */ }
-    return { source, version, dir: root, ...modules };
   }
-  return null;
+  const managedRaw = findManagedRuntimeClient(env);
+  const managed = managedRaw && clientRoot(managedRaw.dir) ? managedRaw : null;
+  const chosen = managed && bundled
+    ? (compareSemver(managed.version, bundled.version) > 0 ? managed : bundled)
+    : (managed ?? bundled);
+  if (!chosen) return null;
+  return importClientModules(chosen.source, chosen.dir);
 }
 
 export function hasHostedCheckEntry(runtime) {
@@ -367,149 +399,6 @@ export async function operationReport(host, root) {
   return { capture, rows, status, targets };
 }
 
-// Host ports required by `@promptdriven/runtime-client`'s `runCheck` when loaded from the published npm package
-// (no `src/runtime-seam.mjs` checkout wrapper).
-const HOSTED_AC_HEADING = /(?<![^\n])(#{2,3})[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*:?[ \t]*(?![^\n])/i;
-const HOSTED_NON_SCENARIO_DIRS = new Set([
-  'fixtures', '__fixtures__', 'mocks', '__mocks__', 'snapshots', '__snapshots__',
-  'data', 'testdata', 'golden', 'cassettes',
-]);
-const HOSTED_NON_SCENARIO_NAME_RE =
-  /^(?:\..+|cases|.*[-.]cases|app-map|.*\.app-map|pdd|tsconfig(?:\.[^/]+)?|jsconfig|package(?:-lock)?|npm-shrinkwrap|composer|biome|deno|jsr|eslint|prettier|vitest|jest|babel|firebase|firestore\.indexes|vercel|netlify|wrangler)\.json$/i;
-const HOSTED_NO_TESTS =
-  'No tests found. The test of Story user_stories/S.md is S.json in a test or tests folder. Run `pdd help prompting` for the Story and scenario guide.';
-const HOSTED_EXIT_CODES = Object.freeze({
-  passed: 0, failed: 1, unknown: 3, waiting: 3, sent: 3, partial: 3, queued: 3, running: 3, refused: 4, not_run: 5, 'not run': 5,
-});
-
-function hostedCheckPorts() {
-  const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-  const folders = value => value.split('/').slice(0, -1);
-  const storyName = value => basename(value).replace(/\.md$/, '');
-  const listed = items => (items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
-  const isStoryPath = path =>
-    path.endsWith('.md') && folders(path).includes('user_stories') && !/^(?:plan|readme)\.md$/i.test(basename(path));
-  const hasAcceptance = text =>
-    typeof text === 'string' && HOSTED_AC_HEADING.test(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'));
-  const expectedTestPath = storyPath => {
-    const parts = folders(storyPath);
-    return [...parts.slice(0, parts.lastIndexOf('user_stories')), 'tests', `${storyName(storyPath)}.json`].join('/');
-  };
-  const isCandidateScenarioJson = path => {
-    if (typeof path !== 'string' || !path.toLowerCase().endsWith('.json')) return false;
-    const parts = path.replaceAll('\\', '/').split('/');
-    const base = parts.at(-1) ?? '';
-    const dirs = parts.slice(0, -1);
-    let lastTestDir = -1;
-    for (let i = dirs.length - 1; i >= 0; i -= 1) {
-      const seg = dirs[i].toLowerCase();
-      if (seg === 'test' || seg === 'tests') { lastTestDir = i; break; }
-    }
-    if (lastTestDir < 0) return false;
-    if (dirs.slice(lastTestDir + 1).some(part => HOSTED_NON_SCENARIO_DIRS.has(part.toLowerCase()))) return false;
-    return !HOSTED_NON_SCENARIO_NAME_RE.test(base);
-  };
-  const ownerNames = (name, names) => {
-    const fits = names.has(name) ? [name] : [];
-    for (let at = name.lastIndexOf('.'); at > 0; at = name.lastIndexOf('.', at - 1)) {
-      if (names.has(name.slice(0, at))) fits.push(name.slice(0, at));
-    }
-    return fits;
-  };
-  const matchTests = (storyPaths, files) => {
-    const groups = new Map(), names = new Set();
-    for (const path of [...new Set(storyPaths)].sort(byText)) {
-      const name = storyName(path);
-      names.add(name);
-      if (!groups.has(name)) groups.set(name, { stories: [], files: new Map() });
-      groups.get(name).stories.push(path);
-    }
-    const tests = [], untested = [], orphans = [], claimed = new Set();
-    for (const path of [...new Set(files)].sort(byText)) {
-      if (!isCandidateScenarioJson(path)) continue;
-      const base = basename(path, '.json'), owners = ownerNames(base, names);
-      if (!owners.length) {
-        orphans.push({ path, line: `${path} matches no Story (user_stories/**/${base}.md).` });
-        continue;
-      }
-      if (owners.length > 1) {
-        const stories = owners.flatMap(name => groups.get(name).stories).sort(byText);
-        for (const name of owners) claimed.add(name);
-        tests.push({ path, files: [path], story: base, storyPath: null, storyPaths: stories,
-          problem: `${path} matches ${stories.length} Stories: ${listed(stories)}. Rename one.` });
-        continue;
-      }
-      const same = groups.get(owners[0]).files;
-      same.set(base, [...(same.get(base) ?? []), path]);
-    }
-    for (const [story, { stories, files: byName }] of groups) {
-      if (!byName.size) {
-        if (!claimed.has(story)) {
-          untested.push(...stories.map(storyPath => ({
-            story, storyPath,
-            line: `${storyPath} has no test: expected ${expectedTestPath(storyPath)} (or ${story}.json in any test or tests folder).`,
-          })));
-        }
-        continue;
-      }
-      const entry = (found, problem) => ({
-        path: found[0], files: found, story, storyPath: stories.length === 1 ? stories[0] : null, storyPaths: stories, problem,
-      });
-      if (stories.length > 1) {
-        const found = [...byName.values()].flat().sort(byText);
-        tests.push(entry(found, `${listed(found)} ${found.length > 1 ? 'match' : 'matches'} ${stories.length} Stories: ${listed(stories)}. Rename one.`));
-        continue;
-      }
-      for (const [base, found] of byName) {
-        tests.push(entry(found, found.length > 1 ? `${stories[0]} has ${found.length} files named ${base}.json: ${listed(found)}. Keep one.` : null));
-      }
-    }
-    const sorted = (items, key) => items.sort((a, b) => byText(a[key], b[key]));
-    return { tests: sorted(tests, 'path'), untested: sorted(untested, 'storyPath'), orphans: sorted(orphans, 'path') };
-  };
-  const orphanSummary = orphans =>
-    orphans.length === 1
-      ? `Warning: ${orphans[0].line}`
-      : `Warning: ${orphans.length} JSON files in test folders match no Story (the tests of user_stories/**/S.md are S.json and S.<variant>.json). pdd test --files lists them.`;
-  const selectTests = (found, words = []) => {
-    if (!words.length) return { selected: [...found.tests], nativeSelections: [], unknown: [], untested: [] };
-    const picked = new Set(), unknown = [], untested = [];
-    for (const raw of words) {
-      const word = raw.replace(/^\.\//, '');
-      const hits = found.tests.filter(test =>
-        test.path === word || test.files?.includes(word) || test.storyPath === word || test.storyPaths?.includes(word) ||
-        test.story === word || word === '.' ||
-        (!word.startsWith('../') && word !== '..' &&
-          [test.path, ...(test.files ?? []), ...(test.storyPaths ?? []), test.storyPath].some(path =>
-            path?.startsWith(word.replace(/\/$/, '') + '/'))) ||
-        basename(test.path, '.json') === word || test.storyPaths?.some(path => storyName(path) === word));
-      const missing = hits.length ? [] : (found.untested ?? []).filter(item => item.storyPath === word || item.story === word);
-      if (missing.length) untested.push(...missing.map(item => item.line));
-      else if (!hits.length) unknown.push(raw);
-      for (const hit of hits) picked.add(hit);
-    }
-    return { selected: found.tests.filter(test => picked.has(test)), nativeSelections: [], unknown, untested };
-  };
-  const whyNoTests = (root, visible, found, ports = {}) => {
-    const resolved = found ?? ports.discoverTests(root, [...visible]);
-    const files = [...visible].filter(path => ports.allowsPath(root, path)).sort();
-    const why = [...(resolved.untested ?? []), ...(resolved.orphans ?? [])].map(item => item.line);
-    for (const path of files.filter(file => file.endsWith('.prompt'))) {
-      why.push(`PDD prompts must end in .prompt.md: rename ${path} to ${path}.md.`);
-    }
-    return why.length > 5 ? [...why.slice(0, 5), `…and ${why.length - 5} more`] : why;
-  };
-  const exitFor = value => {
-    const state = typeof value === 'string' ? value : value?.overall ?? value?.state;
-    return typeof state === 'string' && Object.hasOwn(HOSTED_EXIT_CODES, state) ? HOSTED_EXIT_CODES[state] : 3;
-  };
-  const exitCodeFor = (outcomes, options, ports = {}) => exitFor(ports.outcomeOverall(outcomes, options));
-  return {
-    isStoryPath, hasAcceptance, expectedTestPath, matchTests, orphanSummary, selectTests, whyNoTests,
-    NO_TESTS: HOSTED_NO_TESTS, noTestsMessage: HOSTED_NO_TESTS, exitFor, exitCodeFor, promptTestsLabel: 'Prompt tests',
-  };
-}
-
 // A hosted Check through the Runtime Client's own Check path, with this host as its Client JIT config. Cold steps go
 // to the hosted interpreter; compile hints compile here; validated artifacts run on this machine. The token stays in
 // the gh port and request headers: it never reaches stdout, the agent or the sandbox.
@@ -525,7 +414,7 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
     const pkg = await import(pathToFileURL(pkgIndexPath).href);
     if (typeof pkg.runCheck === 'function') {
       runHostedCheck = pkg.runCheck;
-      extraPorts = hostedCheckPorts();
+      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version });
     }
   }
   if (!runHostedCheck) {
@@ -658,7 +547,30 @@ interpreter, compile hints compile here, and validated artifacts run on this mac
 comes from PDD_RUNTIME_TOKEN, GH_TOKEN or GITHUB_TOKEN.
 `;
 
+function loadCompiledScenarioOverlay(env) {
+  let compiled = null;
+  if (env.PDD_COMPILED_SCENARIOS_FILE) {
+    try {
+      compiled = JSON.parse(readFileSync(env.PDD_COMPILED_SCENARIOS_FILE, 'utf8'));
+    } catch { /* ignore unreadable overlay */ }
+  } else if (env.PDD_COMPILED_SCENARIOS) {
+    try {
+      compiled = JSON.parse(env.PDD_COMPILED_SCENARIOS);
+    } catch { /* ignore invalid JSON */ }
+  }
+  return installCompiledScenarioOverlay(compiled);
+}
+
 export async function runBridge(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+  const restoreOverlay = loadCompiledScenarioOverlay(env);
+  try {
+    return await runBridgeInner(argv, { env, stdout, stderr });
+  } finally {
+    restoreOverlay();
+  }
+}
+
+async function runBridgeInner(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
   let options;
   try { options = parseArgs(argv); }
   catch (error) {
