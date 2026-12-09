@@ -6,6 +6,7 @@ mod authoring;
 mod autopilot;
 mod ecosystem;
 mod jit;
+pub mod readonly_agent;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;

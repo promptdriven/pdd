@@ -999,7 +999,6 @@ dependencies = [
  "libc",
  "pdd-core",
  "pdd-infra",
- "pdd-lint",
  "percent-encoding",
  "regex",
  "reqwest",

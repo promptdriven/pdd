@@ -1,6 +1,18 @@
 # PDD to Runtime seam
 
-Own `src/runtime-seam.mjs` and the stable launcher entry `src/try-doors.mjs`. `src/runtime-seam.mjs` is the sole module in pdd permitted to import `@promptdriven/runtime-client`, and it is the compatible entry for pdd code and tests: while direct `@promptdriven/runtime-client` functions require their ports, `src/runtime-seam.mjs` fills every host port with pdd's behavior. Every pdd module in `src/`, `bin/`, and `scripts/` accesses Runtime commands, local format and workspace readers, check-plan and outcome helpers, and constants exclusively through `./runtime-seam.mjs`.
+Own `src/runtime-seam.mjs`, the stable launcher entry `src/try-doors.mjs`, the managed runtime-client resolver and thin Rust delegation bridge in `crates/pdd-runtime/src/{manager,bridge}.rs`, and the Node runner `runtime-jit/runtime-runner.mjs`. `@promptdriven/runtime-client` (`2.2.0+`) is the single Prompt Runtime implementation; `pdd` delegates Prompt Runtime commands (`pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, `pdd jobs`, and `saved_evidence`) cleanly through the managed resolver and thin bridge rather than duplicating the runtime in Rust.
+
+## Managed `@promptdriven/runtime-client` resolution and updates
+
+- **Resolution priority:**
+  1. Explicit `PDD_RUNTIME_CLIENT_PATH` environment override (fail-closed if it does not name a valid `@promptdriven/runtime-client` directory with `package.json` and `src/index.mjs`).
+  2. Managed `~/.pdd/runtime-client/current/node_modules/@promptdriven/runtime-client` vs bundled `@promptdriven/runtime-client` (discovered via `PDD_PACKAGE_ROOT`, `runtime-jit/vendor/runtime-client`, or executable ancestor `node_modules`): when both exist and validate cleanly, pick the **higher SemVer** (preferring bundled on an exact tie).
+  3. First-run auto-install: if neither exists and Node/npm is available (and not in offline mode), atomically install `@promptdriven/runtime-client@latest` into `~/.pdd/runtime-client/` via a lockfile-guarded staging directory, verify `package.json` and `src/index.mjs`, and swap atomically into `current`.
+- **Standalone runner fallback:** Embed `runtime-jit/{runtime-runner,try-doors,bridge,cache,module-host,operations}.mjs` and `runtime-jit/sim-ast-vm.py` inside `pdd-runtime`. When resolving the runner, explicit `PDD_RUNTIME_RUNNER_PATH` always wins and fails closed if missing; otherwise check `PDD_PACKAGE_ROOT` and executable ancestors for a sibling `runtime-jit/runtime-runner.mjs`, and if none is found (e.g. a standalone `/usr/local/bin/pdd` or Homebrew binary), atomically materialize the embedded runner set into `~/.pdd/runtime-client/runners/<sha256>/` (or a private user-owned temp fallback if HOME is unavailable or read-only). Never search the working repository.
+- **Update triggers (zero periodic blind polling):**
+  - **Server-hinted background refresh:** When a hosted Prompt Runtime response includes a strictly higher SemVer in `x-pdd-latest-runtime-client` or JSON `latest_runtime_client`, spawn a quiet detached non-blocking background refresh (lockfile + staging dir + verification + atomic swap into `~/.pdd/runtime-client/current`) adding zero latency to the current command.
+  - **Explicit `pdd update`:** Refreshes `@promptdriven/runtime-client@latest` into `~/.pdd/runtime-client/` alongside updating `pdd` and reports the active `@promptdriven/runtime-client` version.
+  - **Offline-safe:** If offline or npm fails, fail open and keep using the last working cached or bundled copy.
 
 Native check and remote lint validate authored companion scenarios against the [Story coverage contract](story-lint.prompt.md#scenario-coverage) before upload. An ordinary Story-wide selection validates suite coverage. Capture preserves the compiled scenario's full criterion bindings, checks, `criteria_scope`, and `check_exemptions` in the selected sources. Hosted lint and check still decide their results.
 

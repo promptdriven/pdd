@@ -52,8 +52,10 @@ fn over_budget_test_is_refused_by_preview_and_check_before_auth() {
         let reason = if args.contains(&"--files") {
             assert_eq!(json["files"].as_array().unwrap().len(), 0);
             &json["rows"][0]["refusals"][0]
-        } else {
+        } else if json["reason"]["code"].is_string() {
             &json["reason"]
+        } else {
+            &json["rows"][0]["refusals"][0]
         };
         assert_eq!(reason["code"], "referenced-contract-cap-exceeded");
     }

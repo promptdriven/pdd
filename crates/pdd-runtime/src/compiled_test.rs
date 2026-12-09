@@ -7,17 +7,18 @@
 pub mod binding;
 pub mod blind_build;
 pub mod checks;
+pub mod ergonomics;
 pub mod exact_json;
 pub mod target_both;
 pub mod transports;
 
-use crate::check::ergonomics::{
-    classify_targeted_scenario_criteria, preflight_authored_suites, scenario_checked_criterion_ids,
-};
 use binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeBinding};
 use checks::{
     evaluate_code_check, resolve_step_input_refs, CodeCheckResult, PriorStepOutcome,
     StepObservation,
+};
+use ergonomics::{
+    classify_targeted_scenario_criteria, preflight_authored_suites, scenario_checked_criterion_ids,
 };
 use exact_json::{
     parse_exact_json, stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue,
