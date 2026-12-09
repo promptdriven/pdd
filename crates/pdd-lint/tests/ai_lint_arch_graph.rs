@@ -104,3 +104,35 @@ fn multi_part_facts_keep_the_boundaries_of_the_target_part() {
     }
     assert!(prompt.contains("- shared/Money.kt"));
 }
+
+#[test]
+fn ai_architecture_summary_lists_all_resolved_boundary_contracts() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::create_dir(root.join("product")).unwrap();
+    fs::write(
+        root.join("product/plan.md"),
+        concat!(
+            "## Boundaries\n\n",
+            "| From | To | What crosses | Contract |\n",
+            "| --- | --- | --- | --- |\n",
+            "| home | core | Cart | [Cart](../contracts/cart.md#totals), `contracts/orders.md` |\n",
+            "| home | core | Account | contracts/account.md |\n",
+            "| home | core | Event | — |\n",
+        ),
+    )
+    .unwrap();
+
+    let (_, facts) = collect_linked_manifest(root, &files(root), &[]);
+    let summary = facts.architecture.expect("architecture summary");
+    let rows = summary["boundaries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, expected) in rows.iter().zip([
+        serde_json::json!(["contracts/cart.md", "contracts/orders.md"]),
+        serde_json::json!(["contracts/account.md"]),
+        serde_json::json!([]),
+    ]) {
+        assert_eq!(row["contracts"], expected);
+        assert_eq!(row["contract"], expected[0]);
+    }
+}
