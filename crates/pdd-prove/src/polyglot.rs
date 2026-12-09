@@ -1327,6 +1327,64 @@ pub fn detect_test_runner(
     None
 }
 
+fn parse_node_spec_summary(raw_text: &str) -> Option<TestCounts> {
+    static LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static DUR_RE: OnceLock<Regex> = OnceLock::new();
+    let line_re = LINE_RE.get_or_init(|| {
+        Regex::new(r"^\s*ℹ\s+(tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$")
+            .expect("re")
+    });
+    let dur_re =
+        DUR_RE.get_or_init(|| Regex::new(r"^\s*ℹ\s+duration_ms\s+[0-9.]+\s*$").expect("re"));
+    let keys = [
+        "tests",
+        "suites",
+        "pass",
+        "fail",
+        "cancelled",
+        "skipped",
+        "todo",
+    ];
+    let clean = strip_ansi(raw_text);
+    let mut summary: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut complete: Option<BTreeMap<&'static str, usize>> = None;
+    for raw_line in clean.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(cap) = line_re.captures(line) {
+            if let Ok(val) = cap[2].parse::<usize>() {
+                let key = &cap[1];
+                if key == "tests" {
+                    summary.clear();
+                }
+                let expected = keys.get(summary.len()).copied();
+                if expected == Some(key) {
+                    summary.insert(expected.expect("matched"), val);
+                    if summary.len() == keys.len() {
+                        complete = Some(summary.clone());
+                        summary.clear();
+                    }
+                } else {
+                    summary.clear();
+                }
+            }
+        } else if !dur_re.is_match(line) && !line.trim().is_empty() {
+            summary.clear();
+        }
+    }
+    let cs = complete?;
+    let total = *cs.get("tests").unwrap_or(&0);
+    let passed = *cs.get("pass").unwrap_or(&0);
+    let failed = *cs.get("fail").unwrap_or(&0) + *cs.get("cancelled").unwrap_or(&0);
+    let skipped = *cs.get("skipped").unwrap_or(&0) + *cs.get("todo").unwrap_or(&0);
+    Some(TestCounts {
+        total,
+        passed,
+        failed,
+        skipped,
+        format: "node-spec".to_string(),
+    })
+}
+
 fn looks_like_junit(raw: &str) -> bool {
     static XML_RE: OnceLock<Regex> = OnceLock::new();
     XML_RE
@@ -1347,7 +1405,11 @@ pub fn parse_test_summary_output(output: &str, runner_kind: Option<&str>) -> Opt
     }
     if kind == Some("node:test") {
         let r = parse_tap_report(output);
-        return if r.ok { r.counts } else { None };
+        return if r.ok {
+            r.counts
+        } else {
+            parse_node_spec_summary(output)
+        };
     }
     if kind == Some("go") {
         let r = parse_go_json_report(output);
@@ -1392,7 +1454,8 @@ pub fn parse_test_summary_output(output: &str, runner_kind: Option<&str>) -> Opt
     if cargo.ok {
         return cargo.counts;
     }
-    parse_vitest_summary(output, false)
+    parse_node_spec_summary(output)
+        .or_else(|| parse_vitest_summary(output, false))
         .or_else(|| parse_jest_summary(output, false))
         .or_else(|| parse_pytest_summary(output, false))
 }

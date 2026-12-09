@@ -7,16 +7,18 @@ use crate::polyglot::{
     build_runner_env, build_runner_invocation, detect_test_runner, extract_test_cases,
     parse_cargo_report, parse_go_json_report, parse_junit_xml, parse_pytest_verbose_report,
     parse_tap_report, parse_test_summary_output, parse_vitest_verbose_report,
-    resolve_pytest_binary, ParsedReport,
+    resolve_pytest_binary, ParsedReport, TestCounts,
 };
+mod command;
 mod imports;
 
 pub use imports::is_production_code_file;
 use imports::{
     detect_language, extract_go_imported_packages, extract_js_specifiers, js_ext_re,
     lex_c_style_source, lex_python_source, resolve_go_production_imports,
-    resolve_js_production_imports, resolve_python_production_imports,
-    resolve_rust_production_imports, resolve_subprocess_production_targets,
+    resolve_js_production_imports, resolve_jvm_production_imports,
+    resolve_python_production_imports, resolve_rust_production_imports,
+    resolve_subprocess_production_targets,
 };
 use pdd_core::verify_paths::VerifyConfig;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
@@ -76,11 +78,6 @@ fn code_bound_solver_code_re() -> &'static Regex {
 fn code_bound_solver_spec_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^(?:crosshair|hypothesis[-_]crosshair)$").expect("re"))
-}
-
-fn solver_command_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:crosshair|kani|dafny|quint|tlc)\b").expect("re"))
 }
 
 fn property_testing_code_re() -> &'static Regex {
@@ -379,6 +376,9 @@ pub fn inspect_formal_file_binding(
             resolve_go_production_imports(&real_root, file_path, &lexed, &repo_files)
         }
         "rust" => resolve_rust_production_imports(&real_root, file_path, &lexed, &repo_set),
+        "java" | "kotlin" => {
+            resolve_jvm_production_imports(&real_root, file_path, &lexed, &repo_files)
+        }
         _ => Vec::new(),
     }
     .into_iter()
@@ -749,6 +749,7 @@ struct IsolatedFormalRun {
     total: usize,
     syntax_only_crash: bool,
     summary: String,
+    gradle_counts: Vec<TestCounts>,
 }
 
 /// Label for a signal exit that pdd prove did not send, either as a signal or as
@@ -765,11 +766,99 @@ fn interrupt_label(signal: Option<&str>, exit_code: Option<i32>) -> Option<Strin
     }
 }
 
+fn is_node_empty_file_wrapper(
+    root: &Path,
+    file: &str,
+    stdout: &str,
+    counts: Option<&TestCounts>,
+) -> bool {
+    let record = format!("# Subtest: {file}");
+    let dot_record = format!("# Subtest: ./{file}");
+    let absolute = format!("# Subtest: {}", root.join(file).display());
+    let reports = parse_tap_report(stdout);
+    if reports.ok
+        && reports.cases.len() == 1
+        && stdout
+            .lines()
+            .any(|line| line == record || line == dot_record || line == absolute)
+    {
+        return true;
+    }
+    if counts.is_some_and(|c| c.format == "node-spec" && c.total == 1) {
+        let clean = pdd_infra::redact::strip_ansi(stdout);
+        let rel = format!("✔ {file} (");
+        let dot_rel = format!("✔ ./{file} (");
+        let abs = format!("✔ {} (", root.join(file).display());
+        return clean.lines().any(|raw| {
+            let line = raw.trim();
+            line.ends_with("ms)")
+                && (line.starts_with(&rel) || line.starts_with(&dot_rel) || line.starts_with(&abs))
+        });
+    }
+    false
+}
+
+fn command_test_counts(stage: &command::Stage, stdout: &str, stderr: &str) -> Option<TestCounts> {
+    match stage.runner {
+        "unittest" => {
+            static RAN: OnceLock<Regex> = OnceLock::new();
+            static SKIPPED: OnceLock<Regex> = OnceLock::new();
+            let ran = RAN.get_or_init(|| Regex::new(r"(?m)^Ran (\d+) tests? in ").unwrap());
+            let skipped =
+                SKIPPED.get_or_init(|| Regex::new(r"(?:skipped|expected failures)=(\d+)").unwrap());
+            let total: usize = ran
+                .captures_iter(stderr)
+                .last()?
+                .get(1)?
+                .as_str()
+                .parse()
+                .ok()?;
+            let skipped = skipped
+                .captures_iter(stderr)
+                .filter_map(|cap| cap[1].parse::<usize>().ok())
+                .fold(0, usize::saturating_add);
+            let failed = usize::from(stderr.lines().any(|line| line.starts_with("FAILED")));
+            Some(TestCounts {
+                total,
+                passed: total.saturating_sub(skipped).saturating_sub(failed),
+                failed,
+                skipped,
+                format: "unittest".into(),
+            })
+        }
+        "gradle" => None,
+        runner => parse_formal_run_output(Some(runner), stdout, stderr, None).counts,
+    }
+}
+
+fn gradle_test_counts(
+    root: &Path,
+    stage: &command::Stage,
+    started: std::time::SystemTime,
+) -> Option<Vec<TestCounts>> {
+    stage
+        .reports
+        .iter()
+        .map(|(report, class)| {
+            let xml = read_safe_utf8(root, report, DEFAULT_MAX_FILE_BYTES)?;
+            if fs::metadata(root.join(report)).ok()?.modified().ok()? < started {
+                return None;
+            }
+            let doc = roxmltree::Document::parse(&xml).ok()?;
+            if doc.root_element().attribute("name") != Some(class.as_str()) {
+                return None;
+            }
+            parse_junit_xml(&xml).counts
+        })
+        .collect()
+}
+
 fn run_isolated_formal_file(
     root: &Path,
     runner_root: Option<&Path>,
     file_path: Option<&str>,
     formal_command: Option<&str>,
+    stage: Option<&command::Stage>,
     timeout_ms: u64,
     env: &BTreeMap<String, String>,
 ) -> IsolatedFormalRun {
@@ -778,13 +867,14 @@ fn run_isolated_formal_file(
         Regex::new(r"(?i)\b(?:AssertionError|ERR_ASSERTION|AssertionError:|assert\s+.*failed|FAILED\b.*assert)").expect("re")
     });
 
+    let started = std::time::SystemTime::now();
     let scrubbed = scrub_child_env(env);
     let temp_dir = tempfile::Builder::new()
         .prefix("pdd-formal-run-")
         .tempdir()
         .ok();
     let (runner_kind, command_display, junit_path, proc) =
-        if let Some(cmd) = formal_command.map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(cmd) = formal_command.or_else(|| stage.map(|stage| stage.command.as_str())) {
             let mut cmd_env = scrubbed.clone();
             cmd_env.insert("CI".to_string(), "true".to_string());
             if let Some(fp) = file_path {
@@ -818,6 +908,7 @@ fn run_isolated_formal_file(
                     total: 0,
                     syntax_only_crash: false,
                     summary: format!("No supported test runner found for \"{fp}\"."),
+                    gradle_counts: Vec::new(),
                 };
             };
             let junit_path: Option<PathBuf> = if rk == "pytest" || rk == "vitest" {
@@ -865,13 +956,51 @@ fn run_isolated_formal_file(
         interrupt_label(signal, exit_code)
     };
     let parse_kind = runner_kind.as_deref().filter(|k| *k != "formal-command");
-    let parsed = parse_formal_run_output(parse_kind, stdout, stderr, junit_path.as_deref());
+    let mut parsed = parse_formal_run_output(parse_kind, stdout, stderr, junit_path.as_deref());
+    let mut gradle_counts = Vec::new();
+    if let Some(stage) = stage {
+        parsed.counts = if stage.runner == "gradle" {
+            gradle_counts = gradle_test_counts(root, stage, started).unwrap_or_default();
+            if gradle_counts.is_empty() || gradle_counts.iter().any(|part| part.total == 0) {
+                None
+            } else {
+                Some(gradle_counts.iter().fold(
+                    TestCounts {
+                        total: 0,
+                        passed: 0,
+                        failed: 0,
+                        skipped: 0,
+                        format: "junit".into(),
+                    },
+                    |mut sum, part| {
+                        sum.total = sum.total.saturating_add(part.total);
+                        sum.passed = sum.passed.saturating_add(part.passed);
+                        sum.failed = sum.failed.saturating_add(part.failed);
+                        sum.skipped = sum.skipped.saturating_add(part.skipped);
+                        sum
+                    },
+                ))
+            }
+        } else {
+            command_test_counts(stage, stdout, stderr)
+        };
+        if stage.runner == "node:test"
+            && file_path.is_some_and(|file| {
+                is_node_empty_file_wrapper(root, file, stdout, parsed.counts.as_ref())
+            })
+        {
+            // Node reports a passing subprocess as a test when the file
+            // declares none. That subprocess is not a formal assertion.
+            parsed.counts = None;
+        }
+        parsed.ok = parsed.counts.is_some();
+    }
 
     let mut total = parsed.counts.as_ref().map(|c| c.total).unwrap_or(0);
     let mut passed = parsed.counts.as_ref().map(|c| c.passed).unwrap_or(0);
     let mut failed = parsed.counts.as_ref().map(|c| c.failed).unwrap_or(0);
     let skipped = parsed.counts.as_ref().map(|c| c.skipped).unwrap_or(0);
-    if runner_kind.as_deref() == Some("formal-command") && !parsed.ok {
+    if stage.is_none() && runner_kind.as_deref() == Some("formal-command") && !parsed.ok {
         if exit_code == Some(0) && spawn_err.is_none() && signal.is_none() {
             total = 1;
             passed = 1;
@@ -926,7 +1055,7 @@ fn run_isolated_formal_file(
         )
     };
     IsolatedFormalRun {
-        file: file_path.unwrap_or("<formal_command>").to_string(),
+        file: file_path.unwrap_or("pdd.json").to_string(),
         runner_kind,
         command: command_display,
         ok,
@@ -941,7 +1070,66 @@ fn run_isolated_formal_file(
         total,
         syntax_only_crash,
         summary: cause_text(&raw_summary, &[]),
+        gradle_counts,
     }
+}
+
+fn run_formal_command_stages<'a>(
+    root: &Path,
+    stages: &'a [command::Stage],
+    timeout_ms: u64,
+    env: &BTreeMap<String, String>,
+) -> Vec<(IsolatedFormalRun, Vec<Option<&'a str>>)> {
+    let mut runs = Vec::new();
+    let start = std::time::Instant::now();
+    let mut previous_success = true;
+    'stages: for stage in stages {
+        if matches!(stage.after, command::Separator::OnSuccess) && !previous_success {
+            continue;
+        }
+        let invocations = if stage.isolated.is_empty() {
+            vec![(
+                stage.command.as_str(),
+                stage.tests.iter().map(|file| Some(file.as_str())).collect(),
+            )]
+        } else {
+            stage
+                .isolated
+                .iter()
+                .map(|(cmd, file)| (cmd.as_str(), vec![Some(file.as_str())]))
+                .collect()
+        };
+        previous_success = true;
+        for (cmd, files) in invocations {
+            let remaining = if timeout_ms == 0 {
+                0
+            } else {
+                timeout_ms
+                    .saturating_sub(start.elapsed().as_millis() as u64)
+                    .max(1)
+            };
+            let run = run_isolated_formal_file(
+                root,
+                None,
+                files
+                    .first()
+                    .copied()
+                    .flatten()
+                    .filter(|_| files.len() == 1),
+                Some(cmd),
+                Some(stage),
+                remaining,
+                env,
+            );
+            previous_success &= run.exit_code == Some(0);
+            let stop = run.timed_out || run.interrupted.is_some();
+            runs.push((run, files));
+            if stop {
+                break 'stages;
+            }
+        }
+    }
+    runs
 }
 
 fn is_failing_mutation_control(mc: Option<&Value>) -> bool {
@@ -1124,7 +1312,14 @@ pub fn verify_formal_mutation_control(
         );
     }
 
-    let runs: Vec<IsolatedFormalRun> = if !files_to_run.is_empty() {
+    let repo_files = list_repo_files_safe(&real_root, None);
+    let stages = formal_cmd.and_then(|cmd| command::resolve(&work_dir, cmd, &repo_files));
+    let runs: Vec<IsolatedFormalRun> = if let Some(stages) = stages {
+        run_formal_command_stages(&work_dir, &stages, timeout_ms, env)
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect()
+    } else if !files_to_run.is_empty() {
         files_to_run
             .iter()
             .map(|f| {
@@ -1133,6 +1328,7 @@ pub fn verify_formal_mutation_control(
                     Some(&real_root),
                     Some(f),
                     formal_cmd,
+                    None,
                     timeout_ms,
                     env,
                 )
@@ -1144,6 +1340,7 @@ pub fn verify_formal_mutation_control(
             Some(&real_root),
             None,
             formal_cmd,
+            None,
             timeout_ms,
             env,
         )]
@@ -1330,11 +1527,36 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
     }
 
     let real_root = fs::canonicalize(req.root).unwrap_or_else(|_| req.root.to_path_buf());
-    let files_to_run: Vec<Option<String>> = if scope.formal_files.is_empty() {
-        vec![None]
+    let stages =
+        formal_command.and_then(|cmd| command::resolve(&real_root, cmd, &scope.all_repo_files));
+    let mut runs = Vec::new();
+    if let Some(stages) = &stages {
+        runs = run_formal_command_stages(&real_root, stages, req.timeout_ms, req.env);
+    } else if formal_command.is_some() {
+        let run = run_isolated_formal_file(
+            &real_root,
+            None,
+            None,
+            formal_command,
+            None,
+            req.timeout_ms,
+            req.env,
+        );
+        runs.push((run, vec![None]));
     } else {
-        scope.formal_files.iter().cloned().map(Some).collect()
-    };
+        for file in &scope.formal_files {
+            let run = run_isolated_formal_file(
+                &real_root,
+                None,
+                Some(file),
+                None,
+                None,
+                req.timeout_ms,
+                req.env,
+            );
+            runs.push((run, vec![Some(file.as_str())]));
+        }
+    }
 
     let mut file_results = Vec::new();
     let mut formal_proofs = Vec::new();
@@ -1342,49 +1564,46 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
     let mut not_proved_reasons = Vec::new();
     let mutation_control_passed = is_failing_mutation_control(req.mutation_control);
 
-    for fp_opt in &files_to_run {
-        let run = run_isolated_formal_file(
-            &real_root,
-            None,
-            fp_opt.as_deref(),
-            formal_command,
-            req.timeout_ms,
-            req.env,
-        );
-        let binding = match fp_opt.as_deref() {
-            Some(fp) => inspect_formal_file_binding(
+    let total_passed = runs.iter().map(|(run, _)| run.passed).sum::<usize>();
+    for (run, file, index) in runs.iter().flat_map(|(run, files)| {
+        files
+            .iter()
+            .enumerate()
+            .map(move |(index, file)| (run, *file, index))
+    }) {
+        let (passed, failed, skipped, total) = run
+            .gradle_counts
+            .get(index)
+            .map_or((run.passed, run.failed, run.skipped, run.total), |counts| {
+                (counts.passed, counts.failed, counts.skipped, counts.total)
+            });
+        let binding = match file {
+            Some(file) => inspect_formal_file_binding(
                 &real_root,
-                fp,
+                file,
                 &effective_targets,
                 Some(&scope.all_repo_files),
             ),
-            None => {
-                let cmd_s = formal_command.unwrap_or("");
-                let has_solver = solver_command_re().is_match(cmd_s);
-                let bound = !effective_targets.is_empty();
-                FormalBinding {
-                    file: "<formal_command>".to_string(),
-                    language: "other".to_string(),
-                    imported_production_modules: effective_targets.clone(),
-                    covers_targets: bound,
-                    code_bound: bound,
-                    has_solver_import: has_solver,
-                    has_code_bound_solver: has_solver,
-                    has_property_testing: false,
-                    is_standalone_z3: false,
-                    tier: if bound {
-                        "bounded".to_string()
-                    } else {
-                        "proved_spec_model".to_string()
-                    },
-                    satisfies_code_verification: bound,
-                    reason: format!("Executed merge-base verify.formal_command ({cmd_s})."),
-                }
-            }
+            None => FormalBinding {
+                file: "pdd.json".to_string(),
+                language: "other".to_string(),
+                imported_production_modules: Vec::new(),
+                covers_targets: false,
+                code_bound: false,
+                has_solver_import: false,
+                has_code_bound_solver: false,
+                has_property_testing: false,
+                is_standalone_z3: false,
+                tier: "proved_spec_model".to_string(),
+                satisfies_code_verification: false,
+                reason:
+                    "No concrete formal test files could be verified for verify.formal_command."
+                        .to_string(),
+            },
         };
+        let file_name = &binding.file;
 
-        let has_solver_evidence = binding.has_code_bound_solver
-            || formal_command.is_some_and(|c| solver_command_re().is_match(c));
+        let has_solver_evidence = binding.has_code_bound_solver;
         let file_tier = if run.ok {
             if !binding.code_bound {
                 "proved_spec_model"
@@ -1398,7 +1617,7 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
         };
 
         file_results.push(FormalFileResult {
-            file: run.file.clone(),
+            file: file_name.clone(),
             runner_kind: run.runner_kind.clone(),
             command: run.command.clone(),
             ok: run.ok,
@@ -1408,10 +1627,10 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             signal: run.interrupted.clone(),
             exit_code: run.exit_code,
             duration_ms: run.duration_ms,
-            passed: run.passed,
-            failed: run.failed,
-            skipped: run.skipped,
-            total: run.total,
+            passed,
+            failed,
+            skipped,
+            total,
             summary: run.summary.clone(),
             language: binding.language.clone(),
             code_bound: binding.code_bound,
@@ -1430,8 +1649,8 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             file_tier
         };
         formal_proofs.push(FormalProofRecord {
-            id: run.file.clone(),
-            file: run.file.clone(),
+            id: file_name.clone(),
+            file: file_name.clone(),
             tier: proof_tier.to_string(),
             code_bound: binding.code_bound,
             executed_production_modules: if run.ok {
@@ -1444,41 +1663,40 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             mutation_control: req.mutation_control.cloned(),
             satisfies_code: claimed_positive_code || file_tier == "proved_solver_code",
             for_code_verification: claimed_positive_code || file_tier == "proved_solver_code",
-            passed: run.passed,
-            total: run.total,
-            skipped: run.skipped,
+            passed,
+            total,
+            skipped,
         });
 
         if run.timed_out {
             not_proved_reasons.push(format!(
                 "Formal verification of \"{}\" timed out ({}); rerun with --timeout MIN.",
-                run.file, run.summary
+                file_name, run.summary
             ));
         } else if let Some(label) = run.interrupted.as_deref() {
             not_proved_reasons.push(format!(
                 "{}:1 [formal-interrupted] Formal verification of \"{}\" was interrupted by {label} before it finished; its result is unknown. Rerun without interrupting it; pass --timeout MIN for a hard per-step limit.",
-                run.file, run.file
+                file_name, file_name
             ));
         } else if run.missing_runner {
             not_proved_reasons.push(format!(
                 "Formal verification of \"{}\" could not run: {}.",
-                run.file, run.summary
+                file_name, run.summary
             ));
         } else if !run.ok {
             if run.skipped > 0 && run.failed == 0 && run.exit_code == Some(0) {
                 errors.push(format!(
                     "Error: formal verification: {}:1 [formal-skipped-tests] {} skipped test(s) in formal file \"{}\" (skipped tests never satisfy formal verification).",
-                    run.file, run.skipped, run.file
+                    file_name, run.skipped, file_name
                 ));
-            } else if run.total == 0 && run.exit_code == Some(0) {
+            } else if let Some(code @ (0 | 5)) = run.exit_code.filter(|_| run.total == 0) {
                 errors.push(format!(
-                    "Error: formal verification: {}:1 [formal-zero-tests] Formal file \"{}\" exited 0 with 0 executed tests.",
-                    run.file, run.file
+                    "Error: formal verification: {file_name}:1 [formal-zero-tests] Formal file \"{file_name}\" exited {code} with 0 executed tests."
                 ));
             } else {
                 errors.push(format!(
                     "Error: formal verification: {}:1 [formal-test-failed] Formal verification failed ({}).",
-                    run.file, run.summary
+                    file_name, run.summary
                 ));
             }
         } else if !binding.code_bound {
@@ -1494,24 +1712,24 @@ pub fn run_formal_verification(req: &FormalVerificationRequest<'_>) -> FormalVer
             };
             let detail = format_teaching_detail(
                 &binding.reason,
-                &format!(
-                    "Import and execute the real production module ({target_hint}) inside \"{}\" instead of verifying a standalone spec model",
-                    run.file
-                ),
+                &if file.is_some() {
+                    format!("Import and execute the real production module ({target_hint}) inside \"{file_name}\" instead of verifying a standalone spec model")
+                } else {
+                    "Name concrete code-bound formal test files in verify.formal_command in pdd.json, for example a test file under tests/".to_string()
+                },
                 "pdd prove",
             );
-            not_proved_reasons.push(format!("{}:1 [formal-spec-model-only] {detail}", run.file));
+            not_proved_reasons.push(format!("{}:1 [formal-spec-model-only] {detail}", file_name));
             if claimed_positive_code {
                 let claim_s = norm_claim.as_deref().unwrap_or("");
                 errors.push(format!(
                     "Error: formal verification: {}:1 [formal-spec-model-refused] Refused formal={claim_s} claim: {}",
-                    run.file, binding.reason
+                    file_name, binding.reason
                 ));
             }
         }
     }
 
-    let total_passed: usize = file_results.iter().map(|f| f.passed).sum();
     let all_ok = file_results.iter().all(|f| f.ok);
     let any_unbound = file_results.iter().any(|f| f.ok && !f.code_bound);
     let all_solver_bound = all_ok

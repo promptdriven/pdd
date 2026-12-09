@@ -249,6 +249,8 @@ Run `pdd codex resume`, `pdd claude`, or `pdd agy` to use a PDD Cloud account wi
 
 The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd codex logout` or `pdd claude logout` to end the shared Cloud lease.
 
+For a foreground Claude invocation with `--output-format json`, the wrapper adds `pdd_effort.requested_effort` and `pdd_effort.source` to the JSON object when it can read the request from `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or `effortLevel` in explicit `--settings`. The source is `flag`, `environment`, or `settings`. These fields record the requested effort only. Set `PDD_CLAUDE_PRESERVE_JSON=1` for byte-for-byte stock stdout.
+
 More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
 
 </details>
