@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   classifyInterpreterAccountError,
   compareSemver,
@@ -319,4 +321,197 @@ test('private interpreter account validation, JSON/multipart injection, and safe
   // Shell quoting for labels with spaces or apostrophes in reauth_required guidance.
   const quoted = classifyInterpreterAccountError("bob's work", 409, { error: { code: 'reauth_required' } });
   assert.ok(quoted.message.includes("--label 'bob'\\''s work' --replace"), quoted.message);
+});
+
+const RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
+
+function writeLargePayloadFakeClient(dir) {
+  mkdirSync(join(dir, 'src', 'runtime'), { recursive: true });
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.2.0', type: 'module' }),
+  );
+  writeFileSync(join(dir, 'src', 'index.mjs'), 'export * from "./runtime/index.mjs";\n');
+  writeFileSync(
+    join(dir, 'src', 'runtime', 'index.mjs'),
+    `export async function runCheck(input) {
+  const count = Number(input.options?.['--count'] ?? 2500);
+  const exitCode = Number(input.options?.['--exit-code'] ?? 0);
+  if (input.options?.['--keep-alive']) {
+    // Simulate a lingering HTTP keep-alive socket or timer; the runner must still exit promptly after draining.
+    setInterval(() => {}, 30_000);
+  }
+  const files = Array.from({ length: count }, (_, i) => ({
+    index: i,
+    path: \`prompts/module-\${String(i).padStart(4, '0')}/handler-\${'x'.repeat(100)}.prompt.md\`,
+  }));
+  process.stdout.write(JSON.stringify({ ok: exitCode === 0, exit_code: exitCode, count, files }) + '\\n');
+  if (input.options?.['--large-stderr']) {
+    process.stderr.write('E'.repeat(260_000) + '\\n');
+  }
+  return exitCode;
+}
+
+export async function savedStoryEvidence() {
+  const stories = Array.from({ length: 2500 }, (_, i) => ({
+    story: \`user_stories/feature-\${String(i).padStart(4, '0')}-\${'s'.repeat(100)}.md\`,
+    pass: true,
+    current: true,
+    result: 'passed',
+    at: 1700000000 + i,
+  }));
+  return { stories, warnings: [] };
+}
+
+export function captureSource() {
+  const files = Array.from({ length: 2500 }, (_, i) => ({
+    path: \`src/component-\${String(i).padStart(4, '0')}-\${'f'.repeat(100)}.mjs\`,
+  }));
+  return { sha256: 'a'.repeat(64), files };
+}
+`,
+  );
+}
+
+function runRunnerSubprocess(subcommand, { clientDir, payload, delayReadMs = 0, destroyStdoutOnFirstData = false }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [RUNNER_PATH, subcommand], {
+      env: {
+        ...process.env,
+        PDD_RUNTIME_CLIENT_PATH: clientDir,
+        PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let destroyedEarly = false;
+
+    child.stdout.on('data', chunk => {
+      if (destroyStdoutOnFirstData && !destroyedEarly) {
+        destroyedEarly = true;
+        child.stdout.destroy();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', chunk => {
+      stderrChunks.push(chunk);
+    });
+
+    let resumeTimer = null;
+    if (delayReadMs > 0) {
+      child.stdout.pause();
+      child.stderr.pause();
+      resumeTimer = setTimeout(() => {
+        child.stdout.resume();
+        child.stderr.resume();
+      }, delayReadMs);
+    }
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      rejectPromise(new Error(`runtime-runner ${subcommand} hung for >10s`));
+    }, 10_000);
+
+    child.on('error', err => {
+      clearTimeout(timer);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      rejectPromise(err);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resolvePromise({
+        code,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    });
+  });
+}
+
+test('runtime-runner drains >128 KiB piped stdout and stderr without truncation before exiting', async t => {
+  const work = makeTmp(t);
+  const clientDir = join(work, 'fake-client');
+  writeLargePayloadFakeClient(clientDir);
+
+  // 1. check command: >300 KiB JSON with exit 0, slow reader + keep-alive handle.
+  const t0 = Date.now();
+  const resOk = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 0, '--keep-alive': true } },
+    delayReadMs: 40,
+  });
+  assert.equal(resOk.code, 0, `expected exit 0, stderr=${resOk.stderr}`);
+  assert.equal(resOk.signal, null);
+  assert.ok(Date.now() - t0 < 5000, 'should exit promptly despite keep-alive handle');
+  assert.ok(Buffer.byteLength(resOk.stdout, 'utf8') > 256 * 1024, `expected >256 KiB stdout, got ${Buffer.byteLength(resOk.stdout, 'utf8')}`);
+  const parsedOk = JSON.parse(resOk.stdout);
+  assert.equal(parsedOk.ok, true);
+  assert.equal(parsedOk.files.length, 2500);
+  assert.equal(parsedOk.files.at(-1).index, 2499);
+
+  // 2. check command: >300 KiB JSON stdout + >256 KiB stderr with non-zero exit code 1 and standard async pipe collection.
+  const resFail = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 1, '--large-stderr': true } },
+    delayReadMs: 0,
+  });
+  assert.equal(resFail.code, 1, `expected exit 1, stderr len=${resFail.stderr.length}`);
+  assert.ok(Buffer.byteLength(resFail.stdout, 'utf8') > 256 * 1024);
+  const parsedFail = JSON.parse(resFail.stdout);
+  assert.equal(parsedFail.ok, false);
+  assert.equal(parsedFail.exit_code, 1);
+  assert.equal(parsedFail.files.length, 2500);
+  assert.equal(resFail.stderr.trim().length, 260_000);
+
+  // 3. saved-evidence command: >300 KiB JSON serialized directly by runtime-runner.mjs.
+  const resEvidence = await runRunnerSubprocess('saved-evidence', {
+    clientDir,
+    payload: { root: work },
+    delayReadMs: 40,
+  });
+  assert.equal(resEvidence.code, 0, `expected exit 0, stderr=${resEvidence.stderr}`);
+  assert.ok(Buffer.byteLength(resEvidence.stdout, 'utf8') > 256 * 1024);
+  const parsedEvidence = JSON.parse(resEvidence.stdout);
+  assert.equal(parsedEvidence.stories.length, 2500);
+
+  // 4. capture-source command: >300 KiB JSON serialized directly by runtime-runner.mjs.
+  const resCapture = await runRunnerSubprocess('capture-source', {
+    clientDir,
+    payload: { root: work },
+    delayReadMs: 40,
+  });
+  assert.equal(resCapture.code, 0, `expected exit 0, stderr=${resCapture.stderr}`);
+  assert.ok(Buffer.byteLength(resCapture.stdout, 'utf8') > 256 * 1024);
+  const parsedCapture = JSON.parse(resCapture.stdout);
+  assert.equal(parsedCapture.files.length, 2500);
+
+  // 5. EPIPE / closed stdout: must exit cleanly without hanging or unhandled EPIPE crash.
+  const resEpipe = await runRunnerSubprocess('check', {
+    clientDir,
+    payload: { cwd: work, options: { '--files': true, '--json': true, '--count': 2500, '--exit-code': 0 } },
+    destroyStdoutOnFirstData: true,
+  });
+  assert.equal(resEpipe.code, 0, `expected clean exit on EPIPE, got code=${resEpipe.code} stderr=${resEpipe.stderr}`);
+  assert.equal(resEpipe.signal, null);
+  assert.equal(resEpipe.stderr, '');
+
+  // 6. Unknown command exits with code 2 after flushing stderr.
+  const resUnknown = await runRunnerSubprocess('not-a-command', {
+    clientDir,
+    payload: { cwd: work },
+  });
+  assert.equal(resUnknown.code, 2);
+  assert.match(resUnknown.stderr, /Unknown runtime-runner command: not-a-command/);
+
+  // 7. Rejection path (.catch) flushes stderr and preserves err.exitCode.
+  const resErr = await runRunnerSubprocess('check', {
+    clientDir: join(work, 'missing-client'),
+    payload: { cwd: work },
+  });
+  assert.equal(resErr.code, 5);
+  assert.match(resErr.stderr, /not installed/);
 });

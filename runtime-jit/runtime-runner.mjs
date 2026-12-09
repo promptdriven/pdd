@@ -989,6 +989,58 @@ async function runRequestLookup({ mod, located, payload, env, interpreterAccount
   return exitCode;
 }
 
+export function flushStream(stream) {
+  return new Promise(resolveFlush => {
+    if (
+      !stream
+      || typeof stream.write !== 'function'
+      || stream.destroyed
+      || stream.errored
+      || stream.writableEnded
+      || stream.writableFinished
+      || !stream.writable
+    ) {
+      resolveFlush();
+      return;
+    }
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener('close', onEnd);
+      stream.removeListener('finish', onEnd);
+      stream.removeListener('error', onError);
+      resolveFlush();
+    };
+    const onEnd = () => done();
+    const onError = () => done();
+    stream.once('close', onEnd);
+    stream.once('finish', onEnd);
+    stream.once('error', onError);
+    try {
+      if (typeof stream.uncork === 'function') {
+        while (stream.writableCorked > 0) stream.uncork();
+      }
+      stream.write('', err => {
+        if (err) {
+          // Keep the error listener attached through the next tick so Node's
+          // deferred error emission does not become an unhandled 'error' event.
+          setImmediate(done);
+          return;
+        }
+        done();
+      });
+    } catch {
+      done();
+    }
+  });
+}
+
+async function exitAfterFlush(code) {
+  await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+  process.exit(typeof code === 'number' ? code : 0);
+}
+
 async function main() {
   const command = process.argv[2];
   const env = process.env;
@@ -999,7 +1051,7 @@ async function main() {
     if (env.PDD_REFRESH_PRINT_JSON === '1') {
       process.stdout.write(JSON.stringify(result) + '\n');
     }
-    process.exit(result.ok ? 0 : 1);
+    return result.ok ? 0 : 1;
   }
 
   let payload = {};
@@ -1056,12 +1108,12 @@ async function main() {
       },
       ports,
     );
-    process.exit(typeof code === 'number' ? code : 0);
+    return typeof code === 'number' ? code : 0;
   }
 
   if (command === 'request') {
     const code = await runRequestLookup({ mod, located, payload, env, interpreterAccount });
-    process.exit(code);
+    return typeof code === 'number' ? code : 0;
   }
 
   if (command === 'try') {
@@ -1078,7 +1130,7 @@ async function main() {
       },
       ports,
     );
-    process.exit(typeof code === 'number' ? code : 0);
+    return typeof code === 'number' ? code : 0;
   }
 
   if (command === 'mcp') {
@@ -1091,7 +1143,7 @@ async function main() {
       },
       ports,
     );
-    process.exit(typeof code === 'number' ? code : 0);
+    return typeof code === 'number' ? code : 0;
   }
 
   if (command === 'jobs') {
@@ -1102,7 +1154,7 @@ async function main() {
       },
       { stdout: process.stdout, stderr: process.stderr },
     );
-    process.exit(typeof code === 'number' ? code : 0);
+    return typeof code === 'number' ? code : 0;
   }
 
   if (command === 'saved-evidence') {
@@ -1116,7 +1168,7 @@ async function main() {
       ports,
     );
     process.stdout.write(JSON.stringify(reply) + '\n');
-    process.exit(0);
+    return 0;
   }
 
   if (command === 'capture-source') {
@@ -1129,11 +1181,11 @@ async function main() {
       sha256: captured.sha256,
       files: (captured.files ?? []).map(f => f.path ?? f),
     }) + '\n');
-    process.exit(0);
+    return 0;
   }
 
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
-  process.exit(2);
+  return 2;
 }
 
 function isSameScriptPath(a, b) {
@@ -1147,9 +1199,17 @@ function isSameScriptPath(a, b) {
 }
 
 if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
-  main().catch(err => {
-    const msg = String(err?.message || err).split('\n')[0];
-    process.stderr.write(`${msg}\n`);
-    process.exit(typeof err?.exitCode === 'number' ? err.exitCode : 5);
-  });
+  const ignoreBrokenPipe = err => {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') return;
+    throw err;
+  };
+  process.stdout.on('error', ignoreBrokenPipe);
+  process.stderr.on('error', ignoreBrokenPipe);
+  main()
+    .then(code => exitAfterFlush(code))
+    .catch(async err => {
+      const msg = String(err?.message || err).split('\n')[0];
+      process.stderr.write(`${msg}\n`);
+      await exitAfterFlush(typeof err?.exitCode === 'number' ? err.exitCode : 5);
+    });
 }

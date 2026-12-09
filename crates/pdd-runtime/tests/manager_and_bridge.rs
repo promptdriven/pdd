@@ -518,3 +518,71 @@ fn interpreter_account_label_must_be_nonblank_and_safe_as_an_http_header() {
         None
     );
 }
+
+#[test]
+fn runtime_bridge_receives_large_piped_json_without_64kib_truncation() {
+    use pdd_runtime::bridge::{
+        capture_source_summary, read_saved_story_evidence, SavedStoryEvidenceInput,
+    };
+
+    let tmp = tempdir().unwrap();
+    let client_dir = tmp.path().join("fake-client");
+    write_fake_runtime_client(&client_dir, "2.2.0");
+    fs::write(
+        client_dir.join("src").join("runtime").join("index.mjs"),
+        r#"export function captureSource() {
+  const files = Array.from({ length: 1500 }, (_, i) => ({
+    path: `src/module-${String(i).padStart(4, '0')}/${'x'.repeat(80)}.mjs`,
+  }));
+  return { sha256: 'a'.repeat(64), files };
+}
+export async function savedStoryEvidence() {
+  const stories = Array.from({ length: 1500 }, (_, i) => ({
+    story: `user_stories/story-${String(i).padStart(4, '0')}-${'s'.repeat(80)}.md`,
+    pass: true,
+    current: true,
+    result: 'passed',
+    at: 1700000000 + i,
+  }));
+  return { stories, warnings: [] };
+}
+"#,
+    )
+    .unwrap();
+
+    let runner_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("runtime-jit")
+        .join("runtime-runner.mjs");
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_PATH_ENV.to_string(),
+        client_dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        RUNTIME_RUNNER_PATH_ENV.to_string(),
+        runner_path.to_string_lossy().into_owned(),
+    );
+
+    let captured = capture_source_summary(tmp.path(), None, &env)
+        .expect("capture_source_summary should parse >128 KiB JSON without 64 KiB truncation");
+    assert_eq!(captured.files.len(), 1500);
+    assert_eq!(captured.sha256.len(), 64);
+
+    let evidence = read_saved_story_evidence(
+        &SavedStoryEvidenceInput {
+            root: tmp.path(),
+            comparison_root: None,
+            any_root: false,
+            limit: None,
+        },
+        &env,
+    );
+    assert!(
+        evidence.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        evidence.warnings
+    );
+    assert_eq!(evidence.stories.len(), 1500);
+}
