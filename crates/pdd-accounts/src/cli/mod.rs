@@ -4,6 +4,7 @@ mod accounts_table;
 pub mod agy_auth;
 pub mod auto_switch;
 pub mod enroll;
+mod enroll_upload;
 pub mod format;
 pub mod import_auth;
 pub mod pty_rotate;

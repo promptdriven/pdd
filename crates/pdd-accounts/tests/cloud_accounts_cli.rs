@@ -1282,7 +1282,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
             &env,
             None,
         );
-        assert_eq!(code, 2, "{cmd}: {msg}");
+        assert_eq!(code, 2);
         assert!(msg.contains("--no-interpreter is only supported for Codex accounts."));
     }
     assert!(server.state.lock().unwrap().requests.is_empty());
@@ -1305,29 +1305,17 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         &env,
         None,
     );
-    assert_eq!(code1, 0, "import demo failed: {msg1}");
-    assert!(
-        msg1.contains(
-            "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
-        ),
-        "{msg1}"
-    );
+    assert_eq!(code1, 0);
+    assert!(msg1.contains(
+        "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
+    ));
 
     // When all Codex accounts are ON, list prints the clean unified note.
     let (list_code1, list_msg1) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(list_code1, 0, "{list_msg1}");
-    assert!(
-        list_msg1.contains("Prompt Interpreter on: demo."),
-        "{list_msg1}"
-    );
-    assert!(
-        !list_msg1.contains("Other Codex accounts are off."),
-        "{list_msg1}"
-    );
-    assert!(
-        !list_msg1.contains("Private Prompt Interpreter"),
-        "{list_msg1}"
-    );
+    assert_eq!(list_code1, 0);
+    assert!(list_msg1.contains("Prompt Interpreter on: demo."));
+    assert!(!list_msg1.contains("Other Codex accounts are off."));
+    assert!(!list_msg1.contains("Private Prompt Interpreter"));
 
     // Codex import with --no-interpreter sends interpreter_enabled: false and prints OFF notice.
     let auth2 = tmp.path().join("auth2.json");
@@ -1348,21 +1336,14 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         &env,
         None,
     );
-    assert_eq!(code2, 0, "import demo2 failed: {msg2}");
-    assert!(
-        msg2.contains(
-            "Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"
-        ),
-        "{msg2}"
-    );
+    assert_eq!(code2, 0);
+    assert!(msg2
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"));
 
     // With mixed ON/OFF Codex accounts, list notes which accounts are on and that others are off.
     let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
-    assert_eq!(list_code2, 0, "{list_msg2}");
-    assert!(
-        list_msg2.contains("Prompt Interpreter on: demo. Other Codex accounts are off."),
-        "{list_msg2}"
-    );
+    assert_eq!(list_code2, 0);
+    assert!(list_msg2.contains("Prompt Interpreter on: demo. Other Codex accounts are off."));
 
     // Confirm exact enrollment request payloads sent to POST /v1/accounts.
     {
@@ -1400,11 +1381,8 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         &env,
         None,
     );
-    assert_eq!(code_re, 0, "re-enroll demo failed: {msg_re}");
-    assert!(msg_re.contains("Already enrolled as demo"), "{msg_re}");
-    assert!(
-        msg_re
-            .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"),
-        "{msg_re}"
-    );
+    assert_eq!(code_re, 0);
+    assert!(msg_re.contains("Already enrolled as demo"));
+    assert!(msg_re
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }
