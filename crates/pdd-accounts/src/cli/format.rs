@@ -421,3 +421,195 @@ pub fn next_disambiguated_label(
     }
     format!("{clean_base}-{idx}")
 }
+
+/// Quote a shell argument so it evaluates to `value` verbatim in `sh`, `bash`, `zsh`, and `fish`.
+///
+/// Leaves safe unquoted ASCII tokens bare; otherwise single-quotes segments and places every
+/// `'` (`\'`) and `\` (`\\`) outside single quotes so fish's single-quote escapes (`\'`, `\\`)
+/// agree with POSIX shells.
+pub fn quote_shell_arg_portable(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b'+' | b'/' | b':')
+        })
+    {
+        return value.to_string();
+    }
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    let mut in_single = false;
+    for ch in value.chars() {
+        match ch {
+            '\'' => {
+                if in_single {
+                    out.push('\'');
+                    in_single = false;
+                }
+                out.push_str("\\'");
+            }
+            '\\' => {
+                if in_single {
+                    out.push('\'');
+                    in_single = false;
+                }
+                out.push_str("\\\\");
+            }
+            _ => {
+                if !in_single {
+                    out.push('\'');
+                    in_single = true;
+                }
+                out.push(ch);
+            }
+        }
+    }
+    if in_single {
+        out.push('\'');
+    }
+    out
+}
+
+pub fn format_agy_select_hint(label: Option<&str>) -> String {
+    let target = match label.filter(|s| !s.is_empty()) {
+        Some(resolved) => quote_shell_arg_portable(resolved),
+        None => "LABEL".to_string(),
+    };
+    format!(
+        "Select an agy account with: pdd agy --account {target}\nPut --account before Antigravity flags (for example: pdd agy --account {target} --conversation=ID)."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_agy_select_hint, quote_shell_arg_portable};
+
+    /// Evaluates a single shell token using fish's single-quote + unquoted-escape rules
+    /// (inside `'...'`, `\'` and `\\` are escapes in fish, so portable quoting must never place
+    /// `\` or `'` inside single quotes).
+    fn eval_fish_token(token: &str) -> String {
+        let mut out = String::new();
+        let mut chars = token.chars().peekable();
+        let mut in_single = false;
+        while let Some(ch) = chars.next() {
+            if in_single {
+                assert_ne!(
+                    ch, '\\',
+                    "portable shell token must not place backslash inside single quotes: {token}"
+                );
+                if ch == '\'' {
+                    in_single = false;
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                match ch {
+                    '\'' => in_single = true,
+                    '\\' => {
+                        let escaped = chars
+                            .next()
+                            .unwrap_or_else(|| panic!("dangling backslash in token: {token}"));
+                        out.push(escaped);
+                    }
+                    c => {
+                        assert!(
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '_' | '-' | '.' | '@' | '+' | '/' | ':'),
+                            "unexpected unquoted char {c:?} in token: {token}"
+                        );
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        assert!(!in_single, "unterminated single quote in token: {token}");
+        out
+    }
+
+    #[test]
+    fn quote_shell_arg_portable_round_trips_in_sh_bash_zsh_and_fish() {
+        let cases = [
+            "test-agy2",
+            "alice@example.com",
+            "team seat",
+            "o'reilly",
+            r"a\b",
+            r"a\\b",
+            r"a\",
+            r"\",
+            "'",
+            "",
+            r"legacy\seat's 1",
+            r"a\'b",
+            r"a'\b",
+            r#"$(id) $HOME `uname`; "quoted""#,
+            "#comment",
+            "~user",
+            "key=val",
+        ];
+
+        assert_eq!(quote_shell_arg_portable("test-agy2"), "test-agy2");
+        assert_eq!(quote_shell_arg_portable("team seat"), "'team seat'");
+        assert_eq!(
+            quote_shell_arg_portable(r"legacy\seat's 1"),
+            r"'legacy'\\'seat'\''s 1'"
+        );
+        assert_eq!(quote_shell_arg_portable(""), "''");
+
+        for &raw in &cases {
+            let quoted = quote_shell_arg_portable(raw);
+            assert_eq!(
+                eval_fish_token(&quoted),
+                raw,
+                "fish lexer mismatch for {raw:?}"
+            );
+
+            #[cfg(unix)]
+            for shell in ["sh", "bash", "zsh", "fish"] {
+                let script = format!("printf '%s' {quoted}");
+                match std::process::Command::new(shell)
+                    .args(["-c", &script])
+                    .output()
+                {
+                    Ok(out) => {
+                        assert!(
+                            out.status.success(),
+                            "{shell} failed on {quoted}: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        assert_eq!(
+                            String::from_utf8_lossy(&out.stdout),
+                            raw,
+                            "{shell} round-trip failed for {raw:?} -> {quoted}"
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("failed to run {shell}: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn format_agy_select_hint_emits_ready_command_and_ordering_reminder() {
+        let simple = format_agy_select_hint(Some("test-agy2"));
+        let lines: Vec<&str> = simple.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "Select an agy account with: pdd agy --account test-agy2"
+        );
+        assert!(lines[1].contains("--account"));
+        assert!(lines[1].contains("--conversation=ID"));
+        assert!(!simple.contains("pdd-agy"));
+
+        let quoted = format_agy_select_hint(Some(r"legacy\seat's 1"));
+        assert!(quoted
+            .starts_with(r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'"));
+        assert!(quoted.contains("--conversation=ID"));
+
+        let generic = format_agy_select_hint(None);
+        assert!(generic.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
+    }
+}

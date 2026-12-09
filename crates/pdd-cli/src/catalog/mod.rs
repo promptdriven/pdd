@@ -422,7 +422,7 @@ pub(crate) fn render_help_with_docs_and_options(
                 })
                 .unwrap_or_default()
         } else {
-            routes
+            let mut matched: Vec<&HelpForm> = routes
                 .iter()
                 .flat_map(|r| {
                     let hidden_slice: &[HelpForm] = if show_all { r.hidden_forms } else { &[] };
@@ -440,7 +440,21 @@ pub(crate) fn render_help_with_docs_and_options(
                         .enumerate()
                         .all(|(i, w)| tokens.get(i).copied() == Some(w.as_str()))
                 })
-                .collect()
+                .collect();
+            if prefix.len() == 1 && prefix[0] == "accounts" {
+                if let Some(agy_select) = routes
+                    .iter()
+                    .find(|r| r.id == "agy")
+                    .and_then(|r| r.forms.iter().find(|f| f.form.contains("--account")))
+                {
+                    let insert_at = matched
+                        .iter()
+                        .position(|f| f.form.starts_with("pdd accounts use "))
+                        .map_or(matched.len(), |idx| idx + 1);
+                    matched.insert(insert_at, agy_select);
+                }
+            }
+            matched
         };
         let mut out = vec![HELP_HEADING.to_string(), String::new()];
         for (idx, row) in rows.iter().enumerate() {
