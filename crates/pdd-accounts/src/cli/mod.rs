@@ -15,8 +15,8 @@ pub mod status_sync;
 use accounts_table::render_accounts_table;
 use auto_switch::{refresh_installed_auto_switch_blocks, run_auto_command};
 use enroll::{
-    apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
-    EnrollCommandInput,
+    apply_materialized_lease, apply_materialized_lease_with_selection, enroll_or_import_account,
+    has_local_materialized_file, EnrollCommandInput,
 };
 use format::{
     account_display_state, account_email_metadata, account_provider_email,
@@ -44,7 +44,7 @@ use crate::cloud::client::{
 };
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
-    StateUpdate,
+    SaveLeaseMetadataOptions, StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -242,7 +242,27 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
             lease_obj.insert("auto_rotate".to_string(), Value::Bool(false));
         }
     }
-    apply_materialized_lease(&normalized_reply, input.env, None)?;
+    // The lease reply may omit the seat state. The account was already
+    // resolved and validated from the Cloud list for this command, so carry
+    // that selection-time state (and the pin intent derived from it) instead
+    // of letting the reply default to `ready` or reusing an older entry.
+    // Only when the reply actually leased the selected account: a different
+    // seat must not inherit this selection's pin.
+    let selection_state = if reply_acc_id == acc_id {
+        account
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let selection = SaveLeaseMetadataOptions {
+        selection_state: selection_state.map(str::to_string),
+        cooling_pin: selection_state.map(|state| state == "cooling"),
+        ..Default::default()
+    };
+    apply_materialized_lease_with_selection(&normalized_reply, input.env, None, &selection)?;
     let synced = read_cloud_accounts_state(input.env);
     let mut all_providers: Vec<String> = Vec::new();
     for a in resolved.accounts() {
@@ -271,12 +291,19 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
         None,
     );
 
-    let final_acc = reply_acc.unwrap_or(account);
+    let final_acc = normalized_reply.get("account").unwrap_or(account);
     let final_label = final_acc
         .get("label")
         .and_then(Value::as_str)
         .unwrap_or(acc_label);
-    let cooling_note = if final_acc.get("state").and_then(Value::as_str) == Some("cooling") {
+    // The reply may omit the seat state; the resolved selection still knows it.
+    let final_state = final_acc
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(selection_state)
+        .unwrap_or("");
+    let cooling_note = if final_state == "cooling" {
         " (pinned while cooling)"
     } else {
         ""

@@ -426,7 +426,8 @@ pub fn render_accounts_table(
             None => MISSING.to_string(),
         };
         let mut groups: BTreeMap<(usize, &str), Vec<TableAccount<'_>>> = BTreeMap::new();
-        let mut cooling_selections: Vec<(String, String)> = Vec::new();
+        // provider, label, deliberate pin (vs merely selected before cooling)
+        let mut cooling_selections: Vec<(String, String, bool)> = Vec::new();
         for account in accounts {
             let provider = account_text(account, "provider").unwrap_or("-");
             let provider_rank = PROVIDERS
@@ -460,7 +461,10 @@ pub fn render_accounts_table(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
             if selected_cooling {
-                cooling_selections.push((provider.to_string(), label.clone()));
+                let deliberate_pin = active.is_some_and(|entry| {
+                    entry.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true)
+                });
+                cooling_selections.push((provider.to_string(), label.clone(), deliberate_pin));
             }
             groups
                 .entry((provider_rank, provider))
@@ -667,7 +671,7 @@ pub fn render_accounts_table(
             String::new(),
             "* = seat in use or selected on this machine   % = quota left   RC = reset credits left   times are your time zone".to_string(),
         ]);
-        for (provider, label) in &cooling_selections {
+        for (provider, label, deliberate_pin) in &cooling_selections {
             let clean_provider = redact_secrets(&sanitize_status_text(Some(provider)), &[])
                 .trim()
                 .to_string();
@@ -677,14 +681,20 @@ pub fn render_accounts_table(
             } else {
                 format!("pdd accounts sync --provider {clean_provider}")
             };
-            lines.push(format!(
-                "Cooling seat \"{}\" is selected with auto-rotate off; run `{command}` to switch to a ready seat.",
-                if clean_label.is_empty() {
-                    "?"
-                } else {
-                    clean_label.as_str()
-                }
-            ));
+            let shown = if clean_label.is_empty() {
+                "?"
+            } else {
+                clean_label.as_str()
+            };
+            if *deliberate_pin {
+                lines.push(format!(
+                    "Cooling seat \"{shown}\" is deliberately pinned; plain `pdd codex` stays on it. Run `pdd accounts use <seat>` to switch, or `{command}` to clear the pin."
+                ));
+            } else {
+                lines.push(format!(
+                    "Cooling seat \"{shown}\" is selected with auto-rotate off; run `{command}` to switch to a ready seat."
+                ));
+            }
         }
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
@@ -784,6 +794,17 @@ mod tests {
         assert!(out.lines().any(|l| l.starts_with("* seat-a")));
         assert!(out.contains("Cooling seat \"seat-a\" is selected with auto-rotate off"));
         assert!(out.contains("pdd accounts sync --provider codex"));
+
+        // An explicit cooling selection carries the marker: the hint must not
+        // suggest discarding a deliberate pin with sync.
+        let mut pinned = Map::new();
+        pinned.insert(
+            "codex".to_string(),
+            json!({ "account_id": "seat-a", "auto_rotate": false, "pinned_while_cooling": true }),
+        );
+        let out = render_accounts_table(&accounts, &[], &pinned, &BTreeMap::new(), 0, false);
+        assert!(out.contains("Cooling seat \"seat-a\" is deliberately pinned"));
+        assert!(out.contains("pdd accounts use <seat>"));
 
         // Rotation enabled (or unrecorded) is not a selection: keep the old
         // behavior of hiding cooling seats.

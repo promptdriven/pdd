@@ -316,6 +316,33 @@ pub fn apply_materialized_lease(
     env: &BTreeMap<String, String>,
     now_ms: Option<i64>,
 ) -> Result<(), CloudAccountsError> {
+    apply_materialized_lease_with_selection(
+        lease_reply,
+        env,
+        now_ms,
+        &SaveLeaseMetadataOptions::default(),
+    )
+}
+
+/// Materialize a lease while carrying validated selection context into
+/// `accounts-state.json`: the resolved seat state (used only when the reply
+/// omits it) and an explicit cooling-selection intent from `pdd accounts use`.
+pub fn apply_materialized_lease_with_selection(
+    lease_reply: &Value,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+    selection: &SaveLeaseMetadataOptions,
+) -> Result<(), CloudAccountsError> {
+    fn save(
+        lease_reply: &Value,
+        env: &BTreeMap<String, String>,
+        selection: &SaveLeaseMetadataOptions,
+        mut opts: SaveLeaseMetadataOptions,
+    ) {
+        opts.selection_state = selection.selection_state.clone();
+        opts.cooling_pin = selection.cooling_pin;
+        save_active_lease_metadata(lease_reply, env, &opts);
+    }
     let saved = read_cloud_accounts_state(env);
     let provider = lease_reply
         .pointer("/account/provider")
@@ -360,10 +387,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(mat.managed_codex_gateway()),
                     codex_gateway_url: Some(mat.codex_gateway_url().map(String::from)),
@@ -385,10 +413,11 @@ pub fn apply_materialized_lease(
                 now_ms,
             )?;
             stop_codex_app_server_daemon(mat.codex_home(), env, None);
-            save_active_lease_metadata(
+            save(
                 lease_reply,
                 env,
-                &SaveLeaseMetadataOptions {
+                selection,
+                SaveLeaseMetadataOptions {
                     materialized_local: Some(true),
                     managed_codex_gateway: Some(false),
                     codex_gateway_url: Some(None),
@@ -403,10 +432,11 @@ pub fn apply_materialized_lease(
 
     if provider == "claude" {
         let mat = materialize_local_claude_auth(lease, env)?;
-        save_active_lease_metadata(
+        save(
             lease_reply,
             env,
-            &SaveLeaseMetadataOptions {
+            selection,
+            SaveLeaseMetadataOptions {
                 materialized_local: Some(true),
                 managed_base_url: Some(mat.managed_base_url()),
                 now_ms,

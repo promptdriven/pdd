@@ -100,6 +100,7 @@ retried blindly). Automated Autopilot pool selection still defaults to `reset: "
   `leased_at`, `expires_at`, `last_refresh_at`, `access_token_expires_at`,
   `delivery_mode`, `anthropic_base_url`, `managed_anthropic_base_url`,
   `codex_gateway_url`, `managed_codex_gateway`, `previous_codex_model_provider`,
+  `auto_rotate`, `pinned_while_cooling`,
   `five_hour_used_percent`, `five_hour_reset_at`, `weekly_used_percent`,
   `weekly_reset_at`, plus optional non-secret `plan`, `billing_status`,
   `billing_issue_message`, `reset_credits_available`, and

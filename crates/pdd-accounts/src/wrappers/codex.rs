@@ -1208,7 +1208,8 @@ fn pinned_cooling_label_from_active(active: Option<&Map<String, Value>>) -> Opti
     // `auto_rotate: false` is also what a seat selected while it was ready
     // leaves behind when it later cools. Only an explicit cooling pin from
     // `pdd accounts use <cooling seat>` may divert a plain launch away from
-    // ready-account selection.
+    // ready-account selection. A missing, false, null, or non-boolean marker
+    // is never a pin.
     let explicitly_pinned =
         active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
     if is_cooling && no_auto && explicitly_pinned {
@@ -1221,6 +1222,17 @@ fn pinned_cooling_label_from_active(active: Option<&Map<String, Value>>) -> Opti
     } else {
         None
     }
+}
+
+/// The seat a launch pins to: an explicit `--account` always wins, otherwise
+/// only a deliberately recorded cooling pin diverts a plain launch.
+fn launch_pin_label(
+    preferred_account: Option<&str>,
+    active: Option<&Map<String, Value>>,
+) -> Option<String> {
+    preferred_account
+        .map(str::to_string)
+        .or_else(|| pinned_cooling_label_from_active(active))
 }
 
 fn run_codex(
@@ -1418,17 +1430,12 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         return code;
     }
 
-    let pinned_cooling_label = if parsed.preferred_account.is_none() {
-        pinned_cooling_label_from_active(read_cloud_accounts_state(env).active_for("codex"))
-    } else {
-        None
+    let effective_pinned_label = match parsed.preferred_account.as_deref() {
+        Some(label) => Some(label.to_string()),
+        None => launch_pin_label(None, read_cloud_accounts_state(env).active_for("codex")),
     };
-    let effective_pinned_label = parsed
-        .preferred_account
-        .as_deref()
-        .or(pinned_cooling_label.as_deref());
     let session = match effective_pinned_label {
-        Some(label) => acquire_pinned_codex_session(label, cwd, env),
+        Some(label) => acquire_pinned_codex_session(&label, cwd, env),
         None => acquire_shared_codex_session(cwd, env, Some(codex_bin)),
     };
 
@@ -1593,5 +1600,58 @@ mod tests {
         }));
         assert_eq!(pinned_cooling_label_from_active(Some(&unlabeled)), None);
         assert_eq!(pinned_cooling_label_from_active(None), None);
+    }
+
+    #[test]
+    fn malformed_or_incomplete_markers_are_never_pins() {
+        for marker in [json!("true"), json!(1), json!(null), json!(false)] {
+            let entry = active(json!({
+                "account_id": "a", "label": "a", "state": "cooling",
+                "auto_rotate": false, "pinned_while_cooling": marker
+            }));
+            assert_eq!(pinned_cooling_label_from_active(Some(&entry)), None);
+        }
+        // A marker without a confirmed cooling state, rotation off, or label is ignored.
+        let no_state = active(json!({
+            "account_id": "a", "label": "a",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&no_state)), None);
+        let no_rotation = active(json!({
+            "account_id": "a", "label": "a", "state": "cooling",
+            "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&no_rotation)), None);
+    }
+
+    // These mirror the four launch integration cases that need a Unix symlink
+    // privilege on Windows, at the pure decision layer.
+    #[test]
+    fn launch_decision_matrix() {
+        let inherited_cooling = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false
+        }));
+        assert_eq!(
+            launch_pin_label(None, Some(&inherited_cooling)),
+            None,
+            "a seat selected while ready and later cooled must not pin"
+        );
+
+        let deliberate_pin = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(
+            launch_pin_label(None, Some(&deliberate_pin)),
+            Some("cool-1".to_string()),
+            "an explicit cooling pin stays selected"
+        );
+
+        // Explicit --account wins even over a saved cooling pin.
+        assert_eq!(
+            launch_pin_label(Some("other-2"), Some(&deliberate_pin)),
+            Some("other-2".to_string())
+        );
     }
 }

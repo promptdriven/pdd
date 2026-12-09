@@ -7,7 +7,7 @@
 //!   it leases a different account without an explicit `auto_rotate` field.
 //! - `pdd accounts` shows a cooling selection and how to clear it.
 
-use pdd_accounts::cli::status_sync::reconcile_listed_state;
+use pdd_accounts::cli::status_sync::{reconcile_listed_state, sync_state_after_account_removal};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput};
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_accounts::wrappers::codex::run_pdd_codex_cli;
@@ -584,4 +584,254 @@ fn reconcile_clears_cooling_pin_once_seat_is_ready_again() {
         Some(&Value::Null),
         "a recovered seat must drop the cooling pin marker: {active:?}"
     );
+}
+
+fn run_use(env: &BTreeMap<String, String>, cwd: &Path, label: &str) -> (i32, String) {
+    let res = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.use",
+        operands: &[label.to_string()],
+        options: &BTreeMap::new(),
+        cwd,
+        env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    (res.exit_code(), res.message().to_string())
+}
+
+fn leased_reply_without_state(account_id: &str) -> Value {
+    let mut reply = leased_reply(account_id, "cooling");
+    reply["account"].as_object_mut().unwrap().remove("state");
+    reply
+}
+
+#[test]
+fn use_records_pin_from_resolved_state_when_lease_reply_omits_state() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud_server(|method, path, _body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (200, json!({ "accounts": [account("cool-1", "cooling")] }));
+        }
+        if method == "POST" && path == "/v1/accounts/lease" {
+            return (200, leased_reply_without_state("cool-1"));
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+    let (code, message) = run_use(&env, &cwd, "cool-1");
+    assert_eq!(code, 0, "message={message}");
+    assert!(message.contains("(pinned while cooling)"), "{message}");
+
+    let saved = read_cloud_accounts_state(&env);
+    let active = saved.active_for("codex").expect("active codex");
+    assert_eq!(active.get("state").and_then(Value::as_str), Some("cooling"));
+    assert_eq!(
+        active.get("auto_rotate").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        active.get("pinned_while_cooling").and_then(Value::as_bool),
+        Some(true),
+        "the resolved cooling selection must record the pin: {active:?}"
+    );
+}
+
+#[test]
+fn use_ready_seat_with_reply_state_omitted_does_not_pin() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud_server(|method, path, _body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (200, json!({ "accounts": [account("ready-2", "ready")] }));
+        }
+        if method == "POST" && path == "/v1/accounts/lease" {
+            let mut reply = leased_reply("ready-2", "ready");
+            reply["account"].as_object_mut().unwrap().remove("state");
+            reply["lease"]
+                .as_object_mut()
+                .unwrap()
+                .remove("auto_rotate");
+            return (200, reply);
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+    let (code, message) = run_use(&env, &cwd, "ready-2");
+    assert_eq!(code, 0, "message={message}");
+    assert!(!message.contains("pinned while cooling"), "{message}");
+
+    let saved = read_cloud_accounts_state(&env);
+    let active = saved.active_for("codex").expect("active codex");
+    assert_eq!(active.get("state").and_then(Value::as_str), Some("ready"));
+    assert_eq!(
+        active.get("pinned_while_cooling").and_then(Value::as_bool),
+        Some(false)
+    );
+}
+
+#[test]
+fn use_switching_to_ready_seat_clears_previous_cooling_pin() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud_server(|method, path, _body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({ "accounts": [account("cool-1", "cooling"), account("ready-2", "ready")] }),
+            );
+        }
+        if method == "POST" && path == "/v1/accounts/lease" {
+            return (200, leased_reply("ready-2", "ready"));
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "cool-1", "label": "cool-1", "provider": "codex",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
+        }),
+    );
+    let (code, message) = run_use(&env, &cwd, "ready-2");
+    assert_eq!(code, 0, "message={message}");
+
+    let saved = read_cloud_accounts_state(&env);
+    let active = saved.active_for("codex").expect("active codex");
+    assert_eq!(
+        active.get("account_id").and_then(Value::as_str),
+        Some("ready-2")
+    );
+    assert_eq!(
+        active.get("pinned_while_cooling").and_then(Value::as_bool),
+        Some(false),
+        "switching accounts must not inherit the old pin: {active:?}"
+    );
+}
+
+#[test]
+fn reconcile_keeps_cooling_pin_while_seat_still_cools() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = base_env(&home, "http://127.0.0.1:9");
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "cool-1", "label": "cool-1", "provider": "codex",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
+        }),
+    );
+    let current = read_cloud_accounts_state(&env);
+    let (_, updated) = reconcile_listed_state(
+        &[account("cool-1", "cooling")],
+        &current,
+        &env,
+        Some(1_800_000_000_000),
+    );
+    let active = updated.active_for("codex").expect("active codex");
+    assert_eq!(
+        active.get("pinned_while_cooling").and_then(Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn reconcile_ready_to_cooling_does_not_create_a_pin() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = base_env(&home, "http://127.0.0.1:9");
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "ready-2", "label": "ready-2", "provider": "codex",
+            "state": "ready", "auto_rotate": false,
+        }),
+    );
+    let current = read_cloud_accounts_state(&env);
+    let (_, updated) = reconcile_listed_state(
+        &[account("ready-2", "cooling")],
+        &current,
+        &env,
+        Some(1_800_000_000_000),
+    );
+    let active = updated.active_for("codex").expect("active codex");
+    assert_eq!(active.get("state").and_then(Value::as_str), Some("cooling"));
+    assert_eq!(
+        active.get("pinned_while_cooling"),
+        Some(&Value::Null),
+        "cooling after a ready selection must not become a pin: {active:?}"
+    );
+}
+
+#[test]
+fn reconcile_drops_entry_when_account_is_removed() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = base_env(&home, "http://127.0.0.1:9");
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "cool-1", "label": "cool-1", "provider": "codex",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
+        }),
+    );
+    let current = read_cloud_accounts_state(&env);
+    let (_, updated) = reconcile_listed_state(&[], &current, &env, Some(1_800_000_000_000));
+    assert!(updated.active_for("codex").is_none());
+}
+
+#[test]
+fn account_removal_drops_the_cooling_pin_entry() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = base_env(&home, "http://127.0.0.1:9");
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "cool-1", "label": "cool-1", "provider": "codex",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
+        }),
+    );
+    sync_state_after_account_removal(&account("cool-1", "cooling"), &[], &env);
+    let saved = read_cloud_accounts_state(&env);
+    assert!(saved.active_for("codex").is_none());
+}
+
+#[test]
+fn malformed_marker_is_not_a_pin_in_state() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = base_env(&home, "http://127.0.0.1:9");
+    seed_active_codex(
+        &env,
+        json!({
+            "account_id": "cool-1", "label": "cool-1", "provider": "codex",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": "true",
+        }),
+    );
+    let saved = read_cloud_accounts_state(&env);
+    let active = saved.active_for("codex").expect("active codex");
+    assert_eq!(active.get("pinned_while_cooling"), Some(&Value::Null));
 }
