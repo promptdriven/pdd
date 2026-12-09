@@ -194,6 +194,53 @@ impl Lease {
         }
     }
 
+    fn summary<'a>(&self, accounts: &'a [Value]) -> Option<&'a Value> {
+        accounts.iter().find(|acc| {
+            acc["provider"] == "agy"
+                && ((!self.account_id.is_empty()
+                    && acc["account_id"].as_str() == Some(self.account_id.as_str()))
+                    || (!self.label.is_empty()
+                        && acc["label"].as_str() == Some(self.label.as_str())))
+        })
+    }
+
+    fn display_label<'a>(
+        &'a self,
+        summary: Option<&'a Value>,
+        fallback: Option<&'a str>,
+    ) -> &'a str {
+        if !self.label.is_empty() {
+            self.label.as_str()
+        } else if let Some(fb) = fallback.filter(|s| !s.is_empty()) {
+            fb
+        } else {
+            summary
+                .and_then(|a| a["label"].as_str())
+                .unwrap_or(&self.account_id)
+        }
+    }
+
+    fn gemini_fallback_notice(&self, summary: Option<&Value>) -> String {
+        let label = self.display_label(summary, None);
+        let pct = summary
+            .and_then(|a| extract_group_quota(a, AgyModelGroup::ClaudeGpt).effective_left_pct());
+        format_gemini_fallback_notice(label, pct)
+    }
+
+    fn pinned_depleted_warning(
+        &self,
+        summary: Option<&Value>,
+        pinned_label: &str,
+        target_group: AgyModelGroup,
+    ) -> Option<String> {
+        let acc = summary?;
+        let quota = extract_group_quota(acc, target_group);
+        quota.is_depleted().then(|| {
+            let label = self.display_label(Some(acc), Some(pinned_label));
+            format_pinned_depleted_warning(label, target_group, quota.effective_left_pct())
+        })
+    }
+
     fn invalidate_file(lease_path: &Path) -> Result<(), CloudAccountsError> {
         if let Some(mut lease) = read_json::<Self>(lease_path) {
             if !lease.invalidated {
@@ -419,14 +466,6 @@ fn find_shared_lease(
     }
 }
 
-fn find_account_summary<'a>(accounts: &'a [Value], id: &str, label: &str) -> Option<&'a Value> {
-    accounts.iter().find(|acc| {
-        acc["provider"] == "agy"
-            && ((!id.is_empty() && acc["account_id"].as_str() == Some(id))
-                || (!label.is_empty() && acc["label"].as_str() == Some(label)))
-    })
-}
-
 fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> Option<Vec<Value>> {
     list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0))
         .ok()
@@ -476,19 +515,7 @@ fn join(
                 if let Some(accounts) = lookup.accounts.as_deref() {
                     let plan = select_agy_candidate(accounts, None, pinned_default_id.as_deref());
                     if plan.used_gemini_fallback {
-                        let summary =
-                            find_account_summary(accounts, &lease.account_id, &lease.label);
-                        let label = if !lease.label.is_empty() {
-                            lease.label.as_str()
-                        } else {
-                            summary
-                                .and_then(|a| a["label"].as_str())
-                                .unwrap_or(&lease.account_id)
-                        };
-                        let pct = summary.and_then(|a| {
-                            extract_group_quota(a, AgyModelGroup::ClaudeGpt).effective_left_pct()
-                        });
-                        notice = Some(format_gemini_fallback_notice(label, pct));
+                        notice = Some(lease.gemini_fallback_notice(lease.summary(accounts)));
                     }
                 }
             }
@@ -571,37 +598,13 @@ fn join(
             };
             let summary = accounts
                 .as_deref()
-                .and_then(|list| find_account_summary(list, &lease.account_id, &lease.label))
+                .and_then(|list| lease.summary(list))
                 .or_else(|| reply.get("account").filter(|a| a.is_object()));
             if let Some(pinned_label) = preferred {
                 let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
-                if let Some(acc) = summary {
-                    let quota = extract_group_quota(acc, target_group);
-                    if quota.is_depleted() {
-                        let shown_label = if !lease.label.is_empty() {
-                            lease.label.as_str()
-                        } else {
-                            pinned_label
-                        };
-                        notice = Some(format_pinned_depleted_warning(
-                            shown_label,
-                            target_group,
-                            quota.effective_left_pct(),
-                        ));
-                    }
-                }
+                notice = lease.pinned_depleted_warning(summary, pinned_label, target_group);
             } else if used_gemini_fallback {
-                let shown_label = if !lease.label.is_empty() {
-                    lease.label.as_str()
-                } else {
-                    summary
-                        .and_then(|a| a["label"].as_str())
-                        .unwrap_or(&lease.account_id)
-                };
-                let pct = summary.and_then(|a| {
-                    extract_group_quota(a, AgyModelGroup::ClaudeGpt).effective_left_pct()
-                });
-                notice = Some(format_gemini_fallback_notice(shown_label, pct));
+                notice = Some(lease.gemini_fallback_notice(summary));
             }
             (group, lease, true)
         };
