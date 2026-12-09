@@ -8,12 +8,53 @@ use crate::core::types::{
 use pdd_infra::fs_safe::{
     is_path_at_or_inside, read_json_object_quiet, resolve_pdd_state_base, write_atomic_private,
 };
-use pdd_infra::redact::{remember_secret, remember_secrets_from_json};
+use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+fn strip_ansi_and_collapse(raw: &str) -> String {
+    static CSI: OnceLock<Regex> = OnceLock::new();
+    let stripped = CSI
+        .get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("csi"))
+        .replace_all(raw, "");
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_valid_email_shape(email: &str) -> bool {
+    static EMAIL: OnceLock<Regex> = OnceLock::new();
+    let shape =
+        EMAIL.get_or_init(|| Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").expect("email shape"));
+    email.chars().count() <= 254
+        && !email.chars().any(char::is_control)
+        && shape.is_match(email)
+        && redact_secrets(email, &[]) == email
+}
+
+pub(crate) fn normalize_provider_email(raw: &str) -> Option<String> {
+    let email = strip_ansi_and_collapse(raw).to_lowercase();
+    has_valid_email_shape(&email).then_some(email)
+}
+
+pub(crate) fn account_provider_email(account: &Value) -> Option<String> {
+    if account.get("is_owner").and_then(Value::as_bool) == Some(false)
+        || account.get("revoked").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    normalize_provider_email(account.get("provider_email")?.as_str()?)
+}
+
+fn account_email_metadata(account: &Value) -> Option<Value> {
+    account.get("provider_email")?;
+    Some(account_provider_email(account).map_or(Value::Null, Value::String))
+}
 
 pub(in crate::cloud) fn accounts_state_path(env: &BTreeMap<String, String>) -> PathBuf {
     resolve_pdd_state_base(env).join("accounts-state.json")
@@ -170,6 +211,16 @@ fn normalize_active_entry(provider: &str, entry: &Map<String, Value>) -> Value {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    if let Some(email) = entry.get("provider_email") {
+        let email = email
+            .as_str()
+            .filter(|_| entry.get("is_owner").and_then(Value::as_bool) != Some(false))
+            .and_then(normalize_provider_email);
+        out.insert(
+            "provider_email".to_string(),
+            email.map_or(Value::Null, Value::String),
+        );
+    }
     for key in [
         "plan",
         "billing_status",
@@ -445,6 +496,47 @@ pub fn write_cloud_accounts_state(
     );
     write_atomic_private(&accounts_state_path(env), text.as_bytes(), 0o700, 0o600)?;
     Ok(state)
+}
+
+pub(crate) fn record_account_sign_in(account: &Value, env: &BTreeMap<String, String>, now_ms: i64) {
+    let Some(account_id) = account["account_id"].as_str() else {
+        return;
+    };
+    let current = read_cloud_accounts_state(env);
+    let mut reauth = current.reauth.clone();
+    let cleared = reauth.remove(account_id).is_some();
+    let mut active = current.active.clone();
+    let mut email_changed = false;
+    if let (Some(entry), Some(email)) = (
+        account["provider"]
+            .as_str()
+            .and_then(|provider| active.get_mut(provider)),
+        account_email_metadata(account),
+    ) {
+        if entry["account_id"].as_str() == Some(account_id)
+            && entry.get("provider_email") != Some(&email)
+        {
+            if email.is_string() {
+                entry["is_owner"] = Value::Bool(true);
+            }
+            entry["provider_email"] = email;
+            email_changed = true;
+        }
+    }
+    if cleared || email_changed {
+        let _ = write_cloud_accounts_state(
+            &StateUpdate {
+                enrolled: current.enrolled,
+                providers: current.providers,
+                active,
+                cooling: current.cooling,
+                reauth: Some(reauth),
+                managed_claude_token_hashes: Some(current.managed_claude_token_hashes),
+            },
+            env,
+            Some(now_ms),
+        );
+    }
 }
 
 pub fn mark_local_account_reauth_required(
@@ -734,8 +826,11 @@ pub fn save_active_lease_metadata(
         })
     });
 
+    let summary_email = lease_reply.get("account").and_then(account_email_metadata);
     let is_owner: Option<bool> = acc.get("is_owner").and_then(Value::as_bool).or_else(|| {
-        if acc.get("shared").and_then(Value::as_bool) == Some(true) {
+        if summary_email.as_ref().is_some_and(Value::is_string) {
+            Some(true)
+        } else if acc.get("shared").and_then(Value::as_bool) == Some(true) {
             Some(false)
         } else {
             prev.filter(|p| p.get("account_id").and_then(Value::as_str) == Some(account_id))
@@ -807,6 +902,17 @@ pub fn save_active_lease_metadata(
             "weekly_reset_at": acc.get("weekly_reset_at").and_then(Value::as_str),
         }),
     );
+
+    let same_account =
+        prev.filter(|entry| entry.get("account_id").and_then(Value::as_str) == Some(account_id));
+    let email = summary_email.or_else(|| {
+        (is_owner != Some(false))
+            .then(|| same_account?.get("provider_email").cloned())
+            .flatten()
+    });
+    if let Some(email) = email {
+        next_active[provider]["provider_email"] = email;
+    }
 
     let mut next_cooling = current.cooling.clone();
     next_cooling.remove(provider);

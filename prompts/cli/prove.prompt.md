@@ -4,6 +4,8 @@ Own `src/core/prove.mjs`, `src/core/verify-paths.mjs`, and `src/core/gate/prove-
 
 ## Domain decisions
 
+- **Formal command evidence:** Run the merge-base trusted formal phase even when `changedSurfaces` is empty. Use the concrete test files and binding decisions from [Formal verification](formal-verify.prompt.md) for the receipt and outcome. A passing standalone model or command without attributable code verification yields `Not proved`; the existing trust checks apply before any formal subprocess runs.
+
 | Condition | Outcome | Exit |
 |---|---|---|
 | Invalid CLI arguments (`--timeout` out of `1..120`, missing `--test`/`--expect`, or outside a Git repository) | `Failed` | `2` |

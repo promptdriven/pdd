@@ -10,12 +10,14 @@ use std::sync::OnceLock;
 
 mod cargo;
 mod eval;
+mod jvm;
 mod subprocess;
 #[cfg(test)]
 mod tests;
 
-pub(super) use cargo::resolve_rust_production_imports;
+pub(super) use cargo::{cargo_test_targets, resolve_rust_production_imports};
 use eval::*;
+pub(super) use jvm::{jvm_source_class, resolve_jvm_production_imports};
 pub(super) use subprocess::resolve_subprocess_production_targets;
 const JS_RESOLVE_EXTS: &[&str] = &[
     "",
@@ -472,6 +474,10 @@ pub(super) fn detect_language(file_path: &str) -> &'static str {
         "go"
     } else if file_path.to_ascii_lowercase().ends_with(".rs") {
         "rust"
+    } else if file_path.ends_with(".java") {
+        "java"
+    } else if file_path.ends_with(".kt") {
+        "kotlin"
     } else {
         "other"
     }
