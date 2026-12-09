@@ -4,6 +4,7 @@ pub mod polyglot;
 pub mod runner;
 mod script_trust;
 pub mod stuck_watch;
+pub mod verify_lock;
 
 pub use formal::{
     discover_formal_scope, inspect_formal_file_binding, is_production_code_file,
