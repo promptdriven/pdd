@@ -2,13 +2,25 @@
 
 A UI screen is a prompt in plain prose plus a realistic `.ui.svg` mockup. The prose says what the screen does. The mockup shows how it looks. The runtime writes the HTML and CSS. Backends, APIs, CLIs and daemons have no screen. For a complete example, see [examples/ui-screen-snake](https://github.com/promptdriven/pdd/tree/main/examples/ui-screen-snake).
 
-## 1. Write the screen in prose
+## 1. Write the screen in plain prose + one Controls table
 
-- Say what the person sees at first open and in every other state, and what each control does. Use exact words and numbers.
-- Name each state field and HTML id that the Story checks. A check also matches the HTML tag, so name it: "the score is a span with id `score`".
-- Give every action a button. A key can repeat it. Name keys by browser name, such as `ArrowUp`, `Enter`, `Escape` or `p`.
-- When the screen spawns, picks or orders items that can vary (where a new item goes, generated ids, ties), state the exact deterministic rule in the prose, or accept a seed or fixed input in test mode. Otherwise, check the invariant in the scenario (for example, "one new item in an empty slot"), not a hard-coded random position.
-- Give each separate screen its own prompt and mockup. List the other screen prompts under `## Dependencies` of the first screen.
+- **Why first:** Open right under `# Title` with 2–3 sentences stating what the person does on this screen and why its layout or guardrails matter, followed immediately by `## Appearance` with the `.ui.svg` view(s).
+- **Behavior in visible labels only:** Describe what the person sees at first open and in every other state, and what happens when they tap, type, or submit. Refer to controls by their **visible label** (e.g., *"Clicking **New Game** resets the board"* or *"Submitting **Link computer** without checking **I understand** shows the warning"*). Keep **zero CSS selector soup** (`button#open-item-<id>`, `form#pairing-form`, `h1#screen-title`) and **zero code expressions** (`===`, `!==`, `fields.x === "yes"`) inside behavior prose.
+- **One compact Controls table at the bottom:** List every Story-checked HTML element and state hook once at the end of the screen prompt (include the HTML tag because Story checks match tag + id):
+
+```markdown
+## Controls
+
+| Control | Tag#id | State / Action |
+|---|---|---|
+| Status line | `p#status` | Shows `"Player X's turn"`, `"Player O's turn"`, winner, or `"Draw!"` |
+| Board squares | `button#cell-0` .. `button#cell-8` | Places current mark on click |
+| New Game | `button#new-game` | Clears the board and resets turn to `X` |
+```
+
+- Give every action a button; a key may repeat it (name keys by browser name: `ArrowUp`, `Enter`, `Escape`, `p`).
+- When the screen spawns, picks, or orders items that can vary, state the exact deterministic rule in prose or accept a seed/fixed input in test mode (otherwise assert the invariant in the scenario, not a random slot).
+- Give each separate screen its own prompt and mockup; list sibling screen prompts under `## Dependencies` of the first screen.
 
 ## 2. Timers
 

@@ -69,35 +69,41 @@ A prompt holds the rules for one module:
 ```markdown
 # Tic-Tac-Toe
 
-Own the Tic-Tac-Toe game state and screen.
+Own the Tic-Tac-Toe game state and screen for two players sharing one device.
+
+**Why these rules exist:** Sharing one screen makes accidental double-taps and post-game clicks easy, so the board enforces strict turn order, ignores filled squares, and locks immediately on a win or draw.
 
 ## Appearance
 
 ![Empty board, X to play](views/board__stacked.ui.svg)
 
-## Domain decisions
+## Rules
 
 - The board has 9 squares (`0` to `8`, left-to-right, top-to-bottom), initially empty.
 - Player `X` always goes first. Turns alternate between `X` and `O`.
 - Clicking a filled square or clicking any square after a win or draw does nothing.
 - Winning lines are the 3 rows, 3 columns, and 2 diagonals. When a move completes a line, highlight the 3 winning squares and stop accepting board moves.
-- When all 9 squares are filled with no winning line, show "Draw!".
+- When all 9 squares are filled with no winning line, show `"Draw!"`.
 - Clicking **New Game** clears the board and sets the turn back to `X`.
 
-## Screen
+## Controls
 
-- Show the status in a paragraph with id `status`: `"Player X's turn"`, `"Player O's turn"`, `"Player X wins!"`, `"Player O wins!"` or `"Draw!"`.
-- Show the 9 squares as buttons with ids `cell-0` to `cell-8`. Show a `"New Game"` button with id `new-game` below the board.
+| Control | Tag#id | State / Action |
+|---|---|---|
+| Status line | `p#status` | Shows `"Player X's turn"`, `"Player O's turn"`, `"Player X wins!"`, `"Player O wins!"`, or `"Draw!"` |
+| Board squares | `button#cell-0` .. `button#cell-8` | Places current mark on click |
+| New Game | `button#new-game` | Clears the board and resets turn to `X` |
 ```
 
 A good prompt:
 
-- **Says what and why, not how.** State the rules; let your agent choose internal helpers and data structures.
+- **Says why first, and shows inputs and outputs first.** Open with 2–3 sentences explaining why the module exists, then put an at-a-glance inputs and outputs summary near the top (linking shared contracts instead of repeating fields).
+- **Says what, never how.** State observable rules in plain English — zero pseudocode (`===`, `if`/`else`), zero storage-driver plumbing, and let your agent choose internal helpers and data structures.
 - **Uses exact values.** Name units, defaults, error text, and empty/missing/zero behavior.
 - **Uses exact public names.** Match operation names and input and output field names to the Story's tests.
 - **Owns one module completely.** Most prompts are 40 to 120 lines.
 - **Keeps each rule in one place.** Link peer prompts instead of copying rules.
-- **Clarifies branching and state transitions.** Use a compact Markdown table or a Mermaid `flowchart TD` diagram when it makes precedence clearer.
+- **Clarifies states and branching.** Use a compact Markdown table when an operation has 4 or more branches or guards. Mermaid stays in `product/architecture.md` and `contracts/<topic>.md`; inside a `.prompt.md`, add an optional tiny `stateDiagram-v2` only for a genuine multi-state lifecycle.
 
 <details>
 <summary>Non-UI example: a tiny CLI Story</summary>
@@ -181,9 +187,9 @@ Your agent writes these cases in `tests/<slug>.json` and shows you a plain summa
 
 When your agent pauses before coding, check five things:
 
-1. **Is every rule your decision?** If the agent guessed a product choice, correct it.
-2. **Are expected results exact?** Check wording, numbers, units, and error messages.
-3. **Are failure cases covered?** Invalid input must leave state clean and show the right message.
+1. **Can you read why, inputs, and outputs on the first screen?** If the purpose or I/O is buried under plumbing, ask your agent to tighten it.
+2. **Is every rule your decision?** If the agent guessed a product choice, correct it.
+3. **Are expected results and failure cases exact?** Check wording, numbers, units, error messages, and unchanged state on refusal.
 4. **Try it with your hands.** Run `pdd .` (or `pdd prompts/<app>.prompt.md`) and click through the live preview.
 5. **Is the scope small?** One Story covers one clear user loop.
 

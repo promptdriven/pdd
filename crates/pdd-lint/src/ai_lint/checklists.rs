@@ -102,10 +102,12 @@ Run only on brand-new prompts or oversized prompts (`> 350` lines). Flag only ma
 
 ## What to flag
 
-1. **Unreadable walls of prose:** Four or more sequential guards, permission branches, or state transitions packed into dense narrative paragraphs instead of a compact Markdown table or `flowchart TD` Mermaid diagram.
-2. **Verbatim duplicated rule blocks:** Repeated rule paragraphs, guard lists, or tables copy-pasted across sections of the same prompt instead of stated once and referenced.
-3. **Empty pass-through wrappers:** A shallow prompt whose sole job is forwarding identical inputs to one downstream prompt with no meaningful domain decisions of its own.
-4. **Overstuffed multi-domain prompt:** One oversized prompt mixing unrelated domain responsibilities that belong split along a clear seam.
+1. **Missing opening Why or buried inputs/outputs:** The prompt opens without explaining why the module exists, or buries public inputs and outputs below long prose instead of showing an at-a-glance summary near the top.
+2. **Storage driver plumbing or duplicated contract blobs:** A domain prompt writes generic storage-driver signatures (`store.load({ key: text }) -> { value: any }`), leaks pseudocode (`===`, `if`/`else`) or CSS selector soup into prose, or repeats multi-field contract shapes inline instead of linking `contracts/<topic>.md#entity`.
+3. **Unreadable walls of prose:** Four or more sequential guards, permission branches, or state transitions packed into dense narrative paragraphs instead of a compact Markdown table (or an optional tiny `stateDiagram-v2` for a genuine multi-state lifecycle).
+4. **Verbatim duplicated rule blocks:** Repeated rule paragraphs, guard lists, or tables copy-pasted across sections of the same prompt instead of stated once and referenced.
+5. **Empty pass-through wrappers:** A shallow prompt whose sole job is forwarding identical inputs to one downstream prompt with no meaningful domain decisions of its own.
+6. **Overstuffed multi-domain prompt:** One oversized prompt mixing unrelated domain responsibilities that belong split along a clear seam.
 
 ## Reporting rules
 

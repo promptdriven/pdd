@@ -1,66 +1,97 @@
 # Prompting guide
 
-Each owned production module has one canonical `.prompt.md` stating **what the module must do and why**: ownership, domain decisions, public operations, and consequential failure edges.
+Each owned production module has one canonical `.prompt.md` stating **what the module does and why** in plain English for humans first. Leave private helpers, internal data structures, and algorithms free within the required observable behavior.
 
-State domain rules clearly while leaving private helpers, internal data structures, and algorithms free within the required observable behavior.
+## 1. Human-first prompt craft
 
-## 1. Contract content and ownership
+**Never say HOW:** Write plain English for a human reader first. Keep zero pseudocode (`===`, `!==`, `&&`, `||`, `\n`-escaped templates, step-by-step `if`/`else` recipes), zero storage-driver signatures (`store.load({ key: text }) -> { value: any }`), and zero field-by-field `null`/`0` constructor recipes (put initial record defaults in `contracts/<topic>.md` entity tables).
 
-A module prompt covers three parts (small modules may combine them):
+Follow these six authoring habits (natural information order, **not** a rigid heading syntax):
 
-| Part | Required meaning | Placement |
-|---|---|---|
-| Domain decisions | Purpose, inputs, outcomes, guards, precedence, technical invariants (schema bounds, normalization, security invariants) and why rules exist | `## Domain decisions` near the top |
-| Public contract | Exact operation names, signatures, defaults, bindings, units, and input/output/error shapes | Beside the rule or in one named contract section |
-| Consequential operations | Evaluation order, port effects, and surviving state when a guard or dependency fails | Storage once in `## External ports`; order only where a person or test can see it, with the reason |
+1. **Why first:** Right under `# Title`, write 2–3 plain sentences stating what this module owns and *why* its key rules exist.
+2. **Inputs & outputs above the fold:** For multi-operation modules, open with a compact `## Operations at a glance` Markdown table (`Operation | Takes | Returns | What it does`) — this table is an advisory, forgiving authoring habit (never a hard lint gate) and replaces redundant `Input:`/`Output:` lines below each operation. Link shared contract types (`[OrderRequest](../../contracts/orders.md#orderrequest)`) instead of re-typing their fields; write inline typed shapes (`{ ok: boolean, error?: text }`) **only** when no linked contract type exists — **never both**.
+3. **Tables first; optional-only Mermaid:** Mermaid stays in `product/architecture.md` and `contracts/<topic>.md`. Inside `*.prompt.md`, write **no Mermaid by default** — use a compact Markdown table for 4 or more branches or guards. Add an optional tiny `stateDiagram-v2` **only** for genuine multi-state lifecycles (never for Inputs/Outputs, and never on UI screens, CLIs, 1-operation modules, simple CRUD, or `kind: native-only` specs). Diagrams illustrate the prose — never put a rule only in a diagram.
+4. **Observable outcomes & exact contract:** Name exact operation names, non-contract field names, units, error codes, and user-visible strings in backticks. Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs surviving state, and comparison values vs stored values. State shared state and cross-operation guards once.
+5. **One rule, one owner:** Keep one business rule in one canonical prompt and link it. Keep prompts cohesive (`40–120` lines typical, `<= 350` lines max; keep declarative wire/data fences `<= 15` lines in checkable prompts; never minify JSON/schemas or hide fixed typed catalogs inside opaque `"payload_json"` strings).
+6. **Outcomes, not imperative steps:** Write `"A returning customer keeps their account id"`, not `"look up by id; if found, update..."`.
 
-Make every observable input and output field, unit, and error shape explicit:
-
-- When linking a shared entity table or using an existing `$contract` schema, use it for field types and requiredness. State domain rules, invariants, ordering, and nonobvious semantics in prose.
-- Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
-- Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line, and never minify a schema to fit the 64 KiB cap; split the contract by topic instead. Never hide a fixed catalog of typed operations or records inside an opaque string field such as `"payload_json": {"type": "string"}`.
-- Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Write domain rules in plain English (what and why, not how). Keep typed shapes (such as `{ saved: boolean }`), field tables, and exact user-visible strings, commands, error text, and exit codes in backticks — they are the public contract. Do not put code logic in prose: no `===`, `!==`, `&&`, `||`, `\n`-escaped string templates, step-by-step `if`/`else` recipes, or pasted example value dumps.
-- Shape each operation human-first: open with one plain-English sentence of purpose and why, then crisp outcome bullets (not step-by-step plumbing), then the `Input:`, `Output:`, and `Calls:` lines neatly below. Keep the `## Public operations` (or `## Operations`) heading and one `` ### `op_name` `` heading per operation, with `Calls:` at the start of its own line in strict `<module>.<op>` form. Do not rename the section to `## Interface` (`Calls:` lines are checked under operations or ports headings).
-- State storage and shared guards once. In `## External ports`, name each world key, say that operations read a list and save the updated list back, and say that refusals return `ok: false` with `error` and write nothing — do not repeat `load`/`save` steps inside every rule. State cross-operation guards (such as active session checks or CLI defaults) once in `## Domain decisions`; individual operations may refer to them briefly (`"Signed-in phone only."`) and reuse linked contract types instead of re-typing 8-field inline JSON walls.
-- Name observable outcomes, not imperative steps (`"A returning person keeps their account id"`, not `"look up by id; if found, update..."`). For CLI or multi-outcome tables, name the first column `Case` or `Result`.
-- Aim for about 300 characters per bullet or paragraph. Use a compact Markdown table or Mermaid `flowchart TD` when an operation has 4 or more branches or states. Keep prompts crisp and cohesive (`~3–6` operations, `40–120` lines typical, `<= 350` lines max); split along a domain seam when one file mixes unrelated loops.
-- In checkable domain prompts, keep declarative code or wire fences short (about 15 lines max) and keep saved-record schemas in `contracts/<topic>.md` entity tables rather than pasting raw DDL into the prompt. `kind: native-only` boundary specs may include full concrete DDL, SQL, OpenAPI, or wire schemas (§3). Keep imperative implementation code out of prompts.
-
-Example of a plain-English domain prompt (human-first outcomes, storage stated once, exact operation and field names preserved):
+### Worked example (human-first, runtime-compatible)
 
 ```markdown
-# Order placement
+# Coffee order placement
 
-Own coffee order validation and persistence for the server.
+Manages customer coffee orders from submission through kitchen pickup.
 
-## Domain decisions
+**Why these rules exist:** Kitchen capacity is finite and order IDs come from client retries, so every order must bound its item count, reject duplicate IDs without mutating existing tickets, and move strictly forward from `Ordered` to `Ready`.
 
-- Orders require a non-empty customer name and 1 to 10 items so kitchen queues stay bounded.
-- Duplicate order IDs are refused without changing existing orders.
+## Operations at a glance
 
-## External ports
+| Operation | Takes | Returns | What it does |
+|---|---|---|---|
+| `place_order` | [OrderRequest](../../contracts/orders.md#orderrequest) | `{ ok, order?, error? }` | Validates and saves a new `Ordered` ticket. |
+| `mark_ready` | `{ id: text }` | `{ ok, order?, error? }` | Marks an `Ordered` ticket as `Ready` for pickup. |
+```
 
-Orders are stored as one list under world key `orders`. Operations read with `orders_store.get` and save updates with `orders_store.put`. Any refusal returns `ok: false` with its code in `error` and writes nothing.
+Optional — add a tiny `stateDiagram-v2` **only** for a genuine multi-state lifecycle (omit on UI, CLI, 1-op, CRUD, or `native-only` prompts):
 
-- `orders_store.get({ id: text }) -> { order: Order | null }`
-- `orders_store.put({ order: Order }) -> { ok: boolean }`
+```mermaid
+stateDiagram-v2
+  [*] --> Ordered: place_order (1-10 items, unused id)
+  Ordered --> Ready: mark_ready
+```
 
-## Public operations
+```markdown
+## Shared rules
+
+- **World state:** Reads and updates [Order](../../contracts/orders.md#order) records under world key `orders`.
+- **Fail closed:** Every refusal returns `ok: false` with its code in `error` and writes nothing.
+
+## Operations
 
 ### `place_order`
 
-Creates a new coffee order for a customer when the request is valid and the order ID is unused.
+Creates a new coffee order when the customer name and item list are valid and the order ID is unused.
 
 - A blank customer name (after trimming) is refused with `empty_customer`.
 - An empty `items` list or more than 10 items is refused with `invalid_items`.
 - An `id` that already exists is refused with `duplicate_order`, leaving existing orders unchanged.
 - Valid orders are saved with status `"Ordered"` and returned with `ok: true` and the saved `order`.
 
-Input: `{ id: text, customer: text, items: text[] }`.
-Output: `{ ok: boolean, order?: Order, error?: text }`.
 Calls: `orders_store.get`, `orders_store.put`
+
+### `mark_ready`
+
+Marks an existing `Ordered` ticket as `"Ready"` for pickup.
+
+- Unknown `id` is refused with `not_found`.
+- An order that is already `"Ready"` is refused with `already_ready`.
+- Otherwise updates status to `"Ready"` and returns `ok: true` with the updated `order`.
+
+Calls: `orders_store.get`, `orders_store.put`
+
+## External ports
+
+- `orders_store.get`
+- `orders_store.put`
+
+## Dependencies
+
+- [Order](../../contracts/orders.md#order)
+- [OrderRequest](../../contracts/orders.md#orderrequest)
 ```
+
+### What the runtime reads today
+
+Keep these six parser hooks intact so `pdd lint` and the interpreter execute prompts cleanly today (all other headings and prose stay freeform):
+
+| Hook | Current rule |
+|---|---|
+| `## Operations` | Keep an `## Operations` (or `## Public operations`) heading with one `` ### `op_name` `` heading per operation (never replace operation headings with a table alone). |
+| `Calls:` | End each operation that calls a peer prompt or port with `Calls: <module>.<op>` on its own line (strict `<module>.<op>` tokens only, no trailing prose). |
+| `## External ports` | List called port operations as names-only bullets at the bottom (e.g., `- \`orders_store.get\``) — no driver type signatures needed. |
+| `## Dependencies` | Place relative Markdown links to peer prompts and `#section`-anchored shared contracts at the bottom (within the 64 KiB contract cap). |
+| `## Appearance` | On UI screen prompts, place `.ui.svg` image links and the Fidelity line under `## Appearance` ([ui-and-screens.md](ui-and-screens.md)). |
+| Ownership line | Optional `Own ...` opening hint works alongside the opening Why; real code ownership comes from `// Prompt:` headers (§2). |
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
