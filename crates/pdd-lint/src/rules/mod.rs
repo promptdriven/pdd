@@ -754,6 +754,7 @@ pub fn lint_repo_project_with_svg(
     let mut raw_findings: Vec<RawFinding> = Vec::new();
     raw_findings.extend(lint_config.json_errors().iter().cloned());
     raw_findings.extend(lint_config.config_errors().iter().cloned());
+    raw_findings.extend(lint_config.version_findings().iter().cloned());
     if !lint_policy.untrusted.is_empty() {
         raw_findings.push(RawFinding::new(
             "pdd.json",
@@ -1495,8 +1496,14 @@ pub fn lint_repo_project_with_svg(
     for item in raw_findings {
         let non_suppress = is_non_suppressible_config_code(&item.code)
             || (item.code == "invalid-json" && item.file_path == "pdd.json");
+        let keep_despite_ignore_paths = item.file_path == "pdd.json"
+            && matches!(
+                item.code.as_str(),
+                "cli-version-drift" | "invalid-cli-version-constraint"
+            );
         if !non_suppress
-            && (lint_policy.disabled.contains(&item.code) || lint_policy.ignores(&item.file_path))
+            && (lint_policy.disabled.contains(&item.code)
+                || (!keep_despite_ignore_paths && lint_policy.ignores(&item.file_path)))
         {
             continue;
         }
