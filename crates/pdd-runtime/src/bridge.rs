@@ -636,10 +636,8 @@ fn attach_payload_env(cmd: &mut Command, payload_str: String) -> Option<PayloadT
         cmd.env("PDD_RUNTIME_PAYLOAD", payload_str);
         return None;
     }
-    let path = std::env::temp_dir().join(format!(
-        "pdd-runtime-payload-{}.json",
-        uuid::Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("pdd-runtime-payload-{}.json", uuid::Uuid::new_v4()));
     if write_private_payload_file(&path, payload_str.as_bytes()).is_ok() {
         cmd.env("PDD_RUNTIME_PAYLOAD_FILE", &path);
         return Some(PayloadTempFile(path));
@@ -1002,15 +1000,29 @@ mod payload_file_tests {
         let guard = attach_payload_env(&mut cmd, large.clone());
         let guard = guard.expect("expected >16 KiB payload to spill to temp file");
         let path = guard.0.clone();
-        assert!(path.exists(), "temp payload file should exist while guard is alive");
+        assert!(
+            path.exists(),
+            "temp payload file should exist while guard is alive"
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), large);
         let envs: BTreeMap<_, _> = cmd
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
             .collect();
-        assert_eq!(envs.get("PDD_RUNTIME_PAYLOAD_FILE").map(String::as_str), Some(path.to_string_lossy().as_ref()));
+        assert_eq!(
+            envs.get("PDD_RUNTIME_PAYLOAD_FILE").map(String::as_str),
+            Some(path.to_string_lossy().as_ref())
+        );
         assert!(!envs.contains_key("PDD_RUNTIME_PAYLOAD"));
         drop(guard);
-        assert!(!path.exists(), "temp payload file should be removed when guard drops");
+        assert!(
+            !path.exists(),
+            "temp payload file should be removed when guard drops"
+        );
     }
 }
