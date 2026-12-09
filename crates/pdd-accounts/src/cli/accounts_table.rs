@@ -2,7 +2,9 @@
 
 //! Human-readable Cloud accounts listing table.
 
-use super::format::{compute_left_percent, sanitize_label, sanitize_status_text};
+use super::format::{
+    account_provider_email, compute_left_percent, sanitize_label, sanitize_status_text,
+};
 use super::reset_advisory::extract_account_reset_credits;
 use super::share::is_owned_account;
 use crate::core::types::parse_iso_to_epoch_ms;
@@ -224,6 +226,7 @@ struct OwnedReauthSeat {
     supported: bool,
     display_label: String,
     safe_label: Option<String>,
+    email: Option<String>,
 }
 
 fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
@@ -237,10 +240,14 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
         }
     }
     let seat_word = if seats.len() == 1 { "seat" } else { "seats" };
+    let seat_display = |seat: &OwnedReauthSeat| match seat.email.as_deref() {
+        Some(email) if seats.len() > 1 => format!("{} ({email})", seat.display_label),
+        _ => seat.display_label.clone(),
+    };
     let labels_list = if providers_in_order.len() == 1 {
         seats
             .iter()
-            .map(|s| s.display_label.as_str())
+            .map(seat_display)
             .collect::<Vec<_>>()
             .join(", ")
     } else {
@@ -250,7 +257,7 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
                 let names = seats
                     .iter()
                     .filter(|s| s.provider == *prov)
-                    .map(|s| s.display_label.as_str())
+                    .map(seat_display)
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{prov}: {names}")
@@ -260,11 +267,20 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
     };
     let any_supported = seats.iter().any(|s| s.supported);
     let all_supported_same_provider = providers_in_order.len() == 1 && seats[0].supported;
+    let single_email_note = if seats.len() == 1 {
+        seats[0]
+            .email
+            .as_deref()
+            .map(|email| format!("  (sign-in email: {email})"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let line = if all_supported_same_provider && seats.len() == 1 {
         let prov = &seats[0].provider;
         let label_arg = seats[0].safe_label.as_deref().unwrap_or("<label>");
         format!(
-            "Re-sign in your seat ({labels_list}): pdd accounts add --provider {prov} --label {label_arg} --replace"
+            "Re-sign in your seat ({labels_list}): pdd accounts add --provider {prov} --label {label_arg} --replace{single_email_note}"
         )
     } else if all_supported_same_provider {
         let prov = &seats[0].provider;
@@ -276,7 +292,7 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
             "Re-sign in your {seat_word} ({labels_list}): pdd accounts add --provider <provider> --label <label> --replace"
         )
     } else {
-        format!("Sign-in required for your {seat_word} ({labels_list}).")
+        format!("Sign-in required for your {seat_word} ({labels_list}).{single_email_note}")
     };
     Some(line)
 }
@@ -486,7 +502,8 @@ pub fn render_accounts_table(
             let mut rows = Vec::new();
             for row in &group {
                 let account = row.source;
-                let owned = is_owned_account(account);
+                let email = account_provider_email(account);
+                let owned = email.is_some() || is_owned_account(account);
                 let owner = if owned {
                     "you".to_string()
                 } else {
@@ -582,6 +599,7 @@ pub fn render_accounts_table(
                             display_label
                         },
                         safe_label,
+                        email: email.map(|value| redact_secrets(&value, &[])),
                     });
                 }
                 let group_rows: Vec<_> = row

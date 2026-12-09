@@ -66,10 +66,3 @@ Node `node:path` (`basename`, `posix`), `node:fs`, and `node:child_process` (`ex
 ## Caller navigation
 
 [PDD to Runtime seam](runtime-seam.prompt.md) supplies these functions to `@promptdriven/runtime-client` as ports, and binds preflight's `captureSource`, `discoverTests`, and workspace path check when pdd callers invoke `selectTests` or `whyNoTests`.
-
-<details><summary>Runtime interface</summary>
-
-```json
-{"kind":"native-only","status":"draft","prose_sha256":"88f5d956ab0083355e14dad467bf8892180ad5cf9106fad1551cf74bf4e5a2c0","reason":"Exposes synchronous host-bound callbacks for native Story capture, repository import-graph inspection, and pure path-matching functions consumed across pdd and Runtime ports."}
-```
-</details>

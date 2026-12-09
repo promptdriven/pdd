@@ -63,6 +63,7 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
             "  pdd claude [ARGS...]            Launch claude through PDD Cloud.",
             "  pdd agy [ARGS...]               Launch agy through PDD Cloud.",
             "  pdd accounts [list|status]     Show enrolled/shared Codex, Claude & agy.",
+            "  pdd accounts show LABEL       Show account details and sign-in email.",
             "  pdd accounts add|import        Add or import a Codex, Claude, or agy login.",
             "  pdd accounts use|next|sync     Switch or refresh active managed login.",
             "  pdd accounts share|auto        Share logins or toggle auto-switch.",

@@ -41,6 +41,7 @@ struct MockCloudState {
     fail_lease_body: Option<Value>,
     all_cooling_wake_at: Option<String>,
     audit_log: Vec<Value>,
+    allow_reenrollment: bool,
 }
 
 impl MockCloudState {
@@ -54,6 +55,7 @@ impl MockCloudState {
             fail_lease_body: None,
             all_cooling_wake_at: None,
             audit_log: Vec::new(),
+            allow_reenrollment: false,
         }
     }
 }
@@ -200,12 +202,17 @@ fn route_mock_cloud(
             let label = b.get("label").and_then(Value::as_str).unwrap_or("acc");
             let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
             let plan = b.get("plan").and_then(Value::as_str).unwrap_or("pro");
-            if st.accounts.iter().any(|a| {
+            if let Some(existing) = st.accounts.iter_mut().find(|a| {
                 a.get("provider").and_then(Value::as_str) == Some(provider)
                     && a.get("label")
                         .and_then(Value::as_str)
                         .is_some_and(|l| l.eq_ignore_ascii_case(label))
             }) {
+                if st.allow_reenrollment {
+                    existing["provider_email"] = b["bundle"]["provider_email"].clone();
+                    existing["state"] = json!("ready");
+                    return (201, json!({"account": existing, "already_enrolled": true}));
+                }
                 return (
                     409,
                     json!({ "detail": { "code": "duplicate_label", "message": format!("Label \"{label}\" already exists.") } }),
@@ -411,6 +418,17 @@ fn route_mock_cloud(
         }
         ("GET", p) if p.starts_with("/v1/accounts/") && p.ends_with("/log") => {
             (200, json!({ "entries": st.audit_log }))
+        }
+        ("GET", p) if p.starts_with("/v1/accounts/") => {
+            let id = p.trim_start_matches("/v1/accounts/");
+            match st
+                .accounts
+                .iter()
+                .find(|account| account["account_id"] == id)
+            {
+                Some(account) => (200, json!({"account": account})),
+                None => (404, json!({"detail": "Account not found"})),
+            }
         }
         _ => (
             404,
@@ -1112,4 +1130,116 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
 
     // Local accounts-state.json is completely unchanged.
     assert_eq!(fs::read_to_string(&state_path).unwrap(), initial_state);
+}
+
+#[test]
+fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
+    use pdd_infra::redact::redact_secrets;
+
+    let cloud = MockCloudServer::start();
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.allow_reenrollment = true;
+        mock.accounts.push(json!({
+            "account_id": "seat-legacy", "provider": "codex", "label": "custom-label",
+            "is_owner": true, "state": "reauth_required", "provider_email": null,
+            "five_hour_used_percent": 27, "weekly_used_percent": 38,
+        }));
+        mock.all_cooling_wake_at = Some("2030-01-01T12:00:00.000Z".into());
+    }
+    let root = tempdir().unwrap();
+    let env = BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        ("PDD_STATE_DIR".into(), root.path().display().to_string()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
+        ("PDD_TOKEN".into(), "fixture-cloud-bearer".into()),
+    ]);
+    fs::write(
+        root.path().join("accounts-state.json"),
+        json!({"enrolled": true, "providers": ["codex"], "active": {
+            "codex": {"account_id": "seat-legacy", "provider": "codex", "is_owner": true, "state": "reauth_required"}
+        }}).to_string(),
+    ).unwrap();
+    let show = || {
+        run_cmd(
+            "accounts.show",
+            &["custom-label"],
+            vec![],
+            root.path(),
+            &env,
+            None,
+        )
+    };
+    let (code, output) = show();
+    assert_eq!(code, 0);
+    assert!(output.contains("Sign-in email: unavailable"));
+
+    let header = base64url_encode(br#"{"alg":"none"}"#);
+    let profile = base64url_encode(
+        br#"{"https://api.openai.com/profile":{"email":"  Alice@Example.COM  "}}"#,
+    );
+    let access = format!("{header}.{profile}.fixture");
+    let id = format!("{header}.e30.fixture");
+    let refresh = "fixture-refresh-opaque";
+    let auth_path = root.path().join("auth.json");
+    fs::write(&auth_path, json!({"tokens": {
+        "id_token": id, "access_token": access, "refresh_token": refresh, "account_id": "fixture-subject"
+    }}).to_string()).unwrap();
+    let (code, _) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--label", AccountsOptionValue::Text("custom-label".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth_path.display().to_string()),
+            ),
+        ],
+        root.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0);
+
+    let state_path = root.path().join("accounts-state.json");
+    let cached = fs::read_to_string(&state_path).unwrap();
+    let state: Value = serde_json::from_str(&cached).unwrap();
+    assert_eq!(
+        state["active"]["codex"]["provider_email"],
+        "alice@example.com"
+    );
+    assert!(!cached.contains("access_token\""));
+    assert!(!cached.contains("refresh_token\""));
+    assert!(!cached.contains("id_token\""));
+    for token in [&access[..], &id[..], refresh] {
+        assert!(!cached.contains(token));
+        assert!(redact_secrets(token, &[]) == "[redacted]");
+    }
+    assert!(redact_secrets("alice@example.com", &[]) == "alice@example.com");
+
+    let (code, output) = show();
+    assert_eq!(code, 0);
+    assert!(output.contains("Sign-in email: alice@example.com"));
+
+    // A live null, such as a change from owner to borrower, replaces the cached email.
+    {
+        let mut mock = cloud.state.lock().unwrap();
+        mock.accounts[0]["is_owner"] = json!(false);
+        mock.accounts[0]["provider_email"] = Value::Null;
+    }
+    let (code, output) = run_cmd(
+        "accounts.status",
+        &[],
+        vec![("--json", AccountsOptionValue::Flag(true))],
+        root.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code, 0);
+    let status: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        status["active"]["codex"].get("provider_email"),
+        Some(&Value::Null)
+    );
+    assert!(!output.contains("alice@example.com"));
 }

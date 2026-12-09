@@ -4,8 +4,8 @@
 use super::auto_switch::{shell_profile_entries, AUTO_BEGIN};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
-    account_display_state, format_expiry_remaining, format_seat_access, format_status_quota,
-    format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
+    account_display_state, account_email_metadata, format_expiry_remaining, format_seat_access,
+    format_status_quota, format_utc_timestamp, sanitize_status_text, with_left_percent_active_map,
     with_left_percent_fields,
 };
 use super::reset_advisory::{
@@ -485,6 +485,14 @@ pub fn reconcile_listed_state(
             }
             if let Some(v) = live.get("weekly_reset_at").filter(|v| !v.is_null()) {
                 merged.insert("weekly_reset_at".to_string(), v.clone());
+            }
+            if let Some(email) = account_email_metadata(live) {
+                if email.is_string() {
+                    merged.insert("is_owner".to_string(), Value::Bool(true));
+                }
+                merged.insert("provider_email".to_string(), email);
+            } else if live["is_owner"] == false || live["shared"] == true {
+                merged.remove("provider_email");
             }
             copy_optional_status_cache_fields(live, entry, now, &mut merged);
             next_active.insert(prov.clone(), Value::Object(merged));
@@ -1009,6 +1017,9 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             action_lines.push(format!(
                 "    pdd accounts add --provider {prov} --label {label}"
             ));
+            if let Some(email) = item["provider_email"].as_str() {
+                action_lines.push(format!("    Sign-in email: {email}"));
+            }
         }
         for item in billing_issues {
             let label = item.get("label").and_then(Value::as_str).unwrap_or("-");
@@ -1118,6 +1129,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "account_id": aid,
                 "label": lbl,
                 "provider": prov,
+                "provider_email": account_email_metadata(acc),
             }));
         }
     }
@@ -1137,6 +1149,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                         "account_id": aid,
                         "label": lbl,
                         "provider": prov,
+                        "provider_email": entry.get("provider_email"),
                     }));
                 }
             }
@@ -1153,6 +1166,9 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
             let billing = extract_account_billing_status(acc);
             let mut obj = acc.as_object().cloned().unwrap_or_default();
             obj.insert("state".to_string(), Value::String(disp_state));
+            if let Some(email) = account_email_metadata(acc) {
+                obj.insert("provider_email".to_string(), email);
+            }
             obj.insert(
                 "reset_credits_available".to_string(),
                 credits

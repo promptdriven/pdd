@@ -394,3 +394,102 @@ pub(in crate::formal) fn resolve_rust_production_imports(
     }
     prod.into_iter().collect()
 }
+
+/// Resolve explicit integration-test targets against the same workspace used
+/// by Rust import analysis. A bare filter after `cargo test` is a test name,
+/// not an integration-test target.
+pub(in crate::formal) fn cargo_test_targets(
+    root: &Path,
+    args: &[String],
+    repo_files: &[String],
+) -> Option<Vec<String>> {
+    let mut package = None;
+    let mut names = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-p" | "--package" if package.is_none() => package = Some(args.next()?),
+            "--test" => names.push(args.next()?),
+            "--locked" | "--offline" | "--frozen" | "--release" | "-q" | "--quiet" => {}
+            "--" => {
+                if !args.all(|arg| matches!(arg, "--nocapture" | "--show-output")) {
+                    return None;
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let manifest = read_cargo_manifest(root, "Cargo.toml")?;
+    if package.is_none()
+        && manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("default-members"))
+            .is_some()
+    {
+        return None;
+    }
+    let repo_set = repo_files.iter().cloned().collect();
+    let workspace = rust_workspace_crates(root, &repo_set);
+    let candidates: Vec<_> = workspace
+        .iter()
+        .filter(|krate| match package {
+            Some(package) => krate.package == package,
+            None => krate.root.is_empty() || !workspace.iter().any(|item| item.root.is_empty()),
+        })
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return None;
+            }
+            let mut files = Vec::new();
+            for krate in &candidates {
+                let manifest = read_cargo_manifest(root, &krate.in_package("Cargo.toml"))?;
+                let explicit = manifest
+                    .get("test")
+                    .and_then(toml::Value::as_array)
+                    .and_then(|tests| {
+                        tests.iter().find(|test| {
+                            test.get("name").and_then(toml::Value::as_str) == Some(name)
+                        })
+                    });
+                if let Some(path) = explicit.and_then(|test| test.get("path")) {
+                    let path = path.as_str()?.strip_prefix("./").unwrap_or(path.as_str()?);
+                    if !is_canonical_repo_path(path) {
+                        return None;
+                    }
+                    let candidate = krate.in_package(path);
+                    if !is_test_owned_path(&candidate) {
+                        return None;
+                    }
+                    files.push(candidate);
+                    continue;
+                }
+                if explicit.is_some()
+                    || manifest
+                        .get("package")
+                        .and_then(|p| p.get("autotests"))
+                        .and_then(toml::Value::as_bool)
+                        != Some(false)
+                {
+                    for path in [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")] {
+                        let candidate = krate.in_package(&path);
+                        if repo_set.contains(&candidate) {
+                            files.push(candidate);
+                        }
+                    }
+                }
+            }
+            match files.as_slice() {
+                [file] => Some(file.clone()),
+                _ => None,
+            }
+        })
+        .collect()
+}

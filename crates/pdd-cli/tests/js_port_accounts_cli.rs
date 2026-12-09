@@ -902,6 +902,84 @@ fn cloud_tool_subcommands_pass_every_token_and_pin_leases() {
 }
 
 #[test]
+fn pdd_claude_subcommand_emits_effort_provenance_and_respects_preserve_json() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fake_claude = root.path().join("fake-claude");
+    write_exec(
+        &fake_claude,
+        r#"#!/bin/sh
+test "$1" = --settings && test -f "$2" || exit 20
+shift 2
+test "$*" = '--effort max --output-format json -p hi' || exit 21
+printf '{"result":"ok"}\n'
+"#,
+    );
+    let cloud = lease_cloud();
+    let env = env_map(&[
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", home.display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            root.path().join("state").display().to_string(),
+        ),
+        ("PDD_CLAUDE_BIN", fake_claude.display().to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("PDD_TOKEN", "synthetic-fixture-auth".to_string()),
+    ]);
+
+    let out = run(
+        &[
+            "claude",
+            "--effort",
+            "max",
+            "--output-format",
+            "json",
+            "-p",
+            "hi",
+        ],
+        root.path(),
+        &env,
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "stderr: {}", out.stderr);
+    let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(parsed["result"], json!("ok"));
+    assert_eq!(
+        parsed["pdd_effort"],
+        json!({ "requested_effort": "max", "source": "flag" })
+    );
+
+    let mut preserve_env = env;
+    preserve_env.insert("PDD_CLAUDE_PRESERVE_JSON".into(), "1".into());
+    let preserved = run(
+        &[
+            "claude",
+            "--effort",
+            "max",
+            "--output-format",
+            "json",
+            "-p",
+            "hi",
+        ],
+        root.path(),
+        &preserve_env,
+    );
+    assert_eq!(preserved.code, 0, "stderr: {}", preserved.stderr);
+    assert!(preserved.stderr.is_empty(), "stderr: {}", preserved.stderr);
+    assert_eq!(preserved.stdout, "{\"result\":\"ok\"}\n");
+
+    let releases = cloud
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/release"))
+        .count();
+    assert_eq!(releases, 2);
+}
+
+#[test]
 fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
     let samples = [
         "--",
@@ -1213,4 +1291,114 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert_eq!(leases[1]["auto_rotate"], true);
     tool_fx.wait_for_releases(2);
     assert_eq!(tool_fx.releases(), 2);
+}
+
+#[test]
+fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
+    let active = seat(
+        "custom-active",
+        json!({"account_id": "active-id", "is_owner": null, "shared": true, "provider_email": "alice@example.com"}),
+    );
+    let reauth = seat(
+        "custom-sign-in",
+        json!({"state": "reauth_required", "provider_email": "work@example.org", "weekly_used_percent": 3}),
+    );
+    let older = seat("older", json!({"shared": true, "provider_email": null}));
+    let borrowed = seat(
+        "borrowed",
+        json!({"is_owner": false, "owner_login": "teammate", "provider_email": null}),
+    );
+    let cloud = FakeCloud::start(move |req, _| {
+        if req.method != "GET" {
+            return (405, json!({}));
+        }
+        match req.path.as_str() {
+            "/v1/accounts" | "/v1/accounts?refresh=true" => (
+                200,
+                json!({"accounts": [active, reauth, older, borrowed, seat("custom-active", json!({"provider": "claude", "account_id": "claude-active"})), seat("vanished", json!({}))]}),
+            ),
+            "/v1/accounts/active-id" => (200, json!({"account": active})),
+            "/v1/accounts/custom-sign-in" => (200, json!({"account": reauth})),
+            "/v1/accounts/older" | "/v1/accounts/borrowed" => {
+                let mut detail = if req.path.ends_with("/older") {
+                    older.clone()
+                } else {
+                    borrowed.clone()
+                };
+                detail.as_object_mut().unwrap().remove("is_owner");
+                (200, json!({"account": detail}))
+            }
+            _ => (
+                404,
+                json!({"detail": {"message": "Account not found", "code": "not_found"}}),
+            ),
+        }
+    });
+    let home = tempdir().unwrap();
+    let env = env_map(&[
+        ("HOME", home.path().display().to_string()),
+        (
+            "PDD_STATE_DIR",
+            home.path().join("state").display().to_string(),
+        ),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("PDD_TOKEN", "fixture-bearer".to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+    ]);
+    let invoke = |args: &[&str]| {
+        let out = run(args, home.path(), &env);
+        assert_eq!(out.code, 0);
+        out.stdout
+    };
+    let compact = invoke(&["accounts"]);
+    let lines: Vec<_> = compact.lines().collect();
+    assert!(!lines[0].contains("EMAIL"));
+    assert!(!row(&lines, "custom-sign-in").contains("97%"));
+    assert!(!row(&lines, "borrowed").contains('@'));
+    assert!(compact.lines().any(|line| {
+        line.starts_with("Re-sign in your seat (custom-sign-in):")
+            && line.contains("--label custom-sign-in --replace")
+            && line.contains("(sign-in email: work@example.org)")
+    }));
+    let rejected_wide = run(&["accounts", "list", "--wide"], home.path(), &env);
+    assert_eq!(rejected_wide.code, 2);
+    let shown = invoke(&["accounts", "show", "custom-active", "--provider", "codex"]);
+    assert!(shown.contains("Owner:         you"));
+    assert!(shown.contains("Sign-in email: alice@example.com"));
+    let shown = invoke(&["accounts", "show", "custom-sign-in"]);
+    assert!(shown.contains("Status:        reauth_required"));
+    assert!(shown.contains("Sign-in email: work@example.org"));
+    let shown = invoke(&["accounts", "show", "older"]);
+    assert!(shown.contains("Sign-in email: unavailable"));
+    assert!(shown.contains("next successful sign-in"));
+    let shown = invoke(&["accounts", "show", "borrowed"]);
+    assert!(shown.contains("Sign-in email: owner only"));
+    assert!(!shown.contains('@'));
+
+    for sub in ["list", "status"] {
+        let payload: Value = serde_json::from_str(&invoke(&["accounts", sub, "--json"])).unwrap();
+        let accounts = payload["accounts"].as_array().unwrap();
+        for (account, expected) in accounts.iter().take(4).zip([
+            json!("alice@example.com"),
+            json!("work@example.org"),
+            Value::Null,
+            Value::Null,
+        ]) {
+            assert_eq!(account.get("provider_email"), Some(&expected));
+        }
+    }
+    let payload: Value =
+        serde_json::from_str(&invoke(&["accounts", "show", "custom-sign-in", "--json"])).unwrap();
+    assert_eq!(payload["account"]["provider_email"], "work@example.org");
+
+    let ambiguous = run(&["accounts", "show", "custom-active"], home.path(), &env);
+    assert_eq!(ambiguous.code, 2);
+    assert!(ambiguous.stderr.contains("--provider codex"));
+    let missing = run(&["accounts", "show", "vanished"], home.path(), &env);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("Account not found"));
+    assert!(cloud
+        .requests()
+        .iter()
+        .any(|r| r.path == "/v1/accounts/vanished"));
 }

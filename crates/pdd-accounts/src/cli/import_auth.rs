@@ -1,6 +1,7 @@
 //! Local Codex/Claude credential reading, ANSI-wrapped token unwrapping, provider detection,
 //! symlink guards, and refresh_token scrubbing matching `src/accounts/import-auth.mjs`.
 
+use super::format::extract_codex_email;
 use crate::cloud::state::{local_claude_paths, local_codex_home, pdd_managed_codex_home};
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
@@ -344,7 +345,7 @@ pub fn read_codex_full_auth_bundle(
         ));
     }
 
-    let bundle = json!({
+    let mut bundle = json!({
         "auth_json": {
             "OPENAI_API_KEY": raw.get("OPENAI_API_KEY").cloned().unwrap_or(Value::Null),
             "tokens": {
@@ -355,6 +356,11 @@ pub fn read_codex_full_auth_bundle(
             }
         }
     });
+
+    let email = extract_codex_email(&raw);
+    if !email.is_empty() {
+        bundle["provider_email"] = Value::String(email);
+    }
 
     Ok(CodexAuthBundle {
         auth_path,

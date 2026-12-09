@@ -457,7 +457,7 @@ fn untrusted_branch_commands_scripts_and_lint_overrides_never_take_effect() {
         assert!(!root.join(marker).exists(), "{marker} must never run");
     }
 
-    // The same command trusted on the merge base runs, with PDD_FORMAL_FILE when set.
+    // A merge-base command may run, but a side effect alone cannot verify code.
     git(&root, &["checkout", "-q", "main"]);
     put(
         &root,
@@ -475,9 +475,10 @@ fn untrusted_branch_commands_scripts_and_lint_overrides_never_take_effect() {
             ..Run::default()
         },
     );
-    assert_eq!(code, 0, "{r}");
+    assert_eq!(code, 3, "{r}");
     assert!(root.join(".trusted-formal-ran").exists());
-    assert_eq!(r["formal"]["tier"], json!("bounded"));
+    assert_eq!(r["formal"]["tier"], json!("proved_spec_model"));
+    assert!(has_reason(&r, "verify.formal_command"));
 
     // A branch edit to a script that the base formal_command runs is never executed.
     let (_t, sr) = repo(&[
