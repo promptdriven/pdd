@@ -18,6 +18,7 @@ use crate::stuck_watch::{
     exec_shell_watched, format_frozen_tail, StuckWatchConfig, WatchedShellPhase,
     DEFAULT_IDLE_WINDOW_MS,
 };
+use crate::verify_lock;
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
     classify_recipe_tier, detect_host_capabilities, format_proof_tiers_line,
@@ -754,6 +755,49 @@ pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
     run_prove_with_options(req, &opts)
 }
 
+/// Fail-closed output when the per-worktree verification lock cannot be taken.
+/// `base_ref` is kept so the receipt still names the comparison the run would
+/// have made; no phase has run yet.
+fn prove_lock_failure(
+    err: &verify_lock::VerifyLockError,
+    base_ref: Option<&str>,
+    json_out: bool,
+) -> ProveOutput {
+    let reason = err.to_string();
+    let receipt = json!({
+        "schema_version": "pdd.prove.v1",
+        "mode": "verify",
+        "outcome": OUTCOME_NOT_PROVED,
+        "exit_code": EXIT_NOT_PROVED,
+        "baseRef": base_ref,
+        "baseSha": Value::Null,
+        "headSha": Value::Null,
+        "configSource": Value::Null,
+        "touchedFiles": [],
+        "changedSurfaces": [],
+        "completedPhases": [],
+        "lint": Value::Null,
+        "diff": Value::Null,
+        "test": Value::Null,
+        "formal": Value::Null,
+        "paths": [],
+        "notProvedReasons": [reason.clone()],
+    });
+    if json_out {
+        let _ = write_stdout_epipe_safe(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&receipt).unwrap_or_default()
+        ));
+    } else {
+        write_stderr_safe(&format!("Not proved. {reason}\n"));
+    }
+    ProveOutput {
+        exit_code: EXIT_NOT_PROVED,
+        outcome: OUTCOME_NOT_PROVED.to_string(),
+        receipt: Some(receipt),
+    }
+}
+
 pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> ProveOutput {
     let Some(raw_root) = git_root(req.cwd) else {
         write_stderr_safe(
@@ -787,6 +831,19 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     };
     let effective_base = base_sha.as_deref().or(base_ref.as_deref());
     let mut completed_phases: Vec<Value> = Vec::new();
+
+    // Verification runs candidate commands in place (verify.paths recipes,
+    // formal verification, the repository test suite), so concurrent runs in
+    // one worktree must not overlap. The lock is keyed by this worktree's Git
+    // directory, held until the run returns, and released by the OS if this
+    // process exits, panics or is killed. Bug-contrast mode runs its commands
+    // in disposable worktrees and does not take this lock.
+    let _verify_lock = match verify_lock::wait_timeout_from_env(req.env)
+        .and_then(|wait| verify_lock::acquire_for_worktree(&root, wait))
+    {
+        Ok(guard) => guard,
+        Err(err) => return prove_lock_failure(&err, base_ref.as_deref(), req.json),
+    };
 
     let lint = lint_repo_project(ProjectLintRequest {
         root: &root,
