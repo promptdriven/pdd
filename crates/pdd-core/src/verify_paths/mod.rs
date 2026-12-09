@@ -1823,11 +1823,13 @@ pub fn classify_verify_path_tier(tier: Option<&str>, scope: Option<&str>) -> &'s
     if let Some(sc) = scope {
         match sc.trim().to_ascii_lowercase().as_str() {
             "adversarial" | "break-it" => return "adversarial",
+            "real-host" | "integration" | "cross-part" | "cross_part" | "journey" | "e2e"
+            | "end-to-end" | "end_to_end" => return "real-host",
             "simulated" | "unit" => return "simulated",
             _ => {}
         }
     }
-    "real-host"
+    "simulated"
 }
 
 pub fn classify_recipe_tier(recipe: &VerifyPathRecipe) -> &'static str {

@@ -65,6 +65,7 @@ fn prove_json(root: &Path, base: &str, focused: bool) -> ProveOutput {
         },
         &ProveOptions {
             focused,
+            require_clean: false,
             verbose: false,
             explicit_timeout_minutes: Some(1),
             idle_timeout_ms: None,

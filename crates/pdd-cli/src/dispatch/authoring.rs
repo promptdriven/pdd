@@ -397,6 +397,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     };
     let prove_opts = ProveOptions {
         focused: has_flag(&plan.options, "--focused"),
+        require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
         explicit_timeout_minutes,
         idle_timeout_ms: None,

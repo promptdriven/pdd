@@ -295,3 +295,68 @@ fn verify_test_paths_parses_validates_and_matches_globs() {
         );
     }
 }
+
+#[test]
+fn untiered_verify_path_defaults_to_simulated_never_real_host() {
+    assert_eq!(classify_verify_path_tier(None, None), "simulated");
+    assert_eq!(
+        classify_verify_path_tier(None, Some("custom-smoke")),
+        "simulated"
+    );
+    assert_eq!(classify_verify_path_tier(None, Some("unit")), "simulated");
+    assert_eq!(
+        classify_verify_path_tier(None, Some("real-host")),
+        "real-host"
+    );
+    assert_eq!(
+        classify_verify_path_tier(None, Some("integration")),
+        "real-host"
+    );
+    assert_eq!(classify_verify_path_tier(None, Some("e2e")), "real-host");
+    assert_eq!(
+        classify_verify_path_tier(Some("real-host"), None),
+        "real-host"
+    );
+    assert_eq!(
+        classify_verify_path_tier(Some("simulated"), Some("integration")),
+        "simulated"
+    );
+    assert_eq!(
+        classify_verify_path_tier(None, Some("break-it")),
+        "adversarial"
+    );
+
+    let cfg = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "paths": [
+                    {
+                        "id": "cli-smoke",
+                        "when": ["src/**"],
+                        "run": ".venv/bin/python -m pytest -q tests/test_cli.py",
+                        "needs": []
+                    }
+                ]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(cfg.errors().is_empty(), "{:?}", cfg.errors());
+    let recipe = &cfg.paths()[0];
+    assert_eq!(classify_recipe_tier(recipe), "simulated");
+
+    let summary = summarize_proof_tiers(
+        None,
+        &[ProofTierPathInput {
+            id: recipe.id(),
+            tier: Some(classify_recipe_tier(recipe)),
+            scope: recipe.scope(),
+            status: "proved",
+        }],
+    );
+    assert_eq!(summary.simulated().status(), "Proved");
+    assert_eq!(summary.simulated().runs(), &["cli-smoke".to_string()]);
+    assert_eq!(summary.real_host().status(), "Not proved");
+    assert!(summary.real_host().runs().is_empty());
+    assert_eq!(summary.adversarial().status(), "Not proved");
+}
