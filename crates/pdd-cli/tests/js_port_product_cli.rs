@@ -10,7 +10,15 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use tempfile::TempDir;
+
+fn shared_runtime_client_home() -> PathBuf {
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().unwrap())
+        .path()
+        .to_path_buf()
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -432,7 +440,11 @@ fn uuid(n: u64) -> String {
 }
 
 fn capture_sha(repo: &Path, tests: &[String]) -> String {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        shared_runtime_client_home().to_string_lossy().into_owned(),
+    );
     capture_source_summary(repo, Some(tests), &env)
         .unwrap()
         .sha256
@@ -700,6 +712,10 @@ fn read(repo: &Path, state: &Path, comparison: Option<&Path>) -> (Vec<Value>, Ve
         state.to_string_lossy().into_owned(),
     );
     env.insert("HOME".to_string(), state.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        shared_runtime_client_home().to_string_lossy().into_owned(),
+    );
     let reply = read_saved_story_evidence(
         &SavedStoryEvidenceInput {
             root: repo,

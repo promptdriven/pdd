@@ -308,17 +308,23 @@ fn prepare_bridge(
     env: &BTreeMap<String, String>,
     allow_first_run_install: bool,
 ) -> Result<BridgeEnv, (i32, String)> {
-    let mut lookup_env;
-    let node_env = if env.contains_key("PATH") {
-        env
-    } else {
-        lookup_env = env.clone();
-        if let Ok(sys_path) = std::env::var("PATH") {
-            lookup_env.insert("PATH".to_string(), sys_path);
+    let mut lookup_env = env.clone();
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "PDD_RUNTIME_CLIENT_HOME",
+        "PDD_RUNTIME_CLIENT_PATH",
+    ] {
+        if !lookup_env.contains_key(key) {
+            if let Ok(val) = std::env::var(key) {
+                if !val.trim().is_empty() {
+                    lookup_env.insert(key.to_string(), val);
+                }
+            }
         }
-        &lookup_env
-    };
-    let node = match check_node(node_env) {
+    }
+    let node = match check_node(&lookup_env) {
         NodeCheck::Supported { path, .. } => path,
         NodeCheck::Missing | NodeCheck::TooOld { .. } => {
             return Err((
@@ -328,16 +334,21 @@ fn prepare_bridge(
         }
     };
     let current_exe = std::env::current_exe().ok();
-    let package_root = env
+    let package_root = lookup_env
         .get("PDD_PACKAGE_ROOT")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let runner = locate_runtime_runner(env, cwd, package_root.as_deref(), current_exe.as_deref())
-        .map_err(|msg| (5, msg))?;
+    let runner = locate_runtime_runner(
+        &lookup_env,
+        cwd,
+        package_root.as_deref(),
+        current_exe.as_deref(),
+    )
+    .map_err(|msg| (5, msg))?;
 
     let resolved = resolve_runtime_client(&ResolveOptions {
-        env,
+        env: &lookup_env,
         cwd,
         package_root: package_root.as_deref(),
         current_exe: current_exe.as_deref(),
@@ -346,6 +357,11 @@ fn prepare_bridge(
     .map_err(|e| (5, e.message()))?;
 
     let mut child_env = env.clone();
+    if !child_env.contains_key("PATH") {
+        if let Some(sys_path) = lookup_env.get("PATH") {
+            child_env.insert("PATH".to_string(), sys_path.clone());
+        }
+    }
     child_env.insert(
         RESOLVED_RUNTIME_CLIENT_DIR_ENV.to_string(),
         resolved.dir.to_string_lossy().into_owned(),
