@@ -1,4 +1,5 @@
 use crate::rules::RawFinding;
+use pdd_core::verify_paths::parse_verify_config;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
@@ -24,6 +25,86 @@ fn is_removed_legacy_key(k: &str) -> bool {
         k,
         "commands" | "mutation_command" | "custom_rules" | "scenario"
     )
+}
+
+const VERIFY_RECIPE_EXAMPLE: &str = r#"{"id": "smoke", "when": ["src/**"], "run": "npm test"}"#;
+
+/// One concrete fix per error the authoritative verify parser can report.
+fn verify_error_fix(error: &str) -> String {
+    if error.contains("no longer supported") {
+        return "Remove the key; pdd decides whether a formal test is code-bound from its imports and subprocess calls, not from declared target files".to_string();
+    }
+    if error.contains("verify.paths[") && error.contains("must be an object") {
+        return format!("Replace the entry with a recipe object like {VERIFY_RECIPE_EXAMPLE}");
+    }
+    if error.contains(".id must be a valid identifier") {
+        return "Give each entry an id of 1-64 characters from A-Z a-z 0-9 _ . : - starting with a letter or digit".to_string();
+    }
+    if error.contains("duplicate verify.") {
+        return "Use one unique id per entry; merge or rename the duplicate".to_string();
+    }
+    if error.contains(".when contains an invalid or oversized glob") {
+        return "Simplify the when glob: use repository-relative patterns such as \"src/**\" with few wildcards".to_string();
+    }
+    if error.contains(".when must be") {
+        return "Set when to a non-empty glob string or array of globs, for example \"src/**\" or [\"src/**\", \"test/**\"]".to_string();
+    }
+    if error.contains(".run must be") {
+        return "Set run to the nonblank command that proves this path, for example \"npm test\""
+            .to_string();
+    }
+    if error.contains(".tier must be") {
+        return "Set tier to \"simulated\", \"real-host\", or \"adversarial\"".to_string();
+    }
+    if error.contains(".scope must be") {
+        return "Set scope to a short identifier such as \"unit\", \"integration\", or \"e2e\""
+            .to_string();
+    }
+    if error.contains(".needs must be") {
+        return "Set needs to an array of capability identifiers, for example [\"browser\"] or [\"node\", \"python3\"]"
+            .to_string();
+    }
+    if error.contains("\"verify.paths\" must be an array") {
+        return format!(
+            "Set verify.paths to an array of recipe objects like [{VERIFY_RECIPE_EXAMPLE}]"
+        );
+    }
+    if error.contains("\"verify\" must be a JSON object") {
+        return format!(
+            "Set \"verify\" to an object, for example {{\"paths\": [{VERIFY_RECIPE_EXAMPLE}]}}"
+        );
+    }
+    if error.contains("verify.test") {
+        return "Set verify.test to the repository test command, for example \"npm test\""
+            .to_string();
+    }
+    if error.contains("verify.report") {
+        return "Set verify.report to a repository-relative file path written by the test run"
+            .to_string();
+    }
+    if error.contains("formal_command") {
+        return "Set verify.formal_command to the nonblank command that runs the formal checks"
+            .to_string();
+    }
+    if error.contains("mutation_command") {
+        return "Set verify.mutation_command to the nonblank command that runs mutation checks"
+            .to_string();
+    }
+    if error.contains("integration_exclude_parts") {
+        return "Set verify.integration_exclude_parts to an array of nonblank part names, for example [\"docs\"]".to_string();
+    }
+    if error.contains("verify.external") {
+        return "Fix the verify.external entry: id, run, and optional when/needs/timeout_ms/kind (\"cli\", \"web\", \"playwright\", or \"command\")".to_string();
+    }
+    if error.contains("verify.perf") {
+        return "Fix the verify.perf entry: id, run, and optional when/needs/timeout_ms/metric/max_regression_pct/max_absolute_ms/min_delta_ms/samples".to_string();
+    }
+    if error.contains("exceeds the maximum") {
+        return "Split or trim the list to stay within the documented maximum number of entries"
+            .to_string();
+    }
+    "Fix the \"verify\" configuration in pdd.json (see the pdd skill's verification guide)"
+        .to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +432,31 @@ impl ConfigAccumulator {
         }
     }
 
+    /// Validate the already-read `pdd.json` `"verify"` value with the same parser
+    /// `pdd prove` uses, so offline lint cannot pass where proof fails (#3842).
+    /// This only reads the parser's errors: it never executes a recipe and never
+    /// re-implements the schema.
+    fn merge_verify_section(&mut self, root: &Value, source_path: &str) {
+        let verify = parse_verify_config(Some(root), source_path);
+        for error in verify.errors() {
+            let unsupported = error.contains("no longer supported");
+            self.config_errors.push(RawFinding::new(
+                source_path,
+                1,
+                0,
+                if unsupported {
+                    "verify-config-unsupported"
+                } else {
+                    "verify-config-invalid"
+                },
+                "verify config",
+                "error",
+                error.clone(),
+                Some(verify_error_fix(error)),
+            ));
+        }
+    }
+
     fn finalize(self, configured: bool) -> ProjectLintConfig {
         ProjectLintConfig {
             configured,
@@ -367,18 +473,19 @@ impl ConfigAccumulator {
 }
 
 pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
+    let mut acc = ConfigAccumulator::default();
+    acc.merge_verify_section(value, "pdd.json");
     let Some(obj) = value.as_object() else {
-        return ProjectLintConfig::default();
+        return acc.finalize(false);
     };
     let raw_lint = if let Some(inner) = obj.get("lint") {
         if inner.is_null() {
-            return ProjectLintConfig::default();
+            return acc.finalize(false);
         }
         inner
     } else {
         value
     };
-    let mut acc = ConfigAccumulator::default();
     acc.merge_section(raw_lint, "pdd.json");
     acc.finalize(true)
 }
@@ -429,6 +536,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
             return acc.finalize(true);
         }
     };
+    acc.merge_verify_section(&parsed, "pdd.json");
     if let Some(lint_val) = parsed
         .as_object()
         .and_then(|o| o.get("lint"))
@@ -437,7 +545,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
         acc.merge_section(lint_val, "pdd.json");
         return acc.finalize(true);
     }
-    ProjectLintConfig::default()
+    acc.finalize(false)
 }
 
 pub fn load_base_trusted_lint_overrides(
