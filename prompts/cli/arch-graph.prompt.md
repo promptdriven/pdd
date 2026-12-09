@@ -10,7 +10,7 @@ Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `c
   - `header_entries` from `pdd_core::ownership`.
   - `graph/facts.rs` holds the small path and file facts that both the graph and offline lint need: `is_fixture_dir`, `is_contract_doc_path`, `is_lintable_story_path`, `scenario_prompt_refs` and `extract_bound_modules`. They moved here from `pdd-lint` unchanged, and `pdd-lint` re-exports them, so lint behaves the same.
 - **Pure.** `derive_arch_graph` gets the file list and two read functions (whole file, and the first 4 KiB of a code file). It does no file access, Git calls or AI calls of its own. The same files always give the same graph.
-- **Node ids are repo paths.** Every node id is the file's canonical repo-relative path (`prompts/orders/checkout.prompt.md`), never a bare stem, so two files with the same name in different folders stay apart. A contract node id is the file path only (`contracts/world.md`), never `contracts/world.md#ledger`.
+- **Node ids are repo paths.** Every node id is the file's canonical repo-relative path (`prompts/orders/checkout.prompt.md`), never a bare stem, so two files with the same name in different folders stay apart. A contract node id is the file path only (`contracts/world.md`) with any heading fragment removed.
 - **Which files become nodes.** Files under `.pdd/` or a `fixtures/` folder are skipped. The rest are classified in this order:
   - `prompt`: ends in `.prompt.md`.
   - `contract`: a `.md` file under a `contracts/` folder.
@@ -22,7 +22,7 @@ Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `c
 - **Node fields.** Each node has `id` and `kind`. Prompts, contracts and Stories add `title`, the first `# Heading` outside frontmatter and code fences, when there is one. Prompts add `native_only` (`true` or `false`). Multi-part repos add `part`, and code nodes add `build_module` (see below).
 - **Edges.** Each edge has `from`, `to` and `kind`. An edge is kept only when both ends are nodes. A link to a missing file is dropped here; finding broken links is lint's job.
   - `depends_prompt`: a prompt links to another prompt under `## Dependencies`. Adds `source_line`, the line of the link.
-  - `uses_contract`: a prompt links to a contract under `## Dependencies`. Adds `source_line`, and `anchor` when the link has one (`contracts/world.md#ledger` gives `anchor: "ledger"`).
+  - `uses_contract`: a prompt links to a contract under `## Dependencies`. Adds `source_line`, and `anchor` when the link has one (a link to the world contract with fragment `ledger` gives `anchor: "ledger"`).
   - `uses_drawing`: a prompt links to a drawing anywhere in its text. Adds `source_line`.
   - `owns_code`: a prompt owns a code file. Adds `via`: `bindings` (from `pdd-bindings.json`), `header` (from the file's first 4 KiB), or both, sorted.
   - `tests_scenario`: a scenario names a prompt in `entry_path`, `entry_paths`, `steps[].entry_path` or `context`.
@@ -32,7 +32,10 @@ Own `crates/pdd-core/src/graph/mod.rs`, `crates/pdd-core/src/graph/facts.rs`, `c
 - **Duplicates.** Two edges with the same `from`, `to`, `kind` and `anchor` are one edge, which keeps the lowest `source_line`.
 - **Multi-part repos.** These files are read only at the repo root, and only their tables. Lint and `pdd product` check them; the graph does not report problems in them.
   - `parts`: the `## Parts` table in `product/map.md`. Each row gives `{id, folder?, what?, line}` from the `Part`, `Folder` and `What it is` columns, in table order. A repeated part keeps its first row.
-  - `boundaries`: the `## Boundaries` table in `product/plan.md` (`From | To | What crosses | Contract`). Each row gives `{from, to, what_crosses, contract?, source, line}`, in table order. `from` and `to` are lists: the comma-separated names of the cell, as written (`all`, `*` and outside actors stay as written; lint expands them). `what_crosses` is the cell text as written. `source` is `product/plan.md`. `contract` is the repo path, written plain, in backticks or as a Markdown link.
+  - `boundaries`: the `## Boundaries` table in `product/plan.md` (`From | To | What crosses | Contract`). Each row gives `{from, to, what_crosses, contract?, contracts?, source, line}`, in table order. `from` and `to` are comma-separated lists as written, including `all`, `*` and outside actors. `what_crosses` holds the cell text. `source` is `product/plan.md`.
+    - The last column accepts either `Contract` or `Contracts`. Collect Markdown link destinations, backticked paths, and plain Markdown file paths together in cell order. Link titles, angle delimiters, and surrounding punctuation are syntax. Strip each reference's heading fragment independently.
+    - A reference beginning with `../` resolves relative to the plan's `product/` directory. Existing repository-relative spellings keep their root. Reject absolute paths, backslashes, traversal above the repository root, and references without a Markdown file path. Parts folder cells retain their existing single-folder parsing.
+    - Deduplicate resolved paths in first-seen order. The optional string `contract` holds the first valid path. The optional string array `contracts` holds the complete list when it has more than one distinct path. With no valid paths, omit both fields.
   - `architecture_docs`: the repo paths of the architecture docs: `["product/architecture.md"]` when it exists. It is free-form text for people and is never parsed.
   - `world_writers`: one `{key, writer, source, line}` for each row of the world writer table, in table order. `writer` is the Writer cell as written, and `source` is `contracts/world.md`.
   - The world writer table is the one table in `contracts/world.md` with `Key` and `Writer` columns, outside code fences. With none, or more than one, there are no `world_writer` edges.

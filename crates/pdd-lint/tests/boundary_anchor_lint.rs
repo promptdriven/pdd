@@ -461,3 +461,86 @@ fn simulation_writes_to_undeclared_unseeded_world_keys_are_reported() {
         "{doc}"
     );
 }
+
+#[test]
+fn boundary_reference_cells_authorize_all_named_contracts() {
+    let dir = new_repo();
+    let root = dir.path();
+    write(root, "product/map.md", "## Parts\n\n| Part | Folder |\n| --- | --- |\n| part-a | part-a |\n| part-b | part-b |\n| part-c | part-c |\n");
+    for name in ["one", "two"] {
+        write(
+            root,
+            &format!("contracts/{name}.md"),
+            "# Contract\n\n## Terms\n",
+        );
+    }
+    for part in ["part-a", "part-b"] {
+        write(
+            root,
+            &format!("{part}/prompts/use.prompt.md"),
+            &deps(
+                "Use",
+                &[
+                    "../../contracts/one.md#terms",
+                    "../../contracts/two.md#terms",
+                ],
+            ),
+        );
+    }
+    for (cell, multiple) in [
+        ("[one](../contracts/one.md)", false),
+        (
+            "[one](../contracts/one.md), [two](../contracts/two.md)",
+            true,
+        ),
+        (
+            "[one](../contracts/one.md#terms), [two](../contracts/two.md#terms)",
+            true,
+        ),
+        (
+            "[one](../contracts/one.md#terms), [two](../contracts/two.md).",
+            true,
+        ),
+        ("`contracts/one.md`, [two](../contracts/two.md)", true),
+        ("[one](../contracts/one.md#terms), `contracts/two.md`", true),
+        ("contracts/one.md#terms, contracts/two.md.", true),
+    ] {
+        let plan = format!("## Boundaries\n\n| From | To | What crosses | Contract |\n| --- | --- | --- | --- |\n| part-a | part-b | Terms | {cell} |\n| part-a | part-c | Terms | contracts/one.md |\n");
+        let plan = if multiple {
+            format!("{plan}| part-a | part-c | Terms | contracts/two.md |\n")
+        } else {
+            plan
+        };
+        write(root, "product/plan.md", &plan);
+        let (rc, doc, _) = lint(root, None);
+        assert_eq!(rc, 0, "{cell}: {doc}");
+        assert!(
+            found(&doc, "product-boundary-violation").is_empty(),
+            "{cell}: {doc}"
+        );
+        assert!(
+            found(&doc, "boundary-contract-one-sided")
+                .iter()
+                .all(|(_, line)| *line > 5),
+            "{cell}: {doc}"
+        );
+    }
+
+    // A second contract can independently be one-sided.
+    write(root, "product/plan.md", "## Boundaries\n\n| From | To | Contracts |\n| --- | --- | --- |\n| part-a | part-b | contracts/one.md, contracts/two.md |\n");
+    write(
+        root,
+        "part-b/prompts/use.prompt.md",
+        &deps("Use", &["../../contracts/one.md#terms"]),
+    );
+    let (_, doc, _) = lint(root, None);
+    assert_eq!(
+        found(&doc, "boundary-contract-one-sided"),
+        vec![("product/plan.md".to_string(), 5)],
+        "{doc}"
+    );
+    assert!(
+        doc["warnings"].to_string().contains("contracts/two.md"),
+        "{doc}"
+    );
+}

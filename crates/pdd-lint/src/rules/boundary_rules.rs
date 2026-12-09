@@ -6,14 +6,14 @@
 use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
 use pdd_core::graph::derive_arch_graph;
-use pdd_core::graph::product::{parse_world_writers, MAP_PATH, PLAN_PATH, WORLD_PATH};
+use pdd_core::graph::product::{
+    parse_world_writers, ArchBoundary, MAP_PATH, PLAN_PATH, WORLD_PATH,
+};
 use pdd_core::markdown::{find_section_lines, is_separator_row, table_cells, SHARED_SURFACE_COLS};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
 
 /// Scenario binding actions that save data at their `world_pointer`. `port.write` is left out:
 /// it records calls to a faked part or outside service, not saved world data.
@@ -33,15 +33,16 @@ pub fn is_boundary_graph_input(path: &str) -> bool {
         || path == PLAN_PATH
 }
 
-fn contract_paths(cell: &str) -> Vec<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.md").expect("re"));
-    re.find_iter(cell)
-        .map(|m| m.as_str().trim_start_matches("./").to_string())
-        .filter(|p| p != WORLD_PATH && is_contract_doc_path(p))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+fn contract_paths(row: &ArchBoundary) -> impl Iterator<Item = &str> {
+    let paths = if row.contracts.is_empty() {
+        row.contract.as_slice()
+    } else {
+        &row.contracts
+    };
+    paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| *p != WORLD_PATH && is_contract_doc_path(p))
 }
 
 /// `## Runs` rows of `product/plan.md` that list other parts under `Shared surfaces`.
@@ -136,7 +137,7 @@ pub fn collect_product_boundary_findings(
         .collect();
 
     let mut allowed: HashSet<(String, String)> = HashSet::new();
-    let mut contract_parts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut contract_parts: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for row in &graph.boundaries {
         let (from, _) = parts.expand(&row.from);
         let (to, _) = parts.expand(&row.to);
@@ -149,7 +150,7 @@ pub fn collect_product_boundary_findings(
         if sides.is_empty() {
             continue;
         }
-        for contract in contract_paths(row.contract.as_deref().unwrap_or("")) {
+        for contract in contract_paths(row) {
             contract_parts
                 .entry(contract)
                 .or_default()
@@ -204,7 +205,7 @@ pub fn collect_product_boundary_findings(
                     .entry(edge.to.as_str())
                     .or_default()
                     .insert(edge.from.as_str());
-                let Some(sides) = contract_parts.get(&edge.to) else {
+                let Some(sides) = contract_parts.get(edge.to.as_str()) else {
                     continue;
                 };
                 if sides.contains(from_part) {
@@ -256,8 +257,8 @@ pub fn collect_product_boundary_findings(
         if from.is_empty() || to.is_empty() || from_wild || to_wild {
             continue;
         }
-        for contract in contract_paths(row.contract.as_deref().unwrap_or("")) {
-            let linked = contract_links.get(contract.as_str());
+        for contract in contract_paths(row) {
+            let linked = contract_links.get(contract);
             let reaches = |prompt: &str| {
                 linked.is_some_and(|l| {
                     l.contains(prompt)
