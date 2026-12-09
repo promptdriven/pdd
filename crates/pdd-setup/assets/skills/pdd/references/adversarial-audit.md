@@ -55,3 +55,12 @@ Keep findings advisory, concrete, and anchored to exact `file:line` references (
 ```
 
 If applicable and zero blockers survive challenge, record: `No external-premise blockers found` alongside the falsification criteria.
+
+## 5. Brownfield convergence guardrails
+
+Applies when auditing prompts for an existing codebase whose code is not regenerated yet.
+
+- **Link-1 vs. Link-2 boundary.** The prompt-space audit (Link 1, PRD to prompts) targets observable PRD requirements, security and trust boundaries, external premises, and cross-module contracts. Do not diff prose against untouched legacy code for signatures, slots, private helpers, or internal representations. A compiler, code-bound tests, and `pdd prove` check those in Link 2 (prompts to code).
+- **Freeze `Low` findings.** While a remediation pass closes Critical, High, and Medium findings, do not edit prompts for `Low` or style items. Log them in a separate list and fix them after convergence. Polishing prose mid-pass causes `Low` to `Medium` regressions across overlapping prompts.
+- **Lock slices monotonically.** Once an independent slice has 0 blocking findings and `pdd test` passes, lock it. Re-audit it only when one of its files or a shared contract changes. Allow at most one final holistic confirmation pass.
+- **Plateau stop rule.** After the first convergence, stop prose-only rounds when `pdd test` is green, Critical is 0, and blocking count did not fall across 2 consecutive rounds. Then triage each remaining finding as churn (phrasing, sync, duplication, legacy internals) or a novel PRD gap. Fix the novel gaps once, and move on to Link-2 codegen and executable proof (`pdd prove`).
