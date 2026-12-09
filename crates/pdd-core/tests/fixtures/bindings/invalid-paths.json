@@ -1,0 +1,10 @@
+{
+  "schema_version": "pdd.bindings.v1",
+  "modules": [
+    { "module": "/absolute.mjs", "prompt": "prompts/a.prompt.md" },
+    { "module": "src/../escape.mjs", "prompt": "../outside.prompt.md" },
+    { "module": "src\\windows.mjs", "prompt": "" },
+    { "module": "", "prompt": "prompts/empty.prompt.md" },
+    { "module": "./src/ok.mjs", "prompt": "./prompts/ok.prompt.md" }
+  ]
+}

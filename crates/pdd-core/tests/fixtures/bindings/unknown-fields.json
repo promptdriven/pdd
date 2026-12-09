@@ -1,0 +1,7 @@
+{
+  "schema_version": "pdd.bindings.v1",
+  "future_root": { "kept": true },
+  "modules": [
+    { "module": "src/a.mjs", "prompt": "prompts/a.prompt.md", "future_entry": 1 }
+  ]
+}

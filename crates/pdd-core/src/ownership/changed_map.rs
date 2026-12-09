@@ -276,47 +276,27 @@ fn validate_bindings(root: &Path) -> Result<Option<Vec<BindingEntry>>, Stop> {
             "Symlinks are not allowed: pdd-bindings.json.".to_string(),
         )),
         ReadStatus::Ok(bytes) if !bytes.contains(&0) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let doc: Value = serde_json::from_str(&text).map_err(|_| {
-                Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                )
-            })?;
-            let Some(obj) = doc.as_object() else {
-                return Err(Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                ));
-            };
-            if obj.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
+            let manifest = crate::bindings::BindingsManifest::parse_bytes_lossy(&bytes);
+            if manifest.json_syntax_error().is_some()
+                || !manifest.has_supported_schema()
+                || manifest.modules().is_none()
+            {
                 return Err(Stop(
                     2,
                     "pdd-bindings.json is malformed or unreadable; fix it before continuing."
                         .to_string(),
                 ));
             }
-            let Some(modules) = obj.get("modules").and_then(Value::as_array) else {
-                return Err(Stop(
-                    2,
-                    "pdd-bindings.json is malformed or unreadable; fix it before continuing."
-                        .to_string(),
-                ));
-            };
-            let mut out = Vec::new();
-            for item in modules {
-                if let Some(m) = item.as_object() {
-                    if let Some(mod_path) = m.get("module").and_then(Value::as_str) {
-                        out.push(BindingEntry {
-                            module: mod_path.to_string(),
-                            prompt: m.get("prompt").and_then(Value::as_str).map(String::from),
-                        });
-                    }
-                }
-            }
-            Ok(Some(out))
+            Ok(Some(
+                manifest
+                    .entries()
+                    .iter()
+                    .map(|entry| BindingEntry {
+                        module: entry.module().to_string(),
+                        prompt: entry.prompt().map(String::from),
+                    })
+                    .collect(),
+            ))
         }
         _ => Err(Stop(
             2,

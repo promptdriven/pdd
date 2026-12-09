@@ -755,24 +755,16 @@ fn parse_binding_table(bindings: &ReadContent) -> Option<HashMap<String, Vec<Str
         ReadContent::Absent => Some(HashMap::new()),
         ReadContent::Unreadable => None,
         ReadContent::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            let doc: Value = serde_json::from_str(&text).ok()?;
-            let obj = doc.as_object()?;
-            if obj.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
+            let manifest = crate::bindings::BindingsManifest::parse_bytes_lossy(bytes);
+            if !manifest.has_supported_schema() {
                 return None;
             }
-            let modules = obj.get("modules").and_then(Value::as_array)?;
+            let modules = manifest.modules()?;
             let mut table: HashMap<String, Vec<String>> = HashMap::new();
-            for item in modules {
-                let Some(m_obj) = item.as_object() else {
-                    continue;
-                };
-                let Some(module_path) = m_obj.get("module").and_then(Value::as_str) else {
-                    continue;
-                };
-                let entry = table.entry(module_path.to_string()).or_default();
-                if let Some(prompt_path) = m_obj.get("prompt").and_then(Value::as_str) {
-                    entry.push(prompt_path.to_string());
+            for entry in modules {
+                let owners = table.entry(entry.module().to_string()).or_default();
+                if let Some(prompt) = entry.prompt() {
+                    owners.push(prompt.to_string());
                 }
             }
             Some(table)

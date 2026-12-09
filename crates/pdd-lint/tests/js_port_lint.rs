@@ -1332,3 +1332,40 @@ fn proof_lint_retains_base_ignores_and_denials_and_accepts_stronger_denials() {
             && f.severity() == "error"
     }));
 }
+
+#[test]
+fn bindings_json_syntax_is_an_error_finding_but_a_wrong_schema_is_not() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_repo(
+        root,
+        &[
+            ("pdd-bindings.json", "{not-json"),
+            ("src/a.mjs", "export {};\n"),
+        ],
+    );
+    let broken = project(root, None, false);
+    let rows: Vec<(&str, &str)> = broken
+        .findings()
+        .iter()
+        .filter(|f| f.path() == "pdd-bindings.json")
+        .map(|f| (f.code(), f.severity()))
+        .collect();
+    assert!(rows.contains(&("invalid-json", "error")), "{rows:?}");
+
+    // A valid JSON document with an unsupported schema is tolerated by lint.
+    write(
+        root,
+        "pdd-bindings.json",
+        r#"{"schema_version":"pdd.bindings.v2","modules":[]}"#,
+    );
+    let unsupported = project(root, None, false);
+    assert!(
+        !unsupported
+            .findings()
+            .iter()
+            .any(|f| f.path() == "pdd-bindings.json" && f.code() == "invalid-json"),
+        "{:?}",
+        unsupported.findings()
+    );
+}

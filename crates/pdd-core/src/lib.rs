@@ -1,3 +1,4 @@
+pub mod bindings;
 pub mod discovery;
 pub mod graph;
 pub mod markdown;

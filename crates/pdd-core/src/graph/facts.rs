@@ -88,40 +88,22 @@ pub fn extract_bound_modules(raw_bindings: Option<&str>) -> Vec<BoundModuleEntry
     let Some(raw) = raw_bindings.filter(|s| !s.trim().is_empty()) else {
         return Vec::new();
     };
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    if doc.get("schema_version").and_then(Value::as_str) != Some("pdd.bindings.v1") {
+    let manifest = crate::bindings::BindingsManifest::parse_str(raw);
+    if !manifest.has_supported_schema() {
         return Vec::new();
     }
-    let Some(modules) = doc.get("modules").and_then(Value::as_array) else {
+    let Some(modules) = manifest.modules() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in modules {
-        let Some(obj) = item.as_object() else {
+    for entry in modules {
+        let Some(mod_path) = entry.normalized_module() else {
             continue;
         };
-        let mod_path = obj
-            .get("module")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("./").unwrap_or(s))
-            .unwrap_or("");
-        let prompt = obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("./").unwrap_or(s))
-            .unwrap_or("");
-        if !mod_path.is_empty() && is_canonical_repo_path(mod_path) {
-            out.push(BoundModuleEntry {
-                module: mod_path.to_string(),
-                prompt: if !prompt.is_empty() && is_canonical_repo_path(prompt) {
-                    prompt.to_string()
-                } else {
-                    String::new()
-                },
-            });
-        }
+        out.push(BoundModuleEntry {
+            module: mod_path.to_string(),
+            prompt: entry.normalized_prompt().unwrap_or("").to_string(),
+        });
     }
     out
 }

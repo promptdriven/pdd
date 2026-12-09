@@ -781,7 +781,9 @@ pub fn lint_repo_project_with_svg(
     };
     if let Some(ref rb) = raw_bindings {
         if (!has_explicit_scope || scope_direct_files.contains("pdd-bindings.json"))
-            && serde_json::from_str::<Value>(rb).is_err()
+            && pdd_core::bindings::BindingsManifest::parse_str(rb)
+                .json_syntax_error()
+                .is_some()
         {
             raw_findings.push(RawFinding::new(
                 "pdd-bindings.json",
