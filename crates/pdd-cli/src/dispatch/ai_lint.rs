@@ -602,11 +602,27 @@ pub(super) fn dispatch_adaptive_ai_lint(plan: &ParsedPlan, opts: &RunCliOptions<
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     // Always run offline Tier-0 structural lint first (errors exit 1; invalid args exit 2).
-    let diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
+    let raw_diff_opt: Option<Option<&str>> = plan.options.get("--diff").map(|v| match v {
         OptionValue::Text(s) => Some(s.as_str()),
         _ => None,
     });
     let base_ref = opt_str("--base");
+    if let (Some(b), Some(d)) = (
+        base_ref.map(str::trim).filter(|s| !s.is_empty()),
+        raw_diff_opt
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if b != d {
+            write_stderr_safe(
+                "Pass one base ref: use either --diff BASE or --base BASE, not two different refs.\n",
+            );
+            return 2;
+        }
+    }
+    let diff_opt: Option<Option<&str>> =
+        raw_diff_opt.or_else(|| plan.options.contains_key("--base").then_some(None));
     let mut off_out = String::new();
     let mut off_err = String::new();
     let offline_rc = run_local_lint_buffered(

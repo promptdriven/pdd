@@ -144,12 +144,47 @@ fn status_overview_and_secret_redaction_cover_all_secret_classes() {
 
     let view = inspect_status(tmp.path(), &[], false).expect("inspect_status");
     assert!(view.has_pdd_block());
+    assert!(view.discovery_warnings().is_empty());
     let serialized = serde_json::to_value(&view).unwrap();
     assert_eq!(serialized["schema_version"], "pdd.status.v1");
     assert_eq!(serialized["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(serialized["counts"]["discovery_warnings"], 0);
+    assert_eq!(serialized["counts"]["warnings"], 0);
+    assert_eq!(serialized["discovery_warnings"], serde_json::json!([]));
     let summary_text = format_status_text(&view);
     assert!(summary_text.contains("PDD status: 1 prompt"));
     assert!(summary_text.contains("Repo init: ready (CLAUDE.md)"));
+    assert!(!summary_text.contains("Discovery warnings"));
+
+    // Add an untested Story to trigger a real discovery warning and verify both JSON and text output.
+    fs::create_dir_all(tmp.path().join("user_stories")).unwrap();
+    fs::write(
+        tmp.path().join("user_stories/untested.md"),
+        "# Untested story\n\n## Acceptance criteria\n\n1. Works.\n",
+    )
+    .unwrap();
+    let warned_view = inspect_status(tmp.path(), &[], false).expect("warned status");
+    assert_eq!(warned_view.discovery_warnings().len(), 1);
+    let warned_json = serde_json::to_value(&warned_view).unwrap();
+    assert_eq!(warned_json["counts"]["discovery_warnings"], 1);
+    assert_eq!(warned_json["counts"]["warnings"], 1);
+    assert_eq!(
+        warned_json["discovery_warnings"].as_array().unwrap().len(),
+        1
+    );
+    let warned_text = format_status_text(&warned_view);
+    assert!(
+        warned_text.contains("Discovery warnings (1):"),
+        "{warned_text}"
+    );
+    assert!(
+        warned_text.contains("user_stories/untested.md"),
+        "{warned_text}"
+    );
+    assert!(
+        warned_text.contains("(run pdd lint for full prompt/Story warnings)"),
+        "{warned_text}"
+    );
 
     let owned_view =
         inspect_status(tmp.path(), &["src/app.rs".to_string()], false).expect("owned status");

@@ -92,7 +92,7 @@ Use `lint.disable` to suppress rules and `lint.rules` to set `off`, `warn`, or `
 ## Everyday `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
 
 - **Graceful base resolution (`resolveDiffBase`):**
-  - Explicit `--diff <REF>`: resolve `<REF>^{commit}`; if invalid or in a 0-commit repo, return `invalidExplicitBase: true` so the CLI exits `2` (usage error, not `Lint FAILED`).
+  - Explicit `--diff <REF>` or `--base <REF>` (where `--base <REF>` implies `--diff`, and passing two different refs via `--diff BASE --base REF` exits `2`): resolve `<REF>^{commit}`; if invalid or in a 0-commit repo, return `invalidExplicitBase: true` so the CLI exits `2` (usage error, not `Lint FAILED`).
   - Implicit `--diff`: search `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`, branch upstream (`@{upstream}`), then `HEAD`.
   - 0-commit repo (unborn `HEAD`): compare against Git empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) + 1-line note (`Note: repository has no commits yet; linting all working-tree files.`).
   - 1-commit local repo / custom branch / detached `HEAD` with clean working tree and no parent commit: compare against Git empty tree + 1-line note (`Note: no default base branch found; linting initial commit files.`).
