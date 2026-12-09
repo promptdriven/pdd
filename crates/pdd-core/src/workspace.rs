@@ -1,5 +1,7 @@
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
-use pdd_infra::git::{git_exec, git_files};
+use pdd_infra::git::{
+    git_exec, git_files, list_project_files, resolve_project_root, ProjectKind, ProjectRoot,
+};
 use pdd_infra::path::is_secret_path;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -146,6 +148,18 @@ fn policy_fail(code: &str, reason: &str) -> WorkspaceError {
 }
 
 pub fn load_workspace_policy(root: &Path) -> Result<WorkspacePolicy, WorkspaceError> {
+    let project = resolve_project_root(root);
+    load_workspace_policy_resolved(root, &project, None)
+}
+
+/// Load `pdd-workspace.json` for an already-resolved project root. When
+/// `visible_files` is supplied (discovery already listed the tree), reuse it for
+/// the policy-file visibility check instead of walking or asking Git again.
+fn load_workspace_policy_resolved(
+    root: &Path,
+    project: &ProjectRoot,
+    visible_files: Option<&[String]>,
+) -> Result<WorkspacePolicy, WorkspaceError> {
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let control_full = canonical_root.join(WORKSPACE_CONTROL_FILE);
     match fs::symlink_metadata(&control_full) {
@@ -174,22 +188,34 @@ pub fn load_workspace_policy(root: &Path) -> Result<WorkspacePolicy, WorkspaceEr
         }
     }
 
-    let git = git_exec(
-        &canonical_root,
-        &[
-            "ls-files",
-            "-z",
-            "-co",
-            "--exclude-standard",
-            "--",
-            WORKSPACE_CONTROL_FILE,
-        ],
-    );
-    let visible = git.ok()
-        && git
-            .stdout_utf8()
-            .split('\0')
-            .any(|p| p == WORKSPACE_CONTROL_FILE);
+    let visible = match visible_files {
+        Some(files) => files.iter().any(|p| p == WORKSPACE_CONTROL_FILE),
+        None => match project.kind() {
+            ProjectKind::Git => {
+                let git = git_exec(
+                    &canonical_root,
+                    &[
+                        "ls-files",
+                        "-z",
+                        "-co",
+                        "--exclude-standard",
+                        "--",
+                        WORKSPACE_CONTROL_FILE,
+                    ],
+                );
+                git.ok()
+                    && git
+                        .stdout_utf8()
+                        .split('\0')
+                        .any(|p| p == WORKSPACE_CONTROL_FILE)
+            }
+            // Outside Git there is no index to ask. Require the same property the Git check
+            // proves: the policy file is part of the project's visible file list (so an ignored
+            // or hidden policy file cannot silently apply).
+            ProjectKind::Directory => list_project_files(project)
+                .is_ok_and(|files| files.iter().any(|p| p == WORKSPACE_CONTROL_FILE)),
+        },
+    };
     if !visible {
         return Err(policy_fail(
             "workspace-config-unsafe",
@@ -313,6 +339,19 @@ pub fn fixture_project_roots(root: &Path, files: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// List discovery files keeping every path relative to `root`, the base that
+/// readers join them to. `git ls-files` run in a subdirectory is already scoped
+/// to that subdirectory, so it must not be widened to the worktree top level.
+fn list_discovery_files(project: &ProjectRoot, root: &Path) -> Result<Vec<String>, WorkspaceError> {
+    match project.kind() {
+        ProjectKind::Git => {
+            git_files(root).map_err(|detail| WorkspaceError::new("git-files-unavailable", detail))
+        }
+        ProjectKind::Directory => list_project_files(project)
+            .map_err(|err| WorkspaceError::new(err.code(), err.to_string())),
+    }
+}
+
 pub type DiscoveryVisibleFiles = (Vec<String>, Vec<String>, Vec<String>, WorkspacePolicy);
 
 pub fn discovery_visible_files_with_excluded(
@@ -320,11 +359,17 @@ pub fn discovery_visible_files_with_excluded(
     explicit_files: Option<&[String]>,
     exclude_fixture_projects: bool,
 ) -> Result<DiscoveryVisibleFiles, WorkspaceError> {
-    let policy = load_workspace_policy(root)?;
+    // Resolve once so policy loading and listing share one Git lookup.
+    let project = resolve_project_root(root);
     let all_visible = match explicit_files {
         Some(list) => list.to_vec(),
-        None => git_files(root).map_err(|msg| WorkspaceError::new("git-files-unavailable", msg))?,
+        None => list_discovery_files(&project, root)?,
     };
+    let policy = load_workspace_policy_resolved(
+        root,
+        &project,
+        explicit_files.is_none().then_some(all_visible.as_slice()),
+    )?;
     let visible: Vec<String> = all_visible
         .into_iter()
         .filter(|p| !is_secret_path(p))

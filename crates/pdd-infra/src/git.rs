@@ -71,19 +71,143 @@ pub fn git_exec(cwd: &Path, args: &[&str]) -> GitOutput {
     }
 }
 
+/// True when `start` or an ancestor carries a real `.git` marker (a worktree
+/// gitfile or a Git directory with `HEAD`). Used only to keep Git semantics when
+/// `git rev-parse` cannot decide, so a corrupt repository is never silently
+/// treated as a plain directory. A stray `.git/config` placeholder is not enough.
+fn has_git_marker(start: &Path) -> bool {
+    let mut cursor = Some(canonical_dir(start));
+    while let Some(dir) = cursor {
+        let marker = dir.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if meta.file_type().is_file() => return true,
+            Ok(meta) if meta.file_type().is_dir() && marker.join("HEAD").exists() => return true,
+            _ => {}
+        }
+        cursor = dir.parent().map(Path::to_path_buf);
+    }
+    false
+}
+
 pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     let out = git_exec(cwd, &["rev-parse", "--show-toplevel"]);
-    if !out.ok() {
+    if out.ok() {
+        let raw = out.stdout_utf8();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        return Some(fs::canonicalize(&path).unwrap_or(path));
+    }
+    if out.spawn_error().is_some() {
+        // No Git executable to ask. A repository marker still means Git semantics
+        // (listing will report the failure); otherwise this is a plain directory.
+        return has_git_marker(cwd).then(|| canonical_dir(cwd));
+    }
+    let stderr = out.stderr_utf8();
+    if stderr.contains("not a git repository") && !has_git_marker(cwd) {
         return None;
     }
-    let raw = out.stdout_utf8();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(trimmed);
-    Some(fs::canonicalize(&path).unwrap_or(path))
+    // Git is present but the repository is corrupt, unreadable, or blocked
+    // (for example a dubious-ownership error). Keep Git semantics so the
+    // filesystem walk cannot silently include ignored files.
+    Some(canonical_dir(cwd))
 }
+
+/// Which file-listing semantics a project root uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectKind {
+    /// A Git worktree: list tracked plus untracked non-ignored files with `git ls-files`.
+    Git,
+    /// A plain directory: list files with the symlink-safe, `.gitignore`-aware walk.
+    Directory,
+}
+
+/// A resolved project root plus the file-listing semantics that belong to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRoot {
+    path: PathBuf,
+    kind: ProjectKind,
+}
+
+impl ProjectRoot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn kind(&self) -> ProjectKind {
+        self.kind
+    }
+
+    pub fn is_git(&self) -> bool {
+        self.kind == ProjectKind::Git
+    }
+}
+
+fn canonical_dir(start: &Path) -> PathBuf {
+    fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf())
+}
+
+/// Resolve the project root for `start`: the Git worktree top level when `start` is inside a
+/// Git repository, otherwise the canonicalized directory itself. A linked worktree resolves to
+/// that worktree's own top level, and a nested folder of a non-Git project resolves to itself
+/// unless a caller passes the intended root explicitly.
+pub fn resolve_project_root(start: &Path) -> ProjectRoot {
+    match git_root(start) {
+        Some(root) => ProjectRoot {
+            path: root,
+            kind: ProjectKind::Git,
+        },
+        None => ProjectRoot {
+            path: canonical_dir(start),
+            kind: ProjectKind::Directory,
+        },
+    }
+}
+
+/// Resolve `start` as a plain directory even when it is inside Git. This is the `--no-git`
+/// path: it keeps the caller's folder as the root instead of widening to the Git top level.
+pub fn resolve_project_directory_root(start: &Path) -> ProjectRoot {
+    ProjectRoot {
+        path: canonical_dir(start),
+        kind: ProjectKind::Directory,
+    }
+}
+
+/// Why a project file list could not be produced. The code is stable for callers that
+/// serialize it (`git-files-unavailable` keeps its existing meaning).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFilesError {
+    kind: ProjectKind,
+    path: PathBuf,
+    detail: String,
+}
+
+impl ProjectFilesError {
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            ProjectKind::Git => "git-files-unavailable",
+            ProjectKind::Directory => "project-files-unavailable",
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Display for ProjectFilesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for ProjectFilesError {}
 
 #[derive(Debug, Clone)]
 pub struct GitContext {
@@ -138,6 +262,22 @@ pub fn git_tracked_files(root: &Path) -> Result<Vec<String>, String> {
         return Err("pdd could not list tracked Git files.".to_string());
     }
     Ok(split_null_sorted(&out.stdout_utf8()))
+}
+
+/// List a project's files according to its resolved kind. Git projects keep the exact
+/// tracked-plus-untracked, ignored-excluded `git ls-files` semantics and never fall back to the
+/// filesystem walk (a failure is reported, not widened to ignored files). Plain directories use
+/// the same symlink-safe walk as `pdd lint --no-git`.
+pub fn list_project_files(project: &ProjectRoot) -> Result<Vec<String>, ProjectFilesError> {
+    let listed = match project.kind {
+        ProjectKind::Git => git_files(&project.path),
+        ProjectKind::Directory => walk_workspace_files(&project.path),
+    };
+    listed.map_err(|detail| ProjectFilesError {
+        kind: project.kind,
+        path: project.path.clone(),
+        detail,
+    })
 }
 
 pub fn has_git_head(root: &Path) -> bool {
@@ -340,7 +480,7 @@ fn walk_dir_recursive(
     rel_dir: &str,
     inherited: &[GitignoreRule],
     out: &mut BTreeSet<String>,
-) {
+) -> std::io::Result<()> {
     let local = parse_gitignore_file(&abs_dir.join(".gitignore"), rel_dir);
     let merged: Vec<GitignoreRule>;
     let rules: &[GitignoreRule] = if local.is_empty() {
@@ -349,9 +489,7 @@ fn walk_dir_recursive(
         merged = inherited.iter().cloned().chain(local).collect();
         &merged
     };
-    let Ok(rd) = fs::read_dir(abs_dir) else {
-        return;
-    };
+    let rd = fs::read_dir(abs_dir)?;
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
@@ -377,7 +515,9 @@ fn walk_dir_recursive(
             if is_ignored_by_rules(&rel, true, rules) {
                 continue;
             }
-            walk_dir_recursive(&path, &rel, rules, out);
+            // An unreadable subdirectory is skipped rather than failing the whole listing;
+            // the root itself still reports its error to the caller.
+            let _ = walk_dir_recursive(&path, &rel, rules, out);
         } else if ft.is_file() {
             if name != ".gitignore" && is_ignored_by_rules(&rel, false, rules) {
                 continue;
@@ -385,12 +525,25 @@ fn walk_dir_recursive(
             out.insert(rel);
         }
     }
+    Ok(())
 }
 
-/// Symlink-safe, `.gitignore`-aware filesystem walk fallback for non-`.git` / air-gapped workspaces.
+/// Symlink-safe, `.gitignore`-aware filesystem walk fallback for non-`.git` / air-gapped
+/// workspaces. Entries are repo-relative POSIX paths in deterministic sorted order. Symlinks
+/// are never followed. An unreadable root is an error; unreadable subdirectories are skipped.
 pub fn walk_workspace_files(root: &Path) -> Result<Vec<String>, String> {
-    let real_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let real_root = fs::canonicalize(root).map_err(|e| {
+        format!(
+            "pdd could not open the project directory {}: {e}",
+            root.display()
+        )
+    })?;
     let mut out = BTreeSet::new();
-    walk_dir_recursive(&real_root, "", &[], &mut out);
+    walk_dir_recursive(&real_root, "", &[], &mut out).map_err(|e| {
+        format!(
+            "pdd could not read the project directory {}: {e}",
+            root.display()
+        )
+    })?;
     Ok(out.into_iter().collect())
 }
