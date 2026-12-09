@@ -704,7 +704,7 @@ pub fn shared_codex_runtime_dir_path(
     root.join(format!("pdd-codex-{eff_uid}"))
 }
 
-fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
+pub(crate) fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
     let Ok(st) = fs::symlink_metadata(dir_path) else {
         return false;
     };
@@ -719,7 +719,7 @@ fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
     true
 }
 
-fn read_safe_json_regular_file(
+pub(crate) fn read_safe_json_regular_file(
     file_path: &Path,
     expected_uid: Option<u32>,
 ) -> Option<Map<String, Value>> {
@@ -995,7 +995,7 @@ pub fn read_live_codex_runtime_leases(
     })
 }
 
-fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
+pub(crate) fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
