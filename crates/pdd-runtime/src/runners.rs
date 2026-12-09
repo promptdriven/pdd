@@ -5,6 +5,10 @@
 
 use crate::client::auth::sha256_hex;
 use crate::manager::managed_runtime_client_base;
+use pdd_core::discovery::discover_project;
+use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
+use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -226,4 +230,58 @@ pub fn materialize_embedded_runner(
             name
         ))
     }
+}
+
+/// Compile any Short-JSON scenarios under `root` into canonical v1 JSON strings keyed by
+/// canonical absolute file path, for the read-only Node runner scenario overlay.
+pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
+    let mut out = Map::new();
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(found) = discover_project(&real_root, false) else {
+        return out;
+    };
+    for test in found.tests() {
+        let ReadStatus::Ok(raw_bytes) =
+            read_regular_bytes(&real_root, test.path(), DEFAULT_MAX_FILE_BYTES, false)
+        else {
+            continue;
+        };
+        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+            continue;
+        };
+        let Ok(raw_doc) = serde_json::from_str::<Value>(&raw_text) else {
+            continue;
+        };
+        // Only compile Short JSON (not already-canonical v1 scenarios) so authored
+        // v1 scenarios preserve their exact criterion IDs (e.g. AC1/AC2).
+        if raw_doc.get("schema_version").and_then(Value::as_str)
+            == Some("prompt-runtime.program-scenario.v1")
+            || !needs_scenario_compile(&raw_doc)
+        {
+            continue;
+        }
+        let story_source = test.story_path().and_then(|sp| {
+            found.visible_set().contains(sp).then(|| {
+                match read_regular_bytes(&real_root, sp, DEFAULT_MAX_FILE_BYTES, false) {
+                    ReadStatus::Ok(b) => String::from_utf8(b).ok(),
+                    _ => None,
+                }
+            })?
+        });
+        if let Ok(compiled) = compile_scenario_text(
+            &raw_text,
+            test.path(),
+            test.story_path(),
+            story_source.as_deref(),
+        ) {
+            if compiled.refusal().is_none() {
+                let abs = real_root.join(test.path());
+                out.insert(
+                    abs.to_string_lossy().into_owned(),
+                    Value::String(compiled.text().to_string()),
+                );
+            }
+        }
+    }
+    out
 }

@@ -13,10 +13,9 @@ use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
 };
-use crate::runners::{materialize_embedded_runner, RUNNER_RUNTIME_RUNNER};
-use pdd_core::discovery::discover_project;
-use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
-use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use crate::runners::{
+    collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
@@ -260,58 +259,6 @@ struct BridgeEnv {
     node: PathBuf,
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
-}
-
-pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
-    let mut out = Map::new();
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let Ok(found) = discover_project(&real_root, false) else {
-        return out;
-    };
-    for test in found.tests() {
-        let ReadStatus::Ok(raw_bytes) =
-            read_regular_bytes(&real_root, test.path(), DEFAULT_MAX_FILE_BYTES, false)
-        else {
-            continue;
-        };
-        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
-            continue;
-        };
-        let Ok(raw_doc) = serde_json::from_str::<Value>(&raw_text) else {
-            continue;
-        };
-        // Only compile Short JSON (not already-canonical v1 scenarios) so authored
-        // v1 scenarios preserve their exact criterion IDs (e.g. AC1/AC2).
-        if raw_doc.get("schema_version").and_then(Value::as_str)
-            == Some("prompt-runtime.program-scenario.v1")
-            || !needs_scenario_compile(&raw_doc)
-        {
-            continue;
-        }
-        let story_source = test.story_path().and_then(|sp| {
-            found.visible_set().contains(sp).then(|| {
-                match read_regular_bytes(&real_root, sp, DEFAULT_MAX_FILE_BYTES, false) {
-                    ReadStatus::Ok(b) => String::from_utf8(b).ok(),
-                    _ => None,
-                }
-            })?
-        });
-        if let Ok(compiled) = compile_scenario_text(
-            &raw_text,
-            test.path(),
-            test.story_path(),
-            story_source.as_deref(),
-        ) {
-            if compiled.refusal().is_none() {
-                let abs = real_root.join(test.path());
-                out.insert(
-                    abs.to_string_lossy().into_owned(),
-                    Value::String(compiled.text().to_string()),
-                );
-            }
-        }
-    }
-    out
 }
 
 fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {

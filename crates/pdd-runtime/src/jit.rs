@@ -3,13 +3,14 @@
 //! Opt-in Client JIT bridge: Node.js 22+ preflight, `runtime-jit/bridge.mjs` location, and a
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
-use crate::bridge::collect_compiled_scenarios_for_root;
 use crate::client::auth::{read_gh_token, resolve_runtime_state_dir, runtime_origin, sha256_hex};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
 };
-use crate::runners::{materialize_embedded_runner, RUNNER_BRIDGE};
+use crate::runners::{
+    collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_BRIDGE,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
 use serde_json::{Map, Value};
