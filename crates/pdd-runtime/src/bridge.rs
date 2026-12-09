@@ -8,6 +8,7 @@
 //! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
 
 use crate::client::auth::CLIENT_VERSION;
+use crate::client::{resolve_interpreter_account_from_env, INTERPRETER_ACCOUNT_ENV};
 use crate::jit::{check_node, NodeCheck, NODE_REQUIRED_MESSAGE};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
@@ -472,6 +473,7 @@ fn build_try_options_json(
     ext: &TryOptionsExt,
     words: &[String],
     env: &BTreeMap<String, String>,
+    interpreter_account: Option<&str>,
 ) -> Map<String, Value> {
     let o = &ext.base;
     let mut map = Map::new();
@@ -603,7 +605,72 @@ fn build_try_options_json(
             map.insert("--allow-live-writes".to_string(), Value::Bool(true));
         }
     }
+    if interpreter_account.is_some() && !o.stop && !o.save_last {
+        let may_use_direct_program = words.first().is_some_and(|w| w.ends_with(".prompt.md"))
+            && (words.len() > 1
+                || o.show_data
+                || o.quiet
+                || (!o.no_open
+                    && !o.no_wait
+                    && !o.new_session
+                    && !o.page
+                    && !o.cli
+                    && !o.shell
+                    && o.serve.is_none()
+                    && !o.product
+                    && o.tab.is_none()
+                    && o.app_map.is_none()
+                    && o.max_calls.is_none()
+                    && o.agent.is_none()));
+        if may_use_direct_program {
+            if o.data_file.is_none() {
+                map.insert("--fresh".to_string(), Value::Bool(true));
+            }
+        } else {
+            map.insert("--new".to_string(), Value::Bool(true));
+        }
+    }
     map
+}
+
+const INLINE_PAYLOAD_ENV_LIMIT_BYTES: usize = 16 * 1024;
+
+struct PayloadTempFile(PathBuf);
+
+impl Drop for PayloadTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_private_payload_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn attach_payload_env(cmd: &mut Command, payload_str: String) -> Option<PayloadTempFile> {
+    // Linux limits any single env var to MAX_ARG_STRLEN (128 KiB) and Windows to ~32 KiB.
+    // Pass larger payloads via PDD_RUNTIME_PAYLOAD_FILE (read by runtime-runner.mjs).
+    if payload_str.len() <= INLINE_PAYLOAD_ENV_LIMIT_BYTES {
+        cmd.env("PDD_RUNTIME_PAYLOAD", payload_str);
+        return None;
+    }
+    let path =
+        std::env::temp_dir().join(format!("pdd-runtime-payload-{}.json", uuid::Uuid::new_v4()));
+    if write_private_payload_file(&path, payload_str.as_bytes()).is_ok() {
+        cmd.env("PDD_RUNTIME_PAYLOAD_FILE", &path);
+        return Some(PayloadTempFile(path));
+    }
+    cmd.env("PDD_RUNTIME_PAYLOAD", payload_str);
+    None
 }
 
 fn spawn_runner(
@@ -621,8 +688,8 @@ fn spawn_runner(
         .arg(subcommand)
         .env_clear()
         .envs(&bridge.child_env)
-        .env("PDD_RUNTIME_PAYLOAD", payload_str)
         .current_dir(cwd);
+    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
 
     if inherit_all_stdio {
         cmd.stdin(Stdio::inherit())
@@ -701,13 +768,36 @@ pub fn run_check_ext(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let offline_mode = ext.base.files
+        || ext.base.explain_bindings
+        || ext.base.local_only
+        || ext.base.bind_criteria
+        || ext.base.emit_v1;
+    let interpreter_account = if offline_mode {
+        None
+    } else {
+        match resolve_interpreter_account_from_env(env) {
+            Ok(label) => label,
+            Err(err) => {
+                write_err(&format!("{}\n", err.message()));
+                return err.exit_code();
+            }
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -715,13 +805,14 @@ pub fn run_check_ext(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.fresh;
+    let cache = !ext.base.fresh && interpreter_account.is_none();
     let compiled_scenarios = collect_compiled_scenarios(cwd);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
         "options": options_map,
         "cache": cache,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
@@ -742,17 +833,32 @@ pub fn run_request_mode(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = match resolve_interpreter_account_from_env(env) {
+        Ok(label) => label,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message()));
+            return err.exit_code();
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "request_id": req_id,
         "json": as_json,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
     });
     spawn_runner(&bridge, "request", cwd, &payload, as_json, false, false)
@@ -785,19 +891,38 @@ pub fn run_try_ext(
         write_err("--product runs the product map; omit prompt files or app-map.json.\n");
         return 2;
     }
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = if ext.base.save_last {
+        None
+    } else {
+        match resolve_interpreter_account_from_env(env) {
+            Ok(label) => label,
+            Err(err) => {
+                write_err(&format!("{}\n", err.message()));
+                return err.exit_code();
+            }
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
-    let options_map = build_try_options_json(ext, words, env);
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
+    let options_map = build_try_options_json(ext, words, env, interpreter_account.as_deref());
     let compiled_scenarios = collect_compiled_scenarios(cwd);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": words,
         "options": options_map,
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
     });
@@ -815,16 +940,31 @@ pub fn run_try_ext(
 }
 
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let interpreter_account = match resolve_interpreter_account_from_env(env) {
+        Ok(label) => label,
+        Err(err) => {
+            write_err(&format!("{}\n", err.message()));
+            return err.exit_code();
+        }
+    };
+    let mut bridge = match prepare_bridge(cwd, env, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
             return code;
         }
     };
+    if let Some(ref label) = interpreter_account {
+        bridge
+            .child_env
+            .insert(INTERPRETER_ACCOUNT_ENV.to_string(), label.clone());
+    } else {
+        bridge.child_env.remove(INTERPRETER_ACCOUNT_ENV);
+    }
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
         "words": [],
+        "interpreter_account": interpreter_account,
         "client_version": CLIENT_VERSION,
     });
     spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
@@ -874,17 +1014,17 @@ pub fn read_saved_story_evidence(
         "compiled_scenarios": compiled_scenarios,
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    let output = Command::new(&bridge.node)
-        .arg(&bridge.runner)
+    let mut cmd = Command::new(&bridge.node);
+    cmd.arg(&bridge.runner)
         .arg("saved-evidence")
         .env_clear()
         .envs(&bridge.child_env)
-        .env("PDD_RUNTIME_PAYLOAD", payload_str)
         .current_dir(input.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+        .stderr(Stdio::piped());
+    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -929,16 +1069,17 @@ pub fn capture_source_summary(
         "compiled_scenarios": compiled_scenarios,
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    let output = Command::new(&bridge.node)
-        .arg(&bridge.runner)
+    let mut cmd = Command::new(&bridge.node);
+    cmd.arg(&bridge.runner)
         .arg("capture-source")
         .env_clear()
         .envs(&bridge.child_env)
-        .env("PDD_RUNTIME_PAYLOAD", payload_str)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    let output = cmd
         .output()
         .map_err(|e| format!("Could not start capture-source bridge: {e}"))?;
     if !output.status.success() {
@@ -946,4 +1087,42 @@ pub fn capture_source_summary(
     }
     serde_json::from_slice::<CapturedSourceSummary>(&output.stdout)
         .map_err(|e| format!("Could not parse capture-source JSON: {e}"))
+}
+
+#[cfg(test)]
+mod payload_file_tests {
+    use super::*;
+
+    #[test]
+    fn large_runtime_payload_spills_to_private_temp_file_and_cleans_up() {
+        let large = format!(r#"{{"blob":"{}"}}"#, "x".repeat(200 * 1024));
+        let mut cmd = Command::new("node");
+        let guard = attach_payload_env(&mut cmd, large.clone());
+        let guard = guard.expect("expected >16 KiB payload to spill to temp file");
+        let path = guard.0.clone();
+        assert!(
+            path.exists(),
+            "temp payload file should exist while guard is alive"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), large);
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("PDD_RUNTIME_PAYLOAD_FILE").map(String::as_str),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert!(!envs.contains_key("PDD_RUNTIME_PAYLOAD"));
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "temp payload file should be removed when guard drops"
+        );
+    }
 }

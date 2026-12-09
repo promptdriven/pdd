@@ -492,6 +492,7 @@ pub fn render_accounts_table(
                 });
         }
         let mut owned_reauth = Vec::new();
+        let mut interpreter_note = None;
         let mut sections = Vec::new();
         for ((provider_rank, provider), mut group) in groups {
             let title = PROVIDER_NAMES.get(provider_rank).map_or_else(
@@ -499,6 +500,21 @@ pub fn render_accounts_table(
                 |name| name.to_string(),
             );
             group.sort_by_key(TableAccount::sort_key);
+            if provider == "codex" {
+                let labels: Vec<&str> = group
+                    .iter()
+                    .filter(|row| row.source["interpreter_enabled"].as_bool() == Some(true))
+                    .map(|row| row.label.as_str())
+                    .collect();
+                interpreter_note = Some(if labels.is_empty() {
+                    "Private Prompt Interpreter: off for all Codex accounts.".to_string()
+                } else {
+                    format!(
+                        "Private Prompt Interpreter on: {}. Other Codex accounts are off.",
+                        labels.join(", ")
+                    )
+                });
+            }
             let mut rows = Vec::new();
             for row in &group {
                 let account = row.source;
@@ -652,10 +668,14 @@ pub fn render_accounts_table(
                 lines.extend(groups.iter().map(|row| align_row(row, &widths, color)));
             }
         }
-        lines.extend([
-            String::new(),
-            "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone".to_string(),
-        ]);
+        lines.push(String::new());
+        if let Some(note) = interpreter_note {
+            lines.push(redact_secrets(&note, &[]));
+        }
+        lines.push(
+            "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
+                .to_string(),
+        );
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }

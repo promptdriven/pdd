@@ -4,15 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  classifyInterpreterAccountError,
   compareSemver,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
   installCompiledScenarioOverlay,
+  INTERPRETER_ACCOUNT_HEADER,
   isHigherSemver,
+  isInterpreterPostPath,
   parseSemver,
   refreshManagedRuntimeClient,
   resolveRuntimeClientLocation,
+  validateInterpreterAccount,
 } from '../runtime-jit/runtime-runner.mjs';
 
 function makeTmp(t) {
@@ -193,4 +197,126 @@ test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and resto
 
   // Original Short-JSON file on disk is untouched and reads return rawShort again.
   assert.equal(readFileSync(scenarioPath, 'utf8'), rawShort);
+});
+
+test('private interpreter account validation, JSON/multipart injection, and safe error classification', async () => {
+  for (const bad of ['', ' \t ', 'alice\r\nbob', 'alice\0bob']) {
+    assert.throws(() => validateInterpreterAccount(bad), err => err?.exitCode === 2);
+  }
+  assert.equal(validateInterpreterAccount(' work-codex '), 'work-codex');
+  assert.equal(validateInterpreterAccount('bob+codex'), 'bob+codex');
+  assert.equal(isInterpreterPostPath('/v1/check'), true);
+  assert.equal(isInterpreterPostPath('/v1/lint'), true);
+  assert.equal(isInterpreterPostPath('/v1/try'), true);
+  assert.equal(isInterpreterPostPath('/v1/try/s1/call'), true);
+  assert.equal(isInterpreterPostPath('/v1/try/s1/reopen'), true);
+  assert.equal(isInterpreterPostPath('/v1/try/s1/screen/api/act'), true);
+  assert.equal(isInterpreterPostPath('/v1/blobs'), false);
+  assert.equal(isInterpreterPostPath('/v1/trees'), false);
+
+  const errorCases = [
+    [409, 'reauth_required', 'pdd accounts add --provider codex --label work-codex --replace'],
+    [429, 'usage_limit_reached', 'Try again after 2030-01-02T03:04:05Z'],
+    [409, 'account_paused', 'is paused'],
+    [403, 'interpreter_disabled', 'is disabled'],
+    [404, 'not_found', 'is inaccessible'],
+    [403, 'access_denied', 'is inaccessible'],
+    [409, 'ambiguous_account_label', 'Multiple accessible Codex accounts'],
+  ];
+
+  // JSON POST preserves nested input.interpreter_account and translates structured errors safely.
+  const seen = [];
+  let idx = 0;
+  const fetchWithAccount = createHintAwareFetch({
+    activeVersion: '2.2.0',
+    env: { PDD_INTERPRETER_ACCOUNT: ' work-codex ' },
+    baseFetch: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      seen.push({
+        url: String(url),
+        header: headers.get(INTERPRETER_ACCOUNT_HEADER),
+        body: init?.body,
+      });
+      const entry = errorCases[idx++];
+      if (entry) {
+        const [status, code] = entry;
+        return new Response(JSON.stringify({
+          detail: {
+            error: {
+              code,
+              message: 'credential-from-server-message',
+              cooling_until: '2030-01-02T03:04:05Z',
+            },
+          },
+        }), { status, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  const payload = JSON.stringify({ input: { interpreter_account: 'program argument' } });
+  for (const [, code, expectedText] of errorCases) {
+    const res = await fetchWithAccount('https://runtime.promptdriven.ai/v1/try/session-1/call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    });
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error.code, 'no-cloud-access');
+    assert.equal(body.error.interpreter_account_code, code);
+    assert.ok(body.error.message.includes(expectedText), body.error.message);
+    assert.ok(!body.error.message.includes('credential-from-server-message'));
+  }
+
+  for (const record of seen) {
+    assert.equal(record.header, 'work-codex');
+    assert.deepEqual(JSON.parse(record.body), {
+      interpreter_account: 'work-codex',
+      input: { interpreter_account: 'program argument' },
+    });
+  }
+
+  // Multipart FormData POST injects interpreter_account into the request JSON part.
+  const form = new FormData();
+  form.set('request', new Blob([JSON.stringify({ requestId: 'r1' })], { type: 'application/json' }), 'request.json');
+  form.set('source', new Blob(['tar-bytes'], { type: 'application/x-tar' }), 'source.tar');
+  const mpRes = await fetchWithAccount('https://runtime.promptdriven.ai/v1/check', {
+    method: 'POST',
+    body: form,
+  });
+  assert.equal(mpRes.status, 200);
+  const mpRecord = seen.at(-1);
+  assert.equal(mpRecord.header, 'work-codex');
+  const mpText = Buffer.from(mpRecord.body).toString('utf8');
+  assert.ok(mpText.includes('"interpreter_account":"work-codex"'), mpText);
+  assert.ok(mpText.includes('tar-bytes'), mpText);
+
+  // Without selection, omit header and leave JSON body untouched.
+  const seenDefault = [];
+  const defaultFetch = createHintAwareFetch({
+    activeVersion: '2.2.0',
+    env: {},
+    baseFetch: async (_url, init) => {
+      seenDefault.push({
+        header: new Headers(init?.headers).get(INTERPRETER_ACCOUNT_HEADER),
+        body: init?.body,
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await defaultFetch('https://runtime.promptdriven.ai/v1/try/session-1/call', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  });
+  assert.equal(seenDefault[0].header, null);
+  assert.equal(seenDefault[0].body, payload);
+
+  // Shell quoting for labels with spaces or apostrophes in reauth_required guidance.
+  const quoted = classifyInterpreterAccountError("bob's work", 409, { error: { code: 'reauth_required' } });
+  assert.ok(quoted.message.includes("--label 'bob'\\''s work' --replace"), quoted.message);
 });

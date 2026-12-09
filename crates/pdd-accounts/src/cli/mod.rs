@@ -39,8 +39,8 @@ use crate::cloud::classify::{
     is_reauth_required_error,
 };
 use crate::cloud::client::{
-    cloud_accounts_request, encode_path_segment, get_cloud_account, should_retry_cloud_failure,
-    CloudRequestOptions,
+    cloud_accounts_request, encode_path_segment, get_cloud_account, set_cloud_account_interpreter,
+    should_retry_cloud_failure, CloudRequestOptions,
 };
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
@@ -794,6 +794,11 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     if let Some(email) = account_email_metadata(account) {
         account["provider_email"] = email;
     }
+    let interpreter_enabled = account
+        .get("interpreter_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    account["interpreter_enabled"] = Value::Bool(interpreter_enabled);
     if opt_flag(input.options, "--json") {
         let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
             .unwrap_or_else(|_| "{}".to_string());
@@ -825,6 +830,10 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     let mut message = format!(
         "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}\nSign-in email: {display_email}"
     );
+    if account["provider"].as_str() == Some("codex") {
+        let interpreter_state = if interpreter_enabled { "on" } else { "off" };
+        message.push_str(&format!("\nInterpreter:   {interpreter_state}"));
+    }
     if email.is_none() && owned {
         message
             .push_str("\nThe next successful sign-in fills it in when the provider supplies it.");
@@ -832,11 +841,90 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
     Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
 }
 
+fn handle_interpreter(
+    input: &AccountsCliInput<'_>,
+) -> Result<AccountsCliResult, CloudAccountsError> {
+    let (enabled, label) = match input.operands {
+        [mode, label] if matches!(mode.as_str(), "on" | "off") && !label.trim().is_empty() => {
+            (mode == "on", label.trim())
+        }
+        _ => {
+            return Ok(AccountsCliResult::new(
+                2,
+                "Usage: pdd accounts interpreter on|off LABEL [--provider codex] [--json]",
+            ))
+        }
+    };
+    if opt_str(input.options, "--provider").unwrap_or("codex") != "codex" {
+        return Ok(AccountsCliResult::new(
+            2,
+            "Private Prompt Interpreter access supports only --provider codex.",
+        ));
+    }
+
+    let resolved = resolve_account(Some(label), input.cwd, input.env, Some("codex"))?;
+    let account_id = resolved.account()["account_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            CloudAccountsError::new("The Codex account has no ID.", "missing_account_id")
+        })?;
+    let mut reply = set_cloud_account_interpreter(account_id, enabled, input.cwd, input.env)
+        .map_err(|err| {
+            let message = match err.status() {
+                403 => "Only the account owner can change private Prompt Interpreter access.",
+                404 => "The Codex account is unavailable. Check the label with pdd accounts list.",
+                400 => "Private Prompt Interpreter access requires a Codex account.",
+                _ => return err,
+            };
+            CloudAccountsError::new(message, err.code()).with_status(err.status())
+        })?;
+    let account = reply
+        .get_mut("account")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            CloudAccountsError::new(
+                "Cloud Accounts returned no account summary.",
+                "invalid_response",
+            )
+        })?;
+    let is_enabled = account
+        .get("interpreter_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    account.insert("interpreter_enabled".to_string(), Value::Bool(is_enabled));
+    if opt_flag(input.options, "--json") {
+        return Ok(AccountsCliResult::new(
+            0,
+            serde_json::to_string_pretty(&redact_json_value(&reply, &[]))
+                .unwrap_or_else(|_| "{}".to_string()),
+        ));
+    }
+
+    let label = sanitize_status_text(account.get("label").and_then(Value::as_str).or(Some(label)));
+    let state = if is_enabled { "on" } else { "off" };
+    let hint = if is_enabled {
+        format!("Select it for a run with pdd test --account {label}.")
+    } else {
+        format!("Enable it before selecting it with pdd test --account {label}.")
+    };
+    Ok(AccountsCliResult::new(
+        0,
+        redact_secrets(
+            &format!(
+                "Private Prompt Interpreter access for \"{label}\" is {state}. This setting does not add the account to the general runtime pool. {hint}"
+            ),
+            &[],
+        ),
+    ))
+}
+
 fn dispatch_accounts_inner(
     sub: &str,
     input: &AccountsCliInput<'_>,
 ) -> Result<AccountsCliResult, CloudAccountsError> {
     match sub {
+        "interpreter" => handle_interpreter(input),
         "list" => {
             let now_ms = now_epoch_ms();
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
@@ -860,6 +948,14 @@ fn dispatch_accounts_inner(
                     if let Some(email) = account_email_metadata(acc) {
                         obj.insert("provider_email".to_string(), email);
                     }
+                    let interpreter_enabled = obj
+                        .get("interpreter_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    obj.insert(
+                        "interpreter_enabled".to_string(),
+                        Value::Bool(interpreter_enabled),
+                    );
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
