@@ -16,7 +16,7 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 - The diff is small: no drive-by refactors, dead code, or workaround comments.
 - Public docs describe the product as it is now.
 - `Not proved:` in the PR body is honest and complete.
-- The `Live Proof:` line matches the BEFORE and AFTER receipts from Lane 2. A proof that needs production credentials or a person's sign-in is under `Not proved:`, not replaced by unit tests.
+- The `Live Proof:` line matches the BEFORE and AFTER receipts from Lane 2 on the real built user surface (CLI, HTTP API on loopback, headless Web/UI render, fresh-process library call, worker dry-run, or PDD Simulator where applicable). Skipping Live Proof when a local runnable surface exists — or substituting unit tests/mocks for Live Proof — blocks (`P1`, or `P0` when a user-facing flow is broken or unverified). A proof that genuinely needs production credentials, paid external APIs, or interactive human sign-in/hardware belongs under `Not proved:`, never faked by unit tests.
 - A regression fix names the earlier fix, says why it failed, and adds a permanent test of the reopened reproducer.
 
 ## Prompt-Space-only PRs (`code_space: on_demand`)

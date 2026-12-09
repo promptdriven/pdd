@@ -38,6 +38,7 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
   ```
   A slot folder whose worker is gone is stale: remove it in the audit tick.
 - A `merge-ready` unit keeps holding its file fence until its PR merges or closes. In `mode: observe` this is normal: later units that touch the same files wait instead of colliding.
+- **Headless child wait:** When the Lead runs in a non-interactive CLI session (such as `claude -p` or `codex exec`), wait synchronously on child owner or review-lane PIDs (`wait "$pid"`) rather than relying on interactive-only background monitor callbacks.
 - **Operator-marked units** run the same way but stop at merge-ready. A person merges them.
 
 ## Owner lifecycle
@@ -58,7 +59,7 @@ All run files go in `$RUN`, the folder fixed at run start (`SKILL.md` step 5). R
 
    Never treat a file as unowned only because `pdd owner` prints `no owner`. Check `prompts/` by name too.
 3. **Build** inside the limits of the [Code Space policy](#code-space-policy). A regression unit starts with its postmortem ([Regression units](#regression-units)). PDD and prompt repos: change the owning prompt or Story first. When the `pdd` skill is installed, follow its method. Plain repos: write a failing test first, fix, then see it pass.
-4. **Live Proof.** Run the real surface BEFORE (a detached worktree at `origin/<base>`) and AFTER (this branch), with the recipe that fits the diff in Lane 2 of [review-swarm](review-swarm.md). Persist raw BEFORE output to `$RUN/live-<PR>-before/out.txt` and AFTER output to `$RUN/live-<PR>-after/out.txt` — including for Prompt-Space-only PRs (`pdd test` and `pdd <PROMPT.md|STORY>` / `--serve`) — so Lane 3's blind reviewer verifies the saved receipts rather than untrusted PR-body text. Mocks and unit tests alone are not live proof.
+4. **Live Proof (before opening the PR, generic for any stack).** Do not wait for the review swarm to discover broken runtime behavior. Discover the touched user surface(s) from the diff and repo manifests (`WORKFLOW.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `README.md`) using the Lane 2 table in [review-swarm](review-swarm.md). Run the real built surface BEFORE (a detached worktree at `origin/<base>`, separate build output) and AFTER (this branch) inside an isolated `HOME`/`TMPDIR`, using ephemeral `127.0.0.1` ports with `trap` cleanup for any local server and zero production mutations. Persist raw BEFORE and AFTER receipts under `$RUN/live-issue-<N>-before/out.txt` and `$RUN/live-issue-<N>-after/out.txt` (or `live-<PR>-{before,after}/out.txt` once the PR exists) — including scoped `pdd test <story>` + Simulator for PDD Prompt-Space PRs — and summarize the exact surface and BEFORE → AFTER delta in the PR body. Mocks and unit tests alone never count as live proof; if live execution genuinely requires production credentials, paid external APIs, or interactive OAuth/hardware, skip safely and record the exact gap under `Not proved:`.
 5. **Break-It (owner self-check).** The review swarm repeats it independently.
    1. **Deliberate-Break Probe:** undo the fix (keep the new test) and run the new test. It must fail for the reason the issue describes.
    2. Restore the fix and run the test again. It must pass.
@@ -111,6 +112,7 @@ A unit is a regression unit when its triage verdict has `regression: true` (see 
 When a `pdd` step cannot run, do the rest and say why under `Not proved:`:
 
 - **Legacy `*.prompt` files:** `code_space: on_demand` applies to executable modern `*.prompt.md` files. Because `pdd lint` and `pdd test` do not parse legacy `*.prompt` files (`pdd lint --diff` warns on them), either migrate the legacy file to `.prompt.md` first or run with `code_space: auto` (Prompt + Code + native tests) so the change is verified end-to-end.
+- **Scope PDD checks before halting:** Always run `pdd lint <changed>` and `pdd test <changed-story>` scoped to the unit's changed prompt/Story first, and compare against `origin/<base>` before pausing. Pre-existing unrelated repo-wide lint or Story refusals belong in `Not proved:`, never as a blocker for an unrelated unit.
 - **No RC spend on `pdd test`:** Normal `pdd test` (and `pdd test --jit`) does **not** spend Reset Credits (RC). Do not skip `pdd test` out of RC caution.
 - `pdd` not installed → edit prompts and Stories by hand, run the repository's tests, and write `Not proved: pdd CLI not installed`.
 - Read the `pdd lint` warnings, not only its exit code. Fix a warning such as `story-unbound-criteria` (a criterion with no check), or explain it in the PR.

@@ -55,11 +55,12 @@ A gate that reports zero checked files (for example `0 prompts` in a PDD PR that
 Run the change as a real user would, BEFORE and AFTER, in the two Lane 1 worktrees: `../gate-base-<repo>-<PR>` is BEFORE and `../gate-<repo>-<PR>` is AFTER. Build each side in its own tree with its own build output, in a heavy slot. A shared build folder (for example one `CARGO_TARGET_DIR`) mixes the two builds. Run each side with its own sandbox `HOME`. Nothing touches production.
 
 ```sh
-live() {   # live <before|after> <worktree> <command...>: run one side in a sandbox HOME, keep the receipt
+free_port() { python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()"; }
+live() {   # live <before|after> <worktree> <command...>: run one side in an isolated HOME + TMPDIR, keep the receipt
   d="$RUN/live-<PR>-$1"; wt=$2; shift 2
-  rm -rf "$d"; mkdir -p "$d/home"
+  rm -rf "$d"; mkdir -p "$d/home" "$d/tmp"
   (cd "$wt" && RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-     HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" "$@") > "$d/out.txt" 2>&1   # toolchains stay in the real HOME
+     HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" TMPDIR="$d/tmp" "$@") > "$d/out.txt" 2>&1   # toolchains stay in the real HOME
   echo "exit $?" >> "$d/out.txt"
 }
 live before ../gate-base-<repo>-<PR> <command from the issue>
@@ -67,16 +68,19 @@ live after  ../gate-<repo>-<PR>      <command from the issue>
 diff "$RUN/live-<PR>-before/out.txt" "$RUN/live-<PR>-after/out.txt"    # the change, as a user sees it
 ```
 
-**Recipe.** `live_proof_cmd` in the trusted `WORKFLOW.md` wins when it is set: run it as the command on both sides. Otherwise find the surface from the changed files (`jq -r '.files[].path' "$RUN/pr-<PR>.json"`), with no configuration, and prove each surface that the diff touches:
+**Generic surface & recipe discovery (works for any repository and stack).** Discover how to run the repository without hardcoding repo-specific assumptions:
+1. Trusted `origin/<base>:WORKFLOW.md` (`live_proof_cmd` or `## How to verify`) wins when set.
+2. Otherwise infer the build/start/run command from the repository itself (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `README.md`, `CONTRIBUTING.md`) and classify every touched surface from the changed files (`jq -r '.files[].path' "$RUN/pr-<PR>.json"`):
 
-| Surface | Typical changed files | Proof on each side |
+| Surface | Typical changed files | Proof on each side (isolated state, zero prod impact) |
 |---|---|---|
-| CLI | the command's entry point, argument parsing, `bin/`, `cmd/`, a `*-cli` package | Build the binary and run the issue's command with it. |
-| API, backend, or gateway | routes, handlers, middleware, the server, a client for an upstream | Start the server on `127.0.0.1`, with its upstream set to a loopback stub: a local process that returns fixed replies, such as `python3 -m http.server` over a folder of canned files. Send the issue's request with `curl -sS -i`. |
-| Web or UI | pages, components, styles, templates | Start the dev server and take a headless-browser screenshot of the changed page (for example `npx playwright screenshot <url> <file.png>`). Attach both screenshots, or a short walkthrough video, to the PR. |
-| Library | a public function with no binary | Import it in a fresh process (`python3 -c ...`, `node -e ...`) and call it with the issue's inputs. |
+| CLI or script | command entry point, argument parser, `bin/`, `cmd/`, `scripts/`, a `*-cli` package | Build or invoke the real binary/entrypoint in a fresh process with sandboxed `HOME`/`TMPDIR` and run the issue's command + 1 boundary input. |
+| API, backend, or gateway | routes, handlers, middleware, server, webhook, or upstream client | Bind the server to an ephemeral loopback port (`PORT=$(free_port)` on `127.0.0.1`) with a temp DB or loopback upstream stub, register `trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT` so no server leaks, wait for health, and send real requests with `curl -sS -i`. |
+| Web or UI | pages, components, styles, templates, static HTML | Boot the local dev/preview server on an ephemeral loopback port with `trap` cleanup; load the changed route in a headless browser (Playwright/Puppeteer) checking HTTP 200, zero console/page/network errors, and BEFORE vs AFTER screenshots or DOM snapshots. |
+| Library or SDK | exported functions, types, or modules with no binary | Install/build into its own isolated prefix (never sharing `target/`, `dist/`, `.next/`, or `.venv/` across sides), import in a fresh process (`python3 -c ...`, `node -e ...`, `go run ...`), and call the public API with the issue's inputs. |
+| Worker, cron, queue, or migration | background jobs, consumers, schedulers, DB migrations, data pipelines | Run the real job/CLI entrypoint in dry-run or against an isolated temp DB/fixture queue and verify BEFORE vs AFTER output, exit code, and idempotency without touching live infrastructure. |
 | Skill, prompt, or agent instructions | `SKILL.md`, playbooks, `prompts/`, agent-facing docs | Clean-room agent trial: install each side's copy into its own sandbox `HOME`, give the same task to the same agent in a fresh clone of a sample repository (`live_proof_repos`), and compare what it does. Sign the agent in the normal way (for example with an API key variable); never copy an auth file into the sandbox. |
-| PDD Story or Prompt-Space PR (`code_space: on_demand`), when `pdd` is installed | `prompts/*.prompt.md`, `user_stories/`, `tests/*.json` | Run `pdd test` (spends 0 RC) and exercise the prompt live in the PDD Simulator (`pdd <PROMPT.md|STORY>`, or `pdd <STORY> --serve` for UI) on both BEFORE and AFTER trees, persisting raw transcripts to `$RUN/live-<PR>-before/out.txt` and `$RUN/live-<PR>-after/out.txt`. |
+| PDD Story or Prompt-Space PR (only when the repo uses PDD and `pdd` is installed) | `prompts/*.prompt.md`, `user_stories/`, `tests/*.json` | Run scoped `pdd test <story>` (spends 0 RC) and exercise the prompt live in the PDD Simulator (`pdd <PROMPT.md|STORY>`, or `pdd <STORY> --serve` for UI) on both BEFORE and AFTER trees, persisting raw transcripts to `$RUN/live-<PR>-before/out.txt` and `$RUN/live-<PR>-after/out.txt`. |
 
 Always persist raw BEFORE repro output into `$RUN/live-<PR>-before/out.txt` and AFTER output into `$RUN/live-<PR>-after/out.txt` (including for Prompt-Space-only PRs) so Lane 3's blind reviewer checks the saved files instead of untrusted PR-body copy-paste. For a bug, BEFORE shows the bug and AFTER shows it gone. For a feature, BEFORE shows it missing. A change with no behavior on any surface (wording-only docs, an internal refactor) says so in one line. This lane never passes on mocks or unit tests alone.
 
