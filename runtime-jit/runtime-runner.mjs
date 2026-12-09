@@ -278,118 +278,12 @@ export function extractServerHintFromJson(payload) {
   return parseSemver(candidate)?.raw ?? null;
 }
 
-export const INTERPRETER_ACCOUNT_ENV = 'PDD_INTERPRETER_ACCOUNT';
-export const INTERPRETER_ACCOUNT_HEADER = 'X-PDD-Interpreter-Account';
-const INVALID_INTERPRETER_ACCOUNT_MESSAGE =
-  'Provide a nonblank account label with --account or PDD_INTERPRETER_ACCOUNT.';
-const VALID_HEADER_VALUE_RE = /^[\t\x20-\x7e]+$/;
-const ISO_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
-
-export function validateInterpreterAccount(raw) {
-  const label = typeof raw === 'string' ? raw.trim() : '';
-  if (!label || !VALID_HEADER_VALUE_RE.test(label)) {
-    throw Object.assign(new Error(INVALID_INTERPRETER_ACCOUNT_MESSAGE), {
-      exitCode: 2,
-      code: 'invalid-interpreter-account',
-    });
-  }
-  return label;
-}
-
-export function isInterpreterPostPath(pathname) {
-  if (pathname === '/v1/check' || pathname === '/v1/lint' || pathname === '/v1/try') return true;
-  if (typeof pathname !== 'string' || !pathname.startsWith('/v1/try/')) return false;
-  const tail = pathname.slice('/v1/try/'.length);
-  const slash = tail.indexOf('/');
-  if (slash <= 0) return false;
-  const action = tail.slice(slash + 1);
-  return action === 'call' || action === 'reopen' || action.startsWith('screen/');
-}
-
-function formatShellSafeLabelArg(label) {
-  if (/^[A-Za-z0-9\-_+.@]+$/.test(label) && !label.startsWith('-')) return label;
-  return `'${label.replace(/'/g, "'\\''")}'`;
-}
-
-export function classifyInterpreterAccountError(label, status, body) {
-  if (typeof status !== 'number' || status < 400 || !body || typeof body !== 'object') return null;
-  const detail = body.detail && typeof body.detail === 'object' ? body.detail : body;
-  const errObj = detail.error;
-  const code = typeof errObj === 'string'
-    ? errObj
-    : (typeof errObj?.code === 'string'
-      ? errObj.code
-      : (typeof detail.code === 'string' ? detail.code : null));
-  if (!code) return null;
-  const quotedLabel = JSON.stringify(label);
-  let message;
-  switch (code) {
-    case 'reauth_required':
-      message = `Codex account ${quotedLabel} needs fresh sign-in. The owner can run pdd accounts add --provider codex --label ${formatShellSafeLabelArg(label)} --replace.`;
-      break;
-    case 'usage_limit_reached': {
-      const candidate = [errObj?.cooling_until, detail?.cooling_until, body?.cooling_until]
-        .find(val => typeof val === 'string' && ISO_UTC_TIMESTAMP_RE.test(val) && Number.isFinite(Date.parse(val)));
-      const suffix = candidate ? ` Try again after ${candidate}.` : '';
-      message = `Codex account ${quotedLabel} reached its usage limit.${suffix}`;
-      break;
-    }
-    case 'account_paused':
-      message = `Codex account ${quotedLabel} is paused. Ask the owner to unpause it.`;
-      break;
-    case 'interpreter_disabled':
-      message = `Private Prompt Interpreter use is disabled for Codex account ${quotedLabel}. Ask the owner to enable it.`;
-      break;
-    case 'not_found':
-    case 'access_denied':
-      message = `Codex account ${quotedLabel} is inaccessible. Check the label and make sure you own the account or have an active share. Pending or revoked shares do not grant access.`;
-      break;
-    case 'ambiguous_account_label':
-      message = `Multiple accessible Codex accounts match ${quotedLabel}. Select a unique account label.`;
-      break;
-    default:
-      return null;
-  }
-  return { exitCode: 5, code, message };
-}
-
-function requestPathname(input) {
-  try {
-    if (input instanceof URL) return input.pathname;
-    if (typeof input === 'string') return new URL(input, 'http://localhost').pathname;
-    if (input && typeof input.url === 'string') return new URL(input.url, 'http://localhost').pathname;
-  } catch {
-    /* ignore malformed URL */
-  }
-  return '';
-}
-
-function injectInterpreterAccountIntoJsonText(text, account) {
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return JSON.stringify({ ...parsed, interpreter_account: account });
-    }
-  } catch {
-    /* leave non-JSON bodies intact */
-  }
-  return text;
-}
-
 export function createHintAwareFetch({
   activeVersion,
   env = process.env,
   baseFetch = globalThis.fetch,
-  interpreterAccount,
 } = {}) {
   let triggered = false;
-  const selectedAccount = interpreterAccount === null
-    ? null
-    : (interpreterAccount !== undefined
-      ? validateInterpreterAccount(interpreterAccount)
-      : (env?.[INTERPRETER_ACCOUNT_ENV] !== undefined
-        ? validateInterpreterAccount(env[INTERPRETER_ACCOUNT_ENV])
-        : null));
   const maybeTrigger = hint => {
     if (triggered || !hint || env.PDD_RUNTIME_CLIENT_NO_BG_REFRESH === '1') return;
     if (!isHigherSemver(hint, activeVersion)) return;
@@ -406,54 +300,14 @@ export function createHintAwareFetch({
     }
   };
   return async (input, init) => {
-    const method = String(init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
-    const pathname = requestPathname(input);
-    const isInterpPost = Boolean(selectedAccount && method === 'POST' && isInterpreterPostPath(pathname));
     let reqInit = init;
     if (typeof FormData !== 'undefined' && init?.body instanceof FormData) {
-      let formToSend = init.body;
-      if (isInterpPost) {
-        const rebuilt = new FormData();
-        for (const [key, value] of init.body.entries()) {
-          if (key === 'request') {
-            const rawText = typeof value === 'string' ? value : await value.text();
-            const updatedText = injectInterpreterAccountIntoJsonText(rawText, selectedAccount);
-            const filename = typeof value === 'object' && value && typeof value.name === 'string'
-              ? value.name
-              : 'request.json';
-            rebuilt.append('request', new Blob([updatedText], { type: 'application/json' }), filename);
-          } else if (typeof value === 'object' && value !== null && typeof value.name === 'string') {
-            rebuilt.append(key, value, value.name);
-          } else {
-            rebuilt.append(key, value);
-          }
-        }
-        formToSend = rebuilt;
-      }
-      const serialized = new Response(formToSend);
+      const serialized = new Response(init.body);
       const ct = serialized.headers.get('content-type');
       const buf = Buffer.from(await serialized.arrayBuffer());
       const headers = new Headers(init.headers);
       if (ct && !headers.has('content-type')) headers.set('content-type', ct);
-      if (selectedAccount) headers.set(INTERPRETER_ACCOUNT_HEADER, selectedAccount);
       reqInit = { ...init, headers, body: buf };
-    } else if (selectedAccount) {
-      const headers = new Headers(init?.headers);
-      headers.set(INTERPRETER_ACCOUNT_HEADER, selectedAccount);
-      let body = init?.body;
-      if (isInterpPost) {
-        if (typeof body === 'string') {
-          body = injectInterpreterAccountIntoJsonText(body, selectedAccount);
-          headers.delete('content-length');
-        } else if (body instanceof Uint8Array || Buffer.isBuffer(body)) {
-          body = injectInterpreterAccountIntoJsonText(Buffer.from(body).toString('utf8'), selectedAccount);
-          headers.delete('content-length');
-        } else if (body == null && (headers.get('content-type') || '').toLowerCase().includes('application/json')) {
-          body = JSON.stringify({ interpreter_account: selectedAccount });
-          headers.delete('content-length');
-        }
-      }
-      reqInit = { ...(init ?? {}), headers, ...(body !== undefined ? { body } : {}) };
     }
     let response;
     try {
@@ -477,29 +331,6 @@ export function createHintAwareFetch({
         } catch {
           /* never fail the caller on hint inspection */
         }
-      }
-    }
-    if (isInterpPost && response && response.status >= 400 && typeof response.clone === 'function') {
-      try {
-        const data = await response.clone().json();
-        const classified = classifyInterpreterAccountError(selectedAccount, response.status, data);
-        if (classified) {
-          return new Response(
-            JSON.stringify({
-              error: {
-                code: 'no-cloud-access',
-                message: classified.message,
-                interpreter_account_code: classified.code,
-              },
-            }),
-            {
-              status: 403,
-              headers: { 'content-type': 'application/json' },
-            },
-          );
-        }
-      } catch {
-        /* non-JSON error responses pass through unchanged */
       }
     }
     return response;
@@ -705,13 +536,7 @@ export function installCompiledScenarioOverlay(compiledMap) {
   return cleanup;
 }
 
-export function buildHostPorts({
-  env = process.env,
-  activeVersion = null,
-  clientVersion = null,
-  liveLocal = false,
-  interpreterAccount,
-} = {}) {
+export function buildHostPorts({ env = process.env, activeVersion = null, clientVersion = null, liveLocal = false } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
   const storyName = value => basename(value).replace(/\.md$/, '');
@@ -842,7 +667,7 @@ export function buildHostPorts({
     env,
     gh: createGhPort(env),
     clientVersion: pkgVersion,
-    fetch: createHintAwareFetch({ activeVersion, env, interpreterAccount }),
+    fetch: createHintAwareFetch({ activeVersion, env }),
     isStoryPath,
     hasAcceptance,
     expectedTestPath,
@@ -906,11 +731,11 @@ function isSafeSameOriginReportUrl(rawUrl, origin) {
   }
 }
 
-async function runRequestLookup({ mod, located, payload, env, interpreterAccount = null }) {
+async function runRequestLookup({ mod, located, payload, env }) {
   const reqId = payload.request_id;
   const asJson = Boolean(payload.json);
   const origin = mod.runtimeOrigin(env);
-  const fetchFn = createHintAwareFetch({ activeVersion: located.version, env, interpreterAccount });
+  const fetchFn = createHintAwareFetch({ activeVersion: located.version, env });
   const token = env.PDD_RUNTIME_TOKEN?.trim()
     || env.GH_TOKEN?.trim()
     || env.GITHUB_TOKEN?.trim()
@@ -966,7 +791,7 @@ async function runRequestLookup({ mod, located, payload, env, interpreterAccount
     row.reason = String(err?.message || err);
     process.stderr.write(`${row.reason}\n`);
   }
-  const ports = buildHostPorts({ env, activeVersion: located.version, interpreterAccount: null });
+  const ports = buildHostPorts({ env, activeVersion: located.version });
   const exitCode = ports.exitFor(row.state);
   if (asJson) {
     const callsLabel = row.calls === 1 ? '1 AI call' : `${row.calls} AI calls`;
@@ -1067,30 +892,11 @@ async function main() {
 
   const { mod, located } = await loadRuntimeEntry(env);
   const liveLocal = Boolean(payload.options?.['--live-local']);
-  const isOfflineCheck = command === 'check' && Boolean(
-    payload.options?.['--files']
-    || payload.options?.['--explain-bindings']
-    || payload.options?.['--local']
-    || payload.options?.['--bind-criteria']
-    || payload.options?.['--emit-v1'],
-  );
-  const isHostedCommand = (command === 'check' && !isOfflineCheck)
-    || command === 'request'
-    || (command === 'try' && !payload.options?.['--save-last'])
-    || command === 'mcp';
-  const interpreterAccount = isHostedCommand
-    ? (payload.interpreter_account != null
-      ? validateInterpreterAccount(payload.interpreter_account)
-      : (env[INTERPRETER_ACCOUNT_ENV] !== undefined
-        ? validateInterpreterAccount(env[INTERPRETER_ACCOUNT_ENV])
-        : null))
-    : null;
   const ports = buildHostPorts({
     env,
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
-    interpreterAccount,
   });
 
   if (command === 'check') {
@@ -1112,7 +918,7 @@ async function main() {
   }
 
   if (command === 'request') {
-    const code = await runRequestLookup({ mod, located, payload, env, interpreterAccount });
+    const code = await runRequestLookup({ mod, located, payload, env });
     return typeof code === 'number' ? code : 0;
   }
 

@@ -484,41 +484,6 @@ fn standalone_runner_and_bridge_fallback_keep_overrides_fail_closed() {
         BridgeLocation::OverrideMissing
     );
 }
-
-#[test]
-fn interpreter_account_label_must_be_nonblank_and_safe_as_an_http_header() {
-    use pdd_runtime::client::{
-        resolve_interpreter_account_from_env, validate_interpreter_account, INTERPRETER_ACCOUNT_ENV,
-    };
-
-    for label in ["", " \t ", "alice\r\nbob", "alice\0bob"] {
-        let err = validate_interpreter_account(label).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        let env = BTreeMap::from([(INTERPRETER_ACCOUNT_ENV.to_string(), label.to_string())]);
-        let env_err = resolve_interpreter_account_from_env(&env).unwrap_err();
-        assert_eq!(env_err.exit_code(), 2);
-    }
-    for (input, expected) in [
-        (" work-codex ", "work-codex"),
-        ("bob+codex", "bob+codex"),
-        ("carol work", "carol work"),
-    ] {
-        let header = validate_interpreter_account(input).unwrap();
-        assert_eq!(header, expected);
-        let env = BTreeMap::from([(INTERPRETER_ACCOUNT_ENV.to_string(), input.to_string())]);
-        assert_eq!(
-            resolve_interpreter_account_from_env(&env)
-                .unwrap()
-                .as_deref(),
-            Some(expected)
-        );
-    }
-    assert_eq!(
-        resolve_interpreter_account_from_env(&BTreeMap::new()).unwrap(),
-        None
-    );
-}
-
 #[test]
 fn runtime_bridge_receives_large_piped_json_without_64kib_truncation() {
     use pdd_runtime::bridge::{

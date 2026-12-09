@@ -858,7 +858,7 @@ fn handle_interpreter(
     if opt_str(input.options, "--provider").unwrap_or("codex") != "codex" {
         return Ok(AccountsCliResult::new(
             2,
-            "Private Prompt Interpreter access supports only --provider codex.",
+            "Prompt Interpreter access supports only --provider codex.",
         ));
     }
 
@@ -872,9 +872,9 @@ fn handle_interpreter(
     let mut reply = set_cloud_account_interpreter(account_id, enabled, input.cwd, input.env)
         .map_err(|err| {
             let message = match err.status() {
-                403 => "Only the account owner can change private Prompt Interpreter access.",
+                403 => "Only the account owner or an authorized org admin can change Prompt Interpreter access.",
                 404 => "The Codex account is unavailable. Check the label with pdd accounts list.",
-                400 => "Private Prompt Interpreter access requires a Codex account.",
+                400 => "Prompt Interpreter access requires a Codex account.",
                 _ => return err,
             };
             CloudAccountsError::new(message, err.code()).with_status(err.status())
@@ -902,21 +902,16 @@ fn handle_interpreter(
     }
 
     let label = sanitize_status_text(account.get("label").and_then(Value::as_str).or(Some(label)));
-    let state = if is_enabled { "on" } else { "off" };
-    let hint = if is_enabled {
-        format!("Select it for a run with pdd test --account {label}.")
+    let message = if is_enabled {
+        format!(
+            "Prompt Interpreter for \"{label}\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off {label}"
+        )
     } else {
-        format!("Enable it before selecting it with pdd test --account {label}.")
+        format!(
+            "Prompt Interpreter for \"{label}\" is OFF. Turn on anytime: pdd accounts interpreter on {label}"
+        )
     };
-    Ok(AccountsCliResult::new(
-        0,
-        redact_secrets(
-            &format!(
-                "Private Prompt Interpreter access for \"{label}\" is {state}. This setting does not add the account to the general runtime pool. {hint}"
-            ),
-            &[],
-        ),
-    ))
+    Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
 }
 
 fn dispatch_accounts_inner(
@@ -998,7 +993,9 @@ fn dispatch_accounts_inner(
         }
         "add" => {
             let provider_opt = opt_str(input.options, "--provider");
-            let piped = if provider_opt == Some("claude") {
+            let device_auth = opt_flag(input.options, "--device-auth");
+            let no_interpreter = opt_flag(input.options, "--no-interpreter");
+            let piped = if provider_opt == Some("claude") && !device_auth && !no_interpreter {
                 read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
             } else {
                 input.stdin_text.unwrap_or("").to_string()
@@ -1010,7 +1007,8 @@ fn dispatch_accounts_inner(
                 replace: opt_flag(input.options, "--replace"),
                 from_option: None,
                 loop_mode: opt_flag(input.options, "--loop"),
-                device_auth: opt_flag(input.options, "--device-auth"),
+                device_auth,
+                no_interpreter,
                 with_targets: opt_str(input.options, "--with"),
                 cwd: input.cwd,
                 env: input.env,
@@ -1023,7 +1021,8 @@ fn dispatch_accounts_inner(
         "import" => {
             let provider_opt = opt_str(input.options, "--provider");
             let from_opt = opt_str(input.options, "--from");
-            let piped = if provider_opt == Some("claude") && from_opt.is_none() {
+            let no_interpreter = opt_flag(input.options, "--no-interpreter");
+            let piped = if provider_opt == Some("claude") && from_opt.is_none() && !no_interpreter {
                 read_piped_stdin_bounded(input.stdin_is_tty, input.stdin_text)
             } else {
                 input.stdin_text.unwrap_or("").to_string()
@@ -1036,6 +1035,7 @@ fn dispatch_accounts_inner(
                 from_option: from_opt,
                 loop_mode: false,
                 device_auth: false,
+                no_interpreter,
                 with_targets: opt_str(input.options, "--with"),
                 cwd: input.cwd,
                 env: input.env,

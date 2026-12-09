@@ -7,7 +7,7 @@ use super::agy_auth::{
 };
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
-    extract_codex_email, next_disambiguated_label, sanitize_label,
+    extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
 };
 use super::import_auth::{
     assert_non_symlink_import_file, detect_import_provider, parse_claude_token_text,
@@ -767,6 +767,7 @@ struct UploadParams<'a> {
     label_was_explicit: bool,
     replace: bool,
     plan: &'a str,
+    interpreter_enabled: Option<bool>,
     bundle: &'a Value,
     share_payloads: &'a [SharePayload],
     source_hint: Option<&'a Path>,
@@ -819,6 +820,9 @@ fn upload_account_with_conflict_and_retry(
             "plan": p.plan,
             "bundle": p.bundle,
         });
+        if let Some(enabled) = p.interpreter_enabled {
+            body["interpreter_enabled"] = json!(enabled);
+        }
         if p.provider == "agy"
             && !p.label_was_explicit
             && p.bundle["id_token_email"].as_str() == Some(candidate_label.as_str())
@@ -1232,6 +1236,7 @@ pub struct EnrollCommandInput<'a> {
     pub from_option: Option<&'a str>,
     pub loop_mode: bool,
     pub device_auth: bool,
+    pub no_interpreter: bool,
     pub with_targets: Option<&'a str>,
     pub cwd: &'a Path,
     pub env: &'a BTreeMap<String, String>,
@@ -1248,6 +1253,7 @@ fn enroll_single_iteration(
     replace: bool,
     from_option: Option<&str>,
     device_auth: bool,
+    no_interpreter: bool,
     share_payloads: &[SharePayload],
     mut loop_state: Option<&mut LoopState>,
     cwd: &Path,
@@ -1387,6 +1393,7 @@ fn enroll_single_iteration(
                 label_was_explicit,
                 replace,
                 plan: &plan,
+                interpreter_enabled: Some(!no_interpreter),
                 bundle,
                 share_payloads,
                 source_hint: import_source_path.as_deref(),
@@ -1514,6 +1521,20 @@ fn enroll_single_iteration(
                 )?
             };
             let share_suffix = format_share_suffix(&share_notes);
+            let effective_interpreter = acc
+                .get("interpreter_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(!no_interpreter);
+            let display_label = sanitize_status_text(Some(&final_label));
+            let interpreter_notice = if effective_interpreter {
+                format!(
+                    "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off {display_label}"
+                )
+            } else {
+                format!(
+                    "Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on {display_label}"
+                )
+            };
 
             if is_duplicate {
                 return Ok(IterationOutcome {
@@ -1523,7 +1544,7 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}"
+                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}"
                     ),
                 });
             }
@@ -1566,7 +1587,7 @@ fn enroll_single_iteration(
                 duplicate: false,
                 label: final_label.clone(),
                 message: format!(
-                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}"
+                    "Enrolled Codex account \"{final_label}\" in PDD Cloud ({identity_note}{mat_note}).{share_suffix}{import_note}\n{interpreter_notice}"
                 ),
             })
         })();
@@ -1696,6 +1717,7 @@ fn enroll_single_iteration(
         label_was_explicit,
         replace,
         plan: if provider == "agy" { "unknown" } else { "max" },
+        interpreter_enabled: None,
         bundle: &bundle,
         share_payloads,
         source_hint: None,
@@ -1825,6 +1847,12 @@ pub fn enroll_or_import_account(
             "--device-auth is only supported for Codex accounts.".to_string(),
         ));
     }
+    if input.no_interpreter && provider != "codex" {
+        return Ok((
+            2,
+            "--no-interpreter is only supported for Codex accounts.".to_string(),
+        ));
+    }
 
     let mut share_payloads = Vec::new();
     if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
@@ -1849,6 +1877,7 @@ pub fn enroll_or_import_account(
             input.replace,
             input.from_option,
             input.device_auth,
+            input.no_interpreter,
             &share_payloads,
             None,
             input.cwd,
@@ -1926,6 +1955,7 @@ pub fn enroll_or_import_account(
             input.replace,
             None,
             input.device_auth,
+            input.no_interpreter,
             &share_payloads,
             Some(&mut loop_state),
             input.cwd,

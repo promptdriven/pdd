@@ -507,10 +507,12 @@ pub fn render_accounts_table(
                     .map(|row| row.label.as_str())
                     .collect();
                 interpreter_note = Some(if labels.is_empty() {
-                    "Private Prompt Interpreter: off for all Codex accounts.".to_string()
+                    "Prompt Interpreter: off for all Codex accounts.".to_string()
+                } else if labels.len() == group.len() {
+                    format!("Prompt Interpreter on: {}.", labels.join(", "))
                 } else {
                     format!(
-                        "Private Prompt Interpreter on: {}. Other Codex accounts are off.",
+                        "Prompt Interpreter on: {}. Other Codex accounts are off.",
                         labels.join(", ")
                     )
                 });
