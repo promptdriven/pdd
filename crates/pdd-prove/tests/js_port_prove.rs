@@ -1276,7 +1276,7 @@ fn missing_runners_are_not_proved_while_real_failures_stay_failed() {
     for (cmd, want_exit, want_not_proved) in [
         ("echo '/usr/bin/python3: No module named pytest' >&2; exit 1", 3, true),
         (
-            "echo 'not ok 1 - handles missing tool'; echo '  error: sh: 1: foo: command not found'; echo '# fail 1'; exit 1",
+            "if grep -q v2 README.md; then echo 'not ok 1 - handles missing tool'; echo '  error: sh: 1: foo: command not found'; echo '# fail 1'; exit 1; else echo 'ok 1 - handles missing tool'; fi",
             1,
             false,
         ),
