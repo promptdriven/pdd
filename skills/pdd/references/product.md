@@ -88,10 +88,20 @@ Follow [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native
 
 People describe the product's intended architecture in concise, diagram-first Markdown (most products fit on one screen; aim for about 300 characters per bullet or paragraph). Cover these three sections:
 
-- **System overview** starts with 2–4 plain-English sentences explaining how the parts fit together. For products with 3 or more parts, include one Mermaid `flowchart LR` (one node per `product/map.md` `## Parts` row, one arrow per `product/plan.md` `## Boundaries` row in the direction the connection opens, labeled with *What crosses*; group repeated arrows) plus one-line part summaries. Quote Mermaid labels containing `( ) / : ,`, never use `end` as a node id, and omit `subgraph` styling or hardcoded hex `classDef`.
+- **System overview** starts with 2–4 plain-English sentences explaining how the parts fit together. For products with 3 or more parts, include one Mermaid `flowchart LR` showing:
+  - each owned part from `product/map.md` `## Parts` as a box `[...]`, with solid arrows matching `product/plan.md` `## Boundaries` in the direction the connection opens;
+  - each persistent data store the product owns as a cylinder `[("...")]` (noting its main world keys or key storage constraints);
+  - each external system a part calls or receives callbacks from (auth, Git hosts, push, payments, local tools) as a rounded stadium `(["..."])` (use dashed arrows `-.->` for async push or external callbacks).
+  Label arrows in plain words (not operation names), group repeated arrows, aim for 12 nodes or fewer, and leave out individual prompt files or endpoints (followed by one-line part summaries). Quote Mermaid labels containing `( ) / : ,`, never use `end` as a node id, and omit `subgraph` styling or hardcoded hex `classDef`.
 - **Journeys** uses one `### J<n> — <name>` heading per `product/map.md` journey, with a short Mermaid `sequenceDiagram` or `flowchart` and up to 3 one-line bullets tracing user actions across parts to visible results (do not copy Story lists from `product/map.md` or `product/plan.md`).
 - **Design rules** states boundaries and key design decisions as crisp one-line bullets.
 
-When creating a brand-new multi-part repo with no `README.md`, add a short root `README.md` with the one-sentence pitch, links to `product/architecture.md`, `product/map.md`, and `contracts/world.md`, and — for UI products only, once `.ui.svg` views exist — inline previews of the main screens (do not copy the architecture Mermaid diagram into `README.md`). Prompts and contracts never link `README.md` or `product/*.md` (so they add 0 bytes to the 64 KiB contract cap).
+When creating a brand-new multi-part repo with no `README.md`, write a concise root `README.md` (~30–50 lines) in this order:
+1. `# <Product>` and the one-sentence pitch.
+2. UI products only, once `.ui.svg` views exist: one compact horizontal row of 2–4 hero screens using `<p>` with `<img src="..." width="180" alt="...">` (mobile) or `width="360"` (2 desktop screens) — never stack full-size images vertically; link `product/map.md#screens` for the full screen set. Non-UI products show a 5–10 line real CLI or API example from a Story instead.
+3. `## What it does`: 3–5 plain-English user bullets from the CORE Stories and journeys.
+4. `## How it is built`: one short table row per part (name, what it is, folder link) plus links to `product/architecture.md`, `product/map.md`, `product/plan.md`, and `contracts/world.md` (do not copy the architecture Mermaid diagram into `README.md`).
+5. `## Work on it with PDD`: exact runnable commands (`pdd lint`, `pdd test`, `pdd <screen prompt> --page`, `pdd product status`).
+For multi-screen UI products (2+ screen prompts), optionally keep a ~25–30 line `product/design.md` holding shared palette, type scale, spacing, radii, and icon rules so every screen looks like one app. Prompts and contracts never link `README.md`, `product/*.md`, or `product/design.md` (0 bytes added to the 64 KiB contract cap).
 
 PDD never overwrites `product/architecture.md`. Use `pdd lint --ai product/architecture.md` for advisory semantic review.

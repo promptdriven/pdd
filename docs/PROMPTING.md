@@ -128,7 +128,7 @@ Keep loaded contract text within **64 KiB per prompt**; oversized prompts are re
 
 Group 3–8 related entities in each `contracts/<topic>.md`. Write a compact Mermaid `erDiagram` directly under `## Entity map` so GitHub renders it inline. Use solid `--` for embedded structs and arrays and dashed `..` for references across records. Give saved records a single `Writer:` under `## Records` and put unsaved messages under `## Messages`. Link related entities in the field table's `Rules` column using `#entity` anchors or relative links across topics. Index writers and topic sections in `contracts/world.md` under `## Who writes what` and `## Contract files`. See the [topic contract layout and diagram conventions](../skills/pdd/references/product.md#4-topic-contracts).
 
-For multi-part products, people write `product/architecture.md` as concise, diagram-first Markdown: a short plain-English **System overview** (with a Mermaid `flowchart LR` for 3+ parts), concise **Journeys** per `product/map.md` journey ID, and one-line **Design rules**. PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
+For multi-part products, people write `product/architecture.md` as concise, diagram-first Markdown: a short plain-English **System overview** (with a Mermaid `flowchart LR` showing parts, data stores, and external systems for 3+ parts), concise **Journeys** per `product/map.md` journey ID, and one-line **Design rules**. PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
 
 ## What a test looks like
 

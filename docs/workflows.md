@@ -122,8 +122,9 @@ The phone sends orders to the server. The barista board reads them from the serv
 
 ```mermaid
 flowchart LR
-  phone["Phone app"] -->|"OrderRequest"| server["Order server"]
-  barista["Barista board"] -->|"Read & ready"| server
+  phone["Phone app"] -->|"orders"| server["Order server"]
+  barista["Barista board"] -->|"read and mark ready"| server
+  server --> store[("Orders store")]
 ```
 
 - **phone** — Customer ordering screen.
