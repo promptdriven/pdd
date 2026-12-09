@@ -23,13 +23,12 @@ Open Codex, Claude Code, Gemini CLI, or Antigravity in your repository and invok
 
 1. **Orient offline:** the agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.paths`.
 2. **Load only the needed references on demand:**
-   - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, and prompt authoring.
-   - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`) and scenario JSON (`tests/*.json`).
-   - [`skills/pdd/references/ports-and-cli.md`](../skills/pdd/references/ports-and-cli.md): ports, interfaces, CLI programs, HTTP routes, and persistence.
+   - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, contracts, ports/CLI, and prompt authoring.
+   - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`), scenario JSON (`tests/*.json`), simulation bindings, and `--live-local`.
    - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): screens in plain prose, realistic `.ui.svg` mockups, timers, keys and Prompt Interpreter previews.
-   - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps and shared contracts.
-   - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, `pdd prove`, and independent review.
-   - [`skills/pdd/references/formal.md`](../skills/pdd/references/formal.md): code-bound formal verification and mutation control (loaded only for invariant-heavy work).
+   - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, shared contracts, and `product/architecture.md`.
+   - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, `pdd prove`, and Deliberate-Break Probe.
+   - [`skills/pdd/references/review.md`](../skills/pdd/references/review.md): 30-second human reader check, `pdd lint --ai`, external-premise challenge, and blind review.
 3. **Author prompt space first (`feature` and prompt-level `bug`):**
    - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), skip prompt edits and proceed straight to Red→Green TDD.
    - For a `feature` or prompt-level `bug`, edit the owning `prompts/*.prompt.md`, `user_stories/*.md`, and `tests/*.json` before changing product code. Keep 1 Story per cohesive standalone user loop, sizing Story count to genuinely independent user loops. Expected values come from the person and Stories, never from reading code output.

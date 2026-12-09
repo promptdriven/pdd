@@ -11,24 +11,12 @@ const read = rel => readFileSync(join(skills, rel), 'utf8');
 
 const RETIRED_SKILLS = ['pdd-setup', 'pdd-bug', 'pdd-feature', 'pdd-graph', 'pdd-product', 'pdd-prompting', 'pdd-small-change'];
 const EXPECTED_REFERENCES = [
-  'BREAK-IT.md',
-  'PROMPT-REVIEW-RULES.md',
-  'SOLVE.md',
-  'adversarial-audit.md',
-  'formal.md',
-  'ports-and-cli.md',
   'product.md',
   'prompting.md',
+  'review.md',
   'stories.md',
   'ui-and-screens.md',
   'verification.md',
-];
-const EXPECTED_REVIEW_CHECKLISTS = [
-  'abuse.md',
-  'contract.md',
-  'design.md',
-  'interfaces.md',
-  'trace.md',
 ];
 
 const filesUnder = dir => readdirSync(dir, { withFileTypes: true })
@@ -52,22 +40,17 @@ test('SKILLS1: bundled skills are /pdd and /pdd-autopilot, with legacy split ski
   assert.doesNotMatch(pddSkill, /^disable-model-invocation:\s*true$/m);
   const pddLines = pddSkill.trimEnd().split('\n').length;
   assert.ok(pddLines <= 140, `skills/pdd/SKILL.md should stay concise (${pddLines} lines)`);
+  const pddBytes = Buffer.byteLength(pddSkill, 'utf8');
+  assert.ok(pddBytes <= 7500, `skills/pdd/SKILL.md should stay lean (${pddBytes} bytes <= 7500)`);
 });
 
 test('SKILLS2: skills/pdd co-located references exist, stay bounded, and contain zero dead commands', () => {
-  assert.deepEqual(readdirSync(join(skills, 'pdd/references')).sort(), [...EXPECTED_REFERENCES, 'review'].sort());
-  assert.deepEqual(readdirSync(join(skills, 'pdd/references/review')).sort(), EXPECTED_REVIEW_CHECKLISTS);
+  assert.deepEqual(readdirSync(join(skills, 'pdd/references')).sort(), EXPECTED_REFERENCES);
   const pddSkill = read('pdd/SKILL.md');
   for (const ref of EXPECTED_REFERENCES) {
     assert.ok(pddSkill.includes(`references/${ref}`), `skills/pdd/SKILL.md links references/${ref}`);
     const bytes = statSync(join(skills, 'pdd/references', ref)).size;
     assert.ok(bytes > 200 && bytes <= 32768, `references/${ref} size (${bytes} bytes) within bounds`);
-  }
-  for (const checklist of EXPECTED_REVIEW_CHECKLISTS) {
-    assert.ok(pddSkill.includes(`references/review/${checklist}`), `skills/pdd/SKILL.md links references/review/${checklist}`);
-    const text = read(`pdd/references/review/${checklist}`);
-    const words = text.trim().split(/\s+/).filter(Boolean).length;
-    assert.ok(words > 40 && words <= 400, `references/review/${checklist} word count (${words}) must be <= 400`);
   }
 
   for (const file of filesUnder(join(skills, 'pdd'))) {
@@ -131,23 +114,16 @@ test('SKILLS5: every bundled skill and its pdd-setup assets match byte for byte'
   }
 });
 
-test('SKILLS6: review checklists match the built-in pdd lint --ai copies byte for byte', () => {
+test('SKILLS6: built-in pdd lint --ai review checklists stay bounded and wired', () => {
   const source = readFileSync(join(root, 'crates/pdd-lint/src/ai_lint/checklists.rs'), 'utf8');
   const builtins = new Map(
     [...source.matchAll(/pub const CHECKLIST_(\w+)_MD: &str = r####"([\s\S]*?)"####;/g)]
       .map(([, name, text]) => [name.toLowerCase(), text]),
   );
-  const review = join(skills, 'pdd/references/review');
-  const names = readdirSync(review).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).sort();
-  // Every review checklist file has a built-in copy; built-in-only checklists have no file to drift from.
-  for (const name of names) assert.ok(builtins.has(name), `checklists.rs has CHECKLIST_${name.toUpperCase()}_MD for review/${name}.md`);
-  for (const name of names) {
-    // The built-in copy is the file without its final newline, matching the trimmed on-disk read.
-    assert.equal(
-      `${builtins.get(name)}\n`,
-      readFileSync(join(review, `${name}.md`), 'utf8'),
-      `CHECKLIST_${name.toUpperCase()}_MD differs from skills/pdd/references/review/${name}.md`,
-    );
+  for (const name of ['contract', 'interfaces', 'trace', 'abuse', 'design', 'architecture']) {
+    assert.ok(builtins.has(name), `checklists.rs defines CHECKLIST_${name.toUpperCase()}_MD`);
+    const words = builtins.get(name).trim().split(/\s+/).filter(Boolean).length;
+    assert.ok(words > 40 && words <= 400, `CHECKLIST_${name.toUpperCase()}_MD word count (${words}) must be <= 400`);
     assert.match(source, new RegExp(`"${name}" => Some\\(CHECKLIST_${name.toUpperCase()}_MD\\)`), `builtin_checklist_text serves ${name}`);
   }
 });

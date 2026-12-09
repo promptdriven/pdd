@@ -7,7 +7,7 @@ A **Story** states one cohesive standalone user loop — who acts, what they do,
 - **`0` Stories + `"No Story: <reason>"` PR line:** Internal refactors, `kind: native-only` plumbing, or changes already covered by an existing Story over an injected port.
 - **Edit the existing Story:** When extending or changing an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
 - **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small single-module apps; size larger products to genuinely independent user loops, each `<= 35` lines with `1–6` criteria).
-- **Technical invariants belong in `.prompt.md`:** Keep symlinks, `.GIT` casing, schema edge cases, and buffer limits in `.prompt.md` `## Domain decisions` (verified natively), never in `user_stories/*.md`.
+- **Technical invariants belong in `.prompt.md`:** Keep schema edge cases, normalization, buffer limits, and security invariants in `.prompt.md` (verified natively), never in `user_stories/*.md`.
 
 ## 2. Story structure
 
@@ -42,7 +42,7 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 
 ## 3. Compact scenario JSON (`tests/<slug>.json`)
 
-Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtime/` when the repo keeps native tests in `tests/` or `test/`). Keep compact scenario JSON directly on disk (`/v1/check`, `/v1/lint`, `/v1/try` accept it natively):
+Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtime/` when the repo keeps native tests in `tests/` or `test/`). Keep compact scenario JSON directly on disk (`pdd lint` and `pdd test` accept it natively):
 
 - Omit `schema_version`, `story_path`, and `criteria` so PDD infers `user_stories/<slug>.md` and binds numbered criteria automatically to current `ac-sha256-...` IDs.
 - Set top-level `"entry_path"` (override per step when calling another prompt).
@@ -89,14 +89,30 @@ Place `<slug>.json` in `tests/` or `test/` (use `tests/runtime/` or `test/runtim
 }
 ```
 
-## 4. Check targets, operators, schemas, and dates
+## 4. Simulation port bindings and `--live-local`
+
+Bind external `<port>.<op>` fakes strictly in scenario JSON `"simulation"` (keep one binding family per `<port>.*` prefix; bind only operations declared for that test's entry, or unused entries fail with `unknown-simulation-operation`):
+
+| Outside resource | Binding `action` | Key config fields |
+|---|---|---|
+| Key-value store | `key-value.get` / `key-value.put` | `world_pointer`, `key_argument_pointer`, `value_argument_pointer`, `item_key_pointer` (`null`), `item_value_pointer` (`null`), `result_template`, `result_value_pointer` |
+| Record list | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `value_argument_pointer`, `item_key_pointer`, `item_value_pointer`, `result_template`, `result_value_pointer` |
+| SQL / table store | `sql.execute` | `world_pointer`, `statement`, `result_mode` (`"rows"`), `result_template`, `result_value_pointer` |
+| Blob / UTF-8 files | `blob.read` / `blob.write` / `blob.stat` | `world_pointer`, `path_argument_pointer`, `content_argument_pointer`, `result_template`, `result_value_pointer` |
+| Deterministic SHA-256 | `compute` (`compute.hash_utf8`, `compute.hash_json`) | `result_template: {"value": null}`, `result_value_pointer: "/value"` *(keep keyed crypto/HMAC in native tests)* |
+| Fixed / varying service | `fixture.lookup` | `world_pointer`, `cases: [{args, call_index, result}]`, `result_template: null`, `result_value_pointer: ""` |
+| Write-only / error fake | `port.write` | `world_pointer`, `result_template` |
+
+- **Varying replies per call (`fixture.lookup`):** Use `world_pointer` pointing to a counter initialized to `0` in `initial_world` and match calls with `cases: [{"args": {"id": "book-7"}, "call_index": 1, "result": {"label": "Available"}}, {"args": {"id": "book-7"}, "call_index": 2, "result": {"label": "Reserved"}}]`.
+- **Peer calls & per-step failure overrides:** Assert calls to a linked peer prompt with `["calls", "internal:<peer>", "=", 1]` (`<peer>` = filename stem without `.prompt.md`). To inject a failure on one step while other steps call the real peer, use step-level `"simulation_overrides": [{"operation": "peer.op", "criterion_id": "1", "failure_quote": "<un-negated phrase>", "reason": "...", "binding": {"action": "port.write"|"fixture.lookup", ...}}]`.
+- **Owner-local commands (`--live-local`):** Run Stories against allow-listed local commands instead of simulated replies with `pdd test <STORY> --live-local --command-manifest /path/to/manifest.json` (add `--allow-live-writes` for writes, which require an interactive `yes` confirmation). Store the manifest outside uploaded Git source; shells (`sh`, `bash`, `node`, `python`, `env`) are refused (`shell: false`), listed `env` vars are redacted, and `--read`/`--retry` stay read-only. See `pdd test --help --all` for `pdd.local-commands.v1` and `pdd.live-local-manifest.v1`.
+
+## 5. Check targets, operators, schemas, and dates
 
 - **4 targets:** `result`, `error` (shorthand `["error", "=", "code"]`), `world`, `calls` (never `output`), plus HTML shorthands on the returned `html`: `["html_exists", "button#start"]`, `["html_text", "span#score", "=", "42"]`, `["html_attr", "button#start", "value", "=", "start"]` and `["html", "button", "labels_include", ["Start", "Pause"]]`. Write the tag in every selector (`span#score`, never `#score`). `input` is valid only as a `ref_target` reference source.
 - **14 exact operators:** `equals` (`=`), `not_equals` (`!=`), `not_contains`, `count`, `one_of`, `all_in`, `equals_ignore_case`, `at_least` (`>=`), `at_most` (`<=`), `lt` (`<`), `lte`, `gt` (`>`), `gte`, `integer_relation` (plus `html_exists`, `len>=`, `len<=`).
 - **2 supplemental operators** (pair with at least one exact check on the same criterion): `contains` (`contains_all`), non-HTML `exists`.
-- **Exact integer conservation (`integer_relation`):** check object `{"target": "result", "path": "", "op": "integer_relation", "value": {"left": <expr>, "compare": "eq"|"le"|"ge", "right": <expr>}}` (or tuple `["result", "", "integer_relation", {"left": <expr>, "compare": "eq"|"le"|"ge", "right": <expr>}]`) across `result`, `input`, and `world` using `field` (RFC 6901 pointer starting with `/`), `ref_target`/`ref_path`, `integer` (base-10 string, not a JSON number), `sum` (2–8 operands), and `product` (2–8 operands), e.g. `{"left": {"sum": [{"field": "/subtotal"}, {"integer": "1"}]}, "compare": "eq", "right": {"field": "/total"}}`.
+- **Exact integer conservation (`integer_relation`):** check object or tuple `["result", "", "integer_relation", {"left": <expr>, "compare": "eq"|"le"|"ge", "right": <expr>}]` across `result`, `input`, and `world` using `field` (RFC 6901 pointer starting with `/`), `ref_target`/`ref_path`, `integer` (base-10 string), `sum` (2–8 operands), and `product` (2–8 operands).
 - **Explicit `$contract` / `state_schema` rules:** top-level `"type": "object"`, explicit `properties`, `required`, `"additionalProperties": false`; single-string `type` (nullable uses `oneOf`); arrays require `items`; `$ref`, `$defs`, `anyOf`, `if` are refused.
 - **Money & dates:** follow [prompting.md §4](prompting.md#4-behavioral-preservation-and-numerical-meaning) for integer minor units and rounding; use ISO-8601 date strings and inject clocks as input or a `clock.now` port.
-- **Commands:** `pdd lint` (offline deterministic check), `pdd lint --ai` (recommended advisory AI review, exit `0` on AI warnings), `pdd test [STORY...]`, `pdd test --read <batch> --details`.
-- **Client JIT:** For repeated Checks with Node.js 22+, prefer `pdd test --jit [STORY...]`: compiled operations run locally with 0 AI calls, and other steps fall back to the hosted interpreter. On exit `2` or `5`, run plain `pdd test`. See [SKILL.md](../SKILL.md) Step 2.
-- **Two-strike non-prompt/service stop rule:** Follow [SKILL.md](../SKILL.md) Step 2: if `pdd test` fails twice for a non-prompt/service reason (exit `5` service/auth/quota/maintenance/network unavailable, unfixable server-side exit `4`, or unresolved exit `3` after `--read`), stop retrying and stop debugging the PDD runtime; report the exact command, exit code, and sanitized error line cleanly (disclosing `Not proved` for prompt checks). Keep normal repair loops for real behavior check failures (exit `1`) and locally fixable scenario/lint refusals (such as invalid compact scenario JSON or `impossible-result-value-pointer`).
+- **Running checks:** Follow the Prompt-Space gate, `--jit` fallback, and two-strike stop rule in [SKILL.md](../SKILL.md) Step 3 (`pdd lint`, `pdd test --jit`, `pdd test --read <batch> --details`).

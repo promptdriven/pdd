@@ -24,30 +24,6 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/skills/pdd/SKILL.md"),
     ),
     (
-        "references/BREAK-IT.md",
-        include_bytes!("../../assets/skills/pdd/references/BREAK-IT.md"),
-    ),
-    (
-        "references/PROMPT-REVIEW-RULES.md",
-        include_bytes!("../../assets/skills/pdd/references/PROMPT-REVIEW-RULES.md"),
-    ),
-    (
-        "references/SOLVE.md",
-        include_bytes!("../../assets/skills/pdd/references/SOLVE.md"),
-    ),
-    (
-        "references/adversarial-audit.md",
-        include_bytes!("../../assets/skills/pdd/references/adversarial-audit.md"),
-    ),
-    (
-        "references/formal.md",
-        include_bytes!("../../assets/skills/pdd/references/formal.md"),
-    ),
-    (
-        "references/ports-and-cli.md",
-        include_bytes!("../../assets/skills/pdd/references/ports-and-cli.md"),
-    ),
-    (
         "references/product.md",
         include_bytes!("../../assets/skills/pdd/references/product.md"),
     ),
@@ -56,24 +32,8 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/skills/pdd/references/prompting.md"),
     ),
     (
-        "references/review/abuse.md",
-        include_bytes!("../../assets/skills/pdd/references/review/abuse.md"),
-    ),
-    (
-        "references/review/contract.md",
-        include_bytes!("../../assets/skills/pdd/references/review/contract.md"),
-    ),
-    (
-        "references/review/design.md",
-        include_bytes!("../../assets/skills/pdd/references/review/design.md"),
-    ),
-    (
-        "references/review/interfaces.md",
-        include_bytes!("../../assets/skills/pdd/references/review/interfaces.md"),
-    ),
-    (
-        "references/review/trace.md",
-        include_bytes!("../../assets/skills/pdd/references/review/trace.md"),
+        "references/review.md",
+        include_bytes!("../../assets/skills/pdd/references/review.md"),
     ),
     (
         "references/stories.md",
