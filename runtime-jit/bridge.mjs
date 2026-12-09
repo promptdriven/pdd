@@ -10,7 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
 import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
-import { buildHostPorts, compareSemver, findManagedRuntimeClient } from './runtime-runner.mjs';
+import {
+  buildHostPorts, compareSemver, findManagedRuntimeClient, installCompiledScenarioOverlay,
+} from './runtime-runner.mjs';
 
 export { expandScenario };
 
@@ -25,7 +27,10 @@ const MODULES = {
 };
 const DAY_MS = 86_400_000;
 // Sign-in and server settings never reach a local agent or the sandbox.
-const PRIVATE_ENV = ['PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE'];
+const PRIVATE_ENV = [
+  'PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE',
+  'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
+];
 export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
 
 function clientRoot(dir) {
@@ -542,7 +547,30 @@ interpreter, compile hints compile here, and validated artifacts run on this mac
 comes from PDD_RUNTIME_TOKEN, GH_TOKEN or GITHUB_TOKEN.
 `;
 
+function loadCompiledScenarioOverlay(env) {
+  let compiled = null;
+  if (env.PDD_COMPILED_SCENARIOS_FILE) {
+    try {
+      compiled = JSON.parse(readFileSync(env.PDD_COMPILED_SCENARIOS_FILE, 'utf8'));
+    } catch { /* ignore unreadable overlay */ }
+  } else if (env.PDD_COMPILED_SCENARIOS) {
+    try {
+      compiled = JSON.parse(env.PDD_COMPILED_SCENARIOS);
+    } catch { /* ignore invalid JSON */ }
+  }
+  return installCompiledScenarioOverlay(compiled);
+}
+
 export async function runBridge(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+  const restoreOverlay = loadCompiledScenarioOverlay(env);
+  try {
+    return await runBridgeInner(argv, { env, stdout, stderr });
+  } finally {
+    restoreOverlay();
+  }
+}
+
+async function runBridgeInner(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
   let options;
   try { options = parseArgs(argv); }
   catch (error) {

@@ -13,6 +13,7 @@ use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
 };
+use crate::runners::{materialize_embedded_runner, RUNNER_RUNTIME_RUNNER};
 use pdd_core::discovery::discover_project;
 use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
@@ -193,12 +194,12 @@ fn forward_lines<R: Read, W: Write>(reader: R, mut writer: W) {
     }
 }
 
-fn locate_runtime_runner(
+pub fn locate_runtime_runner_on_disk(
     env: &BTreeMap<String, String>,
     cwd: &Path,
     package_root: Option<&Path>,
     current_exe: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     if let Some(raw) = env
         .get(RUNTIME_RUNNER_PATH_ENV)
         .map(|s| s.trim())
@@ -207,14 +208,14 @@ fn locate_runtime_runner(
         let p = PathBuf::from(raw);
         let full = if p.is_absolute() { p } else { cwd.join(p) };
         if full.is_file() {
-            return Ok(full);
+            return Ok(Some(full));
         }
         return Err("PDD_RUNTIME_RUNNER_PATH does not name a file.".to_string());
     }
     if let Some(root) = package_root {
         let cand = root.join(RUNTIME_RUNNER_RELATIVE_PATH);
         if cand.is_file() {
-            return Ok(cand);
+            return Ok(Some(cand));
         }
     }
     if let Some(env_root) = env
@@ -224,7 +225,7 @@ fn locate_runtime_runner(
     {
         let cand = Path::new(env_root).join(RUNTIME_RUNNER_RELATIVE_PATH);
         if cand.is_file() {
-            return Ok(cand);
+            return Ok(Some(cand));
         }
     }
     if let Some(exe) = current_exe {
@@ -232,14 +233,27 @@ fn locate_runtime_runner(
         for dir in canon.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
             let cand = dir.join(RUNTIME_RUNNER_RELATIVE_PATH);
             if cand.is_file() {
-                return Ok(cand);
+                return Ok(Some(cand));
             }
         }
     }
-    Err(
-        "PDD runtime runner (runtime-jit/runtime-runner.mjs) not found. Reinstall @promptdriven/pdd from npm."
-            .to_string(),
-    )
+    Ok(None)
+}
+
+pub fn locate_runtime_runner(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(found) = locate_runtime_runner_on_disk(env, cwd, package_root, current_exe)? {
+        return Ok(found);
+    }
+    materialize_embedded_runner(env, RUNNER_RUNTIME_RUNNER).map_err(|detail| {
+        format!(
+            "PDD runtime runner (runtime-jit/runtime-runner.mjs) not found ({detail}). Reinstall @promptdriven/pdd from npm."
+        )
+    })
 }
 
 struct BridgeEnv {
@@ -248,12 +262,9 @@ struct BridgeEnv {
     child_env: BTreeMap<String, String>,
 }
 
-fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
+pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
     let mut out = Map::new();
-    let Some(root) = git_root(cwd) else {
-        return out;
-    };
-    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(found) = discover_project(&real_root, false) else {
         return out;
     };
@@ -301,6 +312,13 @@ fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
         }
     }
     out
+}
+
+fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
+    let Some(root) = git_root(cwd) else {
+        return Map::new();
+    };
+    collect_compiled_scenarios_for_root(&root)
 }
 
 fn prepare_bridge(

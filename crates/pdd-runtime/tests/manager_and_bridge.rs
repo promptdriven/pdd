@@ -2,12 +2,19 @@
 //! atomic auto-updater (server-hint + explicit `pdd update`, zero periodic polling),
 //! thin Rust->Node bridge, and retained compiled code test helpers.
 
+use pdd_runtime::bridge::{locate_runtime_runner, RUNTIME_RUNNER_PATH_ENV};
 use pdd_runtime::compiled_test::exact_json::{parse_exact_json, stringify_exact_json};
+use pdd_runtime::jit::{resolve_bridge, BridgeLocation, BRIDGE_PATH_ENV};
 use pdd_runtime::manager::{
     compare_semver, is_higher_semver, maybe_spawn_background_refresh, parse_semver,
     refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
     RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HOME_ENV,
     RUNTIME_CLIENT_NO_BG_REFRESH_ENV, RUNTIME_CLIENT_NO_INSTALL_ENV, RUNTIME_CLIENT_PATH_ENV,
+};
+use pdd_runtime::runners::{
+    embedded_runners_digest, materialize_embedded_runners, RUNNER_BRIDGE, RUNNER_CACHE,
+    RUNNER_MODULE_HOST, RUNNER_OPERATIONS, RUNNER_RUNTIME_RUNNER, RUNNER_SIM_AST_VM,
+    RUNNER_TRY_DOORS,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -373,4 +380,107 @@ exit 0
         assert_eq!(resolved.version, "2.5.0");
         assert_eq!(resolved.source, RuntimeClientSource::Managed);
     }
+}
+
+#[test]
+fn embedded_runners_materialize_atomically_and_repair_corruption() {
+    let tmp = tempdir().unwrap();
+    let managed_home = tmp.path().join("managed");
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+
+    let dir = materialize_embedded_runners(&env).unwrap();
+    let digest = embedded_runners_digest();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(dir, managed_home.join("runners").join(digest));
+    assert!(dir.join(".complete").is_file());
+
+    let repo_jit = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("runtime-jit");
+    for name in [
+        RUNNER_RUNTIME_RUNNER,
+        RUNNER_TRY_DOORS,
+        RUNNER_BRIDGE,
+        RUNNER_CACHE,
+        RUNNER_MODULE_HOST,
+        RUNNER_OPERATIONS,
+        RUNNER_SIM_AST_VM,
+    ] {
+        let materialized = fs::read_to_string(dir.join(name)).unwrap();
+        let source = fs::read_to_string(repo_jit.join(name)).unwrap();
+        assert_eq!(materialized, source, "mismatch for embedded {name}");
+    }
+
+    // Warm call reuses exact same directory.
+    assert_eq!(materialize_embedded_runners(&env).unwrap(), dir);
+
+    // Corrupting a materialized file triggers atomic repair.
+    fs::write(dir.join(RUNNER_RUNTIME_RUNNER), "corrupted").unwrap();
+    let repaired = materialize_embedded_runners(&env).unwrap();
+    assert_eq!(repaired, dir);
+    assert_eq!(
+        fs::read_to_string(dir.join(RUNNER_RUNTIME_RUNNER)).unwrap(),
+        fs::read_to_string(repo_jit.join(RUNNER_RUNTIME_RUNNER)).unwrap()
+    );
+}
+
+#[test]
+fn standalone_runner_and_bridge_fallback_keep_overrides_fail_closed() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    let standalone_bin_dir = tmp.path().join("standalone/bin");
+    let standalone_exe = standalone_bin_dir.join("pdd");
+    let managed_home = tmp.path().join("managed");
+    fs::create_dir_all(cwd.join("runtime-jit")).unwrap();
+    fs::create_dir_all(&standalone_bin_dir).unwrap();
+    fs::write(&standalone_exe, "").unwrap();
+    // Decoy files inside working repo must NEVER be selected.
+    fs::write(cwd.join("runtime-jit/runtime-runner.mjs"), "// decoy\n").unwrap();
+    fs::write(cwd.join("runtime-jit/bridge.mjs"), "// decoy\n").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+
+    let expected_dir = managed_home.join("runners").join(embedded_runners_digest());
+
+    let runner = locate_runtime_runner(&env, &cwd, None, Some(&standalone_exe)).unwrap();
+    assert_eq!(runner, expected_dir.join(RUNNER_RUNTIME_RUNNER));
+
+    let bridge = resolve_bridge(&env, &cwd, None, Some(&standalone_exe));
+    assert_eq!(
+        bridge,
+        BridgeLocation::Found(expected_dir.join(RUNNER_BRIDGE))
+    );
+
+    // Explicit PDD_RUNTIME_RUNNER_PATH override stays strictly fail-closed.
+    let mut bad_runner_env = env.clone();
+    bad_runner_env.insert(
+        RUNTIME_RUNNER_PATH_ENV.to_string(),
+        tmp.path()
+            .join("nope/runtime-runner.mjs")
+            .display()
+            .to_string(),
+    );
+    let err =
+        locate_runtime_runner(&bad_runner_env, &cwd, None, Some(&standalone_exe)).unwrap_err();
+    assert_eq!(err, "PDD_RUNTIME_RUNNER_PATH does not name a file.");
+
+    // Explicit PDD_JIT_BRIDGE_PATH override stays strictly fail-closed.
+    let mut bad_bridge_env = env.clone();
+    bad_bridge_env.insert(
+        BRIDGE_PATH_ENV.to_string(),
+        tmp.path().join("nope/bridge.mjs").display().to_string(),
+    );
+    assert_eq!(
+        resolve_bridge(&bad_bridge_env, &cwd, None, Some(&standalone_exe)),
+        BridgeLocation::OverrideMissing
+    );
 }

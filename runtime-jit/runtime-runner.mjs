@@ -471,10 +471,24 @@ function createGhPort(env) {
   };
 }
 
-function installCompiledScenarioOverlay(compiledMap) {
-  if (!compiledMap || typeof compiledMap !== 'object') return;
+function isReadOnlyOpenFlags(flags) {
+  if (flags === undefined || flags === null) return true;
+  if (typeof flags === 'string') return flags === 'r' || flags === 'rs' || flags === 'sr';
+  if (typeof flags === 'number') {
+    const writeMask = (fs.constants?.O_WRONLY ?? 1)
+      | (fs.constants?.O_RDWR ?? 2)
+      | (fs.constants?.O_CREAT ?? 0)
+      | (fs.constants?.O_TRUNC ?? 0)
+      | (fs.constants?.O_APPEND ?? 0);
+    return (flags & writeMask) === 0;
+  }
+  return false;
+}
+
+export function installCompiledScenarioOverlay(compiledMap) {
+  if (!compiledMap || typeof compiledMap !== 'object') return () => {};
   const entries = Object.entries(compiledMap);
-  if (!entries.length) return;
+  if (!entries.length) return () => {};
   const overlayDir = mkdtempSync(join(tmpdir(), 'pdd-short-json-'));
   const pathToTmp = new Map();
   let idx = 0;
@@ -482,12 +496,13 @@ function installCompiledScenarioOverlay(compiledMap) {
     if (typeof content !== 'string') continue;
     const tmpPath = join(overlayDir, `s-${idx++}.json`);
     writeFileSync(tmpPath, content, 'utf8');
+    pathToTmp.set(origPath, tmpPath);
     pathToTmp.set(resolve(origPath), tmpPath);
     try { pathToTmp.set(realpathSync(origPath), tmpPath); } catch { /* ok */ }
   }
   if (!pathToTmp.size) {
     rmSync(overlayDir, { recursive: true, force: true });
-    return;
+    return () => {};
   }
   const mapPath = p => (typeof p === 'string' ? (pathToTmp.get(p) ?? pathToTmp.get(resolve(p)) ?? p) : p);
   const origLstat = fs.lstatSync;
@@ -496,12 +511,25 @@ function installCompiledScenarioOverlay(compiledMap) {
   const origReadFile = fs.readFileSync;
   fs.lstatSync = function (p, opts) { return origLstat.call(this, mapPath(p), opts); };
   fs.statSync = function (p, opts) { return origStat.call(this, mapPath(p), opts); };
-  fs.openSync = function (p, flags, mode) { return origOpen.call(this, mapPath(p), flags, mode); };
+  fs.openSync = function (p, flags, mode) {
+    return origOpen.call(this, isReadOnlyOpenFlags(flags) ? mapPath(p) : p, flags, mode);
+  };
   fs.readFileSync = function (p, opts) { return origReadFile.call(this, mapPath(p), opts); };
   syncBuiltinESMExports();
-  process.on('exit', () => {
+  let restored = false;
+  const cleanup = () => {
+    if (restored) return;
+    restored = true;
+    process.removeListener('exit', cleanup);
+    fs.lstatSync = origLstat;
+    fs.statSync = origStat;
+    fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    syncBuiltinESMExports();
     try { rmSync(overlayDir, { recursive: true, force: true }); } catch { /* ignore */ }
-  });
+  };
+  process.once('exit', cleanup);
+  return cleanup;
 }
 
 export function buildHostPorts({ env = process.env, activeVersion = null, clientVersion = null, liveLocal = false } = {}) {

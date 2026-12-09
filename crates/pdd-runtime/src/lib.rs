@@ -6,6 +6,7 @@ pub mod client;
 pub mod compiled_test;
 pub mod jit;
 pub mod manager;
+pub mod runners;
 
 pub use bridge::{
     capture_source_summary, exit_for, is_valid_uuid, read_saved_story_evidence, run_check,

@@ -8,6 +8,7 @@ import {
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
+  installCompiledScenarioOverlay,
   isHigherSemver,
   parseSemver,
   refreshManagedRuntimeClient,
@@ -167,4 +168,29 @@ test('refreshManagedRuntimeClient fails open offline without breaking existing m
   assert.equal(outcome.ok, false);
   assert.equal(outcome.active?.version, '2.3.0');
   assert.equal(resolveRuntimeClientLocation({ PDD_RUNTIME_CLIENT_HOME: managedHome })?.version, '2.3.0');
+});
+
+test('installCompiledScenarioOverlay serves compiled v1 JSON read-only and restores fs cleanly', t => {
+  const work = makeTmp(t);
+  const scenarioPath = join(work, 'calc.json');
+  const rawShort = JSON.stringify({ prompt: 'prompts/calc.prompt.md', steps: [{ op: 'add', in: { a: 1, b: 2 }, expect: { result: 3 } }] });
+  const compiledV1 = JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    criteria: [{ id: 'AC1', text: 'Adds numbers.' }],
+    initial_world: {},
+    steps: [{ step_id: 'step-1', entry_path: 'prompts/calc.prompt.md', operation: 'add', input: { a: 1, b: 2 }, checks: [] }],
+  });
+  writeFileSync(scenarioPath, rawShort, 'utf8');
+
+  const restore = installCompiledScenarioOverlay({ [scenarioPath]: compiledV1 });
+  try {
+    const seen = JSON.parse(readFileSync(scenarioPath, 'utf8'));
+    assert.equal(seen.schema_version, 'prompt-runtime.program-scenario.v1');
+    assert.equal(seen.criteria.length, 1);
+  } finally {
+    restore();
+  }
+
+  // Original Short-JSON file on disk is untouched and reads return rawShort again.
+  assert.equal(readFileSync(scenarioPath, 'utf8'), rawShort);
 });
