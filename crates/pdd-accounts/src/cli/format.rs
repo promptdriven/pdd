@@ -4,6 +4,7 @@
 //! matching `src/accounts/cli-format.mjs`.
 
 use crate::cloud::classify::{is_local_reauth_unresolved, is_reauth_required_account};
+pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{base64url_decode, iso_from_epoch_ms, parse_iso_to_epoch_ms};
 use crate::wrappers::seat_visibility::sanitize_inline_text;
 use regex::Regex;
@@ -348,25 +349,43 @@ pub fn sanitize_label(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub(crate) fn account_email_metadata(account: &Value) -> Option<Value> {
+    account.get("provider_email")?;
+    Some(account_provider_email(account).map_or(Value::Null, Value::String))
+}
+
 pub fn extract_codex_email(auth_json: &Value) -> String {
-    let payload = decode_jwt_payload(
-        auth_json
-            .pointer("/tokens/id_token")
-            .and_then(Value::as_str),
-    )
-    .or_else(|| {
-        decode_jwt_payload(
-            auth_json
-                .pointer("/tokens/access_token")
-                .and_then(Value::as_str),
-        )
-    });
-    payload
-        .as_ref()
-        .and_then(|p| p.get("email").and_then(Value::as_str))
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
+    for key in ["id_token", "access_token"] {
+        let token = auth_json.get("tokens").and_then(|tokens| tokens.get(key));
+        if let Some(claims) = decode_jwt_payload(token.and_then(Value::as_str)) {
+            for source in [Some(&claims), claims.get("https://api.openai.com/profile")]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(email) = source
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_provider_email)
+                {
+                    return email;
+                }
+            }
+        }
+    }
+    for source in [auth_json.get("account"), Some(auth_json)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(email) = source
+            .get("provider_email")
+            .or_else(|| source.get("email"))
+            .and_then(Value::as_str)
+            .and_then(normalize_provider_email)
+        {
+            return email;
+        }
+    }
+    String::new()
 }
 
 pub fn derive_email_base_label(auth_json: &Value) -> String {
