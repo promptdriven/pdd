@@ -12,7 +12,7 @@ A module prompt covers three parts (small modules may combine them):
 |---|---|---|
 | Domain decisions | Purpose, inputs, outcomes, guards, precedence, technical invariants (symlinks, `.GIT` casing, schema rules, bounds) and why rules exist | `## Domain decisions` near the top |
 | Public contract | Exact operation names, signatures, defaults, bindings, units, and input/output/error shapes | Beside the rule or in one named contract section |
-| Consequential operations | Evaluation order, port effects, and surviving state when a guard or dependency fails | Beside the affected rule or in a compact table |
+| Consequential operations | Evaluation order, port effects, and surviving state when a guard or dependency fails | Storage once in `## External ports`; order only where a person or test can see it, with the reason |
 
 Make every observable input and output field, unit, and error shape explicit:
 
@@ -20,7 +20,47 @@ Make every observable input and output field, unit, and error shape explicit:
 - Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
 - Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line, and never minify a schema to fit the 64 KiB cap; split the contract by topic instead. Never hide a fixed catalog of typed operations or records inside an opaque string field such as `"payload_json": {"type": "string"}`.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table or flowchart TD Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
+- Write domain rules in plain English (what and why, not how). Keep typed shapes (such as `{ saved: boolean }`), field tables, and exact user-visible strings, commands, error text, and exit codes in backticks — they are the public contract. Do not put code logic in prose: no `===`, `!==`, `&&`, `||`, `\n`-escaped string templates, step-by-step `if`/`else` recipes, or pasted example value dumps.
+- Shape each operation human-first: open with one plain-English sentence of purpose and why, then crisp outcome bullets (not step-by-step plumbing), then the `Input:`, `Output:`, and `Calls:` lines neatly below. Keep the `## Public operations` (or `## Operations`) heading and one `` ### `op_name` `` heading per operation, with `Calls:` at the start of its own line in strict `<module>.<op>` form. Do not rename the section to `## Interface` (`Calls:` lines are checked under operations or ports headings).
+- State storage and shared guards once. In `## External ports`, name each world key, say that operations read a list and save the updated list back, and say that refusals return `ok: false` with `error` and write nothing — do not repeat `load`/`save` steps inside every rule. State cross-operation guards (such as active session checks or CLI defaults) once in `## Domain decisions`; individual operations may refer to them briefly (`"Signed-in phone only."`) and reuse linked contract types instead of re-typing 8-field inline JSON walls.
+- Name observable outcomes, not imperative steps (`"A returning person keeps their account id"`, not `"look up by id; if found, update..."`). For CLI or multi-outcome tables, name the first column `Case` or `Result`.
+- Aim for about 300 characters per bullet or paragraph. Use a compact Markdown table or Mermaid `flowchart TD` when an operation has 4 or more branches or states. Keep prompts crisp and cohesive (`~3–6` operations, `40–120` lines typical, `<= 500` lines max); split along a domain seam when one file mixes unrelated loops. Re-read each prompt before finishing to remove stray self-corrections and oversized bullets.
+- In checkable domain prompts, keep declarative code or wire fences short (about 15 lines max) and keep saved-record schemas in `contracts/<topic>.md` entity tables rather than pasting raw DDL into the prompt. `kind: native-only` boundary specs may include full concrete DDL, SQL, OpenAPI, or wire schemas (§3). Keep imperative implementation code out of prompts.
+
+Example of a plain-English domain prompt (human-first outcomes, storage stated once, exact operation and field names preserved):
+
+```markdown
+# Order placement
+
+Own coffee order validation and persistence for the server.
+
+## Domain decisions
+
+- Orders require a non-empty customer name and 1 to 10 items so kitchen queues stay bounded.
+- Duplicate order IDs are refused without changing existing orders.
+
+## External ports
+
+Orders are stored as one list under world key `orders`. Operations read with `orders_store.get` and save updates with `orders_store.put`. Any refusal returns `ok: false` with its code in `error` and writes nothing.
+
+- `orders_store.get({ id: text }) -> { order: Order | null }`
+- `orders_store.put({ order: Order }) -> { ok: boolean }`
+
+## Public operations
+
+### `place_order`
+
+Creates a new coffee order for a customer when the request is valid and the order ID is unused.
+
+- A blank customer name (after trimming) is refused with `empty_customer`.
+- An empty `items` list or more than 10 items is refused with `invalid_items`.
+- An `id` that already exists is refused with `duplicate_order`, leaving existing orders unchanged.
+- Valid orders are saved with status `"Ordered"` and returned with `ok: true` and the saved `order`.
+
+Input: `{ id: text, customer: text, items: text[] }`.
+Output: `{ ok: boolean, order?: Order, error?: text }`.
+Calls: `orders_store.get`, `orders_store.put`
+```
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 

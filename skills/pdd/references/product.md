@@ -24,8 +24,9 @@ Start with `# <Product name>: map`, `Sentence: "<the person's sentence>"`, and `
 | `## Questions` | `Id`, `Question`, `Recommendation`, `Example`, `Answer` |
 | `## Rules to check` *(optional)* | `Id`, `Owner`, `Rule`, `Verified By` |
 
-- State whether each part faces a person or runs headless (only user-facing parts get screens, `## Screens` rows, and `.ui.svg` mockups following [ui-and-screens.md](ui-and-screens.md); backend servers, APIs, CLIs, routers, and daemons stay screenless).
+- State whether each part faces a person or runs headless (only user-facing parts get screens, `## Screens` rows, and `.ui.svg` mockups following [ui-and-screens.md](ui-and-screens.md); backend servers, APIs, CLIs, routers, and daemons stay screenless). For each existing screen view, put a clickable relative Markdown link in `Drawing`, such as `[ready](../prompts/<part>/views/ready__board.ui.svg)` (list every existing view for that screen; use `-` or a backticked planned filename in the initial plan PR before views exist, and update the column when part runs add or rename views).
 - Write Stories in plain customer words (`As a <person>, I want <goal>, so that <reason>`). Never write component-actor Stories (`"I want the router to..."`) or duplicate plumbing Stories (`1` user goal = `1` Story).
+- Store cross-part journey Stories under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` (chaining participating parts via per-step `"entry_path"` and shared `initial_world` via `$seed`), verified with `pdd test --journeys J1`.
 - Leave unanswered questions blank with a clear recommendation and concrete example; never invent the person's answer.
 
 ## 3. `product/plan.md`
@@ -51,7 +52,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 
 ## 4. Topic contracts
 
-Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Write a compact Mermaid `erDiagram` directly under `## Entity map` in a `mermaid` fence so GitHub renders it inline. Keep `|`, `{}`, `<>`, commas, and postfix `?` out of attribute types; put enums, nullability, and units in the quoted comment. Omit `subgraph` and hardcoded hex `classDef` styles. Keep `%%` comments outside `{ ... }` blocks. Use solid `--` for embedded structs and arrays and dashed `..` for references across records.
+Group related saved records and messages in `contracts/<topic>.md`, with 3–8 entities per file. Start with the topic title and an `Owner` line naming the plan run. Write a compact Mermaid `erDiagram` directly under `## Entity map` in a `mermaid` fence so GitHub renders it inline: show every entity in the file, every relation from `Rules` links, and key fields only (PK, FK, status) — the field tables stay the source of truth. Keep `|`, `{}`, `<>`, commas, and postfix `?` out of attribute types; put enums, nullability, and units in the quoted comment. Omit `subgraph` and hardcoded hex `classDef` styles. Keep `%%` comments outside `{ ... }` blocks. Use solid `--` for embedded structs and arrays and dashed `..` for references across records.
 
 If strict JSON Schema is needed, put it in a companion `contracts/<topic>.schema.json`. Store each shape under `$defs` in that file and point to one with its full path, such as `{"$contract": "contracts/<topic>.schema.json#/$defs/Order"}`. One shape reuses another the same way; `$ref` and fragment-only pointers are refused. Refer to the schema file's path in backticks only. Keep JSON Schema out of `<details>` blocks and omit Markdown links to `.schema.json` files.
 
@@ -69,7 +70,7 @@ Writer: server. One customer's order and its status.
 
 Link related entities in `Rules` using `#entity` anchors such as `#orderrequest` within the topic or a relative file-and-section link across topics. Readers of these tables accept unknown columns and empty `Rules` cells. The table is the source for each topic entity. Repos with existing `$contract` references can keep their H3 sections with one fenced JSON schema per section.
 
-Keep `contracts/world.md` as an index. Under `## Who writes what`, use the table below with exactly one writer per key. Under `## Contract files`, list the topic files and link their records and messages by section. Put starting data for runs and tests in `contracts/seed-world.json`. Stories can load it with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
+Keep `contracts/world.md` as an index. Under `## Who writes what`, use the table below with exactly one writer per key. Under `## Contract files`, list the topic files and link their records and messages by section. Put realistic starting data for runs and tests in `contracts/seed-world.json` (every top-level key matches a `Key` row in `contracts/world.md` `## Who writes what`). Stories can load it with `{"$seed": "contracts/seed-world.json", "set": {...}}`.
 
 ```markdown
 | Key | What it holds | Writer | Readers | How it is written |
@@ -85,10 +86,22 @@ Follow [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native
 
 ## 6. `product/architecture.md`
 
-People describe the product's intended architecture in free-form Markdown. Cover these topics:
+People describe the product's intended architecture in concise, diagram-first Markdown (most products fit on one screen; aim for about 300 characters per bullet or paragraph). Cover these three sections:
 
-- **System overview** explains how the parts fit together in plain English, with an optional Mermaid sketch.
-- **Journeys** trace user actions across parts through to the visible results.
-- **Design rules** describe the product's boundaries and design decisions.
+- **System overview** starts with 2–4 plain-English sentences explaining how the parts fit together. For products with 3 or more parts, include one Mermaid `flowchart LR` showing:
+  - each owned part from `product/map.md` `## Parts` as a box `[...]`, with solid arrows matching `product/plan.md` `## Boundaries` in the direction the connection opens;
+  - each persistent data store the product owns as a cylinder `[("...")]` (noting its main world keys or key storage constraints);
+  - each external system a part calls or receives callbacks from (auth, Git hosts, push, payments, local tools) as a rounded stadium `(["..."])` (use dashed arrows `-.->` for async push or external callbacks).
+  Label arrows in plain words (not operation names), group repeated arrows, aim for 12 nodes or fewer, and leave out individual prompt files or endpoints (followed by one-line part summaries). Quote Mermaid labels containing `( ) / : ,`, never use `end` as a node id, and omit `subgraph` styling or hardcoded hex `classDef`.
+- **Journeys** uses one `### J<n> — <name>` heading per `product/map.md` journey, with a short Mermaid `sequenceDiagram` or `flowchart` and up to 3 one-line bullets tracing user actions across parts to visible results (do not copy Story lists from `product/map.md` or `product/plan.md`).
+- **Design rules** states boundaries and key design decisions as crisp one-line bullets.
 
-PDD never overwrites this file. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
+When creating a brand-new multi-part repo with no `README.md`, write a concise root `README.md` (~30–50 lines) in this order:
+1. `# <Product>` and the one-sentence pitch.
+2. UI products only, once `.ui.svg` views exist: one compact horizontal row of 2–4 hero screens using `<p>` with `<img src="..." width="180" alt="...">` (mobile) or `width="360"` (2 desktop screens) — never stack full-size images vertically; link `product/map.md#screens` for the full screen set. Non-UI products show a 5–10 line real CLI or API example from a Story instead.
+3. `## What it does`: 3–5 plain-English user bullets from the CORE Stories and journeys.
+4. `## How it is built`: one short table row per part (name, what it is, folder link) plus links to `product/architecture.md`, `product/map.md`, `product/plan.md`, and `contracts/world.md` (do not copy the architecture Mermaid diagram into `README.md`).
+5. `## Work on it with PDD`: exact runnable commands (`pdd lint`, `pdd test`, `pdd <screen prompt> --page`, `pdd product status`).
+For multi-screen UI products (2+ screen prompts), optionally keep a ~25–30 line `product/design.md` holding shared palette, type scale, spacing, radii, and icon rules so every screen looks like one app. Prompts and contracts never link `README.md`, `product/*.md`, or `product/design.md` (0 bytes added to the 64 KiB contract cap).
+
+PDD never overwrites `product/architecture.md`. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
