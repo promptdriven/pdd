@@ -979,7 +979,7 @@ fn pd_try_server(features: &'static [&'static str]) -> PdServer {
                     "result": {
                         "id": rid,
                         "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
-                        "session": { "state": "running" }
+                        "session": { "id": rid, "state": "running" }
                     }
                 })
                 .to_string(),
@@ -1002,7 +1002,7 @@ fn pd_try_server(features: &'static [&'static str]) -> PdServer {
                     "result": {
                         "id": rid,
                         "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
-                        "session": { "state": "paused" }
+                        "session": { "id": rid, "state": "paused" }
                     }
                 })
                 .to_string(),
@@ -1023,7 +1023,7 @@ fn pd_try_server(features: &'static [&'static str]) -> PdServer {
                     "result": {
                         "id": rid,
                         "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
-                        "session": { "state": "running" }
+                        "session": { "id": rid, "state": "running" }
                     }
                 })
                 .to_string(),

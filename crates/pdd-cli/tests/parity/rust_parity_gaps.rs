@@ -821,7 +821,7 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
     // Mock `gh` returning a dummy token
     write_exec_script(
         &fake_bin.path().join("gh"),
-        "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'ghp_mocktoken123456'; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'mockuser'; exit 0; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'ghp_mocktoken123456'; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'mockuser 4242'; exit 0; fi\nexit 0\n",
     );
 
     // Valid same-origin Try URL -> opens browser by default, skips with --no-open, PDD_NO_BROWSER=1, and headless Linux
@@ -917,7 +917,8 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
@@ -951,7 +952,8 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
@@ -971,7 +973,8 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("DISPLAY", ":0")
         .env("PDD_NO_BROWSER", "1")
@@ -993,7 +996,8 @@ fn bug2_prompt_page_opens_browser_and_respects_guards() {
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
             .env("PDD_RUNTIME_URL", &origin)
-            .env("GH_TOKEN", "ghp_mocktoken123456")
+            .env_remove("GH_TOKEN")
+            .env_remove("PDD_RUNTIME_TOKEN")
             .env("PDD_NO_UPDATE_CHECK", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -1058,7 +1062,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
     write_exec_script(&fake_bin.path().join("xdg-open"), &launcher_script);
     write_exec_script(
         &fake_bin.path().join("gh"),
-        "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'ghp_mocktoken123456'; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'mockuser'; exit 0; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'ghp_mocktoken123456'; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'mockuser 4242'; exit 0; fi\nexit 0\n",
     );
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let full_path = format!("{}:{sys_path}", fake_bin.path().display());
@@ -1104,7 +1108,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
                     "result": {
                         "id": rid,
                         "url": "https://evil.example/s/stolen_tok/",
-                        "session": { "state": "running" }
+                        "session": { "id": rid, "state": "running" }
                     }
                 })
                 .to_string(),
@@ -1119,7 +1123,8 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &evil_origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
@@ -1192,7 +1197,7 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
                     "result": {
                         "id": rid,
                         "url": "javascript:alert(1)",
-                        "session": { "state": "running" }
+                        "session": { "id": rid, "state": "running" }
                     }
                 })
                 .to_string(),
@@ -1207,7 +1212,8 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &js_origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("DISPLAY", ":0")
         .env_remove("PDD_NO_BROWSER")
@@ -1270,7 +1276,8 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &rep_origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PATH", &full_path)
         .output()
@@ -1292,7 +1299,8 @@ fn bug4_browser_link_validation_rejects_untrusted_try_and_report_urls() {
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &rep_origin)
-        .env("GH_TOKEN", "ghp_mocktoken123456")
+        .env_remove("GH_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PATH", &full_path)
         .output()
