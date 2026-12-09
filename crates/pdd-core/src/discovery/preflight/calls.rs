@@ -32,29 +32,6 @@ pub struct PlainMarkdownCall {
     pub line: usize,
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle_lower.len() {
-        return false;
-    }
-    let first_lo = needle_lower[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let end = haystack.len() - needle_lower.len();
-    let mut i = 0usize;
-    while i <= end {
-        let b = haystack[i];
-        if (b == first_lo || b == first_hi)
-            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn strip_interface_blocks(text: &str) -> String {
     let blocks = interface_blocks(text);
     if blocks.is_empty() {
@@ -243,22 +220,30 @@ fn parse_single_call_token(raw_item: &str, line_no: usize) -> Option<PlainMarkdo
 }
 
 pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
-    if !contains_ascii_ci(text.as_bytes(), b"calls") {
+    static CALLS_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let calls_word_re = CALLS_WORD_RE.get_or_init(|| Regex::new(r"(?i)calls\b").expect("re"));
+    if !calls_word_re.is_match(text) {
         return Vec::new();
     }
+    const CALLS_LABEL: &str = r"(?:(?:peer|child|prompt)[ \t]+)?calls";
     static HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    static CALLS_TITLE_RE: OnceLock<Regex> = OnceLock::new();
     static OPS_TITLE_RE: OnceLock<Regex> = OnceLock::new();
     static BULLET_RE: OnceLock<Regex> = OnceLock::new();
     static CALLS_LINE_RE: OnceLock<Regex> = OnceLock::new();
     let heading_re =
         HEADING_RE.get_or_init(|| Regex::new(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*$").expect("re"));
+    let calls_title_re =
+        CALLS_TITLE_RE.get_or_init(|| Regex::new(&format!(r"(?i)^{CALLS_LABEL}\b")).expect("re"));
     let ops_title_re = OPS_TITLE_RE.get_or_init(|| {
         Regex::new(r"^(?:public\s+)?(?:operations(?:\s+(?:and|&)\s+ports)?|ports)$").expect("re")
     });
     let bullet_re = BULLET_RE.get_or_init(|| Regex::new(r"^[ \t]*[-*+][ \t]+(.+)$").expect("re"));
     let calls_line_re = CALLS_LINE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^([ \t]*)(?:[-*+][ \t]+)?(?:\*\*calls:\*\*|\*\*calls\*\*[ \t]*:|calls[ \t]*:)[ \t]*(.*)$")
-            .expect("re")
+        Regex::new(&format!(
+            r"(?i)^([ \t]*)(?:[-*+][ \t]+)?(?:\*\*{CALLS_LABEL}(?::\*\*|\*\*[ \t]*:)|{CALLS_LABEL}[ \t]*:)[ \t]*(.*)$"
+        ))
+        .expect("re")
     });
 
     let lines = strip_fences_and_comments(text);
@@ -271,12 +256,12 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
         let line_no = idx + 1;
         if let Some(cap) = heading_re.captures(line) {
             let level = cap[1].len();
-            let title = cap[2].trim().to_ascii_lowercase();
+            let title = cap[2].trim();
             in_calls_list_indent = None;
-            if title == "calls" {
+            if calls_title_re.is_match(title) {
                 section_kind = Some("calls");
                 section_level = level;
-            } else if level == 2 && ops_title_re.is_match(&title) {
+            } else if level == 2 && ops_title_re.is_match(&title.to_ascii_lowercase()) {
                 section_kind = Some("ops");
                 section_level = level;
             } else if section_kind.is_some() && level <= section_level {
