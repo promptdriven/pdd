@@ -539,23 +539,19 @@ pub fn explain_bindings(
         if let ReadStatus::Ok(bytes) =
             read_regular_bytes(root, "pdd-bindings.json", DEFAULT_MAX_FILE_BYTES, false)
         {
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(val) => {
-                    if let Some(mods) = val.get("modules").and_then(Value::as_array) {
-                        for item in mods {
-                            let Some(p) = item.get("prompt").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let Some(m) = item.get("module").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let entry = modules_by_prompt.entry(p.to_string()).or_default();
-                            entry.0.insert(m.to_string());
-                            entry.1.insert("pdd-bindings.json".to_string());
-                        }
-                    }
+            let manifest = pdd_core::bindings::BindingsManifest::parse_bytes(&bytes);
+            if let Some(message) = manifest.json_syntax_error() {
+                warnings.push(format!("pdd-bindings.json could not be parsed: {message}"));
+            } else if let Some(mods) = manifest.modules() {
+                for item in mods {
+                    let Some(p) = item.prompt() else {
+                        continue;
+                    };
+                    let m = item.module();
+                    let entry = modules_by_prompt.entry(p.to_string()).or_default();
+                    entry.0.insert(m.to_string());
+                    entry.1.insert("pdd-bindings.json".to_string());
                 }
-                Err(e) => warnings.push(format!("pdd-bindings.json could not be parsed: {e}")),
             }
         }
     }

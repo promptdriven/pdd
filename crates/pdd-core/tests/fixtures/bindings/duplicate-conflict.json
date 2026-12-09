@@ -1,0 +1,8 @@
+{
+  "schema_version": "pdd.bindings.v1",
+  "modules": [
+    { "module": "src/shared.mjs", "prompt": "prompts/a.prompt.md" },
+    { "module": "src/shared.mjs", "prompt": "prompts/b.prompt.md" },
+    { "module": "src/planned.mjs", "reason": "planned", "port_attempt": "none" }
+  ]
+}

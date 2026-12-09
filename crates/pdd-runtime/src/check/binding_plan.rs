@@ -1066,7 +1066,8 @@ pub fn build_binding_coverage(
             "runtime": runtime_obj,
         });
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+    let manifest = pdd_core::bindings::BindingsManifest::parse_bytes(&bytes);
+    if manifest.json_syntax_error().is_some() {
         return serde_json::json!({
             "available": false,
             "bound": Value::Null,
@@ -1074,8 +1075,8 @@ pub fn build_binding_coverage(
             "modules": [],
             "runtime": runtime_obj,
         });
-    };
-    let Some(inv_modules) = val.get("modules").and_then(Value::as_array) else {
+    }
+    let Some(inv_modules) = manifest.modules() else {
         return serde_json::json!({
             "available": false,
             "bound": Value::Null,
@@ -1144,21 +1145,12 @@ pub fn build_binding_coverage(
 
     let mut modules_out: Vec<Value> = Vec::new();
     let mut bound_count = 0usize;
-    for item in inv_modules {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(mod_path) = obj.get("module").and_then(Value::as_str) else {
-            continue;
-        };
-        let bound = obj.contains_key("prompt");
-        let has_stories = obj.contains_key("stories");
-        let item_stories: Vec<&str> = obj
-            .get("stories")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let prompt_opt = obj.get("prompt").and_then(Value::as_str);
+    for entry in inv_modules {
+        let mod_path = entry.module();
+        let bound = entry.has_prompt();
+        let has_stories = entry.has_stories();
+        let item_stories: Vec<&str> = entry.stories().iter().map(String::as_str).collect();
+        let prompt_opt = entry.prompt();
         let selected_by_stories = item_stories.iter().any(|s| chosen_stories.contains(*s));
         let selected_by_reach = bound
             && !has_stories
@@ -1212,11 +1204,8 @@ pub fn build_binding_coverage(
                 "state": "bound",
             }));
         } else {
-            let reason = obj.get("reason").and_then(Value::as_str).unwrap_or("");
-            let port_attempt = obj
-                .get("port_attempt")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let reason = entry.reason().unwrap_or("");
+            let port_attempt = entry.port_attempt().unwrap_or("");
             modules_out.push(serde_json::json!({
                 "path": mod_path,
                 "state": "unbound",

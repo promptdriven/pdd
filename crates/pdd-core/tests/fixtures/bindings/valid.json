@@ -1,0 +1,8 @@
+{
+  "schema_version": "pdd.bindings.v1",
+  "modules": [
+    { "module": "src/orders.mjs", "prompt": "prompts/orders.prompt.md", "stories": ["user_stories/order.md"] },
+    { "module": "src/printer.mjs", "reason": "The physical device acknowledgement is not represented yet.", "port_attempt": "Tried a fixed-answer printer port." },
+    { "module": "src/totals.mjs", "prompt": "prompts/totals.prompt.md" }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "schema_version": "pdd.bindings.v2",
+  "modules": [
+    { "module": "src/a.mjs", "prompt": "prompts/a.prompt.md" }
+  ]
+}
