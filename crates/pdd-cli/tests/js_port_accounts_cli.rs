@@ -372,15 +372,16 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left and the reset time in local time.
+    // Shared seat: owner, quota left, reset time in local time, and INTERPRETER column right after RC EXPIRES.
+    assert!(lines[0].contains("RC EXPIRES  INTERPRETER"), "{}", lines[0]);
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+off$",
     );
     // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+off$",
     );
     assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
@@ -461,6 +462,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     );
     let fx = TableFixture::new(vec![record.clone()]);
     let compact = fx.invoke(&["accounts", "list"], &[]);
+    assert!(!compact.contains("INTERPRETER"), "{compact}");
     let lines: Vec<_> = compact.lines().collect();
     let gemini = row(&lines, "Gemini");
     let claude = row(&lines, "Claude/GPT");
@@ -1540,13 +1542,37 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
     let listing = run(&["accounts"]);
     assert_eq!(listing.code, 0, "{}", listing.stderr);
+    let list_header = listing.stdout.lines().next().unwrap();
+    assert!(
+        list_header.contains("RC EXPIRES  INTERPRETER"),
+        "{list_header}"
+    );
     assert!(
         listing
             .stdout
-            .contains("Prompt Interpreter on: work-codex. Other Codex accounts are off."),
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
         "{}",
         listing.stdout
     );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+        "{}",
+        listing.stdout
+    );
+    // Non-Codex (CLAUDE) row does not get an INTERPRETER value.
+    let claude_section = listing
+        .stdout
+        .split("\nCLAUDE\n")
+        .nth(1)
+        .expect("CLAUDE section");
+    let claude_row = claude_section.lines().next().expect("CLAUDE row");
+    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(!listing.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listing.stdout.contains("Prompt Interpreter:"));
     assert!(!listing.stdout.contains("Private Prompt Interpreter"));
     let listed = run(&["accounts", "list", "--json"]);
     assert_eq!(listed.code, 0, "{}", listed.stderr);
@@ -1574,10 +1600,13 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert!(
         listed
             .stdout
-            .contains("Prompt Interpreter: off for all Codex accounts."),
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
         "{}",
         listed.stdout
     );
+    assert!(!listed.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listed.stdout.contains("Prompt Interpreter:"));
     assert!(!listed.stdout.contains("Private Prompt Interpreter"));
 
     for (label, message) in [

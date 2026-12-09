@@ -1310,11 +1310,18 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
     ));
 
-    // When all Codex accounts are ON, list prints the clean unified note.
+    // When Codex accounts are listed, INTERPRETER column shows on/off with no footer line.
     let (list_code1, list_msg1) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(list_code1, 0);
-    assert!(list_msg1.contains("Prompt Interpreter on: demo."));
-    assert!(!list_msg1.contains("Other Codex accounts are off."));
+    assert!(list_msg1
+        .lines()
+        .next()
+        .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
+    assert!(list_msg1
+        .lines()
+        .any(|l| l.contains("demo") && l.ends_with("  on")));
+    assert!(!list_msg1.contains("Prompt Interpreter on:"));
+    assert!(!list_msg1.contains("Prompt Interpreter:"));
     assert!(!list_msg1.contains("Private Prompt Interpreter"));
 
     // Codex import with --no-interpreter sends interpreter_enabled: false and prints OFF notice.
@@ -1340,10 +1347,18 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     assert!(msg2
         .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"));
 
-    // With mixed ON/OFF Codex accounts, list notes which accounts are on and that others are off.
+    // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
     let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(list_code2, 0);
-    assert!(list_msg2.contains("Prompt Interpreter on: demo. Other Codex accounts are off."));
+    assert!(list_msg2
+        .lines()
+        .any(|l| l.contains("demo") && !l.contains("demo2") && l.ends_with("  on")));
+    assert!(list_msg2
+        .lines()
+        .any(|l| l.contains("demo2") && l.ends_with("  off")));
+    assert!(!list_msg2.contains("Prompt Interpreter on:"));
+    assert!(!list_msg2.contains("Prompt Interpreter:"));
+    assert!(!list_msg2.contains("Private Prompt Interpreter"));
 
     // Confirm exact enrollment request payloads sent to POST /v1/accounts.
     {
