@@ -1124,7 +1124,7 @@ mod tests {
         let header = out.lines().next().unwrap();
         let rc_exp = header.find("RC EXPIRES").expect("RC EXPIRES header");
         let interp = header.find("INTERPRETER").expect("INTERPRETER header");
-        assert!(interp > rc_exp, "{header}");
+        assert!(interp > rc_exp);
         assert!(!out.contains("Prompt Interpreter on:"));
         assert!(!out.contains("Prompt Interpreter:"));
         assert!(!out.contains("Private Prompt Interpreter"));
@@ -1133,14 +1133,14 @@ mod tests {
         let cx_off = out.lines().find(|l| l.contains("cx-off")).unwrap();
         let cl_1 = out.lines().find(|l| l.contains("cl-1")).unwrap();
         let ag_1 = out.lines().find(|l| l.contains("ag-1")).unwrap();
-        assert!(cx_on.ends_with("  on"), "{cx_on}");
-        assert!(cx_off.ends_with("  off"), "{cx_off}");
-        assert!(cl_1.ends_with("ready"), "{cl_1}");
-        assert!(ag_1.ends_with("ready"), "{ag_1}");
+        assert!(cx_on.ends_with("  on"));
+        assert!(cx_off.ends_with("  off"));
+        assert!(cl_1.ends_with("ready"));
+        assert!(ag_1.ends_with("ready"));
 
         // Non-Codex tables (Claude / Antigravity only) omit the INTERPRETER column entirely.
         let non_codex =
             render_accounts_table(&mixed[2..], &[], &Map::new(), &BTreeMap::new(), 0, false);
-        assert!(!non_codex.contains("INTERPRETER"), "{non_codex}");
+        assert!(!non_codex.contains("INTERPRETER"));
     }
 }
