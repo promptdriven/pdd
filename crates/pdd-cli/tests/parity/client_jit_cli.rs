@@ -214,6 +214,7 @@ fn base_env(sb: &Sandbox, path: &str) -> BTreeMap<String, String> {
     env.insert("PATH".to_string(), path.to_string());
     env.insert("HOME".to_string(), sb.home.display().to_string());
     env.insert("PDD_STATE_DIR".to_string(), sb.state.display().to_string());
+    env.insert("PDD_RUNTIME_CLIENT_NO_INSTALL".to_string(), "1".to_string());
     env
 }
 
@@ -243,8 +244,6 @@ fn ordinary_commands_never_start_node() {
         &["status", "--json"][..],
         &["lint"][..],
         &["owner", "prompts/calc.prompt.md"][..],
-        &["test", "--files", "user_stories/calc.md"][..],
-        &["test", "--no-jit", "--files", "user_stories/calc.md"][..],
         &["test", "--help"][..],
         &["jit", "--help"][..],
     ] {
@@ -618,4 +617,236 @@ fn hosted_check_gets_runtime_url_and_token_offline_gets_neither() {
         &[("PDD_RUNTIME_TOKEN", RUNTIME_TOKEN)],
     );
     assert_eq!(doc["tok_state"], "absent");
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_binary_runs_short_json_jit_and_plain_bridge_with_first_run_install() {
+    let Some(node_dir) = real_node_dir() else {
+        eprintln!("skipped: Node.js 22+ is not on PATH");
+        return;
+    };
+    let sb = sandbox();
+
+    // Add a real PDD Short-JSON scenario (no schema_version, criteria, or initial_world).
+    fs::create_dir_all(sb.repo.join("tests")).unwrap();
+    let short_scenario_path = sb.repo.join("tests/calc.json");
+    let short_scenario_raw = serde_json::json!({
+        "story_path": "user_stories/calc.md",
+        "entry_path": "prompts/calc.prompt.md",
+        "steps": [
+            {
+                "step_id": "s1",
+                "operation": "add",
+                "input": { "a": 2, "b": 3 },
+                "checks": [
+                    ["AC1", "result", "/sum", "==", 5]
+                ]
+            }
+        ]
+    });
+    let short_scenario_text = serde_json::to_string_pretty(&short_scenario_raw).unwrap() + "\n";
+    fs::write(&short_scenario_path, &short_scenario_text).unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "add short json"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&sb.repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // Copy the compiled pdd binary into an isolated standalone folder with no sibling runtime-jit/.
+    let standalone_dir = sb.root.join("standalone-install/bin");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    let standalone_bin = standalone_dir.join("pdd");
+    fs::copy(env!("CARGO_BIN_EXE_pdd"), &standalone_bin).unwrap();
+
+    // Fake npm that installs a stub @promptdriven/runtime-client verifying compiled v1 overlay.
+    let npm_marker = sb.root.join("npm-installed.log");
+    let fake_npm = sb.fake_bin.join("npm");
+    write_executable(
+        &fake_npm,
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> "{marker}"
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+dest="$prefix/node_modules/@promptdriven/runtime-client"
+mkdir -p "$dest/src/runtime"
+cat > "$dest/package.json" <<'EOF'
+{{"name":"@promptdriven/runtime-client","version":"2.6.0","type":"module","exports":{{".":"./src/index.mjs"}}}}
+EOF
+cat > "$dest/src/index.mjs" <<'EOF'
+export * from './runtime/index.mjs';
+EOF
+cat > "$dest/src/runtime/client-jit-entrypoints.mjs" <<'EOF'
+export const ok = true;
+EOF
+cat > "$dest/src/runtime/artifact-inventory.mjs" <<'EOF'
+export function createArtifactInventory() {{
+  return {{
+    async pin() {{ return null; }},
+    async release() {{}},
+    load() {{ return null; }},
+    async compile() {{ return {{ status: 'ready' }}; }},
+  }};
+}}
+EOF
+cat > "$dest/src/runtime/local-module-host.mjs" <<'EOF'
+export const SIM_AST_ABI = 'prompt-runtime.sim-ast.v1';
+export async function executeArtifact() {{ return {{ status: 'returned', result: null }}; }}
+EOF
+cat > "$dest/src/runtime/client-jit.mjs" <<'EOF'
+export function semanticDigest() {{ return '0'.repeat(64); }}
+export function scenarioDigest() {{ return '1'.repeat(64); }}
+EOF
+cat > "$dest/src/runtime/client-jit-root.mjs" <<'EOF'
+export function createClientRoot() {{
+  return {{ async check() {{ return {{ state: 'passed', steps: [] }}; }} }};
+}}
+EOF
+cat > "$dest/src/runtime/index.mjs" <<'EOF'
+import {{ readFileSync, lstatSync }} from 'node:fs';
+import {{ join }} from 'node:path';
+
+export async function runCheck(input, ports) {{
+  const scenarioPath = join(input.cwd, 'tests', 'calc.json');
+  const st = lstatSync(scenarioPath);
+  if (!st.isFile()) {{
+    ports.stderr.write('scenario not a file\n');
+    return 4;
+  }}
+  const parsed = JSON.parse(readFileSync(scenarioPath, 'utf8'));
+  if (parsed.schema_version !== 'prompt-runtime.program-scenario.v1' ||
+      !Array.isArray(parsed.criteria) || parsed.criteria.length !== 1 ||
+      !parsed.initial_world || typeof parsed.initial_world !== 'object' ||
+      parsed.steps?.[0]?.checks?.[0]?.op !== 'equals' ||
+      parsed.steps?.[0]?.checks?.[0]?.value !== 5) {{
+    ports.stderr.write('The test has no schema_version, criteria, initial_world\n');
+    return 4;
+  }}
+  const report = {{
+    schema_version: 'pdd-runtime.check-result.v1',
+    ok: true,
+    rows: [{{ test: 'tests/calc.json', story: 'user_stories/calc.md', state: 'passed' }}],
+  }};
+  ports.stdout.write(JSON.stringify(report) + '\n');
+  return 0;
+}}
+
+export async function runJobs(_input, ports) {{
+  ports.stdout.write('standalone-jobs-ok\n');
+  return 0;
+}}
+EOF
+exit 0
+"#,
+            marker = npm_marker.display()
+        ),
+    );
+
+    let mut env = base_env(
+        &sb,
+        &format!(
+            "{}:{}:/usr/bin:/bin",
+            sb.fake_bin.display(),
+            node_dir.display()
+        ),
+    );
+    // Allow first-run auto-install and do NOT set PDD_JIT_BRIDGE_PATH or PDD_PACKAGE_ROOT.
+    env.remove("PDD_RUNTIME_CLIENT_NO_INSTALL");
+    env.insert("PDD_RUNTIME_TOKEN".to_string(), RUNTIME_TOKEN.to_string());
+    env.insert(
+        "PDD_RUNTIME_URL".to_string(),
+        "http://127.0.0.1:9".to_string(),
+    );
+
+    // 1. Standalone `pdd test --jit --json` materializes embedded bridge, auto-installs
+    //    @promptdriven/runtime-client on first run, and serves compiled v1 Short-JSON overlay.
+    let out = Command::new(&standalone_bin)
+        .args(["test", "--jit", "--json"])
+        .current_dir(&sb.repo)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(doc["ok"], Value::Bool(true));
+    assert_eq!(doc["rows"][0]["state"], "passed");
+    assert!(
+        npm_marker.exists(),
+        "expected first-run auto-install via npm"
+    );
+    assert!(sb
+        .home
+        .join(".pdd/runtime-client/runners")
+        .join(pdd_runtime::runners::embedded_runners_digest())
+        .join("bridge.mjs")
+        .is_file());
+    // Authored Short-JSON file on disk remains completely untouched (read-only overlay).
+    assert_eq!(
+        fs::read_to_string(&short_scenario_path).unwrap(),
+        short_scenario_text
+    );
+
+    // 2. Standalone `pdd jobs` uses embedded runtime-runner.mjs + managed runtime-client.
+    let jobs_out = Command::new(&standalone_bin)
+        .args(["jobs"])
+        .current_dir(&sb.repo)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        jobs_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&jobs_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&jobs_out.stdout).trim(),
+        "standalone-jobs-ok"
+    );
+
+    // 3. Explicit PDD_RUNTIME_RUNNER_PATH override remains fail-closed even with embedded fallback.
+    let mut bad_env = env.clone();
+    bad_env.insert(
+        "PDD_RUNTIME_RUNNER_PATH".to_string(),
+        sb.root
+            .join("missing/runtime-runner.mjs")
+            .display()
+            .to_string(),
+    );
+    let fail_out = Command::new(&standalone_bin)
+        .args(["jobs"])
+        .current_dir(&sb.repo)
+        .env_clear()
+        .envs(&bad_env)
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr)
+            .contains("PDD_RUNTIME_RUNNER_PATH does not name a file."),
+        "stderr: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
 }

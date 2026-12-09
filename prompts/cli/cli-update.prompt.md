@@ -33,6 +33,8 @@ Own `src/setup/cli-update.mjs`. The Rust CLI updater in `crates/pdd-setup/src/in
   - Forward non-empty sync lines cleanly, report failures to `stderr` with exit `1`, and never print `"PDD skills are current."` when skills were updated, skipped, failed, or retired skills remain.
 - **Proactive dual-install and login-shell check:**
   - After a native, npm, or Volta update and post-update sync, invoke `formatHostInstallWarnings` (from [PATH & host install diagnostics](path-diagnostic.prompt.md), or optional injected `ports.hostInstallWarnings`) fail-open and write any competing-install or login-shell split warnings (with exact cleanup commands) to `stderr` without altering the update exit code.
+- **Managed `@promptdriven/runtime-client` refresh on `pdd update`:**
+  - Explicit `pdd update` (not `--check`) also refreshes `@promptdriven/runtime-client@latest` atomically into `~/.pdd/runtime-client/current` (staging directory, `package.json` + `src/index.mjs` verification, lockfile, atomic swap) and reports the active `@promptdriven/runtime-client` version. When offline or npm fails, fail open with a stderr note and keep using the last working cached or bundled copy without failing the CLI update.
 
 ## Dependencies
 

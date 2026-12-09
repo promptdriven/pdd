@@ -3,15 +3,22 @@
 //! reader rules from the unsent and follow-up vectors (`pdd product status`
 //! reads saved checks through `pdd_runtime::client::saved_evidence`).
 
-use pdd_runtime::client::archive::{capture_source, CaptureSourceOptions};
-use pdd_runtime::client::saved_evidence::{read_saved_story_evidence, SavedStoryEvidenceInput};
+use pdd_runtime::{capture_source_summary, read_saved_story_evidence, SavedStoryEvidenceInput};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use tempfile::TempDir;
+
+fn shared_runtime_client_home() -> PathBuf {
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().unwrap())
+        .path()
+        .to_path_buf()
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -433,16 +440,14 @@ fn uuid(n: u64) -> String {
 }
 
 fn capture_sha(repo: &Path, tests: &[String]) -> String {
-    capture_source(
-        repo,
-        &CaptureSourceOptions {
-            tests: Some(tests),
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .sha256()
-    .to_string()
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        shared_runtime_client_home().to_string_lossy().into_owned(),
+    );
+    capture_source_summary(repo, Some(tests), &env)
+        .unwrap()
+        .sha256
 }
 
 fn passing_receipt(id: &str, steps: &Value, criteria: &[&str]) -> Value {
@@ -657,7 +662,7 @@ fn reader_repo() -> (TempDir, PathBuf) {
             "# Two\n\n## Acceptance criteria\n\n1. Synthetic complete criterion.\n".to_string(),
         ),
         (
-            "tests/one.json",
+            "tests/S01-one.json",
             scenario(
                 "user_stories/server/S01-one.md",
                 "prompts/server.prompt.md",
@@ -665,7 +670,7 @@ fn reader_repo() -> (TempDir, PathBuf) {
             ),
         ),
         (
-            "tests/two.json",
+            "tests/S02-two.json",
             scenario(
                 "user_stories/server/S02-two.md",
                 "prompts/server.prompt.md",
@@ -707,6 +712,10 @@ fn read(repo: &Path, state: &Path, comparison: Option<&Path>) -> (Vec<Value>, Ve
         state.to_string_lossy().into_owned(),
     );
     env.insert("HOME".to_string(), state.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_RUNTIME_CLIENT_HOME".to_string(),
+        shared_runtime_client_home().to_string_lossy().into_owned(),
+    );
     let reply = read_saved_story_evidence(
         &SavedStoryEvidenceInput {
             root: repo,
@@ -758,7 +767,11 @@ fn unsent_world(
         .next()
         .unwrap()
         .clone();
-    let map_test = |t: &str| t.replace("test/runtime/", "tests/");
+    let map_test = |t: &str| {
+        t.replace("test/runtime/one.json", "tests/S01-one.json")
+            .replace("test/runtime/two.json", "tests/S02-two.json")
+            .replace("test/runtime/", "tests/")
+    };
     let mut seq = 1u64;
     for (index, spec) in case["batches"].as_array().unwrap().iter().enumerate() {
         let mut batch = canonical.clone();
@@ -1153,7 +1166,7 @@ fn a_latest_sent_attempt_needs_its_own_matching_receipt_despite_an_earlier_pass(
 #[test]
 fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
     let (_t, repo) = reader_repo();
-    let tests = vec!["tests/one.json".to_string()];
+    let tests = vec!["tests/S01-one.json".to_string()];
     let sha = capture_sha(&repo, &tests);
     let steps = json!([{ "step_id": "s", "entry_path": "prompts/server.prompt.md", "operation": "check_order",
         "checks": [{ "criterion_id": "AC1", "target": "result", "path": "/ok", "op": "equals", "value": true }] }]);
@@ -1383,7 +1396,7 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
         let state = tempfile::tempdir().unwrap();
         let mut rows = Vec::new();
         let mut receipts = Vec::new();
-        for (i, test) in ["tests/one.json", "tests/two.json"]
+        for (i, test) in ["tests/S01-one.json", "tests/S02-two.json"]
             .iter()
             .enumerate()
             .take(if c.second_row.is_some() { 2 } else { 1 })
@@ -1452,7 +1465,7 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
     ];
     for (i, edit) in edits.iter().enumerate() {
         let id = uuid(i as u64 + 1);
-        let mut row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
+        let mut row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/S01-one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
             "max_calls": 18, "criteria_total": 1, "steps": steps.clone() });
         edit(&mut row);
         write_batch(
@@ -1467,7 +1480,7 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
     // A selected test that cannot be captured leaves the Story readable but never current.
     let state = tempfile::tempdir().unwrap();
     let id = uuid(1);
-    let row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
+    let row = json!({ "story": "user_stories/server/S01-x.md", "test": "tests/S01-one.json", "request_ids": [id], "state": "passed", "ended_at": 2000,
         "max_calls": 18, "criteria_total": 1, "criterion_texts": { "AC1": "Synthetic complete criterion." }, "steps": steps.clone() });
     write_batch(
         state.path(),
@@ -1475,7 +1488,7 @@ fn saved_check_row_rules_for_legacy_and_explicit_check_batches() {
         "created_at": "1970-01-01T00:00:01.000Z", "source_sha256": sha, "rows": [row] }),
         &[(id.clone(), passing_receipt(&id, &steps, &["AC1"]))],
     );
-    let selected = repo.join("tests/one.json");
+    let selected = repo.join("tests/S01-one.json");
     fs::set_permissions(&selected, fs::Permissions::from_mode(0o000)).unwrap();
     let (rows, warnings) = read(&repo, state.path(), Some(&repo));
     fs::set_permissions(&selected, fs::Permissions::from_mode(0o644)).unwrap();
