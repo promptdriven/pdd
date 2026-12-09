@@ -152,6 +152,10 @@ pub(crate) fn extract_referenced_repo_scripts(commands: &[&str]) -> Vec<String> 
                 (tok, expecting_import_path)
             };
             expecting_import_path = false;
+            if matches!(candidate, "./gradlew" | "gradlew") {
+                refs.insert("gradlew".to_string());
+                continue;
+            }
             if candidate.starts_with('-') || candidate.contains("://") || candidate.contains('*') {
                 continue;
             }

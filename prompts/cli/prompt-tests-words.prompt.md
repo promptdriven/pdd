@@ -14,10 +14,3 @@ None.
 ## Caller navigation
 
 Workflow runner and Workflow view import these constants to parse and normalize PR evidence lines; [PDD to Runtime seam](runtime-seam.prompt.md) re-exports them and supplies `PROMPT_TESTS_LABEL` as `promptTestsLabel` to `@promptdriven/runtime-client`.
-
-<details><summary>Runtime interface</summary>
-
-```json
-{"kind":"native-only","status":"approved","prose_sha256":"e163f0f448d2c415ec5be539be0237d1b347ec450dfbfd5adcbb702e73b03443","reason":"Exports pure JavaScript string constants for PDD PR evidence labels and regular-expression patterns with no callable Runtime entry."}
-```
-</details>

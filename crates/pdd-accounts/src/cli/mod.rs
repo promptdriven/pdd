@@ -19,7 +19,8 @@ use enroll::{
     EnrollCommandInput,
 };
 use format::{
-    account_display_state, format_account_quota_summary, sanitize_label,
+    account_display_state, account_email_metadata, account_provider_email,
+    format_account_quota_summary, format_agy_select_hint, sanitize_label, sanitize_status_text,
     with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;
@@ -38,7 +39,8 @@ use crate::cloud::classify::{
     is_reauth_required_error,
 };
 use crate::cloud::client::{
-    cloud_accounts_request, encode_path_segment, should_retry_cloud_failure, CloudRequestOptions,
+    cloud_accounts_request, encode_path_segment, get_cloud_account, should_retry_cloud_failure,
+    CloudRequestOptions,
 };
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
@@ -149,6 +151,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     let acc_label = account
         .get("label")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .unwrap_or(acc_id);
     let acc_provider = account
         .get("provider")
@@ -165,7 +168,7 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     if acc_provider == "agy" {
         return Ok(AccountsCliResult::new(
             2,
-            "Select an agy account with pdd-agy --account LABEL.",
+            redact_secrets(&format_agy_select_hint(Some(acc_label)), &[]),
         ));
     }
     let mut req = LeaseRequest::for_provider(acc_provider);
@@ -300,10 +303,7 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
             }
         });
     if provider == "agy" {
-        return Ok(AccountsCliResult::new(
-            2,
-            "Select an agy account with pdd-agy --account LABEL.",
-        ));
+        return Ok(AccountsCliResult::new(2, format_agy_select_hint(None)));
     }
     let current_id = saved
         .active_for(&provider)
@@ -773,6 +773,65 @@ fn fetch_accounts_list_or_saved(
     Ok((listed, true))
 }
 
+fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
+    let resolved = resolve_account(
+        input.operands.first().map(String::as_str),
+        input.cwd,
+        input.env,
+        opt_str(input.options, "--provider"),
+    )?;
+    let account_id = resolved.account()["account_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CloudAccountsError::new("Cloud account has no ID.", "invalid_account"))?;
+    let mut details = get_cloud_account(account_id, input.cwd, input.env)?;
+    let account = details
+        .get_mut("account")
+        .filter(|account| account["account_id"].as_str() == Some(account_id))
+        .ok_or_else(|| {
+            CloudAccountsError::new("Invalid Cloud account details.", "invalid_account")
+        })?;
+    if let Some(email) = account_email_metadata(account) {
+        account["provider_email"] = email;
+    }
+    if opt_flag(input.options, "--json") {
+        let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
+            .unwrap_or_else(|_| "{}".to_string());
+        return Ok(AccountsCliResult::new(0, payload));
+    }
+
+    let label = sanitize_status_text(account["label"].as_str().or(Some(account_id)));
+    let provider = sanitize_status_text(account["provider"].as_str());
+    let status = sanitize_status_text(Some(&account_display_state(account, None, None)));
+    let email = account_provider_email(account);
+    let owned = email.is_some()
+        || account["is_owner"]
+            .as_bool()
+            .unwrap_or_else(|| is_owned_account(resolved.account()));
+    let owner = if owned {
+        "you".to_string()
+    } else {
+        let login = sanitize_status_text(account["owner_login"].as_str());
+        if login.is_empty() {
+            "—".to_string()
+        } else {
+            login
+        }
+    };
+    let display_email =
+        email
+            .as_deref()
+            .unwrap_or(if owned { "unavailable" } else { "owner only" });
+    let mut message = format!(
+        "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}\nSign-in email: {display_email}"
+    );
+    if email.is_none() && owned {
+        message
+            .push_str("\nThe next successful sign-in fills it in when the provider supplies it.");
+    }
+    Ok(AccountsCliResult::new(0, redact_secrets(&message, &[])))
+}
+
 fn dispatch_accounts_inner(
     sub: &str,
     input: &AccountsCliInput<'_>,
@@ -798,6 +857,9 @@ fn dispatch_accounts_inner(
                             Some(updated.reauth()),
                         )),
                     );
+                    if let Some(email) = account_email_metadata(acc) {
+                        obj.insert("provider_email".to_string(), email);
+                    }
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
@@ -820,7 +882,6 @@ fn dispatch_accounts_inner(
                     updated.active(),
                     &crate::wrappers::live_seats::live_session_seats(input.env, now_ms),
                     now_ms,
-                    opt_flag(input.options, "--wide"),
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
             };
@@ -829,6 +890,7 @@ fn dispatch_accounts_inner(
             }
             Ok(AccountsCliResult::new(0, msg))
         }
+        "show" => show_account(input),
         "status" => {
             let (code, msg) = run_status_command(
                 opt_flag(input.options, "--json"),

@@ -21,7 +21,7 @@ The blind auditor loads this file from `base_sha`, never from the pull request u
 
 ## Prompt-Space-only PRs (`code_space: on_demand`)
 
-A person reviews these before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block only on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links (read `pdd lint` warnings, not only its exit code), and on code files in the diff.
+A person reviews these before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links (read `pdd lint` warnings, not only its exit code), on code files in the diff, on `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, and on skipping `pdd test` (0 RC) or PDD Simulator proof (`pdd <PROMPT.md|STORY>`, or `--serve` for UI) when `pdd` and interpreter sign-in are available.
 
 ## Round 3 and later
 

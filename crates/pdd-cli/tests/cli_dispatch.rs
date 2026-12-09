@@ -1,12 +1,15 @@
 //! CLI parser, direct target resolution, and end-to-end `pdd` binary smoke tests
 //! covering M1 + M2 + M3 commands.
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_cli::dispatch::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
     resolve_help_doc_paths, resolve_local_direct_target,
 };
 use pdd_cli::{parse_argv, render_completion, render_help, run_cli, RunCliOptions};
-use pdd_runtime::check::render::exit_for;
+use pdd_runtime::{capture_source_summary, exit_for};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -43,22 +46,6 @@ fn commit_all(dir: &Path) {
             .unwrap()
             .success());
     }
-}
-
-/// The directory holding `git.exe` as resolved from the ambient PATH.
-///
-/// Integration tests that run a child with `env_clear()` must capture this once
-/// beforehand instead of inheriting the whole ambient environment.
-#[cfg(windows)]
-fn ambient_git_dir() -> std::path::PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path) {
-        let dir = std::path::PathBuf::from(dir.to_string_lossy().trim_matches('"'));
-        if dir.join("git.exe").is_file() {
-            return dir;
-        }
-    }
-    panic!("git.exe not found on the ambient PATH");
 }
 
 fn write_demo_repo(root: &Path) {
@@ -265,7 +252,7 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
         let mut stdin = child.stdin.take().unwrap();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"pdd-test","version":"1.0"}}}}}}"#
         )
         .unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
@@ -746,7 +733,6 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
 
 #[test]
 fn cli_product_status_json_consumes_saved_checks_without_runtime_url_or_state_mutation() {
-    use pdd_runtime::client::archive::{capture_source, CaptureSourceOptions};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
@@ -847,17 +833,8 @@ fn cli_product_status_json_consumes_saved_checks_without_runtime_url_or_state_mu
     .unwrap();
 
     // Seed saved batch in PDD_STATE_DIR/batches/ matching 0.1.54 producer format (basename `story` + `story_path`!).
-    let captured = capture_source(
-        &real_repo,
-        &CaptureSourceOptions {
-            tests: Some(&test_paths),
-            extra_paths: &[],
-            extra_files: &[],
-            app_map: None,
-            exclude_fixture_projects: false,
-        },
-    )
-    .unwrap();
+    let cap_env: BTreeMap<String, String> = std::env::vars().collect();
+    let captured = capture_source_summary(&real_repo, Some(&test_paths), &cap_env).unwrap();
     let batch_id = "20261030-120000-abcd";
     let batch_dir = state_dir.join("batches").join(batch_id);
     fs::create_dir_all(&batch_dir).unwrap();
@@ -914,7 +891,7 @@ fn cli_product_status_json_consumes_saved_checks_without_runtime_url_or_state_mu
             "root": real_repo.to_string_lossy(),
             "intent": "check",
             "created_at": "2026-10-30T12:00:00.000Z",
-            "source_sha256": captured.sha256(),
+            "source_sha256": captured.sha256,
             "rows": rows,
         }))
         .unwrap(),
@@ -1049,15 +1026,23 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
+    let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop_srv);
+    let _ = listener.set_nonblocking(true);
     let server = thread::spawn(move || {
-        // Expect: GET /v1/capacity, POST /v1/lint (202 queued), GET /v1/runs/<lint_id> (delayed 1.2s -> passed),
-        // POST /v1/check (202 queued), GET /v1/runs/<check_id> (passed).
         let mut last_lint_id = String::new();
+        let mut last_lint_reply = String::new();
         let mut last_check_id = String::new();
-        for _ in 0..8 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut req_line = String::new();
@@ -1090,6 +1075,8 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
                     "200 OK",
                     r#"{"ok":true,"maintenance":false,"features":["lazy-interfaces"]}"#.to_string(),
                 )
+            } else if method == "POST" && path == "/v1/sources" {
+                ("200 OK", r#"{"ok":true}"#.to_string())
             } else if method == "POST" && path == "/v1/lint" {
                 if let Some(pos) = body_str.find("\"requestId\":\"") {
                     let rest = &body_str[pos + 13..];
@@ -1097,6 +1084,8 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
                         last_lint_id = rest[..end].to_string();
                     }
                 }
+                last_lint_reply =
+                    mock_lint::passing_lint_job_from_body(&last_lint_id, &body_bytes).to_string();
                 (
                     "202 Accepted",
                     format!(
@@ -1105,16 +1094,12 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
                 )
             } else if method == "GET"
                 && !last_lint_id.is_empty()
-                && path == format!("/v1/runs/{last_lint_id}")
+                && (path == format!("/v1/runs/{last_lint_id}")
+                    || path.starts_with(&format!("/v1/runs/{last_lint_id}?")))
             {
                 // Sleep > 1s: the old 60x bug treated `--timeout 1` as 1 second and timed out here!
                 thread::sleep(Duration::from_millis(1200));
-                (
-                    "200 OK",
-                    format!(
-                        r#"{{"id":"{last_lint_id}","requestId":"{last_lint_id}","command":"lint","state":"passed","result":{{"problems":[],"complete":true,"problems_complete":true}}}}"#
-                    ),
-                )
+                ("200 OK", last_lint_reply.clone())
             } else if method == "POST" && path == "/v1/check" {
                 if let Some(pos) = body_str.find("\"requestId\":\"") {
                     let rest = &body_str[pos + 13..];
@@ -1125,7 +1110,7 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
                 (
                     "200 OK",
                     format!(
-                        r#"{{"id":"{last_check_id}","requestId":"{last_check_id}","command":"check","state":"passed","usage":{{"calls":1,"accounting_complete":true}},"result":{{"checks":[],"failed_checks":[]}}}}"#
+                        r#"{{"id":"{last_check_id}","requestId":"{last_check_id}","command":"check","state":"passed","usage":{{"calls":1,"accounting_complete":true}},"result":{{"exitCode":0,"refusals":[],"checks":[],"failed_checks":[],"report":{{"criterion_results":[{{"criterion_id":"AC1","status":"passed"}}],"samples":[{{"sample":1,"steps":[{{"step_id":"s1","result":{{"sum":5}},"checks":[{{"criterion_id":"AC1","passed":true}}]}}]}}]}}}}}}"#
                     ),
                 )
             } else {
@@ -1137,12 +1122,22 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
                 resp_body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
-            if !last_check_id.is_empty() {
-                break;
-            }
         }
     });
 
+    let fake_bin = tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = fake_bin.path().join("gh");
+        fs::write(
+            &gh,
+            "#!/bin/sh\nif [ \"$1\" = auth ]; then echo ghp_mock_timeout_token; exit 0; fi\nif [ \"$1\" = api ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_default();
     let pdd_bin = env!("CARGO_BIN_EXE_pdd");
     let out = Command::new(pdd_bin)
         .args(["test", "--timeout", "1", "--batch-timeout", "2", "--json"])
@@ -1151,9 +1146,11 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
         .env("PDD_STATE_DIR", state.path())
         .env("PDD_RUNTIME_URL", &origin)
         .env("GH_TOKEN", "ghp_mock_timeout_token")
+        .env("PATH", format!("{}:{sys_path}", fake_bin.path().display()))
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
+    stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
     server.join().unwrap();
     assert_eq!(
         out.status.code(),
@@ -1847,7 +1844,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
     )
     .unwrap();
 
-    // Install a canary `gh` ahead of `/usr/bin:/bin`: `git` works, while any `gh` call fails & logs!
+    // Install a canary `gh` ahead of the ambient PATH: `git` works, while any `gh` call fails & logs!
     let gh_log = tmp.path().join("gh-called.log");
     #[cfg(unix)]
     {
@@ -1866,19 +1863,22 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         fs::set_permissions(&gh_spy, perms).unwrap();
     }
 
-    // `env_clear()` below drops PATH: rebuild a minimal child PATH with the canary dir
-    // first, the Unix system dirs (unchanged), and the ambient git dir so `pdd test`
-    // can still run git on Windows. The full ambient environment is never inherited.
+    // `env_clear()` below removes the environment; only the ambient PATH is reused,
+    // never the full environment. The gh canary directory stays first so a real gh
+    // can never execute, and join_paths keeps the platform separator (`;` on Windows).
     let mut child_path_dirs = vec![empty_bin.clone()];
-    #[cfg(unix)]
-    child_path_dirs.extend([
-        std::path::PathBuf::from("/usr/bin"),
-        std::path::PathBuf::from("/bin"),
-    ]);
-    #[cfg(windows)]
-    child_path_dirs.push(ambient_git_dir());
+    if let Some(path) = std::env::var_os("PATH") {
+        child_path_dirs.extend(std::env::split_paths(&path));
+    } else {
+        // Unix tools (git, sh) conventionally live in the system dirs; Windows
+        // needs no POSIX fallback when PATH is unset.
+        #[cfg(unix)]
+        child_path_dirs.extend([
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/bin"),
+        ]);
+    }
     let child_path = std::env::join_paths(&child_path_dirs).expect("child PATH entries are valid");
-
     for (args, needle) in [
         (
             &["test", "--reconcile", batch_id, "--json"][..],

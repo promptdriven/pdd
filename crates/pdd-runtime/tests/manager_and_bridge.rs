@@ -1,0 +1,486 @@
+//! Tests for the managed `@promptdriven/runtime-client` version resolver,
+//! atomic auto-updater (server-hint + explicit `pdd update`, zero periodic polling),
+//! thin Rust->Node bridge, and retained compiled code test helpers.
+
+use pdd_runtime::bridge::{locate_runtime_runner, RUNTIME_RUNNER_PATH_ENV};
+use pdd_runtime::compiled_test::exact_json::{parse_exact_json, stringify_exact_json};
+use pdd_runtime::jit::{resolve_bridge, BridgeLocation, BRIDGE_PATH_ENV};
+use pdd_runtime::manager::{
+    compare_semver, is_higher_semver, maybe_spawn_background_refresh, parse_semver,
+    refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
+    RuntimeClientError, RuntimeClientSource, RUNTIME_CLIENT_HOME_ENV,
+    RUNTIME_CLIENT_NO_BG_REFRESH_ENV, RUNTIME_CLIENT_NO_INSTALL_ENV, RUNTIME_CLIENT_PATH_ENV,
+};
+use pdd_runtime::runners::{
+    embedded_runners_digest, materialize_embedded_runners, RUNNER_BRIDGE, RUNNER_CACHE,
+    RUNNER_MODULE_HOST, RUNNER_OPERATIONS, RUNNER_RUNTIME_RUNNER, RUNNER_SIM_AST_VM,
+    RUNNER_TRY_DOORS,
+};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use tempfile::tempdir;
+
+fn write_fake_runtime_client(dir: &Path, version: &str) {
+    fs::create_dir_all(dir.join("src").join("runtime")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        serde_json::json!({
+            "name": "@promptdriven/runtime-client",
+            "version": version,
+            "type": "module",
+            "exports": { ".": "./src/index.mjs" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src").join("index.mjs"),
+        "export * from './runtime/index.mjs';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src").join("runtime").join("index.mjs"),
+        "export const version = 'fake';\n",
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn semver_parsing_and_comparison() {
+    assert_eq!(parse_semver("2.2.0").unwrap().raw, "2.2.0");
+    assert_eq!(parse_semver("v2.3.1").unwrap().raw, "2.3.1");
+    assert!(parse_semver("not-a-version").is_none());
+    assert!(parse_semver("2.2").is_none());
+
+    assert_eq!(compare_semver("2.2.0", "2.2.0"), Ordering::Equal);
+    assert_eq!(compare_semver("2.3.0", "2.2.9"), Ordering::Greater);
+    assert_eq!(compare_semver("2.2.1", "2.2.0"), Ordering::Greater);
+    assert_eq!(compare_semver("2.2.0-rc.1", "2.2.0"), Ordering::Less);
+    assert_eq!(
+        compare_semver("2.2.0-rc.2", "2.2.0-rc.1"),
+        Ordering::Greater
+    );
+
+    assert!(is_higher_semver("2.3.0", "2.2.0"));
+    assert!(!is_higher_semver("2.2.0", "2.2.0"));
+    assert!(!is_higher_semver("2.1.9", "2.2.0"));
+    assert!(!is_higher_semver("bogus", "2.2.0"));
+}
+
+#[test]
+fn resolution_order_override_then_higher_semver_managed_vs_bundled() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let pkg = tmp.path().join("pkg");
+    let managed_home = tmp.path().join("managed");
+    let override_dir = tmp.path().join("override-client");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let bundled_dir = pkg
+        .join("node_modules")
+        .join("@promptdriven")
+        .join("runtime-client");
+    write_fake_runtime_client(&bundled_dir, "2.2.0");
+
+    let managed_dir = managed_home
+        .join("current")
+        .join("node_modules")
+        .join("@promptdriven")
+        .join("runtime-client");
+    write_fake_runtime_client(&managed_dir, "2.1.5");
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+    env.insert(RUNTIME_CLIENT_NO_INSTALL_ENV.to_string(), "1".to_string());
+
+    // Bundled 2.2.0 > managed 2.1.5 -> bundled wins (never downgrades on pdd upgrade).
+    let res = resolve_runtime_client(&ResolveOptions {
+        env: &env,
+        cwd: &cwd,
+        package_root: Some(&pkg),
+        current_exe: None,
+        allow_first_run_install: false,
+    })
+    .unwrap();
+    assert_eq!(res.version, "2.2.0");
+    assert_eq!(res.source, RuntimeClientSource::Bundled);
+
+    // Managed 2.3.0 > bundled 2.2.0 -> managed wins.
+    write_fake_runtime_client(&managed_dir, "2.3.0");
+    let res = resolve_runtime_client(&ResolveOptions {
+        env: &env,
+        cwd: &cwd,
+        package_root: Some(&pkg),
+        current_exe: None,
+        allow_first_run_install: false,
+    })
+    .unwrap();
+    assert_eq!(res.version, "2.3.0");
+    assert_eq!(res.source, RuntimeClientSource::Managed);
+
+    // Explicit PDD_RUNTIME_CLIENT_PATH always wins when valid.
+    write_fake_runtime_client(&override_dir, "2.0.1");
+    env.insert(
+        RUNTIME_CLIENT_PATH_ENV.to_string(),
+        override_dir.to_string_lossy().into_owned(),
+    );
+    let res = resolve_runtime_client(&ResolveOptions {
+        env: &env,
+        cwd: &cwd,
+        package_root: Some(&pkg),
+        current_exe: None,
+        allow_first_run_install: false,
+    })
+    .unwrap();
+    assert_eq!(res.version, "2.0.1");
+    assert_eq!(res.source, RuntimeClientSource::Env);
+
+    // Explicit PDD_RUNTIME_CLIENT_PATH fails closed when invalid (never silently falls back).
+    env.insert(
+        RUNTIME_CLIENT_PATH_ENV.to_string(),
+        tmp.path()
+            .join("does-not-exist")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let err = resolve_runtime_client(&ResolveOptions {
+        env: &env,
+        cwd: &cwd,
+        package_root: Some(&pkg),
+        current_exe: None,
+        allow_first_run_install: false,
+    })
+    .unwrap_err();
+    assert!(matches!(err, RuntimeClientError::OverrideInvalid(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_refresh_install_swap_and_offline_fail_open() {
+    let tmp = tempdir().unwrap();
+    let managed_home = tmp.path().join("managed");
+    let fake_bin = tmp.path().join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    // Fake npm that installs @promptdriven/runtime-client@2.4.0 into --prefix.
+    let npm_ok = fake_bin.join("npm-ok");
+    write_executable(
+        &npm_ok,
+        r#"#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+dest="$prefix/node_modules/@promptdriven/runtime-client"
+mkdir -p "$dest/src/runtime"
+printf '{"name":"@promptdriven/runtime-client","version":"2.4.0","type":"module"}\n' > "$dest/package.json"
+printf 'export * from "./runtime/index.mjs";\n' > "$dest/src/index.mjs"
+printf 'export const ok = true;\n' > "$dest/src/runtime/index.mjs"
+exit 0
+"#,
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_NPM_BIN".to_string(),
+        npm_ok.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        format!("{}:/usr/bin:/bin", fake_bin.display()),
+    );
+
+    let out = refresh_managed_runtime_client(&env, None, None, None);
+    match out {
+        RefreshOutcome::Updated { version, dir } => {
+            assert_eq!(version, "2.4.0");
+            assert!(dir.join("package.json").is_file());
+        }
+        other => panic!("expected Updated, got {other:?}"),
+    }
+    assert!(!managed_home.join("refresh.lock").exists());
+
+    // Offline / failing npm leaves existing 2.4.0 intact (fail-open).
+    let npm_fail = fake_bin.join("npm-fail");
+    write_executable(
+        &npm_fail,
+        "#!/bin/sh\necho 'network unreachable' >&2\nexit 1\n",
+    );
+    env.insert(
+        "PDD_NPM_BIN".to_string(),
+        npm_fail.to_string_lossy().into_owned(),
+    );
+    let out = refresh_managed_runtime_client(&env, None, None, None);
+    match out {
+        RefreshOutcome::Failed { reason, active } => {
+            assert!(reason.contains("network unreachable"), "{reason}");
+            assert_eq!(active.unwrap().version, "2.4.0");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // Active lock held by current live PID causes clean SkippedLockBusy.
+    fs::write(
+        managed_home.join("refresh.lock"),
+        serde_json::json!({ "pid": std::process::id(), "at_secs": 4_000_000_000u64 }).to_string(),
+    )
+    .unwrap();
+    env.insert(
+        "PDD_NPM_BIN".to_string(),
+        npm_ok.to_string_lossy().into_owned(),
+    );
+    let busy = refresh_managed_runtime_client(&env, None, None, None);
+    assert!(matches!(busy, RefreshOutcome::SkippedLockBusy { .. }));
+    let _ = fs::remove_file(managed_home.join("refresh.lock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
+    let tmp = tempdir().unwrap();
+    let marker = tmp.path().join("spawned.txt");
+    let fake_node = tmp.path().join("fake-node");
+    let fake_runner = tmp.path().join("runner.mjs");
+    fs::write(&fake_runner, "// stub\n").unwrap();
+    write_executable(
+        &fake_node,
+        &format!(
+            "#!/bin/sh\nprintf '%s:%s\\n' \"$2\" \"$PDD_RUNTIME_CLIENT_HINT_VERSION\" > '{}'\n",
+            marker.display()
+        ),
+    );
+
+    let mut env = BTreeMap::new();
+    // Equal or lower hint must NOT spawn.
+    assert!(!maybe_spawn_background_refresh(
+        "2.2.0",
+        "2.2.0",
+        &fake_node,
+        &fake_runner,
+        &env
+    ));
+    assert!(!maybe_spawn_background_refresh(
+        "2.1.9",
+        "2.2.0",
+        &fake_node,
+        &fake_runner,
+        &env
+    ));
+    assert!(!marker.exists());
+
+    // Disabled flag must NOT spawn.
+    env.insert(
+        RUNTIME_CLIENT_NO_BG_REFRESH_ENV.to_string(),
+        "1".to_string(),
+    );
+    assert!(!maybe_spawn_background_refresh(
+        "2.3.0",
+        "2.2.0",
+        &fake_node,
+        &fake_runner,
+        &env
+    ));
+    assert!(!marker.exists());
+    env.remove(RUNTIME_CLIENT_NO_BG_REFRESH_ENV);
+
+    // Strictly higher hint spawns detached refresh.
+    assert!(maybe_spawn_background_refresh(
+        "2.3.0",
+        "2.2.0",
+        &fake_node,
+        &fake_runner,
+        &env
+    ));
+    for _ in 0..50 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let text = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(text.trim(), "refresh-managed:2.3.0");
+}
+
+#[test]
+fn compiled_test_exact_bigint_json_preserved() {
+    let raw = r#"{"big":9007199254740993,"float":1.5,"zero":0}"#;
+    let parsed = parse_exact_json(raw).unwrap();
+    assert_eq!(stringify_exact_json(&parsed), raw);
+}
+
+#[test]
+fn first_run_install_recovers_when_neither_managed_nor_bundled_exists() {
+    #[cfg(unix)]
+    {
+        let tmp = tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let managed_home = tmp.path().join("managed");
+        let fake_bin = tmp.path().join("bin");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+        let npm_ok = fake_bin.join("npm");
+        write_executable(
+            &npm_ok,
+            r#"#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+dest="$prefix/node_modules/@promptdriven/runtime-client"
+mkdir -p "$dest/src/runtime"
+printf '{"name":"@promptdriven/runtime-client","version":"2.5.0","type":"module"}\n' > "$dest/package.json"
+printf 'export * from "./runtime/index.mjs";\n' > "$dest/src/index.mjs"
+printf 'export const ok = true;\n' > "$dest/src/runtime/index.mjs"
+exit 0
+"#,
+        );
+        let mut env = BTreeMap::new();
+        env.insert(
+            RUNTIME_CLIENT_HOME_ENV.to_string(),
+            managed_home.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", fake_bin.display()),
+        );
+        let resolved = resolve_runtime_client(&ResolveOptions {
+            env: &env,
+            cwd: &cwd,
+            package_root: Some(tmp.path().join("empty-pkg").as_path()),
+            current_exe: None,
+            allow_first_run_install: true,
+        })
+        .unwrap();
+        assert_eq!(resolved.version, "2.5.0");
+        assert_eq!(resolved.source, RuntimeClientSource::Managed);
+    }
+}
+
+#[test]
+fn embedded_runners_materialize_atomically_and_repair_corruption() {
+    let tmp = tempdir().unwrap();
+    let managed_home = tmp.path().join("managed");
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+
+    let dir = materialize_embedded_runners(&env).unwrap();
+    let digest = embedded_runners_digest();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(dir, managed_home.join("runners").join(digest));
+    assert!(dir.join(".complete").is_file());
+
+    let repo_jit = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("runtime-jit");
+    for name in [
+        RUNNER_RUNTIME_RUNNER,
+        RUNNER_TRY_DOORS,
+        RUNNER_BRIDGE,
+        RUNNER_CACHE,
+        RUNNER_MODULE_HOST,
+        RUNNER_OPERATIONS,
+        RUNNER_SIM_AST_VM,
+    ] {
+        let materialized = fs::read_to_string(dir.join(name)).unwrap();
+        let source = fs::read_to_string(repo_jit.join(name)).unwrap();
+        assert_eq!(materialized, source, "mismatch for embedded {name}");
+    }
+
+    // Warm call reuses exact same directory.
+    assert_eq!(materialize_embedded_runners(&env).unwrap(), dir);
+
+    // Corrupting a materialized file triggers atomic repair.
+    fs::write(dir.join(RUNNER_RUNTIME_RUNNER), "corrupted").unwrap();
+    let repaired = materialize_embedded_runners(&env).unwrap();
+    assert_eq!(repaired, dir);
+    assert_eq!(
+        fs::read_to_string(dir.join(RUNNER_RUNTIME_RUNNER)).unwrap(),
+        fs::read_to_string(repo_jit.join(RUNNER_RUNTIME_RUNNER)).unwrap()
+    );
+}
+
+#[test]
+fn standalone_runner_and_bridge_fallback_keep_overrides_fail_closed() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    let standalone_bin_dir = tmp.path().join("standalone/bin");
+    let standalone_exe = standalone_bin_dir.join("pdd");
+    let managed_home = tmp.path().join("managed");
+    fs::create_dir_all(cwd.join("runtime-jit")).unwrap();
+    fs::create_dir_all(&standalone_bin_dir).unwrap();
+    fs::write(&standalone_exe, "").unwrap();
+    // Decoy files inside working repo must NEVER be selected.
+    fs::write(cwd.join("runtime-jit/runtime-runner.mjs"), "// decoy\n").unwrap();
+    fs::write(cwd.join("runtime-jit/bridge.mjs"), "// decoy\n").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        managed_home.to_string_lossy().into_owned(),
+    );
+
+    let expected_dir = managed_home.join("runners").join(embedded_runners_digest());
+
+    let runner = locate_runtime_runner(&env, &cwd, None, Some(&standalone_exe)).unwrap();
+    assert_eq!(runner, expected_dir.join(RUNNER_RUNTIME_RUNNER));
+
+    let bridge = resolve_bridge(&env, &cwd, None, Some(&standalone_exe));
+    assert_eq!(
+        bridge,
+        BridgeLocation::Found(expected_dir.join(RUNNER_BRIDGE))
+    );
+
+    // Explicit PDD_RUNTIME_RUNNER_PATH override stays strictly fail-closed.
+    let mut bad_runner_env = env.clone();
+    bad_runner_env.insert(
+        RUNTIME_RUNNER_PATH_ENV.to_string(),
+        tmp.path()
+            .join("nope/runtime-runner.mjs")
+            .display()
+            .to_string(),
+    );
+    let err =
+        locate_runtime_runner(&bad_runner_env, &cwd, None, Some(&standalone_exe)).unwrap_err();
+    assert_eq!(err, "PDD_RUNTIME_RUNNER_PATH does not name a file.");
+
+    // Explicit PDD_JIT_BRIDGE_PATH override stays strictly fail-closed.
+    let mut bad_bridge_env = env.clone();
+    bad_bridge_env.insert(
+        BRIDGE_PATH_ENV.to_string(),
+        tmp.path().join("nope/bridge.mjs").display().to_string(),
+    );
+    assert_eq!(
+        resolve_bridge(&bad_bridge_env, &cwd, None, Some(&standalone_exe)),
+        BridgeLocation::OverrideMissing
+    );
+}

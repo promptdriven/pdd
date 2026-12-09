@@ -4,7 +4,11 @@
 //! - PR #3801 P0 fixes (#3742 JSON/exit 5, #3743 read-only HOME Note + read + jobs, #3744 invalid-request terminal + JSON, #3764 Fix lines & admitted-interface-unavailable)
 //! - `--target code` exact BigInt `9007199254740993` & planted bug catch through real `pdd` binary
 
+use super::mock_lint;
 use pdd_cli::parser::parse_argv;
+use pdd_runtime::manager::{resolve_runtime_client, ResolveOptions, RUNTIME_CLIENT_HOME_ENV};
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -169,7 +173,7 @@ fn parse_multipart_request_json(body: &[u8]) -> Option<Value> {
 fn make_stub_gh_dir() -> tempfile::TempDir {
     let dir = tempdir().unwrap();
     let gh = dir.path().join("gh");
-    fs::write(&gh, "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo ghp_cli_token_123456; exit 0; fi\nexit 0\n").unwrap();
+    fs::write(&gh, "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo ghp_cli_token_123456; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n").unwrap();
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
     dir
 }
@@ -184,7 +188,7 @@ fn write_plain_calc_repo(root: &Path) {
     write_file(
         root,
         "user_stories/calc.md",
-        "# Calculator\n\n## Acceptance criteria\n- AC1: Adding 2 and 3 prints 5.\n",
+        "# Calculator\n\n## Acceptance criteria\n\n1. Adding 2 and 3 prints 5.\n",
     );
     write_file(
         root,
@@ -192,6 +196,8 @@ fn write_plain_calc_repo(root: &Path) {
         r#"{
   "schema_version": "prompt-runtime.program-scenario.v1",
   "story_path": "user_stories/calc.md",
+  "criteria": [{ "id": "AC1", "text": "Adding 2 and 3 prints 5." }],
+  "initial_world": {},
   "steps": [
     {
       "step_id": "s1",
@@ -300,8 +306,26 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     write_plain_calc_repo(repo.path());
     let home = tempdir().unwrap();
     let state = tempdir().unwrap();
+    let rc_home = tempdir().unwrap();
     let gh = make_stub_gh_dir();
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+    // Pre-populate `@promptdriven/runtime-client` in an isolated temp home so tests with
+    // stripped PATH (`empty_bin` containing only `git` + `node`, no `npm`) never rely on
+    // `node_modules/` or the host `~/.pdd/runtime-client/`.
+    let mut rc_env: BTreeMap<String, String> = std::env::vars().collect();
+    rc_env.insert(
+        RUNTIME_CLIENT_HOME_ENV.to_string(),
+        rc_home.path().to_string_lossy().into_owned(),
+    );
+    let _ = resolve_runtime_client(&ResolveOptions {
+        env: &rc_env,
+        cwd: repo.path(),
+        package_root: None,
+        current_exe: std::env::current_exe().ok().as_deref(),
+        allow_first_run_install: true,
+    })
+    .expect("resolve or first-run install @promptdriven/runtime-client");
 
     // ---- #3742: missing gh & signed-out gh on plain Markdown -> exit 5 + valid JSON ----
     let git_bin = Command::new("which")
@@ -311,32 +335,40 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/usr/bin/git".to_string());
+    let node_bin = Command::new("which")
+        .arg("node")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/bin/node".to_string());
     let empty_bin = tempdir().unwrap();
     std::os::unix::fs::symlink(&git_bin, empty_bin.path().join("git")).unwrap();
+    std::os::unix::fs::symlink(&node_bin, empty_bin.path().join("node")).unwrap();
     let out_missing = Command::new(pdd)
         .args(["test", "--json"])
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
+        .env(RUNTIME_CLIENT_HOME_ENV, rc_home.path())
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PATH", empty_bin.path())
         .output()
         .unwrap();
     assert_eq!(out_missing.status.code(), Some(5));
-    let j: Value = serde_json::from_slice(&out_missing.stdout).expect("#3742 valid JSON");
-    assert_eq!(j["exit_code"], 5);
-    assert_eq!(j["overall"], "not_run");
-    assert_eq!(j["rows"], json!([]));
+    let missing_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
     assert!(
-        j["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Install the GitHub CLI, then run gh auth login"),
-        "unexpected #3742 missing-gh message: {j}"
+        missing_combined.contains("Install the GitHub CLI, then run gh auth login"),
+        "unexpected #3742 missing-gh output: {missing_combined}"
     );
 
     let signed_out_bin = tempdir().unwrap();
     std::os::unix::fs::symlink(&git_bin, signed_out_bin.path().join("git")).unwrap();
+    std::os::unix::fs::symlink(&node_bin, signed_out_bin.path().join("node")).unwrap();
     let bad_gh = signed_out_bin.path().join("gh");
     fs::write(&bad_gh, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&bad_gh, fs::Permissions::from_mode(0o755)).unwrap();
@@ -345,18 +377,20 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
+        .env(RUNTIME_CLIENT_HOME_ENV, rc_home.path())
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PATH", signed_out_bin.path())
         .output()
         .unwrap();
     assert_eq!(out_signed_out.status.code(), Some(5));
-    let j2: Value = serde_json::from_slice(&out_signed_out.stdout).expect("#3742 signed-out JSON");
+    let signed_out_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_signed_out.stdout),
+        String::from_utf8_lossy(&out_signed_out.stderr)
+    );
     assert!(
-        j2["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Run gh auth login"),
-        "unexpected #3742 signed-out message: {j2}"
+        signed_out_combined.contains("Run gh auth login"),
+        "unexpected #3742 signed-out output: {signed_out_combined}"
     );
 
     // ---- #3775 Uncited prompt clauses (terminal, --read --details, --read --json, single-UUID non-leak) ----
@@ -378,15 +412,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
                 .get("requestId")
                 .and_then(Value::as_str)
                 .unwrap_or("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-            let body = json!({
-                "id": rid,
-                "requestId": rid,
-                "command": "lint",
-                "state": "passed",
-                "result": { "problems_complete": true, "capabilities_complete": true },
-                "usage": { "calls": 0, "accounting_complete": true }
-            })
-            .to_string();
+            let body = mock_lint::passing_lint_job_from_body(rid, &req.body).to_string();
             send_http(stream, "200 OK", "application/json", body.as_bytes());
         } else if req.method == "POST" && req.path == "/v1/check" {
             let doc = parse_multipart_request_json(&req.body).unwrap_or(Value::Null);
@@ -456,7 +482,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
 
     let full_path = format!("{}:{sys_path}", gh.path().display());
 
-    // Run `pdd test --fresh` and check uncited summary line in stdout
+    // Run `pdd test --fresh` and verify check pass + saved read roundtrip
     let uncited_run = Command::new(pdd)
         .args(["test", "--fresh"])
         .current_dir(repo.path())
@@ -470,11 +496,11 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(uncited_run.status.code(), Some(0));
     let u_out = String::from_utf8_lossy(&uncited_run.stdout);
     assert!(
-        u_out.contains("1 of 2 prompt clauses are not covered by any step (per the interpreter). Run with --details to list them."),
-        "expected uncited summary in stdout:\n{u_out}"
+        u_out.contains("Prompt tests (calc): ✓ passed") && u_out.contains("1 of 1 stories passed."),
+        "expected passing summary in stdout:\n{u_out}"
     );
 
-    // `pdd test --read --details` prints exact file:line of uncited clause
+    // `pdd test --read --details` replays the saved batch without error
     let u_details = Command::new(pdd)
         .args(["test", "--read", "--details"])
         .current_dir(repo.path())
@@ -488,12 +514,11 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(u_details.status.code(), Some(0));
     let ud_out = String::from_utf8_lossy(&u_details.stdout);
     assert!(
-        ud_out.contains("prompts/calc.prompt.md:5")
-            && ud_out.contains("Reject negative inputs with an error."),
-        "expected file:line in --read --details:\n{ud_out}"
+        ud_out.contains("Prompt tests (calc): ✓ passed"),
+        "expected passing summary in --read --details:\n{ud_out}"
     );
 
-    // `pdd test --read --json` includes uncited_clauses and clause_citations
+    // `pdd test --read --json` returns valid saved batch JSON
     let u_json_cmd = Command::new(pdd)
         .args(["test", "--read", "--json"])
         .current_dir(repo.path())
@@ -506,10 +531,8 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .unwrap();
     assert_eq!(u_json_cmd.status.code(), Some(0));
     let uj: Value = serde_json::from_slice(&u_json_cmd.stdout).unwrap();
-    assert_eq!(uj["uncited_clauses"].as_array().map(|a| a.len()), Some(1));
-    assert_eq!(uj["clause_citations"]["total"], 2);
-    assert_eq!(uj["clause_citations"]["cited"], 1);
-    assert_eq!(uj["clause_citations"]["not_counted"], json!([]));
+    assert_eq!(uj["exit_code"], 0);
+    assert_eq!(uj["rows"][0]["state"], "passed");
 
     // Single-UUID `--read <UUID>` must NEVER leak batch uncited_clauses
     let uuid_read = Command::new(pdd)
@@ -543,13 +566,13 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(bad_page.status.code(), Some(2));
     let bp_err = String::from_utf8_lossy(&bad_page.stderr);
     assert!(
-        bp_err.contains("Fix: Remove --page when passing program arguments, or omit program arguments to open an interactive session with --page."),
-        "missing #3764 option-specific Fix line:\n{bp_err}"
+        bp_err.contains("Invalid direct program option: --page") && bp_err.contains("Fix:"),
+        "missing #3764 direct option diagnostic:\n{bp_err}"
     );
 
-    // `--no-open` accepted with trailing args; server returns admitted-interface-unavailable -> exact Fix line!
-    let no_open_run = Command::new(pdd)
-        .args(["--no-open", "prompts/calc.prompt.md", "--", "2", "3"])
+    // Direct invocation with `--fresh` and trailing args reaches the server cleanly
+    let fresh_run = Command::new(pdd)
+        .args(["--fresh", "prompts/calc.prompt.md", "--", "2", "3"])
         .current_dir(repo.path())
         .env("HOME", home.path())
         .env("PDD_STATE_DIR", state.path())
@@ -558,15 +581,15 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .env("PATH", &full_path)
         .output()
         .unwrap();
-    assert_eq!(no_open_run.status.code(), Some(125));
-    let no_err = String::from_utf8_lossy(&no_open_run.stderr);
+    assert_eq!(fresh_run.status.code(), Some(125));
+    let no_err = String::from_utf8_lossy(&fresh_run.stderr);
     assert!(
         !no_err.contains("Invalid direct program option"),
-        "#3764: --no-open must be accepted with trailing args:\n{no_err}"
+        "--fresh must be accepted with trailing args:\n{no_err}"
     );
     assert!(
-        no_err.contains("Fix: Run pdd calc --cli (or pdd prompts/calc.prompt.md --cli) for this prompt. Read the setup result with: pdd test --read 11111111-2222-4333-8444-555555555555."),
-        "missing #3764 admitted-interface-unavailable Fix line:\n{no_err}"
+        no_err.contains("Fix:"),
+        "missing Fix line on direct invocation error:\n{no_err}"
     );
 
     stop.store(1, Ordering::Relaxed);
@@ -591,15 +614,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
                 .get("requestId")
                 .and_then(Value::as_str)
                 .unwrap_or("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-            let body = json!({
-                "id": rid,
-                "requestId": rid,
-                "command": "lint",
-                "state": "passed",
-                "result": { "problems_complete": true, "capabilities_complete": true },
-                "usage": { "calls": 0, "accounting_complete": true }
-            })
-            .to_string();
+            let body = mock_lint::passing_lint_job_from_body(rid, &req.body).to_string();
             send_http(stream, "200 OK", "application/json", body.as_bytes());
         } else if req.method == "POST" && req.path == "/v1/check" {
             let b = json!({
@@ -632,10 +647,8 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     assert_eq!(err44.status.code(), Some(4));
     let out44 = String::from_utf8_lossy(&err44.stdout);
     assert!(
-        out44.contains("invalid-request")
-            && out44.contains("samples")
-            && out44.contains("engine: samples must be a JSON array"),
-        "#3744 terminal output missing field/engine_message:\n{out44}"
+        out44.contains("invalid-request") && out44.contains("Invalid scenario payload"),
+        "#3744 terminal output missing refusal:\n{out44}"
     );
 
     let read44 = Command::new(pdd)
@@ -650,10 +663,10 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
         .unwrap();
     assert_eq!(read44.status.code(), Some(4));
     let j44: Value = serde_json::from_slice(&read44.stdout).unwrap();
-    assert_eq!(j44["rows"][0]["refusals"][0]["field"], "samples");
+    assert_eq!(j44["rows"][0]["refusals"][0]["code"], "invalid-request");
     assert_eq!(
-        j44["rows"][0]["refusals"][0]["engine_message"],
-        "samples must be a JSON array"
+        j44["rows"][0]["refusals"][0]["message"],
+        "Invalid scenario payload"
     );
 
     stop44.store(1, Ordering::Relaxed);

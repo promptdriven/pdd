@@ -219,12 +219,14 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd codex [ARGS...]` | Launch codex through PDD Cloud. |
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
-| `pdd accounts [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
-| `pdd accounts list [--json] [--wide]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. Add --wide for full timestamps and token timing. |
+| `pdd agy --account LABEL [AGY_ARGS...]` | Launch agy pinned to an enrolled agy account. Put --account before Antigravity flags such as --conversation. |
+| `pdd accounts [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
+| `pdd accounts list [--json]` | List Cloud accounts by provider with quota left, reset credits, and pending invites. |
+| `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, shell auto-switch status, active leases, and token refresh/expiry health. |
-| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy to use an enrolled agy account. |
-| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy to use an enrolled agy account. |
-| `pdd accounts use LABEL [--provider codex\|claude]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. |
+| `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud. Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
+| `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud. Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
+| `pdd accounts use LABEL [--provider codex\|claude]` | Pin and materialize LABEL (including cooling accounts) in PDD's isolated Codex home or Claude home. For an agy seat, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation. |
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
@@ -242,9 +244,13 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 
+`pdd accounts show LABEL` displays the owner's sign-in email when Cloud supplies it. The sign-in guidance includes that email when the account needs re-authentication. Owned accounts without a recorded email show `unavailable` until a successful sign-in supplies one. Cloud returns `provider_email: null` for borrowed accounts. The `show`, `list`, and `status` JSON forms include `provider_email` from Cloud.
+
 Run `pdd codex resume`, `pdd claude`, or `pdd agy` to use a PDD Cloud account with your installed tool. Put `--account LABEL` or `--account=LABEL` first to pin a seat. Put `--pdd-help` first for wrapper help. Tool flags such as `--help` and `--version` go to the tool. Antigravity requires native PDD.
 
 The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd codex logout` or `pdd claude logout` to end the shared Cloud lease.
+
+For a foreground Claude invocation with `--output-format json`, the wrapper adds `pdd_effort.requested_effort` and `pdd_effort.source` to the JSON object when it can read the request from `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or `effortLevel` in explicit `--settings`. The source is `flag`, `environment`, or `settings`. These fields record the requested effort only. Set `PDD_CLAUDE_PRESERVE_JSON=1` for byte-for-byte stock stdout.
 
 More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
 

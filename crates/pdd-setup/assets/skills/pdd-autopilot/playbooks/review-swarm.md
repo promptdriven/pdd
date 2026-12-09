@@ -33,14 +33,22 @@ A gate that reports zero checked files (for example `0 prompts` in a PDD PR that
 - Tests with **new-failure** logic: a test that fails on both `base_sha` and `<head_sha>` is pre-existing and does not block. Report it under `Not proved:`. A test that passes on base and fails on head blocks.
 - **Independent Break-It** for bug fixes: undo the non-test part of the diff in a scratch copy and run the new tests. They must fail. Restore and they must pass. A test that passes either way proves nothing; report it.
 - When `pdd` is installed in a PDD repo: `pdd lint --diff` and `pdd prove --base origin/<base>`. Exit 0 is Proved, 1 is Failed (blocks), 3 is Not proved (report it). When `pdd` is missing, write `Not proved: pdd prove not installed`.
-- **Lint receipts, base against head.** Read the `pdd lint` findings, not only the exit code, and blame the PR only for new ones. A finding is a file and a rule; line numbers and sizes in the message do not count:
+- **Lint receipts, base against head.** Read the `pdd lint` findings, not only the exit code, and blame the PR only for new or increased ones. Count occurrences per `(severity, file, rule)` with `sort | uniq -c` (never `sort -u`, which hides a 2nd warning on a file that already had 1), and isolate `HOME` inside `lint_receipt()` just like `live()` so running a PR binary or `pdd lint` never touches the user's real `~/.claude/skills`:
   ```sh
-  lint_receipt() { (cd "$1" && pdd lint 2>&1) | sed -nE 's/^(Error|Warning): [^:]+: ([^ ]+):[0-9]+ (\[[^]]+\]).*/\1 \2 \3/p' | sort -u; }
-  lint_receipt ../gate-base-<repo>-<PR> > "$RUN/lint-base-<PR>.txt"
-  lint_receipt ../gate-<repo>-<PR>      > "$RUN/lint-head-<PR>.txt"
-  comm -13 "$RUN/lint-base-<PR>.txt" "$RUN/lint-head-<PR>.txt"     # only these lines belong to the PR
+  lint_receipt() {   # lint_receipt <label> <worktree>: count (severity, file, rule) in a sandbox HOME
+    d="$RUN/lint-<PR>-$1"; wt=$2
+    rm -rf "$d"; mkdir -p "$d/home"
+    (cd "$wt" && RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+       HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" pdd lint 2>&1) \
+      | sed -nE 's/^(Error|Warning): [^:]+: ([^ ]+):[0-9]+ (\[[^]]+\]).*/\1 \2 \3/p' \
+      | sort | uniq -c | awk '{print $1 "\t" $2 " " $3 " " $4}'
+  }
+  lint_receipt base ../gate-base-<repo>-<PR> > "$RUN/lint-base-<PR>.txt"
+  lint_receipt head ../gate-<repo>-<PR>      > "$RUN/lint-head-<PR>.txt"
+  awk -F'\t' 'NR==FNR {base[$2]=$1; next} $1 > base[$2]+0 {printf "+%d %s (base %d -> head %d)\n", $1-base[$2], $2, base[$2]+0, $1}' \
+    "$RUN/lint-base-<PR>.txt" "$RUN/lint-head-<PR>.txt"   # only new or increased findings belong to the PR
   ```
-  Give both receipts and the new lines to Lane 3. A new warning such as `story-unbound-criteria` on a changed Story means a criterion has no check: a P1 unless the PR explains it. A finding that is also on base is pre-existing: report it under `Not proved:`, never as a PR finding.
+  Give both receipts and the diff lines to Lane 3. A new or increased warning such as `story-unbound-criteria` on a changed Story means a criterion has no check: a P1 unless the PR explains it. A finding whose count did not increase over base is pre-existing: report it under `Not proved:`, never as a PR finding.
 
 ## Lane 2 — Live Proof (mandatory floor)
 
@@ -68,9 +76,9 @@ diff "$RUN/live-<PR>-before/out.txt" "$RUN/live-<PR>-after/out.txt"    # the cha
 | Web or UI | pages, components, styles, templates | Start the dev server and take a headless-browser screenshot of the changed page (for example `npx playwright screenshot <url> <file.png>`). Attach both screenshots, or a short walkthrough video, to the PR. |
 | Library | a public function with no binary | Import it in a fresh process (`python3 -c ...`, `node -e ...`) and call it with the issue's inputs. |
 | Skill, prompt, or agent instructions | `SKILL.md`, playbooks, `prompts/`, agent-facing docs | Clean-room agent trial: install each side's copy into its own sandbox `HOME`, give the same task to the same agent in a fresh clone of a sample repository (`live_proof_repos`), and compare what it does. Sign the agent in the normal way (for example with an API key variable); never copy an auth file into the sandbox. |
-| PDD Story, when `pdd` is installed | `user_stories/`, prompts with Stories | `pdd <STORY>` or `pdd <STORY> --serve`. |
+| PDD Story or Prompt-Space PR (`code_space: on_demand`), when `pdd` is installed | `prompts/*.prompt.md`, `user_stories/`, `tests/*.json` | Run `pdd test` (spends 0 RC) and exercise the prompt live in the PDD Simulator (`pdd <PROMPT.md|STORY>`, or `pdd <STORY> --serve` for UI) on both BEFORE and AFTER trees, persisting raw transcripts to `$RUN/live-<PR>-before/out.txt` and `$RUN/live-<PR>-after/out.txt`. |
 
-For a bug, BEFORE shows the bug and AFTER shows it gone. For a feature, BEFORE shows it missing. A change with no behavior on any surface (wording-only docs, an internal refactor) says so in one line. This lane never passes on mocks or unit tests alone.
+Always persist raw BEFORE repro output into `$RUN/live-<PR>-before/out.txt` and AFTER output into `$RUN/live-<PR>-after/out.txt` (including for Prompt-Space-only PRs) so Lane 3's blind reviewer checks the saved files instead of untrusted PR-body copy-paste. For a bug, BEFORE shows the bug and AFTER shows it gone. For a feature, BEFORE shows it missing. A change with no behavior on any surface (wording-only docs, an internal refactor) says so in one line. This lane never passes on mocks or unit tests alone.
 
 **Honesty block.** Every PR body and every audit packet carries a `Live Proof:` line and a `Not proved:` line. A proof that needs production credentials or an interactive human sign-in is not run: name it under `Not proved:` and add a line to `gates.md`. An agent trial spends model quota: run one trial per side, and follow the spending rule in [SKILL.md](../SKILL.md).
 
@@ -104,11 +112,11 @@ The auditor gets:
 It checks:
 
 - **Truth chain** (PDD and prompt repos): `PRD.md`, when it exists, states the product as it is, with no changelog → `prompts/` and `user_stories/` match it → code matches the prompts. A changed file that a prompt owns (by `pdd owner`, a `Prompt:` header, or a prompt under `prompts/` that names it) needs a matching prompt change. Any layer that drifts is a finding.
-- **Live Proof**: the PR body's `Live Proof:` line matches the Lane 2 receipts, and anything that was not run live is under `Not proved:`.
+- **Live Proof**: the PR body's `Live Proof:` line matches the persisted Lane 2 receipts (`$RUN/live-<PR>-before/out.txt` and `$RUN/live-<PR>-after/out.txt`), never trusting PR-body copy-paste without saved BEFORE/AFTER files, and anything that was not run live is under `Not proved:`.
 - **Regression units** (`regression: true` in triage): the PR body names the earlier fix and why it failed, and a new test runs the exact reopened reproducer.
 - **Anti-weakening**: no deleted or loosened assertions, skipped tests, widened tolerances, or new `allow`-lists that make a failure pass.
 - The rules in `REVIEW.md`, or in [templates/REVIEW.md](../templates/REVIEW.md) when the repository has none.
-- **Prompt-Space-only PRs** (`code_space: on_demand`): a person reviews the PR before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block only on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links, and on code files in the diff.
+- **Prompt-Space-only PRs** (`code_space: on_demand`): a person reviews the PR before any code exists. Report open product or UX choices as questions for that person, not as P1 findings. Block on contradictions between `PRD.md`, prompts, and Stories, on missing acceptance criteria, on broken lint or links, on code files in the diff, on using `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, and on stopping after prose edits + `pdd lint` without running `pdd test` (0 RC) and a PDD Simulator preview (`pdd <PROMPT.md|STORY>`, or `--serve` for UI) when `pdd` and interpreter sign-in are available.
 
 **Output.** Use the output contract in `REVIEW.md` at `base_sha`. A repository contract may add fields and rules, but it always keeps these five fields. When `REVIEW.md` is absent, use this shape (a Prompt-Space-only PR may add `Questions:` for the person):
 

@@ -4,11 +4,15 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
 import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
+import {
+  buildHostPorts, compareSemver, findManagedRuntimeClient, installCompiledScenarioOverlay,
+} from './runtime-runner.mjs';
 
 export { expandScenario };
 
@@ -23,41 +27,94 @@ const MODULES = {
 };
 const DAY_MS = 86_400_000;
 // Sign-in and server settings never reach a local agent or the sandbox.
-const PRIVATE_ENV = ['PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE'];
+const PRIVATE_ENV = [
+  'PDD_RUNTIME_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'PDD_AUTH_TOKEN', 'PDD_RUNTIME_URL', 'PDD_JIT_MODE',
+  'PDD_COMPILED_SCENARIOS_FILE', 'PDD_COMPILED_SCENARIOS',
+];
 export const agentEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.includes(name)));
 
 function clientRoot(dir) {
   return dir && existsSync(join(dir, 'src', 'runtime', MODULES.entrypoints)) ? dir : null;
 }
 
-// Find the Runtime Client: PDD_RUNTIME_CLIENT_PATH, then the bundled vendor copy, then the installed package.
-export async function loadRuntimeClient({ env = process.env } = {}) {
-  const candidates = [];
-  if (env.PDD_RUNTIME_CLIENT_PATH) candidates.push(['env', resolve(env.PDD_RUNTIME_CLIENT_PATH)]);
-  candidates.push(['vendor', join(HERE, 'vendor', 'runtime-client')]);
+// Find the Runtime Client: PDD_RUNTIME_CLIENT_PATH (fail-closed), else higher SemVer between
+// managed ~/.pdd/runtime-client/current and bundled vendor/package copies.
+function resolvePackageDir(pkgRoot) {
   try {
-    const entry = fileURLToPath(import.meta.resolve('@promptdriven/runtime-client'));
-    candidates.push(['package', resolve(dirname(entry), '..')]);
-  } catch { /* the package is not installed */ }
-  for (const [source, dir] of candidates) {
-    const root = clientRoot(dir);
-    if (!root) {
-      if (source === 'env') return null;
-      continue;
-    }
-    const modules = {};
-    try {
-      for (const [name, file] of Object.entries(MODULES)) {
-        modules[name] = await import(pathToFileURL(join(root, 'src', 'runtime', file)).href);
-      }
-    } catch {
-      return null;
-    }
-    let version = null;
-    try { version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null; } catch { /* unknown */ }
-    return { source, version, dir: root, ...modules };
+    const entry = pkgRoot
+      ? createRequire(join(resolve(pkgRoot), 'package.json')).resolve('@promptdriven/runtime-client')
+      : fileURLToPath(import.meta.resolve('@promptdriven/runtime-client'));
+    return resolve(dirname(entry), '..');
+  } catch {
+    return null;
   }
-  return null;
+}
+
+function readPackageVersion(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function importClientModules(source, root) {
+  const modules = {};
+  try {
+    for (const [name, file] of Object.entries(MODULES)) {
+      modules[name] = await import(pathToFileURL(join(root, 'src', 'runtime', file)).href);
+    }
+  } catch {
+    return null;
+  }
+  return { source, version: readPackageVersion(root), dir: root, ...modules };
+}
+
+export async function loadRuntimeClient({ env = process.env } = {}) {
+  if (env.PDD_RUNTIME_CLIENT_PATH) {
+    const root = clientRoot(resolve(env.PDD_RUNTIME_CLIENT_PATH));
+    return root ? importClientModules('env', root) : null;
+  }
+  if (env.PDD_RESOLVED_RUNTIME_CLIENT_DIR) {
+    const root = clientRoot(resolve(env.PDD_RESOLVED_RUNTIME_CLIENT_DIR));
+    if (root) {
+      return importClientModules(env.PDD_RESOLVED_RUNTIME_CLIENT_SOURCE || 'resolved', root);
+    }
+  }
+  const bundledCandidates = [];
+  const seen = new Set();
+  const add = (source, dir) => {
+    if (!dir) return;
+    const abs = resolve(dir);
+    if (seen.has(abs)) return;
+    seen.add(abs);
+    bundledCandidates.push([source, abs]);
+  };
+  add('vendor', join(HERE, 'vendor', 'runtime-client'));
+  if (env.PDD_PACKAGE_ROOT) add('package', resolvePackageDir(env.PDD_PACKAGE_ROOT));
+  add('package', resolvePackageDir());
+  let bundled = null;
+  for (const [source, dir] of bundledCandidates) {
+    const root = clientRoot(dir);
+    if (root) {
+      bundled = { source, dir: root, version: readPackageVersion(root) };
+      break;
+    }
+  }
+  const managedRaw = findManagedRuntimeClient(env);
+  const managed = managedRaw && clientRoot(managedRaw.dir) ? managedRaw : null;
+  const chosen = managed && bundled
+    ? (compareSemver(managed.version, bundled.version) > 0 ? managed : bundled)
+    : (managed ?? bundled);
+  if (!chosen) return null;
+  return importClientModules(chosen.source, chosen.dir);
+}
+
+export function hasHostedCheckEntry(runtime) {
+  return Boolean(runtime?.dir && (
+    existsSync(join(runtime.dir, 'src', 'runtime-seam.mjs')) ||
+    existsSync(join(runtime.dir, 'src', 'runtime', 'index.mjs'))
+  ));
 }
 
 function hash(value) {
@@ -347,15 +404,28 @@ export async function operationReport(host, root) {
 // the gh port and request headers: it never reaches stdout, the agent or the sandbox.
 export async function hostedCheck(host, { root, stories = [], env, stateDir, origin, token, stderr }) {
   const seamPath = join(host.runtime.dir ?? '', 'src', 'runtime-seam.mjs');
-  if (!host.runtime.dir || !existsSync(seamPath)) {
+  const pkgIndexPath = join(host.runtime.dir ?? '', 'src', 'runtime', 'index.mjs');
+  let runHostedCheck = null;
+  let extraPorts = {};
+  if (host.runtime.dir && existsSync(seamPath)) {
+    const seam = await import(pathToFileURL(seamPath).href);
+    if (typeof seam.runCheck === 'function') runHostedCheck = seam.runCheck;
+  } else if (host.runtime.dir && existsSync(pkgIndexPath)) {
+    const pkg = await import(pathToFileURL(pkgIndexPath).href);
+    if (typeof pkg.runCheck === 'function') {
+      runHostedCheck = pkg.runCheck;
+      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version });
+    }
+  }
+  if (!runHostedCheck) {
     return { error: { code: 'hosted-check-unavailable', message: 'This Runtime Client has no hosted Check entry. ' +
       'Pass --offline, or set PDD_RUNTIME_CLIENT_PATH to a Runtime Client checkout.' } };
   }
-  const seam = await import(pathToFileURL(seamPath).href);
   const redact = text => String(text).split(token).join('[redacted]');
   const gh = findExecutable('gh', env);
   let output = '';
-  const exitCode = await seam.runCheck({ words: stories, cwd: root, options: { '--json': true } }, {
+  const exitCode = await runHostedCheck({ words: stories, cwd: root, options: { '--json': true } }, {
+    ...extraPorts,
     env: { ...agentEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
     clientJit: host.config,
     stdout: { write: chunk => { output += chunk; return true; } },
@@ -477,7 +547,30 @@ interpreter, compile hints compile here, and validated artifacts run on this mac
 comes from PDD_RUNTIME_TOKEN, GH_TOKEN or GITHUB_TOKEN.
 `;
 
+function loadCompiledScenarioOverlay(env) {
+  let compiled = null;
+  if (env.PDD_COMPILED_SCENARIOS_FILE) {
+    try {
+      compiled = JSON.parse(readFileSync(env.PDD_COMPILED_SCENARIOS_FILE, 'utf8'));
+    } catch { /* ignore unreadable overlay */ }
+  } else if (env.PDD_COMPILED_SCENARIOS) {
+    try {
+      compiled = JSON.parse(env.PDD_COMPILED_SCENARIOS);
+    } catch { /* ignore invalid JSON */ }
+  }
+  return installCompiledScenarioOverlay(compiled);
+}
+
 export async function runBridge(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+  const restoreOverlay = loadCompiledScenarioOverlay(env);
+  try {
+    return await runBridgeInner(argv, { env, stdout, stderr });
+  } finally {
+    restoreOverlay();
+  }
+}
+
+async function runBridgeInner(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
   let options;
   try { options = parseArgs(argv); }
   catch (error) {
