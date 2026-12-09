@@ -1,7 +1,7 @@
 //! CLI parser, direct target resolution, and end-to-end `pdd` binary smoke tests
 //! covering M1 + M2 + M3 commands.
 
-#[path = "common/mock_lint.rs"]
+#[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::dispatch::{

@@ -1,4 +1,3 @@
-#[path = "../common/mock_lint.rs"]
 mod mock_lint;
 
 mod client_jit_cli;

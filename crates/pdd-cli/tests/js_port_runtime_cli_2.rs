@@ -7,7 +7,7 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
-#[path = "common/mock_lint.rs"]
+#[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::parse_argv;

@@ -9,7 +9,7 @@
 //! - Item 5 (#3829): `--maintenance-timeout` & `--fail-fast` parser, help, offline guard, and live loopback HTTP
 //!   maintenance fail-fast/timeout verification.
 
-#[path = "common/mock_lint.rs"]
+#[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::{parse_argv, render_help};
