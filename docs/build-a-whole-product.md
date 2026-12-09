@@ -30,10 +30,11 @@ The [product guide](../skills/pdd/references/product.md) covers the product map 
 | `contracts/world.md` | An index of contract files and a `Who writes what` table that links world keys to their records |
 | `contracts/<topic>.md` | An authored Mermaid `erDiagram` under `## Entity map` and field and rule tables under `## Records` and `## Messages` |
 | `contracts/seed-world.json` | Starting data for runs and tests |
-| `product/architecture.md` | Free-form Markdown you write with a system overview, an optional sketch, journeys and design rules. PDD preserves this file. |
+| `product/architecture.md` | Concise, diagram-first Markdown you write with a system overview (and Mermaid `flowchart LR` for 3+ parts), journeys, and one-line design rules. PDD preserves this file. |
 
 Keep Stories in `user_stories/`, checks in `test/`, and screen references in
-`views/`. Keep the part maps for multi-part product mode in `app/maps/`.
+`views/` next to each screen prompt (`prompts/<part>/views/` in multi-part
+repos). Keep the part maps for multi-part product mode in `app/maps/`.
 
 `plan PR` means `product/plan.md` is present on the integration base branch.
 Planned-run needs wait for the implementation PR to merge by default, or for the

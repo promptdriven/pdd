@@ -24,7 +24,8 @@ timer: 1000ms
 
 ## 3. Draw the mockup
 
-- Save it next to the prompt as `views/<state>[--<variant>]__<layout>.ui.svg`. Link it under `## Appearance` with image syntax, for example `![Snake board](views/ready__board.ui.svg)`.
+- Save it next to the prompt as `views/<state>[--<variant>]__<layout>.ui.svg` (`prompts/<part>/views/*.ui.svg` in multi-part repos). Place `## Appearance` directly after the opening one-line summary (before `## Domain decisions` and controls), with the Fidelity line and image syntax under that heading, for example `![Snake board](views/ready__board.ui.svg)`.
+- Set explicit unitless numeric `width` and `height` attributes on `<svg>` equal to the `viewBox` width and height (for example `viewBox="0 0 390 844" width="390" height="844"`; never `%`) so GitHub renders mobile and desktop mockups at realistic size.
 - The mockup owns layout, hierarchy, colors and sample text. The prose owns behavior and real data.
 - Make it look real: believable sample data, text of 16 px or more, one palette with clear contrast, one main focus, tabs for separate views, and charts with labeled axes and a legend.
 - Cover every important state, such as empty, error and game over. Draw it, or say how it differs from a drawn view. Put each error next to its control.

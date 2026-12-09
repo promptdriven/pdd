@@ -111,20 +111,36 @@ The phone sends this to the server. It is never saved.
 | id | text | yes | Chosen by the phone. |
 ````
 
-`product/architecture.md` is free-form Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
+`product/architecture.md` is concise, diagram-first Markdown that you write and PDD never overwrites. `pdd product start` lists it in each new run issue when it exists:
 
-```markdown
+````markdown
 # Coffee pickup: architecture
 
 ## System overview
-The phone sends orders to the server. The barista board reads them from the server.
+
+The phone sends orders to the server. The barista board reads them from the server and marks them ready.
+
+```mermaid
+flowchart LR
+  phone["Phone app"] -->|"OrderRequest"| server["Order server"]
+  barista["Barista board"] -->|"Read & ready"| server
+```
+
+- **phone** — Customer ordering screen.
+- **server** — Validates and saves orders.
+- **barista** — Queue screen for shop staff.
 
 ## Journeys
-A customer orders on the phone, and the order appears on the board.
+
+### J1 — Order and pick up
+
+- Customer submits an order on the phone; the server saves it as `Ordered`.
+- The barista board shows the new order and marks it `Ready` for pickup.
 
 ## Design rules
-The phone dials the server; the server never dials the phone.
-```
+
+- The phone and barista board dial the server; the server never dials devices.
+````
 
 The [product guide](../skills/pdd/references/product.md#4-topic-contracts) has the full rules. See [Build a whole product](build-a-whole-product.md) and [the CLI reference](cli.md).
 

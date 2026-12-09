@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 608" role="img" aria-label="Snake screen, ready to start">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 608" width="360" height="608" role="img" aria-label="Snake screen, ready to start">
   <title>Snake, ready to start</title>
   <desc>Relational drawing of the ready state. Sample values: score 0, a 3-cell snake in row 5 with the head in column 4, food in row 5, column 7.</desc>
   <defs>

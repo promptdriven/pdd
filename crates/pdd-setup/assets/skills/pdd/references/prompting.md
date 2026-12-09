@@ -20,7 +20,34 @@ Make every observable input and output field, unit, and error shape explicit:
 - Use the exact public operation names and input/output field names used by the Story's tests. For fields outside a shared contract, name each field and type. List concrete properties or explicitly say `"open object"`. Split distinct write-port payloads into separate `<port>.<op>` operations or use a tagged envelope.
 - Distinguish missing vs `null` vs empty vs `0` vs `false`, early refusal vs partial state mutation, and comparison values vs stored values. Never minify JSON onto one line, and never minify a schema to fit the 64 KiB cap; split the contract by topic instead. Never hide a fixed catalog of typed operations or records inside an opaque string field such as `"payload_json": {"type": "string"}`.
 - Keep one business rule in one owning prompt; link the canonical owner instead of duplicating prose.
-- Use a compact Markdown table or flowchart TD Mermaid diagram when branching or state transitions clarify precedence. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max). Concise declarative fences such as `sql`/`ddl`/`openapi`/`yaml`/`json`/`protobuf`/`graphql` schemas are allowed. Keep imperative implementation code out of prompts.
+- Write domain rules in plain English (what and why, not how). Keep typed shapes (such as `{ saved: boolean }`), field tables, and exact user-visible strings, commands, error text, and exit codes in backticks — they are the public contract. Do not put code logic in prose: no `===`, `!==`, `&&`, `||`, `\n`-escaped string templates, step-by-step `if`/`else` recipes, or pasted example value dumps.
+- Aim for about 300 characters per bullet or paragraph. Use a compact Markdown table or Mermaid `flowchart TD` when an operation has 4 or more branches or states. Keep prompts crisp (`40–120` lines typical, `<= 500` lines max).
+- In checkable domain prompts, keep declarative code or wire fences short (about 15 lines max) and keep saved-record schemas in `contracts/<topic>.md` entity tables rather than pasting raw DDL into the prompt. `kind: native-only` boundary specs may include full concrete DDL, SQL, OpenAPI, or wire schemas (§3). Keep imperative implementation code out of prompts.
+
+Example of a plain-English domain prompt (preserving exact operation and field names without pseudocode):
+
+```markdown
+# Order placement
+
+Own coffee order validation and persistence for the server.
+
+## Domain decisions
+
+- Orders must have a non-empty customer name and 1 to 10 items.
+- Duplicate order IDs are refused without modifying existing orders.
+
+## Public operations
+
+### `place_order`
+
+Input: `{ id: text, customer: text, items: text[] }`. Output: `{ ok: boolean, order?: Order, error?: text }`.
+
+Calls: `orders_store.get`, `orders_store.put`
+
+- Refuse with `error: "empty_customer"` when `customer` is blank after trimming, or `error: "invalid_items"` when `items` is empty or exceeds 10 entries; do not call `orders_store.put`.
+- Look up `id` via `orders_store.get`; if an order already exists, refuse with `error: "duplicate_order"` and leave stored orders unchanged.
+- Otherwise save the order with status `"Ordered"` via `orders_store.put` and return `ok` as `true` with the saved `order`.
+```
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 

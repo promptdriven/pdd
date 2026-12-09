@@ -2,6 +2,12 @@
 
 A one-player Snake game on a 10 by 10 board. The snake moves one cell each second. The player steers it to the food.
 
+## Appearance
+
+Fidelity: Relational. The drawing shows the ready state at 360 by 608. Its values are examples.
+
+![Snake board, ready to start](views/ready__board.ui.svg)
+
 ## Domain decisions
 
 - The board has 10 rows and 10 columns. Row 0 is at the top. Column 0 is at the left.
@@ -37,9 +43,3 @@ On each tick, the head moves one cell in `direction`:
 - A top bar shows the title "Snake", the label "Score" with the number in a span with id `score`, and the status word in a span with id `status`: "Ready", "Playing", "Paused", "Game over" or "You win".
 - The board is under the top bar: 10 by 10 square cells. The body is green, the head is dark green and the food is a red dot.
 - The Start and Pause buttons are under the board. The Pause button reads "Resume" while paused. The four arrow buttons form a cross under them.
-
-## Appearance
-
-Fidelity: Relational. The drawing shows the ready state at 360 by 608. Its values are examples.
-
-![Snake board, ready to start](views/ready__board.ui.svg)
