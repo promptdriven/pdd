@@ -936,6 +936,7 @@ fn lease_next_healthy_codex_for_rotation(
             provider: "codex",
             current_account_id: Some(None),
             preferred_label: None,
+            model_group: None,
             skip_account_ids: &skip_ids,
             holder_id: "codex-pty",
             update_state: false,

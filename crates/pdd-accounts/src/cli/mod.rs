@@ -21,8 +21,8 @@ use enroll::{
 };
 use format::{
     account_display_state, account_email_metadata, account_provider_email,
-    format_account_quota_summary, format_agy_select_hint, sanitize_label, sanitize_status_text,
-    with_left_percent_active_map, with_left_percent_fields,
+    format_account_quota_summary, format_agy_select_hint, quote_shell_arg_portable, sanitize_label,
+    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
 };
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
@@ -167,9 +167,95 @@ fn handle_use(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAc
     }
 
     if acc_provider == "agy" {
+        if account.get("state").and_then(Value::as_str) == Some("paused") {
+            return Ok(AccountsCliResult::new(
+                1,
+                redact_secrets(
+                    &format!(
+                        "Account \"{acc_label}\" is paused. Run pdd accounts unpause {acc_label} --provider agy first."
+                    ),
+                    &[],
+                ),
+            ));
+        }
+        let current = read_cloud_accounts_state(input.env);
+        let mut next_active = current.active().clone();
+        let mut entry = serde_json::Map::new();
+        entry.insert("account_id".to_string(), Value::String(acc_id.to_string()));
+        entry.insert("label".to_string(), Value::String(acc_label.to_string()));
+        entry.insert("provider".to_string(), Value::String("agy".to_string()));
+        if let Some(owner) = account.get("is_owner").and_then(Value::as_bool) {
+            entry.insert("is_owner".to_string(), Value::Bool(owner));
+        }
+        let acc_state = account
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ready");
+        entry.insert("state".to_string(), Value::String(acc_state.to_string()));
+        entry.insert("auto_rotate".to_string(), Value::Bool(false));
+        entry.insert("materialized_local".to_string(), Value::Bool(false));
+        for key in [
+            "five_hour_used_percent",
+            "five_hour_reset_at",
+            "weekly_used_percent",
+            "weekly_reset_at",
+            "last_refresh_at",
+        ] {
+            if let Some(val) = account.get(key) {
+                entry.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(email) = account_email_metadata(account) {
+            entry.insert("provider_email".to_string(), email);
+        }
+        next_active.insert("agy".to_string(), Value::Object(entry));
+
+        let mut all_providers: Vec<String> = Vec::new();
+        for a in resolved.accounts() {
+            if a.get("revoked").and_then(Value::as_bool) != Some(true) {
+                if let Some(p) = a
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !all_providers.iter().any(|x| x == p) {
+                        all_providers.push(p.to_string());
+                    }
+                }
+            }
+        }
+        if !all_providers.iter().any(|p| p == "agy") {
+            all_providers.push("agy".to_string());
+        }
+        let _ = write_cloud_accounts_state(
+            &StateUpdate {
+                enrolled: !all_providers.is_empty(),
+                providers: all_providers,
+                active: next_active,
+                cooling: current.cooling().clone(),
+                reauth: Some(current.reauth().clone()),
+                managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
+            },
+            input.env,
+            None,
+        );
+        invalidate_shared_agy_lease(input.env);
+        let cooling_note = if acc_state == "cooling" {
+            " (pinned while cooling)"
+        } else {
+            ""
+        };
+        let quoted = quote_shell_arg_portable(acc_label);
         return Ok(AccountsCliResult::new(
-            2,
-            redact_secrets(&format_agy_select_hint(Some(acc_label)), &[]),
+            0,
+            redact_secrets(
+                &format!(
+                    "Default agy account set to \"{acc_label}\"{}{cooling_note}.\nRun pdd agy to use it, or pdd agy --account {quoted} for a single pinned session.",
+                    format_account_quota_summary(account)
+                ),
+                &[],
+            ),
         ));
     }
     let mut req = LeaseRequest::for_provider(acc_provider);
@@ -318,6 +404,7 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
             provider: &provider,
             current_account_id: Some(None),
             preferred_label: None,
+            model_group: None,
             skip_account_ids: &skip_ids,
             holder_id: "local-cli",
             update_state: false,

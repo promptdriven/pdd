@@ -27,6 +27,7 @@ pub struct LeaseRequest<'a> {
     pub provider: &'a str,
     pub current_account_id: Option<Option<&'a str>>,
     pub preferred_label: Option<&'a str>,
+    pub model_group: Option<&'a str>,
     pub skip_account_ids: &'a [String],
     pub holder_id: &'a str,
     pub update_state: bool,
@@ -43,6 +44,7 @@ impl<'a> LeaseRequest<'a> {
             provider,
             current_account_id: None,
             preferred_label: None,
+            model_group: None,
             skip_account_ids: &[],
             holder_id: "pdd-step",
             update_state: true,
@@ -147,6 +149,11 @@ pub fn lease_cloud_account(
             "machine_label": identity.machine_label(),
             "holder_id": req.holder_id,
         });
+        if let Some(group) = req.model_group.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model_group".to_string(), Value::String(group.to_string()));
+            }
+        }
         if let Some(auto_rot) = req.auto_rotate {
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("auto_rotate".to_string(), Value::Bool(auto_rot));
@@ -435,6 +442,7 @@ pub fn select_cloud_pool_login(opts: &SelectCloudPoolOptions<'_>) -> CloudPoolSe
                     None
                 },
                 preferred_label: None,
+                model_group: None,
                 skip_account_ids: &tried,
                 holder_id: opts.holder_id,
                 update_state: true,

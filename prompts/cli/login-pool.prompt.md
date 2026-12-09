@@ -88,7 +88,7 @@ string `detail`, and validation-error arrays) alongside top-level `error`/`messa
 Every credential read or leased (including `codex_gateway_token` and `gateway_bearer_token`)
 is registered with `rememberSecrets` from `src/secret-redaction.mjs` and is never printed or
 logged. `leaseCloudAccount` accepts optional `allowCooling` (forwarded as `allow_cooling: true`
-only when `preferredLabel` is explicitly supplied, never during automatic pool rotation).
+only when `preferredLabel` is explicitly supplied, never during automatic pool rotation) and optional `model_group` (forwarded as `model_group` on `POST /v1/accounts/lease` when supplied).
 `resetCloudAccountUsage` calls `POST /v1/accounts/{account_id}/reset` with optional `credit_id`,
 `idempotency_key`, and read-only `dry_run` (`maxRetries: 0` so credit consumption is never
 retried blindly). Automated Autopilot pool selection still defaults to `reset: "never"` and

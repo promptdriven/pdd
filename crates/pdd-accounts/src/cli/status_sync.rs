@@ -143,6 +143,7 @@ pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
                 cached_acc_id
             }),
             preferred_label: None,
+            model_group: None,
             skip_account_ids: &skip_ids,
             holder_id: "terminal-sync",
             update_state: false,

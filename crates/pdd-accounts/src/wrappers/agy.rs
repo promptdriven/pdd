@@ -2,12 +2,18 @@
 
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{LeaseInvalidator, SessionProxy, PLACEHOLDER};
+use super::agy_selection::{
+    extract_group_quota, format_gemini_fallback_notice, format_pinned_depleted_warning,
+    parse_requested_model_group, select_agy_candidate, shared_lease_decision, AgyModelGroup,
+    SharedLeaseDisposition,
+};
 use super::session::{
     assert_safe_runtime_dir, parse_wrapper_leading_args, spawn_session_binary, sweep_live_pids,
     HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
     DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
+use crate::cloud::state::read_cloud_accounts_state;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -201,15 +207,26 @@ impl Lease {
     fn validate_or_invalidate(
         &mut self,
         lease_path: &Path,
+        requested: Option<AgyModelGroup>,
+        pinned_default_id: Option<&str>,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-    ) -> bool {
-        if self.validate_for_reuse(cwd, env) && self.reusable() {
-            return true;
+    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
+        let (disposition, accounts) =
+            self.validate_for_reuse(requested, pinned_default_id, cwd, env);
+        match disposition {
+            SharedLeaseDisposition::Reuse if self.reusable() => {
+                (SharedLeaseDisposition::Reuse, accounts)
+            }
+            SharedLeaseDisposition::SkipPreserveShared => {
+                (SharedLeaseDisposition::SkipPreserveShared, accounts)
+            }
+            _ => {
+                self.invalidated = true;
+                let _ = write_json(lease_path, self);
+                (SharedLeaseDisposition::Invalidate, accounts)
+            }
         }
-        self.invalidated = true;
-        let _ = write_json(lease_path, self);
-        false
     }
 
     fn refresh(&mut self, beat: &Value) {
@@ -222,54 +239,51 @@ impl Lease {
         self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
     }
 
-    fn bound_account_usable(&self, accounts: &[Value], heartbeat_ok: bool) -> bool {
-        let mut agy = accounts
-            .iter()
-            .filter(|account| account["provider"] == "agy");
-        let identity = [
-            ("account_id", self.account_id.as_str()),
-            ("label", self.label.as_str()),
-            ("email", self.email.as_str()),
-        ]
-        .into_iter()
-        .find(|(_, value)| !value.is_empty());
-        if let Some(account) =
-            identity.and_then(|(field, value)| agy.clone().find(|account| account[field] == value))
-        {
-            return !account_unusable(account);
-        }
-        self.account_id.is_empty() && heartbeat_ok && agy.any(|account| !account_unusable(account))
-    }
-
-    fn validate_for_reuse(&mut self, cwd: &Path, env: &BTreeMap<String, String>) -> bool {
+    fn validate_for_reuse(
+        &mut self,
+        requested: Option<AgyModelGroup>,
+        pinned_default_id: Option<&str>,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
         let heartbeat_ok = match heartbeat_cloud_lease(&self.id, cwd, env, REUSE_PROBE_TIMEOUT_MS) {
             Ok(Some(beat)) => {
                 self.refresh(&beat);
                 true
             }
-            Err(err) if matches!(err.status(), 401 | 403 | 404 | 409 | 429) => return false,
+            Err(err) if matches!(err.status(), 401 | 403 | 404 | 409 | 429) => {
+                return (SharedLeaseDisposition::Invalidate, None);
+            }
             _ => false,
         };
+        if self.account_id.is_empty() {
+            return (SharedLeaseDisposition::Invalidate, None);
+        }
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
-            Ok(listed) => listed["accounts"]
-                .as_array()
-                .map_or(heartbeat_ok, |accounts| {
-                    self.bound_account_usable(accounts, heartbeat_ok)
-                }),
-            Err(err) => heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599),
+            Ok(listed) => match listed["accounts"].as_array() {
+                Some(accounts) => (
+                    shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
+                    Some(accounts.clone()),
+                ),
+                None => (
+                    if heartbeat_ok {
+                        SharedLeaseDisposition::Reuse
+                    } else {
+                        SharedLeaseDisposition::Invalidate
+                    },
+                    None,
+                ),
+            },
+            Err(err) => (
+                if heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599) {
+                    SharedLeaseDisposition::Reuse
+                } else {
+                    SharedLeaseDisposition::Invalidate
+                },
+                None,
+            ),
         }
     }
-}
-
-fn account_unusable(account: &Value) -> bool {
-    matches!(
-        account["state"].as_str(),
-        Some("cooling" | "paused" | "reauth_required" | "removed" | "revoked")
-    ) || account["revoked"] == true
-        || account["limit_reached"] == true
-        || ["five_hour_used_percent", "weekly_used_percent"]
-            .iter()
-            .any(|field| account[*field].as_f64().is_some_and(|used| used >= 100.0))
 }
 
 fn valid_lease_id(id: &str) -> bool {
@@ -331,35 +345,92 @@ fn clear_shared_group(root: &Path, group: Uuid) {
     }
 }
 
+struct SharedLookup {
+    reusable: Option<(Uuid, Lease)>,
+    preserve_shared: bool,
+    accounts: Option<Vec<Value>>,
+}
+
 fn find_shared_lease(
     root: &Path,
+    requested: Option<AgyModelGroup>,
+    pinned_default_id: Option<&str>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<Option<(Uuid, Lease)>, CloudAccountsError> {
+) -> Result<SharedLookup, CloudAccountsError> {
     let Some(current) = read_json::<SharedGroup>(&root.join("shared.json")) else {
-        return Ok(None);
+        return Ok(SharedLookup {
+            reusable: None,
+            preserve_shared: false,
+            accounts: None,
+        });
     };
     let dir = group_dir(root, current.group);
     let lease_path = dir.join("lease.json");
     let has_live_pids =
         || !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty();
     let Some(mut lease) = read_json::<Lease>(&lease_path).filter(|lease| lease.reusable()) else {
-        return Ok(None);
+        return Ok(SharedLookup {
+            reusable: None,
+            preserve_shared: false,
+            accounts: None,
+        });
     };
     if !has_live_pids() {
-        return Ok(None);
+        return Ok(SharedLookup {
+            reusable: None,
+            preserve_shared: false,
+            accounts: None,
+        });
     }
 
     remember_secret(&lease.grant);
-    if !lease.validate_or_invalidate(&lease_path, cwd, env) {
-        clear_shared_group(root, current.group);
-        return Ok(None);
+    let (disposition, accounts) =
+        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env);
+    match disposition {
+        SharedLeaseDisposition::Reuse => {
+            if !has_live_pids() {
+                return Ok(SharedLookup {
+                    reusable: None,
+                    preserve_shared: false,
+                    accounts,
+                });
+            }
+            write_json(&lease_path, &lease)?;
+            Ok(SharedLookup {
+                reusable: Some((current.group, lease)),
+                preserve_shared: false,
+                accounts,
+            })
+        }
+        SharedLeaseDisposition::SkipPreserveShared => Ok(SharedLookup {
+            reusable: None,
+            preserve_shared: true,
+            accounts,
+        }),
+        SharedLeaseDisposition::Invalidate => {
+            clear_shared_group(root, current.group);
+            Ok(SharedLookup {
+                reusable: None,
+                preserve_shared: false,
+                accounts,
+            })
+        }
     }
-    if !has_live_pids() {
-        return Ok(None);
-    }
-    write_json(&lease_path, &lease)?;
-    Ok(Some((current.group, lease)))
+}
+
+fn find_account_summary<'a>(accounts: &'a [Value], id: &str, label: &str) -> Option<&'a Value> {
+    accounts.iter().find(|acc| {
+        acc["provider"] == "agy"
+            && ((!id.is_empty() && acc["account_id"].as_str() == Some(id))
+                || (!label.is_empty() && acc["label"].as_str() == Some(label)))
+    })
+}
+
+fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> Option<Vec<Value>> {
+    list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0))
+        .ok()
+        .and_then(|listed| listed["accounts"].as_array().cloned())
 }
 
 fn lease_invalidator(root: PathBuf, group: Uuid) -> LeaseInvalidator {
@@ -376,28 +447,115 @@ fn join(
     root: &Path,
     session: &Path,
     preferred: Option<&str>,
+    requested: Option<AgyModelGroup>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(Membership, Lease), CloudAccountsError> {
+) -> Result<(Membership, Lease, Option<String>), CloudAccountsError> {
+    let saved_state = read_cloud_accounts_state(env);
+    let pinned_default_id = saved_state
+        .active_for("agy")
+        .and_then(|entry| entry.get("account_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(String::from);
+
     locked(root, || {
         let shared_path = root.join("shared.json");
-        let existing = if preferred.is_none() {
-            find_shared_lease(root, cwd, env)?
+        let lookup = if preferred.is_none() {
+            find_shared_lease(root, requested, pinned_default_id.as_deref(), cwd, env)?
         } else {
-            None
+            SharedLookup {
+                reusable: None,
+                preserve_shared: false,
+                accounts: None,
+            }
         };
-        let (group, lease, created) = if let Some((group, lease)) = existing {
+        let mut notice: Option<String> = None;
+        let (group, lease, created) = if let Some((group, lease)) = lookup.reusable {
+            if requested.is_none() {
+                if let Some(accounts) = lookup.accounts.as_deref() {
+                    let plan = select_agy_candidate(accounts, None, pinned_default_id.as_deref());
+                    if plan.used_gemini_fallback {
+                        let summary =
+                            find_account_summary(accounts, &lease.account_id, &lease.label);
+                        let label = if !lease.label.is_empty() {
+                            lease.label.as_str()
+                        } else {
+                            summary
+                                .and_then(|a| a["label"].as_str())
+                                .unwrap_or(&lease.account_id)
+                        };
+                        let pct = summary.and_then(|a| {
+                            extract_group_quota(a, AgyModelGroup::ClaudeGpt).effective_left_pct()
+                        });
+                        notice = Some(format_gemini_fallback_notice(label, pct));
+                    }
+                }
+            }
             (group, lease, false)
         } else {
+            let accounts = lookup
+                .accounts
+                .or_else(|| fetch_agy_accounts_fail_open(cwd, env));
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
-            let mut request = LeaseRequest::for_provider("agy");
-            request.holder_id = &holder;
-            request.auto_rotate = Some(preferred.is_none());
-            request.preferred_label = preferred;
-            request.allow_cooling = preferred.is_some();
-            request.update_state = false;
-            let reply = lease_cloud_account(&request, cwd, env)?;
+            let (reply, used_gemini_fallback) = if let Some(preferred_label) = preferred {
+                let mut request = LeaseRequest::for_provider("agy");
+                request.holder_id = &holder;
+                request.auto_rotate = Some(false);
+                request.preferred_label = Some(preferred_label);
+                request.model_group = requested.map(AgyModelGroup::as_str);
+                request.allow_cooling = true;
+                request.update_state = false;
+                (lease_cloud_account(&request, cwd, env)?, false)
+            } else {
+                let plan = accounts.as_deref().map(|list| {
+                    select_agy_candidate(list, requested, pinned_default_id.as_deref())
+                });
+                let primary_model_group = plan
+                    .as_ref()
+                    .map(|p| p.model_group)
+                    .or(requested)
+                    .unwrap_or(AgyModelGroup::Gemini);
+                let mut request = LeaseRequest::for_provider("agy");
+                request.holder_id = &holder;
+                request.auto_rotate = Some(true);
+                request.preferred_label = None;
+                request.model_group = Some(primary_model_group.as_str());
+                request.allow_cooling = false;
+                request.update_state = false;
+                if let Some(ref p) = plan {
+                    if p.preferred_account_id.is_some() {
+                        request.current_account_id = Some(p.preferred_account_id.as_deref());
+                    }
+                    request.skip_account_ids = &p.skip_account_ids;
+                }
+                let mut reply = lease_cloud_account(&request, cwd, env)?;
+                let mut used_fallback = plan.as_ref().is_some_and(|p| p.used_gemini_fallback);
+                if reply["state"] != "leased" {
+                    if let Some(ref p) = plan {
+                        if let Some(ref fallback_skips) = p.fallback_skip_account_ids {
+                            let mut fb_req = LeaseRequest::for_provider("agy");
+                            fb_req.holder_id = &holder;
+                            fb_req.auto_rotate = Some(true);
+                            fb_req.current_account_id = Some(None);
+                            fb_req.skip_account_ids = fallback_skips;
+                            fb_req.model_group = p
+                                .fallback_model_group
+                                .map(AgyModelGroup::as_str)
+                                .or(Some(primary_model_group.as_str()));
+                            fb_req.allow_cooling = false;
+                            fb_req.update_state = false;
+                            let fb_reply = lease_cloud_account(&fb_req, cwd, env)?;
+                            if fb_reply["state"] == "leased" {
+                                reply = fb_reply;
+                                used_fallback = p.fallback_is_gemini_exhausted;
+                            }
+                        }
+                    }
+                }
+                (reply, used_fallback)
+            };
             let lease = match Lease::from_reply(&reply) {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -411,6 +569,40 @@ fn join(
                     return Err(error);
                 }
             };
+            let summary = accounts
+                .as_deref()
+                .and_then(|list| find_account_summary(list, &lease.account_id, &lease.label))
+                .or_else(|| reply.get("account").filter(|a| a.is_object()));
+            if let Some(pinned_label) = preferred {
+                let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
+                if let Some(acc) = summary {
+                    let quota = extract_group_quota(acc, target_group);
+                    if quota.is_depleted() {
+                        let shown_label = if !lease.label.is_empty() {
+                            lease.label.as_str()
+                        } else {
+                            pinned_label
+                        };
+                        notice = Some(format_pinned_depleted_warning(
+                            shown_label,
+                            target_group,
+                            quota.effective_left_pct(),
+                        ));
+                    }
+                }
+            } else if used_gemini_fallback {
+                let shown_label = if !lease.label.is_empty() {
+                    lease.label.as_str()
+                } else {
+                    summary
+                        .and_then(|a| a["label"].as_str())
+                        .unwrap_or(&lease.account_id)
+                };
+                let pct = summary.and_then(|a| {
+                    extract_group_quota(a, AgyModelGroup::ClaudeGpt).effective_left_pct()
+                });
+                notice = Some(format_gemini_fallback_notice(shown_label, pct));
+            }
             (group, lease, true)
         };
 
@@ -433,7 +625,7 @@ fn join(
                 &dir.join("pids").join(pid.to_string()),
                 &json!({ "pid": pid }),
             )?;
-            if created && preferred.is_none() {
+            if created && preferred.is_none() && !lookup.preserve_shared {
                 write_json(&shared_path, &SharedGroup { group })?;
             }
             Ok(())
@@ -448,7 +640,7 @@ fn join(
             unlink_quiet(&session.join("membership.json"));
             return Err(error);
         }
-        Ok((membership, lease))
+        Ok((membership, lease, notice))
     })
 }
 
@@ -639,6 +831,7 @@ fn run_session(
     parsed: super::session::ParsedLeadingArgs,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    stderr: &mut impl Write,
     signals: &WrapperSignalGuard,
     invocation: WrapperInvocation,
 ) -> Result<i32, CloudAccountsError> {
@@ -662,7 +855,18 @@ fn run_session(
         .ok_or_else(|| io_error("Cannot locate your Antigravity home."))?;
     let home = session.join("home");
     let profile = Profile::stage(&cwd.join(personal), &home).map_err(io_error)?;
-    let (member, lease) = join(&root, &session, parsed.preferred_account(), cwd, env)?;
+    let requested_group = parse_requested_model_group(parsed.rest_args());
+    let (member, lease, notice) = join(
+        &root,
+        &session,
+        parsed.preferred_account(),
+        requested_group,
+        cwd,
+        env,
+    )?;
+    if let Some(message) = notice {
+        let _ = writeln!(stderr, "{}", redact_secrets(&message, &[]));
+    }
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
@@ -819,7 +1023,14 @@ fn run_agy(
             let _ = stdout.write_all(HELP.as_bytes());
             return Ok(0);
         }
-        run_session(parsed, cwd, env, &WrapperSignalGuard::install(), invocation)
+        run_session(
+            parsed,
+            cwd,
+            env,
+            stderr,
+            &WrapperSignalGuard::install(),
+            invocation,
+        )
     });
     match result {
         Ok(code) => code,

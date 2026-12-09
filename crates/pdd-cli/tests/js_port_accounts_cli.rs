@@ -1208,20 +1208,28 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert!(agy_help.stdout.contains("--conversation"));
     assert!(agy_help.stdout.contains("pdd-agy"));
 
-    // 3. `pdd accounts use <agy-label>` resolves the seat, prints shell-quoted command + ordering line on stderr,
-    //    exits 2, sends zero lease POSTs, and leaves `accounts-state.json` untouched.
+    // 3. `pdd accounts use <agy-label> [--provider agy]` persists `active.agy` in
+    //    `accounts-state.json`, exits 0 with zero lease POSTs, shows `*` in `pdd accounts list`,
+    //    and refuses paused seats.
     let fx = TableFixture::new(vec![
         seat("test-agy2", json!({ "provider": "agy" })),
         seat(r"legacy\seat's 1", json!({ "provider": "agy" })),
+        seat(
+            "paused-agy",
+            json!({ "provider": "agy", "state": "paused" }),
+        ),
     ]);
     let accounts_cloud = FakeCloud::start(|req, _| {
-        if req.method == "GET" && req.path == "/v1/accounts" {
+        if req.method == "GET"
+            && (req.path == "/v1/accounts" || req.path == "/v1/accounts?refresh=true")
+        {
             (
                 200,
                 json!({
                     "accounts": [
                         { "account_id": "agy-1", "label": "test-agy2", "provider": "agy", "state": "ready", "is_owner": true },
-                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true }
+                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true },
+                        { "account_id": "agy-3", "label": "paused-agy", "provider": "agy", "state": "paused", "is_owner": true }
                     ],
                     "pending_invites": []
                 }),
@@ -1233,36 +1241,46 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     let mut use_env = fx.env.clone();
     use_env.insert("PDD_CLOUD_URL".into(), accounts_cloud.origin.clone());
     let state_file = PathBuf::from(&use_env["PDD_STATE_DIR"]).join("accounts-state.json");
-    let before_state = fs::read_to_string(&state_file).unwrap();
 
-    let out = run(&["accounts", "use", "test-agy2"], &fx.cwd, &use_env);
-    assert_eq!(out.code, 2);
-    assert_eq!(out.stdout, "");
-    assert_eq!(
-        out.stderr.lines().collect::<Vec<_>>(),
-        [
-            "Select an agy account with: pdd agy --account test-agy2",
-            "Put --account before Antigravity flags (for example: pdd agy --account test-agy2 --conversation=ID).",
-        ]
+    let out = run(
+        &["accounts", "use", "test-agy2", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
     );
+    assert_eq!(out.code, 0);
+    assert!(out
+        .stdout
+        .contains("Default agy account set to \"test-agy2\""));
+    assert!(out.stdout.contains("pdd agy --account test-agy2"));
+    let saved_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(saved_state["active"]["agy"]["account_id"], "agy-1");
+    assert_eq!(saved_state["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(saved_state["active"]["agy"]["auto_rotate"], false);
+
+    // `pdd accounts list` marks the pinned default agy seat with `*`.
+    let listed = run(&["accounts", "list"], &fx.cwd, &use_env);
+    assert_eq!(listed.code, 0);
+    assert!(listed.stdout.lines().any(|l| l.starts_with("* test-agy2")));
 
     let legacy_out = run(&["accounts", "use", r"legacy\seat's 1"], &fx.cwd, &use_env);
-    assert_eq!(legacy_out.code, 2);
-    assert_eq!(legacy_out.stdout, "");
-    assert_eq!(
-        legacy_out.stderr.lines().collect::<Vec<_>>(),
-        [
-            r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'",
-            r"Put --account before Antigravity flags (for example: pdd agy --account 'legacy'\\'seat'\''s 1' --conversation=ID).",
-        ]
+    assert_eq!(legacy_out.code, 0);
+    assert!(legacy_out
+        .stdout
+        .contains(r"pdd agy --account 'legacy'\\'seat'\''s 1'"));
+
+    let paused_out = run(
+        &["accounts", "use", "paused-agy", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
     );
+    assert_eq!(paused_out.code, 1);
+    assert!(paused_out.stderr.contains("paused"));
 
     let reqs = accounts_cloud.requests();
-    assert_eq!(reqs.len(), 2);
     assert!(reqs
         .iter()
-        .all(|r| r.method == "GET" && r.path == "/v1/accounts"));
-    assert_eq!(fs::read_to_string(&state_file).unwrap(), before_state);
+        .all(|r| r.method == "GET" && r.path.starts_with("/v1/accounts")));
 
     // 4. Native subprocess argv test: `--account` before `--conversation=ID` pins the lease and
     //    passes `--conversation=ID` to child `agy`; putting `--conversation=ID` first forwards `--account`.
