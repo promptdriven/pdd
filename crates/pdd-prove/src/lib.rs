@@ -1,3 +1,4 @@
+pub mod coverage_evidence;
 pub mod detect;
 pub mod formal;
 pub mod polyglot;
@@ -5,6 +6,15 @@ pub mod runner;
 mod script_trust;
 pub mod stuck_watch;
 
+pub use coverage_evidence::{
+    basis_points, evaluate_coverage, normalize_changed_lines, parse_lcov, parse_lcov_file,
+    AggregateLineClass, BranchHits, BranchKey, ChangedLineAggregate, ChangedLines,
+    CoverageDiagnostic, CoverageDiagnosticKind, CoverageEvaluation, CoverageReport,
+    CoverageRequest, CoverageSummary, EvidenceProvenance, ExecutableLines, FileCoverage,
+    FunctionRecord, LcovLimits, LcovParseOptions, LineEvidenceClass, LineHits, PathRejection,
+    RejectedSource, ReportCounts, ReportState, SourceFileId, SuiteEvidence, SuiteKind,
+    SuiteLineClass, SuiteLineCounts, SuiteLineEvidence,
+};
 pub use formal::{
     discover_formal_scope, inspect_formal_file_binding, is_production_code_file,
     run_formal_verification, verify_formal_mutation_control, FormalBinding, FormalFileResult,
