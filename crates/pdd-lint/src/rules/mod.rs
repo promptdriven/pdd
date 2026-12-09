@@ -1,6 +1,7 @@
 pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
+pub mod native_artifact;
 mod prompt_health;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
@@ -13,6 +14,9 @@ use crate::rules::boundary_rules::{
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
+};
+use crate::rules::native_artifact::{
+    collect_native_only_stale_path_findings, NATIVE_ONLY_STALE_PATH,
 };
 use crate::rules::prompt_health::PromptHealth;
 use crate::rules::prompt_rules::{
@@ -630,6 +634,12 @@ pub fn lint_repo_project_with_svg(
         .into_iter()
         .collect();
     let allowed_set: HashSet<String> = allowed_files.iter().cloned().collect();
+    // Existence checks use the full repository index the scope already resolved, even
+    // when a caller narrows `files` to the diff/report subset.
+    let artifact_index_files: Vec<String> = match req.scope.as_ref() {
+        Some(scope) => scope.allowed_files().to_vec(),
+        None => allowed_files.clone(),
+    };
 
     let mut include_fixtures = false;
     if let Some(pp) = req.prompt_paths {
@@ -1154,6 +1164,20 @@ pub fn lint_repo_project_with_svg(
                 ));
             }
         }
+    }
+    let native_artifact_enabled = !lint_policy.disabled.contains(NATIVE_ONLY_STALE_PATH)
+        && lint_policy
+            .severities
+            .get(NATIVE_ONLY_STALE_PATH)
+            .is_none_or(|severity| severity != "off");
+    if native_artifact_enabled {
+        raw_findings.extend(collect_native_only_stale_path_findings(
+            &target_prompts,
+            &artifact_index_files,
+            &real_root,
+            |path| !policy.allows(path) || is_secret_path(path) || lint_policy.ignores(path),
+            |path| caches.get_prompt(&real_root, path),
+        ));
     }
     raw_findings.extend(prompt_health.duplicate_findings(|path| {
         match read_safe_utf8_detailed(&real_root, path) {

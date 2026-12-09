@@ -131,7 +131,7 @@ impl<'a> PromptHealth<'a> {
     }
 }
 
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(super) fn heading(line: &str) -> Option<(usize, &str)> {
     let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
     let rest = &line[hashes..];
     if !(1..=6).contains(&hashes) || (!rest.is_empty() && !rest.starts_with([' ', '\t'])) {
