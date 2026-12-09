@@ -22,15 +22,16 @@ Setup shows a compact per-agent summary of planned PDD MCP configuration changes
 
 Setup also reports PATH conflicts, competing `pdd` installs across version managers (Volta, nvm, fnm, mise, asdf, pnpm, Homebrew, global npm, Python/conda/uv/pipx), and login-subshell (`zsh -lc` / `bash -lc`) PATH splits with single-command cleanup suggestions. When PATH and installs are clean, setup stays quiet. `--version` preserves its version-only stdout and fast local PATH check without spawning login shells; PATH diagnostics go to stderr.
 
-`pdd doctor [--json]` runs a read-only host health check without creating or modifying any files in `$HOME` or the repository. It checks five areas:
+`pdd doctor [--json]` runs a read-only host health check without creating or modifying any files in `$HOME` or the repository. It checks six areas:
 
 1. **CLI & Node runtime:** running `pdd` version, install kind, binary path, and the Node.js version on `PATH` (information only; pdd needs no particular Node version).
 2. **Installs & shell PATH:** all `pdd` executables across `PATH`, Volta, nvm, fnm, mise, asdf, pnpm, global npm, Homebrew, and Python/conda/uv/pipx (deduplicated by realpath, Volta shims, and pnpm wrappers), plus login-subshell (`zsh -lc` and `bash -lc`) parity with exact single-command cleanup hints.
 3. **Agent skills:** checks `~/.agents/skills`, `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`, respecting Claude Code plugin installs), `~/.gemini/config/skills`, and `~/.codex/skills` (plus `$CODEX_HOME/skills`) for current, missing, stale, or retired PDD skills.
-4. **Agent MCP configs:** read-only inspection of detected Codex, Claude Code, Gemini CLI, and Antigravity MCP config files for missing entries, stale paths pointing to another `pdd` install, 0-byte or malformed JSON/TOML, and symlinks.
-5. **GitHub CLI (`gh`):** bounded read-only sign-in check for hosted interpreter runs (advisory only so offline/local setups stay healthy).
+4. **Repository instruction files:** reads repository-level `AGENTS.md` and `CLAUDE.md` (bounded to 256 KiB, deduplicated by canonical path, in-repo symlinks only) and inspects only the managed `<!-- pdd:start -->`…`<!-- pdd:end -->` block for retired PDD skill names or the removed `RUNBOOK.md`. It reports `pdd init` as the fix and never rewrites the file.
+5. **Agent MCP configs:** read-only inspection of detected Codex, Claude Code, Gemini CLI, and Antigravity MCP config files for missing entries, stale paths pointing to another `pdd` install, 0-byte or malformed JSON/TOML, and symlinks.
+6. **GitHub CLI (`gh`):** bounded read-only sign-in check for hosted interpreter runs (advisory only so offline/local setups stay healthy).
 
-`pdd doctor` exits `0` when all required checks pass (optional advisories such as `gh` sign-in or intentional symlinked MCP configs stay exit `0`), exits `1` when actionable issues are detected (incompatible Node, competing or shadowed installs, login-shell PATH splits, missing/stale/retired skills, or missing/stale/broken MCP configs), and exits `2` on invalid arguments. Pass `--json` for structured `pdd.doctor.v1` JSON output on stdout.
+`pdd doctor` exits `0` when all required checks pass (optional advisories such as `gh` sign-in or intentional symlinked MCP configs stay exit `0`), exits `1` when actionable issues are detected (incompatible Node, competing or shadowed installs, login-shell PATH splits, missing/stale/retired skills, a stale PDD instruction block, or missing/stale/broken MCP configs), and exits `2` on invalid arguments. Pass `--json` for structured `pdd.doctor.v1` JSON output on stdout.
 
 `pdd init` sets up the current repository without touching user-global skills, MCP config, or root `.gitignore` (`.pdd/.gitignore` is written automatically whenever `.pdd/` is created). It preserves existing line endings (LF or CRLF), follows in-repo symlinks such as `CLAUDE.md -> AGENTS.md` cleanly while refusing out-of-repo symlinks, and detects project stack and test commands so the agent can start immediately.
 

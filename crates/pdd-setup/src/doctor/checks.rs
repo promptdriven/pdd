@@ -5,6 +5,7 @@ use crate::install::path_diag::{
 };
 use crate::skills::bundled::{digest_dir, load_bundled_skills};
 use crate::skills::{executable_on_path, PDD_SKILL_NAMES, RETIRED_SKILL_NAMES};
+use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::toml_util::parse_toml_to_json;
 use regex::Regex;
 use serde::Serialize;
@@ -16,6 +17,11 @@ use std::sync::OnceLock;
 
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const SKILL_MARKER: &str = ".pdd-skill.json";
+const INSTRUCTION_MAX_BYTES: usize = 256 * 1024;
+const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
+const INSTRUCTION_START: &str = "<!-- pdd:start -->";
+const INSTRUCTION_END: &str = "<!-- pdd:end -->";
+const INSTRUCTION_REMEDIATION: &str = "pdd init";
 
 pub(super) fn parse_semver(version: &str) -> Option<[u64; 3]> {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -297,6 +303,21 @@ pub struct DoctorMcpAgent {
 pub struct DoctorMcpCheck {
     pub status: String,
     pub agents: Vec<DoctorMcpAgent>,
+    pub remediations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorInstructionFile {
+    pub file: String,
+    pub status: String,
+    pub stale: Vec<String>,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorInstructionsCheck {
+    pub status: String,
+    pub files: Vec<DoctorInstructionFile>,
     pub remediations: Vec<String>,
 }
 
@@ -700,6 +721,187 @@ pub(super) fn check_skills_health(
             status,
             claude_plugin,
             roots,
+            remediations,
+        },
+        findings,
+    )
+}
+
+/// The lines strictly between one balanced `<!-- pdd:start -->` /
+/// `<!-- pdd:end -->` pair. Duplicate, reversed, or unbalanced markers have no
+/// well-defined span, so they yield `None` and are left to `pdd init`, which
+/// already refuses them with a repair message.
+fn managed_block_lines(text: &str) -> Option<Vec<&str>> {
+    // Same per-line normalization as `pdd init` (`project::plan_instruction_content`):
+    // a trailing CR is part of the line ending only when the line ends in LF.
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .map(|raw| match raw.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw,
+        })
+        .collect();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if *line == INSTRUCTION_START {
+            starts.push(idx);
+        }
+        if *line == INSTRUCTION_END {
+            ends.push(idx);
+        }
+    }
+    if starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0] {
+        Some(lines[starts[0] + 1..ends[0]].to_vec())
+    } else {
+        None
+    }
+}
+
+/// Whole-token containment: `pdd-setup` matches `pdd-setup` but not
+/// `pdd-setup-extra`, and `RUNBOOK.md` matches `RUNBOOK.md` but not
+/// `RUNBOOK.mdx`. Separators are anything outside `[A-Za-z0-9_-]`.
+fn mentions_token(text: &str, token: &str) -> bool {
+    let haystack = text.to_ascii_lowercase();
+    let needle = token.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
+    let is_sep = |b: u8| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(&needle) {
+        let at = from + pos;
+        let before_ok = at == 0 || is_sep(bytes[at - 1]);
+        let end = at + needle.len();
+        let after_ok = end >= bytes.len() || is_sep(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+fn stale_instruction_refs(block: &str) -> Vec<String> {
+    let mut stale = Vec::new();
+    for name in RETIRED_SKILL_NAMES {
+        if mentions_token(block, name) {
+            stale.push((*name).to_string());
+        }
+    }
+    if mentions_token(block, "RUNBOOK.md") {
+        stale.push("RUNBOOK.md".to_string());
+    }
+    stale
+}
+
+/// Repository root without spawning `git`: walk up from `start` to the first
+/// directory holding a `.git` entry (a directory in a normal clone, a file in a
+/// worktree or submodule). Falls back to `start` outside a repository, so
+/// doctor stays bounded and never runs an un-timed child process.
+fn repository_root(start: &Path) -> PathBuf {
+    let absolute = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(start))
+            .unwrap_or_else(|_| start.to_path_buf())
+    };
+    for dir in absolute.ancestors() {
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return dir.to_path_buf();
+        }
+    }
+    absolute
+}
+
+pub(super) fn check_instruction_blocks(
+    cwd: &Path,
+) -> (DoctorInstructionsCheck, Vec<DoctorFinding>) {
+    let root = repository_root(cwd);
+    let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    let mut findings = Vec::new();
+    let mut remediations = Vec::new();
+
+    for name in INSTRUCTION_FILES {
+        let path = root.join(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Mirror `pdd init`: a symlink is usable only when it resolves to a
+        // regular file strictly inside the repository. Anything else (broken,
+        // non-regular, or pointing outside the repo) is skipped read-only.
+        let target = if meta.file_type().is_symlink() {
+            let Ok(resolved) = fs::canonicalize(&path) else {
+                continue;
+            };
+            let Ok(target_meta) = fs::metadata(&resolved) else {
+                continue;
+            };
+            let in_repo = resolved
+                .strip_prefix(&real_root)
+                .map(|rel| !rel.as_os_str().is_empty())
+                .unwrap_or(false);
+            if !target_meta.is_file() || !in_repo {
+                continue;
+            }
+            resolved
+        } else if meta.is_file() {
+            path.clone()
+        } else {
+            continue;
+        };
+        let canonical = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        // Bound the read itself, not only a prior metadata check: a file that
+        // grows after stat can never pull more than the limit into memory.
+        // `no_follow` refuses a path swapped to a symlink between stat and open.
+        let Ok(text) = read_bounded_utf8(&target, INSTRUCTION_MAX_BYTES, true) else {
+            continue;
+        };
+        let Some(block) = managed_block_lines(&text) else {
+            continue;
+        };
+        let stale = stale_instruction_refs(&block.join("\n"));
+        let file = target.to_string_lossy().into_owned();
+        if stale.is_empty() {
+            files.push(DoctorInstructionFile {
+                file,
+                status: "ok".to_string(),
+                stale,
+                remediation: None,
+            });
+            continue;
+        }
+        if !remediations.contains(&INSTRUCTION_REMEDIATION.to_string()) {
+            remediations.push(INSTRUCTION_REMEDIATION.to_string());
+        }
+        findings.push(DoctorFinding {
+            check: "instructions".to_string(),
+            severity: "warn".to_string(),
+            code: "instructions-stale".to_string(),
+            message: format!(
+                "{name}: PDD block references retired items: {}",
+                stale.join(", ")
+            ),
+            path: Some(file.clone()),
+            remediation: Some(INSTRUCTION_REMEDIATION.to_string()),
+        });
+        files.push(DoctorInstructionFile {
+            file,
+            status: "stale".to_string(),
+            stale,
+            remediation: Some(INSTRUCTION_REMEDIATION.to_string()),
+        });
+    }
+
+    let status = if findings.is_empty() { "ok" } else { "warn" }.to_string();
+    (
+        DoctorInstructionsCheck {
+            status,
+            files,
             remediations,
         },
         findings,
