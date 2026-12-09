@@ -3,7 +3,9 @@
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
 use super::agy_auth::{import_agy_bundle, login_agy, sweep_agy_login_directories};
-use super::enroll_upload::{upload_account_with_conflict_and_retry, UploadOutcome, UploadParams};
+use super::enroll_upload::{
+    ask_prompt_raw, upload_account_with_conflict_and_retry, UploadOutcome, UploadParams,
+};
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
     extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
@@ -38,7 +40,7 @@ use pdd_infra::subprocess::{exit_status_is_sigint, terminate_child_pid};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -632,17 +634,6 @@ pub fn extract_isolated_claude_setup_token(
         "No Claude OAuth token found in claude setup-token output. Run \"pdd accounts add --provider claude\" in an interactive terminal and complete the browser sign-in.",
         "missing_local_login",
     ))
-}
-
-pub(super) fn ask_prompt_raw(question: &str) -> Option<String> {
-    let mut stdout = io::stdout();
-    let _ = write!(stdout, "{question}");
-    let _ = stdout.flush();
-    let mut line = String::new();
-    match io::stdin().lock().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()),
-    }
 }
 
 fn ask_loop_continue(question: &str) -> bool {

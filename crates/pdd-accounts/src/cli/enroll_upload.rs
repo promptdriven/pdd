@@ -2,7 +2,6 @@
 //! for `pdd accounts add` and `pdd accounts import`.
 
 use super::agy_auth::validate_agy_bundle;
-use super::enroll::ask_prompt_raw;
 use super::format::{next_disambiguated_label, sanitize_label};
 use super::share::{
     extract_share_payloads_from_account, fetch_accounts_list, is_owned_account,
@@ -14,8 +13,20 @@ use crate::wrappers::agy::invalidate_shared_agy_lease_if_agy;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+
+pub(super) fn ask_prompt_raw(question: &str) -> Option<String> {
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "{question}");
+    let _ = stdout.flush();
+    let mut line = String::new();
+    match io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()),
+    }
+}
 
 fn is_duplicate_label_conflict_error(err: &CloudAccountsError) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
