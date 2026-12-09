@@ -372,15 +372,16 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left and the reset time in local time.
+    // Shared seat: owner, quota left, reset time in local time, and INTERPRETER column right after RC EXPIRES.
+    assert!(lines[0].contains("RC EXPIRES  INTERPRETER"), "{}", lines[0]);
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+off$",
     );
     // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+off$",
     );
     assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
@@ -461,6 +462,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     );
     let fx = TableFixture::new(vec![record.clone()]);
     let compact = fx.invoke(&["accounts", "list"], &[]);
+    assert!(!compact.contains("INTERPRETER"), "{compact}");
     let lines: Vec<_> = compact.lines().collect();
     let gemini = row(&lines, "Gemini");
     let claude = row(&lines, "Claude/GPT");
@@ -1409,7 +1411,7 @@ fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
 }
 
 #[test]
-fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
+fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     let enabled = Mutex::new(false);
     let cloud = FakeCloud::start(move |request, _| {
         let mut enabled = enabled.lock().unwrap();
@@ -1512,9 +1514,14 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
         "codex",
     ]);
     assert_eq!(on.code, 0, "{}", on.stderr);
-    assert!(on.stdout.contains("is on"));
-    assert!(on.stdout.contains("general runtime pool"));
-    assert!(on.stdout.contains("pdd test --account work-codex"));
+    assert!(
+        on.stdout.contains(
+            "Prompt Interpreter for \"work-codex\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off work-codex"
+        ),
+        "{}",
+        on.stdout
+    );
+    assert!(!on.stdout.contains("pdd test --account"));
     let shown_on = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
     assert_eq!(shown_on.code, 0, "{}", shown_on.stderr);
     assert!(
@@ -1535,10 +1542,38 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
     assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
     let listing = run(&["accounts"]);
     assert_eq!(listing.code, 0, "{}", listing.stderr);
-    assert!(listing
+    let list_header = listing.stdout.lines().next().unwrap();
+    assert!(
+        list_header.contains("RC EXPIRES  INTERPRETER"),
+        "{list_header}"
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
+        "{}",
+        listing.stdout
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+        "{}",
+        listing.stdout
+    );
+    // Non-Codex (CLAUDE) row does not get an INTERPRETER value.
+    let claude_section = listing
         .stdout
-        .contains("Private Prompt Interpreter on: work-codex."));
-    assert!(listing.stdout.contains("Other Codex accounts are off."));
+        .split("\nCLAUDE\n")
+        .nth(1)
+        .expect("CLAUDE section");
+    let claude_row = claude_section.lines().next().expect("CLAUDE row");
+    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(!listing.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listing.stdout.contains("Prompt Interpreter:"));
+    assert!(!listing.stdout.contains("Private Prompt Interpreter"));
     let listed = run(&["accounts", "list", "--json"]);
     assert_eq!(listed.code, 0, "{}", listed.stderr);
     let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
@@ -1562,12 +1597,23 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
     let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
     assert_eq!(listed["accounts"][0]["interpreter_enabled"], false);
     let listed = run(&["accounts", "list"]);
-    assert!(listed
-        .stdout
-        .contains("Private Prompt Interpreter: off for all Codex accounts."));
+    assert!(
+        listed
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
+        "{}",
+        listed.stdout
+    );
+    assert!(!listed.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listed.stdout.contains("Prompt Interpreter:"));
+    assert!(!listed.stdout.contains("Private Prompt Interpreter"));
 
     for (label, message) in [
-        ("borrowed", "Only the account owner"),
+        (
+            "borrowed",
+            "Only the account owner or an authorized org admin",
+        ),
         ("missing", "Check the label"),
         ("unsupported", "requires a Codex account"),
     ] {
@@ -1627,7 +1673,14 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
             (method, path, &body)
         );
     }
-}
 
-#[path = "parity/interpreter_account_dispatch.rs"]
-mod interpreter_account_dispatch;
+    // The removed --account split on test / lint / direct prompt execution fails cleanly with exit 2.
+    for removed in [
+        &["test", "--account", "work-codex"][..],
+        &["lint", "--remote", "--account", "work-codex"],
+        &["--account", "work-codex", "."],
+    ] {
+        let out = run(removed);
+        assert_eq!(out.code, 2, "{removed:?}: {}", out.stderr);
+    }
+}

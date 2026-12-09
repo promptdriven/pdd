@@ -125,6 +125,7 @@ impl QuotaGroup {
             Cell::default(),
             Cell::default(),
             Cell::default(),
+            Cell::default(),
         ]
     }
 }
@@ -492,7 +493,6 @@ pub fn render_accounts_table(
                 });
         }
         let mut owned_reauth = Vec::new();
-        let mut interpreter_note = None;
         let mut sections = Vec::new();
         for ((provider_rank, provider), mut group) in groups {
             let title = PROVIDER_NAMES.get(provider_rank).map_or_else(
@@ -500,21 +500,6 @@ pub fn render_accounts_table(
                 |name| name.to_string(),
             );
             group.sort_by_key(TableAccount::sort_key);
-            if provider == "codex" {
-                let labels: Vec<&str> = group
-                    .iter()
-                    .filter(|row| row.source["interpreter_enabled"].as_bool() == Some(true))
-                    .map(|row| row.label.as_str())
-                    .collect();
-                interpreter_note = Some(if labels.is_empty() {
-                    "Private Prompt Interpreter: off for all Codex accounts.".to_string()
-                } else {
-                    format!(
-                        "Private Prompt Interpreter on: {}. Other Codex accounts are off.",
-                        labels.join(", ")
-                    )
-                });
-            }
             let mut rows = Vec::new();
             for row in &group {
                 let account = row.source;
@@ -561,6 +546,15 @@ pub fn render_accounts_table(
                 } else {
                     String::new()
                 };
+                let interpreter = if provider == "codex" {
+                    if account["interpreter_enabled"].as_bool() == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                } else {
+                    ""
+                };
                 let cells = vec![
                     Cell::text(format!(
                         "{} {}",
@@ -588,6 +582,7 @@ pub fn render_accounts_table(
                     } else {
                         String::new()
                     }),
+                    Cell::text(interpreter),
                     Cell::text(format_shared_with(&row.shared_with)),
                 ];
                 if sign_in && owned {
@@ -630,9 +625,12 @@ pub fn render_accounts_table(
         let show_credits = sections
             .iter()
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
-        let show_shared = sections
+        let show_interpreter = sections
             .iter()
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[8].word.is_empty()));
+        let show_shared = sections
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
         let header = vec![
             sections[0].0.as_str(),
             "",
@@ -642,6 +640,7 @@ pub fn render_accounts_table(
             "STATUS",
             if show_credits { "RC" } else { "" },
             if show_credits { "RC EXPIRES" } else { "" },
+            if show_interpreter { "INTERPRETER" } else { "" },
             if show_shared { "SHARED WITH" } else { "" },
         ];
         let header = header.into_iter().map(Cell::text).collect::<Vec<_>>();
@@ -669,9 +668,6 @@ pub fn render_accounts_table(
             }
         }
         lines.push(String::new());
-        if let Some(note) = interpreter_note {
-            lines.push(redact_secrets(&note, &[]));
-        }
         lines.push(
             "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone"
                 .to_string(),
@@ -1096,5 +1092,55 @@ mod tests {
         assert!(!compact.contains("SYNTHETIC_FIXTURE"));
         let s2 = compact.lines().find(|l| l.contains("  s2")).unwrap();
         assert!(s2.contains("carol Authorization=[redacted]"), "{s2}");
+    }
+
+    #[test]
+    fn interpreter_column_renders_for_codex_only_without_footer_line() {
+        let mixed = [
+            json!({
+                "account_id": "cx-on", "label": "cx-on", "provider": "codex",
+                "state": "ready", "is_owner": true, "interpreter_enabled": true
+            }),
+            json!({
+                "account_id": "cx-off", "label": "cx-off", "provider": "codex",
+                "state": "ready", "is_owner": true, "interpreter_enabled": false
+            }),
+            json!({
+                "account_id": "cl-1", "label": "cl-1", "provider": "claude",
+                "state": "ready", "is_owner": true
+            }),
+            json!({
+                "account_id": "ag-1", "label": "ag-1", "provider": "agy",
+                "state": "ready", "is_owner": true,
+                "agy_quota_groups": [
+                    { "name": "Gemini Models", "buckets": [
+                        { "window": "5h", "remaining_percent": 80 },
+                        { "window": "weekly", "remaining_percent": 90 }
+                    ] }
+                ]
+            }),
+        ];
+        let out = render_accounts_table(&mixed, &[], &Map::new(), &BTreeMap::new(), 0, false);
+        let header = out.lines().next().unwrap();
+        let rc_exp = header.find("RC EXPIRES").expect("RC EXPIRES header");
+        let interp = header.find("INTERPRETER").expect("INTERPRETER header");
+        assert!(interp > rc_exp);
+        assert!(!out.contains("Prompt Interpreter on:"));
+        assert!(!out.contains("Prompt Interpreter:"));
+        assert!(!out.contains("Private Prompt Interpreter"));
+
+        let cx_on = out.lines().find(|l| l.contains("cx-on")).unwrap();
+        let cx_off = out.lines().find(|l| l.contains("cx-off")).unwrap();
+        let cl_1 = out.lines().find(|l| l.contains("cl-1")).unwrap();
+        let ag_1 = out.lines().find(|l| l.contains("ag-1")).unwrap();
+        assert!(cx_on.ends_with("  on"));
+        assert!(cx_off.ends_with("  off"));
+        assert!(cl_1.ends_with("ready"));
+        assert!(ag_1.ends_with("ready"));
+
+        // Non-Codex tables (Claude / Antigravity only) omit the INTERPRETER column entirely.
+        let non_codex =
+            render_accounts_table(&mixed[2..], &[], &Map::new(), &BTreeMap::new(), 0, false);
+        assert!(!non_codex.contains("INTERPRETER"));
     }
 }

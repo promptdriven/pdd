@@ -5,13 +5,11 @@
 use pdd_accounts::cli::auto_switch::{AUTO_BEGIN, AUTO_END};
 use pdd_accounts::cli::import_auth::extract_claude_token;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
-use pdd_accounts::cloud::client::{lease_interpreter_account, InterpreterLeaseRequest};
 use pdd_accounts::cloud::state::{
     managed_codex_auth_path, managed_codex_config_path, read_cloud_accounts_state,
 };
 use pdd_accounts::core::types::base64url_encode;
 use pdd_accounts::leases::{exhaust_cloud_pool_login, ExhaustCloudPoolOptions};
-use pdd_infra::redact::redact_secrets;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -199,32 +197,15 @@ fn route_mock_cloud(
                 "pending_invites": st.pending_invites,
             }),
         ),
-        ("POST", "/v1/accounts/interpreter/lease") => {
-            if let Some(status) = st.fail_lease_status {
-                return (status, st.fail_lease_body.clone().unwrap());
-            }
-            (
-                200,
-                json!({
-                    "state": "leased",
-                    "purpose": "interpreter",
-                    "account": { "label": "work-codex", "interpreter_enabled": true, "runtime_shared": false },
-                    "lease": {
-                        "lease_id": "lease-1",
-                        "delivery_mode": "gateway_grant",
-                        "gateway_url": format!("{origin}/v1/codex-gateway"),
-                        "gateway_bearer_token": "fixture-private-interpreter-grant",
-                        "auto_rotate": false,
-                        "purpose": "interpreter"
-                    }
-                }),
-            )
-        }
         ("POST", "/v1/accounts") => {
             let b = body.cloned().unwrap_or_else(|| json!({}));
             let label = b.get("label").and_then(Value::as_str).unwrap_or("acc");
             let provider = b.get("provider").and_then(Value::as_str).unwrap_or("codex");
             let plan = b.get("plan").and_then(Value::as_str).unwrap_or("pro");
+            let interpreter_enabled = b
+                .get("interpreter_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(existing) = st.accounts.iter_mut().find(|a| {
                 a.get("provider").and_then(Value::as_str) == Some(provider)
                     && a.get("label")
@@ -234,6 +215,9 @@ fn route_mock_cloud(
                 if st.allow_reenrollment {
                     existing["provider_email"] = b["bundle"]["provider_email"].clone();
                     existing["state"] = json!("ready");
+                    if let Some(enabled) = b.get("interpreter_enabled").and_then(Value::as_bool) {
+                        existing["interpreter_enabled"] = json!(enabled);
+                    }
                     return (201, json!({"account": existing, "already_enrolled": true}));
                 }
                 return (
@@ -251,6 +235,7 @@ fn route_mock_cloud(
                 "state": "ready",
                 "is_owner": true,
                 "owner_login": "alice",
+                "interpreter_enabled": interpreter_enabled,
                 "five_hour_used_percent": 12,
                 "weekly_used_percent": 20,
                 "five_hour_reset_at": "2030-01-01T05:00:00.000Z",
@@ -1268,72 +1253,151 @@ fn codex_reenrollment_caches_and_displays_email_while_redacting_tokens() {
 }
 
 #[test]
-fn interpreter_lease_sends_only_codex_selector_and_registers_gateway_grant() {
+fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     let server = MockCloudServer::start();
     let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
     let env = BTreeMap::from([
-        ("HOME".into(), tmp.path().display().to_string()),
-        ("PDD_STATE_DIR".into(), tmp.path().display().to_string()),
+        ("HOME".into(), home.display().to_string()),
+        ("PDD_STATE_DIR".into(), state.display().to_string()),
         ("PDD_ACCOUNTS_URL".into(), server.origin.clone()),
         ("PDD_TOKEN".into(), "fixture-cloud-token".into()),
+        ("PDD_CODEX_BIN".into(), "/nonexistent/codex".into()),
     ]);
-    let request = InterpreterLeaseRequest {
-        label: Some("work-codex"),
-        machine_label: Some("test-machine"),
-        holder_id: Some("test-holder"),
-        ..Default::default()
-    };
-    let reply = lease_interpreter_account(&request, tmp.path(), &env).unwrap();
-    assert_eq!(reply["state"], "leased");
-    assert_eq!(reply["purpose"], "interpreter");
-    assert_eq!(reply["account"]["runtime_shared"], false);
-    assert_eq!(reply["lease"]["purpose"], "interpreter");
-    assert_eq!(reply["lease"]["delivery_mode"], "gateway_grant");
-    assert_eq!(reply["lease"]["auto_rotate"], false);
-    let grant = reply["lease"]["gateway_bearer_token"].as_str().unwrap();
-    assert_eq!(grant, "fixture-private-interpreter-grant");
-    assert!(!redact_secrets(&format!("Grant: {grant}"), &[]).contains(grant));
 
-    for (status, code) in [
-        (403, "interpreter_disabled"),
-        (404, "not_found"),
-        (409, "reauth_required"),
-        (409, "account_paused"),
-        (409, "ambiguous_account_label"),
-        (429, "usage_limit_reached"),
-    ] {
-        let mut detail = json!({"code": code});
-        if status == 429 {
-            detail["cooling_until"] = json!("2030-01-02T03:04:05Z");
-        }
-        {
-            let mut state = server.state.lock().unwrap();
-            state.fail_lease_status = Some(status);
-            state.fail_lease_body = Some(json!({"detail": detail}));
-        }
-        let err = lease_interpreter_account(&request, tmp.path(), &env).unwrap_err();
-        assert_eq!((err.status(), err.code()), (status, code));
-        if status == 429 {
-            assert_eq!(
-                err.payload().unwrap()["cooling_until"],
-                "2030-01-02T03:04:05Z"
-            );
-        }
-    }
-
-    let state = server.state.lock().unwrap();
-    assert_eq!(state.requests.len(), 7);
-    for request in &state.requests {
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/v1/accounts/interpreter/lease");
-        assert_eq!(
-            request.body,
-            Some(json!({
-                "provider": "codex",
-                "label": "work-codex",
-                "machine_label": "test-machine",
-                "holder_id": "test-holder"
-            }))
+    // Non-Codex --no-interpreter fails fast with exit 2 and zero HTTP requests.
+    for cmd in ["accounts.add", "accounts.import"] {
+        let (code, msg) = run_cmd(
+            cmd,
+            &[],
+            vec![
+                ("--provider", AccountsOptionValue::Text("claude".into())),
+                ("--no-interpreter", AccountsOptionValue::Flag(true)),
+            ],
+            tmp.path(),
+            &env,
+            None,
         );
+        assert_eq!(code, 2);
+        assert!(msg.contains("--no-interpreter is only supported for Codex accounts."));
     }
+    assert!(server.state.lock().unwrap().requests.is_empty());
+
+    // Default Codex import sends interpreter_enabled: true and prints the ON notice.
+    let auth1 = tmp.path().join("auth1.json");
+    write_fake_codex_auth(&auth1, "demo@example.com", "acct_demo1", "rt_demo1");
+    let (code1, msg1) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth1.display().to_string()),
+            ),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code1, 0);
+    assert!(msg1.contains(
+        "Prompt Interpreter: ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off demo"
+    ));
+
+    // When Codex accounts are listed, INTERPRETER column shows on/off with no footer line.
+    let (list_code1, list_msg1) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(list_code1, 0);
+    assert!(list_msg1
+        .lines()
+        .next()
+        .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
+    assert!(list_msg1
+        .lines()
+        .any(|l| l.contains("demo") && l.ends_with("  on")));
+    assert!(!list_msg1.contains("Prompt Interpreter on:"));
+    assert!(!list_msg1.contains("Prompt Interpreter:"));
+    assert!(!list_msg1.contains("Private Prompt Interpreter"));
+
+    // Codex import with --no-interpreter sends interpreter_enabled: false and prints OFF notice.
+    let auth2 = tmp.path().join("auth2.json");
+    write_fake_codex_auth(&auth2, "demo2@example.com", "acct_demo2", "rt_demo2");
+    let (code2, msg2) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo2".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth2.display().to_string()),
+            ),
+            ("--no-interpreter", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code2, 0);
+    assert!(msg2
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo2"));
+
+    // With mixed ON/OFF Codex accounts, each row shows its INTERPRETER state (on / off).
+    let (list_code2, list_msg2) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
+    assert_eq!(list_code2, 0);
+    assert!(list_msg2
+        .lines()
+        .any(|l| l.contains("demo") && !l.contains("demo2") && l.ends_with("  on")));
+    assert!(list_msg2
+        .lines()
+        .any(|l| l.contains("demo2") && l.ends_with("  off")));
+    assert!(!list_msg2.contains("Prompt Interpreter on:"));
+    assert!(!list_msg2.contains("Prompt Interpreter:"));
+    assert!(!list_msg2.contains("Private Prompt Interpreter"));
+
+    // Confirm exact enrollment request payloads sent to POST /v1/accounts.
+    {
+        let state = server.state.lock().unwrap();
+        let enroll_posts: Vec<&Value> = state
+            .requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/accounts")
+            .filter_map(|r| r.body.as_ref())
+            .collect();
+        assert_eq!(enroll_posts.len(), 2);
+        assert_eq!(enroll_posts[0]["label"], "demo");
+        assert_eq!(enroll_posts[0]["interpreter_enabled"], true);
+        assert_eq!(enroll_posts[1]["label"], "demo2");
+        assert_eq!(enroll_posts[1]["interpreter_enabled"], false);
+    }
+
+    // Codex re-enrollment (already_enrolled: true) also prints the effective Prompt Interpreter state.
+    server.state.lock().unwrap().allow_reenrollment = true;
+    let auth_re = tmp.path().join("auth-re.json");
+    write_fake_codex_auth(&auth_re, "demo@example.com", "acct_demo1", "rt_demo1_fresh");
+    let (code_re, msg_re) = run_cmd(
+        "accounts.import",
+        &[],
+        vec![
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("demo".into())),
+            (
+                "--from",
+                AccountsOptionValue::Text(auth_re.display().to_string()),
+            ),
+            ("--no-interpreter", AccountsOptionValue::Flag(true)),
+        ],
+        tmp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(code_re, 0);
+    assert!(msg_re.contains("Already enrolled as demo"));
+    assert!(msg_re
+        .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }
