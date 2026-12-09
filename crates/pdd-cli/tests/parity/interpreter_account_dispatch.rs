@@ -105,7 +105,7 @@ fn private_interpreter_test_path(state: &Path) -> String {
     let gh = state.join("gh");
     fs::write(
         &gh,
-        "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then printf 'fixture-interpreter-token\\n'; exit 0; fi\nif [ \"$1\" = api ]; then printf '{\"login\":\"alice\",\"id\":123}\\n'; exit 0; fi\nprintf 'alice 123\\n'\n",
+        "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then printf 'fixture-interpreter-token\\n'; exit 0; fi\nif [ \"$1\" = api ]; then printf 'alice 123\\n'; exit 0; fi\nprintf 'alice 123\\n'\n",
     )
     .unwrap();
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
@@ -268,7 +268,8 @@ fn interpreter_selection_reaches_check_remote_lint_and_direct_dispatch() {
             .env("PDD_PACKAGE_ROOT", &pkg_root)
             .env("PDD_RUNTIME_URL", origin)
             .env("PDD_INTERPRETER_ACCOUNT", env_label)
-            .env("GH_TOKEN", "fixture-interpreter-token")
+            .env_remove("GH_TOKEN")
+            .env_remove("PDD_RUNTIME_TOKEN")
             .env_remove("GH_FORCE_TTY")
             .env("PDD_NO_UPDATE_CHECK", "1")
             .output()
@@ -328,7 +329,8 @@ fn invalid_private_interpreter_selection_stops_before_http() {
             .env("PDD_PACKAGE_ROOT", &pkg_root)
             .env("PDD_RUNTIME_URL", &origin)
             .env("PDD_INTERPRETER_ACCOUNT", label)
-            .env("GH_TOKEN", "fixture-interpreter-token")
+            .env_remove("GH_TOKEN")
+            .env_remove("PDD_RUNTIME_TOKEN")
             .env("PDD_NO_UPDATE_CHECK", "1")
             .output()
             .unwrap();
@@ -499,7 +501,8 @@ fn private_account_bypasses_story_pass_cache_and_offline_commands_ignore_env() {
             .env("PDD_STATE_DIR", state.path())
             .env("PDD_PACKAGE_ROOT", &pkg_root)
             .env("PDD_RUNTIME_URL", &origin)
-            .env("GH_TOKEN", "fixture-interpreter-token")
+            .env_remove("GH_TOKEN")
+            .env_remove("PDD_RUNTIME_TOKEN")
             .env_remove("CI")
             .env_remove("PDD_INTERPRETER_ACCOUNT")
             .env_remove("GH_FORCE_TTY")
