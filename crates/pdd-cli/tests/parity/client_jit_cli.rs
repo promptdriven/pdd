@@ -243,8 +243,6 @@ fn ordinary_commands_never_start_node() {
         &["status", "--json"][..],
         &["lint"][..],
         &["owner", "prompts/calc.prompt.md"][..],
-        &["test", "--files", "user_stories/calc.md"][..],
-        &["test", "--no-jit", "--files", "user_stories/calc.md"][..],
         &["test", "--help"][..],
         &["jit", "--help"][..],
     ] {

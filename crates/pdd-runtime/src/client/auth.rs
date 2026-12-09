@@ -1,107 +1,20 @@
-//! Runtime origin validation, GitHub CLI authentication (`#3742`), identity caching,
-//! and sandbox-aware state-dir resolution (`#3743`).
+//! Runtime origin validation, GitHub CLI token lookup, and sandbox-aware
+//! state-dir resolution (`#3743`).
 
-use pdd_infra::fs_safe::write_atomic;
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{cause_text, remember_secret};
 use pdd_infra::subprocess::{run_direct_command, write_stderr_safe};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_RUNTIME_URL: &str = "https://runtime.promptdriven.ai";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const IDENTITY_CACHE_TTL_SECS: u64 = 3600;
 const GH_TOKEN_TIMEOUT_MS: u64 = 5_000;
-const GH_USER_TIMEOUT_MS: u64 = 5_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeIdentity {
-    login: String,
-    user_id: Option<String>,
-    token: String,
-}
-
-impl RuntimeIdentity {
-    pub fn new(
-        login: impl Into<String>,
-        user_id: Option<String>,
-        token: impl Into<String>,
-    ) -> Self {
-        let token = token.into();
-        if !token.is_empty() {
-            remember_secret(&token);
-        }
-        Self {
-            login: login.into(),
-            user_id,
-            token,
-        }
-    }
-
-    pub fn login(&self) -> &str {
-        &self.login
-    }
-
-    pub fn user_id(&self) -> Option<&str> {
-        self.user_id.as_deref()
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct AuthError {
-    exit_code: i32,
-    message: String,
-}
-
-impl AuthError {
-    pub fn new(exit_code: i32, message: impl Into<String>) -> Self {
-        Self {
-            exit_code,
-            message: message.into(),
-        }
-    }
-
-    pub fn exit_code(&self) -> i32 {
-        self.exit_code
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedIdentityFile {
-    login: String,
-    user_id: Option<String>,
-    cached_at_secs: u64,
-}
-
-pub fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -154,20 +67,6 @@ pub fn validate_origin(raw: &str) -> Result<String, String> {
         origin.push_str(&format!(":{port}"));
     }
     Ok(origin)
-}
-
-pub fn host_key_for_origin(origin: &str) -> String {
-    let host_port = Url::parse(origin)
-        .ok()
-        .and_then(|u| {
-            let host = u.host_str()?.to_string();
-            Some(match u.port() {
-                Some(p) => format!("{host}:{p}"),
-                None => host,
-            })
-        })
-        .unwrap_or_else(|| origin.to_string());
-    utf8_percent_encode(&host_port, NON_ALPHANUMERIC).to_string()
 }
 
 fn realish_path(path: &Path) -> PathBuf {
@@ -370,7 +269,6 @@ fn allocate_sandbox_fallback_state_dir(
         Err(_) => return None,
     }
 
-    // Deterministic path was unsafe (e.g. symlink or foreign owner): allocate fresh private dir.
     let suffix: String = Uuid::new_v4()
         .simple()
         .to_string()
@@ -391,10 +289,7 @@ fn allocate_sandbox_fallback_state_dir(
     None
 }
 
-/// Resolve runtime state directory with `#3743` read-only `$HOME` sandbox fallback:
-/// - Explicit `PDD_STATE_DIR`: respected; exits `2` with actionable guidance if unwritable.
-/// - Default `$HOME/.pdd/runtime`: used unchanged when writable; falls back to private `0700`
-///   `$TMPDIR/pdd-runtime-<uid>` outside the Git repo when `$HOME/.pdd/runtime` is read-only.
+/// Resolve runtime state directory with `#3743` read-only `$HOME` sandbox fallback.
 pub fn resolve_runtime_state_dir(
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
@@ -512,23 +407,13 @@ pub fn resolve_runtime_state_dir(
     }
 }
 
-pub fn resolve_state_dir(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
-    resolve_runtime_state_dir(env, None, true, true).map_err(|(_, msg)| msg)
-}
-
 pub fn repo_state_key(real_root: &Path) -> String {
     let canonical = fs::canonicalize(real_root).unwrap_or_else(|_| real_root.to_path_buf());
     let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
     digest[..16].to_string()
 }
 
-pub enum GhTokenStatus {
-    Token(String),
-    MissingCli,
-    SignedOut,
-}
-
-pub fn read_gh_token_status(env: &BTreeMap<String, String>) -> GhTokenStatus {
+pub fn read_gh_token(env: &BTreeMap<String, String>) -> Option<String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let args = vec!["auth".to_string(), "token".to_string()];
     let out = run_direct_command("gh", &args, &cwd, env, GH_TOKEN_TIMEOUT_MS);
@@ -536,120 +421,14 @@ pub fn read_gh_token_status(env: &BTreeMap<String, String>) -> GhTokenStatus {
         let tok = out.stdout().trim();
         if !tok.is_empty() {
             remember_secret(tok);
-            return GhTokenStatus::Token(tok.to_string());
+            return Some(tok.to_string());
         }
     }
     for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
         if let Some(val) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             remember_secret(val);
-            return GhTokenStatus::Token(val.to_string());
+            return Some(val.to_string());
         }
     }
-    if out.spawn_error_code() == Some("ENOENT") {
-        GhTokenStatus::MissingCli
-    } else {
-        GhTokenStatus::SignedOut
-    }
-}
-
-pub fn read_gh_token(env: &BTreeMap<String, String>) -> Option<String> {
-    match read_gh_token_status(env) {
-        GhTokenStatus::Token(t) => Some(t),
-        _ => None,
-    }
-}
-
-fn read_cached_identity(state_dir: &Path, token_hash: &str) -> Option<(String, Option<String>)> {
-    let path = state_dir
-        .join("identity")
-        .join(format!("{token_hash}.json"));
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 8192 {
-        return None;
-    }
-    let raw = fs::read_to_string(&path).ok()?;
-    let cached: CachedIdentityFile = serde_json::from_str(&raw).ok()?;
-    let now = now_epoch_secs();
-    if now.saturating_sub(cached.cached_at_secs) > IDENTITY_CACHE_TTL_SECS {
-        return None;
-    }
-    if cached.login.trim().is_empty() {
-        return None;
-    }
-    Some((cached.login, cached.user_id))
-}
-
-fn write_cached_identity(state_dir: &Path, token_hash: &str, login: &str, user_id: Option<&str>) {
-    let dir = state_dir.join("identity");
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join(format!("{token_hash}.json"));
-    let record = CachedIdentityFile {
-        login: login.to_string(),
-        user_id: user_id.map(String::from),
-        cached_at_secs: now_epoch_secs(),
-    };
-    if let Ok(json) = serde_json::to_string(&record) {
-        let _ = write_atomic(&path, json.as_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-    }
-}
-
-fn query_gh_user(env: &BTreeMap<String, String>) -> Option<(String, Option<String>)> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let args = vec![
-        "api".to_string(),
-        "user".to_string(),
-        "--jq".to_string(),
-        r#".login + " " + (.id|tostring)"#.to_string(),
-    ];
-    let out = run_direct_command("gh", &args, &cwd, env, GH_USER_TIMEOUT_MS);
-    if out.spawn_error().is_some() || out.exit_code() != Some(0) {
-        return None;
-    }
-    let trimmed = out.stdout().trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.split_whitespace();
-    let login = parts.next()?.to_string();
-    let uid = parts.next().map(String::from);
-    Some((login, uid))
-}
-
-pub fn authenticate(env: &BTreeMap<String, String>) -> Result<RuntimeIdentity, AuthError> {
-    let token = match read_gh_token_status(env) {
-        GhTokenStatus::Token(t) => t,
-        GhTokenStatus::MissingCli => {
-            return Err(AuthError::new(
-                5,
-                "Install the GitHub CLI, then run gh auth login",
-            ));
-        }
-        GhTokenStatus::SignedOut => {
-            return Err(AuthError::new(5, "Run gh auth login"));
-        }
-    };
-    remember_secret(&token);
-    let token_hash = sha256_hex(token.as_bytes())[..16].to_string();
-    let state_dir = resolve_runtime_state_dir(env, None, true, true).ok();
-
-    if let Some(ref sd) = state_dir {
-        if let Some((login, uid)) = read_cached_identity(sd, &token_hash) {
-            return Ok(RuntimeIdentity::new(login, uid, token));
-        }
-    }
-
-    let (login, uid) = query_gh_user(env).unwrap_or_else(|| ("unknown".to_string(), None));
-    if login != "unknown" {
-        if let Some(ref sd) = state_dir {
-            write_cached_identity(sd, &token_hash, &login, uid.as_deref());
-        }
-    }
-    Ok(RuntimeIdentity::new(login, uid, token))
+    None
 }

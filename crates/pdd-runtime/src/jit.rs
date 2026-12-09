@@ -4,6 +4,10 @@
 //! redacting subprocess runner. No other `pdd` command reaches this module.
 
 use crate::client::auth::{read_gh_token, resolve_runtime_state_dir, runtime_origin, sha256_hex};
+use crate::manager::{
+    resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
+    RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
+};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
 use serde_json::Value;
@@ -23,7 +27,7 @@ pub const BRIDGE_RELATIVE_PATH: &str = "runtime-jit/bridge.mjs";
 pub const BRIDGE_OVERRIDE_MISSING_MESSAGE: &str = "PDD_JIT_BRIDGE_PATH does not name a file.";
 pub const BRIDGE_NOT_FOUND_MESSAGE: &str =
     "Client JIT host not found. Install @promptdriven/pdd from npm or set PDD_JIT_BRIDGE_PATH.";
-const EXE_ANCESTOR_LEVELS: usize = 5;
+const EXE_ANCESTOR_LEVELS: usize = 8;
 const NODE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,7 +383,7 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
     }
 
     let root = workspace_root(opts.cwd);
-    let env = child_env(
+    let mut env = child_env(
         req,
         opts.env,
         &root,
@@ -387,6 +391,28 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         runtime_url.as_deref(),
         token.as_deref(),
     );
+    if !opts
+        .env
+        .get("PDD_RUNTIME_CLIENT_PATH")
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        if let Ok(resolved) = resolve_runtime_client(&ResolveOptions {
+            env: opts.env,
+            cwd: opts.cwd,
+            package_root: opts.package_root,
+            current_exe: opts.current_exe,
+            allow_first_run_install: false,
+        }) {
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_DIR_ENV.to_string(),
+                resolved.dir.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                RESOLVED_RUNTIME_CLIENT_SOURCE_ENV.to_string(),
+                resolved.source.as_str().to_string(),
+            );
+        }
+    }
     let spawned = Command::new(&node)
         .arg(&bridge)
         .arg(req.command.as_str())

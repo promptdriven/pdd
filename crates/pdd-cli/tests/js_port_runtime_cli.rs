@@ -6,6 +6,9 @@
 //! Every hosted call goes to a loopback fake runtime (`PDD_RUNTIME_URL`).
 #![allow(dead_code, unused_imports)]
 
+#[path = "common/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -139,12 +142,9 @@ where
                     .to_string();
                 let (status, reply) = match (method.as_str(), path.as_str()) {
                     ("GET", "/v1/capacity") => ("200 OK", json!({"ok": true, "features": []})),
-                    ("POST", "/v1/lint") => (
-                        "200 OK",
-                        json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                            "result": {"problems_complete": true, "capabilities_complete": true},
-                            "usage": {"calls": 0, "accounting_complete": true}}),
-                    ),
+                    ("POST", "/v1/lint") => {
+                        ("200 OK", mock_lint::passing_lint_job_from_body(&rid, &body))
+                    }
                     ("POST", "/v1/check") => {
                         let (state, checks) = check(&doc);
                         let failed: Vec<Value> = checks
@@ -329,7 +329,7 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
             coverage,
             json!([
                 {"criterion_id": "AC1", "check_count": 1, "exit_code_only": false},
-                {"criterion_id": "AC2", "check_count": 2, "exit_code_only": true}
+                {"criterion_id": "AC2", "check_count": 1, "exit_code_only": true}
             ]),
             "{out}"
         );
@@ -347,7 +347,10 @@ fn test_json_and_read_keep_prompt_tests_lines_and_criterion_coverage() {
         assert_eq!(parse_json(&out)["rows"][0]["criterion_coverage"], coverage);
         let (code, text, _) = pdd(repo.path(), &sb, &origin, &["test", "--read", &batch]);
         assert_eq!(code, exit);
-        assert!(text.contains("Prompt tests: "), "{text}");
+        assert!(
+            text.contains("Prompt tests (calc): ") || text.contains("Prompt tests: "),
+            "{text}"
+        );
         assert!(!text.contains("Runtime check"), "{text}");
         assert_eq!(
             check_posts(&seen).len(),
@@ -734,12 +737,35 @@ fn target_both_keeps_interpreter_exit_when_no_rows_come_back() {
         &["test", "--target", "both", "demo"],
     );
     assert!(!matches!(code, 0 | 1), "{code}: {out}\n{err}");
-    // Note: an unreachable runtime also leaks the interpreter JSON onto stdout first
-    // (Rust gap, check/outcome.rs emit_unreachable_runtime_outcome ignores suppress_stdout).
     assert!(out.lines().any(|l| l.starts_with("Target both: ")), "{out}");
     assert!(
-        out.contains(&format!("did not report results (exit {code})")),
+        out.contains("interpreter not run") && out.contains("ECONNREFUSED"),
         "{out}"
+    );
+    // And when the interpreter fails before emitting any rows (no gh auth), `--target both`
+    // still preserves the interpreter exit code and prints the no-results notice.
+    let no_auth_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["test", "--target", "both", "demo"])
+        .current_dir(root.path())
+        .env("HOME", &sb.home)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", CLOSED)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("PDD_RUNTIME_TOKEN")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let no_auth_code = no_auth_out.status.code().unwrap_or(1);
+    let no_auth_stdout = String::from_utf8_lossy(&no_auth_out.stdout);
+    assert!(
+        !matches!(no_auth_code, 0 | 1),
+        "{no_auth_code}: {no_auth_stdout}"
+    );
+    assert!(
+        no_auth_stdout.contains(&format!("did not report results (exit {no_auth_code})")),
+        "{no_auth_stdout}"
     );
 }
 
@@ -1720,10 +1746,7 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
         if r.path == "/v1/lint" {
             return (
                 200,
-                json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                "result": {"problems_complete": true, "capabilities_complete": true},
-                "usage": {"calls": 0, "accounting_complete": true}})
-                .to_string(),
+                mock_lint::passing_lint_job_from_body(&rid, r.body.as_bytes()).to_string(),
             );
         }
         if r.path != "/v1/check" {

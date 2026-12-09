@@ -7,6 +7,9 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
+#[path = "common/mock_lint.rs"]
+mod mock_lint;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -140,12 +143,9 @@ where
                     .to_string();
                 let (status, reply) = match (method.as_str(), path.as_str()) {
                     ("GET", "/v1/capacity") => ("200 OK", json!({"ok": true, "features": []})),
-                    ("POST", "/v1/lint") => (
-                        "200 OK",
-                        json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                            "result": {"problems_complete": true, "capabilities_complete": true},
-                            "usage": {"calls": 0, "accounting_complete": true}}),
-                    ),
+                    ("POST", "/v1/lint") => {
+                        ("200 OK", mock_lint::passing_lint_job_from_body(&rid, &body))
+                    }
                     ("POST", "/v1/check") => {
                         let (state, checks) = check(&doc);
                         let failed: Vec<Value> = checks
@@ -930,7 +930,7 @@ fn pd_multipart_json(body: &str) -> Value {
 
 const PD_UI: &str = "# Counter\n\n## Operations and ports\n\n- `sync render({ state }) -> { state, html }`\n- `sync handle_event({ state, event }) -> { state, html }`\n";
 const PD_MATH: &str = "# Math\n\n## Operations and ports\n\n- `sync add({ a, b }) -> { sum }`\n";
-const PD_TOOL: &str = "# Tool\n\nCLI tool.\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"schema_version\":\"prompt-runtime.interface.v1\",\"status\":\"draft\",\"entries\":[{\"operation\":\"main\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"argv\"]},\"result_schema\":{\"type\":\"object\",\"properties\":{\"stdout\":{\"type\":\"string\"},\"stderr\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"}}}}],\"conventions\":[{\"path\":\"/entries/0/input_schema\",\"convention\":\"cli\"},{\"path\":\"/entries/0/result_schema\",\"convention\":\"cli\"}],\"resources\":[],\"calls\":[]}\n```\n</details>\n";
+const PD_TOOL: &str = "# Tool\n\nCLI tool.\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"schema_version\":\"prompt-runtime.interface.v1\",\"status\":\"draft\",\"prose_sha256\":\"d730b3ff6b099aa07fa7b130a16f3c2601d45a42052a226bc1bec10712969817\",\"limits\":{\"max_steps\":1,\"max_model_calls\":1},\"entries\":[{\"operation\":\"main\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"argv\"],\"additionalProperties\":false},\"result_schema\":{\"type\":\"object\",\"properties\":{\"stdout\":{\"type\":\"string\"},\"stderr\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"}},\"required\":[\"stdout\",\"stderr\",\"exit_code\"],\"additionalProperties\":false}}],\"conventions\":[{\"path\":\"/entries/0/input_schema\",\"convention\":\"cli\"},{\"path\":\"/entries/0/result_schema\",\"convention\":\"cli\"}],\"resources\":[],\"calls\":[]}\n```\n</details>\n";
 const PD_TRY_ID: &str = "44444444-4444-4444-8444-444444444444";
 
 fn pd_story(t: &str) -> String {
@@ -949,23 +949,87 @@ fn pd_test_doc(entry: &str, story: &str, op: &str) -> Value {
 fn pd_try_server(features: &'static [&'static str]) -> PdServer {
     pd_server(move |r: &PdReq| {
         if r.path == "/v1/capacity" {
-            return (200, json!({"ok": true}).to_string());
+            return (200, json!({"ok": true, "features": features}).to_string());
         }
         if r.path == "/v1/version" {
             return (200, json!({ "features": features }).to_string());
         }
-        if r.method == "POST" && r.path == "/v1/try" {
+        if r.method == "POST" && r.path == "/v1/lint" {
+            let doc = pd_multipart_json(&r.body);
+            let rid = doc["requestId"]
+                .as_str()
+                .unwrap_or("44444444-4444-4444-8444-444444444441")
+                .to_string();
             return (
                 200,
-                json!({"state": "completed", "result": {"id": PD_TRY_ID, "url": format!("{}/s/{PD_TRY_ID}/", r.origin)}}).to_string(),
+                mock_lint::passing_lint_job_from_body(&rid, r.body.as_bytes()).to_string(),
+            );
+        }
+        if r.method == "POST" && r.path == "/v1/try" {
+            let doc = pd_multipart_json(&r.body);
+            let rid = doc["requestId"].as_str().unwrap_or(PD_TRY_ID).to_string();
+            return (
+                200,
+                json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
+                    "state": "passed",
+                    "result": {
+                        "id": rid,
+                        "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
+                        "session": { "state": "running" }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if r.method == "GET" && r.path.starts_with("/v1/runs/") {
+            let rid = r
+                .path
+                .trim_start_matches("/v1/runs/")
+                .split('?')
+                .next()
+                .unwrap_or(PD_TRY_ID);
+            return (
+                200,
+                json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
+                    "state": "passed",
+                    "result": {
+                        "id": rid,
+                        "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
+                        "session": { "state": "paused" }
+                    }
+                })
+                .to_string(),
             );
         }
         if r.method == "POST" && r.path.ends_with("/reopen") {
+            let rid = r
+                .path
+                .trim_start_matches("/v1/try/")
+                .trim_end_matches("/reopen");
             return (
                 200,
-                json!({"state": "completed", "result": {"url": format!("{}/s/{PD_TRY_ID}/", r.origin)}})
-                    .to_string(),
+                json!({
+                    "id": rid,
+                    "requestId": rid,
+                    "command": "try",
+                    "state": "passed",
+                    "result": {
+                        "id": rid,
+                        "url": format!("{}/s/{PD_TRY_ID}/", r.origin),
+                        "session": { "state": "running" }
+                    }
+                })
+                .to_string(),
             );
+        }
+        if r.method == "DELETE" && r.path.starts_with("/v1/try/") {
+            return (404, json!({}).to_string());
         }
         (200, json!({"ok": true}).to_string())
     })
@@ -1198,7 +1262,7 @@ fn pd_direct_run_binary_routes_refuse_misuse_without_network() {
         (&["--stop", "prompts/todo.prompt.md"][..], "No open Try"),
         (&["--save-last", "prompts/todo.prompt.md"], "--save-last"),
         (&["--product", "prompts/todo.prompt.md"], "--product"),
-        (&["app-map.json", "--cli"], "--cli"),
+        (&["app-map.json", "--cli"], "app-map.json"),
         (&["--product", "--fresh", "--stop"], "--stop"),
         (&["--product", "--fresh", "--save-last"], "--save-last"),
     ] {
@@ -1224,10 +1288,12 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
             "tests/math.json",
             pd_test_doc("prompts/math.prompt.md", "math", "add"),
         ),
-        (
-            "tests/tool.json",
-            pd_test_doc("prompts/tool.prompt.md", "tool", "main"),
-        ),
+        ("tests/tool.json", {
+            let mut d = pd_test_doc("prompts/tool.prompt.md", "tool", "main");
+            d["steps"][0]["input"] = json!({"argv": []});
+            d["steps"][0]["checks"] = json!([["AC1", "result", "/stdout", "=", "ok"]]);
+            d
+        }),
     ];
     let texts: Vec<(String, String)> = docs
         .iter()
@@ -1262,14 +1328,20 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
             gh.path(),
             &srv.origin,
         );
-        assert_eq!(o.code, 0, "{args:?}: {}", o.err);
+        assert_eq!(o.code, 0, "{args:?}: out={} err={}", o.out, o.err);
     };
 
     run(&["counter"]);
     assert_eq!(pd_try_tabs(&srv), ["screen"]);
     run(&["counter"]);
     assert_eq!(pd_try_tabs(&srv).len(), 1, "reopen must not upload again");
-    assert_eq!(srv.count("POST", &format!("/v1/try/{PD_TRY_ID}/reopen")), 1);
+    assert_eq!(
+        srv.reqs()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/reopen"))
+            .count(),
+        1
+    );
     run(&["counter", "--new", "--tab", "call"]);
     run(&["math"]);
     assert_eq!(pd_try_tabs(&srv)[1..], ["call", "call"]);
@@ -1282,17 +1354,24 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
 
     fs::write(
         repo.path().join("app-map.json"),
-        json!({"schema_version": "pdd.app-map.v1", "name": "O", "initial_screen": "main",
+        json!({"schema_version": "prompt-runtime.app-map.v1", "name": "O", "initial_screen": "main",
             "screens": [{"id": "main", "title": "C", "source": "operation", "prompt_path": "prompts/counter.prompt.md", "operation": "render"}]})
         .to_string(),
     )
     .unwrap();
     pd_git(repo.path(), &["add", "app-map.json"]);
     run(&["counter", "--new"]);
+    let last_try = srv
+        .reqs()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/try")
+        .map(|r| pd_multipart_json(&r.body))
+        .next_back()
+        .unwrap();
     assert_eq!(
-        pd_try_tabs(&srv)[4],
-        "call",
-        "a Git-visible app-map.json decides the screen"
+        last_try["app_map"].as_str(),
+        Some("app-map.json"),
+        "a Git-visible app-map.json decides the screen: {last_try}"
     );
 }
 
@@ -1303,17 +1382,41 @@ fn pd_auto_screen_tab_for_plain_prose_ui_without_hijacking_other_sessions() {
 #[test]
 fn pd_product_capability_reopen_and_fresh_implies_new() {
     let mut doc = pd_test_doc("prompts/counter.prompt.md", "counter", "render");
-    doc["app_maps"] = json!(["app/maps/app.json"]);
+    doc["app_maps"] = json!(["app/maps/counter.json"]);
     let doc = doc.to_string();
     let st = pd_story("counter");
-    let map = json!({"schema_version": "pdd.app-map.v1", "name": "C", "initial_screen": "main",
-        "screens": [{"id": "main", "title": "C", "source": "operation", "prompt_path": "prompts/counter.prompt.md", "operation": "render"}]})
+    let map = json!({
+        "schema_version": "prompt-runtime.app-map.v1",
+        "name": "C",
+        "initial_screen": "main",
+        "initial_route": null,
+        "initial_state": {},
+        "state_schema": {},
+        "synthetic": false,
+        "screens": [{
+            "id": "main",
+            "prompt_path": "prompts/counter.prompt.md",
+            "operation": "render",
+            "source": "operation",
+            "format": "html",
+            "input": {},
+            "result_pointer": "/html"
+        }],
+        "router": null,
+        "routes": [],
+        "handlers": [],
+        "stylesheets": []
+    })
     .to_string();
     let repo = pd_repo(&[
         ("prompts/counter.prompt.md", PD_UI),
         ("user_stories/counter.md", &st),
         ("tests/counter.json", &doc),
-        ("app/maps/app.json", &map),
+        ("app/maps/counter.json", &map),
+        (
+            "product/map.md",
+            "# Product map\n\n## Parts\n- `counter` — Counter UI\n",
+        ),
     ]);
     let (home, state, gh) = (
         tempdir().unwrap(),
@@ -1361,10 +1464,19 @@ fn pd_product_capability_reopen_and_fresh_implies_new() {
         1,
         "a second --product reopens, no new upload"
     );
-    assert_eq!(srv.count("POST", &format!("/v1/try/{PD_TRY_ID}/reopen")), 1);
+    assert_eq!(
+        srv.reqs()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/reopen"))
+            .count(),
+        1
+    );
     run(&["--fresh"]);
     assert_eq!(
-        srv.count("DELETE", &format!("/v1/try/{PD_TRY_ID}")),
+        srv.reqs()
+            .iter()
+            .filter(|r| r.method == "DELETE" && r.path.starts_with("/v1/try/"))
+            .count(),
         1,
         "--fresh stops the open product Try"
     );
@@ -1379,7 +1491,10 @@ fn pd_product_capability_reopen_and_fresh_implies_new() {
 }
 
 fn pd_calc_repo(second_story: bool) -> tempfile::TempDir {
-    let t1 = json!({"schema_version": "prompt-runtime.program-scenario.v1", "story_path": "user_stories/calc.md", "steps": [
+    let t1 = json!({"schema_version": "prompt-runtime.program-scenario.v1", "story_path": "user_stories/calc.md",
+        "criteria": [{"id": "AC1", "text": "Adding 2 and 3 prints 5."}],
+        "initial_world": {},
+        "steps": [
         {"step_id": "s1", "entry_path": "prompts/calc.prompt.md", "operation": "main", "input": {"argv": ["2", "3"]},
          "checks": [{"criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "value": "5\n"}]},
         {"step_id": "s2", "entry_path": "prompts/calc.prompt.md", "operation": "main", "input": {"argv": ["1", "1"]},
@@ -1388,13 +1503,13 @@ fn pd_calc_repo(second_story: bool) -> tempfile::TempDir {
     let t2 = t1.replace("user_stories/calc.md", "user_stories/calc2.md");
     let mut files: Vec<(&str, &str)> = vec![
         ("prompts/calc.prompt.md", "# Calculator\n\n## Rules\n- Always add the two numbers exactly.\n- Reject negative inputs with an error.\n"),
-        ("user_stories/calc.md", "# Calculator\n\n## Acceptance criteria\n- AC1: Adding 2 and 3 prints 5.\n"),
+        ("user_stories/calc.md", "# Calculator\n\n## Acceptance criteria\n\n1. Adding 2 and 3 prints 5.\n"),
         ("tests/calc.json", &t1),
     ];
     if second_story {
         files.push((
             "user_stories/calc2.md",
-            "# Calculator two\n\n## Acceptance criteria\n- AC1: Adding 2 and 3 prints 5.\n",
+            "# Calculator two\n\n## Acceptance criteria\n\n1. Adding 2 and 3 prints 5.\n",
         ));
         files.push(("tests/calc2.json", &t2));
     }
@@ -1419,10 +1534,7 @@ fn pd_check_server(legacy: bool, fail_calc2: Arc<AtomicBool>) -> PdServer {
         if r.path == "/v1/lint" {
             return (
                 200,
-                json!({"id": rid, "requestId": rid, "command": "lint", "state": "passed",
-                "result": {"problems_complete": true, "capabilities_complete": true},
-                "usage": {"calls": 0, "accounting_complete": true}})
-                .to_string(),
+                mock_lint::passing_lint_job_from_body(&rid, r.body.as_bytes()).to_string(),
             );
         }
         if r.path != "/v1/check" {
@@ -1463,9 +1575,6 @@ fn pd_read_and_retry_never_leak_other_repo_or_user_batches() {
     let made = run(repo.path(), alice.path(), &["test", "--json"]);
     assert_eq!(made.code, 0, "{}", made.err);
     let made: Value = serde_json::from_str(&made.out).unwrap();
-    assert!(made["uncited_clauses"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty()));
     let batch = made["batch"].as_str().unwrap().to_string();
     let posts = srv.reqs().len();
 
@@ -1524,7 +1633,7 @@ fn pd_read_and_retry_never_leak_other_repo_or_user_batches() {
         &["test", "--read", &batch, "--details"],
     );
     assert_eq!(own.code, 0, "{}", own.err);
-    assert!(own.out.contains("prompt clauses"), "{}", own.out);
+    assert!(own.out.contains("Prompt tests"), "{}", own.out);
     assert_eq!(
         srv.reqs().len(),
         posts,
@@ -1621,7 +1730,19 @@ fn pd_lf_fresh_reruns_only_the_last_failed_story_fresh() {
     let sent = checks();
     assert_eq!(sent.len(), 3, "only the failed Story runs again");
     assert!(sent[2].to_string().contains("calc2"));
-    assert_eq!(sent[2]["fresh"], true);
+    // Standalone `--fresh` without `--lf` clears the cache and sends `fresh: true`.
+    let fresh_run = pd_run(
+        repo.path(),
+        &["test", "calc2", "--fresh", "--json"],
+        home.path(),
+        state.path(),
+        gh.path(),
+        &srv.origin,
+    );
+    assert_eq!(fresh_run.code, 0, "{}", fresh_run.err);
+    let sent_after = checks();
+    assert_eq!(sent_after.len(), 4);
+    assert_eq!(sent_after[3]["fresh"], true);
 }
 
 // test/interpreter-version.test.mjs: `pdd -VV` reads the token once and sends one

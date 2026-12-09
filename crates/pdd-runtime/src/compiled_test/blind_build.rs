@@ -10,11 +10,11 @@ use super::exact_json::{
 };
 use super::transports::{build_http_request, run_cli_step, HttpSession, TransportOutcome};
 use super::{execute_code_test_report, write_local_report, CodeTestOptions, RecordedRunEntry};
-use crate::client::archive::{capture_source, CaptureSourceOptions};
 use crate::client::auth::sha256_hex;
 use chrono::Utc;
-use pdd_core::discovery::{DiscoveredProject, MatchedTest};
+use pdd_core::discovery::{prompt_markdown_targets, read_prompt, DiscoveredProject, MatchedTest};
 use pdd_infra::git::git_root;
+use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::subprocess::{run_command_with_stdin, write_stderr_safe, write_stdout_epipe_safe};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,22 +233,8 @@ fn is_code_header(text: &str) -> bool {
 fn packet_files(
     root: &Path,
     selected: &[MatchedTest],
-    _found: &DiscoveredProject,
+    found: &DiscoveredProject,
 ) -> Vec<PacketFile> {
-    let test_paths: Vec<String> = selected.iter().map(|t| t.path().to_string()).collect();
-    let captured = match capture_source(
-        root,
-        &CaptureSourceOptions {
-            tests: Some(&test_paths),
-            extra_paths: &[],
-            extra_files: &[],
-            app_map: None,
-            exclude_fixture_projects: false,
-        },
-    ) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
     let mut skip: HashSet<&str> = HashSet::new();
     for t in selected {
         skip.insert(t.path());
@@ -256,9 +242,53 @@ fn packet_files(
             skip.insert(sp);
         }
     }
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut paths: BTreeSet<String> = BTreeSet::new();
-    for f in captured.sources() {
-        paths.insert(f.path().to_string());
+    for t in selected {
+        if let Some(steps) = t
+            .doc()
+            .and_then(|d| d.get("steps"))
+            .and_then(Value::as_array)
+        {
+            for s in steps {
+                if let Some(ep) = s.get("entry_path").and_then(Value::as_str) {
+                    if paths.insert(ep.to_string()) {
+                        queue.push_back(ep.to_string());
+                    }
+                }
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if !cur.ends_with(".prompt.md") {
+            continue;
+        }
+        if let Ok(pr) = read_prompt(root, found.visible_set(), &cur, found.workspace()) {
+            for dep in prompt_markdown_targets(pr.text(), &cur, found.visible_set()) {
+                if paths.insert(dep.clone()) {
+                    queue.push_back(dep);
+                }
+            }
+            if let Some(calls) = pr
+                .interface_obj()
+                .and_then(|o| o.get("calls"))
+                .and_then(Value::as_array)
+            {
+                let dir = posix_dirname(&cur);
+                for c in calls {
+                    if let Some(t) = c.get("target").and_then(Value::as_str) {
+                        let dep = if t.starts_with("prompts/") {
+                            t.to_string()
+                        } else {
+                            join_posix(dir, t)
+                        };
+                        if found.visible_set().contains(&dep) && paths.insert(dep.clone()) {
+                            queue.push_back(dep);
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut out = Vec::new();
     for path in paths {

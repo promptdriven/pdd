@@ -1,0 +1,968 @@
+// Prompt: prompts/cli/runtime-seam.prompt.md
+
+//! Thin Rust delegation bridge to `@promptdriven/runtime-client` via `runtime-jit/runtime-runner.mjs`.
+//!
+//! Routes all hosted Prompt Runtime commands (`pdd test`, `pdd lint --remote`,
+//! `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, `pdd jobs`, `saved_evidence`, and `--request`)
+//! through the single managed `@promptdriven/runtime-client@2.2.0+` package while preserving
+//! secret redaction, clean exit codes, and server-hinted non-blocking refresh.
+
+use crate::client::auth::CLIENT_VERSION;
+use crate::jit::{check_node, NodeCheck, NODE_REQUIRED_MESSAGE};
+use crate::manager::{
+    resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
+    RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
+};
+use pdd_core::discovery::discover_project;
+use pdd_core::scenario::{compile_scenario_text, needs_scenario_compile};
+use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+use pdd_infra::git::git_root;
+use pdd_infra::redact::redact_secrets;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+
+pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
+pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
+const EXE_ANCESTOR_LEVELS: usize = 8;
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckOptions {
+    pub lint_only: bool,
+    pub local_only: bool,
+    pub remote: bool,
+    pub emit_v1: bool,
+    pub write: bool,
+    pub bind_criteria: bool,
+    pub affected: bool,
+    pub journeys: Option<Option<String>>,
+    pub files: bool,
+    pub explain_bindings: bool,
+    pub read: Option<Option<String>>,
+    pub retry: Option<String>,
+    pub reconcile: Option<String>,
+    pub reconcile_stale: bool,
+    pub last_failed: bool,
+    pub fresh: bool,
+    pub cache_clear: bool,
+    pub details: bool,
+    pub json: bool,
+    pub max_calls: Option<u64>,
+    pub max_total_calls: Option<u64>,
+    pub timeout_secs: Option<u64>,
+    pub batch_timeout_secs: Option<u64>,
+    pub maintenance_timeout_secs: Option<u64>,
+    pub fail_fast: bool,
+    pub no_restart_replacement: bool,
+    pub app_map: Option<String>,
+    pub poll_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveLocalOptions {
+    pub enabled: bool,
+    pub command_manifest: Option<String>,
+    pub allow_live_writes: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckOptionsExt {
+    pub base: CheckOptions,
+    pub retry_unresolved: Option<String>,
+    pub live_local: LiveLocalOptions,
+    pub skip_auto_reconcile: bool,
+    pub suppress_stdout: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TryOptions {
+    pub tab: Option<String>,
+    pub new_session: bool,
+    pub fresh: bool,
+    pub cli: bool,
+    pub shell: bool,
+    pub serve: Option<u16>,
+    pub page: bool,
+    pub stop: bool,
+    pub save_last: bool,
+    pub product: bool,
+    pub parts: Option<String>,
+    pub journey: Option<String>,
+    pub app_map: Option<String>,
+    pub max_calls: Option<u64>,
+    pub maintenance_timeout_secs: Option<u64>,
+    pub fail_fast: bool,
+    pub no_open: bool,
+    pub no_wait: bool,
+    pub agent: Option<String>,
+    pub data_file: Option<String>,
+    pub show_data: bool,
+    pub quiet: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServeOptions {
+    pub allow_origins: Option<String>,
+    pub trust_proxy: bool,
+    pub serve_token: Option<String>,
+    pub serve_header: Option<String>,
+    pub explicit_port: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TryOptionsExt {
+    pub base: TryOptions,
+    pub serve_options: ServeOptions,
+    pub live_local: LiveLocalOptions,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedStoryEvidenceInput<'a> {
+    pub root: &'a Path,
+    pub comparison_root: Option<&'a Path>,
+    pub any_root: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedStoryEvidenceRow {
+    pub story: String,
+    pub pass: bool,
+    pub current: bool,
+    pub result: String,
+    #[serde(default)]
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CapturedSourceSummary {
+    pub sha256: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedStoryEvidenceReply {
+    pub stories: Vec<SavedStoryEvidenceRow>,
+    pub warnings: Vec<String>,
+}
+
+pub fn is_valid_uuid(s: &str) -> bool {
+    uuid::Uuid::parse_str(s.trim()).is_ok()
+}
+
+pub fn exit_for(state: &str) -> i32 {
+    match state {
+        "passed" => 0,
+        "failed" => 1,
+        "refused" => 4,
+        "not_run" | "not run" => 5,
+        _ => 3,
+    }
+}
+
+fn write_err(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
+
+fn forward_lines<R: Read, W: Write>(reader: R, mut writer: W) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = redact_secrets(&String::from_utf8_lossy(&buf), &[]);
+                if writer
+                    .write_all(line.as_bytes())
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    let _ = io::copy(&mut reader, &mut io::sink());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn locate_runtime_runner(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = env
+        .get(RUNTIME_RUNNER_PATH_ENV)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw);
+        let full = if p.is_absolute() { p } else { cwd.join(p) };
+        if full.is_file() {
+            return Ok(full);
+        }
+        return Err("PDD_RUNTIME_RUNNER_PATH does not name a file.".to_string());
+    }
+    if let Some(root) = package_root {
+        let cand = root.join(RUNTIME_RUNNER_RELATIVE_PATH);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    if let Some(env_root) = env
+        .get("PDD_PACKAGE_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let cand = Path::new(env_root).join(RUNTIME_RUNNER_RELATIVE_PATH);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    if let Some(exe) = current_exe {
+        let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        for dir in canon.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
+            let cand = dir.join(RUNTIME_RUNNER_RELATIVE_PATH);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(
+        "PDD runtime runner (runtime-jit/runtime-runner.mjs) not found. Reinstall @promptdriven/pdd from npm."
+            .to_string(),
+    )
+}
+
+struct BridgeEnv {
+    node: PathBuf,
+    runner: PathBuf,
+    child_env: BTreeMap<String, String>,
+}
+
+fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(root) = git_root(cwd) else {
+        return out;
+    };
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let Ok(found) = discover_project(&real_root, false) else {
+        return out;
+    };
+    for test in found.tests() {
+        let ReadStatus::Ok(raw_bytes) =
+            read_regular_bytes(&real_root, test.path(), DEFAULT_MAX_FILE_BYTES, false)
+        else {
+            continue;
+        };
+        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+            continue;
+        };
+        let Ok(raw_doc) = serde_json::from_str::<Value>(&raw_text) else {
+            continue;
+        };
+        // Only compile Short JSON (not already-canonical v1 scenarios) so authored
+        // v1 scenarios preserve their exact criterion IDs (e.g. AC1/AC2).
+        if raw_doc.get("schema_version").and_then(Value::as_str)
+            == Some("prompt-runtime.program-scenario.v1")
+            || !needs_scenario_compile(&raw_doc)
+        {
+            continue;
+        }
+        let story_source = test.story_path().and_then(|sp| {
+            found.visible_set().contains(sp).then(|| {
+                match read_regular_bytes(&real_root, sp, DEFAULT_MAX_FILE_BYTES, false) {
+                    ReadStatus::Ok(b) => String::from_utf8(b).ok(),
+                    _ => None,
+                }
+            })?
+        });
+        if let Ok(compiled) = compile_scenario_text(
+            &raw_text,
+            test.path(),
+            test.story_path(),
+            story_source.as_deref(),
+        ) {
+            if compiled.refusal().is_none() {
+                let abs = real_root.join(test.path());
+                out.insert(
+                    abs.to_string_lossy().into_owned(),
+                    Value::String(compiled.text().to_string()),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn prepare_bridge(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    allow_first_run_install: bool,
+) -> Result<BridgeEnv, (i32, String)> {
+    let mut lookup_env;
+    let node_env = if env.contains_key("PATH") {
+        env
+    } else {
+        lookup_env = env.clone();
+        if let Ok(sys_path) = std::env::var("PATH") {
+            lookup_env.insert("PATH".to_string(), sys_path);
+        }
+        &lookup_env
+    };
+    let node = match check_node(node_env) {
+        NodeCheck::Supported { path, .. } => path,
+        NodeCheck::Missing | NodeCheck::TooOld { .. } => {
+            return Err((
+                5,
+                format!("Prompt Runtime commands require Node.js 22+. {NODE_REQUIRED_MESSAGE}"),
+            ));
+        }
+    };
+    let current_exe = std::env::current_exe().ok();
+    let package_root = env
+        .get("PDD_PACKAGE_ROOT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let runner = locate_runtime_runner(env, cwd, package_root.as_deref(), current_exe.as_deref())
+        .map_err(|msg| (5, msg))?;
+
+    let resolved = resolve_runtime_client(&ResolveOptions {
+        env,
+        cwd,
+        package_root: package_root.as_deref(),
+        current_exe: current_exe.as_deref(),
+        allow_first_run_install,
+    })
+    .map_err(|e| (5, e.message()))?;
+
+    let mut child_env = env.clone();
+    child_env.insert(
+        RESOLVED_RUNTIME_CLIENT_DIR_ENV.to_string(),
+        resolved.dir.to_string_lossy().into_owned(),
+    );
+    child_env.insert(
+        RESOLVED_RUNTIME_CLIENT_SOURCE_ENV.to_string(),
+        resolved.source.as_str().to_string(),
+    );
+    Ok(BridgeEnv {
+        node,
+        runner,
+        child_env,
+    })
+}
+
+fn secs_to_minutes_json(secs: u64) -> Value {
+    if secs.is_multiple_of(60) {
+        Value::Number((secs / 60).into())
+    } else {
+        serde_json::Number::from_f64(secs as f64 / 60.0)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::Number(1.into()))
+    }
+}
+
+fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Option<String>) {
+    let o = &ext.base;
+    let mut map = Map::new();
+    let mut extra_word: Option<String> = None;
+
+    if o.lint_only {
+        map.insert("--lint".to_string(), Value::Bool(true));
+    }
+    if o.local_only {
+        map.insert("--local".to_string(), Value::Bool(true));
+    }
+    if o.remote {
+        map.insert("--remote".to_string(), Value::Bool(true));
+    }
+    if o.emit_v1 {
+        map.insert("--emit-v1".to_string(), Value::Bool(true));
+    }
+    if o.write {
+        map.insert("--write".to_string(), Value::Bool(true));
+    }
+    if o.bind_criteria {
+        map.insert("--bind-criteria".to_string(), Value::Bool(true));
+    }
+    if o.affected {
+        map.insert("--affected".to_string(), Value::Bool(true));
+    }
+    if let Some(ref j) = o.journeys {
+        map.insert("--journeys".to_string(), Value::Bool(true));
+        if let Some(name) = j.as_ref().filter(|s| !s.is_empty()) {
+            extra_word = Some(name.clone());
+        }
+    }
+    if o.files {
+        map.insert("--files".to_string(), Value::Bool(true));
+    }
+    if o.explain_bindings {
+        map.insert("--explain-bindings".to_string(), Value::Bool(true));
+    }
+    if let Some(ref r) = o.read {
+        match r {
+            Some(id) if !id.is_empty() => {
+                map.insert("--read".to_string(), Value::String(id.clone()));
+            }
+            _ => {
+                map.insert("--read".to_string(), Value::Bool(true));
+            }
+        }
+    }
+    if let Some(ref retry) = o.retry {
+        map.insert("--retry".to_string(), Value::String(retry.clone()));
+    }
+    if let Some(ref retry_u) = ext.retry_unresolved {
+        map.insert(
+            "--retry-unresolved".to_string(),
+            Value::String(retry_u.clone()),
+        );
+    }
+    if let Some(ref rec) = o.reconcile {
+        map.insert("--reconcile".to_string(), Value::String(rec.clone()));
+    }
+    if o.reconcile_stale {
+        map.insert("--reconcile-stale".to_string(), Value::Bool(true));
+    }
+    if o.last_failed {
+        map.insert("--lf".to_string(), Value::Bool(true));
+    }
+    // In @promptdriven/runtime-client, `--cache-clear` skips `--lf` filtering;
+    // when `--lf` is active, pass `--lf` so only last-failed stories rerun.
+    if (o.fresh && !o.last_failed) || o.cache_clear {
+        map.insert("--cache-clear".to_string(), Value::Bool(true));
+    }
+    if o.details {
+        map.insert("--details".to_string(), Value::Bool(true));
+    }
+    if o.json {
+        map.insert("--json".to_string(), Value::Bool(true));
+    }
+    if let Some(mc) = o.max_calls {
+        map.insert("--max-calls".to_string(), Value::Number(mc.into()));
+    }
+    if let Some(mtc) = o.max_total_calls {
+        map.insert("--max-total-calls".to_string(), Value::Number(mtc.into()));
+    }
+    if let Some(ts) = o.timeout_secs {
+        map.insert("--timeout".to_string(), secs_to_minutes_json(ts));
+    }
+    if let Some(bts) = o.batch_timeout_secs {
+        map.insert("--batch-timeout".to_string(), secs_to_minutes_json(bts));
+    }
+    if let Some(mts) = o.maintenance_timeout_secs {
+        map.insert(
+            "--maintenance-timeout".to_string(),
+            Value::Number(mts.into()),
+        );
+    }
+    if o.fail_fast {
+        map.insert("--fail-fast".to_string(), Value::Bool(true));
+    }
+    if o.no_restart_replacement {
+        map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
+    }
+    if let Some(ref am) = o.app_map {
+        map.insert("--app-map".to_string(), Value::String(am.clone()));
+    }
+    if ext.live_local.enabled {
+        map.insert("--live-local".to_string(), Value::Bool(true));
+        if let Some(ref cm) = ext.live_local.command_manifest {
+            map.insert("--command-manifest".to_string(), Value::String(cm.clone()));
+        }
+        if ext.live_local.allow_live_writes {
+            map.insert("--allow-live-writes".to_string(), Value::Bool(true));
+        }
+    }
+    (map, extra_word)
+}
+
+fn build_try_options_json(
+    ext: &TryOptionsExt,
+    words: &[String],
+    env: &BTreeMap<String, String>,
+) -> Map<String, Value> {
+    let o = &ext.base;
+    let mut map = Map::new();
+    if let Some(ref tab) = o.tab {
+        map.insert("--tab".to_string(), Value::String(tab.clone()));
+    }
+    if o.new_session {
+        map.insert("--new".to_string(), Value::Bool(true));
+    }
+    if o.fresh {
+        map.insert("--fresh".to_string(), Value::Bool(true));
+    }
+    if o.cli {
+        map.insert("--cli".to_string(), Value::Bool(true));
+    }
+    if o.shell {
+        map.insert("--shell".to_string(), Value::Bool(true));
+    }
+    if let Some(port) = o.serve {
+        if ext.serve_options.explicit_port || port != 0 {
+            map.insert("--serve".to_string(), Value::String(port.to_string()));
+        } else {
+            map.insert("--serve".to_string(), Value::Bool(true));
+        }
+    }
+    if o.page {
+        map.insert("--page".to_string(), Value::Bool(true));
+    }
+    if o.stop {
+        map.insert("--stop".to_string(), Value::Bool(true));
+    }
+    if o.save_last {
+        map.insert("--save-last".to_string(), Value::Bool(true));
+    }
+    if o.product {
+        map.insert("--product".to_string(), Value::Bool(true));
+    }
+    if let Some(ref parts) = o.parts {
+        map.insert("--parts".to_string(), Value::String(parts.clone()));
+    }
+    if let Some(ref journey) = o.journey {
+        map.insert("--journey".to_string(), Value::String(journey.clone()));
+    }
+    if let Some(ref am) = o.app_map {
+        map.insert("--app-map".to_string(), Value::String(am.clone()));
+    }
+    if let Some(mc) = o.max_calls {
+        map.insert("--max-calls".to_string(), Value::Number(mc.into()));
+    }
+    if let Some(mts) = o.maintenance_timeout_secs {
+        map.insert(
+            "--maintenance-timeout".to_string(),
+            Value::Number(mts.into()),
+        );
+    }
+    if o.fail_fast {
+        map.insert("--fail-fast".to_string(), Value::Bool(true));
+    }
+    let is_direct_cli_prompt = words.len() > 1
+        || (words.len() == 1
+            && words[0].ends_with(".prompt.md")
+            && !o.page
+            && !o.cli
+            && !o.shell
+            && o.serve.is_none()
+            && !o.product
+            && o.tab.is_none());
+    let headless_linux = {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            env.get("DISPLAY")
+                .map(|s| s.trim())
+                .unwrap_or("")
+                .is_empty()
+                && env
+                    .get("WAYLAND_DISPLAY")
+                    .map(|s| s.trim())
+                    .unwrap_or("")
+                    .is_empty()
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            false
+        }
+    };
+    let is_non_browser_try = o.save_last || o.stop || is_direct_cli_prompt;
+    if o.no_open
+        || (!is_non_browser_try
+            && (headless_linux
+                || env.get("PDD_NO_BROWSER").is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                })))
+    {
+        map.insert("--no-open".to_string(), Value::Bool(true));
+    }
+    if o.no_wait {
+        map.insert("--no-wait".to_string(), Value::Bool(true));
+    }
+    if let Some(ref agent) = o.agent {
+        map.insert("--agent".to_string(), Value::String(agent.clone()));
+    }
+    if let Some(ref data_file) = o.data_file {
+        map.insert("--data".to_string(), Value::String(data_file.clone()));
+    }
+    if o.show_data {
+        map.insert("--show-data".to_string(), Value::Bool(true));
+    }
+    if o.quiet {
+        map.insert("--quiet".to_string(), Value::Bool(true));
+    }
+    if let Some(ref ao) = ext.serve_options.allow_origins {
+        map.insert("--allow-origins".to_string(), Value::String(ao.clone()));
+    }
+    if ext.serve_options.trust_proxy {
+        map.insert("--trust-proxy".to_string(), Value::Bool(true));
+    }
+    if let Some(ref tok) = ext.serve_options.serve_token {
+        map.insert("--serve-token".to_string(), Value::String(tok.clone()));
+    }
+    if let Some(ref hdr) = ext.serve_options.serve_header {
+        map.insert("--serve-header".to_string(), Value::String(hdr.clone()));
+    }
+    if ext.live_local.enabled {
+        map.insert("--live-local".to_string(), Value::Bool(true));
+        if let Some(ref cm) = ext.live_local.command_manifest {
+            map.insert("--command-manifest".to_string(), Value::String(cm.clone()));
+        }
+        if ext.live_local.allow_live_writes {
+            map.insert("--allow-live-writes".to_string(), Value::Bool(true));
+        }
+    }
+    map
+}
+
+fn spawn_runner(
+    bridge: &BridgeEnv,
+    subcommand: &str,
+    cwd: &Path,
+    payload: &Value,
+    json_stdout: bool,
+    suppress_stdout: bool,
+    inherit_all_stdio: bool,
+) -> i32 {
+    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let mut cmd = Command::new(&bridge.node);
+    cmd.arg(&bridge.runner)
+        .arg(subcommand)
+        .env_clear()
+        .envs(&bridge.child_env)
+        .env("PDD_RUNTIME_PAYLOAD", payload_str)
+        .current_dir(cwd);
+
+    if inherit_all_stdio {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        return match cmd.status() {
+            Ok(st) => st.code().unwrap_or(1),
+            Err(err) => {
+                write_err(&format!(
+                    "Could not start PDD runtime bridge: {}\n",
+                    redact_secrets(&err.to_string(), &[])
+                ));
+                5
+            }
+        };
+    }
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            write_err(&format!(
+                "Could not start PDD runtime bridge: {}\n",
+                redact_secrets(&err.to_string(), &[])
+            ));
+            return 5;
+        }
+    };
+
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_thread = thread::spawn(move || forward_lines(stderr, io::stderr()));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stdout_thread = thread::spawn(move || {
+        if suppress_stdout {
+            let mut reader = stdout;
+            let _ = io::copy(&mut reader, &mut io::sink());
+        } else if json_stdout {
+            let mut raw = Vec::new();
+            let mut reader = stdout;
+            let _ = reader.read_to_end(&mut raw);
+            let mut w = io::stdout().lock();
+            let _ = w.write_all(&raw);
+            let _ = w.flush();
+        } else {
+            forward_lines(stdout, io::stdout());
+        }
+    });
+
+    let status = child.wait();
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+    match status {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(_) => 1,
+    }
+}
+
+pub fn run_check(
+    cwd: &Path,
+    words: &[String],
+    opts: &CheckOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let ext = CheckOptionsExt {
+        base: opts.clone(),
+        ..CheckOptionsExt::default()
+    };
+    run_check_ext(cwd, words, &ext, env)
+}
+
+pub fn run_check_ext(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let bridge = match prepare_bridge(cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_err(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let (options_map, extra_word) = build_check_options_json(ext);
+    let mut final_words = words.to_vec();
+    if let Some(w) = extra_word {
+        if !final_words.iter().any(|x| x == &w) {
+            final_words.push(w);
+        }
+    }
+    let cache = !ext.base.fresh;
+    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "words": final_words,
+        "options": options_map,
+        "cache": cache,
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
+    });
+    spawn_runner(
+        &bridge,
+        "check",
+        cwd,
+        &payload,
+        ext.base.json,
+        ext.suppress_stdout,
+        false,
+    )
+}
+
+pub fn run_request_mode(
+    req_id: &str,
+    as_json: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let bridge = match prepare_bridge(cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_err(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "request_id": req_id,
+        "json": as_json,
+        "client_version": CLIENT_VERSION,
+    });
+    spawn_runner(&bridge, "request", cwd, &payload, as_json, false, false)
+}
+
+pub fn run_try(
+    cwd: &Path,
+    words: &[String],
+    opts: &TryOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let ext = TryOptionsExt {
+        base: opts.clone(),
+        ..TryOptionsExt::default()
+    };
+    run_try_ext(cwd, words, &ext, env)
+}
+
+pub fn run_try_ext(
+    cwd: &Path,
+    words: &[String],
+    ext: &TryOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    if ext.base.product
+        && words
+            .iter()
+            .any(|w| w.ends_with(".prompt.md") || w.ends_with("app-map.json"))
+    {
+        write_err("--product runs the product map; omit prompt files or app-map.json.\n");
+        return 2;
+    }
+    let bridge = match prepare_bridge(cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_err(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let options_map = build_try_options_json(ext, words, env);
+    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "words": words,
+        "options": options_map,
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
+    });
+    let interactive_door =
+        (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
+    spawn_runner(
+        &bridge,
+        "try",
+        cwd,
+        &payload,
+        false,
+        false,
+        interactive_door,
+    )
+}
+
+pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
+    let bridge = match prepare_bridge(cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_err(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "words": [],
+        "client_version": CLIENT_VERSION,
+    });
+    spawn_runner(&bridge, "mcp", cwd, &payload, false, false, true)
+}
+
+pub fn run_jobs(env: &BTreeMap<String, String>) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let bridge = match prepare_bridge(&cwd, env, true) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_err(&format!("{msg}\n"));
+            return code;
+        }
+    };
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "client_version": CLIENT_VERSION,
+    });
+    spawn_runner(&bridge, "jobs", &cwd, &payload, false, false, false)
+}
+
+pub fn read_saved_story_evidence(
+    input: &SavedStoryEvidenceInput<'_>,
+    env: &BTreeMap<String, String>,
+) -> SavedStoryEvidenceReply {
+    let bridge = match prepare_bridge(input.root, env, true) {
+        Ok(b) => b,
+        Err((_, msg)) => {
+            return SavedStoryEvidenceReply {
+                stories: Vec::new(),
+                warnings: vec![msg],
+            };
+        }
+    };
+    let mut compiled_scenarios = collect_compiled_scenarios(input.root);
+    if let Some(cmp_root) = input.comparison_root {
+        for (k, v) in collect_compiled_scenarios(cmp_root) {
+            compiled_scenarios.insert(k, v);
+        }
+    }
+    let payload = json!({
+        "root": input.root.to_string_lossy(),
+        "comparison_root": input.comparison_root.map(|p| p.to_string_lossy().into_owned()),
+        "any_root": input.any_root,
+        "limit": input.limit,
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
+    });
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let output = Command::new(&bridge.node)
+        .arg(&bridge.runner)
+        .arg("saved-evidence")
+        .env_clear()
+        .envs(&bridge.child_env)
+        .env("PDD_RUNTIME_PAYLOAD", payload_str)
+        .current_dir(input.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            serde_json::from_str::<SavedStoryEvidenceReply>(&text).unwrap_or_else(|e| {
+                SavedStoryEvidenceReply {
+                    stories: Vec::new(),
+                    warnings: vec![format!("Could not parse saved story evidence JSON: {e}")],
+                }
+            })
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            SavedStoryEvidenceReply {
+                stories: Vec::new(),
+                warnings: if err.is_empty() {
+                    vec!["Could not read saved story evidence.".to_string()]
+                } else {
+                    vec![redact_secrets(&err, &[])]
+                },
+            }
+        }
+        Err(err) => SavedStoryEvidenceReply {
+            stories: Vec::new(),
+            warnings: vec![format!(
+                "Could not start saved story evidence bridge: {err}"
+            )],
+        },
+    }
+}
+
+pub fn capture_source_summary(
+    root: &Path,
+    tests: Option<&[String]>,
+    env: &BTreeMap<String, String>,
+) -> Result<CapturedSourceSummary, String> {
+    let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
+    let compiled_scenarios = collect_compiled_scenarios(root);
+    let payload = json!({
+        "root": root.to_string_lossy(),
+        "tests": tests,
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": compiled_scenarios,
+    });
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let output = Command::new(&bridge.node)
+        .arg(&bridge.runner)
+        .arg("capture-source")
+        .env_clear()
+        .envs(&bridge.child_env)
+        .env("PDD_RUNTIME_PAYLOAD", payload_str)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Could not start capture-source bridge: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    serde_json::from_slice::<CapturedSourceSummary>(&output.stdout)
+        .map_err(|e| format!("Could not parse capture-source JSON: {e}"))
+}
