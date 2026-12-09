@@ -445,14 +445,15 @@ pub fn reconcile_listed_state(
                 .and_then(Value::as_str)
                 .unwrap_or(eid);
             merged.insert("label".to_string(), Value::String(label.to_string()));
-            merged.insert(
-                "state".to_string(),
-                Value::String(account_display_state(
-                    live,
-                    Some(&effective_entry),
-                    Some(&next_reauth),
-                )),
-            );
+            let display_state =
+                account_display_state(live, Some(&effective_entry), Some(&next_reauth));
+            if display_state != "cooling" {
+                // A cooling pin only applies while the seat is cooling; drop it
+                // when Cloud reports the seat ready again so it cannot re-pin
+                // the next time the seat cools down.
+                merged.remove("pinned_while_cooling");
+            }
+            merged.insert("state".to_string(), Value::String(display_state));
             let last_ref = live
                 .get("last_refresh_at")
                 .or_else(|| live.get("refreshed_at"))

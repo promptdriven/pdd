@@ -426,6 +426,7 @@ pub fn render_accounts_table(
             None => MISSING.to_string(),
         };
         let mut groups: BTreeMap<(usize, &str), Vec<TableAccount<'_>>> = BTreeMap::new();
+        let mut cooling_selections: Vec<(String, String)> = Vec::new();
         for account in accounts {
             let provider = account_text(account, "provider").unwrap_or("-");
             let provider_rank = PROVIDERS
@@ -437,20 +438,30 @@ pub fn render_accounts_table(
                 id.is_some() && account_text(entry, "account_id") == id
             });
             let state = account_text(account, "state").unwrap_or("ready");
+            // A cooling seat is still selected when the saved state turned
+            // rotation off; show it instead of hiding the pin.
+            let selected_cooling = state == "cooling"
+                && active.is_some_and(|entry| {
+                    entry.get("auto_rotate").and_then(Value::as_bool) == Some(false)
+                });
             // A live session's lease follows Cloud rebinds, so it wins over the
             // last seat this machine leased. No `*` on a seat that serves no work.
-            let marked = !matches!(state, "cooling" | "paused" | "reauth_required")
-                && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
-                    Some(ids) => {
-                        account_text(account, "account_id").is_some_and(|id| ids.contains(id))
-                    }
-                    None => active.is_some(),
-                };
+            let marked = selected_cooling
+                || (!matches!(state, "cooling" | "paused" | "reauth_required")
+                    && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
+                        Some(ids) => {
+                            account_text(account, "account_id").is_some_and(|id| ids.contains(id))
+                        }
+                        None => active.is_some(),
+                    });
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
             let label = sanitize_status_text(
                 account_text(account, "label").or_else(|| account_text(account, "account_id")),
             );
+            if selected_cooling {
+                cooling_selections.push((provider.to_string(), label.clone()));
+            }
             groups
                 .entry((provider_rank, provider))
                 .or_default()
@@ -654,8 +665,27 @@ pub fn render_accounts_table(
         }
         lines.extend([
             String::new(),
-            "* = seat in use on this machine   % = quota left   RC = reset credits left   times are your time zone".to_string(),
+            "* = seat in use or selected on this machine   % = quota left   RC = reset credits left   times are your time zone".to_string(),
         ]);
+        for (provider, label) in &cooling_selections {
+            let clean_provider = redact_secrets(&sanitize_status_text(Some(provider)), &[])
+                .trim()
+                .to_string();
+            let clean_label = redact_secrets(label, &[]).trim().to_string();
+            let command = if clean_provider.is_empty() {
+                "pdd accounts sync".to_string()
+            } else {
+                format!("pdd accounts sync --provider {clean_provider}")
+            };
+            lines.push(format!(
+                "Cooling seat \"{}\" is selected with auto-rotate off; run `{command}` to switch to a ready seat.",
+                if clean_label.is_empty() {
+                    "?"
+                } else {
+                    clean_label.as_str()
+                }
+            ));
+        }
         if let Some(hint) = format_owned_reauth_hint(&owned_reauth) {
             lines.push(hint);
         }
@@ -739,6 +769,36 @@ mod tests {
         ] {
             let (stars, _) = render(&[seat("seat-d", state)], "seat-d", &[]);
             assert_eq!(stars.len() == 1, marked, "{state}");
+        }
+    }
+
+    #[test]
+    fn cooling_seat_selected_with_auto_rotate_off_is_marked_and_hinted() {
+        let accounts = [seat("seat-a", "cooling"), seat("seat-b", "ready")];
+        let mut active = Map::new();
+        active.insert(
+            "codex".to_string(),
+            json!({ "account_id": "seat-a", "auto_rotate": false }),
+        );
+        let out = render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false);
+        assert!(out.lines().any(|l| l.starts_with("* seat-a")));
+        assert!(out.contains("Cooling seat \"seat-a\" is selected with auto-rotate off"));
+        assert!(out.contains("pdd accounts sync --provider codex"));
+
+        // Rotation enabled (or unrecorded) is not a selection: keep the old
+        // behavior of hiding cooling seats.
+        for auto_rotate in [Some(true), None] {
+            let mut rotating = Map::new();
+            rotating.insert(
+                "codex".to_string(),
+                json!({ "account_id": "seat-a", "auto_rotate": auto_rotate }),
+            );
+            let out = render_accounts_table(&accounts, &[], &rotating, &BTreeMap::new(), 0, false);
+            assert!(
+                !out.lines().any(|l| l.starts_with("* seat-a")),
+                "{auto_rotate:?}"
+            );
+            assert!(!out.contains("Cooling seat"), "{auto_rotate:?}");
         }
     }
 
@@ -945,7 +1005,7 @@ mod tests {
         let out =
             render_accounts_table(&borrowed_only, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let tail: Vec<&str> = out.lines().rev().take(2).collect();
-        assert!(tail[0].starts_with("* = seat in use on this machine"));
+        assert!(tail[0].starts_with("* = seat in use or selected on this machine"));
         assert!(!out.contains("(1)"));
         assert!(!out.contains("Re-sign in"));
         assert!(!out.contains("Codex:"));

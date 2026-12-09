@@ -1201,6 +1201,28 @@ pub fn run_pdd_codex_subcommand(
     )
 }
 
+fn pinned_cooling_label_from_active(active: Option<&Map<String, Value>>) -> Option<String> {
+    let active = active?;
+    let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
+    let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
+    // `auto_rotate: false` is also what a seat selected while it was ready
+    // leaves behind when it later cools. Only an explicit cooling pin from
+    // `pdd accounts use <cooling seat>` may divert a plain launch away from
+    // ready-account selection.
+    let explicitly_pinned =
+        active.get("pinned_while_cooling").and_then(Value::as_bool) == Some(true);
+    if is_cooling && no_auto && explicitly_pinned {
+        active
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    }
+}
+
 fn run_codex(
     argv: &[String],
     cwd: &Path,
@@ -1397,22 +1419,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     }
 
     let pinned_cooling_label = if parsed.preferred_account.is_none() {
-        read_cloud_accounts_state(env)
-            .active_for("codex")
-            .and_then(|active| {
-                let is_cooling = active.get("state").and_then(Value::as_str) == Some("cooling");
-                let no_auto = active.get("auto_rotate").and_then(Value::as_bool) == Some(false);
-                if is_cooling && no_auto {
-                    active
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                } else {
-                    None
-                }
-            })
+        pinned_cooling_label_from_active(read_cloud_accounts_state(env).active_for("codex"))
     } else {
         None
     };
@@ -1534,5 +1541,57 @@ fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else {
             std::os::windows::fs::symlink_file(src, dst)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn cooling_seat_selected_while_ready_is_not_a_pin() {
+        let entry = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&entry)), None);
+    }
+
+    #[test]
+    fn explicit_cooling_pin_is_kept() {
+        let entry = active(json!({
+            "account_id": "cool-1", "label": "cool-1",
+            "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(
+            pinned_cooling_label_from_active(Some(&entry)),
+            Some("cool-1".to_string())
+        );
+    }
+
+    #[test]
+    fn ready_or_rotating_or_unlabeled_entries_are_not_pins() {
+        let ready = active(json!({
+            "account_id": "a", "label": "a", "state": "ready",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&ready)), None);
+
+        let rotating = active(json!({
+            "account_id": "a", "label": "a", "state": "cooling",
+            "auto_rotate": true, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&rotating)), None);
+
+        let unlabeled = active(json!({
+            "account_id": "a", "state": "cooling",
+            "auto_rotate": false, "pinned_while_cooling": true
+        }));
+        assert_eq!(pinned_cooling_label_from_active(Some(&unlabeled)), None);
+        assert_eq!(pinned_cooling_label_from_active(None), None);
     }
 }
