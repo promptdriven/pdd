@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::state::pdd_managed_codex_home;
 use pdd_accounts::config::codex_gateway::materialize_local_codex_auth;
