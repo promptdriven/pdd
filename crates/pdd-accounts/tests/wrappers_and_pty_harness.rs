@@ -941,7 +941,7 @@ exit 1
 }
 
 #[test]
-fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout() {
+fn bash_profile_cleanup_restores_stock_commands_and_user_aliases() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let state = tmp.path().join("state");
@@ -950,11 +950,11 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
 
-    // Stub pdd-codex, codex, pdd-claude, claude in fake_bin to observe wrapper routing
+    // Stub pdd-codex, codex, pdd-claude, claude in fake_bin
     write_script(
         &fake_bin,
         "pdd-codex",
-        "#!/bin/sh\necho \"ROUTED:pdd-codex:FO=${PDD_CODEX_AUTO_FAIL_OPEN:-0}:$*\"\n",
+        "#!/bin/sh\necho \"ROUTED:pdd-codex:$*\"\n",
     );
     write_script(
         &fake_bin,
@@ -964,7 +964,7 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
     write_script(
         &fake_bin,
         "pdd-claude",
-        "#!/bin/sh\necho \"ROUTED:pdd-claude:FO=${PDD_CLAUDE_AUTO_FAIL_OPEN:-0}:$*\"\n",
+        "#!/bin/sh\necho \"ROUTED:pdd-claude:$*\"\n",
     );
     write_script(
         &fake_bin,
@@ -978,70 +978,53 @@ fn bash_auto_switch_wrapper_routes_through_pdd_codex_and_blocks_managed_logout()
         "PDD_STATE_DIR".to_string(),
         state.to_string_lossy().into_owned(),
     );
-    let (code, _) = run_auto_command(Some("on"), &env);
-    assert_eq!(code, 0);
+
+    // 1. `auto on` is removed and points to pdd-codex / pdd-claude without writing profiles.
+    let (code_on, msg_on) = run_auto_command(Some("on"), &env);
+    assert_eq!(code_on, 2);
+    assert!(msg_on.contains("pdd-codex") && msg_on.contains("pdd-claude"));
+    let bashrc = home.join(".bashrc");
+    assert!(!bashrc.exists());
+
+    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean with `auto off`.
+    fs::write(
+        &bashrc,
+        "alias claude='echo USER_ALIAS_CLAUDE'\n\n# >>> pdd accounts auto >>>\nunalias codex claude 2>/dev/null || true\ncodex() { pdd-codex \"$@\"; }\nclaude() { pdd-claude \"$@\"; }\n# <<< pdd accounts auto <<<\n",
+    )
+    .unwrap();
+    let (code_off, _) = run_auto_command(Some("off"), &env);
+    assert_eq!(code_off, 0);
 
     let path_env = format!(
         "{}:{}",
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
     );
-    let bashrc = home.join(".bashrc");
 
-    // 1. Plain `codex hi` routes through `pdd-codex` with PDD_CODEX_AUTO_FAIL_OPEN=1
-    let out1 = Command::new("bash")
-        .args(["-c", &format!("source '{}' && codex hi", bashrc.display())])
-        .env("HOME", &home)
-        .env("PDD_STATE_DIR", &state)
-        .env("PATH", &path_env)
-        .env_remove("CODEX_HOME")
-        .output()
-        .unwrap();
-    assert_eq!(out1.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&out1.stdout).trim(),
-        "ROUTED:pdd-codex:FO=1:hi"
-    );
-
-    // 2. `CODEX_HOME=<managed> codex logout` is REFUSED so Cloud token cannot be revoked!
-    let managed_home = state.join("codex-home");
-    fs::create_dir_all(&managed_home).unwrap();
-    let out2 = Command::new("bash")
-        .args([
-            "-c",
-            &format!("source '{}' && codex logout", bashrc.display()),
-        ])
-        .env("HOME", &home)
-        .env("PDD_STATE_DIR", &state)
-        .env("CODEX_HOME", &managed_home)
-        .env("PATH", &path_env)
-        .output()
-        .unwrap();
-    assert_eq!(out2.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out2.stderr).contains("refusing to run 'codex logout'"));
-
-    // 3. `claude --version` bypasses pdd-claude directly to stock claude; `claude -p hi` routes to pdd-claude!
-    let out3 = Command::new("bash")
+    // 3. After cleanup, sourcing .bashrc preserves user alias for claude, stock codex binary,
+    //    and direct pdd-codex / pdd-claude invocation.
+    let out = Command::new("bash")
         .args([
             "-c",
             &format!(
-                "source '{}' && claude --version && claude -p hi",
+                "shopt -s expand_aliases\nsource '{}'\nclaude\ncodex hi\npdd-codex hi\npdd-claude hi\n",
                 bashrc.display()
             ),
         ])
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state)
         .env("PATH", &path_env)
-        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .unwrap();
-    assert_eq!(out3.status.code(), Some(0));
-    let lines3: Vec<&str> = std::str::from_utf8(&out3.stdout).unwrap().lines().collect();
+    assert_eq!(out.status.code(), Some(0));
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
     assert_eq!(
-        lines3,
+        lines,
         vec![
-            "ROUTED:stock-claude:--version",
-            "ROUTED:pdd-claude:FO=1:-p hi"
+            "USER_ALIAS_CLAUDE",
+            "ROUTED:stock-codex:hi",
+            "ROUTED:pdd-codex:hi",
+            "ROUTED:pdd-claude:hi",
         ]
     );
 }

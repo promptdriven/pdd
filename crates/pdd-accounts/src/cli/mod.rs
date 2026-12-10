@@ -14,7 +14,9 @@ pub mod share;
 pub mod status_sync;
 
 use accounts_table::render_accounts_table;
-use auto_switch::{refresh_installed_auto_switch_blocks, run_auto_command};
+use auto_switch::{
+    cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, run_auto_command,
+};
 use enroll::{
     apply_materialized_lease, enroll_or_import_account, has_local_materialized_file,
     EnrollCommandInput,
@@ -58,7 +60,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
-const AUTO_REFRESH_SUBCOMMANDS: &[&str] = &[
+const AUTO_CLEANUP_SUBCOMMANDS: &[&str] = &[
     "list", "status", "add", "import", "use", "next", "codex", "sync", "accept",
 ];
 
@@ -1580,8 +1582,17 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
             .strip_prefix("accounts.")
             .unwrap_or(input.command_id)
     };
-    if AUTO_REFRESH_SUBCOMMANDS.contains(&sub) {
-        let _ = refresh_installed_auto_switch_blocks(input.env);
+    if AUTO_CLEANUP_SUBCOMMANDS.contains(&sub) {
+        let removed = cleanup_installed_auto_switch_blocks(input.env);
+        let is_quiet = opt_flag(input.options, "--quiet")
+            || opt_flag(input.options, "--print-codex-home")
+            || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
+            || sub == "codex";
+        if !is_quiet {
+            if let Some(notice) = format_auto_switch_cleanup_notice(&removed) {
+                pdd_infra::subprocess::write_stderr_safe(&format!("{notice}\n"));
+            }
+        }
     }
     match dispatch_accounts_inner(sub, input) {
         Ok(res) => res,
