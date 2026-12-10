@@ -326,7 +326,20 @@ pub fn architecture_summary(graph: &ArchGraph, architecture_docs: &[String]) -> 
     let boundaries = graph
         .boundaries
         .iter()
-        .map(|b| json!({ "from": b.from, "to": b.to, "contract": b.contract, "line": b.line }))
+        .map(|b| {
+            let contracts = if b.contracts.is_empty() {
+                b.contract.as_slice()
+            } else {
+                &b.contracts
+            };
+            json!({
+                "from": b.from,
+                "to": b.to,
+                "contract": b.contract,
+                "contracts": contracts,
+                "line": b.line,
+            })
+        })
         .collect();
     let writers = graph
         .world_writers
