@@ -245,6 +245,25 @@ pub fn resolve_package_root() -> PathBuf {
     resolve_package_root_with_fallback(exe.as_deref(), &env_map)
 }
 
+/// Strip the Windows verbatim prefix (`\\?\`) that `fs::canonicalize` returns.
+///
+/// Node.js cannot load a verbatim path as its entry script (it reads
+/// `\\?\C:\dir\file.mjs` as drive `C:`), and people compare path text, so pass
+/// child processes and display the ordinary native spelling. Verbatim UNC paths
+/// (`\\?\UNC\server\share`) become `\\server\share`. Other platforms are unchanged.
+pub fn native_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let text = path.as_os_str().to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn sanitize_one_line(text: &str, max_len: usize) -> String {
     let cleaned: String = text
         .chars()
@@ -277,4 +296,30 @@ pub fn display_path(file_path: &str, home: Option<&str>) -> String {
         }
     }
     file_path.to_string()
+}
+
+#[cfg(test)]
+mod native_path_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_paths_are_unchanged() {
+        assert_eq!(
+            native_path(Path::new("relative/dir/file.rs")),
+            PathBuf::from("relative/dir/file.rs")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_and_verbatim_unc_prefixes_are_stripped() {
+        assert_eq!(
+            native_path(Path::new(r"\\?\C:\dir\file.mjs")),
+            PathBuf::from(r"C:\dir\file.mjs")
+        );
+        assert_eq!(
+            native_path(Path::new(r"\\?\UNC\server\share\file")),
+            PathBuf::from(r"\\server\share\file")
+        );
+    }
 }

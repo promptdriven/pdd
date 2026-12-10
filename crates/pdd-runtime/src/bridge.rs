@@ -17,6 +17,7 @@ use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
 use pdd_infra::git::git_root;
+use pdd_infra::path::native_path;
 use pdd_infra::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -228,7 +229,7 @@ pub fn locate_runtime_runner_on_disk(
         }
     }
     if let Some(exe) = current_exe {
-        let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let canon = native_path(&fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf()));
         for dir in canon.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
             let cand = dir.join(RUNTIME_RUNNER_RELATIVE_PATH);
             if cand.is_file() {
@@ -992,6 +993,28 @@ pub fn capture_source_summary(
 #[cfg(test)]
 mod payload_file_tests {
     use super::*;
+
+    // Regression: fs::canonicalize on Windows returns a verbatim `\\?\` path, and Node
+    // cannot load a verbatim path as its entry script (it resolves it as `C:`).
+    #[cfg(windows)]
+    #[test]
+    fn located_runner_path_for_node_is_not_verbatim() {
+        let checkout = tempfile::tempdir().unwrap();
+        let exe = checkout.path().join("target/debug/pdd.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "").unwrap();
+        fs::create_dir_all(checkout.path().join("runtime-jit")).unwrap();
+        fs::write(checkout.path().join(RUNTIME_RUNNER_RELATIVE_PATH), "").unwrap();
+        let found =
+            locate_runtime_runner_on_disk(&BTreeMap::new(), checkout.path(), None, Some(&exe))
+                .unwrap()
+                .expect("expected the checkout runner");
+        assert!(
+            !found.to_string_lossy().starts_with(r"\\?\"),
+            "verbatim path handed to Node: {}",
+            found.display()
+        );
+    }
 
     #[test]
     fn large_runtime_payload_spills_to_private_temp_file_and_cleans_up() {

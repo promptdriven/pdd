@@ -12,6 +12,7 @@ use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_BRIDGE,
 };
 use pdd_infra::git::git_root;
+use pdd_infra::path::native_path;
 use pdd_infra::redact::{redact_json_value, redact_secrets, remember_secret};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -272,7 +273,7 @@ pub fn locate_bridge(
         }
     }
     if let Some(exe) = current_exe {
-        let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let exe = native_path(&fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf()));
         for dir in exe.ancestors().skip(1).take(EXE_ANCESTOR_LEVELS) {
             let candidate = dir.join(BRIDGE_RELATIVE_PATH);
             if candidate.is_file() {
@@ -669,9 +670,8 @@ mod tests {
         fs::create_dir_all(checkout.path().join("runtime-jit")).unwrap();
         fs::write(checkout.path().join(BRIDGE_RELATIVE_PATH), "").unwrap();
         let found = locate_bridge(&env, cwd.path(), Some(pkg.path()), Some(&exe));
-        let expected = fs::canonicalize(checkout.path())
-            .unwrap()
-            .join(BRIDGE_RELATIVE_PATH);
+        let expected =
+            native_path(&fs::canonicalize(checkout.path()).unwrap()).join(BRIDGE_RELATIVE_PATH);
         assert_eq!(found, BridgeLocation::Found(expected));
 
         // Package root wins over executable ancestors.
@@ -707,6 +707,28 @@ mod tests {
         );
     }
 
+    // Regression: fs::canonicalize on Windows returns a verbatim `\\?\` path, and Node
+    // cannot load a verbatim path as its entry script (it resolves it as `C:`).
+    #[cfg(windows)]
+    #[test]
+    fn located_bridge_path_for_node_is_not_verbatim() {
+        let checkout = tempdir().unwrap();
+        let exe = checkout.path().join("target/debug/pdd.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "").unwrap();
+        fs::create_dir_all(checkout.path().join("runtime-jit")).unwrap();
+        fs::write(checkout.path().join(BRIDGE_RELATIVE_PATH), "").unwrap();
+        let found = locate_bridge(&BTreeMap::new(), checkout.path(), None, Some(&exe));
+        let BridgeLocation::Found(path) = found else {
+            panic!("expected the checkout bridge, got {found:?}");
+        };
+        assert!(
+            !path.to_string_lossy().starts_with(r"\\?\"),
+            "verbatim path handed to Node: {}",
+            path.display()
+        );
+    }
+
     // Contract with runtime-jit/bridge.mjs: PDD_JIT_WORKSPACE is a `repo-<16 hex>` ID, never a
     // path. A path there made every real compile fail with "Invalid client JIT compilation spec".
     #[test]
@@ -725,7 +747,8 @@ mod tests {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         assert!(!id.contains('/') && !id.contains('\\'), "{id}");
-        let real = fs::canonicalize(dir.path()).unwrap();
+        // The id hashes the native spelling, never the Windows verbatim prefix.
+        let real = native_path(&fs::canonicalize(dir.path()).unwrap());
         assert_eq!(
             id,
             format!(

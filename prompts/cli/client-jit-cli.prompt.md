@@ -23,6 +23,7 @@ Own `crates/pdd-runtime/src/jit.rs` and `crates/pdd-cli/src/dispatch/jit.rs`. Co
 | 4 | Embedded fallback | When running as a standalone binary with no sibling `runtime-jit/` directory, atomically materialize the embedded `runtime-jit/` host files into `~/.pdd/runtime-client/runners/<sha256>/` (or a private temp fallback) and run `<dir>/bridge.mjs`. |
 
    - The current working repository is never searched. A cloned repository must not be able to make `pdd` run its own `runtime-jit/bridge.mjs`.
+   - Executable-ancestor matches use ordinary native path spelling: Windows `fs::canonicalize` returns a verbatim `\\?\` path, which Node cannot load as its entry script (it reads it as drive `C:`), so strip the prefix (`pdd_infra::path::native_path`) before spawning Node.
    - No match (and embedded fallback cannot be materialized): exit `2` with `Client JIT host not found. Install @promptdriven/pdd from npm or set PDD_JIT_BRIDGE_PATH.`
 6. **Environment for the bridge.** The child gets the caller's environment these resolved values (an inherited `PDD_JIT_ROOT`, `PDD_JIT_WORKSPACE`, `PDD_RUNTIME_URL` or `PDD_RUNTIME_TOKEN` is replaced or removed as stated):
    - `PDD_STATE_DIR`: the same runtime state directory `pdd test` uses (explicit `PDD_STATE_DIR` wins). A state directory error exits with its own code and message.
