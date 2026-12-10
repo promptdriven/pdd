@@ -399,34 +399,298 @@ pub fn default_is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Conservatively determine whether `ENOENT` means `command` has no installed candidate on PATH.
+/// Conservatively determine whether `ENOENT` means `command` has no installed candidate.
+///
+/// Resolution follows `std::process::Command`, not a shell. On Windows `PATH`
+/// splits on `;`, empty entries are ignored, `.exe` is appended following
+/// `std`'s rules (`PATHEXT` is never modeled), and a relative program path
+/// resolves against the parent process cwd rather than `cwd`; the supplied
+/// `cwd` is probed too, as a conservative superset. The Windows
+/// search list models `Command`: the child `PATH` when supplied, the current
+/// executable's directory, the system and Windows directories, and the parent
+/// process `PATH`. On Unix the child `PATH` is searched, an empty entry means
+/// `cwd`, and a missing `PATH` falls back to the POSIX default.
+///
+/// Whenever a search location or a candidate cannot be established we answer
+/// `false` (uncertain); `true` is only returned when every candidate at every
+/// establishable location is definitely absent and no location was left
+/// unresolved. UNC and device-namespace entries are never probed: they can be
+/// an unavailable network share where `NotFound` would not prove absence.
 pub fn executable_missing(command: &str, cwd: &Path, env: &BTreeMap<String, String>) -> bool {
-    if !cwd.is_dir() {
+    if command.is_empty() || !cwd.is_dir() {
         return false;
     }
-    let qualified = Path::new(command).is_absolute() || command.contains('/');
+    let command_path = Path::new(command);
+    let qualified = command_path.is_absolute()
+        || command.contains('/')
+        || has_prefix(command_path)
+        || (cfg!(windows) && command.contains('\\'));
     if qualified {
-        let cand = cwd.join(command);
-        return match std::fs::symlink_metadata(&cand) {
-            Ok(_) => false,
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        };
+        return qualified_executable_missing(command_path, cwd);
     }
+    path_executable_missing(command, cwd, env)
+}
+
+fn has_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    )
+}
+
+/// A path in the UNC or device namespace: probing it can reach a network
+/// share or a device, and `NotFound` there does not prove absence.
+#[cfg(windows)]
+fn has_unprobeable_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(..)
+                    | std::path::Prefix::VerbatimUNC(..)
+                    | std::path::Prefix::DeviceNS(..)
+            )
+    )
+}
+
+#[cfg(windows)]
+fn ends_with_separator(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().as_encoded_bytes().last(),
+        Some(b'/') | Some(b'\\')
+    )
+}
+
+/// `std` appends `.exe` unless the path already ends with `.exe` (ASCII
+/// case-insensitive), regardless of any other extension.
+#[cfg(windows)]
+fn has_exe_suffix(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
+#[cfg(windows)]
+fn append_exe(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".exe");
+    std::path::PathBuf::from(name)
+}
+
+/// A command with a separator or a path prefix; it is not searched on PATH.
+fn qualified_executable_missing(command: &Path, cwd: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // `std` rejects these with InvalidInput before touching the filesystem.
+        if command.as_os_str().is_empty() || ends_with_separator(command) {
+            return false;
+        }
+        if has_unprobeable_prefix(command) {
+            return false;
+        }
+        // `C:foo` is drive-relative: Windows resolves it against the
+        // per-drive current directory, which cannot be derived from `cwd`.
+        if has_prefix(command) && !command.is_absolute() {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    let bases = {
+        let mut bases = vec![cwd.to_path_buf()];
+        if !command.is_absolute() {
+            // Rust resolves a relative program path in the parent process,
+            // before the child is created; `current_dir` does not apply.
+            match std::env::current_dir() {
+                Ok(parent) => {
+                    if parent != cwd {
+                        bases.push(parent);
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        bases
+    };
+    #[cfg(unix)]
+    let bases = [cwd.to_path_buf()];
+    for base in bases {
+        let cand = base.join(command);
+        #[cfg(windows)]
+        if !windows_qualified_path_absent(&cand) {
+            return false;
+        }
+        #[cfg(unix)]
+        match std::fs::symlink_metadata(&cand) {
+            Ok(_) => return false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// `true` only when both the exact path and `std`'s appended-`.exe` candidate
+/// are definitely absent.
+///
+/// Observed with real `Command`: a qualified path that does not end in `.exe`
+/// is probed first with `.exe` appended (even after another extension or a
+/// trailing dot), then the exact path is passed on as a fallback. Order does
+/// not matter for presence, so both are checked here.
+#[cfg(windows)]
+fn windows_qualified_path_absent(cand: &Path) -> bool {
+    match std::fs::symlink_metadata(cand) {
+        Ok(_) => return false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    if has_exe_suffix(cand) {
+        return true;
+    }
+    match std::fs::symlink_metadata(append_exe(cand)) {
+        Ok(_) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// The single effective `PATH` value, or `None` when it cannot be established.
+#[cfg(windows)]
+fn windows_path_value(env: &BTreeMap<String, String>) -> Option<&str> {
+    let mut values = env
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str());
+    let first = values.next()?;
+    if values.any(|value| value != first) {
+        // Duplicate keys differing only by case disagree; the value used at
+        // spawn time is not determinable from this map.
+        return None;
+    }
+    Some(first)
+}
+
+#[cfg(unix)]
+fn path_executable_missing(command: &str, cwd: &Path, env: &BTreeMap<String, String>) -> bool {
     let search = env
         .get("PATH")
         .map(String::as_str)
         .unwrap_or("/usr/bin:/bin");
-    for folder in search.split(':') {
-        let dir = if folder.is_empty() {
+    for folder in std::env::split_paths(std::ffi::OsStr::new(search)) {
+        let dir = if folder.as_os_str().is_empty() {
             cwd.to_path_buf()
         } else {
-            cwd.join(folder)
+            cwd.join(&folder)
         };
         let cand = dir.join(command);
         match std::fs::symlink_metadata(&cand) {
             Ok(_) => return false,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Present,
+    Absent,
+    Uncertain,
+}
+
+/// Whether `dir` holds a spawn candidate for `command`.
+///
+/// For a bare command `std` probes exactly one name per directory: the name
+/// unchanged when it contains a dot, otherwise only `<name>.exe` (it never
+/// resolves an extensionless name as-is). `PATHEXT` is not involved.
+#[cfg(windows)]
+fn candidate_presence(dir: &Path, command: &str, has_extension: bool) -> Presence {
+    let cand = if has_extension {
+        dir.join(command)
+    } else {
+        // `set_extension("exe")` on a name without any dot is `<name>.exe`.
+        dir.join(command).with_extension("exe")
+    };
+    match std::fs::symlink_metadata(&cand) {
+        Ok(_) => Presence::Present,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Presence::Absent,
+        Err(_) => Presence::Uncertain,
+    }
+}
+
+#[cfg(windows)]
+fn path_entries_presence(search: &std::ffi::OsStr, command: &str, has_extension: bool) -> Presence {
+    for folder in std::env::split_paths(search) {
+        // Unlike Unix, an empty Windows PATH entry does not mean cwd.
+        if folder.as_os_str().is_empty() {
+            continue;
+        }
+        // Relative and drive-relative entries resolve against the parent
+        // process cwd (or per-drive cwd), which we do not model here.
+        if !folder.is_absolute() || has_unprobeable_prefix(&folder) {
+            return Presence::Uncertain;
+        }
+        match candidate_presence(&folder, command, has_extension) {
+            Presence::Absent => {}
+            other => return other,
+        }
+    }
+    Presence::Absent
+}
+
+/// The directories `std` searches after the child `PATH`: the current
+/// executable's directory, the system directory and the Windows directory.
+///
+/// `GetSystemDirectoryW` is not exposed by `std`, so the directories are
+/// derived from `SystemRoot`, covering the native, WOW64 and Sysnative views.
+/// `None` when they cannot be established.
+#[cfg(windows)]
+fn windows_extra_search_dirs() -> Option<Vec<std::path::PathBuf>> {
+    let app_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if has_unprobeable_prefix(&app_dir) {
+        return None;
+    }
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"))?;
+    let root = std::path::PathBuf::from(root);
+    if !root.is_absolute() || has_unprobeable_prefix(&root) {
+        return None;
+    }
+    let mut dirs = vec![app_dir, root.clone()];
+    for sub in ["System32", "SysWOW64", "Sysnative"] {
+        dirs.push(root.join(sub));
+    }
+    dirs.sort();
+    dirs.dedup();
+    Some(dirs)
+}
+
+#[cfg(windows)]
+fn path_executable_missing(command: &str, _cwd: &Path, env: &BTreeMap<String, String>) -> bool {
+    let Some(search) = windows_path_value(env) else {
+        // The child PATH is not established; the caller's environment does
+        // not describe the effective search path.
+        return false;
+    };
+    let has_extension = command.contains('.');
+    if path_entries_presence(std::ffi::OsStr::new(search), command, has_extension)
+        != Presence::Absent
+    {
+        return false;
+    }
+    let Some(extra) = windows_extra_search_dirs() else {
+        return false;
+    };
+    for dir in extra {
+        if candidate_presence(&dir, command, has_extension) != Presence::Absent {
+            return false;
+        }
+    }
+    // `Command` searches the parent process PATH last, even when the child
+    // PATH is explicitly set.
+    if let Some(parent) = std::env::var_os("PATH") {
+        if path_entries_presence(&parent, command, has_extension) != Presence::Absent {
+            return false;
         }
     }
     true
