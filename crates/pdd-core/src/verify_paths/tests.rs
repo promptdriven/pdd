@@ -246,3 +246,52 @@ fn github_automation_files_are_excluded_from_default_surfaces_but_still_match_ex
     assert!(matched_ci.changed_surfaces().is_empty());
     assert!(matched_ci.unmapped_surfaces().is_empty());
 }
+
+#[test]
+fn verify_test_paths_parses_validates_and_matches_globs() {
+    let valid = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "test": "python3 -m unittest discover -s host/tests",
+                "test_paths": ["host/**", "pyproject.toml"]
+            }
+        })),
+        "pdd.json",
+    );
+    assert_eq!(valid.load_status(), &VerifyLoadStatus::Ok);
+    assert!(valid.errors().is_empty(), "{:?}", valid.errors());
+    assert_eq!(valid.test_paths(), &["host/**", "pyproject.toml"]);
+    assert!(valid.matches_test_paths(&["host/server.py".to_string()]));
+    assert!(valid.matches_test_paths(&["./pyproject.toml".to_string()]));
+    assert!(!valid.matches_test_paths(&["infra/main.tf".to_string(), "app/Main.kt".to_string()]));
+    assert!(!valid.matches_test_paths(&[]));
+
+    // Omitted test_paths stays unscoped (matches any touched file set).
+    let unscoped = parse_verify_config(
+        Some(&json!({ "verify": { "test": "npm test" } })),
+        "pdd.json",
+    );
+    assert!(unscoped.test_paths().is_empty());
+    assert!(unscoped.matches_test_paths(&["infra/main.tf".to_string()]));
+    assert!(unscoped.matches_test_paths(&[]));
+
+    // Invalid forms fail closed with explicit schema errors.
+    for bad_val in [
+        json!([]),
+        json!("host/**"),
+        json!([""]),
+        json!([123]),
+        json!([format!("a/{}", "x".repeat(600))]),
+    ] {
+        let bad = parse_verify_config(
+            Some(&json!({ "verify": { "test": "true", "test_paths": bad_val } })),
+            "pdd.json",
+        );
+        assert_eq!(bad.load_status(), &VerifyLoadStatus::Invalid, "{bad_val:?}");
+        assert!(
+            bad.errors().iter().any(|e| e.contains("verify.test_paths")),
+            "{bad_val:?}: {:?}",
+            bad.errors()
+        );
+    }
+}
