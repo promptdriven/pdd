@@ -880,7 +880,6 @@ dependencies = [
  "pdd-infra",
  "pdd-lint",
  "pdd-metrics",
- "pdd-product",
  "pdd-prove",
  "pdd-runtime",
  "pdd-setup",
@@ -908,7 +907,6 @@ dependencies = [
 name = "pdd-infra"
 version = "0.1.68"
 dependencies = [
- "chrono",
  "dirs",
  "hex",
  "libc",
@@ -943,34 +941,11 @@ version = "0.1.68"
 dependencies = [
  "chrono",
  "dirs",
- "hex",
  "pdd-infra",
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "pdd-product"
-version = "0.1.68"
-dependencies = [
- "chrono",
- "hex",
- "libc",
- "pdd-core",
- "pdd-infra",
- "pdd-lint",
- "pdd-setup",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -1026,16 +1001,6 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pdd-validator"
-version = "0.1.68"
-dependencies = [
- "pdd-infra",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

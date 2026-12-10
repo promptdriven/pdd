@@ -1,16 +1,13 @@
-//! Dispatch handlers for setup, init, doctor, update, version, product, contracts,
+//! Dispatch handlers for setup, init, doctor, update, version, contracts,
 //! issue graph, jobs, and stdio MCP.
 
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_infra::fs_safe::read_json_object_quiet;
-use pdd_infra::git::git_context;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
-use pdd_product::cli::{run_product, ProductCommandInput};
-use pdd_product::tracker::github_state::NativeProductPorts;
 use pdd_runtime::manager::{refresh_managed_runtime_client, RefreshOutcome};
-use pdd_runtime::{read_saved_story_evidence, run_jobs, run_mcp, SavedStoryEvidenceInput};
+use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
@@ -373,64 +370,6 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         }
         code
     }
-}
-
-pub(crate) fn dispatch_product(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
-    let Some(ctx) = git_context(opts.cwd) else {
-        write_stderr_safe("The product command failed. Reason: No product repository was found.\n");
-        return 1;
-    };
-    let subcmd = plan.local.strip_prefix("product-").unwrap_or("status");
-    let input = ProductCommandInput {
-        command: subcmd,
-        run: plan.operands.first().map(String::as_str),
-        no_run: has_flag(&plan.options, "--no-run"),
-        agent: opt_str(&plan.options, "--agent").unwrap_or("codex"),
-        through: opt_str(&plan.options, "--through"),
-        base: opt_str(&plan.options, "--base"),
-        json: has_flag(&plan.options, "--json"),
-        cwd: &ctx.toplevel,
-    };
-    let ports = NativeProductPorts::new(opts.env.clone()).with_saved_evidence_reader(Box::new(
-        |root, comparison_root, env| {
-            let reply = read_saved_story_evidence(
-                &SavedStoryEvidenceInput {
-                    root,
-                    comparison_root,
-                    any_root: false,
-                    limit: None,
-                },
-                env,
-            );
-            Ok(
-                pdd_product::tracker::github_state::SavedStoryEvidenceReply {
-                    stories: reply
-                        .stories
-                        .into_iter()
-                        .map(
-                            |row| pdd_product::tracker::github_state::SavedStoryEvidenceRow {
-                                story: row.story,
-                                pass: row.pass,
-                                current: row.current,
-                                remote: false,
-                                result: row.result,
-                                at: row.at,
-                            },
-                        )
-                        .collect(),
-                    warnings: reply.warnings,
-                },
-            )
-        },
-    ));
-    let res = run_product(&input, &ports);
-    let msg = res.message.trim_end_matches('\n');
-    if res.exit_code == 0 {
-        let _ = write_stdout_epipe_safe(&format!("{msg}\n"));
-    } else {
-        write_stderr_safe(&format!("{msg}\n"));
-    }
-    res.exit_code
 }
 
 pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {

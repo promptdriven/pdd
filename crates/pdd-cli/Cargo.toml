@@ -16,7 +16,6 @@ pdd-core = { path = "../pdd-core" }
 pdd-infra = { path = "../pdd-infra" }
 pdd-lint = { path = "../pdd-lint" }
 pdd-metrics = { path = "../pdd-metrics" }
-pdd-product = { path = "../pdd-product" }
 pdd-prove = { path = "../pdd-prove" }
 pdd-runtime = { path = "../pdd-runtime" }
 pdd-setup = { path = "../pdd-setup" }

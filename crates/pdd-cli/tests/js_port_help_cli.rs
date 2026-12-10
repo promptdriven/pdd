@@ -185,7 +185,6 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
             "  pdd prove [--base REF]",
             "  pdd vector export [INPUT]",
             "  pdd update",
-            "Product (pdd product --help):",
             "Autopilot (pdd autopilot --help):",
             "  pdd autopilot status",
             "Cloud accounts (pdd accounts --help):",
@@ -255,7 +254,6 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         "doctor",
         "update",
         "accounts",
-        "product",
         "autopilot",
         "metrics",
     ] {
@@ -315,9 +313,9 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
     }
     assert!(!start_help.contains("--engine"));
 
-    let bare = pdd(&sb, &["product"]);
-    assert_eq!((bare.code, bare.stderr.as_str()), (0, ""));
-    assert_eq!(bare.stdout, pdd(&sb, &["product", "--help"]).stdout);
+    let removed_product = pdd(&sb, &["product"]);
+    assert_eq!(removed_product.code, 2);
+    assert!(removed_product.stderr.contains("pdd product was removed"));
 }
 
 /// `test/grouped-help.test.mjs`: `pdd mcp` refuses an interactive terminal with exit 2.
@@ -342,7 +340,7 @@ fn mcp_refuses_an_interactive_terminal() {
 #[test]
 fn single_dash_help_routes_and_unknown_command_names_are_clean() {
     let sb = sandbox();
-    for family in ["autopilot", "product"] {
+    for family in ["autopilot", "accounts"] {
         let short = pdd(&sb, &[family, "-help"]);
         assert_eq!(short.code, 0, "{family} -help");
         assert_eq!(short.stdout, pdd(&sb, &[family, "--help"]).stdout);

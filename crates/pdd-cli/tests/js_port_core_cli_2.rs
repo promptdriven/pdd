@@ -1381,30 +1381,6 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     assert_eq!(receipt["proofScope"], json!("unknown"), "{out}");
 }
 
-// redteam-hardening "Dogfood fixes": a repo with no origin remote gets an actionable error.
-#[test]
-fn prove_cli_product_status_without_origin_remote_says_how_to_fix() {
-    let (_t, root) = prove_repo(&[
-        (
-            "product/map.md",
-            "# Demo Product: map\nSentence: \"A demo product.\"\nSize: medium (1 CORE Story, 1 part)\n\n## Parts\n| Part | Folder | What it is |\n|---|---|---|\n| api | user_stories/api | Backend API. |\n\n## Stories\n| Id | Tag | Part | Slice | Story |\n|---|---|---|---|---|\n| S01 | CORE | api | 1 | First story |\n",
-        ),
-        (
-            "product/plan.md",
-            "# Demo Product: plan\n\n## Runs\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| r1 | api | 1 | S01 | - |\n",
-        ),
-    ]);
-    for args in [&["product", "status"][..], &["product", "next"][..]] {
-        let (code, out, err) = prove_pdd(&root, args, &[]);
-        assert_eq!(code, 1, "{args:?}: {out}{err}");
-        assert!(err.contains("No Git \"origin\" remote configured"), "{err}");
-        assert!(
-            err.contains("git remote add origin") && !err.contains("Could not run git"),
-            "{err}"
-        );
-    }
-}
-
 // #3958: untiered paths default to simulated, --focused guards unrun modified tests,
 // --require-clean fails closed on dirty worktrees, and dirty exit-0 emits a prominent warning.
 #[test]

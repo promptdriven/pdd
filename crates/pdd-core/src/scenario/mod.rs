@@ -1,6 +1,6 @@
 pub mod checks;
 pub mod criteria;
-pub(crate) mod exact_json;
+pub mod exact_json;
 mod macros;
 
 use checks::{
@@ -14,7 +14,8 @@ pub use checks::{
     numbered_story_criteria, validate_integer_relation_value, validate_scenario_integer_relations,
 };
 use exact_json::{
-    from_serde_value, parse_exact_json, stringify_exact_json, to_serde_value, ExactJson, ExactObj,
+    from_serde_value, parse_scenario_exact_json as parse_exact_json,
+    stringify_scenario_exact_json as stringify_exact_json, to_serde_value, ExactJson, ExactObj,
 };
 use macros::MacroCtx;
 use pdd_infra::glob_regex::sha256_hex;

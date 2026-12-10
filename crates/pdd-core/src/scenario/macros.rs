@@ -2,7 +2,9 @@ use crate::scenario::checks::{
     apply_pointer_set_in_place, collect_patch_null_warnings, merge_patch_in_place,
     PatchNullWarning, ScenarioRefusal,
 };
-use crate::scenario::exact_json::{stringify_exact_json, ExactJson, ExactObj};
+use crate::scenario::exact_json::{
+    stringify_scenario_exact_json as stringify_exact_json, ExactJson, ExactObj,
+};
 use std::collections::HashMap;
 
 pub(crate) struct MacroCtx<'a> {

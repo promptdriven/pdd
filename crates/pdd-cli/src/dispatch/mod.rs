@@ -20,7 +20,7 @@ use crate::dispatch::authoring::{
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
-    dispatch_mcp, dispatch_product, dispatch_setup, dispatch_update, dispatch_version,
+    dispatch_mcp, dispatch_setup, dispatch_update, dispatch_version,
 };
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
@@ -475,7 +475,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),
-        "product-status" | "product-next" | "product-start" => dispatch_product(&plan, opts),
         "accounts" => dispatch_accounts(&plan, opts),
         "metrics" => dispatch_metrics(&plan, opts),
         other if other.starts_with("autopilot") => dispatch_autopilot(&plan, opts),

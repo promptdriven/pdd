@@ -1,5 +1,3 @@
-pub use super::git_spec::is_git_install_spec;
-use super::git_spec::is_safe_unquoted_spec;
 use pdd_infra::fs_safe::{current_uid, read_json_object_quiet};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -641,20 +639,20 @@ pub fn npm_command_for_install(
         args.extend([spec, "version", "--json", "--prefer-online"].map(str::to_string));
     } else {
         args.push("--ignore-scripts".to_string());
-        if action == "install" && is_git_install_spec(spec) {
-            args.push("--allow-git=root".to_string());
-        }
         args.extend(["--no-audit", "--no-fund", spec].map(str::to_string));
     }
     NpmCommandSpec { command, args, env }
 }
 
+fn is_safe_unquoted_spec(spec: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9@._:/+][A-Za-z0-9@._:/+#=-]*$").expect("valid re"));
+    re.is_match(spec)
+}
+
 pub fn format_npm_install_command(install: &InstallClassification, spec: &str) -> String {
-    let flags = if is_git_install_spec(spec) {
-        "--ignore-scripts --allow-git=root"
-    } else {
-        "--ignore-scripts"
-    };
+    let flags = "--ignore-scripts";
     let formatted_spec = if is_safe_unquoted_spec(spec) {
         spec.to_string()
     } else {

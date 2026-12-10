@@ -24,6 +24,16 @@ export function toPep440Version(version) {
   return `${base}${l.startsWith('a') ? 'a' : l.startsWith('b') ? 'b' : 'rc'}${num}`;
 }
 
+/** Select npm dist-tag matching .github/workflows/release.yml. */
+export function npmDistTagForVersion(version) {
+  const raw = String(version).trim().toLowerCase();
+  if (!raw.includes('-')) return 'latest';
+  if (/-rc(?:\.|\d|$)/.test(raw)) return 'next';
+  if (/-beta(?:\.|\d|$)/.test(raw)) return 'beta';
+  if (/-alpha(?:\.|\d|$)/.test(raw)) return 'alpha';
+  return 'alpha';
+}
+
 export function readPyprojectField(pyprojectText, fieldName) {
   const lines = String(pyprojectText).split(/\r?\n/);
   const pattern = new RegExp(`^${fieldName}\\s*=\\s*"([^"]+)"\\s*(?:#.*)?$`);

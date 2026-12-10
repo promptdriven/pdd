@@ -29,7 +29,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Try tools for your agent](#try-tools-for-your-agent) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
-| [Advanced](#advanced) | `pdd accounts`, `pdd product` |
+| [Advanced](#advanced) | `pdd accounts` |
 
 ## Set up your machine and repo
 
@@ -254,23 +254,6 @@ The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` still work. Use `pdd c
 For a foreground Claude invocation with `--output-format json`, the wrapper adds `pdd_effort.requested_effort` and `pdd_effort.source` to the JSON object when it can read the request from `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, or `effortLevel` in explicit `--settings`. The source is `flag`, `environment`, or `settings`. These fields record the requested effort only. Set `PDD_CLAUDE_PRESERVE_JSON=1` for byte-for-byte stock stdout.
 
 More detail: [Cloud accounts](cli-internals.md#cloud-accounts), [Machine and account health](cli-internals.md#machine-and-account-health).
-
-</details>
-
-<details>
-<summary><b>Product plans:</b> <code>pdd product</code>, <code>pdd --product</code></summary>
-
-Use these commands for a product with several parts. See [Build a whole product](build-a-whole-product.md).
-
-<!-- BEGIN GENERATED: cli-commands:product -->
-| Command | What it does |
-|---|---|
-| `pdd product status [--json] [--through prompt-pr\|code]` | Count Stories by part and slice from the product plan; --through prompt-pr\|code selects the completion target; no interpreter calls. |
-| `pdd product next [--through prompt-pr\|code]` | Show ready planned runs and their start commands; --through prompt-pr\|code selects the completion target; no interpreter calls. |
-| `pdd product start RUN [--no-run] [--agent codex\|claude\|gemini\|agy\|ENTRY] [--through prompt-pr\|code] [--base BRANCH]` | Create or reuse the scoped run issue and print a /pdd handoff prompt; --no-run only prepares the issue; --through prompt-pr\|code sets the completion target; --base selects an existing origin branch; ENTRY is a name from ~/.config/pdd/agents.json. No interpreter calls. |
-<!-- END GENERATED: cli-commands:product -->
-
-More detail: [Whole-product sessions](cli-internals.md#whole-product-prompt-interpreter), [Shared records](cli-internals.md#shared-records).
 
 </details>
 
