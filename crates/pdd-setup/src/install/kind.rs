@@ -185,10 +185,21 @@ pub fn python_update_command(
         .and_then(|install| install.hint)
 }
 
+pub type PathOwnerUidFn<'a> = &'a dyn Fn(&Path, &fs::Metadata) -> u32;
+
 pub fn classify_install_kind(
     package_root: &Path,
     env: &BTreeMap<String, String>,
     uid_override: Option<Option<u32>>,
+) -> InstallClassification {
+    classify_install_kind_with_owner_uid(package_root, env, uid_override, None)
+}
+
+pub fn classify_install_kind_with_owner_uid(
+    package_root: &Path,
+    env: &BTreeMap<String, String>,
+    uid_override: Option<Option<u32>>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
 ) -> InstallClassification {
     static PYPI_RE: OnceLock<Regex> = OnceLock::new();
     static PNPM_RE: OnceLock<Regex> = OnceLock::new();
@@ -210,6 +221,10 @@ pub fn classify_install_kind(
     }
 
     let uid = uid_override.unwrap_or_else(|| Some(current_uid()));
+    let owner_uid = |path: &Path, meta: &fs::Metadata| match owner_uid_override {
+        Some(f) => f(path, meta),
+        None => metadata_uid(meta),
+    };
     let real_str = real.to_string_lossy().into_owned();
     let norm = norm_path(&real_str);
 
@@ -255,7 +270,8 @@ pub fn classify_install_kind(
             let owned = |path: &Path| {
                 fs::metadata(path).is_ok_and(|meta| {
                     meta.is_dir()
-                        && uid.is_none_or(|u| metadata_uid(&meta) == u && (!cfg!(unix) || u != 0))
+                        && uid
+                            .is_none_or(|u| owner_uid(path, &meta) == u && (!cfg!(unix) || u != 0))
                 })
             };
             (owned(&real) && owned(root) && owned(store)).then(|| root.to_path_buf())
@@ -343,7 +359,7 @@ pub fn classify_install_kind(
                     return InstallClassification::invalid(Some(real));
                 };
                 if let Some(u) = uid {
-                    if metadata_uid(&info) != u || metadata_uid(&home_info) != u {
+                    if owner_uid(&real, &info) != u || owner_uid(&volta_home, &home_info) != u {
                         return InstallClassification {
                             kind: "unowned-prefix".to_string(),
                             prefix: Some(volta_home),
@@ -373,7 +389,7 @@ pub fn classify_install_kind(
     }
 
     let nm_re = NM_RE.get_or_init(|| {
-        Regex::new(r"^(.*?)/(?:lib/)?node_modules/(?:@promptdriven/pdd|pdd)$").expect("valid regex")
+        Regex::new(r"^(.*?)/(?:lib/)?node_modules/(@promptdriven/pdd|pdd)$").expect("valid regex")
     });
     let Some(caps) = nm_re.captures(&norm) else {
         return InstallClassification {
@@ -417,19 +433,24 @@ pub fn classify_install_kind(
         return InstallClassification::invalid(Some(real));
     };
     if let Some(u) = uid {
-        let pkg_uid = metadata_uid(&info);
-        let prefix_uid = metadata_uid(&prefix_info);
+        let pkg_uid = owner_uid(&real, &info);
+        let prefix_uid = owner_uid(&prefix, &prefix_info);
         if pkg_uid != u || prefix_uid != u {
-            let hint = unowned_npm_global_hint(u, pkg_uid, prefix_uid);
+            let pkg_name = caps
+                .get(2)
+                .map(|m| m.as_str())
+                .unwrap_or("@promptdriven/pdd");
+            let is_legacy_unscoped = pkg_name == "pdd";
+            let hint = unowned_npm_global_hint(u, pkg_uid, prefix_uid, &prefix, is_legacy_unscoped);
             return InstallClassification {
                 kind: "unowned-prefix".to_string(),
                 prefix: Some(prefix),
                 volta_home: None,
                 npm_bin: None,
-                package_name: None,
-                is_legacy_unscoped: false,
+                package_name: Some(pkg_name.to_string()),
+                is_legacy_unscoped,
                 real_package_root: Some(real),
-                hint: Some(hint.to_string()),
+                hint: Some(hint),
             };
         }
     }
@@ -689,11 +710,24 @@ pub fn format_npm_uninstall_command(install: &InstallClassification) -> String {
     format!("npm uninstall -g --prefix {} pdd", quote_shell_arg(&prefix))
 }
 
-fn unowned_npm_global_hint(invoking_uid: u32, pkg_uid: u32, prefix_uid: u32) -> &'static str {
+fn unowned_npm_global_hint(
+    invoking_uid: u32,
+    pkg_uid: u32,
+    prefix_uid: u32,
+    prefix: &Path,
+    is_legacy_unscoped: bool,
+) -> String {
     if cfg!(unix) && invoking_uid != 0 && (pkg_uid == 0 || prefix_uid == 0) {
-        "sudo npm install -g @promptdriven/pdd && pdd setup"
+        let quoted_prefix = quote_shell_arg(&prefix.to_string_lossy());
+        if is_legacy_unscoped {
+            format!(
+                "sudo npm uninstall -g --prefix {quoted_prefix} pdd && sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup"
+            )
+        } else {
+            format!("sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup")
+        }
     } else {
-        "npm install -g @promptdriven/pdd && pdd setup"
+        "npm install -g @promptdriven/pdd && pdd setup".to_string()
     }
 }
 
@@ -713,23 +747,53 @@ fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::unowned_npm_global_hint;
+    use std::path::Path;
 
     #[test]
-    fn unowned_npm_global_hint_uses_sudo_only_for_root_owned_prefix_or_pkg_on_unix() {
-        let root_expected = if cfg!(unix) {
-            "sudo npm install -g @promptdriven/pdd && pdd setup"
+    fn unowned_npm_global_hint_uses_sudo_and_quoted_prefix_only_for_root_owned_unix() {
+        let usr_local = Path::new("/usr/local");
+        let spaced = Path::new("/opt/root's npm");
+        let root_scoped = if cfg!(unix) {
+            "sudo npm install -g --prefix '/usr/local' @promptdriven/pdd && pdd setup"
         } else {
             "npm install -g @promptdriven/pdd && pdd setup"
         };
-        assert_eq!(unowned_npm_global_hint(1000, 0, 0), root_expected);
-        assert_eq!(unowned_npm_global_hint(1000, 1000, 0), root_expected);
-        assert_eq!(unowned_npm_global_hint(1000, 0, 1000), root_expected);
+        let root_legacy = if cfg!(unix) {
+            "sudo npm uninstall -g --prefix '/usr/local' pdd && sudo npm install -g --prefix '/usr/local' @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
+        let root_spaced = if cfg!(unix) {
+            "sudo npm install -g --prefix '/opt/root'\\''s npm' @promptdriven/pdd && pdd setup"
+        } else {
+            "npm install -g @promptdriven/pdd && pdd setup"
+        };
         assert_eq!(
-            unowned_npm_global_hint(1000, 1001, 1001),
+            unowned_npm_global_hint(1000, 0, 0, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 1000, 0, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 1000, usr_local, false),
+            root_scoped
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 0, usr_local, true),
+            root_legacy
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 0, 0, spaced, false),
+            root_spaced
+        );
+        assert_eq!(
+            unowned_npm_global_hint(1000, 1001, 1001, usr_local, false),
             "npm install -g @promptdriven/pdd && pdd setup"
         );
         assert_eq!(
-            unowned_npm_global_hint(0, 1000, 1000),
+            unowned_npm_global_hint(0, 1000, 1000, usr_local, false),
             "npm install -g @promptdriven/pdd && pdd setup"
         );
     }

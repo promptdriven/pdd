@@ -1,8 +1,9 @@
 use super::kind::{
-    canonical_dir, classify_install_kind, detect_native_pdd_binary, format_npm_install_command,
-    format_npm_uninstall_command, has_legacy_unscoped_pdd, is_native_binary,
-    is_native_binary_magic, npm_command_for_install, resolve_installed_bin_entry,
-    resolve_installed_root, scrub_volta_env, InstallClassification, PythonUpgrade,
+    canonical_dir, classify_install_kind_with_owner_uid, detect_native_pdd_binary,
+    format_npm_install_command, format_npm_uninstall_command, has_legacy_unscoped_pdd,
+    is_native_binary, is_native_binary_magic, npm_command_for_install, quote_shell_arg,
+    resolve_installed_bin_entry, resolve_installed_root, scrub_volta_env, InstallClassification,
+    PathOwnerUidFn, PythonUpgrade,
 };
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
@@ -588,7 +589,10 @@ fn current_exe_if_pdd_binary() -> Option<PathBuf> {
 /// Classify the active CLI install, checking the running native executable BEFORE
 /// inspecting `package_root` (`PDD_PACKAGE_ROOT`) so a native Rust `pdd` binary can NEVER
 /// be misclassified as `"npm-global"` and overwritten by `npm install -g`.
-fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification, Option<PathBuf>) {
+fn resolve_update_install(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+) -> (InstallClassification, Option<PathBuf>) {
     // When invoked through the npm launcher (`PDD_LAUNCHER=npm-native`) or the PyPI launcher
     // (`PDD_LAUNCHER=pypi-native`), `pdd update` classifies the launcher's package root (e.g.
     // `git-checkout`, `npm-global` or `pypi`). Standalone native binaries set neither and
@@ -613,7 +617,12 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             .parent()
             .and_then(|bin_dir| (bin_dir.file_name()? == "_bin").then_some(bin_dir.parent()?));
         if let Some(root) = wheel_root {
-            let install = classify_install_kind(root, opts.env, opts.uid_override);
+            let install = classify_install_kind_with_owner_uid(
+                root,
+                opts.env,
+                opts.uid_override,
+                owner_uid_override,
+            );
             if matches!(install.kind.as_str(), "pypi" | "git-checkout") {
                 return (install, None);
             }
@@ -638,7 +647,12 @@ fn resolve_update_install(opts: &CliUpdateOptions<'_>) -> (InstallClassification
             Some(native_bin),
         );
     }
-    let install = classify_install_kind(opts.package_root, opts.env, opts.uid_override);
+    let install = classify_install_kind_with_owner_uid(
+        opts.package_root,
+        opts.env,
+        opts.uid_override,
+        owner_uid_override,
+    );
     let detected_bin = if install.kind == "native-binary" {
         install
             .real_package_root
@@ -832,7 +846,16 @@ pub fn check_cli_update<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> CliUpdateResult {
-    let (install, _detected_bin) = resolve_update_install(opts);
+    check_cli_update_with_owner_uid(opts, None, stdout, stderr)
+}
+
+pub fn check_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpdateResult {
+    let (install, _detected_bin) = resolve_update_install(opts, owner_uid_override);
     if let Some((tool, _)) = install.python_upgrade() {
         let _ = writeln!(stdout, "Would run: {}", tool.hint);
         return CliUpdateResult::default();
@@ -1165,12 +1188,23 @@ fn refuse_update(
     );
     let fix_block = if install.kind == "unowned-prefix" {
         if hint.starts_with("sudo ") {
-            let installed_pkg = if root.ends_with("@promptdriven/pdd") {
-                "@promptdriven/pdd"
-            } else if root.file_name().and_then(|n| n.to_str()) == Some("pdd") {
-                "pdd"
-            } else {
-                "@promptdriven/pdd"
+            let installed_pkg = install.package_name.as_deref().unwrap_or_else(|| {
+                if install.is_legacy_unscoped {
+                    "pdd"
+                } else if root.ends_with("@promptdriven/pdd") {
+                    "@promptdriven/pdd"
+                } else if root.file_name().and_then(|n| n.to_str()) == Some("pdd") {
+                    "pdd"
+                } else {
+                    "@promptdriven/pdd"
+                }
+            });
+            let uninstall_cmd = match install.prefix.as_deref() {
+                Some(prefix) if !prefix.as_os_str().is_empty() => format!(
+                    "sudo npm uninstall -g --prefix {} {installed_pkg}",
+                    quote_shell_arg(&prefix.to_string_lossy())
+                ),
+                _ => format!("sudo npm uninstall -g {installed_pkg}"),
             };
             [
                 format!("Run `{hint}` (elevates only npm, not `pdd setup`)."),
@@ -1178,7 +1212,7 @@ fn refuse_update(
                 "         npm config set prefix ~/.npm-global".to_string(),
                 "         export PATH=\"$HOME/.npm-global/bin:$PATH\"  # add ~/.npm-global/bin to PATH in your shell profile".to_string(),
                 "         npm install -g @promptdriven/pdd && pdd setup".to_string(),
-                format!("         sudo npm uninstall -g {installed_pkg}"),
+                format!("         {uninstall_cmd}"),
             ]
             .join("\n")
         } else {
@@ -1318,6 +1352,15 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> CliUpdateResult {
+    run_cli_update_with_owner_uid(opts, None, stdout, stderr)
+}
+
+pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
+    opts: &CliUpdateOptions<'_>,
+    owner_uid_override: Option<PathOwnerUidFn<'_>>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CliUpdateResult {
     static EEXIST_RE: OnceLock<Regex> = OnceLock::new();
     let eexist_re = EEXIST_RE.get_or_init(|| Regex::new(r"\bEEXIST\b").expect("valid regex"));
 
@@ -1333,7 +1376,7 @@ pub fn run_cli_update<WOut: Write, WErr: Write>(
         .or_else(dirs::home_dir)
         .unwrap_or_default();
 
-    let (install, detected_bin) = resolve_update_install(opts);
+    let (install, detected_bin) = resolve_update_install(opts, owner_uid_override);
     if let Some((tool, venv)) = install.python_upgrade() {
         let root = install
             .real_package_root

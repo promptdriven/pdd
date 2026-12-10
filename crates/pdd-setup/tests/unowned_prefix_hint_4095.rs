@@ -1,75 +1,13 @@
 #![cfg(unix)]
 
-use pdd_setup::install::kind::classify_install_kind;
-use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
+use pdd_setup::install::kind::{classify_install_kind_with_owner_uid, quote_shell_arg};
+use pdd_setup::install::update::{
+    check_cli_update_with_owner_uid, run_cli_update_with_owner_uid, CliUpdateOptions,
+};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::{symlink, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-
-static ROOT_PREFIX_LOCK: Mutex<()> = Mutex::new(());
-
-struct RootOwnedNpmFixture {
-    package_root: PathBuf,
-    created_files: Vec<PathBuf>,
-    created_dirs: Vec<PathBuf>,
-}
-
-impl RootOwnedNpmFixture {
-    fn create(package_name: &str) -> Option<Self> {
-        let base = ["/tmp", "/var/tmp"].into_iter().find_map(|candidate| {
-            let real = fs::canonicalize(candidate).ok()?;
-            let meta = fs::metadata(&real).ok()?;
-            (meta.is_dir() && meta.uid() == 0).then_some(real)
-        })?;
-
-        let mut created_dirs = Vec::new();
-        let mut created_files = Vec::new();
-        let mut current = base;
-        let parts: Vec<&str> = std::iter::once("node_modules")
-            .chain(package_name.split('/'))
-            .collect();
-        for part in parts {
-            current = current.join(part);
-            match fs::create_dir(&current) {
-                Ok(()) => created_dirs.push(current.clone()),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
-            }
-        }
-
-        let pkg_json = current.join("package.json");
-        if !pkg_json.exists() {
-            fs::write(
-                &pkg_json,
-                format!(
-                    "{{\"name\":\"{package_name}\",\"version\":\"0.1.68\",\"bin\":{{\"pdd\":\"bin/pdd.mjs\"}}}}\n"
-                ),
-            )
-            .ok()?;
-            created_files.push(pkg_json);
-        }
-
-        Some(Self {
-            package_root: current,
-            created_files,
-            created_dirs,
-        })
-    }
-}
-
-impl Drop for RootOwnedNpmFixture {
-    fn drop(&mut self) {
-        for file in self.created_files.iter().rev() {
-            let _ = fs::remove_file(file);
-        }
-        for dir in self.created_dirs.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-    }
-}
+use std::os::unix::fs::symlink;
+use std::path::Path;
 
 fn npm_launcher_env(home: &Path) -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -91,123 +29,172 @@ fn write_minimal_package(dir: &Path, name: &str) {
 }
 
 #[test]
-fn root_owned_global_npm_prefix_refuses_with_working_sudo_and_user_prefix_hints() {
-    let _guard = ROOT_PREFIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = RootOwnedNpmFixture::create("@promptdriven/pdd")
-        .expect("Unix test host must have a root-owned /tmp or /var/tmp directory");
+fn root_owned_global_npm_prefix_refuses_with_quoted_prefix_sudo_and_user_prefix_hints() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
     let env = npm_launcher_env(&home);
 
-    // Use a non-root invoking UID (even if the test runner executes as root).
-    let non_root_uid = match pdd_infra::fs_safe::current_uid() {
-        0 => 1000,
-        u => u,
-    };
+    let prefix = root.join("usr/local");
+    let pkg_root = prefix.join("lib/node_modules/@promptdriven/pdd");
+    write_minimal_package(&pkg_root, "@promptdriven/pdd");
 
-    let classified = classify_install_kind(&fixture.package_root, &env, Some(Some(non_root_uid)));
-    assert_eq!(classified.kind, "unowned-prefix");
-    assert_eq!(
-        classified.hint.as_deref(),
-        Some("sudo npm install -g @promptdriven/pdd && pdd setup")
-    );
+    let symlink_root = root.join("linked-pdd");
+    symlink(&pkg_root, &symlink_root).unwrap();
 
-    // Also test a symlinked package root pointing to the root-owned global install.
-    let symlink_root = tmp.path().join("linked-pdd");
-    symlink(&fixture.package_root, &symlink_root).unwrap();
+    let quoted_prefix = quote_shell_arg(&prefix.to_string_lossy());
+    let expected_sudo_install =
+        format!("sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup");
+    let expected_sudo_uninstall =
+        format!("sudo npm uninstall -g --prefix {quoted_prefix} @promptdriven/pdd");
 
-    for (label, pkg_root, dry_run) in [
-        ("update", fixture.package_root.as_path(), false),
-        ("dry-run", fixture.package_root.as_path(), true),
-        ("symlink-dry-run", symlink_root.as_path(), true),
-    ] {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let opts = CliUpdateOptions {
-            env: &env,
-            package_root: pkg_root,
-            current_bin: None,
-            home: Some(&home),
-            cwd: tmp.path(),
-            state_home: None,
-            uid_override: Some(Some(non_root_uid)),
-            fetch_override: Some(&|_| panic!("{label}: must not contact GitHub on refusal")),
-            spawn_override: Some(&|program, _, _, _, _| {
-                panic!("{label}: must not spawn {program} on refusal")
-            }),
-            skip_host_warnings: true,
-            skip_delegated_setup: false,
+    let owner_cases: [(&str, u32, u32); 3] = [
+        ("both-root", 0, 0),
+        ("prefix-only-root", 1000, 0),
+        ("pkg-only-root", 0, 1000),
+    ];
+
+    for (owner_case, pkg_uid, prefix_uid) in owner_cases {
+        let owner_lookup = |path: &Path, _meta: &fs::Metadata| {
+            if path == pkg_root {
+                pkg_uid
+            } else {
+                prefix_uid
+            }
         };
-        let res = if dry_run {
-            check_cli_update(&opts, &mut stdout, &mut stderr)
-        } else {
-            run_cli_update(&opts, &mut stdout, &mut stderr)
-        };
-        let out = String::from_utf8(stdout).unwrap();
-        let err = String::from_utf8(stderr).unwrap();
 
-        assert_eq!(res.exit_code, 1, "{label}: stderr={err}");
-        assert!(out.is_empty(), "{label}: unexpected stdout={out}");
-        assert!(
-            err.contains("pdd update skips a non-user-owned npm prefix"),
-            "{label}: {err}"
+        let classified = classify_install_kind_with_owner_uid(
+            &pkg_root,
+            &env,
+            Some(Some(1000)),
+            Some(&owner_lookup),
         );
-        assert!(
-            err.contains("Invariant: pdd update requires a supported, user-owned installation."),
-            "{label}: {err}"
+        assert_eq!(classified.kind, "unowned-prefix", "{owner_case}");
+        assert_eq!(
+            classified.package_name.as_deref(),
+            Some("@promptdriven/pdd"),
+            "{owner_case}"
         );
-        assert!(
-            err.contains("sudo npm install -g @promptdriven/pdd && pdd setup"),
-            "{label}: missing sudo npm fix: {err}"
+        assert!(!classified.is_legacy_unscoped, "{owner_case}");
+        assert_eq!(
+            classified.hint.as_deref(),
+            Some(expected_sudo_install.as_str()),
+            "{owner_case}"
         );
-        assert!(
-            err.contains("npm config set prefix ~/.npm-global"),
-            "{label}: missing user prefix config: {err}"
-        );
-        assert!(
-            err.contains("~/.npm-global/bin") && err.contains("PATH"),
-            "{label}: missing PATH guidance: {err}"
-        );
-        assert!(
-            err.contains("\n         npm install -g @promptdriven/pdd && pdd setup\n"),
-            "{label}: missing user-prefix reinstall command: {err}"
-        );
-        assert!(
-            err.contains("sudo npm uninstall -g @promptdriven/pdd"),
-            "{label}: missing root-owned cleanup command: {err}"
-        );
-        assert!(
-            !err.contains("sudo pdd upgrade") && !err.contains("sudo pdd update"),
-            "{label}: must never suggest running pdd as root: {err}"
-        );
-        assert!(err.contains("Rerun: pdd --version"), "{label}: {err}");
+
+        for (label, target_root, dry_run) in [
+            ("update", pkg_root.as_path(), false),
+            ("dry-run", pkg_root.as_path(), true),
+            ("symlink-dry-run", symlink_root.as_path(), true),
+        ] {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let opts = CliUpdateOptions {
+                env: &env,
+                package_root: target_root,
+                current_bin: None,
+                home: Some(&home),
+                cwd: &root,
+                state_home: None,
+                uid_override: Some(Some(1000)),
+                fetch_override: Some(&|_| {
+                    panic!("{owner_case}/{label}: must not contact GitHub on refusal")
+                }),
+                spawn_override: Some(&|program, _, _, _, _| {
+                    panic!("{owner_case}/{label}: must not spawn {program} on refusal")
+                }),
+                skip_host_warnings: true,
+                skip_delegated_setup: false,
+            };
+            let res = if dry_run {
+                check_cli_update_with_owner_uid(
+                    &opts,
+                    Some(&owner_lookup),
+                    &mut stdout,
+                    &mut stderr,
+                )
+            } else {
+                run_cli_update_with_owner_uid(&opts, Some(&owner_lookup), &mut stdout, &mut stderr)
+            };
+            let out = String::from_utf8(stdout).unwrap();
+            let err = String::from_utf8(stderr).unwrap();
+
+            assert_eq!(res.exit_code, 1, "{owner_case}/{label}: stderr={err}");
+            assert!(
+                out.is_empty(),
+                "{owner_case}/{label}: unexpected stdout={out}"
+            );
+            assert!(
+                err.contains("pdd update skips a non-user-owned npm prefix"),
+                "{owner_case}/{label}: {err}"
+            );
+            assert!(
+                err.contains(
+                    "Invariant: pdd update requires a supported, user-owned installation."
+                ),
+                "{owner_case}/{label}: {err}"
+            );
+            assert!(
+                err.contains(&expected_sudo_install),
+                "{owner_case}/{label}: missing prefixed sudo install fix: {err}"
+            );
+            assert!(
+                err.contains("npm config set prefix ~/.npm-global"),
+                "{owner_case}/{label}: missing user prefix config: {err}"
+            );
+            assert!(
+                err.contains("~/.npm-global/bin") && err.contains("PATH"),
+                "{owner_case}/{label}: missing PATH guidance: {err}"
+            );
+            assert!(
+                err.contains("\n         npm install -g @promptdriven/pdd && pdd setup\n"),
+                "{owner_case}/{label}: missing user-prefix reinstall command: {err}"
+            );
+            assert!(
+                err.contains(&format!("\n         {expected_sudo_uninstall}\n")),
+                "{owner_case}/{label}: missing prefixed root-owned cleanup command: {err}"
+            );
+            assert!(
+                !err.contains("sudo pdd upgrade") && !err.contains("sudo pdd update"),
+                "{owner_case}/{label}: must never suggest running pdd as root: {err}"
+            );
+            assert!(
+                err.contains("Rerun: pdd --version"),
+                "{owner_case}/{label}: {err}"
+            );
+        }
     }
 }
 
 #[test]
-fn root_owned_legacy_unscoped_npm_prefix_names_unscoped_uninstall() {
-    let _guard = ROOT_PREFIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = RootOwnedNpmFixture::create("pdd")
-        .expect("Unix test host must have a root-owned /tmp or /var/tmp directory");
+fn root_owned_prefix_with_spaces_and_quotes_is_shell_quoted() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
     let env = npm_launcher_env(&home);
-    let non_root_uid = match pdd_infra::fs_safe::current_uid() {
-        0 => 1000,
-        u => u,
-    };
+
+    let prefix = root.join("root's npm prefix");
+    let pkg_root = prefix.join("lib/node_modules/@promptdriven/pdd");
+    write_minimal_package(&pkg_root, "@promptdriven/pdd");
+
+    let quoted_prefix = quote_shell_arg(&prefix.to_string_lossy());
+    assert!(
+        quoted_prefix.contains("'\\''"),
+        "expected POSIX single-quote escaping: {quoted_prefix}"
+    );
+    let root_owner = |_: &Path, _: &fs::Metadata| 0u32;
 
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let res = check_cli_update(
+    let res = check_cli_update_with_owner_uid(
         &CliUpdateOptions {
             env: &env,
-            package_root: &fixture.package_root,
+            package_root: &pkg_root,
             current_bin: None,
             home: Some(&home),
-            cwd: tmp.path(),
+            cwd: &root,
             state_home: None,
-            uid_override: Some(Some(non_root_uid)),
+            uid_override: Some(Some(1000)),
             fetch_override: Some(&|_| panic!("must not contact GitHub on refusal")),
             spawn_override: Some(&|program, _, _, _, _| {
                 panic!("must not spawn {program} on refusal")
@@ -215,24 +202,92 @@ fn root_owned_legacy_unscoped_npm_prefix_names_unscoped_uninstall() {
             skip_host_warnings: true,
             skip_delegated_setup: false,
         },
+        Some(&root_owner),
         &mut stdout,
         &mut stderr,
     );
     let err = String::from_utf8(stderr).unwrap();
     assert_eq!(res.exit_code, 1, "{err}");
     assert!(
-        err.contains("sudo npm install -g @promptdriven/pdd && pdd setup"),
+        err.contains(&format!(
+            "sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup"
+        )),
         "{err}"
     );
-    assert!(err.contains("sudo npm uninstall -g pdd\n"), "{err}");
     assert!(
-        !err.contains("sudo npm uninstall -g @promptdriven/pdd"),
+        err.contains(&format!(
+            "sudo npm uninstall -g --prefix {quoted_prefix} @promptdriven/pdd\n"
+        )),
         "{err}"
     );
 }
 
 #[test]
-fn non_root_foreign_owner_and_unowned_volta_do_not_suggest_sudo() {
+fn root_owned_legacy_unscoped_npm_prefix_uninstalls_pdd_before_installing_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let env = npm_launcher_env(&home);
+
+    let prefix = root.join("usr/local");
+    let pkg_root = prefix.join("lib/node_modules/pdd");
+    write_minimal_package(&pkg_root, "pdd");
+
+    let quoted_prefix = quote_shell_arg(&prefix.to_string_lossy());
+    let root_owner = |_: &Path, _: &fs::Metadata| 0u32;
+
+    let classified =
+        classify_install_kind_with_owner_uid(&pkg_root, &env, Some(Some(1000)), Some(&root_owner));
+    assert_eq!(classified.kind, "unowned-prefix");
+    assert_eq!(classified.package_name.as_deref(), Some("pdd"));
+    assert!(classified.is_legacy_unscoped);
+
+    let expected_one_off = format!(
+        "sudo npm uninstall -g --prefix {quoted_prefix} pdd && sudo npm install -g --prefix {quoted_prefix} @promptdriven/pdd && pdd setup"
+    );
+    let expected_cleanup = format!("sudo npm uninstall -g --prefix {quoted_prefix} pdd\n");
+    assert_eq!(classified.hint.as_deref(), Some(expected_one_off.as_str()));
+
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let res = check_cli_update_with_owner_uid(
+        &CliUpdateOptions {
+            env: &env,
+            package_root: &pkg_root,
+            current_bin: None,
+            home: Some(&home),
+            cwd: &root,
+            state_home: None,
+            uid_override: Some(Some(1000)),
+            fetch_override: Some(&|_| panic!("must not contact GitHub on refusal")),
+            spawn_override: Some(&|program, _, _, _, _| {
+                panic!("must not spawn {program} on refusal")
+            }),
+            skip_host_warnings: true,
+            skip_delegated_setup: false,
+        },
+        Some(&root_owner),
+        &mut stdout,
+        &mut stderr,
+    );
+    let err = String::from_utf8(stderr).unwrap();
+    assert_eq!(res.exit_code, 1, "{err}");
+    assert!(err.contains(&expected_one_off), "{err}");
+    assert!(err.contains(&expected_cleanup), "{err}");
+    assert!(
+        !err.contains("sudo npm uninstall -g --prefix") || err.contains(&expected_cleanup),
+        "{err}"
+    );
+    assert!(
+        !err.contains(&format!(
+            "sudo npm uninstall -g --prefix {quoted_prefix} @promptdriven/pdd"
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn non_root_foreign_owner_root_invoker_and_unowned_volta_never_suggest_sudo() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -245,27 +300,21 @@ fn non_root_foreign_owner_and_unowned_volta_do_not_suggest_sudo() {
     let volta_pkg = root.join("foreign-volta/tools/image/packages/@promptdriven/pdd");
     write_minimal_package(&volta_pkg, "@promptdriven/pdd");
 
-    let owner_uid = fs::metadata(&npm_pkg).unwrap().uid();
-    let other_non_root_uid = owner_uid.saturating_add(1).max(1);
+    let cases: [(&str, &Path, u32, u32); 4] = [
+        ("foreign-non-root-npm", npm_pkg.as_path(), 1000, 1001),
+        ("root-invoking-user-npm", npm_pkg.as_path(), 0, 1000),
+        ("volta-foreign-non-root", volta_pkg.as_path(), 1000, 1001),
+        ("volta-root-owned", volta_pkg.as_path(), 1000, 0),
+    ];
 
-    let cases: Vec<(&str, &Path, u32)> = if owner_uid == 0 {
-        // When running as root, only invoking_uid == 0 is non-sudo for root-owned dirs;
-        // Volta unowned-prefix never suggests sudo regardless of owner UID.
-        vec![("volta-unowned", volta_pkg.as_path(), other_non_root_uid)]
-    } else {
-        vec![
-            (
-                "foreign-non-root-npm",
-                npm_pkg.as_path(),
-                other_non_root_uid,
-            ),
-            ("root-invoking-user-npm", npm_pkg.as_path(), 0),
-            ("volta-unowned", volta_pkg.as_path(), other_non_root_uid),
-        ]
-    };
-
-    for (label, pkg_root, invoking_uid) in cases {
-        let classified = classify_install_kind(pkg_root, &env, Some(Some(invoking_uid)));
+    for (label, pkg_root, invoking_uid, dir_owner_uid) in cases {
+        let owner_lookup = |_: &Path, _: &fs::Metadata| dir_owner_uid;
+        let classified = classify_install_kind_with_owner_uid(
+            pkg_root,
+            &env,
+            Some(Some(invoking_uid)),
+            Some(&owner_lookup),
+        );
         assert_eq!(classified.kind, "unowned-prefix", "{label}");
         assert_eq!(
             classified.hint.as_deref(),
@@ -291,9 +340,14 @@ fn non_root_foreign_owner_and_unowned_volta_do_not_suggest_sudo() {
                 skip_delegated_setup: false,
             };
             let res = if dry_run {
-                check_cli_update(&opts, &mut stdout, &mut stderr)
+                check_cli_update_with_owner_uid(
+                    &opts,
+                    Some(&owner_lookup),
+                    &mut stdout,
+                    &mut stderr,
+                )
             } else {
-                run_cli_update(&opts, &mut stdout, &mut stderr)
+                run_cli_update_with_owner_uid(&opts, Some(&owner_lookup), &mut stdout, &mut stderr)
             };
             let err = String::from_utf8(stderr).unwrap();
             assert_eq!(res.exit_code, 1, "{label}/{dry_run}: {err}");
