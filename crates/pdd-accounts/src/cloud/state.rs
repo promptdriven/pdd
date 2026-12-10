@@ -6,14 +6,19 @@ use crate::core::types::{
     base64url_decode, iso_from_epoch_ms, now_epoch_ms, scrypt_derive, CLOUD_PROVIDERS,
 };
 use pdd_infra::fs_safe::{
-    is_path_at_or_inside, read_json_object_quiet, resolve_pdd_state_base, write_atomic_private,
+    current_uid, is_path_at_or_inside, open_options_nofollow, read_json_object_quiet,
+    resolve_absolute, resolve_pdd_state_base, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 fn strip_ansi_and_collapse(raw: &str) -> String {
     static CSI: OnceLock<Regex> = OnceLock::new();
@@ -80,13 +85,229 @@ pub fn managed_claude_settings_path(env: &BTreeMap<String, String>) -> PathBuf {
     pdd_managed_claude_home(env).join("settings.json")
 }
 
-pub fn resolve_home_dir(env: &BTreeMap<String, String>) -> PathBuf {
+pub(crate) const AGY_SESSION_METADATA_FILE: &str = "session.json";
+const MAX_AGY_SESSION_METADATA_BYTES: u64 = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgySessionMetadata {
+    personal_home: String,
+    pid: u32,
+}
+
+impl AgySessionMetadata {
+    pub(crate) fn new(personal_home: &Path, pid: u32) -> Self {
+        Self {
+            personal_home: personal_home.to_string_lossy().into_owned(),
+            pid,
+        }
+    }
+
+    pub(crate) fn personal_home(&self) -> &str {
+        &self.personal_home
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+fn is_strict_private_dir(path: &Path, expected_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != expected_uid || (meta.permissions().mode() & 0o777) != 0o700 {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    true
+}
+
+fn has_safe_ancestors(target: &Path, expected_uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut cursor = target.parent();
+        while let Some(ancestor) = cursor {
+            if ancestor.parent().is_none() || ancestor.parent() == Some(ancestor) {
+                break;
+            }
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let uid = meta.uid();
+                        if uid != 0 && uid != expected_uid {
+                            return false;
+                        }
+                    }
+                }
+                Err(_) => return false,
+            }
+            cursor = ancestor.parent();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (target, expected_uid);
+    true
+}
+
+fn read_strict_session_metadata(path: &Path, expected_uid: u32) -> Option<AgySessionMetadata> {
+    let lstat = fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if lstat.uid() != expected_uid || (lstat.permissions().mode() & 0o777) != 0o600 {
+            return None;
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    open_options_nofollow(&mut opts);
+    let file = opts.open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fstat.uid() != expected_uid
+            || (fstat.permissions().mode() & 0o777) != 0o600
+            || (fstat.dev(), fstat.ino()) != (lstat.dev(), lstat.ino())
+        {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    if fstat.len() > MAX_AGY_SESSION_METADATA_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_AGY_SESSION_METADATA_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_AGY_SESSION_METADATA_BYTES {
+        return None;
+    }
+    let parsed: AgySessionMetadata = serde_json::from_slice(&buf).ok()?;
+    if parsed.pid() == 0 || parsed.personal_home().trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn resolve_verified_agy_session_personal_home(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let raw_home = env
+        .get("HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+    let raw_path = Path::new(raw_home);
+    if !raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let home_path = resolve_absolute(raw_path);
+    if home_path.file_name().and_then(|n| n.to_str()) != Some("home") {
+        return None;
+    }
+    let session_dir = home_path.parent()?;
+    let session_name = session_dir.file_name()?.to_str()?;
+    let session_id = session_name.strip_prefix("session-")?;
+    if Uuid::parse_str(session_id).is_err() {
+        return None;
+    }
+    let runtime_root = session_dir.parent()?;
+    if runtime_root.file_name().and_then(|n| n.to_str()) != Some("agy-runtime") {
+        return None;
+    }
+
+    let expected_uid = current_uid();
+    if !has_safe_ancestors(runtime_root, expected_uid)
+        || !is_strict_private_dir(runtime_root, expected_uid)
+        || !is_strict_private_dir(session_dir, expected_uid)
+        || !is_strict_private_dir(&home_path, expected_uid)
+    {
+        return None;
+    }
+
+    let metadata =
+        read_strict_session_metadata(&session_dir.join(AGY_SESSION_METADATA_FILE), expected_uid)?;
+    let personal_path = Path::new(metadata.personal_home());
+    if !personal_path.is_absolute()
+        || personal_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let personal_meta = fs::symlink_metadata(personal_path).ok()?;
+    if personal_meta.file_type().is_symlink() || !personal_meta.file_type().is_dir() {
+        return None;
+    }
+
+    let canon_runtime = fs::canonicalize(runtime_root).ok()?;
+    let canon_personal = fs::canonicalize(personal_path).ok()?;
+    if personal_path.starts_with(runtime_root) || canon_personal.starts_with(&canon_runtime) {
+        return None;
+    }
+
+    let has_explicit_state_base = env
+        .get("PDD_STATE_DIR")
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+        || env
+            .get("XDG_STATE_HOME")
+            .map(|s| s.trim())
+            .is_some_and(|s| !s.is_empty());
+    let expected_runtime_root = if has_explicit_state_base {
+        resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"))
+    } else {
+        canon_personal
+            .join(".local")
+            .join("state")
+            .join("pdd")
+            .join("agy-runtime")
+    };
+    if !is_strict_private_dir(&expected_runtime_root, expected_uid) {
+        return None;
+    }
+    if fs::canonicalize(&expected_runtime_root).ok()? != canon_runtime {
+        return None;
+    }
+
+    Some(canon_personal)
+}
+
+pub(crate) fn resolve_explicit_home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(personal) = resolve_verified_agy_session_personal_home(env) {
+        return Some(personal);
+    }
     env.get("HOME")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn resolve_home_dir_opt(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    resolve_explicit_home_dir(env).or_else(dirs::home_dir)
+}
+
+pub fn resolve_home_dir(env: &BTreeMap<String, String>) -> PathBuf {
+    resolve_home_dir_opt(env).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn claude_token_fingerprint(token: &str) -> String {
@@ -938,4 +1159,202 @@ pub fn save_active_lease_metadata(
         opts.now_ms,
     )
     .ok()
+}
+
+#[cfg(all(test, unix))]
+mod agy_real_home_tests {
+    use super::*;
+    use pdd_infra::fs_safe::{create_private_dir_atomic, set_unix_mode};
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    fn stage_verified_session(
+        runtime_root: &Path,
+        personal_home: &Path,
+        pid: u32,
+    ) -> (PathBuf, PathBuf) {
+        create_private_dir_atomic(runtime_root, true).unwrap();
+        set_unix_mode(runtime_root, 0o700).unwrap();
+        let session_dir = runtime_root.join(format!("session-{}", Uuid::new_v4()));
+        create_private_dir_atomic(&session_dir, false).unwrap();
+        let session_home = session_dir.join("home");
+        create_private_dir_atomic(&session_home, false).unwrap();
+        let meta = AgySessionMetadata::new(personal_home, pid);
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        write_atomic_private(
+            &session_dir.join(AGY_SESSION_METADATA_FILE),
+            &bytes,
+            0o700,
+            0o600,
+        )
+        .unwrap();
+        (session_dir, session_home)
+    }
+
+    #[test]
+    fn resolves_verified_agy_session_home_across_state_modes() {
+        let tmp = tempdir().unwrap();
+        let real_home = fs::canonicalize(tmp.path()).unwrap().join("personal");
+        fs::create_dir_all(&real_home).unwrap();
+
+        // Mode 1: XDG_STATE_HOME pointing to <real_home>/.local/state
+        let xdg_state = real_home.join(".local/state");
+        let runtime_root = xdg_state.join("pdd/agy-runtime");
+        let (_session_dir, session_home) =
+            stage_verified_session(&runtime_root, &real_home, std::process::id());
+
+        let env_xdg = BTreeMap::from([
+            ("HOME".into(), session_home.to_string_lossy().into_owned()),
+            (
+                "XDG_STATE_HOME".into(),
+                xdg_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_xdg), real_home);
+        assert_eq!(local_codex_home(&env_xdg), real_home.join(".codex"));
+        assert_eq!(
+            local_claude_paths(&env_xdg).settings_path(),
+            real_home.join(".claude/settings.json")
+        );
+
+        // Mode 2: Neither PDD_STATE_DIR nor XDG_STATE_HOME set, runtime under <real_home>/.local/state/pdd
+        let env_default =
+            BTreeMap::from([("HOME".into(), session_home.to_string_lossy().into_owned())]);
+        assert_eq!(resolve_home_dir(&env_default), real_home);
+
+        // Mode 3: Explicit PDD_STATE_DIR
+        let custom_state = fs::canonicalize(tmp.path()).unwrap().join("custom-state");
+        let custom_runtime = custom_state.join("agy-runtime");
+        let (_s2, session_home_2) =
+            stage_verified_session(&custom_runtime, &real_home, std::process::id());
+        let env_pdd_state = BTreeMap::from([
+            ("HOME".into(), session_home_2.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                custom_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_pdd_state), real_home);
+    }
+
+    #[test]
+    fn refuses_forged_insecure_or_symlinked_agy_session_metadata() {
+        let tmp = tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let real_home = root.join("personal");
+        fs::create_dir_all(&real_home).unwrap();
+
+        let real_state = root.join("real-state");
+        let real_runtime = real_state.join("agy-runtime");
+        create_private_dir_atomic(&real_runtime, true).unwrap();
+
+        // 1. Forged HOME outside real PDD_STATE_DIR/agy-runtime
+        let forged_runtime = root.join("forged/agy-runtime");
+        let (_forged_dir, forged_home) =
+            stage_verified_session(&forged_runtime, &real_home, std::process::id());
+        let env_forged = BTreeMap::from([
+            ("HOME".into(), forged_home.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_forged), forged_home);
+
+        // 2. Forged HOME with unverified env var alone (no agy-runtime)
+        let plain_home = root.join("plain-home");
+        fs::create_dir_all(&plain_home).unwrap();
+        let env_unverified = BTreeMap::from([
+            ("HOME".into(), plain_home.to_string_lossy().into_owned()),
+            (
+                "PDD_REAL_HOME".into(),
+                real_home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_unverified), plain_home);
+
+        // 3. Relaxed permissions on session.json (0644 instead of 0600)
+        let (s_bad_meta, h_bad_meta) =
+            stage_verified_session(&real_runtime, &real_home, std::process::id());
+        set_unix_mode(&s_bad_meta.join(AGY_SESSION_METADATA_FILE), 0o644).unwrap();
+        let env_bad_meta = BTreeMap::from([
+            ("HOME".into(), h_bad_meta.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_bad_meta), h_bad_meta);
+
+        // 4. Symlinked session.json
+        let (s_sym_meta, h_sym_meta) =
+            stage_verified_session(&real_runtime, &real_home, std::process::id());
+        let external_meta = root.join("ext-session.json");
+        let meta_bytes =
+            serde_json::to_vec(&AgySessionMetadata::new(&real_home, std::process::id())).unwrap();
+        write_atomic_private(&external_meta, &meta_bytes, 0o700, 0o600).unwrap();
+        fs::remove_file(s_sym_meta.join(AGY_SESSION_METADATA_FILE)).unwrap();
+        symlink(&external_meta, s_sym_meta.join(AGY_SESSION_METADATA_FILE)).unwrap();
+        let env_sym_meta = BTreeMap::from([
+            ("HOME".into(), h_sym_meta.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_sym_meta), h_sym_meta);
+
+        // 5. Relaxed permissions on session-<id> dir (0755 instead of 0700)
+        let (s_bad_dir, h_bad_dir) =
+            stage_verified_session(&real_runtime, &real_home, std::process::id());
+        set_unix_mode(&s_bad_dir, 0o755).unwrap();
+        let env_bad_dir = BTreeMap::from([
+            ("HOME".into(), h_bad_dir.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_bad_dir), h_bad_dir);
+
+        // 6. personal_home is a symlink
+        let sym_personal = root.join("sym-personal");
+        symlink(&real_home, &sym_personal).unwrap();
+        let (_s_sym_home, h_sym_home) =
+            stage_verified_session(&real_runtime, &sym_personal, std::process::id());
+        let env_sym_home = BTreeMap::from([
+            ("HOME".into(), h_sym_home.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_sym_home), h_sym_home);
+
+        // 7. personal_home inside agy-runtime
+        let inside_runtime = real_runtime.join("nested-home");
+        create_private_dir_atomic(&inside_runtime, false).unwrap();
+        let (_s_inside, h_inside) =
+            stage_verified_session(&real_runtime, &inside_runtime, std::process::id());
+        let env_inside = BTreeMap::from([
+            ("HOME".into(), h_inside.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_inside), h_inside);
+
+        // 8. Relaxed permissions on agy-runtime root (0755)
+        let (_s_ok, h_ok) = stage_verified_session(&real_runtime, &real_home, std::process::id());
+        set_unix_mode(&real_runtime, 0o755).unwrap();
+        let env_bad_root = BTreeMap::from([
+            ("HOME".into(), h_ok.to_string_lossy().into_owned()),
+            (
+                "PDD_STATE_DIR".into(),
+                real_state.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_home_dir(&env_bad_root), h_ok);
+    }
 }
