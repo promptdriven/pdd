@@ -4,6 +4,10 @@
 //! routing via `-c` flags, and cleans up `auth.json` + lease on last exit without touching
 //! personal `~/.codex/auth.json`.
 
+use super::codex_exec::{
+    format_codex_lease_error, is_codex_exec_subcommand, run_codex_exec_with_failover,
+    CodexExecRunContext,
+};
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, parse_wrapper_leading_args,
@@ -14,7 +18,10 @@ use super::session::{
 pub use super::session::{resolve_codex_runtime_root, shared_codex_runtime_dir_path};
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::release_cloud_lease;
-use crate::cloud::state::{is_cloud_accounts_active, local_codex_home, read_cloud_accounts_state};
+use crate::cloud::state::{
+    is_cloud_accounts_active, local_codex_home, read_cloud_accounts_state,
+    write_cloud_accounts_state, StateUpdate,
+};
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, build_gateway_auth_json, resolve_codex_gateway_endpoints,
     resolve_effective_sqlite_home, stop_codex_app_server_daemon, strip_codex_cli_env_exclude_args,
@@ -383,6 +390,9 @@ fn read_reusable_runtime_lease(
 ) -> Option<RuntimeLeaseInfo> {
     let meta = read_json_object_quiet(&runtime_dir.join("lease.json"))?;
     let auth = read_json_object_quiet(&runtime_dir.join("auth.json"))?;
+    if meta.get("invalidated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     if meta.get("auto_rotate").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -625,12 +635,46 @@ impl CodexRuntimeSession {
     pub fn expires_at(&self) -> Option<&str> {
         self.expires_at.as_deref()
     }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn user_codex_home(&self) -> &Path {
+        &self.user_codex_home
+    }
+
+    pub(super) fn user_config_path(&self) -> &Path {
+        &self.user_config_path
+    }
+
+    pub(super) fn backend_api_url(&self) -> &str {
+        &self.backend_api_url
+    }
+
+    pub(super) fn native_backend_api(&self) -> bool {
+        self.native_backend_api
+    }
+
+    pub(super) fn grant_token(&self) -> &str {
+        &self.grant_token
+    }
 }
 
 pub fn acquire_shared_codex_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     codex_bin: Option<&str>,
+) -> Result<CodexRuntimeSession, CloudAccountsError> {
+    acquire_shared_codex_session_with_options(cwd, env, codex_bin, &[], false)
+}
+
+pub(super) fn acquire_shared_codex_session_with_options(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    codex_bin: Option<&str>,
+    skip_account_ids: &[String],
+    force_fresh: bool,
 ) -> Result<CodexRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let my_pid = std::process::id();
@@ -647,6 +691,7 @@ pub fn acquire_shared_codex_session(
     with_codex_runtime_lock(&runtime_dir, || {
         let pids_dir = runtime_dir.join("pids");
         let existing_live = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        let other_live_exists = existing_live.iter().any(|&p| p != my_pid);
         let my_pid_file = pids_dir.join(my_pid.to_string());
         let pid_body = json!({
             "pid": my_pid,
@@ -665,44 +710,53 @@ pub fn acquire_shared_codex_session(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
 
-            let existing = read_reusable_runtime_lease(&runtime_dir, now_ms, saved_active);
-            let seat_matches = !existing_live.is_empty()
-                || saved_active_id.is_none()
-                || existing
-                    .as_ref()
-                    .and_then(|e| e.account_id.as_deref())
-                    .is_none()
-                || existing.as_ref().and_then(|e| e.account_id.as_deref()) == saved_active_id;
+            let existing = if force_fresh || !other_live_exists {
+                None
+            } else {
+                read_reusable_runtime_lease(&runtime_dir, now_ms, saved_active).filter(|ex| {
+                    let skipped = ex
+                        .account_id
+                        .as_deref()
+                        .is_some_and(|aid| skip_account_ids.iter().any(|s| s == aid));
+                    let locally_reauth = ex
+                        .account_id
+                        .as_deref()
+                        .is_some_and(|aid| saved_state.reauth().contains_key(aid));
+                    !skipped && !locally_reauth
+                })
+            };
 
             if let Some(ex) = existing {
-                if seat_matches {
-                    let (u_home, u_cfg) =
-                        prepare_runtime_codex_home(&user_codex_home, &runtime_dir)?;
-                    return Ok(CodexRuntimeSession {
-                        reused: true,
-                        pinned: false,
-                        pid: my_pid,
-                        runtime_dir: runtime_dir.clone(),
-                        user_codex_home: u_home,
-                        user_config_path: u_cfg,
-                        lease_id: ex.lease_id,
-                        account_id: ex.account_id,
-                        label: ex.label,
-                        is_owner: ex.is_owner,
-                        owner_login: ex.owner_login,
-                        auto_rotate: ex.auto_rotate,
-                        backend_api_url: ex.backend_api_url,
-                        native_backend_api: ex.native_backend_api,
-                        expires_at: ex.expires_at,
-                        grant_token: ex.grant_token,
-                    });
-                }
+                let (u_home, u_cfg) = prepare_runtime_codex_home(&user_codex_home, &runtime_dir)?;
+                return Ok(CodexRuntimeSession {
+                    reused: true,
+                    pinned: false,
+                    pid: my_pid,
+                    runtime_dir: runtime_dir.clone(),
+                    user_codex_home: u_home,
+                    user_config_path: u_cfg,
+                    lease_id: ex.lease_id,
+                    account_id: ex.account_id,
+                    label: ex.label,
+                    is_owner: ex.is_owner,
+                    owner_login: ex.owner_login,
+                    auto_rotate: ex.auto_rotate,
+                    backend_api_url: ex.backend_api_url,
+                    native_backend_api: ex.native_backend_api,
+                    expires_at: ex.expires_at,
+                    grant_token: ex.grant_token,
+                });
             }
 
             let mut req = LeaseRequest::for_provider("codex");
-            if let Some(sid) = saved_active_id {
+            if force_fresh {
+                req.current_account_id = Some(None);
+            } else if let Some(sid) =
+                saved_active_id.filter(|id| !skip_account_ids.iter().any(|s| s == id))
+            {
                 req.current_account_id = Some(Some(sid));
             }
+            req.skip_account_ids = skip_account_ids;
             req.holder_id = "pdd-codex";
             req.update_state = false;
             req.auto_rotate = Some(true);
@@ -710,9 +764,35 @@ pub fn acquire_shared_codex_session(
             let lease_reply = lease_cloud_account(&req, cwd, env)?;
 
             if lease_reply.get("state").and_then(Value::as_str) == Some("all_cooling") {
-                let wake = lease_reply
+                if !other_live_exists || force_fresh {
+                    unlink_quiet(&runtime_dir.join("auth.json"));
+                    unlink_quiet(&runtime_dir.join("lease.json"));
+                    stop_codex_app_server_daemon(&runtime_dir, env, codex_bin);
+                }
+                let wake_at = lease_reply
                     .get("wake_at")
                     .and_then(Value::as_str)
+                    .map(String::from);
+                if saved_state.enrolled() && saved_state.providers().iter().any(|p| p == "codex") {
+                    let mut next_cooling = saved_state.cooling().clone();
+                    next_cooling.insert("codex".to_string(), json!({ "wake_at": wake_at }));
+                    let _ = write_cloud_accounts_state(
+                        &StateUpdate {
+                            enrolled: saved_state.enrolled(),
+                            providers: saved_state.providers().to_vec(),
+                            active: saved_state.active().clone(),
+                            cooling: next_cooling,
+                            reauth: Some(saved_state.reauth().clone()),
+                            managed_claude_token_hashes: Some(
+                                saved_state.managed_claude_token_hashes().to_vec(),
+                            ),
+                        },
+                        env,
+                        Some(now_ms),
+                    );
+                }
+                let wake = wake_at
+                    .as_deref()
                     .map(|w| format!(" until {w}"))
                     .unwrap_or_default();
                 return Err(CloudAccountsError::new(
@@ -720,8 +800,20 @@ pub fn acquire_shared_codex_session(
                     "all_cooling",
                 ));
             }
-            assert_codex_account_not_reauth(&lease_reply, None)?;
+            if let Err(err) = assert_codex_account_not_reauth(&lease_reply, None) {
+                if !other_live_exists || force_fresh {
+                    unlink_quiet(&runtime_dir.join("auth.json"));
+                    unlink_quiet(&runtime_dir.join("lease.json"));
+                    stop_codex_app_server_daemon(&runtime_dir, env, codex_bin);
+                }
+                return Err(err);
+            }
             if lease_reply.get("state").and_then(Value::as_str) != Some("leased") {
+                if !other_live_exists || force_fresh {
+                    unlink_quiet(&runtime_dir.join("auth.json"));
+                    unlink_quiet(&runtime_dir.join("lease.json"));
+                    stop_codex_app_server_daemon(&runtime_dir, env, codex_bin);
+                }
                 return Err(CloudAccountsError::new(
                     "No ready Codex account is available in PDD Cloud. Run `gh auth login`, `pdd accounts add --provider codex`, or run stock `codex` for your personal account.",
                     "no_account_available",
@@ -763,6 +855,52 @@ pub fn acquire_shared_codex_session(
         }
         acquire
     })
+}
+
+pub(super) fn evict_shared_codex_lease(
+    session: &CodexRuntimeSession,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    codex_bin: Option<&str>,
+) {
+    let runtime_dir = &session.runtime_dir;
+    let target_lease_id = session.lease_id.as_deref();
+    let target_account_id = session.account_id.as_deref();
+    let evicted_lease_id = with_codex_runtime_lock(runtime_dir, || {
+        let cur = read_json_object_quiet(&runtime_dir.join("lease.json"));
+        let matches_lease = cur.as_ref().is_some_and(|m| {
+            let lid_match = target_lease_id.is_some()
+                && m.get("lease_id").and_then(Value::as_str) == target_lease_id;
+            let aid_match = target_account_id.is_some()
+                && m.get("account_id").and_then(Value::as_str) == target_account_id;
+            lid_match || aid_match
+        });
+        if matches_lease {
+            unlink_quiet(&runtime_dir.join("auth.json"));
+            unlink_quiet(&runtime_dir.join("lease.json"));
+            stop_codex_app_server_daemon(runtime_dir, env, codex_bin);
+        }
+        Ok(target_lease_id.map(String::from))
+    });
+    let lid_to_release = evicted_lease_id
+        .ok()
+        .flatten()
+        .or_else(|| session.lease_id.clone());
+    if let Some(ref lid) = lid_to_release {
+        let _ = release_cloud_lease(lid, cwd, env, 2500);
+    }
+}
+
+pub(super) fn release_shared_codex_session_pid(runtime_dir: &Path, pid: u32) {
+    let locked = with_codex_runtime_lock(runtime_dir, || {
+        let pids_dir = runtime_dir.join("pids");
+        unlink_quiet(&pids_dir.join(pid.to_string()));
+        let _ = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
+        Ok(())
+    });
+    if locked.is_err() {
+        unlink_quiet(&runtime_dir.join("pids").join(pid.to_string()));
+    }
 }
 
 pub fn release_shared_codex_session(
@@ -889,7 +1027,7 @@ pub fn acquire_pinned_codex_session(
     res
 }
 
-fn release_pinned_codex_session(
+pub(super) fn release_pinned_codex_session(
     session: &CodexRuntimeSession,
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -919,7 +1057,7 @@ pub fn build_clean_codex_child_env(
     next
 }
 
-fn normalize_writeback_under_lock(
+pub(super) fn normalize_writeback_under_lock(
     user_codex_home: &Path,
     runtime_codex_home: &Path,
     user_config_path: &Path,
@@ -1090,7 +1228,7 @@ pub fn apply_pinned_codex_heartbeat_refresh(meta_path: &Path, target_id: &str, r
     let _ = write_atomic_private(meta_path, txt.as_bytes(), 0o700, 0o600);
 }
 
-fn start_codex_heartbeat(
+pub(super) fn start_codex_heartbeat(
     session: &CodexRuntimeSession,
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -1442,10 +1580,26 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 }
                 return res.exit_code();
             }
-            let _ = writeln!(stderr, "pdd-codex: {}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "{}", format_codex_lease_error(&err));
             return 1;
         }
     };
+
+    if is_codex_exec_subcommand(&invocation.subcommand) {
+        return run_codex_exec_with_failover(
+            session,
+            &CodexExecRunContext {
+                codex_bin,
+                codex_args,
+                cwd,
+                env,
+                passthrough_env: &passthrough_env,
+                auto_fail_open,
+                sig_guard: &sig_guard,
+            },
+            stderr,
+        );
+    }
 
     let code = if let Some(sig) = sig_guard.received_signal_name() {
         signal_to_exit_code(sig)
