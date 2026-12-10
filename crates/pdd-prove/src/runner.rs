@@ -8,6 +8,11 @@ pub use crate::detect::{
     detect_repo_test_command, detect_repo_test_command_with_env,
     detect_repo_test_command_with_probe,
 };
+use crate::focused_tests::{
+    bug_contrast_require_clean_output, emit_verify_outcome_text, find_unrun_modified_tests,
+    format_dirty_worktree_warning, format_focused_skip_line, format_focused_unrun_tests_reason,
+    format_require_clean_reason, inspect_worktree_status,
+};
 use crate::formal::{run_formal_verification, FormalVerificationRequest, FormalVerificationResult};
 use crate::script_trust::{
     command_with_npm_bodies, detect_untrusted_package_test_script_edits,
@@ -266,6 +271,7 @@ pub struct ProveRequest<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ProveOptions {
     pub focused: bool,
+    pub require_clean: bool,
     pub verbose: bool,
     /// When `Some(mins)`, enforces a hard wall-clock timeout (`1..=120` min).
     /// When `None`, uses the streaming idle/repeat-loop stuck watcher instead.
@@ -384,6 +390,12 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
         Ok(v) => v,
         Err(out) => return out,
     };
+
+    if opts.require_clean {
+        if let Some(out) = bug_contrast_require_clean_output(root, req.json) {
+            return out;
+        }
+    }
 
     let head_sha = resolve_commit(root, "HEAD");
     let requested_base = req
@@ -749,6 +761,7 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
 pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
     let opts = ProveOptions {
         focused: false,
+        require_clean: false,
         verbose: false,
         explicit_timeout_minutes: Some(req.timeout_minutes),
         idle_timeout_ms: None,
@@ -983,24 +996,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
-    let status_res = git_exec(&root, &["status", "--porcelain", "-z", "-uall"]);
-    let status_failed = !status_res.ok();
-    let mut dirty_files = Vec::new();
-    if !status_failed {
-        for tok in split_null_tokens(&status_res.stdout_utf8()) {
-            if tok.len() >= 4 {
-                dirty_files.push(tok[3..].to_string());
-            }
-        }
+    let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(&root);
+    if opts.require_clean && (dirty || status_failed) {
+        not_proved_reasons.push(format_require_clean_reason(status_failed, &dirty_files));
     }
-    let dirty = !status_failed && !dirty_files.is_empty();
-    let proof_scope = if status_failed {
-        "unknown"
-    } else if dirty {
-        "working-tree"
-    } else {
-        "commit"
-    };
 
     let mut test_result: Option<Value> = None;
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
@@ -1596,6 +1595,29 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         ));
     }
 
+    let unrun_modified_tests = if opts.focused && !repo_commands_blocked {
+        let executed_paths: Vec<(&str, &[String])> = path_results
+            .iter()
+            .filter(|p| p.untrusted_scripts.is_none() && p.missing_capabilities.is_none())
+            .map(|p| (p.run.as_str(), p.matched_files.as_slice()))
+            .collect();
+        let formal_files: HashSet<&str> = formal_result
+            .as_ref()
+            .map(|fr| fr.files.iter().map(|f| f.file.as_str()).collect())
+            .unwrap_or_default();
+        find_unrun_modified_tests(
+            &active_touched_files,
+            &executed_paths,
+            &formal_files,
+            pkg_scripts.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+    if !unrun_modified_tests.is_empty() {
+        not_proved_reasons.push(format_focused_unrun_tests_reason(&unrun_modified_tests));
+    }
+
     let proved_ids: HashSet<String> = path_results
         .iter()
         .filter(|p| p.status == "proved" && p.ok)
@@ -1789,10 +1811,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if !unrun_modified_tests.is_empty() {
+        receipt_map.insert("unrunModifiedTests".into(), json!(unrun_modified_tests));
+    }
     receipt_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(receipt_map);
 
+    let dirty_warning = if dirty && !opts.require_clean && exit_code == EXIT_PROVED {
+        Some(format_dirty_worktree_warning(&dirty_files))
+    } else {
+        None
+    };
+
     if req.json {
+        if let Some(ref warn) = dirty_warning {
+            write_stderr_safe(&format!("{warn}\n"));
+        }
         let _ = write_stdout_epipe_safe(&format!(
             "{}\n",
             serde_json::to_string_pretty(&receipt).unwrap_or_default()
@@ -1866,7 +1900,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         step_lines
             .push("  – Tests withheld (untrusted verify-referenced script edits)".to_string());
     } else if opts.focused && !repo_commands_blocked {
-        step_lines.push("  – Tests skipped (--focused)".to_string());
+        step_lines.push(format_focused_skip_line(&unrun_modified_tests));
     } else if let Some(ref skip_reason) = test_skipped_reason {
         step_lines.push(format!("  – Tests skipped ({skip_reason})"));
     } else if test_command.is_some() {
@@ -1921,37 +1955,13 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         step_lines.push(proof_tiers_line);
     }
 
-    if outcome == OUTCOME_PROVED {
-        let _ = write_stdout_epipe_safe(&format!("{}\nProved.\n", step_lines.join("\n")));
-    } else if outcome == OUTCOME_NOT_PROVED {
-        let bullets = not_proved_reasons
-            .iter()
-            .map(|r| format!("  - {r}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let has_fix = not_proved_reasons.iter().any(|r| r.contains("Fix:"));
-        let fix_line = if has_fix {
-            ""
-        } else {
-            "\nFix: resolve the items above and rerun `pdd prove`."
-        };
-        let n = not_proved_reasons.len();
-        let _ = write_stdout_epipe_safe(&format!(
-            "{}\n{bullets}\nNot proved. {n} thing{} to fix.{fix_line}\n",
-            step_lines.join("\n"),
-            if n == 1 { "" } else { "s" }
-        ));
-    } else {
-        write_stderr_safe(&format!("{}\n", step_lines.join("\n")));
-        for err in &failed_errors {
-            write_stderr_safe(&format!("{err}\n"));
-        }
-        let n = failed_errors.len();
-        write_stderr_safe(&format!(
-            "Failed. {n} check{} failed.\n",
-            if n == 1 { "" } else { "s" }
-        ));
-    }
+    emit_verify_outcome_text(
+        &mut step_lines,
+        outcome,
+        dirty_warning.as_deref(),
+        &not_proved_reasons,
+        &failed_errors,
+    );
 
     ProveOutput {
         exit_code,

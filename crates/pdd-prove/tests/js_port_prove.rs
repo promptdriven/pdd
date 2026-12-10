@@ -1358,7 +1358,7 @@ fn missing_runners_are_not_proved_while_real_failures_stay_failed() {
 fn proof_tiers_report_adversarial_runs_and_failures() {
     for (paths, want_exit, real_host, adversarial) in [
         (
-            r#"[{"id":"cli-smoke","when":["src/**"],"run":"true"},{"id":"break-it","tier":"adversarial","when":["src/**"],"run":"true"}]"#,
+            r#"[{"id":"cli-smoke","tier":"real-host","when":["src/**"],"run":"true"},{"id":"break-it","tier":"adversarial","when":["src/**"],"run":"true"}]"#,
             0,
             "Proved",
             "Proved",

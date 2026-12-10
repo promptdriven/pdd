@@ -197,6 +197,7 @@ fn pr3750_stuck_watcher_aborts_idle_and_repeat_loop_commands_as_not_proved() {
         },
         &ProveOptions {
             focused: false,
+            require_clean: false,
             explicit_timeout_minutes: None,
             idle_timeout_ms: Some(150),
             repeat_loop_threshold: None,
@@ -246,6 +247,7 @@ fn pr3750_stuck_watcher_aborts_idle_and_repeat_loop_commands_as_not_proved() {
         },
         &ProveOptions {
             focused: false,
+            require_clean: false,
             explicit_timeout_minutes: None,
             idle_timeout_ms: Some(10_000),
             repeat_loop_threshold: Some(10),
@@ -350,6 +352,7 @@ fn pr3750_focused_mode_and_pr3761_shadow_binary_honesty() {
         },
         &ProveOptions {
             focused: true,
+            require_clean: false,
             explicit_timeout_minutes: Some(1),
             idle_timeout_ms: None,
             repeat_loop_threshold: None,

@@ -1,4 +1,5 @@
 pub mod detect;
+mod focused_tests;
 pub mod formal;
 pub mod polyglot;
 pub mod runner;
