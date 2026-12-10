@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -218,5 +218,53 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
     assert_eq!(ro_out.status.code(), Some(0));
     assert!(
         !String::from_utf8_lossy(&ro_out.stderr).contains("Removed PDD shell auto-switch block")
+    );
+
+    // 9. Boundary: UTF-8 multi-byte character immediately preceding AUTO_BEGIN never panics.
+    let utf8_home = tmp.path().join("utf8-home");
+    fs::create_dir_all(&utf8_home).unwrap();
+    fs::write(
+        utf8_home.join(".bashrc"),
+        format!("echo \"café\"\n{LEGACY_SH_BLOCK}export KEEP_UTF8=1\n"),
+    )
+    .unwrap();
+    let utf8_out = Command::new(pdd_bin())
+        .arg("--version")
+        .current_dir(tmp.path())
+        .env("HOME", &utf8_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(utf8_out.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(utf8_home.join(".bashrc")).unwrap(),
+        "echo \"café\"\nexport KEEP_UTF8=1\n"
+    );
+
+    // 10. Safety: `pdd setup` must NEVER write into a repository through a symlinked profile.
+    let setup_home = tmp.path().join("setup-home");
+    let fake_repo = tmp.path().join("user-repo");
+    fs::create_dir_all(&setup_home).unwrap();
+    fs::create_dir_all(&fake_repo).unwrap();
+    let repo_profile = fake_repo.join("zshrc");
+    let repo_profile_before = format!("alias claude='echo repo-claude'\n\n{LEGACY_SH_BLOCK}");
+    fs::write(&repo_profile, &repo_profile_before).unwrap();
+    symlink(&repo_profile, setup_home.join(".zshrc")).unwrap();
+    let setup_out = Command::new(pdd_bin())
+        .args(["setup", "--skip-repo"])
+        .current_dir(&fake_repo)
+        .env("HOME", &setup_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PDD_STATE_DIR", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(setup_out.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&repo_profile).unwrap(),
+        repo_profile_before,
+        "pdd setup must never rewrite a profile symlinked into the user's repo"
     );
 }

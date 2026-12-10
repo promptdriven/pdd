@@ -60,7 +60,7 @@ const NON_SCENARIO_TEST_DIRS: &[&str] = &[
     "golden",
     "cassettes",
 ];
-const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["help", "completion", "doctor", "mcp"];
+const SKIP_AUTO_SWITCH_CLEANUP_ROUTES: &[&str] = &["help", "completion", "doctor", "mcp", "setup"];
 
 const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "help",
@@ -424,8 +424,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                     .options
                     .get("--print-codex-home")
                     .is_some_and(OptionValue::is_flag)
-                || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
-                || plan.command_id == "accounts.codex"));
+                || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
     if !SKIP_AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
         && plan.command_id != "accounts.auto"
     {

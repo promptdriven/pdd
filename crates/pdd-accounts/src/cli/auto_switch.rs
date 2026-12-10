@@ -12,44 +12,59 @@ pub const AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
 pub const AUTO_END: &str = "# <<< pdd accounts auto <<<";
 pub const AUTO_ON_REMOVED_MESSAGE: &str = "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead.";
 
+fn line_body(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+fn is_begin_line(line: &str) -> bool {
+    line_body(line) == AUTO_BEGIN
+}
+
+fn is_end_line(line: &str) -> bool {
+    line_body(line) == AUTO_END
+}
+
 pub fn has_auto_switch_block(text: &str) -> bool {
-    let Some(begin_idx) = text.find(AUTO_BEGIN) else {
-        return false;
-    };
-    text[begin_idx + AUTO_BEGIN.len()..].contains(AUTO_END)
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        if is_begin_line(line) {
+            in_block = true;
+        } else if in_block && is_end_line(line) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn remove_auto_switch_block(existing_text: &str) -> String {
     if !has_auto_switch_block(existing_text) {
         return existing_text.to_string();
     }
-    let mut text = existing_text.to_string();
-    while let Some(start) = text.find(AUTO_BEGIN) {
-        let Some(rel_end) = text[start + AUTO_BEGIN.len()..].find(AUTO_END) else {
-            break;
-        };
-        let mut end = start + AUTO_BEGIN.len() + rel_end + AUTO_END.len();
-        if text.as_bytes().get(end) == Some(&b'\r') && text.as_bytes().get(end + 1) == Some(&b'\n')
-        {
-            end += 2;
-        } else if text.as_bytes().get(end) == Some(&b'\n') {
-            end += 1;
-        }
-        let prefix_end = if start >= 4 && &text[start - 4..start] == "\r\n\r\n" {
-            start - 2
-        } else if start >= 2 && &text[start - 2..start] == "\n\n" {
-            start - 1
-        } else if (start == 2 && &text[..2] == "\r\n") || (start == 1 && &text[..1] == "\n") {
-            0
+    let mut out: Vec<&str> = Vec::new();
+    let mut pending: Option<Vec<&str>> = None;
+    for line in existing_text.split_inclusive('\n') {
+        if is_begin_line(line) {
+            if let Some(unclosed) = pending.take() {
+                out.extend(unclosed);
+            }
+            pending = Some(vec![line]);
+        } else if is_end_line(line) && pending.is_some() {
+            pending = None;
+            if out.last().is_some_and(|prev| line_body(prev).is_empty()) {
+                out.pop();
+            }
+        } else if let Some(buf) = pending.as_mut() {
+            buf.push(line);
         } else {
-            start
-        };
-        let mut next = String::with_capacity(prefix_end + (text.len() - end));
-        next.push_str(&text[..prefix_end]);
-        next.push_str(&text[end..]);
-        text = next;
+            out.push(line);
+        }
     }
-    text
+    if let Some(unclosed) = pending {
+        out.extend(unclosed);
+    }
+    out.concat()
 }
 
 pub struct ShellProfileEntry {

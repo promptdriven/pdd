@@ -1586,8 +1586,7 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
         let removed = cleanup_installed_auto_switch_blocks(input.env);
         let is_quiet = opt_flag(input.options, "--quiet")
             || opt_flag(input.options, "--print-codex-home")
-            || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
-            || sub == "codex";
+            || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
         if !is_quiet {
             if let Some(notice) = format_auto_switch_cleanup_notice(&removed) {
                 pdd_infra::subprocess::write_stderr_safe(&format!("{notice}\n"));

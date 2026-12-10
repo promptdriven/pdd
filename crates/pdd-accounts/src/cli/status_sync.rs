@@ -1,7 +1,7 @@
 //! Sync, listed-state reconciliation, status report, and removal cleanup
 //! matching `src/accounts/cli-status-sync.mjs`.
 
-use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
+use super::auto_switch::{shell_profile_entries, AUTO_BEGIN};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_email_metadata, format_expiry_remaining, format_seat_access,
@@ -1101,7 +1101,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         .into_iter()
         .filter(|e| {
             fs::read_to_string(e.path())
-                .map(|s| has_auto_switch_block(&s))
+                .map(|s| s.contains(AUTO_BEGIN))
                 .unwrap_or(false)
         })
         .map(|e| e.path().display().to_string())

@@ -91,6 +91,45 @@ fn remove_auto_switch_block_preserves_surrounding_lines_and_boundary_cases() {
     let multi =
         format!("line1\n{AUTO_BEGIN}\na\n{AUTO_END}\nline2\n{AUTO_BEGIN}\nb\n{AUTO_END}\nline3\n");
     assert_eq!(remove_auto_switch_block(&multi), "line1\nline2\nline3\n");
+
+    // 7. Multi-byte UTF-8 characters immediately before AUTO_BEGIN never panic and stay intact.
+    let utf8_single = format!("echo \"café\"\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\n");
+    assert!(has_auto_switch_block(&utf8_single));
+    assert_eq!(remove_auto_switch_block(&utf8_single), "echo \"café\"\n");
+
+    let utf8_double = format!(
+        "echo \"café 🚀\"\n\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\nexport OK=1\n"
+    );
+    assert_eq!(
+        remove_auto_switch_block(&utf8_double),
+        "echo \"café 🚀\"\nexport OK=1\n"
+    );
+
+    // 8. Marker text inside a quoted string / substring on a user line is ignored by both
+    //    has_auto_switch_block and remove_auto_switch_block.
+    let quoted_only = format!("echo \"{AUTO_BEGIN}\"\nexport USER_LINE=1\necho \"{AUTO_END}\"\n");
+    assert!(!has_auto_switch_block(&quoted_only));
+    assert_eq!(remove_auto_switch_block(&quoted_only), quoted_only);
+
+    let quoted_before_real = format!(
+        "echo \"{AUTO_BEGIN}\"\nexport USER_LINE=1\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\nexport AFTER=2\n"
+    );
+    assert!(has_auto_switch_block(&quoted_before_real));
+    assert_eq!(
+        remove_auto_switch_block(&quoted_before_real),
+        format!("echo \"{AUTO_BEGIN}\"\nexport USER_LINE=1\nexport AFTER=2\n")
+    );
+
+    // 9. An unclosed whole-line opener before a later valid block preserves the earlier
+    //    unclosed opener and intervening user lines, removing ONLY the inner matched block.
+    let unclosed_then_real = format!(
+        "{AUTO_BEGIN}\nexport USER_BETWEEN=1\n{AUTO_BEGIN}\nunalias codex claude\n{AUTO_END}\nexport USER_AFTER=2\n"
+    );
+    assert!(has_auto_switch_block(&unclosed_then_real));
+    assert_eq!(
+        remove_auto_switch_block(&unclosed_then_real),
+        format!("{AUTO_BEGIN}\nexport USER_BETWEEN=1\nexport USER_AFTER=2\n")
+    );
 }
 
 #[test]
@@ -202,7 +241,10 @@ fn accounts_status_after_upgrade_never_reports_auto_switch_on() {
         "PDD_ACCOUNTS_URL".to_string(),
         "http://127.0.0.1:1".to_string(),
     );
-    env.insert("PDD_TOKEN".to_string(), "ghp_offline".to_string());
+    env.insert(
+        "PDD_TOKEN".to_string(),
+        "fixture-placeholder-val".to_string(),
+    );
 
     let opts = BTreeMap::new();
     let res = run_accounts_cli(&AccountsCliInput {
