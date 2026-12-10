@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 use crate::cloud::client::remember_agy_bundle_secrets;
+use crate::cloud::state::resolve_home_dir_opt;
 use crate::core::types::CloudAccountsError;
 use crate::wrappers::agy_profile::{isolated_agy_env, TOKEN_PATH};
 use crate::wrappers::session::{assert_safe_runtime_dir, spawn_session_binary, WrapperSignalGuard};
@@ -13,7 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 
 pub fn validate_agy_bundle(bundle: &Value) -> Result<(), CloudAccountsError> {
@@ -91,16 +92,12 @@ pub(super) fn import_agy_bundle(
             source
         }
     } else {
-        let home = env
-            .get("HOME")
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)
-            .ok_or_else(|| {
-                CloudAccountsError::new(
-                    "Cannot locate your Antigravity home.",
-                    "missing_local_login",
-                )
-            })?;
+        let home = resolve_home_dir_opt(env).ok_or_else(|| {
+            CloudAccountsError::new(
+                "Cannot locate your Antigravity home.",
+                "missing_local_login",
+            )
+        })?;
         home.join(TOKEN_PATH)
     };
     match read_token(&source) {

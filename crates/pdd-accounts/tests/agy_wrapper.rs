@@ -1648,3 +1648,6 @@ fn labelless_legacy_lease_forces_refresh_and_http_200_low_credit_invalidates_sha
     });
     stream_session.stop();
 }
+
+#[path = "support/agy_real_home_and_gc.rs"]
+mod agy_real_home_and_gc;
