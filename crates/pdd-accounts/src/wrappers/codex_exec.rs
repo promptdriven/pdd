@@ -2,7 +2,7 @@
 //! immediate stale-lease eviction, cloud depletion reporting, bounded failover
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.
 
-use super::codex::{
+use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session, release_shared_codex_session_pid, start_codex_heartbeat,
