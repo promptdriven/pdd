@@ -1,23 +1,31 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
-use super::agy_profile::{Profile, TOKEN_PATH};
-use super::agy_proxy::{LeaseInvalidator, SessionProxy, PLACEHOLDER};
+use super::agy_profile::{Profile, ResumeIndex, TOKEN_PATH};
+use super::agy_proxy::{LeaseInvalidator, ProxyQuotaSignal, SessionProxy, PLACEHOLDER};
 use super::agy_selection::{
+    build_agy_resume_args, compute_group_cooldown_until_ms, detect_model_group_in_text,
     extract_group_quota, format_gemini_fallback_notice, format_pinned_depleted_warning,
-    parse_requested_model_group, select_agy_candidate, shared_lease_decision, AgyModelGroup,
-    SharedLeaseDisposition,
+    inspect_agy_invocation, is_agy_quota_exhaustion_text, parse_requested_model_group,
+    select_agy_candidate_with_cooling, select_agy_rotation_candidate,
+    shared_lease_decision_with_cooling, should_report_account_wide_exhaustion, AgyModelGroup,
+    GroupCoolingStore, SharedLeaseDisposition,
 };
 use super::session::{
     assert_safe_runtime_dir, is_safe_readable_dir, metadata_uid, parse_wrapper_leading_args,
     read_safe_json_regular_file, spawn_session_binary, sweep_live_pids, HeartbeatConfig,
-    HeartbeatHandle, WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    HeartbeatHandle, SpawnWrappedResult, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
-use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
+use crate::cli::import_auth::strip_ansi_text;
+use crate::cloud::classify::extract_rate_limit_report;
+use crate::cloud::client::{
+    heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease, report_cloud_account_usage,
+};
 use crate::cloud::state::{
     read_cloud_accounts_state, resolve_home_dir_opt, AgySessionMetadata, AGY_SESSION_METADATA_FILE,
 };
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
+use crate::core::pty::{run_command_in_pty, PtyRunRequest};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
@@ -32,17 +40,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
 const LOCK_LABEL: &str = "pdd-agy runtime";
+const GROUP_COOLING_FILE: &str = "group-cooling.json";
 const REUSE_PROBE_TIMEOUT_MS: i64 = 2500;
+const MAX_AGY_ROTATIONS: usize = 8;
+const PTY_ROTATE_SETTLE_MS: u64 = 150;
+const CAPTURE_TAIL_MAX_BYTES: usize = 16_384;
 
 const HELP: &str = "\
 pdd agy — Launch Antigravity CLI through your PDD Cloud account pool.
@@ -259,11 +274,12 @@ impl Lease {
         lease_path: &Path,
         requested: Option<AgyModelGroup>,
         pinned_default_id: Option<&str>,
+        cooling_store: &GroupCoolingStore,
         cwd: &Path,
         env: &BTreeMap<String, String>,
     ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
         let (disposition, accounts) =
-            self.validate_for_reuse(requested, pinned_default_id, cwd, env);
+            self.validate_for_reuse(requested, pinned_default_id, cooling_store, cwd, env);
         match disposition {
             SharedLeaseDisposition::Reuse if self.reusable() => {
                 (SharedLeaseDisposition::Reuse, accounts)
@@ -293,6 +309,7 @@ impl Lease {
         &mut self,
         requested: Option<AgyModelGroup>,
         pinned_default_id: Option<&str>,
+        cooling_store: &GroupCoolingStore,
         cwd: &Path,
         env: &BTreeMap<String, String>,
     ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
@@ -311,10 +328,20 @@ impl Lease {
         }
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
             Ok(listed) => match listed["accounts"].as_array() {
-                Some(accounts) => (
-                    shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
-                    Some(accounts.clone()),
-                ),
+                Some(accounts) => {
+                    let cooling =
+                        cooling_store.active_cooling_pairs(Some(accounts), now_epoch_ms());
+                    (
+                        shared_lease_decision_with_cooling(
+                            &self.account_id,
+                            accounts,
+                            requested,
+                            pinned_default_id,
+                            &cooling,
+                        ),
+                        Some(accounts.clone()),
+                    )
+                }
                 None => (
                     if heartbeat_ok {
                         SharedLeaseDisposition::Reuse
@@ -395,6 +422,44 @@ fn clear_shared_group(root: &Path, group: Uuid) {
     }
 }
 
+fn read_group_cooling_store(root: &Path) -> GroupCoolingStore {
+    read_json::<GroupCoolingStore>(&root.join(GROUP_COOLING_FILE)).unwrap_or_default()
+}
+
+fn record_model_group_cooling(
+    root: &Path,
+    account_id: &str,
+    group: AgyModelGroup,
+    reason: &str,
+    account_summary: Option<&Value>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    let until_ms = compute_group_cooldown_until_ms(reason, account_summary, group, now_ms);
+    let clean_reason = redact_secrets(reason, &[]);
+    let should_report_cloud = locked(root, || {
+        let mut store = read_group_cooling_store(root);
+        store.record(account_id, group, now_ms, until_ms, &clean_reason);
+        let _ = write_json(&root.join(GROUP_COOLING_FILE), &store);
+        let active_cooling =
+            store.active_cooling_pairs(account_summary.map(std::slice::from_ref), now_ms);
+        Ok(should_report_account_wide_exhaustion(
+            account_summary,
+            group,
+            &active_cooling,
+        ))
+    })
+    .unwrap_or(false);
+    if should_report_cloud {
+        let report = extract_rate_limit_report(&clean_reason, account_summary, now_ms);
+        let _ = report_cloud_account_usage(account_id, &report, cwd, env, 3500);
+    }
+}
+
 struct SharedLookup {
     reusable: Option<(Uuid, Lease)>,
     preserve_shared: bool,
@@ -405,6 +470,7 @@ fn find_shared_lease(
     root: &Path,
     requested: Option<AgyModelGroup>,
     pinned_default_id: Option<&str>,
+    cooling_store: &GroupCoolingStore,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<SharedLookup, CloudAccountsError> {
@@ -435,8 +501,14 @@ fn find_shared_lease(
     }
 
     remember_secret(&lease.grant);
-    let (disposition, accounts) =
-        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env);
+    let (disposition, accounts) = lease.validate_or_invalidate(
+        &lease_path,
+        requested,
+        pinned_default_id,
+        cooling_store,
+        cwd,
+        env,
+    );
     match disposition {
         SharedLeaseDisposition::Reuse => {
             if !has_live_pids() {
@@ -485,6 +557,24 @@ fn lease_invalidator(root: PathBuf, group: Uuid) -> LeaseInvalidator {
     })
 }
 
+fn has_live_shared_group(root: &Path) -> bool {
+    let Some(current) = read_json::<SharedGroup>(&root.join("shared.json")) else {
+        return false;
+    };
+    let dir = group_dir(root, current.group);
+    read_json::<Lease>(&dir.join("lease.json")).is_some_and(|lease| lease.reusable())
+        && !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty()
+}
+
+fn pinned_default_agy_id(env: &BTreeMap<String, String>) -> Option<String> {
+    read_cloud_accounts_state(env)
+        .active_for("agy")
+        .and_then(|entry| entry.get("account_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+}
+
 fn join(
     root: &Path,
     session: &Path,
@@ -492,19 +582,21 @@ fn join(
     requested: Option<AgyModelGroup>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(Membership, Lease, Option<String>), CloudAccountsError> {
-    let saved_state = read_cloud_accounts_state(env);
-    let pinned_default_id = saved_state
-        .active_for("agy")
-        .and_then(|entry| entry.get("account_id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(String::from);
+) -> Result<(Membership, Lease, Option<String>, AgyModelGroup), CloudAccountsError> {
+    let pinned_default_id = pinned_default_agy_id(env);
 
     locked(root, || {
         let shared_path = root.join("shared.json");
+        let cooling_store = read_group_cooling_store(root);
         let lookup = if preferred.is_none() {
-            find_shared_lease(root, requested, pinned_default_id.as_deref(), cwd, env)?
+            find_shared_lease(
+                root,
+                requested,
+                pinned_default_id.as_deref(),
+                &cooling_store,
+                cwd,
+                env,
+            )?
         } else {
             SharedLookup {
                 reusable: None,
@@ -513,11 +605,20 @@ fn join(
             }
         };
         let mut notice: Option<String> = None;
+        let mut active_group = requested.unwrap_or(AgyModelGroup::Gemini);
         let (group, lease, created) = if let Some((group, lease)) = lookup.reusable {
             if requested.is_none() {
                 if let Some(accounts) = lookup.accounts.as_deref() {
-                    let plan = select_agy_candidate(accounts, None, pinned_default_id.as_deref());
+                    let cooling =
+                        cooling_store.active_cooling_pairs(Some(accounts), now_epoch_ms());
+                    let plan = select_agy_candidate_with_cooling(
+                        accounts,
+                        None,
+                        pinned_default_id.as_deref(),
+                        &cooling,
+                    );
                     if plan.used_gemini_fallback {
+                        active_group = AgyModelGroup::ClaudeGpt;
                         notice = Some(lease.gemini_fallback_notice(lease.summary(accounts)));
                     }
                 }
@@ -527,6 +628,7 @@ fn join(
             let accounts = lookup
                 .accounts
                 .or_else(|| fetch_agy_accounts_fail_open(cwd, env));
+            let cooling = cooling_store.active_cooling_pairs(accounts.as_deref(), now_epoch_ms());
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
             let (reply, used_gemini_fallback) = if let Some(preferred_label) = preferred {
@@ -539,7 +641,12 @@ fn join(
                 (lease_cloud_account(&request, cwd, env)?, false)
             } else {
                 let plan = accounts.as_deref().map(|list| {
-                    select_agy_candidate(list, requested, pinned_default_id.as_deref())
+                    select_agy_candidate_with_cooling(
+                        list,
+                        requested,
+                        pinned_default_id.as_deref(),
+                        &cooling,
+                    )
                 });
                 let mut request = LeaseRequest::for_provider("agy");
                 request.holder_id = &holder;
@@ -596,6 +703,7 @@ fn join(
                 let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
                 notice = lease.pinned_depleted_warning(summary, pinned_label, target_group);
             } else if used_gemini_fallback {
+                active_group = AgyModelGroup::ClaudeGpt;
                 notice = Some(lease.gemini_fallback_notice(summary));
             }
             (group, lease, true)
@@ -635,7 +743,197 @@ fn join(
             unlink_quiet(&session.join("membership.json"));
             return Err(error);
         }
-        Ok((membership, lease, notice))
+        Ok((membership, lease, notice, active_group))
+    })
+}
+
+fn leave_lease_group(
+    root: &Path,
+    session: &Path,
+    member: &Membership,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) {
+    let dir = group_dir(root, member.group);
+    let revoke = locked(root, || {
+        clear_shared_group(root, member.group);
+        let _ = Lease::invalidate_file(&dir.join("lease.json"));
+        let pids = dir.join("pids");
+        unlink_quiet(&pids.join(member.pid.to_string()));
+        unlink_quiet(&session.join("membership.json"));
+        if !sweep_live_pids(&pids, false, &default_is_pid_alive).is_empty() {
+            return Ok(false);
+        }
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(e)),
+        }
+    })
+    .unwrap_or(false);
+    if revoke {
+        let _ = release_cloud_lease(&member.lease_id, cwd, env, 2500);
+    }
+}
+
+enum RotationLeaseOutcome {
+    Leased(Membership, Box<Lease>),
+    Exhausted(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_for_rotation(
+    root: &Path,
+    session: &Path,
+    target_group: AgyModelGroup,
+    tried_ids: &[String],
+    prefer_also_claude: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<RotationLeaseOutcome, CloudAccountsError> {
+    let pinned_default_id = pinned_default_agy_id(env);
+    locked(root, || {
+        let accounts = fetch_agy_accounts_fail_open(cwd, env);
+        let cooling_store = read_group_cooling_store(root);
+        let cooling = cooling_store.active_cooling_pairs(accounts.as_deref(), now_epoch_ms());
+
+        let plan = if let Some(list) = accounts.as_deref() {
+            match select_agy_rotation_candidate(
+                list,
+                target_group,
+                tried_ids,
+                &cooling,
+                pinned_default_id.as_deref(),
+                prefer_also_claude,
+            ) {
+                Some(plan) => Some(plan),
+                None => {
+                    return Ok(RotationLeaseOutcome::Exhausted(format!(
+                        "no other ready Antigravity seat has {} quota available.",
+                        target_group.display_name()
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let group = Uuid::new_v4();
+        let holder = format!("pdd-agy-{group}");
+        let mut request = LeaseRequest::for_provider("agy");
+        request.holder_id = &holder;
+        request.auto_rotate = Some(true);
+        request.preferred_label = None;
+        request.allow_cooling = false;
+        request.update_state = false;
+        if let Some(ref p) = plan {
+            request.current_account_id = Some(p.preferred_account_id.as_deref());
+            request.skip_account_ids = &p.skip_account_ids;
+        } else {
+            request.current_account_id = Some(None);
+            request.skip_account_ids = tried_ids;
+        }
+
+        let mut reply = match lease_cloud_account(&request, cwd, env) {
+            Ok(reply) => reply,
+            Err(err) => {
+                return Ok(RotationLeaseOutcome::Exhausted(format!(
+                    "could not lease another Antigravity seat ({}).",
+                    redact_secrets(err.message(), &[])
+                )));
+            }
+        };
+        if reply["state"] != "leased" {
+            if let Some(ref p) = plan {
+                if let Some(ref fallback_skips) = p.fallback_skip_account_ids {
+                    let mut fb_req = LeaseRequest::for_provider("agy");
+                    fb_req.holder_id = &holder;
+                    fb_req.auto_rotate = Some(true);
+                    fb_req.current_account_id = Some(None);
+                    fb_req.skip_account_ids = fallback_skips;
+                    fb_req.allow_cooling = false;
+                    fb_req.update_state = false;
+                    if let Ok(fb_reply) = lease_cloud_account(&fb_req, cwd, env) {
+                        if fb_reply["state"] == "leased" {
+                            reply = fb_reply;
+                        }
+                    }
+                }
+            }
+        }
+
+        if reply["state"] != "leased" {
+            let msg = if reply["state"] == "all_cooling" {
+                let wake = reply
+                    .get("wake_at")
+                    .and_then(Value::as_str)
+                    .map(|w| format!(" until {w}"))
+                    .unwrap_or_default();
+                format!(
+                    "all Antigravity seats are cooling for {}{wake}.",
+                    target_group.display_name()
+                )
+            } else {
+                format!(
+                    "no other ready Antigravity seat has {} quota available.",
+                    target_group.display_name()
+                )
+            };
+            return Ok(RotationLeaseOutcome::Exhausted(msg));
+        }
+
+        let lease = match Lease::from_reply(&reply) {
+            Ok(lease) => lease,
+            Err(_) => {
+                if let Some(id) = reply
+                    .pointer("/lease/lease_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_lease_id(id))
+                {
+                    let _ = release_cloud_lease(id, cwd, env, 2500);
+                }
+                return Ok(RotationLeaseOutcome::Exhausted(
+                    "PDD Cloud returned an invalid replacement agy lease.".to_string(),
+                ));
+            }
+        };
+
+        if !lease.account_id.is_empty() && tried_ids.iter().any(|id| id == &lease.account_id) {
+            let _ = release_cloud_lease(&lease.id, cwd, env, 2500);
+            return Ok(RotationLeaseOutcome::Exhausted(format!(
+                "no other ready Antigravity seat has {} quota available.",
+                target_group.display_name()
+            )));
+        }
+
+        let dir = group_dir(root, group);
+        let pid = std::process::id();
+        let membership = Membership {
+            group,
+            lease_id: lease.id.clone(),
+            pid,
+        };
+        let preserve_existing_shared = has_live_shared_group(root);
+        let staged = (|| {
+            create_private_dir_atomic(&dir, false).map_err(io_error)?;
+            write_json(&session.join("membership.json"), &membership)?;
+            write_json(&dir.join("lease.json"), &lease)?;
+            write_json(
+                &dir.join("pids").join(pid.to_string()),
+                &json!({ "pid": pid }),
+            )?;
+            if !preserve_existing_shared {
+                write_json(&root.join("shared.json"), &SharedGroup { group })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = release_cloud_lease(&lease.id, cwd, env, 2500);
+            unlink_quiet(&session.join("membership.json"));
+            return Err(error);
+        }
+        Ok(RotationLeaseOutcome::Leased(membership, Box::new(lease)))
     })
 }
 
@@ -894,6 +1192,358 @@ fn sweep_orphaned_runtime_dirs(
     }
 }
 
+fn append_bounded_tail(buf: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    buf.push_str(text);
+    if buf.len() > CAPTURE_TAIL_MAX_BYTES {
+        let mut cut = buf.len() - CAPTURE_TAIL_MAX_BYTES;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn extract_matching_quota_line(text: &str) -> Option<String> {
+    let clean = strip_ansi_text(text);
+    clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && is_agy_quota_exhaustion_text(line))
+        .map(|line| line.chars().take(240).collect())
+}
+
+fn write_placeholder_token(home: &Path, lease: &Lease) -> Result<(), CloudAccountsError> {
+    let email = lease.placeholder_email();
+    write_json(
+        &home.join(TOKEN_PATH),
+        &json!({
+            "auth_method": "consumer",
+            "id_token_email": email,
+            "token": {
+                "access_token": PLACEHOLDER, "refresh_token": "", "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+        }),
+    )
+}
+
+fn detect_updated_conversation_id(
+    before: &ResumeIndex,
+    after: &ResumeIndex,
+    cwd: &Path,
+) -> Option<String> {
+    let mut keys = Vec::new();
+    keys.push(resolve_absolute(cwd).to_string_lossy().into_owned());
+    if let Ok(canon) = fs::canonicalize(cwd) {
+        let s = canon.to_string_lossy().into_owned();
+        if !keys.contains(&s) {
+            keys.push(s);
+        }
+    }
+    for key in &keys {
+        if let Some(after_id) = after.get(key).filter(|s| !s.is_empty()) {
+            if before.get(key) != Some(after_id) {
+                return Some(after_id.clone());
+            }
+        }
+    }
+    for (workspace, after_id) in after {
+        if !after_id.is_empty() && before.get(workspace) != Some(after_id) {
+            return Some(after_id.clone());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyRunMode {
+    Passthrough,
+    InteractivePty,
+    NonInteractiveAutoRotate,
+}
+
+struct ChildTurnOutcome {
+    exit_code: i32,
+    spawn_error: Option<String>,
+    aborted_by_parent_signal: Option<String>,
+    text_quota_hit: bool,
+    text_quota_reason: String,
+}
+
+impl From<SpawnWrappedResult> for ChildTurnOutcome {
+    fn from(res: SpawnWrappedResult) -> Self {
+        Self {
+            exit_code: res.exit_code(),
+            spawn_error: res.spawn_error().map(String::from),
+            aborted_by_parent_signal: None,
+            text_quota_hit: false,
+            text_quota_reason: String::new(),
+        }
+    }
+}
+
+fn spawn_capturing_session_binary(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    signals: &WrapperSignalGuard,
+) -> ChildTurnOutcome {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let code = if err.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            let msg = if err.kind() == io::ErrorKind::NotFound {
+                format!("spawn {command} ENOENT: {err}")
+            } else {
+                err.to_string()
+            };
+            return ChildTurnOutcome {
+                exit_code: code,
+                spawn_error: Some(msg),
+                aborted_by_parent_signal: None,
+                text_quota_hit: false,
+                text_quota_reason: String::new(),
+            };
+        }
+    };
+
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let captured = Arc::new(Mutex::new(String::new()));
+
+    let status = std::thread::scope(|scope| {
+        let cap_out = Arc::clone(&captured);
+        let out_thread = child_stdout.map(|mut reader| {
+            scope.spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut out = io::stdout();
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = &buf[..n];
+                    let _ = out.write_all(slice);
+                    let _ = out.flush();
+                    let clean = strip_ansi_text(&String::from_utf8_lossy(slice));
+                    if let Ok(mut guard) = cap_out.lock() {
+                        append_bounded_tail(&mut guard, &clean);
+                    }
+                }
+            })
+        });
+        let cap_err = Arc::clone(&captured);
+        let err_thread = child_stderr.map(|mut reader| {
+            scope.spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut err = io::stderr();
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = &buf[..n];
+                    let _ = err.write_all(slice);
+                    let _ = err.flush();
+                    let clean = strip_ansi_text(&String::from_utf8_lossy(slice));
+                    if let Ok(mut guard) = cap_err.lock() {
+                        append_bounded_tail(&mut guard, &clean);
+                    }
+                }
+            })
+        });
+
+        let mut forwarded_sig: Option<&'static str> = None;
+        let mut ticks = 0u32;
+        let status = loop {
+            if let Some(sig_name) = signals.received_signal_name() {
+                if forwarded_sig != Some(sig_name) {
+                    forwarded_sig = Some(sig_name);
+                    #[cfg(unix)]
+                    {
+                        let sig_num = match sig_name {
+                            "SIGINT" => libc::SIGINT,
+                            "SIGTERM" => libc::SIGTERM,
+                            "SIGHUP" => libc::SIGHUP,
+                            _ => libc::SIGTERM,
+                        };
+                        let pid = child.id() as libc::pid_t;
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(pid, sig_num);
+                            }
+                        }
+                    }
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    let sleep_ms = if ticks < 10 { 1 } else { 10 };
+                    ticks = ticks.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+
+        if let Some(t) = out_thread {
+            let _ = t.join();
+        }
+        if let Some(t) = err_thread {
+            let _ = t.join();
+        }
+        status
+    });
+
+    let captured_text = captured.lock().map(|g| g.clone()).unwrap_or_default();
+    let text_quota_reason = extract_matching_quota_line(&captured_text).unwrap_or_default();
+    let text_quota_hit = !text_quota_reason.is_empty();
+
+    match status {
+        Ok(st) => {
+            let exit_code = if let Some(c) = st.code() {
+                c
+            } else {
+                #[cfg(unix)]
+                {
+                    if let Some(sig) = st.signal() {
+                        let name = match sig {
+                            libc::SIGINT => "SIGINT",
+                            libc::SIGTERM => "SIGTERM",
+                            libc::SIGHUP => "SIGHUP",
+                            _ => "",
+                        };
+                        if name.is_empty() {
+                            1
+                        } else {
+                            signal_to_exit_code(name)
+                        }
+                    } else {
+                        1
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            };
+            ChildTurnOutcome {
+                exit_code,
+                spawn_error: None,
+                aborted_by_parent_signal: signals.received_signal_name().map(String::from),
+                text_quota_hit,
+                text_quota_reason,
+            }
+        }
+        Err(err) => ChildTurnOutcome {
+            exit_code: 1,
+            spawn_error: Some(err.to_string()),
+            aborted_by_parent_signal: signals.received_signal_name().map(String::from),
+            text_quota_hit,
+            text_quota_reason,
+        },
+    }
+}
+
+fn run_agy_turn_in_pty(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    child_env: &BTreeMap<String, String>,
+    proxy_quota_signal: &ProxyQuotaSignal,
+) -> ChildTurnOutcome {
+    let mut rolling_plain = String::new();
+    let pty_quota_hit = AtomicBool::new(false);
+    let mut pty_quota_reason = String::new();
+    let pty_req = PtyRunRequest {
+        command,
+        args,
+        cwd,
+        env: child_env,
+        forward_stdout: true,
+        settle_ms: PTY_ROTATE_SETTLE_MS,
+    };
+    let result = run_command_in_pty(
+        &pty_req,
+        |chunk| {
+            let clean = strip_ansi_text(&String::from_utf8_lossy(chunk));
+            if !clean.is_empty() {
+                append_bounded_tail(&mut rolling_plain, &clean);
+                if !pty_quota_hit.load(Ordering::Relaxed) {
+                    if let Some(matched) = extract_matching_quota_line(&rolling_plain) {
+                        pty_quota_reason = matched;
+                        pty_quota_hit.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        },
+        || pty_quota_hit.load(Ordering::SeqCst) || proxy_quota_signal.is_triggered(),
+    );
+    match result {
+        Ok(out) => ChildTurnOutcome {
+            exit_code: out.exit_code(),
+            spawn_error: None,
+            aborted_by_parent_signal: out.aborted_by_parent_signal().map(String::from),
+            text_quota_hit: pty_quota_hit.load(Ordering::SeqCst),
+            text_quota_reason: pty_quota_reason,
+        },
+        Err(err) => {
+            let code = if err.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            let msg = if err.kind() == io::ErrorKind::NotFound {
+                format!("spawn {command} ENOENT: {err}")
+            } else {
+                err.to_string()
+            };
+            ChildTurnOutcome {
+                exit_code: code,
+                spawn_error: Some(msg),
+                aborted_by_parent_signal: None,
+                text_quota_hit: false,
+                text_quota_reason: String::new(),
+            }
+        }
+    }
+}
+
 fn run_session(
     parsed: super::session::ParsedLeadingArgs,
     cwd: &Path,
@@ -934,7 +1584,18 @@ fn run_session(
     let home = session.join("home");
     let profile = Profile::stage(&canonical_personal, &home).map_err(io_error)?;
     let requested_group = parse_requested_model_group(parsed.rest_args());
-    let (member, lease, notice) = join(
+    let agy_invocation = inspect_agy_invocation(parsed.rest_args());
+    let is_pinned = parsed.preferred_account().is_some();
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let run_mode = if is_pinned || agy_invocation.is_passthrough {
+        AgyRunMode::Passthrough
+    } else if !agy_invocation.is_print_mode && is_tty {
+        AgyRunMode::InteractivePty
+    } else {
+        AgyRunMode::NonInteractiveAutoRotate
+    };
+
+    let (mut member, mut lease, notice, mut active_group) = join(
         &root,
         &session,
         parsed.preferred_account(),
@@ -948,87 +1609,252 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let email = lease.placeholder_email();
-    write_json(
-        &home.join(TOKEN_PATH),
-        &json!({
-            "auth_method": "consumer",
-            "id_token_email": email,
-            "token": {
-                "access_token": PLACEHOLDER, "refresh_token": "", "token_type": "Bearer",
-                "expiry": "2099-01-01T00:00:00Z",
-            }
-        }),
-    )?;
 
-    let invalidate = parsed
-        .preferred_account()
-        .is_none()
-        .then(|| lease_invalidator(root.clone(), member.group));
-    let proxy =
-        SessionProxy::start(&session, lease.route, lease.grant, invalidate).map_err(io_error)?;
-    let mut child_env = profile.child_env(env);
-    proxy.configure_child(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("agy");
-    let mut beat = heartbeat(&root, &member, cwd, env);
-    if let Some(signal) = signals.received_signal_name() {
-        return Ok(signal_to_exit_code(signal));
-    }
-    let previous = profile
-        .resume_index()
-        .map_err(io_error)?
-        .unwrap_or_default();
-    let (result, resume_result) = std::thread::scope(|scope| {
-        let (stop, wake) = mpsc::channel();
-        let profile = &profile;
-        let root = &root;
-        let resume = scope.spawn(move || {
-            let mut previous = previous;
-            loop {
-                let done = !matches!(
-                    wake.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                );
-                if let Some(latest) = profile.resume_index().map_err(io_error)? {
-                    if latest != previous {
-                        locked(root, || {
-                            profile
-                                .merge_resume_index(&previous, &latest)
-                                .map_err(io_error)
-                        })?;
-                        previous = latest;
+    let mut current_args = parsed.rest_args().to_vec();
+    let mut tried_account_ids: Vec<String> = Vec::new();
+    let mut tracked_conversation_id = agy_invocation.explicit_conversation_id.clone();
+    let mut ever_changed_resume_index = false;
+    let mut final_exit_code = 0i32;
+
+    for turn in 0..=MAX_AGY_ROTATIONS {
+        write_placeholder_token(&home, &lease)?;
+
+        let invalidate = (!is_pinned).then(|| lease_invalidator(root.clone(), member.group));
+        let proxy_quota_signal = (!is_pinned).then(ProxyQuotaSignal::new);
+        let proxy = SessionProxy::start(
+            &session,
+            lease.route.clone(),
+            lease.grant.clone(),
+            invalidate,
+            proxy_quota_signal.clone(),
+        )
+        .map_err(io_error)?;
+        let mut child_env = profile.child_env(env);
+        proxy.configure_child(&mut child_env);
+        let mut beat = heartbeat(&root, &member, cwd, env);
+        if let Some(signal) = signals.received_signal_name() {
+            drop(proxy);
+            beat.stop();
+            return Ok(signal_to_exit_code(signal));
+        }
+
+        let turn_resume_before = profile
+            .resume_index()
+            .map_err(io_error)?
+            .unwrap_or_default();
+        let (outcome, resume_result) = std::thread::scope(|scope| {
+            let (stop, wake) = mpsc::channel();
+            let profile = &profile;
+            let root = &root;
+            let resume_initial = turn_resume_before.clone();
+            let resume = scope.spawn(move || {
+                let mut previous = resume_initial;
+                loop {
+                    let done = !matches!(
+                        wake.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    if let Some(latest) = profile.resume_index().map_err(io_error)? {
+                        if latest != previous {
+                            locked(root, || {
+                                profile
+                                    .merge_resume_index(&previous, &latest)
+                                    .map_err(io_error)
+                            })?;
+                            previous = latest;
+                        }
+                    }
+                    if done {
+                        return Ok(());
                     }
                 }
-                if done {
-                    return Ok(());
+            });
+            let outcome = match run_mode {
+                AgyRunMode::Passthrough => ChildTurnOutcome::from(spawn_session_binary(
+                    command,
+                    &current_args,
+                    cwd,
+                    &child_env,
+                )),
+                AgyRunMode::InteractivePty => run_agy_turn_in_pty(
+                    command,
+                    &current_args,
+                    cwd,
+                    &child_env,
+                    proxy_quota_signal
+                        .as_ref()
+                        .expect("unpinned interactive session has quota signal"),
+                ),
+                AgyRunMode::NonInteractiveAutoRotate => {
+                    spawn_capturing_session_binary(command, &current_args, cwd, &child_env, signals)
+                }
+            };
+            let _ = stop.send(());
+            (
+                outcome,
+                resume.join().unwrap_or_else(|_| {
+                    Err(io_error(
+                        "Antigravity resume index worker stopped unexpectedly.",
+                    ))
+                }),
+            )
+        });
+        drop(proxy);
+        beat.stop();
+
+        if let Some(error) = outcome.spawn_error {
+            return Err(io_error(error).with_exit_code(outcome.exit_code));
+        }
+        resume_result?;
+
+        if let Some(sig) = outcome
+            .aborted_by_parent_signal
+            .as_deref()
+            .or_else(|| signals.received_signal_name())
+        {
+            final_exit_code = signal_to_exit_code(sig);
+            break;
+        }
+
+        let proxy_event = proxy_quota_signal
+            .as_ref()
+            .and_then(ProxyQuotaSignal::snapshot);
+        let should_rotate = match run_mode {
+            AgyRunMode::Passthrough => false,
+            AgyRunMode::InteractivePty => outcome.text_quota_hit || proxy_event.is_some(),
+            AgyRunMode::NonInteractiveAutoRotate => {
+                outcome.exit_code != 0 && (outcome.text_quota_hit || proxy_event.is_some())
+            }
+        };
+
+        if !should_rotate {
+            final_exit_code = outcome.exit_code;
+            break;
+        }
+
+        let turn_resume_after = profile
+            .resume_index()
+            .map_err(io_error)?
+            .unwrap_or_default();
+        if let Some(cid) =
+            detect_updated_conversation_id(&turn_resume_before, &turn_resume_after, cwd)
+        {
+            tracked_conversation_id = Some(cid);
+            ever_changed_resume_index = true;
+        } else if turn_resume_after != turn_resume_before {
+            ever_changed_resume_index = true;
+        }
+
+        let quota_reason = proxy_event
+            .as_ref()
+            .map(|e| e.reason.as_str())
+            .filter(|r| !r.is_empty() && *r != "HTTP 429")
+            .or_else(|| {
+                (!outcome.text_quota_reason.is_empty())
+                    .then_some(outcome.text_quota_reason.as_str())
+            })
+            .or_else(|| proxy_event.as_ref().map(|e| e.reason.as_str()))
+            .unwrap_or("Individual quota reached")
+            .to_string();
+        let exhausted_group = proxy_event
+            .as_ref()
+            .and_then(|e| e.model_group)
+            .or_else(|| detect_model_group_in_text(&quota_reason))
+            .or(requested_group)
+            .unwrap_or(active_group);
+        active_group = exhausted_group;
+
+        let prev_accounts = fetch_agy_accounts_fail_open(cwd, env);
+        let prev_summary = prev_accounts
+            .as_deref()
+            .and_then(|list| lease.summary(list));
+        let prev_label = lease.display_label(prev_summary, None).to_string();
+        if !lease.account_id.is_empty() && !tried_account_ids.contains(&lease.account_id) {
+            tried_account_ids.push(lease.account_id.clone());
+        }
+        record_model_group_cooling(
+            &root,
+            &lease.account_id,
+            exhausted_group,
+            &quota_reason,
+            prev_summary,
+            cwd,
+            env,
+        );
+        leave_lease_group(&root, &session, &member, cwd, env);
+
+        if turn >= MAX_AGY_ROTATIONS {
+            let _ = writeln!(
+                stderr,
+                "pdd-agy: Reached maximum automatic Antigravity account rotations ({MAX_AGY_ROTATIONS}) for this session."
+            );
+            let _ = stderr.flush();
+            final_exit_code = if outcome.exit_code != 0 {
+                outcome.exit_code
+            } else {
+                1
+            };
+            break;
+        }
+
+        match join_for_rotation(
+            &root,
+            &session,
+            exhausted_group,
+            &tried_account_ids,
+            requested_group.is_none(),
+            cwd,
+            env,
+        )? {
+            RotationLeaseOutcome::Leased(next_member, next_lease) => {
+                let next_label = next_lease.display_label(None, None).to_string();
+                let group_name = exhausted_group.display_name();
+                let notice = match run_mode {
+                    AgyRunMode::InteractivePty => format!(
+                        "\npdd-agy: Quota reached on \"{prev_label}\" ({group_name}); rotating to \"{next_label}\" and resuming.\n"
+                    ),
+                    _ => format!(
+                        "pdd-agy: Quota reached on \"{prev_label}\" ({group_name}); rotating to \"{next_label}\" and retrying.\n"
+                    ),
+                };
+                let _ = stderr.write_all(redact_secrets(&notice, &[]).as_bytes());
+                let _ = stderr.flush();
+
+                member = next_member;
+                lease = *next_lease;
+                if run_mode == AgyRunMode::InteractivePty {
+                    current_args = build_agy_resume_args(
+                        parsed.rest_args(),
+                        tracked_conversation_id.as_deref(),
+                        agy_invocation.has_continue || ever_changed_resume_index,
+                    );
                 }
             }
-        });
-        let result = spawn_session_binary(command, parsed.rest_args(), cwd, &child_env);
-        let _ = stop.send(());
-        (
-            result,
-            resume.join().unwrap_or_else(|_| {
-                Err(io_error(
-                    "Antigravity resume index worker stopped unexpectedly.",
-                ))
-            }),
-        )
-    });
-    drop(proxy);
-    beat.stop();
-    if let Some(error) = result.spawn_error() {
-        return Err(io_error(error).with_exit_code(result.exit_code()));
+            RotationLeaseOutcome::Exhausted(reason) => {
+                let group_name = exhausted_group.display_name();
+                let notice =
+                    format!("pdd-agy: Quota reached on \"{prev_label}\" ({group_name}); {reason}");
+                let _ = writeln!(stderr, "{}", redact_secrets(&notice, &[]));
+                let _ = stderr.flush();
+                final_exit_code = if outcome.exit_code != 0 {
+                    outcome.exit_code
+                } else {
+                    1
+                };
+                break;
+            }
+        }
     }
+
     locked(&root, || profile.write_back().map_err(io_error))?;
-    resume_result?;
     Ok(signals
         .received_signal_name()
-        .map_or(result.exit_code(), signal_to_exit_code))
+        .map_or(final_exit_code, signal_to_exit_code))
 }
 
 pub fn run_pdd_agy_cli(

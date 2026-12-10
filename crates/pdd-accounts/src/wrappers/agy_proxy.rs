@@ -1,5 +1,8 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
+use super::agy_selection::{
+    detect_model_group_in_text, extract_model_group_from_request_prefix, AgyModelGroup,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -19,7 +22,7 @@ use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -40,6 +43,54 @@ const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
 pub(super) type LeaseInvalidator = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub(super) struct ProxyQuotaEvent {
+    pub(super) reason: String,
+    pub(super) model_group: Option<AgyModelGroup>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProxyQuotaSignal {
+    triggered: Arc<AtomicBool>,
+    event: Arc<Mutex<Option<ProxyQuotaEvent>>>,
+}
+
+impl ProxyQuotaSignal {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn record(&self, reason: String, model_group: Option<AgyModelGroup>) {
+        if let Ok(mut guard) = self.event.lock() {
+            match guard.as_mut() {
+                Some(existing) => {
+                    if existing.reason == "HTTP 429" && !reason.is_empty() && reason != "HTTP 429" {
+                        existing.reason = reason;
+                    }
+                    if existing.model_group.is_none() {
+                        existing.model_group = model_group;
+                    }
+                }
+                None => {
+                    *guard = Some(ProxyQuotaEvent {
+                        reason,
+                        model_group,
+                    });
+                }
+            }
+        }
+        self.triggered.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_triggered(&self) -> bool {
+        self.triggered.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn snapshot(&self) -> Option<ProxyQuotaEvent> {
+        self.event.lock().ok().and_then(|guard| guard.clone())
+    }
+}
 
 fn respond(status: StatusCode) -> Response<ProxyBody> {
     let mut response = Response::new(
@@ -86,6 +137,7 @@ struct Router {
     proxy_auth: String,
     tls: TlsAcceptor,
     invalidate_lease: Option<LeaseInvalidator>,
+    quota_signal: Option<ProxyQuotaSignal>,
 }
 
 pub(super) struct SessionProxy {
@@ -114,6 +166,7 @@ impl SessionProxy {
         route: Url,
         grant: String,
         invalidate_lease: Option<LeaseInvalidator>,
+        quota_signal: Option<ProxyQuotaSignal>,
     ) -> io::Result<Self> {
         let (tls, ca_cert) = session_tls(dir)?;
         let upstream = reqwest::Client::builder()
@@ -143,6 +196,7 @@ impl SessionProxy {
             proxy_auth,
             tls,
             invalidate_lease,
+            quota_signal,
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -340,15 +394,37 @@ impl Router {
             .request(parts.method, url)
             .headers(headers)
             .bearer_auth(&self.grant);
-        // A bodyless GET stays bodyless. Send other bodies as they arrive.
+        // A bodyless GET stays bodyless. Send other bodies as they arrive while
+        // peeking at most the first 1 KiB to identify the requested model group.
+        let req_prefix: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let request = if body.is_end_stream() {
             request
         } else {
-            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
+            let prefix_capture = Arc::clone(&req_prefix);
+            let stream = BodyDataStream::new(body).map(move |item| {
+                if let Ok(bytes) = &item {
+                    if let Ok(mut buf) = prefix_capture.lock() {
+                        const MAX_REQ_PREFIX: usize = 1024;
+                        if buf.len() < MAX_REQ_PREFIX {
+                            let take = (MAX_REQ_PREFIX - buf.len()).min(bytes.len());
+                            buf.extend_from_slice(&bytes[..take]);
+                        }
+                    }
+                }
+                item
+            });
+            request.body(reqwest::Body::wrap_stream(stream))
         };
         let Ok(upstream) = request.send().await else {
             return respond(StatusCode::BAD_GATEWAY);
         };
+        let req_model_group = req_prefix.lock().ok().and_then(|buf| {
+            if buf.is_empty() {
+                None
+            } else {
+                extract_model_group_from_request_prefix(&String::from_utf8_lossy(&buf))
+            }
+        });
         let status = upstream.status();
         let already_invalidated = Arc::new(AtomicBool::new(false));
         if matches!(
@@ -360,22 +436,37 @@ impl Router {
                 // Commit the local invalidation before the child can act on the response.
                 let _ = tokio::task::spawn_blocking(move || invalidate()).await;
             }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                if let Some(signal) = self.quota_signal.as_ref() {
+                    signal.record("HTTP 429".to_string(), req_model_group);
+                }
+            }
         }
         let mut headers = filtered_headers(upstream.headers());
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
             headers.remove(name);
         }
         let stream_invalidator = self.invalidate_lease.clone();
+        let stream_quota_signal = self.quota_signal.clone();
         let mut rolling = String::new();
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
-                if let Some(invalidate) = stream_invalidator.as_ref() {
-                    if !already_invalidated.load(Ordering::Relaxed)
-                        && stream_chunk_reports_low_credit(&mut rolling, bytes)
-                        && !already_invalidated.swap(true, Ordering::SeqCst)
-                    {
-                        let invalidate = Arc::clone(invalidate);
-                        tokio::task::spawn_blocking(move || invalidate());
+                if stream_invalidator.is_some() || stream_quota_signal.is_some() {
+                    if let Some(matched) = stream_chunk_reports_low_credit(&mut rolling, bytes) {
+                        if let Some(invalidate) = stream_invalidator.as_ref() {
+                            if !already_invalidated.load(Ordering::Relaxed)
+                                && !already_invalidated.swap(true, Ordering::SeqCst)
+                            {
+                                let invalidate = Arc::clone(invalidate);
+                                tokio::task::spawn_blocking(move || invalidate());
+                            }
+                        }
+                        if let Some(signal) = stream_quota_signal.as_ref() {
+                            let chunk_text = String::from_utf8_lossy(bytes);
+                            let detected_group =
+                                detect_model_group_in_text(&chunk_text).or(req_model_group);
+                            signal.record(matched, detected_group);
+                        }
                     }
                 }
             }
@@ -388,20 +479,26 @@ impl Router {
     }
 }
 
-const STREAM_LOW_CREDIT_MARKERS: [&str; 4] = [
+const STREAM_LOW_CREDIT_MARKERS: [&str; 9] = [
+    "individual quota reached",
     "your ai credits balance is too low to continue",
     "resource_exhausted",
     "insufficient_quota",
     "quota_exhausted",
+    "quota has been exhausted",
+    "exceeded your current quota",
+    "usage_limit_reached",
+    "usage_limit_exceeded",
 ];
 
-fn stream_chunk_reports_low_credit(rolling: &mut String, chunk: &[u8]) -> bool {
+fn stream_chunk_reports_low_credit(rolling: &mut String, chunk: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(chunk).to_ascii_lowercase();
     rolling.push_str(&text);
     let matched = STREAM_LOW_CREDIT_MARKERS
         .iter()
-        .any(|marker| rolling.contains(marker));
-    const KEEP_TAIL_BYTES: usize = 96;
+        .find(|marker| rolling.contains(**marker))
+        .map(|marker| (*marker).to_string());
+    const KEEP_TAIL_BYTES: usize = 128;
     if rolling.len() > KEEP_TAIL_BYTES {
         let mut cut = rolling.len() - KEEP_TAIL_BYTES;
         while cut < rolling.len() && !rolling.is_char_boundary(cut) {
