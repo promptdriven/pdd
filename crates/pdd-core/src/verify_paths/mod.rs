@@ -268,7 +268,7 @@ pub fn is_production_surface_file(file_path: &str) -> bool {
         return false;
     }
     let re = NON_SURFACE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:docs|prompts|user_stories|pdd/stories|contracts|verify)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
+        Regex::new(r"(?i)^(?:\.github|docs|prompts|user_stories|pdd/stories|contracts|verify)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
             .expect("valid regex")
     });
     !re.is_match(file_path)
