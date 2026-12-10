@@ -6,7 +6,7 @@ A UI screen is a prompt in plain prose plus a realistic `.ui.svg` mockup. The pr
 
 - Say what the person sees at first open and in every other state, and what each control does. Use exact words and numbers.
 - Name each state field and HTML id that the Story checks. A check also matches the HTML tag, so name it: "the score is a span with id `score`".
-- Give every action a button. A key can repeat it. Name keys by browser name, such as `ArrowUp`, `Enter`, `Escape` or `p`.
+- Give every action a button whose `value` matches its action name, and read button actions from `event.value` (falling back to `event.target` when `value` is null) so interactive triggers work consistently. A key can repeat an action; name keys by browser name, such as `ArrowUp`, `Enter`, `Escape` or `p`.
 - When the screen spawns, picks or orders items that can vary (where a new item goes, generated ids, ties), state the exact deterministic rule in the prose, or accept a seed or fixed input in test mode. Otherwise, check the invariant in the scenario (for example, "one new item in an empty slot"), not a hard-coded random position. A check on a random position can fail even when the screen is right.
 - Give each separate screen its own prompt and mockup. List the other screen prompts under `## Dependencies` of the first screen.
 
@@ -35,7 +35,7 @@ timer: 1000ms
   - **Device chrome in context-only groups.** Draw the device status bar and home indicator (mobile) or window bar (desktop) inside `<g data-context-only="true">` so `pdd test --screen` ignores decorative chrome. Draw the real app navigation bars the prompt describes.
   - **Fill the frame.** Show 3–5 realistic items and avoid leaving the lower third blank; if a screen is short, make the `viewBox` shorter.
   - **Depth without `<filter>`.** `<filter>` and `feDropShadow` are not in the hosted runtime allowlist. Create elevation with subtle `1px` borders (`stroke-opacity`), `linearGradient` surfaces, or a second rect offset `2px` lower at ~4% opacity. Use one corner radius per component kind (cards `16`, buttons `10`, pills fully round).
-  - **Keep files compact.** Set `font-family` and shared paint attributes once on a parent `<g>` rather than repeating them on every `<text>`. Keep `<style>` selectors simple (tag, `.class`, or `#id` only). Visually inspect the rendered SVG at full and thumbnail size before finalizing.
+  - **Keep files compact.** Set `font-family` and shared paint attributes once on a parent `<g>` rather than repeating them on every `<text>`. Keep `<style>` selectors simple (tag, `.class`, or `#id` only). Visually inspect the rendered SVG at full and thumbnail size when a local image renderer or viewer is available; skip rendering when headless without one (do not waste turns probing missing image packages).
 - For multi-screen UI products (2 or more screen prompts), optionally keep a short ~25–30 line `product/design.md` (hex palette, type ramp, spacing, radii, icon style, tone) so every screen shares one look; prompts and contracts never link `product/design.md` (0 bytes added to the 64 KiB cap).
 - Cover every important state, such as empty, error and game over. Draw it, or say how it differs from a drawn view. Put each error next to its control.
 - Name regions with `<title>`, `<desc>` and `aria-label`. Mark regions that other prompts own with `data-context-only="true"`.
