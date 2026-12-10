@@ -172,7 +172,11 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
     assert_eq!(parsed["auto_switch"]["profiles"], serde_json::json!([]));
 
     // 7. Re-seed a block and verify `pdd accounts auto off` cleans it cleanly.
-    fs::write(home.join(".bashrc"), format!("export OK=1\n{LEGACY_SH_BLOCK}")).unwrap();
+    fs::write(
+        home.join(".bashrc"),
+        format!("export OK=1\n{LEGACY_SH_BLOCK}"),
+    )
+    .unwrap();
     let off_out = Command::new(pdd_bin())
         .args(["accounts", "auto", "off"])
         .current_dir(tmp.path())

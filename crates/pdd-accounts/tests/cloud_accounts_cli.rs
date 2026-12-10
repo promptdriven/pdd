@@ -898,7 +898,11 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
 
     // Create Stow-style symlink ~/.zshrc -> dotfiles/zshrc with custom mode 0600
     let target_zshrc = dotfiles.join("zshrc");
-    fs::write(&target_zshrc, "export USER_ZSH=1\nalias claude='echo my-claude'\n").unwrap();
+    fs::write(
+        &target_zshrc,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n",
+    )
+    .unwrap();
     fs::set_permissions(&target_zshrc, fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&target_zshrc, home.join(".zshrc")).unwrap();
 
@@ -918,13 +922,19 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     // `pdd accounts auto on` is removed and makes zero profile mutations.
     let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
     assert_eq!(c1, 2, "{m1}");
-    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"), "{m1}");
+    assert!(
+        m1.contains("pdd-codex") && m1.contains("pdd-claude"),
+        "{m1}"
+    );
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
         .is_symlink());
     let zsh_after_on = fs::read_to_string(&target_zshrc).unwrap();
-    assert_eq!(zsh_after_on, "export USER_ZSH=1\nalias claude='echo my-claude'\n");
+    assert_eq!(
+        zsh_after_on,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n"
+    );
     assert!(!home.join(".bashrc").exists());
     assert!(!home.join(".config/fish/config.fish").exists());
 
@@ -951,7 +961,10 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let mode = fs::metadata(&target_zshrc).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "custom permissions must be preserved");
     let cleaned_zsh = fs::read_to_string(&target_zshrc).unwrap();
-    assert_eq!(cleaned_zsh, "export USER_ZSH=1\nalias claude='echo my-claude'\n");
+    assert_eq!(
+        cleaned_zsh,
+        "export USER_ZSH=1\nalias claude='echo my-claude'\n"
+    );
     let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
     assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");
 

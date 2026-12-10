@@ -39,9 +39,7 @@ pub fn remove_auto_switch_block(existing_text: &str) -> String {
             start - 2
         } else if start >= 2 && &text[start - 2..start] == "\n\n" {
             start - 1
-        } else if start == 2 && &text[..2] == "\r\n" {
-            0
-        } else if start == 1 && &text[..1] == "\n" {
+        } else if (start == 2 && &text[..2] == "\r\n") || (start == 1 && &text[..1] == "\n") {
             0
         } else {
             start
@@ -73,10 +71,7 @@ pub fn shell_profile_entries(
     env: &BTreeMap<String, String>,
     require_explicit_home: bool,
 ) -> Vec<ShellProfileEntry> {
-    let explicit_home = env
-        .get("HOME")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let explicit_home = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty());
     if require_explicit_home && !explicit_home.is_some_and(|h| Path::new(h).is_absolute()) {
         return Vec::new();
     }

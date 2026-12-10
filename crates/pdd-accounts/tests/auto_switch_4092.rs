@@ -4,8 +4,8 @@
 //! zero `unalias`/`functions -e` emission).
 
 use pdd_accounts::cli::auto_switch::{
-    cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice,
-    has_auto_switch_block, remove_auto_switch_block, run_auto_command, AUTO_BEGIN, AUTO_END,
+    cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, has_auto_switch_block,
+    remove_auto_switch_block, run_auto_command, AUTO_BEGIN, AUTO_END,
 };
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use std::collections::BTreeMap;
@@ -88,9 +88,8 @@ fn remove_auto_switch_block_preserves_surrounding_lines_and_boundary_cases() {
     assert_eq!(remove_auto_switch_block(&unclosed), unclosed);
 
     // 6. Multiple blocks in one file are all removed.
-    let multi = format!(
-        "line1\n{AUTO_BEGIN}\na\n{AUTO_END}\nline2\n{AUTO_BEGIN}\nb\n{AUTO_END}\nline3\n"
-    );
+    let multi =
+        format!("line1\n{AUTO_BEGIN}\na\n{AUTO_END}\nline2\n{AUTO_BEGIN}\nb\n{AUTO_END}\nline3\n");
     assert_eq!(remove_auto_switch_block(&multi), "line1\nline2\nline3\n");
 }
 
@@ -126,7 +125,10 @@ fn upgrade_cleanup_removes_all_three_profiles_preserves_symlinks_mode_and_is_ide
     // Fish config without trailing newline
     fs::write(
         fish_dir.join("config.fish"),
-        format!("alias claude 'echo my-fish-claude'\n{}", legacy_fish_block()),
+        format!(
+            "alias claude 'echo my-fish-claude'\n{}",
+            legacy_fish_block()
+        ),
     )
     .unwrap();
 
@@ -137,8 +139,13 @@ fn upgrade_cleanup_removes_all_three_profiles_preserves_symlinks_mode_and_is_ide
     let removed = cleanup_installed_auto_switch_blocks(&env);
     assert_eq!(removed.len(), 3, "must remove all 3 profiles: {removed:?}");
     let notice = format_auto_switch_cleanup_notice(&removed).expect("must emit notice");
-    assert!(!notice.contains('\n'), "notice must be a single line: {notice}");
-    assert!(notice.contains(".zshrc") && notice.contains(".bashrc") && notice.contains("config.fish"));
+    assert!(
+        !notice.contains('\n'),
+        "notice must be a single line: {notice}"
+    );
+    assert!(
+        notice.contains(".zshrc") && notice.contains(".bashrc") && notice.contains("config.fish")
+    );
     assert!(notice.contains("pdd-codex") && notice.contains("pdd-claude"));
 
     // Verify symlink & permissions preserved
@@ -191,7 +198,10 @@ fn accounts_status_after_upgrade_never_reports_auto_switch_on() {
         state.to_string_lossy().into_owned(),
     );
     // Point to closed/unreachable URL so status fails open to local state cleanly without network.
-    env.insert("PDD_ACCOUNTS_URL".to_string(), "http://127.0.0.1:1".to_string());
+    env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
     env.insert("PDD_TOKEN".to_string(), "ghp_offline".to_string());
 
     let opts = BTreeMap::new();
@@ -282,7 +292,10 @@ fn real_bash_type_shows_user_alias_and_stock_binary_after_cleanup() {
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert!(lines[0].contains("claude is aliased to"), "stdout:\n{stdout}");
+    assert!(
+        lines[0].contains("claude is aliased to"),
+        "stdout:\n{stdout}"
+    );
     assert_eq!(lines[1], format!("codex is {}", codex_bin.display()));
     assert_eq!(lines[2], "personal-claude");
     assert_eq!(lines[3], "stock-codex");
