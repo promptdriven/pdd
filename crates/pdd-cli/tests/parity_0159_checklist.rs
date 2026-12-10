@@ -550,7 +550,12 @@ fn lint_refuses_invalid_workspace_policy() {
             for args in [&["lint", "--json"][..], &["lint", "--local", "--json"][..]] {
                 let (json_code, json_out, json_err) = run_pdd(&dir, args, &[]);
                 assert_eq!(json_code, 2, "{json_out}\n{json_err}");
-                assert!(json_err.is_empty(), "{json_err}");
+                let want_err = if args.contains(&"--local") {
+                    "Note: --local is deprecated; plain 'pdd lint' is offline by default.\n"
+                } else {
+                    ""
+                };
+                assert_eq!(json_err, want_err, "{json_err}");
                 let doc: Value = serde_json::from_str(&json_out).expect("lint failure JSON");
                 assert_eq!(doc["schema_version"], "pdd.local-lint.v1");
                 assert_eq!(doc["exit_code"], 2);

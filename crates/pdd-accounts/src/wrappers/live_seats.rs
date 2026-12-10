@@ -1,20 +1,22 @@
-//! Read-only scan of the seats that live `pdd-codex` and `pdd-claude` sessions
-//! on this machine use now. It sits above `session` and `claude` so neither
-//! depends on the other through it.
+//! Read-only scan of the seats that live `pdd-codex`, `pdd-claude`, and `pdd-agy`
+//! sessions on this machine use now. It sits above `session` and `claude` so
+//! neither depends on the other through it.
 
 use super::claude::{resolve_claude_runtime_root, shared_claude_runtime_dir};
 use super::session::{
-    read_live_runtime_leases_in, resolve_codex_runtime_root, shared_codex_runtime_dir_path,
+    read_live_agy_runtime_leases_in, read_live_runtime_leases_in, resolve_codex_runtime_root,
+    shared_codex_runtime_dir_path,
 };
 use crate::core::types::parse_iso_to_epoch_ms;
-use pdd_infra::fs_safe::{current_uid, resolve_absolute};
+use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
 use pdd_infra::subprocess::default_is_pid_alive;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Read-only: per provider, the account IDs of live, unexpired `pdd-codex` and
-/// `pdd-claude` session leases. Each runtime `lease.json` follows Cloud rebinds
-/// through the heartbeat, so this names the seats sessions really use now.
+/// Read-only: per provider, the account IDs of live, unexpired `pdd-codex`,
+/// `pdd-claude`, and `pdd-agy` session leases. Each runtime `lease.json`
+/// follows Cloud rebinds through the heartbeat, so this names the seats
+/// sessions really use now.
 pub fn live_session_seats(
     env: &BTreeMap<String, String>,
     now_ms: i64,
@@ -31,8 +33,12 @@ pub fn live_session_seats(
         let shared = shared_claude_runtime_dir(env, None);
         read_live_runtime_leases_in(&root, &shared, "pdd-claude-pin-", uid, alive, true)
     };
+    let agy = {
+        let root = resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"));
+        read_live_agy_runtime_leases_in(&root, uid, alive)
+    };
     let mut seats = BTreeMap::<String, BTreeSet<String>>::new();
-    for (provider, leases) in [("codex", codex), ("claude", claude)] {
+    for (provider, leases) in [("codex", codex), ("claude", claude), ("agy", agy)] {
         for lease in leases {
             let expired = lease
                 .get("expires_at")

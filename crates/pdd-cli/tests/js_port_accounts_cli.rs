@@ -372,15 +372,16 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
-    // Shared seat: owner, quota left and the reset time in local time.
+    // Shared seat: owner, quota left, reset time in local time, and INTERPRETER column right after RC EXPIRES.
+    assert!(lines[0].contains("RC EXPIRES  INTERPRETER"), "{}", lines[0]);
     assert_match(
         row(&lines, "fast-cx"),
-        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—$",
+        r"teammate\s+50%\s+98%\s+Thu 12/10 12:19\s+ready\s+—\s+—\s+off$",
     );
     // A seat that needs sign-in hides stale quota and shows plain "sign in" with no footnote number.
     assert_match(
         row(&lines, "sign-in-cx"),
-        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—$",
+        r"you\s+—\s+—\s+—\s+sign in\s+—\s+—\s+off$",
     );
     assert!(!Regex::new(r"(?m)^\(\d+\) ").unwrap().is_match(&output));
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
@@ -461,6 +462,7 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     );
     let fx = TableFixture::new(vec![record.clone()]);
     let compact = fx.invoke(&["accounts", "list"], &[]);
+    assert!(!compact.contains("INTERPRETER"), "{compact}");
     let lines: Vec<_> = compact.lines().collect();
     let gemini = row(&lines, "Gemini");
     let claude = row(&lines, "Claude/GPT");
@@ -1206,20 +1208,28 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert!(agy_help.stdout.contains("--conversation"));
     assert!(agy_help.stdout.contains("pdd-agy"));
 
-    // 3. `pdd accounts use <agy-label>` resolves the seat, prints shell-quoted command + ordering line on stderr,
-    //    exits 2, sends zero lease POSTs, and leaves `accounts-state.json` untouched.
+    // 3. `pdd accounts use <agy-label> [--provider agy]` persists `active.agy` in
+    //    `accounts-state.json`, exits 0 with zero lease POSTs, shows `*` in `pdd accounts list`,
+    //    and refuses paused seats.
     let fx = TableFixture::new(vec![
         seat("test-agy2", json!({ "provider": "agy" })),
         seat(r"legacy\seat's 1", json!({ "provider": "agy" })),
+        seat(
+            "paused-agy",
+            json!({ "provider": "agy", "state": "paused" }),
+        ),
     ]);
     let accounts_cloud = FakeCloud::start(|req, _| {
-        if req.method == "GET" && req.path == "/v1/accounts" {
+        if req.method == "GET"
+            && (req.path == "/v1/accounts" || req.path == "/v1/accounts?refresh=true")
+        {
             (
                 200,
                 json!({
                     "accounts": [
                         { "account_id": "agy-1", "label": "test-agy2", "provider": "agy", "state": "ready", "is_owner": true },
-                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true }
+                        { "account_id": "agy-2", "label": r"legacy\seat's 1", "provider": "agy", "state": "ready", "is_owner": true },
+                        { "account_id": "agy-3", "label": "paused-agy", "provider": "agy", "state": "paused", "is_owner": true }
                     ],
                     "pending_invites": []
                 }),
@@ -1231,36 +1241,46 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     let mut use_env = fx.env.clone();
     use_env.insert("PDD_CLOUD_URL".into(), accounts_cloud.origin.clone());
     let state_file = PathBuf::from(&use_env["PDD_STATE_DIR"]).join("accounts-state.json");
-    let before_state = fs::read_to_string(&state_file).unwrap();
 
-    let out = run(&["accounts", "use", "test-agy2"], &fx.cwd, &use_env);
-    assert_eq!(out.code, 2);
-    assert_eq!(out.stdout, "");
-    assert_eq!(
-        out.stderr.lines().collect::<Vec<_>>(),
-        [
-            "Select an agy account with: pdd agy --account test-agy2",
-            "Put --account before Antigravity flags (for example: pdd agy --account test-agy2 --conversation=ID).",
-        ]
+    let out = run(
+        &["accounts", "use", "test-agy2", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
     );
+    assert_eq!(out.code, 0);
+    assert!(out
+        .stdout
+        .contains("Default agy account set to \"test-agy2\""));
+    assert!(out.stdout.contains("pdd agy --account test-agy2"));
+    let saved_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(saved_state["active"]["agy"]["account_id"], "agy-1");
+    assert_eq!(saved_state["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(saved_state["active"]["agy"]["auto_rotate"], false);
+
+    // `pdd accounts list` marks the pinned default agy seat with `*`.
+    let listed = run(&["accounts", "list"], &fx.cwd, &use_env);
+    assert_eq!(listed.code, 0);
+    assert!(listed.stdout.lines().any(|l| l.starts_with("* test-agy2")));
 
     let legacy_out = run(&["accounts", "use", r"legacy\seat's 1"], &fx.cwd, &use_env);
-    assert_eq!(legacy_out.code, 2);
-    assert_eq!(legacy_out.stdout, "");
-    assert_eq!(
-        legacy_out.stderr.lines().collect::<Vec<_>>(),
-        [
-            r"Select an agy account with: pdd agy --account 'legacy'\\'seat'\''s 1'",
-            r"Put --account before Antigravity flags (for example: pdd agy --account 'legacy'\\'seat'\''s 1' --conversation=ID).",
-        ]
+    assert_eq!(legacy_out.code, 0);
+    assert!(legacy_out
+        .stdout
+        .contains(r"pdd agy --account 'legacy'\\'seat'\''s 1'"));
+
+    let paused_out = run(
+        &["accounts", "use", "paused-agy", "--provider", "agy"],
+        &fx.cwd,
+        &use_env,
     );
+    assert_eq!(paused_out.code, 1);
+    assert!(paused_out.stderr.contains("paused"));
 
     let reqs = accounts_cloud.requests();
-    assert_eq!(reqs.len(), 2);
     assert!(reqs
         .iter()
-        .all(|r| r.method == "GET" && r.path == "/v1/accounts"));
-    assert_eq!(fs::read_to_string(&state_file).unwrap(), before_state);
+        .all(|r| r.method == "GET" && r.path.starts_with("/v1/accounts")));
 
     // 4. Native subprocess argv test: `--account` before `--conversation=ID` pins the lease and
     //    passes `--conversation=ID` to child `agy`; putting `--conversation=ID` first forwards `--account`.
@@ -1409,7 +1429,7 @@ fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
 }
 
 #[test]
-fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
+fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     let enabled = Mutex::new(false);
     let cloud = FakeCloud::start(move |request, _| {
         let mut enabled = enabled.lock().unwrap();
@@ -1512,9 +1532,14 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
         "codex",
     ]);
     assert_eq!(on.code, 0, "{}", on.stderr);
-    assert!(on.stdout.contains("is on"));
-    assert!(on.stdout.contains("general runtime pool"));
-    assert!(on.stdout.contains("pdd test --account work-codex"));
+    assert!(
+        on.stdout.contains(
+            "Prompt Interpreter for \"work-codex\" is ON — PDD can use this subscription for Interpreter runs. Turn off anytime: pdd accounts interpreter off work-codex"
+        ),
+        "{}",
+        on.stdout
+    );
+    assert!(!on.stdout.contains("pdd test --account"));
     let shown_on = run(&["accounts", "show", "work-codex", "--provider", "codex"]);
     assert_eq!(shown_on.code, 0, "{}", shown_on.stderr);
     assert!(
@@ -1535,10 +1560,38 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
     assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
     let listing = run(&["accounts"]);
     assert_eq!(listing.code, 0, "{}", listing.stderr);
-    assert!(listing
+    let list_header = listing.stdout.lines().next().unwrap();
+    assert!(
+        list_header.contains("RC EXPIRES  INTERPRETER"),
+        "{list_header}"
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  on")),
+        "{}",
+        listing.stdout
+    );
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|l| l.contains("other-codex") && l.ends_with("  off")),
+        "{}",
+        listing.stdout
+    );
+    // Non-Codex (CLAUDE) row does not get an INTERPRETER value.
+    let claude_section = listing
         .stdout
-        .contains("Private Prompt Interpreter on: work-codex."));
-    assert!(listing.stdout.contains("Other Codex accounts are off."));
+        .split("\nCLAUDE\n")
+        .nth(1)
+        .expect("CLAUDE section");
+    let claude_row = claude_section.lines().next().expect("CLAUDE row");
+    assert!(claude_row.ends_with("ready"), "{claude_row}");
+    assert!(!listing.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listing.stdout.contains("Prompt Interpreter:"));
+    assert!(!listing.stdout.contains("Private Prompt Interpreter"));
     let listed = run(&["accounts", "list", "--json"]);
     assert_eq!(listed.code, 0, "{}", listed.stderr);
     let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
@@ -1562,12 +1615,23 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
     let listed: Value = serde_json::from_str(&listed.stdout).unwrap();
     assert_eq!(listed["accounts"][0]["interpreter_enabled"], false);
     let listed = run(&["accounts", "list"]);
-    assert!(listed
-        .stdout
-        .contains("Private Prompt Interpreter: off for all Codex accounts."));
+    assert!(
+        listed
+            .stdout
+            .lines()
+            .any(|l| l.contains("work-codex") && l.ends_with("  off")),
+        "{}",
+        listed.stdout
+    );
+    assert!(!listed.stdout.contains("Prompt Interpreter on:"));
+    assert!(!listed.stdout.contains("Prompt Interpreter:"));
+    assert!(!listed.stdout.contains("Private Prompt Interpreter"));
 
     for (label, message) in [
-        ("borrowed", "Only the account owner"),
+        (
+            "borrowed",
+            "Only the account owner or an authorized org admin",
+        ),
         ("missing", "Check the label"),
         ("unsupported", "requires a Codex account"),
     ] {
@@ -1627,7 +1691,14 @@ fn interpreter_toggle_and_list_use_the_private_accounts_contract() {
             (method, path, &body)
         );
     }
-}
 
-#[path = "parity/interpreter_account_dispatch.rs"]
-mod interpreter_account_dispatch;
+    // The removed --account split on test / lint / direct prompt execution fails cleanly with exit 2.
+    for removed in [
+        &["test", "--account", "work-codex"][..],
+        &["lint", "--remote", "--account", "work-codex"],
+        &["--account", "work-codex", "."],
+    ] {
+        let out = run(removed);
+        assert_eq!(out.code, 2, "{removed:?}: {}", out.stderr);
+    }
+}

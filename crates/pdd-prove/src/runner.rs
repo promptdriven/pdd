@@ -8,6 +8,11 @@ pub use crate::detect::{
     detect_repo_test_command, detect_repo_test_command_with_env,
     detect_repo_test_command_with_probe,
 };
+use crate::focused_tests::{
+    bug_contrast_require_clean_output, emit_verify_outcome_text, find_unrun_modified_tests,
+    format_dirty_worktree_warning, format_focused_skip_line, format_focused_unrun_tests_reason,
+    format_require_clean_reason, inspect_worktree_status,
+};
 use crate::formal::{run_formal_verification, FormalVerificationRequest, FormalVerificationResult};
 use crate::script_trust::{
     command_with_npm_bodies, detect_untrusted_package_test_script_edits,
@@ -18,6 +23,10 @@ use crate::stuck_watch::{
     exec_shell_watched, format_frozen_tail, StuckWatchConfig, WatchedShellPhase,
     DEFAULT_IDLE_WINDOW_MS,
 };
+use crate::test_isolation::{
+    compare_failed_test_against_base, format_test_id_list, BaseTestComparison,
+};
+use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_core::ownership::is_test_owned_path;
 use pdd_core::verify_paths::{
     classify_recipe_tier, detect_host_capabilities, format_proof_tiers_line,
@@ -263,6 +272,7 @@ pub struct ProveRequest<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ProveOptions {
     pub focused: bool,
+    pub require_clean: bool,
     pub verbose: bool,
     /// When `Some(mins)`, enforces a hard wall-clock timeout (`1..=120` min).
     /// When `None`, uses the streaming idle/repeat-loop stuck watcher instead.
@@ -381,6 +391,12 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
         Ok(v) => v,
         Err(out) => return out,
     };
+
+    if opts.require_clean {
+        if let Some(out) = bug_contrast_require_clean_output(root, req.json) {
+            return out;
+        }
+    }
 
     let head_sha = resolve_commit(root, "HEAD");
     let requested_base = req
@@ -703,6 +719,8 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
     rec_map.insert("expect".into(), json!(expect));
     rec_map.insert("base".into(), summarize_phase_json(base_phase.as_ref()));
     rec_map.insert("head".into(), summarize_phase_json(head_phase.as_ref()));
+    let cli_version_check = check_repo_cli_version(root, current_cli_version());
+    rec_map.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
     rec_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(rec_map);
 
@@ -711,29 +729,30 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
             "{}\n",
             serde_json::to_string_pretty(&receipt).unwrap_or_default()
         ));
-    } else if outcome == OUTCOME_PROVED {
-        let short_sha: String = base_sha.chars().take(7).collect();
-        let _ = write_stdout_epipe_safe(&format!(
-            "Proved: `{test}` failed on base ({short_sha}) with expected {} and passed on head.\n",
-            serde_json::to_string(expect).unwrap_or_else(|_| format!("\"{expect}\""))
-        ));
     } else {
-        let detail = not_proved_reasons.first().cloned().unwrap_or_else(|| {
-            format!(
-                "base exit {}, head exit {}",
-                base_phase
-                    .as_ref()
-                    .and_then(|p| p.exit_code())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-                head_phase
-                    .as_ref()
-                    .and_then(|p| p.exit_code())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string())
-            )
-        });
-        write_stderr_safe(&format!("{outcome} [{reason}]: {detail}\n"));
+        for line in cli_version_check.warning_lines("Warning: CLI version: ", "  fix: ") {
+            let _ = write_stdout_epipe_safe(&format!("{line}\n"));
+        }
+        if outcome == OUTCOME_PROVED {
+            let short_sha: String = base_sha.chars().take(7).collect();
+            let _ = write_stdout_epipe_safe(&format!(
+                "Proved: `{test}` failed on base ({short_sha}) with expected {} and passed on head.\n",
+                serde_json::to_string(expect).unwrap_or_else(|_| format!("\"{expect}\""))
+            ));
+        } else {
+            let exit_of = |p: Option<&WatchedShellPhase>| {
+                p.and_then(WatchedShellPhase::exit_code)
+                    .map_or_else(|| "none".to_string(), |c| c.to_string())
+            };
+            let detail = not_proved_reasons.first().cloned().unwrap_or_else(|| {
+                format!(
+                    "base exit {}, head exit {}",
+                    exit_of(base_phase.as_ref()),
+                    exit_of(head_phase.as_ref())
+                )
+            });
+            write_stderr_safe(&format!("{outcome} [{reason}]: {detail}\n"));
+        }
     }
 
     ProveOutput {
@@ -746,6 +765,7 @@ fn run_bug_contrast_prove(root: &Path, req: &ProveRequest<'_>, opts: &ProveOptio
 pub fn run_prove(req: &ProveRequest<'_>) -> ProveOutput {
     let opts = ProveOptions {
         focused: false,
+        require_clean: false,
         verbose: false,
         explicit_timeout_minutes: Some(req.timeout_minutes),
         idle_timeout_ms: None,
@@ -787,6 +807,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     };
     let effective_base = base_sha.as_deref().or(base_ref.as_deref());
     let mut completed_phases: Vec<Value> = Vec::new();
+    let cli_version_check = check_repo_cli_version(&root, current_cli_version());
 
     let lint = lint_repo_project(ProjectLintRequest {
         root: &root,
@@ -832,6 +853,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "touchedFiles": [],
             "changedSurfaces": [],
             "completedPhases": completed_phases,
+            "cliVersionCheck": cli_version_check.to_prove_json(),
             "lint": { "ok": lint.ok(), "errors": lint.errors(), "warnings": lint.warnings() },
             "diff": { "ok": false, "errors": diff_errs, "advisories": diff.advisories() },
             "test": Value::Null,
@@ -980,28 +1002,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
-    let status_res = git_exec(&root, &["status", "--porcelain", "-z", "-uall"]);
-    let status_failed = !status_res.ok();
-    let mut dirty_files = Vec::new();
-    if !status_failed {
-        for tok in split_null_tokens(&status_res.stdout_utf8()) {
-            if tok.len() >= 4 {
-                dirty_files.push(tok[3..].to_string());
-            }
-        }
+    let (status_failed, dirty, dirty_files, proof_scope) = inspect_worktree_status(&root);
+    if opts.require_clean && (dirty || status_failed) {
+        not_proved_reasons.push(format_require_clean_reason(status_failed, &dirty_files));
     }
-    let dirty = !status_failed && !dirty_files.is_empty();
-    let proof_scope = if status_failed {
-        "unknown"
-    } else if dirty {
-        "working-tree"
-    } else {
-        "commit"
-    };
 
     let mut test_result: Option<Value> = None;
     let mut test_tier_meta: Option<(String, bool, bool)> = None;
     let mut test_failed_msg: Option<String> = None;
+    let mut test_skipped_reason: Option<String> = None;
+    let mut preexisting_base_failures: Vec<String> = Vec::new();
     let mut formal_result: Option<FormalVerificationResult> = None;
     let mut aborted_phase: Option<String> = None;
 
@@ -1384,10 +1394,30 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             formal_result = Some(fr);
         }
 
-        // 2. Run the full repository test suite after fast checks. `--focused` always
-        // skips it (#3972): unmapped surfaces already make the run `Not proved`
-        // through their own reason, so a repo-wide run could not prove them.
-        if !opts.focused {
+        // 2. Run the full repository test suite after fast checks.
+        // Skip repo-wide `verify.test` when:
+        // - `--focused` is passed (#3972/#3949): unmapped surfaces already yield `Not proved`.
+        // - merge-base `verify.test_paths` is declared, zero touched files match it, and
+        //   all changed production surfaces are covered by `verify.paths` (or zero changed) (#3949).
+        let skip_by_test_paths = !opts.focused
+            && !base_verify.test_paths().is_empty()
+            && !base_verify.matches_test_paths(diff.touched_files())
+            && matched_res.unmapped_surfaces().is_empty();
+        if opts.focused {
+            test_skipped_reason = Some("--focused skipped repo-wide verify.test".to_string());
+            completed_phases.push(json!({
+                "phase": "test",
+                "status": "skipped",
+                "reason": "focused"
+            }));
+        } else if skip_by_test_paths {
+            test_skipped_reason = Some("no touched files matched verify.test_paths".to_string());
+            completed_phases.push(json!({
+                "phase": "test",
+                "status": "skipped",
+                "reason": "test_paths"
+            }));
+        } else {
             let test_untrusted = test_command
                 .as_deref()
                 .map(&untrusted_refs_of)
@@ -1426,9 +1456,8 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 tr_map.insert("durationMs".into(), json!(r.duration_ms()));
                 tr_map.insert("setupError".into(), json!(r.setup_error()));
                 tr_map.insert("summary".into(), json!(r.summary()));
-                test_result = Some(Value::Object(tr_map));
-                test_tier_meta = Some((tc.clone(), r.ok(), test_not_proved));
 
+                let mut tier_not_proved = test_not_proved;
                 if r.timed_out() {
                     aborted_phase = Some("test".to_string());
                     not_proved_reasons.push(format!(
@@ -1480,21 +1509,60 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                     );
                     not_proved_reasons.push(format!("[test-runner-unavailable] {detail}"));
                     completed_phases.push(json!({ "phase": "test", "status": "not-proved" }));
+                } else if r.ok() {
+                    completed_phases.push(json!({ "phase": "test", "status": "ok" }));
                 } else {
-                    if !r.ok() {
-                        test_failed_msg = Some(format!(
-                            "Test suite failed (`{tc}`, exit {}): {}",
-                            r.exit_code()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "null".to_string()),
-                            r.summary()
-                        ));
+                    let exit_str = r
+                        .exit_code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "null".to_string());
+                    match compare_failed_test_against_base(
+                        &root,
+                        &base_sha,
+                        tc,
+                        diff.touched_files(),
+                        &r,
+                        &scrubbed_env,
+                        &watch_cfg,
+                    ) {
+                        BaseTestComparison::IsolatedPreexisting { preexisting } => {
+                            tr_map.insert("isolatedPreexistingBaseFailures".into(), json!(true));
+                            tr_map.insert("preexistingBaseFailures".into(), json!(preexisting));
+                            tr_map.insert("status".into(), json!("preexisting-base-failures"));
+                            preexisting_base_failures = preexisting;
+                            tier_not_proved = true;
+                            completed_phases.push(json!({
+                                "phase": "test",
+                                "status": "preexisting-base-failures"
+                            }));
+                        }
+                        BaseTestComparison::NewFailures {
+                            new_failures,
+                            preexisting,
+                        } => {
+                            tr_map.insert("newFailures".into(), json!(new_failures));
+                            if !preexisting.is_empty() {
+                                tr_map.insert("preexistingBaseFailures".into(), json!(preexisting));
+                            }
+                            test_failed_msg = Some(format!(
+                                "Test suite failed (`{tc}`, exit {exit_str}) with {} new failing test{} not present in base: {}",
+                                new_failures.len(),
+                                if new_failures.len() == 1 { "" } else { "s" },
+                                format_test_id_list(&new_failures, 8)
+                            ));
+                            completed_phases.push(json!({ "phase": "test", "status": "failed" }));
+                        }
+                        BaseTestComparison::FailClosed => {
+                            test_failed_msg = Some(format!(
+                                "Test suite failed (`{tc}`, exit {exit_str}): {}",
+                                r.summary()
+                            ));
+                            completed_phases.push(json!({ "phase": "test", "status": "failed" }));
+                        }
                     }
-                    completed_phases.push(json!({
-                        "phase": "test",
-                        "status": if r.ok() { "ok" } else { "failed" }
-                    }));
                 }
+                test_result = Some(Value::Object(tr_map));
+                test_tier_meta = Some((tc.clone(), r.ok(), tier_not_proved));
             } else {
                 not_proved_reasons.push(
                     "No verify.test command configured in merge-base pdd.json and no standard test runner detected."
@@ -1531,6 +1599,29 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "No verify.paths recipe covers changed production surface(s): {}.{focused_note}",
             matched_res.unmapped_surfaces().join(", ")
         ));
+    }
+
+    let unrun_modified_tests = if opts.focused && !repo_commands_blocked {
+        let executed_paths: Vec<(&str, &[String])> = path_results
+            .iter()
+            .filter(|p| p.untrusted_scripts.is_none() && p.missing_capabilities.is_none())
+            .map(|p| (p.run.as_str(), p.matched_files.as_slice()))
+            .collect();
+        let formal_files: HashSet<&str> = formal_result
+            .as_ref()
+            .map(|fr| fr.files.iter().map(|f| f.file.as_str()).collect())
+            .unwrap_or_default();
+        find_unrun_modified_tests(
+            &active_touched_files,
+            &executed_paths,
+            &formal_files,
+            pkg_scripts.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+    if !unrun_modified_tests.is_empty() {
+        not_proved_reasons.push(format_focused_unrun_tests_reason(&unrun_modified_tests));
     }
 
     let proved_ids: HashSet<String> = path_results
@@ -1690,6 +1781,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         json!(matched_res.changed_surfaces()),
     );
     receipt_map.insert("completedPhases".into(), json!(completed_phases));
+    receipt_map.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
     if let Some(ref ap) = aborted_phase {
         receipt_map.insert("abortedPhase".into(), json!(ap));
     }
@@ -1702,6 +1794,15 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         json!({ "ok": diff_ok, "errors": combined_diff_errs, "advisories": diff.advisories() }),
     );
     receipt_map.insert("test".into(), test_result.unwrap_or(Value::Null));
+    if let Some(ref skip_reason) = test_skipped_reason {
+        receipt_map.insert("testSkippedReason".into(), json!(skip_reason));
+    }
+    if !preexisting_base_failures.is_empty() {
+        receipt_map.insert(
+            "preexistingBaseFailures".into(),
+            json!(preexisting_base_failures),
+        );
+    }
     receipt_map.insert(
         "formal".into(),
         formal_result
@@ -1717,10 +1818,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if !unrun_modified_tests.is_empty() {
+        receipt_map.insert("unrunModifiedTests".into(), json!(unrun_modified_tests));
+    }
     receipt_map.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(receipt_map);
 
+    let dirty_warning = if dirty && !opts.require_clean && exit_code == EXIT_PROVED {
+        Some(format_dirty_worktree_warning(&dirty_files))
+    } else {
+        None
+    };
+
     if req.json {
+        if let Some(ref warn) = dirty_warning {
+            write_stderr_safe(&format!("{warn}\n"));
+        }
         let _ = write_stdout_epipe_safe(&format!(
             "{}\n",
             serde_json::to_string_pretty(&receipt).unwrap_or_default()
@@ -1761,6 +1874,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let mut step_lines = vec![format!(
         "Compared with {base_ref_disp} ({sha7}){scope_suffix}:"
     )];
+    step_lines.extend(cli_version_check.warning_lines("  ⚠ CLI version: ", "    fix: "));
     if lint.ok() {
         step_lines.push("  ✓ Lint clean".to_string());
     } else {
@@ -1772,7 +1886,18 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }
     if let Some(tr) = receipt.get("test").filter(|v| v.is_object()) {
         let cmd = tr.get("command").and_then(Value::as_str).unwrap_or("");
-        if tr.get("ok").and_then(Value::as_bool) == Some(true) {
+        if tr
+            .get("isolatedPreexistingBaseFailures")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let n = preexisting_base_failures.len();
+            let ids = format_test_id_list(&preexisting_base_failures, 5);
+            step_lines.push(format!(
+                "  ! Tests {cmd} isolated {n} unchanged pre-existing base failure{}: {ids}",
+                if n == 1 { "" } else { "s" }
+            ));
+        } else if tr.get("ok").and_then(Value::as_bool) == Some(true) {
             step_lines.push(format!("  ✓ Tests {cmd} passed"));
         } else if tr.get("notProved").and_then(Value::as_bool) == Some(true) {
             step_lines.push(format!("  – Tests {cmd} not proved"));
@@ -1783,7 +1908,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         step_lines
             .push("  – Tests withheld (untrusted verify-referenced script edits)".to_string());
     } else if opts.focused && !repo_commands_blocked {
-        step_lines.push("  – Tests skipped (--focused)".to_string());
+        step_lines.push(format_focused_skip_line(&unrun_modified_tests));
+    } else if let Some(ref skip_reason) = test_skipped_reason {
+        step_lines.push(format!("  – Tests skipped ({skip_reason})"));
     } else if test_command.is_some() {
         step_lines.push("  – Tests not run".to_string());
     } else {
@@ -1836,37 +1963,13 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         step_lines.push(proof_tiers_line);
     }
 
-    if outcome == OUTCOME_PROVED {
-        let _ = write_stdout_epipe_safe(&format!("{}\nProved.\n", step_lines.join("\n")));
-    } else if outcome == OUTCOME_NOT_PROVED {
-        let bullets = not_proved_reasons
-            .iter()
-            .map(|r| format!("  - {r}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let has_fix = not_proved_reasons.iter().any(|r| r.contains("Fix:"));
-        let fix_line = if has_fix {
-            ""
-        } else {
-            "\nFix: resolve the items above and rerun `pdd prove`."
-        };
-        let n = not_proved_reasons.len();
-        let _ = write_stdout_epipe_safe(&format!(
-            "{}\n{bullets}\nNot proved. {n} thing{} to fix.{fix_line}\n",
-            step_lines.join("\n"),
-            if n == 1 { "" } else { "s" }
-        ));
-    } else {
-        write_stderr_safe(&format!("{}\n", step_lines.join("\n")));
-        for err in &failed_errors {
-            write_stderr_safe(&format!("{err}\n"));
-        }
-        let n = failed_errors.len();
-        write_stderr_safe(&format!(
-            "Failed. {n} check{} failed.\n",
-            if n == 1 { "" } else { "s" }
-        ));
-    }
+    emit_verify_outcome_text(
+        &mut step_lines,
+        outcome,
+        dirty_warning.as_deref(),
+        &not_proved_reasons,
+        &failed_errors,
+    );
 
     ProveOutput {
         exit_code,

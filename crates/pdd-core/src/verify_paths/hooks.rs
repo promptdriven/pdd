@@ -1,6 +1,6 @@
 //! Base-trusted `verify.external` and `verify.perf` config, matching, and budget evaluation (#3812).
 
-use super::{VerifyConfig, FORBIDDEN_METRIC_SEGS};
+use super::{VerifyConfig, FORBIDDEN_METRIC_SEGS, MAX_VERIFY_PATHS};
 use pdd_infra::glob_regex::{compile_glob_matcher, GlobMatcher};
 use pdd_infra::path::is_canonical_repo_path;
 use regex::Regex;
@@ -159,6 +159,53 @@ impl PerfBudgetResult {
     pub fn summary(&self) -> &str {
         &self.summary
     }
+}
+
+pub(super) fn parse_optional_test_paths(
+    sec_obj: &serde_json::Map<String, Value>,
+    source_path: &str,
+    errors: &mut Vec<String>,
+) -> (Vec<String>, Vec<GlobMatcher>) {
+    let Some(val) = sec_obj.get("test_paths") else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(arr) = val.as_array() else {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+        ));
+        return (Vec::new(), Vec::new());
+    };
+    if arr.is_empty() {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+        ));
+        return (Vec::new(), Vec::new());
+    }
+    if arr.len() > MAX_VERIFY_PATHS {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" exceeds the maximum of {MAX_VERIFY_PATHS} entries."
+        ));
+        return (Vec::new(), Vec::new());
+    }
+    let mut globs = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            errors.push(format!(
+                "{source_path}: \"verify.test_paths\" must be a non-empty array of glob patterns."
+            ));
+            return (Vec::new(), Vec::new());
+        };
+        globs.push(raw.to_string());
+    }
+    let compiled: Option<Vec<GlobMatcher>> =
+        globs.iter().map(|g| compile_glob_matcher(g)).collect();
+    let Some(matchers) = compiled else {
+        errors.push(format!(
+            "{source_path}: \"verify.test_paths\" contains an invalid or oversized glob."
+        ));
+        return (Vec::new(), Vec::new());
+    };
+    (globs, matchers)
 }
 
 pub(super) fn parse_optional_hook_when(

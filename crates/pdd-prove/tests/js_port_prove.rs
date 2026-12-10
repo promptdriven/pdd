@@ -353,12 +353,16 @@ fn surface_classification_codeowners_and_verify_schema_errors() {
         (".github/CODEOWNERS", false),
         ("docs/CODEOWNERS", false),
         (".github/codeowners", false),
-        (".github/workflows/CODEOWNERS", true),
+        (".github/workflows/CODEOWNERS", false),
         ("src/CODEOWNERS", true),
         ("sub/.github/CODEOWNERS", true),
         ("CODEOWNERS.bak", true),
-        (".github/workflows/ci.yml", true),
-        (".github/actions/setup/action.yml", true),
+        (".github/workflows/ci.yml", false),
+        (".github/actions/setup/action.yml", false),
+        (".github/scripts/helper.py", false),
+        (".github/dependabot.yml", false),
+        (".github/ISSUE_TEMPLATE/bug.md", false),
+        (".github/PULL_REQUEST_TEMPLATE.md", false),
         ("ui/checkout.ui.svg", true),
         ("requirements.txt", true),
         ("CMakeLists.txt", true),
@@ -387,8 +391,18 @@ fn surface_classification_codeowners_and_verify_schema_errors() {
     );
     assert!(owners.matched().is_empty() && owners.changed_surfaces().is_empty());
     assert!(owners.unmapped_surfaces().is_empty());
-    let wf = match_verify_paths(&cfg, &s(&[".github/workflows/ci.yml"]));
-    assert_eq!(wf.unmapped_surfaces(), &[".github/workflows/ci.yml"]);
+    let wf = match_verify_paths(
+        &cfg,
+        &s(&[
+            ".github/workflows/ci.yml",
+            ".github/scripts/helper.py",
+            ".github/actions/setup/action.yml",
+        ]),
+    );
+    assert!(wf.matched().is_empty() && wf.changed_surfaces().is_empty());
+    assert!(wf.unmapped_surfaces().is_empty());
+    let unmapped = match_verify_paths(&cfg, &s(&["lib/unmapped.py"]));
+    assert_eq!(unmapped.unmapped_surfaces(), &["lib/unmapped.py"]);
 
     // Bad schema: blank test, duplicate id, catastrophic glob, unknown tier.
     let bad = parse_verify_config(
@@ -409,7 +423,7 @@ fn surface_classification_codeowners_and_verify_schema_errors() {
         .iter()
         .any(|e| e.contains("tier must be one of")));
 
-    // End to end: only CODEOWNERS changes are Proved; a workflow edit is an unmapped surface.
+    // End to end: CODEOWNERS and root .github/** edits are Proved; unmapped production files fail closed.
     let base = [
         (
             "pdd.json",
@@ -420,14 +434,19 @@ fn surface_classification_codeowners_and_verify_schema_errors() {
     for (rel, want_exit) in [
         (".github/CODEOWNERS", 0),
         ("CODEOWNERS", 0),
-        (".github/workflows/ci.yml", 3),
+        (".github/workflows/ci.yml", 0),
+        (".github/scripts/helper.py", 0),
+        (".github/actions/setup/action.yml", 0),
+        (".github/dependabot.yml", 0),
+        ("lib/unmapped.py", 3),
+        ("sub/.github/CODEOWNERS", 3),
     ] {
         let (_t, root) = repo(&base);
         git(&root, &["checkout", "-q", "-b", "feat"]);
         put(&root, rel, "* @maintainers\n");
         commit(&root, "edit");
         let (code, receipt) = prove(&root, Run::default());
-        assert_eq!(code, want_exit, "{rel}: {receipt}");
+        assert_eq!(code, want_exit, "unexpected exit for {rel}");
         if want_exit == 0 {
             assert_eq!(receipt["changedSurfaces"], json!([]));
             assert_eq!(receipt["notProvedReasons"], json!([]));
@@ -435,6 +454,141 @@ fn surface_classification_codeowners_and_verify_schema_errors() {
             assert_eq!(receipt["changedSurfaces"], json!([rel]));
             assert!(has_reason(&receipt, rel));
         }
+    }
+}
+
+#[test]
+fn focused_prove_excludes_github_automation_but_honors_explicit_verify_paths() {
+    let focused = || Run {
+        base: Some("main"),
+        opts: ProveOptions {
+            focused: true,
+            ..ProveOptions::default()
+        },
+        ..Run::default()
+    };
+
+    // Case 1: .github/** + docs/prompts only -> changedSurfaces: [], Proved (exit 0), skips verify.test.
+    {
+        let (_t, root) = repo(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"echo ran > .full-suite-ran","paths":[{"id":"src","when":["src/**"],"run":"echo src > .src-ran"}]}}"#,
+            ),
+            ("src/app.sh", "echo 1\n"),
+        ]);
+        git(&root, &["checkout", "-q", "-b", "feat-github-only"]);
+        put(&root, ".github/workflows/ci.yml", "name: CI\n");
+        put(&root, ".github/scripts/helper.py", "print('ok')\n");
+        put(&root, ".github/actions/foo/action.yml", "name: Foo\n");
+        put(&root, ".github/dependabot.yml", "version: 2\n");
+        put(&root, ".github/ISSUE_TEMPLATE/bug.md", "# Bug\n");
+        put(&root, "docs/ci.md", "# CI\n");
+        commit(&root, "ci and docs");
+
+        let (code, r) = prove(&root, focused());
+        assert_eq!(code, 0);
+        assert_eq!(r["outcome"], json!("Proved"));
+        assert_eq!(r["changedSurfaces"], json!([]));
+        assert_eq!(r["notProvedReasons"], json!([]));
+        assert!(r["test"].is_null());
+        assert!(!root.join(".full-suite-ran").exists());
+        assert!(!root.join(".src-ran").exists());
+    }
+
+    // Case 2: Mapped production file + .github/** -> runs mapped recipe, does not fail on .github/**.
+    {
+        let (_t, root) = repo(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"echo ran > .full-suite-ran","paths":[{"id":"src","when":["src/**"],"run":"echo src > .src-ran"}]}}"#,
+            ),
+            ("src/app.sh", "echo 1\n"),
+        ]);
+        git(&root, &["checkout", "-q", "-b", "feat-mapped-plus-ci"]);
+        put(&root, "src/app.sh", "echo 2\n");
+        put(&root, ".github/workflows/ci.yml", "name: CI\n");
+        put(&root, ".github/scripts/check.sh", "echo check\n");
+        commit(&root, "mapped plus ci");
+
+        let (code, r) = prove(&root, focused());
+        assert_eq!(code, 0);
+        assert_eq!(r["outcome"], json!("Proved"));
+        assert_eq!(r["changedSurfaces"], json!(["src/app.sh"]));
+        assert_eq!(r["notProvedReasons"], json!([]));
+        assert!(root.join(".src-ran").exists());
+        assert!(!root.join(".full-suite-ran").exists());
+    }
+
+    // Case 3: Explicit verify.paths glob targeting .github/scripts/** STILL matches and executes.
+    {
+        let (_t, root) = repo(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"echo ran > .full-suite-ran","paths":[{"id":"src","when":["src/**"],"run":"true"},{"id":"ci-scripts","when":[".github/scripts/**"],"run":"sh test/check_ci.sh"}]}}"#,
+            ),
+            ("src/app.sh", "echo 1\n"),
+            ("test/check_ci.sh", "echo ok > .ci-recipe-ran\n"),
+        ]);
+        git(&root, &["checkout", "-q", "-b", "feat-explicit-ci"]);
+        put(&root, ".github/scripts/helper.py", "print('v2')\n");
+        commit(&root, "update ci helper");
+
+        let (code, r) = prove(&root, focused());
+        assert_eq!(code, 0);
+        assert_eq!(r["outcome"], json!("Proved"));
+        assert_eq!(r["changedSurfaces"], json!([]));
+        assert!(root.join(".ci-recipe-ran").exists());
+        assert!(!root.join(".full-suite-ran").exists());
+        let matched_ids: Vec<&str> = r["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(matched_ids, vec!["ci-scripts"]);
+        assert_eq!(r["paths"][0]["status"], json!("proved"));
+    }
+
+    // Case 3b: Failing explicit verify.paths recipe on .github/scripts/** fails closed with exit 1.
+    {
+        let (_t, root) = repo(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"true","paths":[{"id":"ci-scripts","when":[".github/scripts/**"],"run":"exit 1"}]}}"#,
+            ),
+            (".github/scripts/helper.py", "print('v1')\n"),
+        ]);
+        git(&root, &["checkout", "-q", "-b", "feat-explicit-ci-fail"]);
+        put(&root, ".github/scripts/helper.py", "print('broken')\n");
+        commit(&root, "break ci helper");
+
+        let (code, r) = prove(&root, focused());
+        assert_eq!(code, 1);
+        assert_eq!(r["outcome"], json!("Failed"));
+    }
+
+    // Case 4: Genuine unmapped production file still fails closed with exit 3 even alongside .github/**.
+    {
+        let (_t, root) = repo(&[
+            (
+                "pdd.json",
+                r#"{"verify":{"test":"echo ran > .full-suite-ran","paths":[{"id":"app","when":["app/**"],"run":"true"}]}}"#,
+            ),
+            ("app/main.py", "x = 1\n"),
+        ]);
+        git(&root, &["checkout", "-q", "-b", "feat-unmapped"]);
+        put(&root, "src/unmapped.py", "y = 2\n");
+        put(&root, ".github/workflows/ci.yml", "name: CI\n");
+        commit(&root, "unmapped plus ci");
+
+        let (code, r) = prove(&root, focused());
+        assert_eq!(code, 3);
+        assert_eq!(r["outcome"], json!("Not proved"));
+        assert_eq!(r["changedSurfaces"], json!(["src/unmapped.py"]));
+        assert!(has_reason(&r, "src/unmapped.py"));
+        assert!(!has_reason(&r, ".github/workflows/ci.yml"));
+        assert!(!root.join(".full-suite-ran").exists());
     }
 }
 
@@ -1122,7 +1276,7 @@ fn missing_runners_are_not_proved_while_real_failures_stay_failed() {
     for (cmd, want_exit, want_not_proved) in [
         ("echo '/usr/bin/python3: No module named pytest' >&2; exit 1", 3, true),
         (
-            "echo 'not ok 1 - handles missing tool'; echo '  error: sh: 1: foo: command not found'; echo '# fail 1'; exit 1",
+            "if grep -q v2 README.md; then echo 'not ok 1 - handles missing tool'; echo '  error: sh: 1: foo: command not found'; echo '# fail 1'; exit 1; else echo 'ok 1 - handles missing tool'; fi",
             1,
             false,
         ),
@@ -1204,7 +1358,7 @@ fn missing_runners_are_not_proved_while_real_failures_stay_failed() {
 fn proof_tiers_report_adversarial_runs_and_failures() {
     for (paths, want_exit, real_host, adversarial) in [
         (
-            r#"[{"id":"cli-smoke","when":["src/**"],"run":"true"},{"id":"break-it","tier":"adversarial","when":["src/**"],"run":"true"}]"#,
+            r#"[{"id":"cli-smoke","tier":"real-host","when":["src/**"],"run":"true"},{"id":"break-it","tier":"adversarial","when":["src/**"],"run":"true"}]"#,
             0,
             "Proved",
             "Proved",

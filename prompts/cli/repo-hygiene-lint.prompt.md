@@ -64,6 +64,8 @@ Own the Rust prompt-health rules in `crates/pdd-lint/src/rules/prompt_health.rs`
 | `boundary-contract-one-sided` (Rust) | `warn` | `product/plan.md` when present | A `## Boundaries` row whose `From` and `To` both name known parts and whose `Contract` names a contract file other than `contracts/world.md` has at least one prompt on each side that links that contract under `## Dependencies`. Report the row when exactly one side links it. |
 | `world-key-undeclared` (Rust) | `warn` | Scenario JSON in scope when `contracts/world.md` has a `Key`/`Writer` table | Each `simulation` binding that saves data (`key-value.put`, `collection.merge`, `blob.write`) with a non-empty `world_pointer` writes a root key (the first pointer segment) that the writer table lists or that the scenario's `initial_world` starts (its keys, its `set` pointer roots, or the keys of its `$seed` file). A binding with an empty `world_pointer` writes a key chosen at run time and is not checked. `port.write` records calls to a faked part or outside service and is not checked. Owner-local keys that a scenario starts on purpose are allowed. |
 | `prompt-missing-title` | `warn` | `.prompt.md` in scope | Prompt starts with a top-level `# <Title>` heading. |
+| `cli-version-drift` (Rust) | `warn` | `pdd.json` top-level `cli_version` / `min_cli_version` when present | Running `pdd` CLI version satisfies optional `pdd.json` `cli_version` (exact semver, `=`, `>=`, `<=`, `>`, `<`, `^`, `~`, or space/comma-separated range) and `min_cli_version` (minimum semver). Report running vs expected version and an upgrade command. Honors `lint.rules`, `lint.deny`, and `lint.disable` (never hidden by `lint.ignore_paths`). |
+| `invalid-cli-version-constraint` (Rust) | `warn` | `pdd.json` top-level `cli_version` / `min_cli_version` when present | Optional `pdd.json` `cli_version` and `min_cli_version` are valid non-empty semver / version-constraint strings. Report malformed or non-string values with fix guidance. Honors `lint.rules`, `lint.deny`, and `lint.disable` (never hidden by `lint.ignore_paths`). |
 
 ## Offline prompt health
 
@@ -92,7 +94,7 @@ Use `lint.disable` to suppress rules and `lint.rules` to set `off`, `warn`, or `
 ## Everyday `--diff [BASE]` checks (`src/core/lint/test-inventory.mjs`)
 
 - **Graceful base resolution (`resolveDiffBase`):**
-  - Explicit `--diff <REF>`: resolve `<REF>^{commit}`; if invalid or in a 0-commit repo, return `invalidExplicitBase: true` so the CLI exits `2` (usage error, not `Lint FAILED`).
+  - Explicit `--diff <REF>` or `--base <REF>` (where `--base <REF>` implies `--diff`, and passing two different refs via `--diff BASE --base REF` exits `2`): resolve `<REF>^{commit}`; if invalid or in a 0-commit repo, return `invalidExplicitBase: true` so the CLI exits `2` (usage error, not `Lint FAILED`).
   - Implicit `--diff`: search `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`, branch upstream (`@{upstream}`), then `HEAD`.
   - 0-commit repo (unborn `HEAD`): compare against Git empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) + 1-line note (`Note: repository has no commits yet; linting all working-tree files.`).
   - 1-commit local repo / custom branch / detached `HEAD` with clean working tree and no parent commit: compare against Git empty tree + 1-line note (`Note: no default base branch found; linting initial commit files.`).

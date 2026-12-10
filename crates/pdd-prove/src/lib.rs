@@ -1,9 +1,11 @@
 pub mod detect;
+mod focused_tests;
 pub mod formal;
 pub mod polyglot;
 pub mod runner;
 mod script_trust;
 pub mod stuck_watch;
+pub mod test_isolation;
 
 pub use formal::{
     discover_formal_scope, inspect_formal_file_binding, is_production_code_file,

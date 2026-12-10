@@ -70,6 +70,7 @@ fn prove(root: &Path, focused: bool, timeout: Option<i32>) -> ProveOutput {
         },
         &ProveOptions {
             focused,
+            require_clean: false,
             verbose: false,
             explicit_timeout_minutes: timeout,
             idle_timeout_ms: None,

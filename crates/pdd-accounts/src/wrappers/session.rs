@@ -704,7 +704,7 @@ pub fn shared_codex_runtime_dir_path(
     root.join(format!("pdd-codex-{eff_uid}"))
 }
 
-fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
+pub(crate) fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
     let Ok(st) = fs::symlink_metadata(dir_path) else {
         return false;
     };
@@ -719,7 +719,7 @@ fn is_safe_readable_dir(dir_path: &Path, expected_uid: Option<u32>) -> bool {
     true
 }
 
-fn read_safe_json_regular_file(
+pub(crate) fn read_safe_json_regular_file(
     file_path: &Path,
     expected_uid: Option<u32>,
 ) -> Option<Map<String, Value>> {
@@ -938,6 +938,48 @@ pub(crate) fn read_live_runtime_leases_in(
     results
 }
 
+/// Strictly read-only scan of live `pdd-agy` lease groups (`agy-runtime/lease-*/lease.json`).
+/// Never follows symlinks, mutates files, or counts invalidated/dead lease groups.
+pub(crate) fn read_live_agy_runtime_leases_in(
+    root: &Path,
+    expected_uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> Vec<Value> {
+    if !is_safe_readable_dir(root, expected_uid) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("lease-") {
+            continue;
+        }
+        let dir = root.join(&name);
+        if !is_safe_readable_dir(&dir, expected_uid) {
+            continue;
+        }
+        let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), expected_uid) else {
+            continue;
+        };
+        if meta.get("invalidated").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let live_pids = list_live_pids_read_only(&dir.join("pids"), is_pid_alive, expected_uid);
+        if !live_pids.is_empty() {
+            results.push(build_runtime_lease_snapshot(
+                &meta,
+                "agy",
+                false,
+                live_pids.len(),
+            ));
+        }
+    }
+    results
+}
+
 /// Strictly read-only inspection of live `pdd-codex` runtime leases with default host UID/PID checks.
 pub fn read_live_codex_runtime_leases(
     env: &BTreeMap<String, String>,
@@ -953,7 +995,7 @@ pub fn read_live_codex_runtime_leases(
     })
 }
 
-fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
+pub(crate) fn metadata_uid(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

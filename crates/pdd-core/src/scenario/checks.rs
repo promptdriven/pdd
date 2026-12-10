@@ -1179,7 +1179,7 @@ fn parse_html_selector(
             "invalid-check",
             section,
             format!(
-                "Unsupported HTML selector syntax \"{rest}\" in \"{raw_str}\". Use tag, tag#id, or tag[attr=val]."
+                "Unsupported HTML selector syntax \"{rest}\" in \"{raw_str}\". Selectors match one element only (tag, tag#id, or tag[attr=val] — no CSS combinators like >, spaces, or :not(); use html_attr for multi-class elements)."
             ),
             None,
             step,
@@ -1430,7 +1430,7 @@ where
             return Err(ScenarioRefusal::new(
                 "invalid-check",
                 section,
-                "html helper tuple takes [\"html\", selector, \"labels_include\", [\"Label1\", ...], htmlPath?].",
+                "html helper tuple takes [\"html\", selector, \"labels_include\", [\"Label1\", ...], htmlPath?] (only labels_include is supported, not count; use html_exists, html_text, or html_attr with single-element selectors tag, tag#id, or tag[attr=val] — no >, spaces, or :not()).",
                 None,
                 step,
             ));

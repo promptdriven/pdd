@@ -2,6 +2,7 @@
 //! matching `src/autopilot/local-pool.mjs` and `src/shared/agent-process.mjs`.
 
 use crate::cloud::codex_limits::{read_codex_limits, CodexLimitsResult};
+use crate::cloud::state::resolve_explicit_home_dir;
 use crate::core::types::{
     config_var_for_kind, folder_key_for_kind, login_environment, now_epoch_ms,
     parse_iso_to_epoch_ms, LoginSpec, ALL_CONFIG_VARS, ALL_FOLDER_KEYS, KINDS,
@@ -63,7 +64,8 @@ pub fn resolve_pool_path(
     env: &BTreeMap<String, String>,
     pool_path: Option<&str>,
 ) -> Result<Option<PathBuf>, String> {
-    let home = env.get("HOME").map(String::as_str);
+    let resolved_home = resolve_explicit_home_dir(env);
+    let home = resolved_home.as_deref().and_then(Path::to_str);
     if let Some(raw) = pool_path {
         if raw.trim().is_empty() || has_control_chars(raw) {
             return Err(bad_pool("pool path must be a nonblank path or off."));
@@ -276,7 +278,8 @@ pub fn load_login_pool(
     let id_re = ID_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,80}$").expect("re"));
     let env_key_re =
         ENV_KEY_RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("re"));
-    let home = env.get("HOME").map(String::as_str);
+    let resolved_home = resolve_explicit_home_dir(env);
+    let home = resolved_home.as_deref().and_then(Path::to_str);
     let base_dir = resolved.parent().unwrap_or(cwd);
     let mut seen_ids = BTreeSet::new();
     let mut logins = Vec::with_capacity(logins_arr.len());
@@ -639,11 +642,7 @@ fn has_expired_claude_credentials_file(env: &BTreeMap<String, String>, now_ms: i
         .get("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            env.get("HOME")
-                .filter(|s| !s.is_empty())
-                .map(|h| Path::new(h).join(".claude"))
-        });
+        .or_else(|| resolve_explicit_home_dir(env).map(|h| h.join(".claude")));
     let Some(base_dir) = base else {
         return false;
     };
@@ -772,8 +771,8 @@ fn default_probe_login(
         }
         let base = env
             .get("GEMINI_CLI_HOME")
-            .or_else(|| env.get("HOME"))
             .map(PathBuf::from)
+            .or_else(|| resolve_explicit_home_dir(env))
             .unwrap_or_default();
         for cand in [
             base.join(".gemini").join("oauth_creds.json"),

@@ -500,6 +500,20 @@ impl Profile {
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
+        let has_xdg_state = env
+            .get("XDG_STATE_HOME")
+            .map(|value| value.trim())
+            .is_some_and(|value| !value.is_empty());
+        if !has_xdg_state {
+            child.insert(
+                "XDG_STATE_HOME".into(),
+                self.personal
+                    .join(".local")
+                    .join("state")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         let git_home = self.personal.join(".gitconfig");
         let config = env
             .get("XDG_CONFIG_HOME")

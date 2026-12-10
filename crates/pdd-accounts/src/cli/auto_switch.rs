@@ -323,15 +323,14 @@ pub fn shell_profile_entries(
     env: &BTreeMap<String, String>,
     require_explicit_home: bool,
 ) -> Vec<ShellProfileEntry> {
-    let explicit_home = env
+    let has_explicit_home = env
         .get("HOME")
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    if require_explicit_home && explicit_home.is_none() {
+        .is_some_and(|s| !s.is_empty());
+    if require_explicit_home && !has_explicit_home {
         return Vec::new();
     }
-    let home = explicit_home.unwrap_or_else(|| resolve_home_dir(env));
+    let home = resolve_home_dir(env);
     let xdg_config = env
         .get("XDG_CONFIG_HOME")
         .map(|s| s.trim())

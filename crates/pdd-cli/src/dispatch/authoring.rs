@@ -397,6 +397,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     };
     let prove_opts = ProveOptions {
         focused: has_flag(&plan.options, "--focused"),
+        require_clean: has_flag(&plan.options, "--require-clean"),
         verbose: has_flag(&plan.options, "--verbose"),
         explicit_timeout_minutes,
         idle_timeout_ms: None,
@@ -544,7 +545,27 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 
     // Default `pdd lint` and `pdd lint --local` / `pdd lint --diff`: unified offline 0-AI structural lint.
     let diff_opt = plan.options.get("--diff");
-    let diff = diff_opt.map(OptionValue::as_str);
+    let diff_ref = diff_opt
+        .and_then(OptionValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_opt = opt_str(&plan.options, "--base")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(b), Some(d)) = (base_opt, diff_ref) {
+        if b != d {
+            write_stderr_safe(
+                "Pass one base ref: use either --diff BASE or --base BASE, not two different refs.\n",
+            );
+            return 2;
+        }
+    }
+    if is_local {
+        write_stderr_safe("Note: --local is deprecated; plain 'pdd lint' is offline by default.\n");
+    }
+    let diff = diff_opt
+        .map(OptionValue::as_str)
+        .or_else(|| plan.options.contains_key("--base").then_some(None));
     let base_ref =
         opt_str(&plan.options, "--base").or_else(|| diff_opt.and_then(OptionValue::as_str));
     let no_git = has_flag(&plan.options, "--no-git");
@@ -764,7 +785,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             !matches!(
                 k.as_str(),
                 "--target"
-                    | "--account"
                     | "--json"
                     | "--verbose"
                     | "--ports"

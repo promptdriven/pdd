@@ -30,6 +30,7 @@ struct Captured {
     releases: Vec<String>,
     pool: Option<Vec<Value>>,
     gateway_status: Option<u16>,
+    gateway_stream_body: Option<String>,
     heartbeat_account_id: Option<String>,
     heartbeat_status: Option<u16>,
     heartbeats: Vec<String>,
@@ -125,7 +126,7 @@ fn handle_http(
     ];
     reader.read_exact(&mut body).unwrap();
     if path.contains("/v1/agy-gateway/") {
-        let status = {
+        let (status, stream_body) = {
             let mut cloud = captured.lock().unwrap();
             cloud.requests.push(CapturedRequest {
                 path,
@@ -133,7 +134,7 @@ fn handle_http(
                 body: String::from_utf8(body).unwrap(),
                 authorization_count,
             });
-            cloud.gateway_status
+            (cloud.gateway_status, cloud.gateway_stream_body.clone())
         };
         if let Some(status) = status {
             respond_status(
@@ -141,6 +142,15 @@ fn handle_http(
                 status,
                 json!({"error":"synthetic gateway rejection"}),
             );
+            return;
+        }
+        if let Some(payload) = stream_body {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = socket.write_all(response.as_bytes());
             return;
         }
         if let Some(ack) = ack {
@@ -157,22 +167,67 @@ fn handle_http(
         }
         respond_json(socket, json!({}));
     } else if path == "/v1/accounts/lease" {
+        const ALLOWED_LEASE_FIELDS: &[&str] = &[
+            "provider",
+            "current_account_id",
+            "preferred_label",
+            "skip_account_ids",
+            "machine_label",
+            "holder_id",
+            "auto_rotate",
+            "allow_cooling",
+            "allow_provider_fallback",
+        ];
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(obj) = request.as_object() {
+            let extra: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !ALLOWED_LEASE_FIELDS.contains(k))
+                .collect();
+            if !extra.is_empty() {
+                respond_status(
+                    socket,
+                    422,
+                    json!({
+                        "detail": [{
+                            "type": "extra_forbidden",
+                            "loc": ["body", extra[0]],
+                            "msg": "Extra inputs are not permitted"
+                        }]
+                    }),
+                );
+                return;
+            }
+        }
         let account = {
             let mut cloud = captured.lock().unwrap();
+            let skip_ids: Vec<&str> = request["skip_account_ids"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let current_id = request["current_account_id"].as_str();
             let account = match &cloud.pool {
-                Some(pool) => pool
-                    .iter()
-                    .rev()
-                    .find(|account| {
-                        if let Some(label) = request["preferred_label"].as_str() {
-                            account["label"] == label
-                        } else {
-                            account["state"] == "ready" && account["limit_reached"] != true
-                        }
-                    })
-                    .cloned(),
-                None => Some(json!({"provider":"agy", "label":"pool"})),
+                Some(pool) => if let Some(label) = request["preferred_label"].as_str() {
+                    pool.iter().rev().find(|account| account["label"] == label)
+                } else {
+                    let eligible = |account: &&Value| {
+                        account["state"] == "ready"
+                            && account["limit_reached"] != true
+                            && !account["account_id"]
+                                .as_str()
+                                .is_some_and(|id| skip_ids.contains(&id))
+                    };
+                    current_id
+                        .and_then(|cid| {
+                            pool.iter().find(|account| {
+                                account["account_id"].as_str() == Some(cid) && eligible(account)
+                            })
+                        })
+                        .or_else(|| pool.iter().rev().find(eligible))
+                }
+                .cloned(),
+                None => Some(json!({"account_id":"test-agy", "provider":"agy", "label":"pool"})),
             };
             cloud.leases.push(request);
             account
@@ -883,11 +938,18 @@ fn gateway_rejection_child() {
         .send()
         .unwrap();
     assert_eq!(response.status().as_u16().to_string(), expected);
-    assert_eq!(response.headers()["content-type"], "application/json");
-    assert_eq!(
-        response.json::<Value>().unwrap(),
-        json!({"error":"synthetic gateway rejection"})
-    );
+    if expected == "200" {
+        assert!(response
+            .text()
+            .unwrap()
+            .contains("Your AI credits balance is too low to continue"));
+    } else {
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.json::<Value>().unwrap(),
+            json!({"error":"synthetic gateway rejection"})
+        );
+    }
 }
 
 fn session_paths(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
@@ -1386,3 +1448,206 @@ fn parent_cleans_up_if_the_cleanup_process_dies_first() {
     assert!(session_paths(&env).is_empty());
     assert_eq!(cloud.captured.lock().unwrap().releases, [LEASE]);
 }
+
+fn grouped_pool_account(
+    id: &str,
+    label: &str,
+    gem: (f64, f64, &str),
+    claude: (f64, f64, &str),
+) -> Value {
+    json!({
+        "account_id": id,
+        "provider": "agy",
+        "label": label,
+        "state": "ready",
+        "is_owner": true,
+        "agy_quota_groups": [
+            {
+                "name": "Gemini Models",
+                "buckets": [
+                    { "window": "5h", "remaining_percent": gem.0 },
+                    { "window": "weekly", "remaining_percent": gem.1, "reset_time": gem.2 }
+                ]
+            },
+            {
+                "name": "Claude and GPT models",
+                "buckets": [
+                    { "window": "5h", "remaining_percent": claude.0 },
+                    { "window": "weekly", "remaining_percent": claude.1, "reset_time": claude.2 }
+                ]
+            }
+        ]
+    })
+}
+
+#[test]
+fn model_group_selection_prefers_gemini_first_saves_gemini_for_claude_and_warns_on_fallback() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let fixture = fake_script(tmp.path(), "exit 0");
+
+    // Scenario 1: seat-a (27% Gemini / 63% Claude) vs seat-b (0% Gemini / 45% Claude).
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (80.0, 27.0, "2026-12-15T18:00:00Z"),
+            (90.0, 63.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let plain = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(plain.status.code(), Some(0));
+    let claude = run_wrapper(&env, &fixture)
+        .args(["--model", "claude-opus-5-5-high"])
+        .output()
+        .unwrap();
+    assert_eq!(claude.status.code(), Some(0));
+    {
+        let leases = &cloud.captured.lock().unwrap().leases;
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases[0]["current_account_id"], "acc_a");
+        assert!(leases[0].get("model_group").is_none());
+        assert_eq!(leases[0]["skip_account_ids"], json!(["acc_b"]));
+        assert_eq!(leases[1]["current_account_id"], "acc_b");
+        assert!(leases[1].get("model_group").is_none());
+        assert_eq!(leases[1]["skip_account_ids"], json!(["acc_a"]));
+    }
+
+    // Scenario 2: seat-a (34% Gemini / 0% Claude) vs seat-b (0% Gemini / 45% Claude).
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (80.0, 34.0, "2026-12-15T18:00:00Z"),
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let plain2 = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(plain2.status.code(), Some(0));
+    let claude2 = run_wrapper(&env, &fixture)
+        .args(["--model", "claude-sonnet"])
+        .output()
+        .unwrap();
+    assert_eq!(claude2.status.code(), Some(0));
+    {
+        let leases = &cloud.captured.lock().unwrap().leases;
+        assert_eq!(leases.len(), 4);
+        assert_eq!(leases[2]["current_account_id"], "acc_a");
+        assert!(leases[2].get("model_group").is_none());
+        assert_eq!(leases[3]["current_account_id"], "acc_b");
+        assert!(leases[3].get("model_group").is_none());
+    }
+
+    // Scenario 3: Both seats at 0% Gemini, seat-b has 45% Claude -> fallback + stderr heads-up.
+    cloud.captured.lock().unwrap().pool = Some(vec![
+        grouped_pool_account(
+            "acc_a",
+            "seat-a",
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+            (0.0, 0.0, "2026-12-15T18:00:00Z"),
+        ),
+        grouped_pool_account(
+            "acc_b",
+            "seat-b",
+            (0.0, 0.0, "2026-12-12T18:00:00Z"),
+            (100.0, 45.0, "2026-12-12T18:00:00Z"),
+        ),
+    ]);
+    let fallback = run_wrapper(&env, &fixture).output().unwrap();
+    assert_eq!(fallback.status.code(), Some(0));
+    let fb_err = String::from_utf8_lossy(&fallback.stderr);
+    assert!(fb_err
+        .contains("All Antigravity seats are at 0% Gemini. Using seat-b (Claude/GPT 45% left)."));
+
+    // Explicit --account seat-b honors the seat and warns when its target bucket is at 0%.
+    let pinned_zero = run_wrapper(&env, &fixture)
+        .args(["--account", "seat-b"])
+        .output()
+        .unwrap();
+    assert_eq!(pinned_zero.status.code(), Some(0));
+    let pin_err = String::from_utf8_lossy(&pinned_zero.stderr);
+    assert!(pin_err.contains("Warning: Antigravity seat \"seat-b\" is at 0% Gemini quota."));
+}
+
+#[test]
+fn labelless_legacy_lease_forces_refresh_and_http_200_low_credit_invalidates_shared() {
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    cloud.captured.lock().unwrap().pool = Some(vec![grouped_pool_account(
+        "acc_b",
+        "seat-b",
+        (90.0, 64.0, "2026-12-14T00:00:00Z"),
+        (90.0, 70.0, "2026-12-14T00:00:00Z"),
+    )]);
+
+    // Seed a labelless legacy shared lease (empty account_id/label) with a live PID.
+    let agy_root = Path::new(&env["PDD_STATE_DIR"]).join("agy-runtime");
+    let legacy_group = "11111111-1111-4111-8111-111111111111";
+    let legacy_dir = agy_root.join(format!("lease-{legacy_group}"));
+    fs::create_dir_all(legacy_dir.join("pids")).unwrap();
+    fs::set_permissions(&agy_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        legacy_dir.join("lease.json"),
+        json!({
+            "lease_id": LEASE_A,
+            "route": format!("{}/v1/agy-gateway/{LEASE_A}", cloud.origin),
+            "grant": GRANT,
+            "email": "",
+            "account_id": "",
+            "label": "",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2026-12-09T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("pids").join(std::process::id().to_string()),
+        json!({ "pid": std::process::id() }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agy_root.join("shared.json"),
+        json!({ "group": legacy_group }).to_string(),
+    )
+    .unwrap();
+
+    // Launch must NOT reuse the labelless lease; it must invalidate it and lease acc_b fresh.
+    let fresh = RunningAgy::start(tmp.path(), &env, "fresh", None, None);
+    assert_eq!(
+        read_record(&legacy_dir.join("lease.json"))["invalidated"],
+        true
+    );
+    assert_eq!(fresh.lease()["account_id"], "acc_b");
+    assert_eq!(cloud.captured.lock().unwrap().leases.len(), 1);
+    fresh.stop();
+
+    // HTTP 200 stream carrying low-credit error must invalidate shared.json and lease.json.
+    cloud.captured.lock().unwrap().gateway_stream_body = Some(
+        "data: {\"error\":\"Your AI credits balance is too low to continue\"}\n\n".to_string(),
+    );
+    let stream_session = RunningAgy::start(tmp.path(), &env, "stream", None, Some(200));
+    wait_for(|| {
+        !shared_path(&env).exists() && stream_session.lease()["invalidated"] == json!(true)
+    });
+    stream_session.stop();
+}
+
+#[path = "support/agy_real_home_and_gc.rs"]
+mod agy_real_home_and_gc;

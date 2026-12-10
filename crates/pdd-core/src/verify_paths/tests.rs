@@ -123,3 +123,240 @@ fn retired_formal_target_keys_are_rejected_after_bad_integration_exclude() {
         null_verify.errors()
     );
 }
+
+#[test]
+fn github_automation_files_are_excluded_from_default_surfaces_but_still_match_explicit_recipes() {
+    for path in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/CODEOWNERS",
+        ".github/actions/setup/action.yml",
+        ".github/scripts/helper.py",
+        ".github/scripts/check.sh",
+        ".github/CODEOWNERS",
+        ".github/codeowners",
+        ".github/dependabot.yml",
+        ".github/ISSUE_TEMPLATE/bug.md",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/PULL_REQUEST_TEMPLATE/default.md",
+        ".GITHUB/WORKFLOWS/RELEASE.YML",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
+    ] {
+        assert!(
+            !is_production_surface_file(path),
+            "root .github/** and CODEOWNERS must not be default production surfaces: {path}"
+        );
+    }
+
+    for path in [
+        "src/unmapped.py",
+        "src/CODEOWNERS",
+        "sub/.github/CODEOWNERS",
+        "sub/.github/workflows/ci.yml",
+        "CODEOWNERS.bak",
+        "requirements.txt",
+        "CMakeLists.txt",
+        "package.json",
+    ] {
+        assert!(
+            is_production_surface_file(path),
+            "production/runtime or non-root paths must remain production surfaces: {path}"
+        );
+    }
+
+    // Without an explicit .github/** recipe, .github/** edits produce empty changed/unmapped surfaces.
+    let src_only_cfg = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "paths": [{"id": "src", "when": ["src/**"], "run": "true"}]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(src_only_cfg.errors().is_empty());
+
+    let github_only = match_verify_paths(
+        &src_only_cfg,
+        &[
+            ".github/workflows/ci.yml".to_string(),
+            ".github/scripts/helper.py".to_string(),
+            ".github/actions/foo/action.yml".to_string(),
+            ".github/dependabot.yml".to_string(),
+            ".github/ISSUE_TEMPLATE/bug.md".to_string(),
+        ],
+    );
+    assert!(github_only.matched().is_empty());
+    assert!(github_only.changed_surfaces().is_empty());
+    assert!(github_only.unmapped_surfaces().is_empty());
+
+    // Mapped src file + .github/** files -> matches src recipe, no unmapped surfaces.
+    let mixed_mapped = match_verify_paths(
+        &src_only_cfg,
+        &[
+            "src/app.py".to_string(),
+            ".github/workflows/ci.yml".to_string(),
+            ".github/scripts/check.sh".to_string(),
+        ],
+    );
+    assert_eq!(mixed_mapped.matched().len(), 1);
+    assert_eq!(mixed_mapped.matched()[0].recipe().id(), "src");
+    assert_eq!(mixed_mapped.changed_surfaces(), &["src/app.py"]);
+    assert!(mixed_mapped.unmapped_surfaces().is_empty());
+
+    // Genuine unmapped production file alongside .github/** -> still fails closed.
+    let mixed_unmapped = match_verify_paths(
+        &src_only_cfg,
+        &[
+            "lib/unmapped.py".to_string(),
+            ".github/workflows/ci.yml".to_string(),
+        ],
+    );
+    assert!(mixed_unmapped.matched().is_empty());
+    assert_eq!(mixed_unmapped.changed_surfaces(), &["lib/unmapped.py"]);
+    assert_eq!(mixed_unmapped.unmapped_surfaces(), &["lib/unmapped.py"]);
+
+    // Explicit verify.paths glob targeting .github/scripts/** STILL matches that recipe.
+    let explicit_cfg = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "paths": [
+                    {"id": "src", "when": ["src/**"], "run": "true"},
+                    {"id": "ci-scripts", "when": [".github/scripts/**"], "run": "true"}
+                ]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(explicit_cfg.errors().is_empty());
+
+    let matched_ci = match_verify_paths(
+        &explicit_cfg,
+        &[
+            ".github/workflows/ci.yml".to_string(),
+            ".github/scripts/helper.py".to_string(),
+        ],
+    );
+    assert_eq!(matched_ci.matched().len(), 1);
+    assert_eq!(matched_ci.matched()[0].recipe().id(), "ci-scripts");
+    assert_eq!(
+        matched_ci.matched()[0].matched_files(),
+        &[".github/scripts/helper.py"]
+    );
+    assert!(matched_ci.changed_surfaces().is_empty());
+    assert!(matched_ci.unmapped_surfaces().is_empty());
+}
+
+#[test]
+fn verify_test_paths_parses_validates_and_matches_globs() {
+    let valid = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "test": "python3 -m unittest discover -s host/tests",
+                "test_paths": ["host/**", "pyproject.toml"]
+            }
+        })),
+        "pdd.json",
+    );
+    assert_eq!(valid.load_status(), &VerifyLoadStatus::Ok);
+    assert!(valid.errors().is_empty(), "{:?}", valid.errors());
+    assert_eq!(valid.test_paths(), &["host/**", "pyproject.toml"]);
+    assert!(valid.matches_test_paths(&["host/server.py".to_string()]));
+    assert!(valid.matches_test_paths(&["./pyproject.toml".to_string()]));
+    assert!(!valid.matches_test_paths(&["infra/main.tf".to_string(), "app/Main.kt".to_string()]));
+    assert!(!valid.matches_test_paths(&[]));
+
+    // Omitted test_paths stays unscoped (matches any touched file set).
+    let unscoped = parse_verify_config(
+        Some(&json!({ "verify": { "test": "npm test" } })),
+        "pdd.json",
+    );
+    assert!(unscoped.test_paths().is_empty());
+    assert!(unscoped.matches_test_paths(&["infra/main.tf".to_string()]));
+    assert!(unscoped.matches_test_paths(&[]));
+
+    // Invalid forms fail closed with explicit schema errors.
+    for bad_val in [
+        json!([]),
+        json!("host/**"),
+        json!([""]),
+        json!([123]),
+        json!([format!("a/{}", "x".repeat(600))]),
+    ] {
+        let bad = parse_verify_config(
+            Some(&json!({ "verify": { "test": "true", "test_paths": bad_val } })),
+            "pdd.json",
+        );
+        assert_eq!(bad.load_status(), &VerifyLoadStatus::Invalid, "{bad_val:?}");
+        assert!(
+            bad.errors().iter().any(|e| e.contains("verify.test_paths")),
+            "{bad_val:?}: {:?}",
+            bad.errors()
+        );
+    }
+}
+
+#[test]
+fn untiered_verify_path_defaults_to_simulated_never_real_host() {
+    assert_eq!(classify_verify_path_tier(None, None), "simulated");
+    assert_eq!(
+        classify_verify_path_tier(None, Some("custom-smoke")),
+        "simulated"
+    );
+    assert_eq!(classify_verify_path_tier(None, Some("unit")), "simulated");
+    assert_eq!(
+        classify_verify_path_tier(None, Some("real-host")),
+        "real-host"
+    );
+    assert_eq!(
+        classify_verify_path_tier(None, Some("integration")),
+        "real-host"
+    );
+    assert_eq!(classify_verify_path_tier(None, Some("e2e")), "real-host");
+    assert_eq!(
+        classify_verify_path_tier(Some("real-host"), None),
+        "real-host"
+    );
+    assert_eq!(
+        classify_verify_path_tier(Some("simulated"), Some("integration")),
+        "simulated"
+    );
+    assert_eq!(
+        classify_verify_path_tier(None, Some("break-it")),
+        "adversarial"
+    );
+
+    let cfg = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "paths": [
+                    {
+                        "id": "cli-smoke",
+                        "when": ["src/**"],
+                        "run": ".venv/bin/python -m pytest -q tests/test_cli.py",
+                        "needs": []
+                    }
+                ]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(cfg.errors().is_empty(), "{:?}", cfg.errors());
+    let recipe = &cfg.paths()[0];
+    assert_eq!(classify_recipe_tier(recipe), "simulated");
+
+    let summary = summarize_proof_tiers(
+        None,
+        &[ProofTierPathInput {
+            id: recipe.id(),
+            tier: Some(classify_recipe_tier(recipe)),
+            scope: recipe.scope(),
+            status: "proved",
+        }],
+    );
+    assert_eq!(summary.simulated().status(), "Proved");
+    assert_eq!(summary.simulated().runs(), &["cli-smoke".to_string()]);
+    assert_eq!(summary.real_host().status(), "Not proved");
+    assert!(summary.real_host().runs().is_empty());
+    assert_eq!(summary.adversarial().status(), "Not proved");
+}

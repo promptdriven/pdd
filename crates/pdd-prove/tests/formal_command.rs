@@ -272,8 +272,12 @@ fn compound_command_resolves_unittest_class_and_cargo_integration_test() {
     );
     put(root, ".gitignore", "/target/\n/Cargo.lock\n");
     commit(root, "Add Cargo fixture");
-    put(root, JS_TEST, &format!("{JS_TEST_SOURCE}\n"));
-    commit(root, "Update checkout test");
+    put(
+        root,
+        "tests/billing_formal.rs",
+        "use billing::total;\n\n#[test]\nfn total_adds() { assert_eq!(total(3, 4), 7); }\n\n",
+    );
+    commit(root, "Update cargo formal test");
     let (code, receipt) = prove(root);
     assert_eq!(code, 0, "{receipt}");
     let files = receipt["formal"]["files"].as_array().unwrap();
@@ -340,8 +344,8 @@ printf '%s\n' '<testsuite name="shop.CheckoutFormalTest" tests="1" failures="0" 
     );
     put(root, test, "package shop;\npublic class CheckoutFormalTest { void total() { assert Checkout.total() == 7; } }\n");
     commit(root, "Add Gradle fixture");
-    put(root, JS_TEST, &format!("{JS_TEST_SOURCE}\n"));
-    commit(root, "Update checkout test");
+    put(root, PY_TEST, &format!("{PY_TEST_SOURCE}\n"));
+    commit(root, "Update python formal test");
     let (code, receipt) = prove(root);
     assert_eq!(code, 0, "{receipt}");
     assert_eq!(receipt["formal"]["files"][1]["file"], test);

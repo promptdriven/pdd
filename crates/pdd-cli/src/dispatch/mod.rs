@@ -407,43 +407,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    let account_option = plan
-        .options
-        .get("--account")
-        .and_then(|value| value.as_str());
-    let remote_lint = plan.local == "lint"
-        && plan.options.contains_key("--remote")
-        && !plan.options.contains_key("--ai");
-    if plan.local == "lint" && account_option.is_some() && !remote_lint {
-        write_stderr_safe("Use --account only with pdd lint --remote.\n");
-        return 2;
-    }
-    let interpreter_route =
-        matches!(plan.local.as_str(), "runtime-check" | "runtime-try") || remote_lint;
-    let interpreter_env;
-    let interpreter_opts;
-    let opts = if let Some(label) = account_option.filter(|_| interpreter_route) {
-        if let Err(err) = pdd_runtime::client::validate_interpreter_account(label) {
-            write_stderr_safe(&format!("{}\n", err.message()));
-            return err.exit_code();
-        }
-        interpreter_env = {
-            let mut env = opts.env.clone();
-            env.insert(
-                pdd_runtime::client::INTERPRETER_ACCOUNT_ENV.to_string(),
-                label.trim().to_string(),
-            );
-            env
-        };
-        interpreter_opts = RunCliOptions {
-            env: &interpreter_env,
-            ..*opts
-        };
-        &interpreter_opts
-    } else {
-        opts
-    };
-
     if plan.local == "tool" {
         use pdd_accounts::wrappers::{
             agy::run_pdd_agy_subcommand, claude::run_pdd_claude_subcommand,

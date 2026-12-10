@@ -12,6 +12,7 @@ use crate::install::path_diag::{
 };
 use crate::skills::executable_on_path;
 use checks::{check_mcp_health, check_skills_health, parse_semver};
+use pdd_infra::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
@@ -35,11 +36,23 @@ pub struct DoctorGhCheck {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorRuntimeCheck {
     pub status: String,
+    pub runtime_engine: String,
     pub pdd_version: Option<String>,
     pub node_version: Option<String>,
     pub install_kind: String,
     pub current_bin: String,
     pub package_root: String,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorVersionPinCheck {
+    pub status: String,
+    pub running_version: Option<String>,
+    pub cli_version: Option<String>,
+    pub min_cli_version: Option<String>,
+    pub version_drift: bool,
+    pub message: Option<String>,
     pub remediation: Option<String>,
 }
 
@@ -60,6 +73,7 @@ pub struct DoctorInstallsCheck {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorChecks {
     pub runtime: DoctorRuntimeCheck,
+    pub version_pin: DoctorVersionPinCheck,
     pub installs: DoctorInstallsCheck,
     pub skills: DoctorSkillsCheck,
     pub mcp: DoctorMcpCheck,
@@ -75,6 +89,7 @@ pub struct DoctorSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub schema_version: String,
+    pub runtime_engine: String,
     pub ok: bool,
     pub exit_code: i32,
     pub summary: DoctorSummary,
@@ -356,12 +371,52 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         } else {
             "error".to_string()
         },
+        runtime_engine: "rust".to_string(),
         pdd_version: pdd_version.clone(),
         node_version,
         install_kind: install_diag.current.kind.clone(),
         current_bin: install_diag.current.path.clone(),
         package_root: install_diag.current.package_root.clone(),
         remediation: runtime_remediation,
+    };
+
+    let version_pin_raw = check_repo_cli_version(
+        opts.cwd,
+        pdd_version.as_deref().unwrap_or(current_cli_version()),
+    );
+    let version_pin_status = if version_pin_raw.is_drift() || version_pin_raw.is_invalid() {
+        "warn"
+    } else {
+        "ok"
+    };
+    if version_pin_raw.is_drift() || version_pin_raw.is_invalid() {
+        let code = if version_pin_raw.is_drift() {
+            "cli-version-drift"
+        } else {
+            "invalid-cli-version-constraint"
+        };
+        findings.push(DoctorFinding {
+            check: "version_pin".to_string(),
+            severity: "warn".to_string(),
+            code: code.to_string(),
+            message: version_pin_raw
+                .message
+                .clone()
+                .unwrap_or_else(|| "pdd.json CLI version constraint check failed".to_string()),
+            path: version_pin_raw.config_path.clone(),
+            remediation: version_pin_raw.remediation.clone(),
+        });
+    }
+    let version_pin_check = DoctorVersionPinCheck {
+        status: version_pin_status.to_string(),
+        running_version: pdd_version
+            .clone()
+            .or(Some(version_pin_raw.running_version)),
+        cli_version: version_pin_raw.cli_version,
+        min_cli_version: version_pin_raw.min_cli_version,
+        version_drift: version_pin_raw.drifted,
+        message: version_pin_raw.message,
+        remediation: version_pin_raw.remediation,
     };
 
     let mut install_rems = Vec::new();
@@ -519,6 +574,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
 
     DoctorReport {
         schema_version: "pdd.doctor.v1".to_string(),
+        runtime_engine: "rust".to_string(),
         ok: exit_code == 0,
         exit_code,
         summary: DoctorSummary {
@@ -527,6 +583,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         },
         checks: DoctorChecks {
             runtime: runtime_check,
+            version_pin: version_pin_check,
             installs: installs_check,
             skills: skills_check,
             mcp: mcp_check,
@@ -577,6 +634,37 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
     ));
     if let Some(ref rem) = runtime.remediation {
         lines.push(format!("    fix: {}", clean_diag_text(rem)));
+    }
+
+    let version_pin = &report.checks.version_pin;
+    if version_pin.cli_version.is_some()
+        || version_pin.min_cli_version.is_some()
+        || version_pin.status != "ok"
+    {
+        if version_pin.status == "ok" {
+            let mut specs = Vec::new();
+            if let Some(ref cv) = version_pin.cli_version {
+                specs.push(format!("cli_version: \"{}\"", clean_diag_text(cv)));
+            }
+            if let Some(ref mcv) = version_pin.min_cli_version {
+                specs.push(format!("min_cli_version: \"{}\"", clean_diag_text(mcv)));
+            }
+            lines.push(format!(
+                "✓ Version pin     pdd {safe_version} satisfies pdd.json ({})",
+                specs.join(", ")
+            ));
+        } else {
+            let msg = clean_diag_text(
+                version_pin
+                    .message
+                    .as_deref()
+                    .unwrap_or("CLI version does not satisfy pdd.json"),
+            );
+            lines.push(format!("⚠ Version pin     {msg}"));
+            if let Some(ref rem) = version_pin.remediation {
+                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            }
+        }
     }
 
     let install_icon = if installs.status == "ok" {

@@ -92,7 +92,10 @@ pub use hooks::{
     evaluate_perf_budget, extract_perf_metric, match_external_checks, match_perf_checks,
     PerfBudgetResult, PerfMetricResult, VerifyExternalCheck, VerifyPerfCheck,
 };
-use hooks::{parse_optional_hook_needs, parse_optional_hook_timeout, parse_optional_hook_when};
+use hooks::{
+    parse_optional_hook_needs, parse_optional_hook_timeout, parse_optional_hook_when,
+    parse_optional_test_paths,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyLoadStatus {
@@ -107,6 +110,8 @@ pub struct VerifyConfig {
     configured: bool,
     source: Option<String>,
     test: Option<String>,
+    test_paths: Vec<String>,
+    test_path_matchers: Vec<GlobMatcher>,
     report: Option<String>,
     formal_command: Option<String>,
     mutation_command: Option<String>,
@@ -124,6 +129,8 @@ impl VerifyConfig {
             configured: false,
             source,
             test: None,
+            test_paths: Vec::new(),
+            test_path_matchers: Vec::new(),
             report: None,
             formal_command: None,
             mutation_command: None,
@@ -146,6 +153,19 @@ impl VerifyConfig {
 
     pub fn test_cmd(&self) -> Option<&str> {
         self.test.as_deref()
+    }
+
+    pub fn test_paths(&self) -> &[String] {
+        &self.test_paths
+    }
+
+    pub fn matches_test_paths(&self, touched_files: &[String]) -> bool {
+        self.test_path_matchers.is_empty()
+            || touched_files.iter().any(|raw| {
+                let norm = raw.trim();
+                let norm = norm.strip_prefix("./").unwrap_or(norm);
+                !norm.is_empty() && self.test_path_matchers.iter().any(|m| m.matches(norm))
+            })
     }
 
     pub fn report_path(&self) -> Option<&str> {
@@ -268,7 +288,7 @@ pub fn is_production_surface_file(file_path: &str) -> bool {
         return false;
     }
     let re = NON_SURFACE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:docs|prompts|user_stories|pdd/stories|contracts|verify)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^(?:\.github/)?CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
+        Regex::new(r"(?i)^(?:\.github|docs|prompts|user_stories|pdd/stories|contracts|verify)/|\.prompt\.md$|\.mdx?$|^(?:README|CHANGELOG|LICENSE|AGENTS|CLAUDE)(?:\.[^/]+)?$|^CODEOWNERS$|^(?:pdd|pdd-workspace|pdd-bindings)\.json$|(?:^|/)(?:__pycache__|\.pytest_cache|node_modules|\.venv|venv)/|\.(?:pyc|pyo)$|(?:^|/)(?:\.DS_Store|\.gitignore)$")
             .expect("valid regex")
     });
     !re.is_match(file_path)
@@ -389,6 +409,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
             )),
         }
     }
+    let (test_paths, test_path_matchers) =
+        parse_optional_test_paths(sec_obj, source_path, &mut errors);
     let mut report = None;
     if let Some(v) = sec_obj.get("report") {
         match v
@@ -868,6 +890,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
     }
 
     let configured = test.is_some()
+        || !test_paths.is_empty()
         || report.is_some()
         || formal_command.is_some()
         || mutation_command.is_some()
@@ -888,6 +911,8 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         configured,
         source: Some(source_path.to_string()),
         test,
+        test_paths,
+        test_path_matchers,
         report,
         formal_command,
         mutation_command,
@@ -1798,11 +1823,13 @@ pub fn classify_verify_path_tier(tier: Option<&str>, scope: Option<&str>) -> &'s
     if let Some(sc) = scope {
         match sc.trim().to_ascii_lowercase().as_str() {
             "adversarial" | "break-it" => return "adversarial",
+            "real-host" | "integration" | "cross-part" | "cross_part" | "journey" | "e2e"
+            | "end-to-end" | "end_to_end" => return "real-host",
             "simulated" | "unit" => return "simulated",
             _ => {}
         }
     }
-    "real-host"
+    "simulated"
 }
 
 pub fn classify_recipe_tier(recipe: &VerifyPathRecipe) -> &'static str {
